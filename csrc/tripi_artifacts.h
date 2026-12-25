@@ -173,6 +173,8 @@ typedef struct {
     int     (*disk_free_fn)(const char *dir, uint64_t *out_avail_bytes, void *ctx);
     int     (*on_flush_fn)(uint64_t file_offset, size_t len, void *ctx);
     void    *ctx;
+    /* Optional deterministic ID generator hook for collision-retry unit tests (NULL in production). */
+    void    (*id_gen_fn)(const char *prefix, uint64_t seq, char *out, size_t out_cap, void *ctx);
 } TriPiArtifactTestHooks;
 
 typedef struct {

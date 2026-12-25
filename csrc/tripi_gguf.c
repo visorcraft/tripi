@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
+#include "tripi_siphash.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -41,18 +42,12 @@ struct TriPiGguf {
     uint32_t        *t_hash;
     uint32_t         t_hash_mask;
 
+    uint64_t         hash_k0;
+    uint64_t         hash_k1;
+
     uint64_t         meta_bytes;
     char             arch[64];
 };
-
-static uint64_t fnv1a_bytes(const char *s, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; i++) {
-        h ^= (uint8_t)s[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 static uint32_t next_pow2_u32(uint64_t v) {
     uint64_t p = 16;
@@ -485,13 +480,17 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
 }
 
 static int build_hash_tables(TriPiGguf *g) {
+    /* Fresh per-open CSPRNG 128-bit SipHash-2-4 key for KV & tensor tables. */
+    tripi_siphash24_random_key(&g->hash_k0, &g->hash_k1);
+
     /* KV hash table (1-based indices, 0 = empty); reject duplicate KV keys */
     uint32_t ksz = next_pow2_u32(g->n_kvs * 2 + 16);
     g->kv_hash = (uint32_t *)calloc(ksz, sizeof(uint32_t));
     if (!g->kv_hash) return -1;
     g->kv_hash_mask = ksz - 1;
     for (uint64_t i = 0; i < g->n_kvs; i++) {
-        uint32_t slot = (uint32_t)fnv1a_bytes(g->kvs[i].key, g->kvs[i].key_len) & g->kv_hash_mask;
+        uint32_t slot = (uint32_t)tripi_siphash24(g->kvs[i].key, g->kvs[i].key_len,
+                                                  g->hash_k0, g->hash_k1) & g->kv_hash_mask;
         while (g->kv_hash[slot] != 0) {
             const TriPiGgufKv *prev = &g->kvs[g->kv_hash[slot] - 1];
             if (prev->key_len == g->kvs[i].key_len &&
@@ -511,7 +510,8 @@ static int build_hash_tables(TriPiGguf *g) {
     if (!g->t_hash) return -1;
     g->t_hash_mask = tsz - 1;
     for (uint64_t i = 0; i < g->n_tensors; i++) {
-        uint32_t slot = (uint32_t)fnv1a_bytes(g->tensors[i].name, g->tensors[i].name_len) & g->t_hash_mask;
+        uint32_t slot = (uint32_t)tripi_siphash24(g->tensors[i].name, g->tensors[i].name_len,
+                                                  g->hash_k0, g->hash_k1) & g->t_hash_mask;
         while (g->t_hash[slot] != 0) {
             const TriPiGgufTensor *prev = &g->tensors[g->t_hash[slot] - 1];
             if (prev->name_len == g->tensors[i].name_len &&
@@ -674,7 +674,7 @@ void tripi_gguf_fadvise_tensor(const TriPiGguf *g, const TriPiGgufTensor *t, int
 const TriPiGgufKv *tripi_gguf_find_kv(const TriPiGguf *g, const char *key) {
     if (!g || !key || !g->kv_hash) return NULL;
     size_t len = strlen(key);
-    uint32_t slot = (uint32_t)fnv1a_bytes(key, len) & g->kv_hash_mask;
+    uint32_t slot = (uint32_t)tripi_siphash24(key, len, g->hash_k0, g->hash_k1) & g->kv_hash_mask;
     while (g->kv_hash[slot] != 0) {
         const TriPiGgufKv *kv = &g->kvs[g->kv_hash[slot] - 1];
         if (kv->key_len == len && memcmp(kv->key, key, len) == 0) return kv;
@@ -828,7 +828,7 @@ const TriPiGgufTensor *tripi_gguf_tensor_at(const TriPiGguf *g, uint64_t idx) {
 const TriPiGgufTensor *tripi_gguf_find_tensor(const TriPiGguf *g, const char *name) {
     if (!g || !name || !g->t_hash) return NULL;
     size_t len = strlen(name);
-    uint32_t slot = (uint32_t)fnv1a_bytes(name, len) & g->t_hash_mask;
+    uint32_t slot = (uint32_t)tripi_siphash24(name, len, g->hash_k0, g->hash_k1) & g->t_hash_mask;
     while (g->t_hash[slot] != 0) {
         const TriPiGgufTensor *t = &g->tensors[g->t_hash[slot] - 1];
         if (t->name_len == len && memcmp(t->name, name, len) == 0) return t;

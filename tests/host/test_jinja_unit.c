@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "tripi_jinja.h"
 #include "tripi_json.h"
@@ -851,6 +852,349 @@ static void test_cache_digest_sensitivity(void) {
     g_pass++;
 }
 
+/* ============================================================================
+ * 11. Phase 2b Adversarial Hardening Regressions (CPU DoS, SipHash, JPool,
+ *     Canonical Digest Sorting & Depth Limit)
+ * ============================================================================ */
+
+static double monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void test_phase2b_hardening(void) {
+    TriPiJinjaError err;
+    TriPiJinjaRenderResult res;
+    TriPiJinjaLimits lim;
+
+    /* 11a. 512 KiB near-match find / in / replace / split / rsplit:
+     * Must run in milliseconds (linear memmem / Two-Way) AND charge ops proportional
+     * to scanned bytes so pathological inputs cannot bypass max_ops! */
+    {
+        const size_t N = 512u * 1024u;
+        const size_t M = 256u * 1024u;
+        char *big  = (char *)malloc(N + 1u);
+        char *pat  = (char *)malloc(M + 1u);
+        char *rpat = (char *)malloc(M + 1u);
+        CHECK(big && pat && rpat, "OOM allocating 512 KiB adversarial strings");
+        memset(big,  'a', N); big[N] = '\0';
+        memset(pat,  'a', M); pat[M - 1u] = 'b'; pat[M] = '\0';
+        memset(rpat, 'a', M); rpat[0] = 'b';     rpat[M] = '\0';
+
+        TriPiJson jbig = { .type = TRIPI_JSON_STRING, .v.str = { big, N } };
+        TriPiJson jpat = { .type = TRIPI_JSON_STRING, .v.str = { pat, M } };
+        TriPiJson jrpat = { .type = TRIPI_JSON_STRING, .v.str = { rpat, M } };
+        char *keys[3] = { (char *)"big", (char *)"pat", (char *)"rpat" };
+        TriPiJson *vals[3] = { &jbig, &jpat, &jrpat };
+        TriPiJson jextra = { .type = TRIPI_JSON_OBJECT, .v.obj = { keys, vals, 3u, 3u } };
+
+        TriPiJinjaContext ctx;
+        tripi_jinja_context_init(&ctx);
+        ctx.extra_vars_json = &jextra;
+
+        const struct {
+            const char *tmpl;
+            const char *expected;
+            const char *label;
+        } cases[] = {
+            { "{{ big.find(pat) }}",               "-1",    "512K find near-match"    },
+            { "{{ pat in big }}",                  "False", "512K in near-match"      },
+            { "{{ big.replace(pat, 'z') | length }}", "524288", "512K replace near-match" },
+            { "{{ big.split(pat) | length }}",     "1",     "512K split near-match"   },
+            { "{{ big.rsplit(rpat) | length }}",   "1",     "512K rsplit near-match"  },
+        };
+
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            double t0 = monotonic_ms();
+            TriPiJinjaStatus rc = tripi_jinja_compile_and_render(
+                cases[c].tmpl, strlen(cases[c].tmpl), &ctx, NULL, &res, &err);
+            double elapsed_ms = monotonic_ms() - t0;
+            CHECK(rc == TRIPI_JINJA_OK, "%s failed: %s (%s)",
+                  cases[c].label, tripi_jinja_status_name(rc), err.message);
+            CHECK_EQ_STR(res.output, res.output_len, cases[c].expected,
+                         strlen(cases[c].expected), cases[c].label);
+            CHECK(elapsed_ms < 500.0, "%s too slow (%.1f ms, expected linear time)",
+                  cases[c].label, elapsed_ms);
+            CHECK(res.stats.ops_used >= 5000u,
+                  "%s must charge ops proportional to 512 KiB scan, got %llu",
+                  cases[c].label, (unsigned long long)res.stats.ops_used);
+            tripi_jinja_render_result_free(&res);
+
+            /* Tight max_ops MUST reject 512 KiB scan with BUDGET_EXCEEDED */
+            tripi_jinja_limits_default(&lim);
+            lim.max_ops = 1000u;
+            rc = tripi_jinja_compile_and_render(
+                cases[c].tmpl, strlen(cases[c].tmpl), &ctx, &lim, &res, &err);
+            CHECK(rc == TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                  "%s under max_ops=1000 must hit BUDGET_EXCEEDED, got %s",
+                  cases[c].label, tripi_jinja_status_name(rc));
+        }
+
+        /* Repeated 512 KiB scans in a loop MUST hit default max_ops (200,000) */
+        const char *loop_dos = "{% for i in range(40) %}{{ big.find(pat) }}{% endfor %}";
+        TriPiJinjaStatus lrc = tripi_jinja_compile_and_render(
+            loop_dos, strlen(loop_dos), &ctx, NULL, &res, &err);
+        CHECK(lrc == TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+              "loop of 40x 512 KiB find must hit default max_ops, got %s",
+              tripi_jinja_status_name(lrc));
+
+        free(big);
+        free(pat);
+        free(rpat);
+    }
+
+    /* 11b. Reverse Two-Way (`rsplit`) brute-force equivalence across periodic,
+     * non-periodic, overlapping, and 200 pseudo-random strings */
+    {
+        render_simple_expect("{{ 'aaa'.rsplit('aa', 1) | join('|') }}", NULL, "a|", "rsplit overlap");
+        render_simple_expect("{{ 'abababab'.rsplit('aba') | join('|') }}", NULL, "|b|b", "rsplit periodic");
+        render_simple_expect("{{ 'aaabaaabaa'.rsplit('aaabaa') | join('|') }}", NULL, "aaab|", "rsplit aaabaa");
+        render_simple_expect("{{ 'xbaabaa'.rsplit('abaa', 1) | join('|') }}", NULL, "xba|", "rsplit xbaabaa");
+        render_simple_expect("{{ 'abaabaaabaa'.rsplit('aabaa', 1) | join('|') }}", NULL, "abaaba|", "rsplit aabaa");
+        render_simple_expect("{{ ',,'.rsplit(',') | join('|') }}", NULL, "||", "rsplit empty parts");
+        render_simple_expect("{{ 'ab'.rsplit('ab') | join('|') }}", NULL, "|", "rsplit full match");
+
+        uint64_t rng = 0x123456789ABCDEF0ULL;
+        const char *tmpl_rs = "{{ hay.rsplit(sep, 1) | join(':') }}";
+        TriPiJinjaTemplate *t_rs = NULL;
+        CHECK(tripi_jinja_compile(tmpl_rs, strlen(tmpl_rs), NULL, &t_rs, &err) == TRIPI_JINJA_OK,
+              "compile rsplit eq tmpl");
+        for (int trial = 0; trial < 200; trial++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            size_t hlen = 1u + (size_t)(rng % 40u);
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            size_t slen = 1u + (size_t)(rng % 10u);
+            size_t alph = (trial % 3 == 0) ? 2u : 3u; /* 'a'..'b' or 'a'..'c' for heavy periodicity */
+            char hbuf[48], sbuf[16];
+            for (size_t i = 0; i < hlen; i++) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                hbuf[i] = (char)('a' + (rng % alph));
+            }
+            hbuf[hlen] = '\0';
+            for (size_t i = 0; i < slen; i++) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                sbuf[i] = (char)('a' + (rng % alph));
+            }
+            sbuf[slen] = '\0';
+
+            /* Reference naive last-occurrence search */
+            char exp_buf[96];
+            size_t exp_len = 0;
+            bool found = false;
+            size_t found_pos = 0;
+            if (slen <= hlen) {
+                for (size_t pos = hlen - slen + 1u; pos > 0u; pos--) {
+                    if (memcmp(hbuf + (pos - 1u), sbuf, slen) == 0) {
+                        found = true;
+                        found_pos = pos - 1u;
+                        break;
+                    }
+                }
+            }
+            if (found) {
+                memcpy(exp_buf, hbuf, found_pos);
+                exp_buf[found_pos] = ':';
+                size_t tail_l = hlen - (found_pos + slen);
+                memcpy(exp_buf + found_pos + 1u, hbuf + found_pos + slen, tail_l);
+                exp_len = found_pos + 1u + tail_l;
+                exp_buf[exp_len] = '\0';
+            } else {
+                memcpy(exp_buf, hbuf, hlen);
+                exp_len = hlen;
+                exp_buf[exp_len] = '\0';
+            }
+
+            TriPiJson jh = { .type = TRIPI_JSON_STRING, .v.str = { hbuf, hlen } };
+            TriPiJson js = { .type = TRIPI_JSON_STRING, .v.str = { sbuf, slen } };
+            char *ks[2] = { (char *)"hay", (char *)"sep" };
+            TriPiJson *vs[2] = { &jh, &js };
+            TriPiJson jex = { .type = TRIPI_JSON_OBJECT, .v.obj = { ks, vs, 2u, 2u } };
+            TriPiJinjaContext ctx;
+            tripi_jinja_context_init(&ctx);
+            ctx.extra_vars_json = &jex;
+            CHECK(tripi_jinja_render(t_rs, &ctx, NULL, &res, &err) == TRIPI_JINJA_OK,
+                  "rsplit trial %d failed", trial);
+            const char *exp_p = exp_buf;
+            CHECK_EQ_STR(res.output, res.output_len, exp_p, exp_len, "rsplit brute-force eq");
+            tripi_jinja_render_result_free(&res);
+        }
+        tripi_jinja_template_free(t_rs);
+    }
+
+    /* 11c. 10,000-key JSON object: SipHash dict indexing eliminates O(K^2) in
+     * jval_from_json / jval_dict_set / jval_equals AND meters jval_from_json via exec_tick() */
+    {
+        const size_t K = 10000u;
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 256u * 1024u);
+        tripi_jb_puts(&jb, "{\"big\":{");
+        for (size_t i = 0; i < K; i++) {
+            char kv[32];
+            int n = snprintf(kv, sizeof(kv), "%s\"k%05zu\":%zu", i ? "," : "", i, i);
+            tripi_jb_raw(&jb, kv, (size_t)n);
+        }
+        tripi_jb_puts(&jb, "},\"big2\":{");
+        for (size_t i = K; i > 0; i--) {
+            size_t idx = i - 1u;
+            char kv[32];
+            int n = snprintf(kv, sizeof(kv), "%s\"k%05zu\":%zu", (i < K) ? "," : "", idx, idx);
+            tripi_jb_raw(&jb, kv, (size_t)n);
+        }
+        tripi_jb_puts(&jb, "}}");
+
+        TriPiJson *jobj = tripi_json_parse(jb.buf, jb.len);
+        tripi_jb_free(&jb);
+        CHECK(jobj != NULL, "parse 10K-key JSON");
+
+        TriPiJinjaContext ctx;
+        tripi_jinja_context_init(&ctx);
+        ctx.extra_vars_json = jobj;
+
+        const char *t_10k = "{{ big['k00000'] }},{{ big['k05000'] }},{{ big['k09999'] }},{{ big == big2 }},{{ big | length }}";
+        double t0 = monotonic_ms();
+        TriPiJinjaStatus rc = tripi_jinja_compile_and_render(
+            t_10k, strlen(t_10k), &ctx, NULL, &res, &err);
+        double elapsed_ms = monotonic_ms() - t0;
+        CHECK(rc == TRIPI_JINJA_OK, "10K-key render failed: %s (%s)",
+              tripi_jinja_status_name(rc), err.message);
+        CHECK_EQ_STR(res.output, res.output_len, "0,5000,9999,True,10000", 22u, "10K-key dict ops");
+        CHECK(elapsed_ms < 500.0, "10K-key jval_from_json + equals too slow (%.1f ms)", elapsed_ms);
+        CHECK(res.stats.ops_used >= 20000u,
+              "jval_from_json must meter 20K nodes via exec_tick, got %llu",
+              (unsigned long long)res.stats.ops_used);
+        tripi_jinja_render_result_free(&res);
+
+        /* Tight max_ops MUST reject 10K-key JSON materialization */
+        tripi_jinja_limits_default(&lim);
+        lim.max_ops = 5000u;
+        rc = tripi_jinja_compile_and_render(t_10k, strlen(t_10k), &ctx, &lim, &res, &err);
+        CHECK(rc == TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+              "10K-key JSON under max_ops=5000 must fail BUDGET_EXCEEDED, got %s",
+              tripi_jinja_status_name(rc));
+
+        tripi_json_free(jobj);
+
+        /* Verify overwrite & insertion-order preservation past hash threshold (> 8 keys) */
+        const char *ns_order =
+            "{% set ns = namespace(k0=0,k1=1,k2=2,k3=3,k4=4,k5=5,k6=6,k7=7,k8=8,k9=9,k10=10) %}"
+            "{% set ns.k2 = 200 %}{% set ns.k10 = 1000 %}"
+            "{{ ns.keys() | join(',') }}|{{ ns.k2 }}|{{ ns.k10 }}";
+        render_simple_expect(ns_order, NULL,
+                             "k0,k1,k2,k3,k4,k5,k6,k7,k8,k9,k10|200|1000",
+                             "hash-indexed dict preserves insertion order on update");
+    }
+
+    /* 11d. Compile-time lexer JPool live accounting & lim.max_string_bytes enforcement */
+    {
+        TriPiJinjaTemplate *t = NULL;
+        /* Tiny compile mem budget rejected live in lex_template_chunks */
+        tripi_jinja_limits_default(&lim);
+        lim.max_compile_mem_bytes = 2048u;
+        char many_tags[4096];
+        size_t pos = 0;
+        for (int i = 0; i < 200 && pos + 16 < sizeof(many_tags); i++) {
+            pos += (size_t)snprintf(many_tags + pos, sizeof(many_tags) - pos, "{{ %d }}", i);
+        }
+        TriPiJinjaStatus rc = tripi_jinja_compile(many_tags, pos, &lim, &t, &err);
+        CHECK(rc == TRIPI_JINJA_ERR_BUDGET_EXCEEDED && t == NULL,
+              "lex_template_chunks must enforce max_compile_mem_bytes live, got %s",
+              tripi_jinja_status_name(rc));
+
+        /* Tiny compile mem budget rejected live in lex_expr_tokens */
+        char many_toks[2048];
+        pos = (size_t)snprintf(many_toks, sizeof(many_toks), "{{ 1");
+        for (int i = 0; i < 200 && pos + 8 < sizeof(many_toks); i++) {
+            pos += (size_t)snprintf(many_toks + pos, sizeof(many_toks) - pos, "+1");
+        }
+        pos += (size_t)snprintf(many_toks + pos, sizeof(many_toks) - pos, " }}");
+        rc = tripi_jinja_compile(many_toks, pos, &lim, &t, &err);
+        CHECK(rc == TRIPI_JINJA_ERR_BUDGET_EXCEEDED && t == NULL,
+              "lex_expr_tokens must enforce max_compile_mem_bytes live, got %s",
+              tripi_jinja_status_name(rc));
+
+        /* Custom lim.max_string_bytes honored in lex_expr_tokens */
+        tripi_jinja_limits_default(&lim);
+        lim.max_string_bytes = 32u;
+        const char *long_lit  = "{{ '0123456789012345678901234567890123456789' }}";
+        const char *short_lit = "{{ '01234567890123456789' }}";
+        rc = tripi_jinja_compile(long_lit, strlen(long_lit), &lim, &t, &err);
+        CHECK(rc == TRIPI_JINJA_ERR_BUDGET_EXCEEDED && t == NULL,
+              "lex_expr_tokens must honor lim.max_string_bytes=32, got %s",
+              tripi_jinja_status_name(rc));
+        rc = tripi_jinja_compile(short_lit, strlen(short_lit), &lim, &t, &err);
+        CHECK(rc == TRIPI_JINJA_OK && t != NULL,
+              "20-byte literal must compile under max_string_bytes=32, got %s",
+              tripi_jinja_status_name(rc));
+        tripi_jinja_template_free(t);
+    }
+
+    /* 11e. sha_json_canonical key-order invariance & nesting depth > 64 rejection */
+    {
+        const char *s1 = "{\"z\":1,\"a\":{\"d\":4,\"b\":2,\"c\":[{\"y\":1,\"x\":2},{\"k2\":\"v2\",\"k1\":\"v1\"}]},\"m\":true}";
+        const char *s2 = "{\"m\":true,\"a\":{\"c\":[{\"x\":2,\"y\":1},{\"k1\":\"v1\",\"k2\":\"v2\"}],\"b\":2,\"d\":4},\"z\":1}";
+        const char *s3 = "{\"m\":true,\"a\":{\"c\":[{\"x\":2,\"y\":9},{\"k1\":\"v1\",\"k2\":\"v2\"}],\"b\":2,\"d\":4},\"z\":1}";
+        TriPiJson *j1 = tripi_json_parse(s1, strlen(s1));
+        TriPiJson *j2 = tripi_json_parse(s2, strlen(s2));
+        TriPiJson *j3 = tripi_json_parse(s3, strlen(s3));
+        CHECK(j1 && j2 && j3, "parse canonical digest test JSONs");
+
+        const char *src = "{{ x }}";
+        TriPiJinjaDigestOptions o1, o2, o3;
+        tripi_jinja_digest_options_init(&o1); o1.extra_vars_json = j1; o1.tools_json = j1;
+        tripi_jinja_digest_options_init(&o2); o2.extra_vars_json = j2; o2.tools_json = j2;
+        tripi_jinja_digest_options_init(&o3); o3.extra_vars_json = j3; o3.tools_json = j3;
+
+        char h1[TRIPI_JINJA_DIGEST_HEX], h2[TRIPI_JINJA_DIGEST_HEX], h3[TRIPI_JINJA_DIGEST_HEX];
+        CHECK(tripi_jinja_compute_digest(src, strlen(src), &o1, h1, NULL, 0) == TRIPI_JINJA_OK, "h1");
+        CHECK(tripi_jinja_compute_digest(src, strlen(src), &o2, h2, NULL, 0) == TRIPI_JINJA_OK, "h2");
+        CHECK(tripi_jinja_compute_digest(src, strlen(src), &o3, h3, NULL, 0) == TRIPI_JINJA_OK, "h3");
+        CHECK(strcmp(h1, h2) == 0, "canonical digest must be key-order invariant");
+        CHECK(strcmp(h1, h3) != 0, "canonical digest must detect nested value change");
+        tripi_json_free(j1);
+        tripi_json_free(j2);
+        tripi_json_free(j3);
+
+        /* Depth 64 succeeds; depth 65 fails with TRIPI_JINJA_ERR_DEPTH_EXCEEDED */
+        TriPiJson nodes[67];
+        TriPiJson *ptrs[66];
+        memset(nodes, 0, sizeof(nodes));
+        for (int d = 0; d < 66; d++) {
+            ptrs[d] = &nodes[d + 1];
+            nodes[d].type = TRIPI_JSON_ARRAY;
+            nodes[d].v.arr.items = &ptrs[d];
+            nodes[d].v.arr.len   = 1u;
+            nodes[d].v.arr.cap   = 1u;
+        }
+        nodes[66].type = TRIPI_JSON_NULL;
+
+        TriPiJinjaDigestOptions od;
+        tripi_jinja_digest_options_init(&od);
+        /* Root at nodes[2] -> leaf at depth 64 (valid) */
+        od.extra_vars_json = &nodes[2];
+        char hd[TRIPI_JINJA_DIGEST_HEX];
+        CHECK(tripi_jinja_compute_digest(src, strlen(src), &od, hd, NULL, 0) == TRIPI_JINJA_OK,
+              "depth 64 JSON must succeed in compute_digest");
+
+        /* Root at nodes[1] -> leaf at depth 65 (> 64 -> DEPTH_EXCEEDED!) */
+        od.extra_vars_json = &nodes[1];
+        TriPiJinjaStatus drc = tripi_jinja_compute_digest(src, strlen(src), &od, hd, NULL, 0);
+        CHECK(drc == TRIPI_JINJA_ERR_DEPTH_EXCEEDED && hd[0] == '\0',
+              "depth 65 JSON must fail DEPTH_EXCEEDED (never collide to '0'), got %s",
+              tripi_jinja_status_name(drc));
+
+        /* Also test depth > 64 inside tools_json */
+        tripi_jinja_digest_options_init(&od);
+        od.tools_json = &nodes[0];
+        drc = tripi_jinja_compute_digest(src, strlen(src), &od, hd, NULL, 0);
+        CHECK(drc == TRIPI_JINJA_ERR_DEPTH_EXCEEDED && hd[0] == '\0',
+              "depth 66 tools_json must fail DEPTH_EXCEEDED, got %s",
+              tripi_jinja_status_name(drc));
+    }
+
+    g_pass++;
+}
+
 int main(int argc, char **argv) {
     const char *fixture_dir = (argc > 1 && argv[1][0]) ? argv[1] : "tests/host/fixtures/jinja";
 
@@ -864,6 +1208,7 @@ int main(int argc, char **argv) {
     test_malformed_and_unsupported();
     test_resource_and_budget_limits();
     test_cache_digest_sensitivity();
+    test_phase2b_hardening();
 
     printf("[test_jinja_unit] %d suites passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

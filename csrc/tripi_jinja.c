@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_jinja.h"
+#include "tripi_siphash.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -344,7 +345,10 @@ typedef struct JPoolBlock {
     struct JPoolBlock *prev;
     struct JPoolBlock *next;
     size_t             bytes;
+    uint64_t           _align_pad;
 } JPoolBlock;
+
+_Static_assert((sizeof(JPoolBlock) % sizeof(double)) == 0, "JPoolBlock alignment");
 
 typedef struct {
     JPoolSlab  *slabs;
@@ -425,6 +429,89 @@ static char *jpool_strndup(JPool *p, const char *s, size_t n) {
     if (n > 0 && s) memcpy(out, s, n);
     out[n] = '\0';
     return out;
+}
+
+/* Tracked growable typed vector backed by JPoolBlock (enforces max_bytes live). */
+static void *jpool_vec_grow(JPool *p, JPoolBlock **hdr_io, size_t elem_sz,
+                            size_t cur_cap, size_t min_cap, size_t init_cap,
+                            size_t *out_cap) {
+    if (!p || !hdr_io || elem_sz == 0u) return NULL;
+    if (min_cap <= cur_cap && *hdr_io) {
+        *out_cap = cur_cap;
+        return (void *)(*hdr_io + 1);
+    }
+    size_t ncap = cur_cap ? cur_cap : (init_cap ? init_cap : 16u);
+    while (ncap < min_cap) {
+        if (ncap > SIZE_MAX / 2u) {
+            ncap = min_cap;
+            break;
+        }
+        ncap *= 2u;
+    }
+    if (ncap > (SIZE_MAX - sizeof(JPoolBlock)) / elem_sz) {
+        p->budget_hit = true;
+        return NULL;
+    }
+    size_t nbytes = ncap * elem_sz;
+    size_t old_bytes = *hdr_io ? (*hdr_io)->bytes : 0u;
+    size_t delta = (nbytes > old_bytes) ? (nbytes - old_bytes) : 0u;
+    if (delta > p->max_bytes || p->used_bytes > p->max_bytes - delta) {
+        p->budget_hit = true;
+        return NULL;
+    }
+
+    JPoolBlock *old  = *hdr_io;
+    JPoolBlock *prev = old ? old->prev : NULL;
+    JPoolBlock *next = old ? old->next : NULL;
+    JPoolBlock *nb   = (JPoolBlock *)realloc(old, sizeof(JPoolBlock) + nbytes);
+    if (!nb) {
+        p->oom_hit = true;
+        return NULL;
+    }
+    if (old) {
+        if (prev) prev->next = nb;
+        else      p->blocks = nb;
+        if (next) next->prev = nb;
+    } else {
+        nb->prev = NULL;
+        nb->next = p->blocks;
+        if (p->blocks) p->blocks->prev = nb;
+        p->blocks = nb;
+    }
+    nb->bytes = nbytes;
+    p->used_bytes += delta;
+    *hdr_io  = nb;
+    *out_cap = ncap;
+    return (void *)(nb + 1);
+}
+
+static void *jpool_vec_shrink(JPool *p, JPoolBlock **hdr_io, size_t exact_bytes) {
+    if (!p || !hdr_io || !*hdr_io) return NULL;
+    JPoolBlock *old = *hdr_io;
+    if (exact_bytes == 0u) {
+        if (old->prev) old->prev->next = old->next;
+        else           p->blocks = old->next;
+        if (old->next) old->next->prev = old->prev;
+        if (p->used_bytes >= old->bytes) p->used_bytes -= old->bytes;
+        free(old);
+        *hdr_io = NULL;
+        return NULL;
+    }
+    if (exact_bytes >= old->bytes) return (void *)(old + 1);
+    JPoolBlock *prev = old->prev;
+    JPoolBlock *next = old->next;
+    size_t old_bytes = old->bytes;
+    JPoolBlock *nb = (JPoolBlock *)realloc(old, sizeof(JPoolBlock) + exact_bytes);
+    if (!nb) return (void *)(old + 1); /* shrink failure is non-fatal */
+    if (prev) prev->next = nb;
+    else      p->blocks = nb;
+    if (next) next->prev = nb;
+    nb->bytes = exact_bytes;
+    if (p->used_bytes >= old_bytes - exact_bytes) {
+        p->used_bytes -= (old_bytes - exact_bytes);
+    }
+    *hdr_io = nb;
+    return (void *)(nb + 1);
 }
 
 /* Tracked growable buffer backed by JPoolBlock (realloc-safe & leak-proof). */
@@ -1048,10 +1135,14 @@ static TriPiJinjaStatus lex_template_chunks(
     size_t *out_n,
     TriPiJinjaError *err
 ) {
-    size_t cap = 64u;
+    JPoolBlock *hdr = NULL;
+    size_t cap = 0u;
     size_t n = 0;
-    Chunk *arr = (Chunk *)malloc(cap * sizeof(Chunk));
-    if (!arr) return jerr_set(err, TRIPI_JINJA_ERR_OOM, 0, 1, 1, "OOM allocating chunk array");
+    Chunk *arr = (Chunk *)jpool_vec_grow(pool, &hdr, sizeof(Chunk), 0u, 16u, 16u, &cap);
+    if (!arr) {
+        return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                        0, 1, 1, "compile memory budget exceeded allocating chunk array");
+    }
 
     size_t pos = 0;
     uint32_t line = 1, col = 1;
@@ -1072,10 +1163,12 @@ static TriPiJinjaStatus lex_template_chunks(
         /* Flush preceding text chunk if non-empty */
         if (pos > text_start) {
             if (n == cap) {
-                size_t ncap = cap * 2u;
-                Chunk *na = (Chunk *)realloc(arr, ncap * sizeof(Chunk));
-                if (!na) { free(arr); return jerr_set(err, TRIPI_JINJA_ERR_OOM, pos, line, col, "OOM growing chunks"); }
-                arr = na; cap = ncap;
+                Chunk *na = (Chunk *)jpool_vec_grow(pool, &hdr, sizeof(Chunk), cap, n + 1u, 16u, &cap);
+                if (!na) {
+                    return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                                    pos, line, col, "compile memory budget exceeded growing chunks");
+                }
+                arr = na;
             }
             arr[n++] = (Chunk){
                 .kind = CHUNK_TEXT,
@@ -1118,7 +1211,6 @@ static TriPiJinjaStatus lex_template_chunks(
         }
 
         if (!found) {
-            free(arr);
             return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tag_off, tag_line, tag_col,
                             "unterminated %s tag",
                             is_comm ? "comment" : (is_expr ? "expression '{{'" : "statement '{%'"));
@@ -1132,10 +1224,12 @@ static TriPiJinjaStatus lex_template_chunks(
         }
 
         if (n == cap) {
-            size_t ncap = cap * 2u;
-            Chunk *na = (Chunk *)realloc(arr, ncap * sizeof(Chunk));
-            if (!na) { free(arr); return jerr_set(err, TRIPI_JINJA_ERR_OOM, tag_off, tag_line, tag_col, "OOM growing chunks"); }
-            arr = na; cap = ncap;
+            Chunk *na = (Chunk *)jpool_vec_grow(pool, &hdr, sizeof(Chunk), cap, n + 1u, 16u, &cap);
+            if (!na) {
+                return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                                tag_off, tag_line, tag_col, "compile memory budget exceeded growing chunks");
+            }
+            arr = na;
         }
         arr[n++] = (Chunk){
             .kind        = is_comm ? CHUNK_COMMENT : (is_expr ? CHUNK_EXPR : CHUNK_STMT),
@@ -1159,10 +1253,12 @@ static TriPiJinjaStatus lex_template_chunks(
 
     if (pos > text_start) {
         if (n == cap) {
-            size_t ncap = cap * 2u;
-            Chunk *na = (Chunk *)realloc(arr, ncap * sizeof(Chunk));
-            if (!na) { free(arr); return jerr_set(err, TRIPI_JINJA_ERR_OOM, text_start, text_line, text_col, "OOM growing chunks"); }
-            arr = na; cap = ncap;
+            Chunk *na = (Chunk *)jpool_vec_grow(pool, &hdr, sizeof(Chunk), cap, n + 1u, 16u, &cap);
+            if (!na) {
+                return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                                text_start, text_line, text_col, "compile memory budget exceeded growing chunks");
+            }
+            arr = na;
         }
         arr[n++] = (Chunk){
             .kind   = CHUNK_TEXT,
@@ -1236,22 +1332,8 @@ static TriPiJinjaStatus lex_template_chunks(
         }
     }
 
-    /* Copy chunk list into compile pool and free temporary heap buffer */
-    Chunk *out = NULL;
-    if (n > 0) {
-        if (n > SIZE_MAX / sizeof(Chunk)) {
-            free(arr);
-            return jerr_set(err, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 1, 1, "chunk array overflow");
-        }
-        out = (Chunk *)jpool_alloc(pool, n * sizeof(Chunk));
-        if (!out) {
-            free(arr);
-            return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
-                            0, 1, 1, "compile memory budget exceeded while lexing template");
-        }
-        memcpy(out, arr, n * sizeof(Chunk));
-    }
-    free(arr);
+    /* Shrink pool-backed chunk array to exact used size (already owned by pool) */
+    Chunk *out = (Chunk *)jpool_vec_shrink(pool, &hdr, n * sizeof(Chunk));
     *out_chunks = out;
     *out_n = n;
     return TRIPI_JINJA_OK;
@@ -1326,6 +1408,7 @@ static int parse_hex_n(const char *s, size_t n, uint32_t *out) {
 
 static TriPiJinjaStatus lex_expr_tokens(
     JPool *pool,
+    size_t max_string_bytes,
     const char *s,
     size_t len,
     size_t base_offset,
@@ -1335,10 +1418,14 @@ static TriPiJinjaStatus lex_expr_tokens(
     TriPiJinjaError *err
 ) {
     memset(out, 0, sizeof(*out));
-    size_t cap = 32u;
+    JPoolBlock *hdr = NULL;
+    size_t cap = 0u;
     size_t n = 0;
-    Token *arr = (Token *)malloc(cap * sizeof(Token));
-    if (!arr) return jerr_set(err, TRIPI_JINJA_ERR_OOM, base_offset, base_line, base_col, "OOM allocating tokens");
+    Token *arr = (Token *)jpool_vec_grow(pool, &hdr, sizeof(Token), 0u, 8u, 8u, &cap);
+    if (!arr) {
+        return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                        base_offset, base_line, base_col, "compile memory budget exceeded allocating tokens");
+    }
 
     size_t i = 0;
     uint32_t line = base_line, col = base_col;
@@ -1351,10 +1438,12 @@ static TriPiJinjaStatus lex_expr_tokens(
         }
 
         if (n + 1u >= cap) {
-            size_t ncap = cap * 2u;
-            Token *na = (Token *)realloc(arr, ncap * sizeof(Token));
-            if (!na) { free(arr); return jerr_set(err, TRIPI_JINJA_ERR_OOM, base_offset + i, line, col, "OOM growing tokens"); }
-            arr = na; cap = ncap;
+            Token *na = (Token *)jpool_vec_grow(pool, &hdr, sizeof(Token), cap, n + 2u, 8u, &cap);
+            if (!na) {
+                return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
+                                base_offset + i, line, col, "compile memory budget exceeded growing tokens");
+            }
+            arr = na;
         }
 
         size_t tok_off = base_offset + i;
@@ -1366,7 +1455,7 @@ static TriPiJinjaStatus lex_expr_tokens(
             char q = c;
             i++; col++;
             JBuf sb;
-            jbuf_init(&sb, pool, TRIPI_JINJA_DEFAULT_MAX_STRING_BYTES);
+            jbuf_init(&sb, pool, max_string_bytes);
             bool closed = false;
             while (i < len) {
                 char ch = s[i++];
@@ -1377,7 +1466,6 @@ static TriPiJinjaStatus lex_expr_tokens(
                 }
                 if (ch == '\\') {
                     if (i >= len) {
-                        free(arr);
                         return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                         "unterminated escape in string literal");
                     }
@@ -1400,7 +1488,6 @@ static TriPiJinjaStatus lex_expr_tokens(
                         case 'x': {
                             uint32_t v = 0;
                             if (i + 2u > len || parse_hex_n(s + i, 2u, &v) != 0) {
-                                free(arr);
                                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, base_offset + i, line, col,
                                                 "invalid \\xHH escape in string literal");
                             }
@@ -1413,13 +1500,11 @@ static TriPiJinjaStatus lex_expr_tokens(
                         case 'u': {
                             uint32_t v = 0;
                             if (i + 4u > len || parse_hex_n(s + i, 4u, &v) != 0) {
-                                free(arr);
                                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, base_offset + i, line, col,
                                                 "invalid \\uHHHH escape in string literal");
                             }
                             i += 4u; col += 4u;
                             if (v >= 0xD800u && v <= 0xDFFFu) {
-                                free(arr);
                                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, base_offset + i, line, col,
                                                 "lone surrogate in \\uHHHH escape");
                             }
@@ -1432,7 +1517,6 @@ static TriPiJinjaStatus lex_expr_tokens(
                             uint32_t v = 0;
                             if (i + 8u > len || parse_hex_n(s + i, 8u, &v) != 0 ||
                                 v > 0x10FFFFu || (v >= 0xD800u && v <= 0xDFFFu)) {
-                                free(arr);
                                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, base_offset + i, line, col,
                                                 "invalid \\UHHHHHHHH escape in string literal");
                             }
@@ -1447,26 +1531,22 @@ static TriPiJinjaStatus lex_expr_tokens(
                             break;
                     }
                     if (!ok) {
-                        free(arr);
                         return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
-                                        tok_off, tok_line, tok_col, "compile memory budget exceeded in string literal");
+                                        tok_off, tok_line, tok_col, "string literal exceeds budget");
                     }
                 } else {
                     if (!jbuf_putc(&sb, ch)) {
-                        free(arr);
                         return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
-                                        tok_off, tok_line, tok_col, "compile memory budget exceeded in string literal");
+                                        tok_off, tok_line, tok_col, "string literal exceeds budget");
                     }
                 }
             }
             if (!closed) {
-                free(arr);
                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                 "unterminated string literal");
             }
             char *copy = jpool_strndup(pool, sb.buf ? sb.buf : "", sb.len);
             if (!copy) {
-                free(arr);
                 return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
                                 tok_off, tok_line, tok_col, "compile memory budget exceeded");
             }
@@ -1490,7 +1570,6 @@ static TriPiJinjaStatus lex_expr_tokens(
                 i++; col++;
                 if (i < len && (s[i] == '+' || s[i] == '-')) { i++; col++; }
                 if (i >= len || !isdigit((unsigned char)s[i])) {
-                    free(arr);
                     return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                     "malformed float exponent");
                 }
@@ -1499,7 +1578,6 @@ static TriPiJinjaStatus lex_expr_tokens(
             size_t nlen = i - start;
             char tmp[128];
             if (nlen >= sizeof(tmp)) {
-                free(arr);
                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                 "numeric literal too long");
             }
@@ -1510,7 +1588,6 @@ static TriPiJinjaStatus lex_expr_tokens(
                 errno = 0;
                 double dv = strtod(tmp, &ep);
                 if (ep != tmp + nlen || !isfinite(dv)) {
-                    free(arr);
                     return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                     "invalid float literal '%s'", tmp);
                 }
@@ -1521,7 +1598,6 @@ static TriPiJinjaStatus lex_expr_tokens(
                 for (size_t k = 0; k < nlen; k++) {
                     uint64_t d = (uint64_t)(tmp[k] - '0');
                     if (uv > ((uint64_t)INT64_MAX - d) / 10ULL) {
-                        free(arr);
                         return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                         "integer literal overflows int64");
                     }
@@ -1540,7 +1616,6 @@ static TriPiJinjaStatus lex_expr_tokens(
             size_t idlen = i - start;
             char *id = jpool_strndup(pool, s + start, idlen);
             if (!id) {
-                free(arr);
                 return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
                                 tok_off, tok_line, tok_col, "compile memory budget exceeded");
             }
@@ -1559,7 +1634,6 @@ static TriPiJinjaStatus lex_expr_tokens(
             else if (c == '>' && c2 == '=') tk = TOK_GE;
             else if (c == '/' && c2 == '/') tk = TOK_FLOORDIV;
             else if (c == '*' && c2 == '*') {
-                free(arr);
                 return jerr_set(err, TRIPI_JINJA_ERR_UNSUPPORTED_SYNTAX, tok_off, tok_line, tok_col,
                                 "unsupported operator '**'");
             }
@@ -1593,7 +1667,6 @@ static TriPiJinjaStatus lex_expr_tokens(
             case '%': tk = TOK_MOD;    break;
             case '~': tk = TOK_TILDE;  break;
             default:
-                free(arr);
                 return jerr_set(err, TRIPI_JINJA_ERR_SYNTAX, tok_off, tok_line, tok_col,
                                 "unexpected character '%c' (0x%02x)",
                                 isprint((unsigned char)c) ? c : '?', (unsigned char)c);
@@ -1604,14 +1677,7 @@ static TriPiJinjaStatus lex_expr_tokens(
 
     arr[n++] = (Token){ .kind = TOK_EOF, .offset = base_offset + len, .line = line, .col = col };
 
-    Token *ptoks = (Token *)jpool_alloc(pool, n * sizeof(Token));
-    if (!ptoks) {
-        free(arr);
-        return jerr_set(err, pool->oom_hit ? TRIPI_JINJA_ERR_OOM : TRIPI_JINJA_ERR_BUDGET_EXCEEDED,
-                        base_offset, base_line, base_col, "compile memory budget exceeded");
-    }
-    memcpy(ptoks, arr, n * sizeof(Token));
-    free(arr);
+    Token *ptoks = (Token *)jpool_vec_shrink(pool, &hdr, n * sizeof(Token));
     out->tokens = ptoks;
     out->len    = n;
     out->pos    = 0;
@@ -2474,7 +2540,8 @@ static StmtList parse_block(Parser *p, const char *const *stop_tags, const char 
         if (ch->kind == CHUNK_EXPR) {
             p->chunk_pos++;
             TokStream ts;
-            TriPiJinjaStatus lrc = lex_expr_tokens(&p->tmpl->pool, ch->data, ch->len,
+            TriPiJinjaStatus lrc = lex_expr_tokens(&p->tmpl->pool, p->limits.max_string_bytes,
+                                                   ch->data, ch->len,
                                                    ch->offset, ch->line, ch->col, &ts, p->err);
             if (lrc != TRIPI_JINJA_OK) { p->failed = true; p->fail_code = lrc; break; }
             if (ts_peek(&ts)->kind == TOK_EOF) {
@@ -2504,7 +2571,8 @@ static StmtList parse_block(Parser *p, const char *const *stop_tags, const char 
 
         /* CHUNK_STMT */
         TokStream ts;
-        TriPiJinjaStatus lrc = lex_expr_tokens(&p->tmpl->pool, ch->data, ch->len,
+        TriPiJinjaStatus lrc = lex_expr_tokens(&p->tmpl->pool, p->limits.max_string_bytes,
+                                               ch->data, ch->len,
                                                ch->offset, ch->line, ch->col, &ts, p->err);
         if (lrc != TRIPI_JINJA_OK) { p->failed = true; p->fail_code = lrc; break; }
         const Token *kw = ts_peek(&ts);
@@ -3291,6 +3359,10 @@ struct JVal {
             JDictEntry *entries;
             size_t      len;
             size_t      cap;
+            uint32_t   *slots;    /* 1-based entry index hash table (NULL for small <=8 dicts) */
+            size_t      slot_cap; /* power of 2 */
+            uint64_t    k0;       /* per-Exec SipHash-2-4 key */
+            uint64_t    k1;
         } dict; /* used by JVAL_DICT and JVAL_NAMESPACE */
         JLoopObj loop;
     } u;
@@ -3328,6 +3400,8 @@ typedef struct {
     uint32_t                  max_depth_seen;
     uint32_t                  strftime_calls;
     uint32_t                  mm_parts_seen;
+    uint64_t                  sip_k0;
+    uint64_t                  sip_k1;
 
     uint64_t                  active_macros_lo; /* recursion guard for macro_id < 64 */
     bool                     *active_macros_ext;/* fallback if max_macros > 64 */
@@ -3365,6 +3439,26 @@ static bool exec_tick(Exec *ex, size_t off, uint32_t line, uint32_t col) {
         return false;
     }
     return true;
+}
+
+#define JINJA_SCAN_BYTES_PER_OP 64u
+
+static bool exec_charge_ops(Exec *ex, uint64_t cost, size_t off, uint32_t line, uint32_t col) {
+    if (ex->failed) return false;
+    if (cost == 0u) cost = 1u;
+    if (cost > ex->limits.max_ops || ex->ops > ex->limits.max_ops - cost) {
+        ex->ops = ex->limits.max_ops + 1u;
+        exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, off, line, col,
+                  "evaluation operations budget (%llu) exceeded", (unsigned long long)ex->limits.max_ops);
+        return false;
+    }
+    ex->ops += cost;
+    return true;
+}
+
+static bool exec_charge_bytes(Exec *ex, size_t nbytes, size_t off, uint32_t line, uint32_t col) {
+    uint64_t cost = (uint64_t)(nbytes / JINJA_SCAN_BYTES_PER_OP) + 1u;
+    return exec_charge_ops(ex, cost, off, line, col);
 }
 
 static bool exec_enter(Exec *ex, size_t off, uint32_t line, uint32_t col) {
@@ -3472,9 +3566,47 @@ static bool jval_list_push(Exec *ex, JVal *lst, JVal *item) {
     return true;
 }
 
+#define JVAL_DICT_HASH_THRESHOLD 8u
+
+static bool jval_dict_rehash(Exec *ex, JVal *d, size_t min_entries) {
+    size_t need = min_entries > d->u.dict.len ? min_entries : d->u.dict.len;
+    if (need > (SIZE_MAX / 4u) / sizeof(uint32_t)) {
+        exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "dict hash table size overflow");
+        return false;
+    }
+    size_t ncap = 32u;
+    while (ncap < need * 2u + 1u) {
+        if (ncap > SIZE_MAX / 2u) {
+            exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "dict hash table size overflow");
+            return false;
+        }
+        ncap *= 2u;
+    }
+    if (ncap > SIZE_MAX / sizeof(uint32_t)) {
+        exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "dict hash table size overflow");
+        return false;
+    }
+    uint32_t *nslots = (uint32_t *)exec_alloc(ex, ncap * sizeof(uint32_t), 0, 0, 0);
+    if (!nslots) return false;
+
+    size_t mask = ncap - 1u;
+    for (size_t i = 0; i < d->u.dict.len; i++) {
+        const JDictEntry *e = &d->u.dict.entries[i];
+        uint64_t h = tripi_siphash24(e->key ? e->key : "", e->key_len, d->u.dict.k0, d->u.dict.k1);
+        size_t idx = (size_t)h & mask;
+        while (nslots[idx] != 0u) idx = (idx + 1u) & mask;
+        nslots[idx] = (uint32_t)(i + 1u);
+    }
+    d->u.dict.slots    = nslots;
+    d->u.dict.slot_cap = ncap;
+    return true;
+}
+
 static JVal *jval_dict_new(Exec *ex, JValKind kind, size_t init_cap) {
     JVal *v = jval_new(ex, kind);
     if (!v) return NULL;
+    v->u.dict.k0 = ex->sip_k0;
+    v->u.dict.k1 = ex->sip_k1;
     if (init_cap > 0) {
         if (init_cap > SIZE_MAX / sizeof(JDictEntry)) {
             exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "dict capacity overflow");
@@ -3483,15 +3615,33 @@ static JVal *jval_dict_new(Exec *ex, JValKind kind, size_t init_cap) {
         v->u.dict.entries = (JDictEntry *)exec_alloc(ex, init_cap * sizeof(JDictEntry), 0, 0, 0);
         if (!v->u.dict.entries) return NULL;
         v->u.dict.cap = init_cap;
+        if (init_cap > JVAL_DICT_HASH_THRESHOLD) {
+            if (!jval_dict_rehash(ex, v, init_cap)) return NULL;
+        }
     }
     return v;
 }
 
 static JVal *jval_dict_get(const JVal *d, const char *key, size_t key_len) {
     if (!d || (d->kind != JVAL_DICT && d->kind != JVAL_NAMESPACE)) return NULL;
+    if (d->u.dict.slots && d->u.dict.slot_cap > 0u) {
+        size_t mask = d->u.dict.slot_cap - 1u;
+        uint64_t h = tripi_siphash24(key ? key : "", key_len, d->u.dict.k0, d->u.dict.k1);
+        size_t idx = (size_t)h & mask;
+        for (;;) {
+            uint32_t s = d->u.dict.slots[idx];
+            if (s == 0u) return NULL;
+            const JDictEntry *e = &d->u.dict.entries[s - 1u];
+            if (e->key_len == key_len &&
+                (key_len == 0u || memcmp(e->key, key, key_len) == 0)) {
+                return e->val;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
     for (size_t i = 0; i < d->u.dict.len; i++) {
         if (d->u.dict.entries[i].key_len == key_len &&
-            memcmp(d->u.dict.entries[i].key, key, key_len) == 0) {
+            (key_len == 0u || memcmp(d->u.dict.entries[i].key, key, key_len) == 0)) {
             return d->u.dict.entries[i].val;
         }
     }
@@ -3500,12 +3650,33 @@ static JVal *jval_dict_get(const JVal *d, const char *key, size_t key_len) {
 
 static bool jval_dict_set(Exec *ex, JVal *d, const char *key, size_t key_len, JVal *val) {
     if (!d || (d->kind != JVAL_DICT && d->kind != JVAL_NAMESPACE) || !val) return false;
-    for (size_t i = 0; i < d->u.dict.len; i++) {
-        if (d->u.dict.entries[i].key_len == key_len &&
-            memcmp(d->u.dict.entries[i].key, key, key_len) == 0) {
-            d->u.dict.entries[i].val = val;
-            return true;
+    if (d->u.dict.slots && d->u.dict.slot_cap > 0u) {
+        size_t mask = d->u.dict.slot_cap - 1u;
+        uint64_t h = tripi_siphash24(key ? key : "", key_len, d->u.dict.k0, d->u.dict.k1);
+        size_t idx = (size_t)h & mask;
+        for (;;) {
+            uint32_t s = d->u.dict.slots[idx];
+            if (s == 0u) break;
+            JDictEntry *e = &d->u.dict.entries[s - 1u];
+            if (e->key_len == key_len &&
+                (key_len == 0u || memcmp(e->key, key, key_len) == 0)) {
+                e->val = val;
+                return true;
+            }
+            idx = (idx + 1u) & mask;
         }
+    } else {
+        for (size_t i = 0; i < d->u.dict.len; i++) {
+            if (d->u.dict.entries[i].key_len == key_len &&
+                (key_len == 0u || memcmp(d->u.dict.entries[i].key, key, key_len) == 0)) {
+                d->u.dict.entries[i].val = val;
+                return true;
+            }
+        }
+    }
+    if (d->u.dict.len >= (size_t)(UINT32_MAX - 1u)) {
+        exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "dict entry count overflow");
+        return false;
     }
     if (d->u.dict.len >= d->u.dict.cap) {
         size_t ncap = d->u.dict.cap ? d->u.dict.cap * 2u : 8u;
@@ -3525,7 +3696,23 @@ static bool jval_dict_set(Exec *ex, JVal *d, const char *key, size_t key_len, JV
                   0, 0, 0, "execution memory budget exceeded");
         return false;
     }
-    d->u.dict.entries[d->u.dict.len++] = (JDictEntry){ .key = kcopy, .key_len = key_len, .val = val };
+    size_t new_idx = d->u.dict.len;
+    d->u.dict.entries[new_idx] = (JDictEntry){ .key = kcopy, .key_len = key_len, .val = val };
+    d->u.dict.len = new_idx + 1u;
+
+    if (d->u.dict.slots) {
+        if (d->u.dict.len * 2u >= d->u.dict.slot_cap) {
+            if (!jval_dict_rehash(ex, d, d->u.dict.len)) return false;
+        } else {
+            size_t mask = d->u.dict.slot_cap - 1u;
+            uint64_t h = tripi_siphash24(kcopy, key_len, d->u.dict.k0, d->u.dict.k1);
+            size_t idx = (size_t)h & mask;
+            while (d->u.dict.slots[idx] != 0u) idx = (idx + 1u) & mask;
+            d->u.dict.slots[idx] = (uint32_t)(new_idx + 1u);
+        }
+    } else if (d->u.dict.len > JVAL_DICT_HASH_THRESHOLD) {
+        if (!jval_dict_rehash(ex, d, d->u.dict.len)) return false;
+    }
     return true;
 }
 
@@ -3637,10 +3824,12 @@ static JVal *jval_parse_tool_args(Exec *ex, const TriPiJson *jargs, uint32_t dep
 }
 
 static JVal *jval_from_tool_call_json(Exec *ex, const TriPiJson *jtc, uint32_t depth) {
+    if (!exec_tick(ex, 0, 0, 0)) return NULL;
     if (!jtc || jtc->type != TRIPI_JSON_OBJECT) return jval_from_json(ex, jtc, depth);
     JVal *d = jval_dict_new(ex, JVAL_DICT, jtc->v.obj.len);
     if (!d) return NULL;
     for (size_t i = 0; i < jtc->v.obj.len; i++) {
+        if (!exec_tick(ex, 0, 0, 0)) return NULL;
         const char *k = jtc->v.obj.keys[i] ? jtc->v.obj.keys[i] : "";
         const TriPiJson *jv = jtc->v.obj.vals[i];
         JVal *val = NULL;
@@ -3648,6 +3837,7 @@ static JVal *jval_from_tool_call_json(Exec *ex, const TriPiJson *jtc, uint32_t d
             JVal *fd = jval_dict_new(ex, JVAL_DICT, jv->v.obj.len);
             if (!fd) return NULL;
             for (size_t fi = 0; fi < jv->v.obj.len; fi++) {
+                if (!exec_tick(ex, 0, 0, 0)) return NULL;
                 const char *fk = jv->v.obj.keys[fi] ? jv->v.obj.keys[fi] : "";
                 const TriPiJson *fv = jv->v.obj.vals[fi];
                 JVal *fval = (strcmp(fk, "arguments") == 0)
@@ -3667,10 +3857,12 @@ static JVal *jval_from_tool_call_json(Exec *ex, const TriPiJson *jtc, uint32_t d
 }
 
 static JVal *jval_from_message_json(Exec *ex, const TriPiJson *jm, uint32_t depth, TrackedMmNode **mm_head) {
+    if (!exec_tick(ex, 0, 0, 0)) return NULL;
     if (!jm || jm->type != TRIPI_JSON_OBJECT) return jval_from_json(ex, jm, depth);
     JVal *d = jval_dict_new(ex, JVAL_DICT, jm->v.obj.len);
     if (!d) return NULL;
     for (size_t i = 0; i < jm->v.obj.len; i++) {
+        if (!exec_tick(ex, 0, 0, 0)) return NULL;
         const char *k = jm->v.obj.keys[i] ? jm->v.obj.keys[i] : "";
         const TriPiJson *jv = jm->v.obj.vals[i];
         JVal *val = NULL;
@@ -3692,7 +3884,7 @@ static JVal *jval_from_message_json(Exec *ex, const TriPiJson *jm, uint32_t dept
 }
 
 static JVal *jval_from_json(Exec *ex, const TriPiJson *j, uint32_t depth) {
-    if (ex->failed) return NULL;
+    if (!exec_tick(ex, 0, 0, 0)) return NULL;
     if (depth > ex->limits.max_nesting_depth + 16u) {
         exec_fail(ex, TRIPI_JINJA_ERR_DEPTH_EXCEEDED, 0, 0, 0, "JSON input nesting depth exceeded");
         return NULL;
@@ -4092,6 +4284,112 @@ static bool tojson_emit_val(Exec *ex, const JVal *v, const ToJsonOpts *opt, uint
 }
 
 /* ============================================================================
+ * Linear O(N + M) O(1)-Space Reverse Two-Way Substring Search (`rsplit`)
+ * ============================================================================ */
+
+static size_t rev_twoway_max_suffix(const uint8_t *needle, size_t m, bool inv, size_t *out_p) {
+    ptrdiff_t ms = -1;
+    ptrdiff_t j  = 0;
+    ptrdiff_t k  = 1;
+    ptrdiff_t p  = 1;
+    ptrdiff_t sm = (ptrdiff_t)m;
+    while (j + k < sm) {
+        uint8_t a = needle[(size_t)(sm - 1 - (j + k))];
+        uint8_t b = needle[(size_t)(sm - 1 - (ms + k))];
+        bool lt = inv ? (a > b) : (a < b);
+        if (lt) {
+            j += k;
+            k = 1;
+            p = j - ms;
+        } else if (a == b) {
+            if (k != p) {
+                k++;
+            } else {
+                j += p;
+                k = 1;
+            }
+        } else {
+            ms = j;
+            j = ms + 1;
+            k = p = 1;
+        }
+    }
+    *out_p = (size_t)p;
+    return (size_t)(ms + 1);
+}
+
+static const char *memrmem_twoway(const char *hay_s, size_t n, const char *needle_s, size_t m) {
+    if (m == 0u) return hay_s + n;
+    if (m > n || !hay_s || !needle_s) return NULL;
+    const uint8_t *hay    = (const uint8_t *)hay_s;
+    const uint8_t *needle = (const uint8_t *)needle_s;
+
+    if (m == 1u) {
+        uint8_t target = needle[0];
+        for (size_t i = n; i > 0u; i--) {
+            if (hay[i - 1u] == target) return hay_s + (i - 1u);
+        }
+        return NULL;
+    }
+
+    size_t p1 = 0u, p2 = 0u;
+    size_t ell1 = rev_twoway_max_suffix(needle, m, false, &p1);
+    size_t ell2 = rev_twoway_max_suffix(needle, m, true,  &p2);
+    size_t ell, p;
+    if (ell1 > ell2) { ell = ell1; p = p1; }
+    else             { ell = ell2; p = p2; }
+
+    bool periodic = (ell <= p && p + ell <= m);
+    if (periodic) {
+        for (size_t t = 0u; t < ell; t++) {
+            if (needle[m - 1u - t] != needle[m - 1u - (p + t)]) {
+                periodic = false;
+                break;
+            }
+        }
+    }
+
+    if (periodic) {
+        size_t pos = 0u;
+        size_t mem = 0u;
+        while (pos + m <= n) {
+            size_t i = (ell > mem) ? ell : mem;
+            while (i < m && needle[m - 1u - i] == hay[n - 1u - (pos + i)]) i++;
+            if (i < m) {
+                pos += i - ell + 1u;
+                mem = 0u;
+            } else {
+                size_t j = ell;
+                while (j > mem && needle[m - 1u - (j - 1u)] == hay[n - 1u - (pos + j - 1u)]) j--;
+                if (j <= mem) {
+                    return hay_s + (n - pos - m);
+                }
+                pos += p;
+                mem = m - p;
+            }
+        }
+    } else {
+        size_t step = ((ell > m - ell) ? ell : (m - ell)) + 1u;
+        size_t pos = 0u;
+        while (pos + m <= n) {
+            size_t i = ell;
+            while (i < m && needle[m - 1u - i] == hay[n - 1u - (pos + i)]) i++;
+            if (i < m) {
+                pos += i - ell + 1u;
+            } else {
+                size_t j = ell;
+                while (j > 0u && needle[m - 1u - (j - 1u)] == hay[n - 1u - (pos + j - 1u)]) j--;
+                if (j == 0u) {
+                    return hay_s + (n - pos - m);
+                }
+                pos += step;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* ============================================================================
  * Tests (`is ...`), Filters (`| ...`), Methods (`.foo(...)`), Slicing
  * ============================================================================ */
 
@@ -4159,10 +4457,11 @@ static bool eval_test_val(Exec *ex, const JVal *v, const char *name, JVal *const
             if (!v || v->kind != JVAL_STRING) return false;
             if (v->u.str.len == 0) return true;
             if (v->u.str.len > seq->u.str.len) return false;
-            for (size_t i = 0; i + v->u.str.len <= seq->u.str.len; i++) {
-                if (memcmp(seq->u.str.s + i, v->u.str.s, v->u.str.len) == 0) return true;
-            }
-            return false;
+            const char *hit = (const char *)memmem(seq->u.str.s, seq->u.str.len,
+                                                   v->u.str.s, v->u.str.len);
+            size_t scanned = hit ? ((size_t)(hit - seq->u.str.s) + v->u.str.len) : seq->u.str.len;
+            if (!exec_charge_bytes(ex, scanned + v->u.str.len, off, line, col)) return false;
+            return hit != NULL;
         }
         if (seq->kind == JVAL_LIST) {
             for (size_t i = 0; i < seq->u.list.len; i++) {
@@ -4190,23 +4489,40 @@ static bool eval_test_val(Exec *ex, const JVal *v, const char *name, JVal *const
     return false;
 }
 
-static bool char_in_set(char c, const char *chars, size_t chars_len) {
-    if (!chars) return is_ascii_ws(c);
-    for (size_t i = 0; i < chars_len; i++) {
-        if (chars[i] == c) return true;
-    }
-    return false;
-}
-
 static JVal *str_strip_impl(Exec *ex, const JVal *sv, const char *chars, size_t chars_len,
                             bool do_left, bool do_right) {
     const char *s = sv->u.str.s;
-    size_t a = 0, b = sv->u.str.len;
-    if (do_left) {
-        while (a < b && char_in_set(s[a], chars, chars_len)) a++;
-    }
-    if (do_right) {
-        while (b > a && char_in_set(s[b - 1u], chars, chars_len)) b--;
+    size_t len = sv->u.str.len;
+    size_t a = 0, b = len;
+    if (!chars) {
+        if (do_left) {
+            while (a < b && is_ascii_ws(s[a])) a++;
+        }
+        if (do_right) {
+            while (b > a && is_ascii_ws(s[b - 1u])) b--;
+        }
+        if (!exec_charge_bytes(ex, a + (len - b), 0, 0, 0)) return NULL;
+    } else {
+        uint64_t lut[4] = { 0, 0, 0, 0 };
+        for (size_t i = 0; i < chars_len; i++) {
+            unsigned char ch = (unsigned char)chars[i];
+            lut[ch >> 6] |= (1ULL << (ch & 63u));
+        }
+        if (do_left) {
+            while (a < b) {
+                unsigned char ch = (unsigned char)s[a];
+                if (((lut[ch >> 6] >> (ch & 63u)) & 1ULL) == 0ULL) break;
+                a++;
+            }
+        }
+        if (do_right) {
+            while (b > a) {
+                unsigned char ch = (unsigned char)s[b - 1u];
+                if (((lut[ch >> 6] >> (ch & 63u)) & 1ULL) == 0ULL) break;
+                b--;
+            }
+        }
+        if (!exec_charge_bytes(ex, chars_len + a + (len - b), 0, 0, 0)) return NULL;
     }
     return jval_str_copy(ex, s + a, b - a);
 }
@@ -4232,6 +4548,7 @@ static JVal *str_replace_impl(Exec *ex, const JVal *sv, const char *old_s, size_
                     exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "replace string exceeds budget");
                     return NULL;
                 }
+                if (!exec_charge_bytes(ex, new_l, 0, 0, 0)) return NULL;
                 replaced++;
             }
             if (pos >= len) break;
@@ -4249,22 +4566,40 @@ static JVal *str_replace_impl(Exec *ex, const JVal *sv, const char *old_s, size_
 
     size_t i = 0;
     while (i < len) {
-        if ((!has_count || replaced < count) &&
-            i + old_l <= len && memcmp(s + i, old_s, old_l) == 0) {
-            if (!jbuf_append(&out, new_s, new_l)) {
+        if (has_count && replaced >= count) {
+            size_t rem = len - i;
+            if (!exec_charge_bytes(ex, rem, 0, 0, 0)) return NULL;
+            if (!jbuf_append(&out, s + i, rem)) {
                 exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "replace string exceeds budget");
                 return NULL;
             }
-            i += old_l;
-            replaced++;
-            if (!exec_tick(ex, 0, 0, 0)) return NULL;
-        } else {
-            if (!jbuf_putc(&out, s[i])) {
-                exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "replace string exceeds budget");
-                return NULL;
-            }
-            i++;
+            break;
         }
+        const char *hit = (i + old_l <= len)
+                        ? (const char *)memmem(s + i, len - i, old_s, old_l)
+                        : NULL;
+        if (!hit) {
+            size_t rem = len - i;
+            if (!exec_charge_bytes(ex, rem + old_l, 0, 0, 0)) return NULL;
+            if (!jbuf_append(&out, s + i, rem)) {
+                exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "replace string exceeds budget");
+                return NULL;
+            }
+            break;
+        }
+        size_t match_pos = (size_t)(hit - s);
+        size_t gap = match_pos - i;
+        if (!exec_charge_bytes(ex, gap + old_l + new_l, 0, 0, 0)) return NULL;
+        if (gap > 0 && !jbuf_append(&out, s + i, gap)) {
+            exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "replace string exceeds budget");
+            return NULL;
+        }
+        if (new_l > 0 && !jbuf_append(&out, new_s, new_l)) {
+            exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "replace string exceeds budget");
+            return NULL;
+        }
+        i = match_pos + old_l;
+        replaced++;
     }
     return jval_str_copy(ex, out.buf ? out.buf : "", out.len);
 }
@@ -4282,41 +4617,47 @@ static JVal *str_split_impl(Exec *ex, const JVal *sv, bool has_sep, const char *
             size_t i = 0;
             int64_t splits = 0;
             while (i < len) {
+                size_t ws_start = i;
                 while (i < len && is_ascii_ws(s[i])) i++;
+                if (i > ws_start && !exec_charge_bytes(ex, i - ws_start, 0, 0, 0)) return NULL;
                 if (i >= len) break;
                 if (maxsplit >= 0 && splits >= maxsplit) {
                     size_t end = len;
                     while (end > i && is_ascii_ws(s[end - 1u])) end--;
+                    if (!exec_charge_bytes(ex, len - i, 0, 0, 0)) return NULL;
                     JVal *part = jval_str_copy(ex, s + i, end - i);
                     if (!part || !jval_list_push(ex, lst, part)) return NULL;
                     break;
                 }
                 size_t start = i;
                 while (i < len && !is_ascii_ws(s[i])) i++;
+                if (!exec_charge_bytes(ex, i - start, 0, 0, 0)) return NULL;
                 JVal *part = jval_str_copy(ex, s + start, i - start);
                 if (!part || !jval_list_push(ex, lst, part)) return NULL;
                 splits++;
-                if (!exec_tick(ex, 0, 0, 0)) return NULL;
             }
         } else {
             size_t end = len;
             int64_t splits = 0;
             while (end > 0) {
+                size_t ws_end = end;
                 while (end > 0 && is_ascii_ws(s[end - 1u])) end--;
+                if (ws_end > end && !exec_charge_bytes(ex, ws_end - end, 0, 0, 0)) return NULL;
                 if (end == 0) break;
                 if (maxsplit >= 0 && splits >= maxsplit) {
                     size_t start = 0;
                     while (start < end && is_ascii_ws(s[start])) start++;
+                    if (!exec_charge_bytes(ex, end, 0, 0, 0)) return NULL;
                     JVal *part = jval_str_copy(ex, s + start, end - start);
                     if (!part || !jval_list_push(ex, lst, part)) return NULL;
                     break;
                 }
                 size_t tok_end = end;
                 while (end > 0 && !is_ascii_ws(s[end - 1u])) end--;
+                if (!exec_charge_bytes(ex, tok_end - end, 0, 0, 0)) return NULL;
                 JVal *part = jval_str_copy(ex, s + end, tok_end - end);
                 if (!part || !jval_list_push(ex, lst, part)) return NULL;
                 splits++;
-                if (!exec_tick(ex, 0, 0, 0)) return NULL;
             }
             /* Reverse collected parts */
             for (size_t a = 0, b = lst->u.list.len; a + 1u < b; a++, b--) {
@@ -4334,43 +4675,53 @@ static JVal *str_split_impl(Exec *ex, const JVal *sv, bool has_sep, const char *
     }
 
     if (!right_split) {
-        size_t i = 0, start = 0;
+        size_t start = 0;
         int64_t splits = 0;
-        while (i + sep_l <= len && (maxsplit < 0 || splits < maxsplit)) {
-            if (memcmp(s + i, sep, sep_l) == 0) {
-                JVal *part = jval_str_copy(ex, s + start, i - start);
-                if (!part || !jval_list_push(ex, lst, part)) return NULL;
-                i += sep_l;
-                start = i;
-                splits++;
-                if (!exec_tick(ex, 0, 0, 0)) return NULL;
-            } else {
-                i++;
+        while (start + sep_l <= len && (maxsplit < 0 || splits < maxsplit)) {
+            const char *hit = (const char *)memmem(s + start, len - start, sep, sep_l);
+            if (!hit) {
+                if (!exec_charge_bytes(ex, (len - start) + sep_l, 0, 0, 0)) return NULL;
+                break;
             }
+            size_t match_pos = (size_t)(hit - s);
+            size_t gap = match_pos - start;
+            if (!exec_charge_bytes(ex, gap + sep_l, 0, 0, 0)) return NULL;
+            JVal *part = jval_str_copy(ex, s + start, gap);
+            if (!part || !jval_list_push(ex, lst, part)) return NULL;
+            start = match_pos + sep_l;
+            splits++;
+        }
+        if (maxsplit >= 0 && splits >= maxsplit) {
+            if (!exec_charge_bytes(ex, len - start, 0, 0, 0)) return NULL;
+        } else if (start + sep_l > len && len > start) {
+            if (!exec_charge_bytes(ex, len - start, 0, 0, 0)) return NULL;
         }
         JVal *tail = jval_str_copy(ex, s + start, len - start);
         if (!tail || !jval_list_push(ex, lst, tail)) return NULL;
         return lst;
     }
 
-    /* Right split with explicit separator */
+    /* Right split with explicit separator using linear O(N+M) reverse Two-Way search */
     size_t end = len;
     int64_t splits = 0;
-    size_t scan = (len >= sep_l) ? (len - sep_l) : 0u;
-    bool can_scan = (len >= sep_l);
-    while (can_scan && (maxsplit < 0 || splits < maxsplit)) {
-        if (memcmp(s + scan, sep, sep_l) == 0) {
-            JVal *part = jval_str_copy(ex, s + scan + sep_l, end - (scan + sep_l));
-            if (!part || !jval_list_push(ex, lst, part)) return NULL;
-            end = scan;
-            splits++;
-            if (!exec_tick(ex, 0, 0, 0)) return NULL;
-            if (scan < sep_l) break;
-            scan -= sep_l;
-        } else {
-            if (scan == 0) break;
-            scan--;
+    while (end >= sep_l && (maxsplit < 0 || splits < maxsplit)) {
+        const char *hit = memrmem_twoway(s, end, sep, sep_l);
+        if (!hit) {
+            if (!exec_charge_bytes(ex, end + sep_l, 0, 0, 0)) return NULL;
+            break;
         }
+        size_t match_pos = (size_t)(hit - s);
+        size_t tail_len = end - (match_pos + sep_l);
+        if (!exec_charge_bytes(ex, tail_len + sep_l, 0, 0, 0)) return NULL;
+        JVal *part = jval_str_copy(ex, s + match_pos + sep_l, tail_len);
+        if (!part || !jval_list_push(ex, lst, part)) return NULL;
+        end = match_pos;
+        splits++;
+    }
+    if (maxsplit >= 0 && splits >= maxsplit) {
+        if (!exec_charge_bytes(ex, end, 0, 0, 0)) return NULL;
+    } else if (end < sep_l && end > 0u) {
+        if (!exec_charge_bytes(ex, end, 0, 0, 0)) return NULL;
     }
     JVal *head = jval_str_copy(ex, s, end);
     if (!head || !jval_list_push(ex, lst, head)) return NULL;
@@ -4649,10 +5000,13 @@ static JVal *eval_method_call(Exec *ex, JVal *obj, const char *mname,
             }
             if (sub->u.str.len == 0) return jval_int(ex, 0);
             if (sub->u.str.len > obj->u.str.len) return jval_int(ex, -1);
-            for (size_t i = 0; i + sub->u.str.len <= obj->u.str.len; i++) {
-                if (memcmp(obj->u.str.s + i, sub->u.str.s, sub->u.str.len) == 0) {
-                    return jval_int(ex, (int64_t)utf8_cp_count(obj->u.str.s, i));
-                }
+            const char *hit = (const char *)memmem(obj->u.str.s, obj->u.str.len,
+                                                   sub->u.str.s, sub->u.str.len);
+            size_t scanned = hit ? ((size_t)(hit - obj->u.str.s) + sub->u.str.len) : obj->u.str.len;
+            if (!exec_charge_bytes(ex, scanned + sub->u.str.len, off, line, col)) return NULL;
+            if (hit) {
+                size_t match_off = (size_t)(hit - obj->u.str.s);
+                return jval_int(ex, (int64_t)utf8_cp_count(obj->u.str.s, match_off));
             }
             return jval_int(ex, -1);
         }
@@ -6146,6 +6500,7 @@ TriPiJinjaStatus tripi_jinja_render(
     ex.ctx    = ctx;
     ex.limits = lim;
     ex.err    = err_opt;
+    tripi_siphash24_random_key(&ex.sip_k0, &ex.sip_k1);
     jpool_init(&ex.pool, lim.max_exec_mem_bytes);
 
     if (tmpl->n_macros > 64u) {
@@ -6248,6 +6603,7 @@ TriPiJinjaStatus tripi_jinja_render(
     }
     if (ctx->extra_vars_json && ctx->extra_vars_json->type == TRIPI_JSON_OBJECT) {
         for (size_t i = 0; i < ctx->extra_vars_json->v.obj.len; i++) {
+            if (!exec_tick(&ex, 0, 0, 0)) goto done;
             const char *k = ctx->extra_vars_json->v.obj.keys[i];
             if (!k || !k[0] || is_dunder_name(k)) continue;
             if (strcmp(k, "messages") == 0) continue; /* never override structured messages */
@@ -6384,18 +6740,35 @@ static void sha_canonical_source(TriPiSha256 *h, const char *src, size_t len) {
     (void)strip_trailing_nl;
 }
 
-static void sha_json_canonical(TriPiSha256 *h, const TriPiJson *j, int depth) {
-    if (!j || depth > 64) {
+typedef struct {
+    const char      *key;
+    const TriPiJson *val;
+    size_t           orig_idx;
+} CanonObjEntry;
+
+static int cmp_canon_obj_entry(const void *pa, const void *pb) {
+    const CanonObjEntry *a = (const CanonObjEntry *)pa;
+    const CanonObjEntry *b = (const CanonObjEntry *)pb;
+    int c = strcmp(a->key, b->key);
+    if (c != 0) return c;
+    return (a->orig_idx < b->orig_idx) ? -1 : ((a->orig_idx > b->orig_idx) ? 1 : 0);
+}
+
+static TriPiJinjaStatus sha_json_canonical(TriPiSha256 *h, const TriPiJson *j, int depth) {
+    if (!j) {
         sha_tag(h, '0');
-        return;
+        return TRIPI_JINJA_OK;
+    }
+    if (depth > 64) {
+        return TRIPI_JINJA_ERR_DEPTH_EXCEEDED;
     }
     switch (j->type) {
         case TRIPI_JSON_NULL:
             sha_tag(h, 'N');
-            break;
+            return TRIPI_JINJA_OK;
         case TRIPI_JSON_BOOL:
             sha_tag(h, j->v.b ? 'T' : 'F');
-            break;
+            return TRIPI_JINJA_OK;
         case TRIPI_JSON_NUMBER:
             if (j->num_flags & TRIPI_JSON_NUM_HAS_INT64) {
                 sha_tag(h, 'I');
@@ -6410,38 +6783,57 @@ static void sha_json_canonical(TriPiSha256 *h, const TriPiJson *j, int depth) {
                 memcpy(&bits, &d, sizeof(bits));
                 sha_u64_le(h, bits);
             }
-            break;
+            return TRIPI_JINJA_OK;
         case TRIPI_JSON_STRING:
             sha_tag(h, 'S');
             sha_lp_bytes(h, j->v.str.s ? j->v.str.s : "", j->v.str.len);
-            break;
+            return TRIPI_JINJA_OK;
         case TRIPI_JSON_ARRAY:
             sha_tag(h, 'A');
             sha_u64_le(h, (uint64_t)j->v.arr.len);
             for (size_t i = 0; i < j->v.arr.len; i++) {
-                sha_json_canonical(h, j->v.arr.items[i], depth + 1);
+                TriPiJinjaStatus rc = sha_json_canonical(h, j->v.arr.items[i], depth + 1);
+                if (rc != TRIPI_JINJA_OK) return rc;
             }
-            break;
-        case TRIPI_JSON_OBJECT:
+            return TRIPI_JINJA_OK;
+        case TRIPI_JSON_OBJECT: {
+            size_t n = j->v.obj.len;
             sha_tag(h, 'O');
-            sha_u64_le(h, (uint64_t)j->v.obj.len);
-            for (size_t i = 0; i < j->v.obj.len; i++) {
-                const char *k = j->v.obj.keys[i] ? j->v.obj.keys[i] : "";
-                sha_lp_bytes(h, k, strlen(k));
-                sha_json_canonical(h, j->v.obj.vals[i], depth + 1);
+            sha_u64_le(h, (uint64_t)n);
+            if (n == 0u) return TRIPI_JINJA_OK;
+            CanonObjEntry stack_entries[32];
+            CanonObjEntry *entries = stack_entries;
+            if (n > 32u) {
+                if (n > SIZE_MAX / sizeof(CanonObjEntry)) return TRIPI_JINJA_ERR_OOM;
+                entries = (CanonObjEntry *)malloc(n * sizeof(CanonObjEntry));
+                if (!entries) return TRIPI_JINJA_ERR_OOM;
             }
-            break;
+            for (size_t i = 0; i < n; i++) {
+                entries[i].key      = j->v.obj.keys[i] ? j->v.obj.keys[i] : "";
+                entries[i].val      = j->v.obj.vals[i];
+                entries[i].orig_idx = i;
+            }
+            if (n > 1u) {
+                qsort(entries, n, sizeof(CanonObjEntry), cmp_canon_obj_entry);
+            }
+            TriPiJinjaStatus rc = TRIPI_JINJA_OK;
+            for (size_t i = 0; i < n; i++) {
+                sha_lp_bytes(h, entries[i].key, strlen(entries[i].key));
+                rc = sha_json_canonical(h, entries[i].val, depth + 1);
+                if (rc != TRIPI_JINJA_OK) break;
+            }
+            if (entries != stack_entries) free(entries);
+            return rc;
+        }
     }
+    return TRIPI_JINJA_OK;
 }
 
 static bool source_mentions_strftime(const char *s, size_t len) {
     const char *needle = "strftime_now";
     size_t nlen = 12u;
     if (!s || len < nlen) return false;
-    for (size_t i = 0; i + nlen <= len; i++) {
-        if (s[i] == 's' && memcmp(s + i, needle, nlen) == 0) return true;
-    }
-    return false;
+    return memmem(s, len, needle, nlen) != NULL;
 }
 
 TriPiJinjaStatus tripi_jinja_compute_digest(
@@ -6472,8 +6864,11 @@ TriPiJinjaStatus tripi_jinja_compute_digest(
     sha_opt_cstr(&h, opts->eos_token);
     sha_tag(&h, (uint8_t)(opts->enable_thinking < 0 ? 2u : (opts->enable_thinking ? 1u : 0u)));
     sha_tag(&h, (uint8_t)(opts->add_generation_prompt ? 1u : 0u));
-    sha_json_canonical(&h, opts->tools_json, 0);
-    sha_json_canonical(&h, opts->tool_choice_json, 0);
+
+    TriPiJinjaStatus rc = sha_json_canonical(&h, opts->tools_json, 0);
+    if (rc != TRIPI_JINJA_OK) return rc;
+    rc = sha_json_canonical(&h, opts->tool_choice_json, 0);
+    if (rc != TRIPI_JINJA_OK) return rc;
 
     bool hash_ts = opts->has_timestamp &&
                    (opts->include_timestamp || source_mentions_strftime(template_source, template_len));
@@ -6482,7 +6877,8 @@ TriPiJinjaStatus tripi_jinja_compute_digest(
         sha_u64_le(&h, (uint64_t)opts->unix_timestamp_utc);
     }
 
-    sha_json_canonical(&h, opts->extra_vars_json, 0);
+    rc = sha_json_canonical(&h, opts->extra_vars_json, 0);
+    if (rc != TRIPI_JINJA_OK) return rc;
 
     uint8_t raw[TRIPI_SHA256_BYTES];
     tripi_sha256_final(&h, raw);

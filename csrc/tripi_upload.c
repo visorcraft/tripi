@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_upload.h"
+#include "tripi_siphash.h"
 #include "tripi_time.h"
 
 #include <ctype.h>
@@ -84,31 +85,51 @@ static bool upload_is_tchar(unsigned char c) {
 }
 
 static bool upload_is_forbidden_trailer(const char *name, size_t len) {
+    /* Aligned strictly with csrc/tripi_server_http.c is_forbidden_trailer_name()
+     * plus cookie and proxy-connection. */
     static const char *const kForbidden[] = {
         "authorization",
-        "proxy-authorization",
         "x-api-key",
-        "x-tenant-id",
-        "x-tripi-tenant",
+        "host",
         "content-length",
         "transfer-encoding",
-        "host",
-        "expect",
-        "cookie",
-        "te",
-        "trailer",
-        "upgrade",
+        "x-tripi-tenant",
+        "x-tripi-model",
+        "x-tripi-mkkv-handle",
+        "x-tenant-id",
         "connection",
         "keep-alive",
+        "trailer",
+        "te",
+        "expect",
+        "upgrade",
+        "proxy-authenticate",
+        "proxy-authorization",
         "proxy-connection",
-        "content-encoding",
+        "www-authenticate",
+        "x-request-id",
         "content-type",
+        "content-encoding",
         "content-range",
+        "range",
+        "origin",
+        "access-control-request-method",
+        "access-control-request-headers",
+        "cookie",
     };
     for (size_t i = 0u; i < sizeof(kForbidden) / sizeof(kForbidden[0]); i++) {
         if (upload_ascii_ieq(name, len, kForbidden[i])) return true;
     }
     return false;
+}
+
+static bool upload_is_lower_hex(const char *s, size_t len) {
+    if (!s || len == 0u) return false;
+    for (size_t i = 0u; i < len; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
 }
 
 /* Reject symlinks on directories; create directory with mode 0700 if missing. */
@@ -166,6 +187,7 @@ static void upload_tenant_dir_hash(const char *tenant_id, char out_hex16[17]) {
 typedef struct {
     bool     in_use;
     char     tenant_id[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+    char     tenant_hash[17];
     uint64_t used_bytes;
     uint64_t reserved_bytes;
     uint32_t active_uploads;
@@ -180,6 +202,7 @@ typedef struct {
 
 typedef struct {
     bool              in_use;
+    char              tenant_hash[17];
     TriPiUploadObject obj;
 } UploadCatalogEntry;
 
@@ -284,6 +307,9 @@ struct TriPiUploadSession {
     UploadChunkState     chunk_state;
     bool                 chunk_saw_cr;
     uint64_t             chunk_rem;
+    uint64_t             chunk_count;
+    uint64_t             chunk_wire_bytes;
+    uint64_t             chunk_framing_bytes;
     size_t               chunk_line_len;
     char                 chunk_line[TRIPI_UPLOAD_MAX_CHUNK_LINE_BYTES + 1u];
     size_t               trailer_bytes;
@@ -536,24 +562,74 @@ uint64_t tripi_upload_route_body_limit(const TriPiUploadStore *store,
  * Internal Tenant Quota & Catalog Helpers (Caller Holds store->mu)
  * ============================================================================ */
 
+static UploadTenantQuota *upload_find_tenant_by_hash_locked(TriPiUploadStore *store,
+                                                            const char *thash,
+                                                            bool create) {
+    UploadTenantQuota *free_slot = NULL;
+    UploadTenantQuota *reclaim_slot = NULL;
+    for (size_t i = 0u; i < TRIPI_UPLOAD_MAX_TENANTS; i++) {
+        UploadTenantQuota *t = &store->tenants[i];
+        if (t->in_use) {
+            if (strcmp(t->tenant_hash, thash) == 0) {
+                return t;
+            }
+            if (!reclaim_slot &&
+                t->used_bytes == 0u &&
+                t->reserved_bytes == 0u &&
+                t->active_uploads == 0u) {
+                reclaim_slot = t;
+            }
+        } else if (!free_slot) {
+            free_slot = t;
+        }
+    }
+    if (!create) return NULL;
+    UploadTenantQuota *dst = free_slot ? free_slot : reclaim_slot;
+    if (!dst) return NULL;
+    memset(dst, 0, sizeof(*dst));
+    dst->in_use = true;
+    (void)snprintf(dst->tenant_hash, sizeof(dst->tenant_hash), "%s", thash);
+    return dst;
+}
+
 static UploadTenantQuota *upload_find_or_add_tenant_locked(TriPiUploadStore *store,
                                                            const char *tenant_id,
                                                            bool create) {
+    char thash[17];
+    upload_tenant_dir_hash(tenant_id, thash);
+
     UploadTenantQuota *free_slot = NULL;
+    UploadTenantQuota *reclaim_slot = NULL;
     for (size_t i = 0u; i < TRIPI_UPLOAD_MAX_TENANTS; i++) {
-        if (store->tenants[i].in_use) {
-            if (strcmp(store->tenants[i].tenant_id, tenant_id) == 0) {
-                return &store->tenants[i];
+        UploadTenantQuota *t = &store->tenants[i];
+        if (t->in_use) {
+            if (t->tenant_id[0] != '\0') {
+                if (strcmp(t->tenant_id, tenant_id) == 0) {
+                    return t;
+                }
+            } else if (strcmp(t->tenant_hash, thash) == 0) {
+                /* Hydrate tenant_id for a disk-recovered tenant quota entry */
+                (void)snprintf(t->tenant_id, sizeof(t->tenant_id), "%s", tenant_id);
+                return t;
+            }
+            if (!reclaim_slot &&
+                t->used_bytes == 0u &&
+                t->reserved_bytes == 0u &&
+                t->active_uploads == 0u) {
+                reclaim_slot = t;
             }
         } else if (!free_slot) {
-            free_slot = &store->tenants[i];
+            free_slot = t;
         }
     }
-    if (!create || !free_slot) return NULL;
-    memset(free_slot, 0, sizeof(*free_slot));
-    free_slot->in_use = true;
-    (void)snprintf(free_slot->tenant_id, sizeof(free_slot->tenant_id), "%s", tenant_id);
-    return free_slot;
+    if (!create) return NULL;
+    UploadTenantQuota *dst = free_slot ? free_slot : reclaim_slot;
+    if (!dst) return NULL;
+    memset(dst, 0, sizeof(*dst));
+    dst->in_use = true;
+    (void)snprintf(dst->tenant_id, sizeof(dst->tenant_id), "%s", tenant_id);
+    memcpy(dst->tenant_hash, thash, sizeof(thash));
+    return dst;
 }
 
 static UploadCatalogEntry *upload_find_object_locked(TriPiUploadStore *store,
@@ -711,6 +787,144 @@ static void upload_release_reservation_locked(TriPiUploadStore *store,
     }
 }
 
+/* Scan persisted committed objects on disk at store creation to restore accurate
+ * global, namespace, and per-tenant disk quota usage across restarts without
+ * touching .tmp orphan files (left for tripi_upload_sweep_orphans()). */
+static void upload_scan_persisted_objects_locked(TriPiUploadStore *store) {
+    double now = upload_now_sec(store);
+
+    /* 1. Scan committed MODEL_BLOB objects under <storage_root>/blobs/sha256/<64-hex>. */
+    DIR *bdp = opendir(store->blobs_sha256_dir);
+    if (bdp) {
+        struct dirent *de;
+        while ((de = readdir(bdp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            if (strlen(de->d_name) != 64u || !upload_is_lower_hex(de->d_name, 64u)) continue;
+
+            char full[TRIPI_UPLOAD_MAX_PATH_LEN];
+            int pn = snprintf(full, sizeof(full), "%s/%s", store->blobs_sha256_dir, de->d_name);
+            if (pn <= 0 || (size_t)pn >= sizeof(full)) continue;
+
+            struct stat sb;
+            if (lstat(full, &sb) != 0 || S_ISLNK(sb.st_mode) || !S_ISREG(sb.st_mode) ||
+                sb.st_size < 0) {
+                continue;
+            }
+            uint64_t fsz = (uint64_t)sb.st_size;
+            uint64_t tmp = 0u;
+            store->global_used_bytes = upload_u64_add(store->global_used_bytes, fsz, &tmp)
+                                     ? tmp : UINT64_MAX;
+            store->ns_state[TRIPI_UPLOAD_NS_MODEL_BLOB].used_bytes =
+                upload_u64_add(store->ns_state[TRIPI_UPLOAD_NS_MODEL_BLOB].used_bytes, fsz, &tmp)
+                ? tmp : UINT64_MAX;
+            store->ns_state[TRIPI_UPLOAD_NS_MODEL_BLOB].object_count++;
+
+            if (upload_ensure_catalog_capacity_locked(store) == 0) {
+                UploadCatalogEntry *slot = upload_find_free_catalog_slot_locked(store);
+                if (slot) {
+                    memset(slot, 0, sizeof(*slot));
+                    slot->in_use = true;
+                    slot->obj.ns = TRIPI_UPLOAD_NS_MODEL_BLOB;
+                    (void)snprintf(slot->obj.object_id, sizeof(slot->obj.object_id),
+                                   "sha256:%.64s", de->d_name);
+                    memcpy(slot->obj.sha256_hex, de->d_name, TRIPI_SHA256_HEX);
+                    (void)snprintf(slot->obj.final_path, sizeof(slot->obj.final_path), "%s", full);
+                    slot->obj.size_bytes = fsz;
+                    slot->obj.created_mono = now;
+                    slot->obj.expires_mono = 0.0;
+                    store->catalog_used++;
+                }
+            }
+        }
+        closedir(bdp);
+    }
+
+    /* 2. Scan committed PRIVATE_ARTIFACT objects under
+     *    <storage_root>/artifacts/<16-hex-thash>/file_<32-hex>.bin. */
+    const TriPiUploadNsPolicy *apol = &store->ns_policy[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT];
+    DIR *adp = opendir(store->ns_dir[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT]);
+    if (adp) {
+        struct dirent *de;
+        while ((de = readdir(adp)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            if (strlen(de->d_name) != 16u || !upload_is_lower_hex(de->d_name, 16u)) continue;
+
+            char tdir[TRIPI_UPLOAD_MAX_PATH_LEN];
+            int dn = snprintf(tdir, sizeof(tdir), "%s/%s",
+                              store->ns_dir[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT], de->d_name);
+            if (dn <= 0 || (size_t)dn >= sizeof(tdir)) continue;
+
+            struct stat tsb;
+            if (lstat(tdir, &tsb) != 0 || S_ISLNK(tsb.st_mode) || !S_ISDIR(tsb.st_mode)) {
+                continue;
+            }
+
+            DIR *tdp = opendir(tdir);
+            if (!tdp) continue;
+            uint64_t tenant_bytes = 0u;
+            struct dirent *fe;
+            while ((fe = readdir(tdp)) != NULL) {
+                if (fe->d_name[0] == '.') continue;
+                size_t flen = strlen(fe->d_name);
+                if (flen != 41u ||
+                    strncmp(fe->d_name, "file_", 5u) != 0 ||
+                    strcmp(fe->d_name + 37u, ".bin") != 0 ||
+                    !upload_is_lower_hex(fe->d_name + 5u, 32u)) {
+                    continue;
+                }
+
+                char fpath[TRIPI_UPLOAD_MAX_PATH_LEN];
+                int fn = snprintf(fpath, sizeof(fpath), "%s/%s", tdir, fe->d_name);
+                if (fn <= 0 || (size_t)fn >= sizeof(fpath)) continue;
+
+                struct stat fsb;
+                if (lstat(fpath, &fsb) != 0 || S_ISLNK(fsb.st_mode) || !S_ISREG(fsb.st_mode) ||
+                    fsb.st_size < 0) {
+                    continue;
+                }
+                uint64_t fsz = (uint64_t)fsb.st_size;
+                uint64_t tmp = 0u;
+                tenant_bytes = upload_u64_add(tenant_bytes, fsz, &tmp) ? tmp : UINT64_MAX;
+                store->global_used_bytes = upload_u64_add(store->global_used_bytes, fsz, &tmp)
+                                         ? tmp : UINT64_MAX;
+                store->ns_state[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].used_bytes =
+                    upload_u64_add(store->ns_state[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].used_bytes,
+                                   fsz, &tmp) ? tmp : UINT64_MAX;
+                store->ns_state[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].object_count++;
+
+                if (upload_ensure_catalog_capacity_locked(store) == 0) {
+                    UploadCatalogEntry *slot = upload_find_free_catalog_slot_locked(store);
+                    if (slot) {
+                        memset(slot, 0, sizeof(*slot));
+                        slot->in_use = true;
+                        memcpy(slot->tenant_hash, de->d_name, 17u);
+                        slot->obj.ns = TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT;
+                        (void)snprintf(slot->obj.object_id, sizeof(slot->obj.object_id),
+                                       "%.37s", fe->d_name);
+                        (void)snprintf(slot->obj.final_path, sizeof(slot->obj.final_path),
+                                       "%s", fpath);
+                        slot->obj.size_bytes = fsz;
+                        slot->obj.created_mono = now;
+                        slot->obj.expires_mono = (apol->ttl_sec > 0.0) ? (now + apol->ttl_sec) : 0.0;
+                        store->catalog_used++;
+                    }
+                }
+            }
+            closedir(tdp);
+
+            if (tenant_bytes > 0u) {
+                UploadTenantQuota *tq = upload_find_tenant_by_hash_locked(store, de->d_name, true);
+                if (tq) {
+                    uint64_t tmp = 0u;
+                    tq->used_bytes = upload_u64_add(tq->used_bytes, tenant_bytes, &tmp)
+                                   ? tmp : UINT64_MAX;
+                }
+            }
+        }
+        closedir(adp);
+    }
+}
+
 /* ============================================================================
  * Store Creation, Destruction, Orphan Sweep & Object Management
  * ============================================================================ */
@@ -817,6 +1031,9 @@ TriPiUploadStore *tripi_upload_store_create(const TriPiUploadConfig *cfg,
                        cfg->storage_root, strerror(saved));
         return NULL;
     }
+
+    /* Restore global, namespace, and per-tenant disk quota usage from persisted objects. */
+    upload_scan_persisted_objects_locked(store);
 
     return store;
 }
@@ -1045,7 +1262,18 @@ TriPiUploadError tripi_upload_lookup_object(TriPiUploadStore *store,
         bool is_admin = (principal->mode == TRIPI_AUTH_MODE_SCOPED &&
                          principal->authenticated &&
                          (principal->scopes & TRIPI_AUTH_SCOPE_ADMIN) != 0u);
-        if (!is_admin && strcmp(ent->obj.tenant_id, tenant) != 0) {
+        bool owner_match = false;
+        if (ent->obj.tenant_id[0] != '\0') {
+            owner_match = (strcmp(ent->obj.tenant_id, tenant) == 0);
+        } else if (ent->tenant_hash[0] != '\0') {
+            char caller_thash[17];
+            upload_tenant_dir_hash(tenant, caller_thash);
+            owner_match = (strcmp(ent->tenant_hash, caller_thash) == 0);
+            if (owner_match) {
+                (void)snprintf(ent->obj.tenant_id, sizeof(ent->obj.tenant_id), "%s", tenant);
+            }
+        }
+        if (!is_admin && !owner_match) {
             pthread_mutex_unlock(&store->mu);
             return TRIPI_UPLOAD_ERR_FORBIDDEN;
         }
@@ -1087,7 +1315,15 @@ TriPiUploadError tripi_upload_delete_object(TriPiUploadStore *store,
         bool is_admin = (principal->mode == TRIPI_AUTH_MODE_SCOPED &&
                          principal->authenticated &&
                          (principal->scopes & TRIPI_AUTH_SCOPE_ADMIN) != 0u);
-        if (!is_admin && strcmp(ent->obj.tenant_id, tenant) != 0) {
+        bool owner_match = false;
+        if (ent->obj.tenant_id[0] != '\0') {
+            owner_match = (strcmp(ent->obj.tenant_id, tenant) == 0);
+        } else if (ent->tenant_hash[0] != '\0') {
+            char caller_thash[17];
+            upload_tenant_dir_hash(tenant, caller_thash);
+            owner_match = (strcmp(ent->tenant_hash, caller_thash) == 0);
+        }
+        if (!is_admin && !owner_match) {
             pthread_mutex_unlock(&store->mu);
             upload_set_err(err_buf, err_cap, "cannot delete another tenant's private artifact");
             return TRIPI_UPLOAD_ERR_FORBIDDEN;
@@ -1101,7 +1337,9 @@ TriPiUploadError tripi_upload_delete_object(TriPiUploadStore *store,
 
     uint64_t sz = ent->obj.size_bytes;
     char obj_tenant[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+    char obj_thash[17];
     (void)snprintf(obj_tenant, sizeof(obj_tenant), "%s", ent->obj.tenant_id);
+    (void)snprintf(obj_thash, sizeof(obj_thash), "%s", ent->tenant_hash);
     (void)snprintf(path_to_unlink, sizeof(path_to_unlink), "%s", ent->obj.final_path);
 
     ent->in_use = false;
@@ -1112,7 +1350,11 @@ TriPiUploadError tripi_upload_delete_object(TriPiUploadStore *store,
     else store->ns_state[ns].used_bytes = 0u;
     if (store->ns_state[ns].object_count > 0u) store->ns_state[ns].object_count--;
     if (ns == TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT) {
-        UploadTenantQuota *tq = upload_find_or_add_tenant_locked(store, obj_tenant, false);
+        UploadTenantQuota *tq = obj_tenant[0] != '\0'
+                              ? upload_find_or_add_tenant_locked(store, obj_tenant, false)
+                              : (obj_thash[0] != '\0'
+                                     ? upload_find_tenant_by_hash_locked(store, obj_thash, false)
+                                     : NULL);
         if (tq) {
             if (tq->used_bytes >= sz) tq->used_bytes -= sz;
             else tq->used_bytes = 0u;
@@ -1192,7 +1434,11 @@ uint32_t tripi_upload_expire_artifacts(TriPiUploadStore *store) {
             if (store->ns_state[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].object_count > 0u) {
                 store->ns_state[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT].object_count--;
             }
-            UploadTenantQuota *tq = upload_find_or_add_tenant_locked(store, ent->obj.tenant_id, false);
+            UploadTenantQuota *tq = ent->obj.tenant_id[0] != '\0'
+                                  ? upload_find_or_add_tenant_locked(store, ent->obj.tenant_id, false)
+                                  : (ent->tenant_hash[0] != '\0'
+                                         ? upload_find_tenant_by_hash_locked(store, ent->tenant_hash, false)
+                                         : NULL);
             if (tq) {
                 if (tq->used_bytes >= sz) tq->used_bytes -= sz;
                 else tq->used_bytes = 0u;
@@ -1468,6 +1714,10 @@ TriPiUploadError tripi_upload_begin(TriPiUploadStore *store,
     s->chunk_state = CHUNK_ST_SIZE_LINE;
     tripi_sha256_init(&s->sha);
 
+    /* Gather 128 bits of CSPRNG entropy before taking store->mu. */
+    uint8_t tmp_rnd[16];
+    (void)tripi_csprng_bytes(tmp_rnd, sizeof(tmp_rnd));
+
     /* 6. Atomically reserve quota + concurrency slot + unique opaque temp name under store->mu. */
     pthread_mutex_lock(&store->mu);
 
@@ -1514,12 +1764,20 @@ TriPiUploadError tripi_upload_begin(TriPiUploadStore *store,
     s->reserved_bytes = initial_reserve;
     s->quota_held = true;
 
-    /* Generate opaque server-owned temp filename (never derived from client input). */
+    /* Generate opaque server-owned temp filename mixed with CSPRNG bytes
+     * (never predictable from pid+seq+time alone, never derived from client input). */
     char seed_buf[128];
     int slen = snprintf(seed_buf, sizeof(seed_buf), "tmp:%d:%" PRIu64 ":%.9f:%d",
                         (int)getpid(), seq, s->start_mono, (int)req->ns);
+    TriPiSha256 id_sha;
+    uint8_t id_dig[TRIPI_SHA256_BYTES];
     char id_hex[TRIPI_SHA256_HEX];
-    tripi_sha256_bytes_hex(seed_buf, slen > 0 ? (size_t)slen : 0u, id_hex);
+    tripi_sha256_init(&id_sha);
+    tripi_sha256_update(&id_sha, "tripi.upload.tmp.v2:", 20u);
+    tripi_sha256_update(&id_sha, tmp_rnd, sizeof(tmp_rnd));
+    tripi_sha256_update(&id_sha, seed_buf, slen > 0 ? (size_t)slen : 0u);
+    tripi_sha256_final(&id_sha, id_dig);
+    tripi_sha256_hex(id_dig, id_hex);
     (void)snprintf(s->tmp_basename, sizeof(s->tmp_basename),
                    "up-%.24s-%" PRIu64 ".part", id_hex, seq);
     s->active_tmp_slot = upload_register_active_tmp_locked(store, s->tmp_basename);
@@ -1683,9 +1941,44 @@ TriPiUploadError tripi_upload_write_chunk(TriPiUploadSession *s,
  * Built-In Incremental RFC 9112 Chunked Transfer-Encoding Decoder
  * ============================================================================ */
 
+static uint64_t upload_chunk_wire_cap(const TriPiUploadSession *s) {
+    uint64_t body_cap = s->max_object_bytes;
+    if (s->has_expected_size && s->expected_size < body_cap) {
+        body_cap = s->expected_size;
+    }
+    uint64_t overhead = (uint64_t)TRIPI_UPLOAD_MAX_CHUNK_OVERHEAD + (body_cap / 8u);
+    uint64_t cap = 0u;
+    if (!upload_u64_add(body_cap, overhead, &cap)) return UINT64_MAX;
+    return cap;
+}
+
+static uint64_t upload_chunk_framing_cap(const TriPiUploadSession *s) {
+    uint64_t cap = 0u;
+    if (!upload_u64_add((uint64_t)TRIPI_UPLOAD_MAX_CHUNK_OVERHEAD,
+                        s->received_bytes / 8u, &cap)) {
+        return UINT64_MAX;
+    }
+    return cap;
+}
+
+static bool upload_is_qdtext(unsigned char c) {
+    if (c == '\t' || c == ' ' || c == 0x21u) return true;
+    if (c >= 0x23u && c <= 0x5Bu) return true;
+    if (c >= 0x5Du && c <= 0x7Eu) return true;
+    if (c >= 0x80u) return true;
+    return false;
+}
+
+static bool upload_is_quoted_pair_char(unsigned char c) {
+    return (c == '\t' || c == ' ' || (c >= 0x21u && c <= 0x7Eu) || c >= 0x80u);
+}
+
+/* Strictly aligned with csrc/tripi_server_http.c parse_chunk_size_line():
+ * rejects bare trailing BWS after chunk-size or chunk-ext, enforces RFC 9110
+ * token/quoted-string grammar, and rejects >16 hex digits / uint64 overflow. */
 static TriPiUploadError upload_parse_chunk_size_line(const char *line, size_t len,
                                                      uint64_t *out_size) {
-    if (len == 0u) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+    if (!line || len == 0u) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
 
     size_t pos = 0u;
     size_t hex_digits = 0u;
@@ -1698,26 +1991,33 @@ static TriPiUploadError upload_parse_chunk_size_line(const char *line, size_t le
         if (hex_digits > TRIPI_UPLOAD_MAX_CHUNK_HEX_DIGITS) {
             return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
         }
-        if (val > (UINT64_MAX >> 4)) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+        if (val > (UINT64_MAX - (uint64_t)hv) / 16u) {
+            return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+        }
         val = (val << 4) | (uint64_t)hv;
         pos++;
     }
     if (hex_digits == 0u) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
 
-    /* Optional BWS before chunk-ext (RFC 9112 section 7.1.1). */
-    while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
-
-    /* Validate optional chunk extensions (;ext-name[=ext-val]). */
+    /* Optional chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ) */
     while (pos < len) {
+        size_t ws_start = pos;
+        while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+        if (pos == len) {
+            /* Bare trailing whitespace after chunk-size or chunk-ext with no ';' is invalid */
+            if (pos > ws_start) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+            break;
+        }
         if (line[pos] != ';') return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
-        pos++;
+        pos++; /* consume ';' */
         while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
         size_t name_start = pos;
         while (pos < len && upload_is_tchar((unsigned char)line[pos])) pos++;
         if (pos == name_start) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+        size_t after_name = pos;
         while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
         if (pos < len && line[pos] == '=') {
-            pos++;
+            pos++; /* consume '=' */
             while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
             if (pos >= len) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
             if (line[pos] == '"') {
@@ -1728,13 +2028,13 @@ static TriPiUploadError upload_parse_chunk_size_line(const char *line, size_t le
                     if (c == '\\') {
                         if (pos >= len) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
                         unsigned char esc = (unsigned char)line[pos++];
-                        if (esc != '\t' && (esc < 0x20u || esc == 0x7Fu)) {
+                        if (!upload_is_quoted_pair_char(esc)) {
                             return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
                         }
                     } else if (c == '"') {
                         closed = true;
                         break;
-                    } else if (c != '\t' && (c < 0x20u || c == 0x7Fu)) {
+                    } else if (!upload_is_qdtext(c)) {
                         return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
                     }
                 }
@@ -1744,7 +2044,12 @@ static TriPiUploadError upload_parse_chunk_size_line(const char *line, size_t le
                 while (pos < len && upload_is_tchar((unsigned char)line[pos])) pos++;
                 if (pos == val_start) return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
             }
-            while (pos < len && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+        } else if (pos == len && pos > after_name) {
+            return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+        } else {
+            if (pos < len && line[pos] != ';') {
+                return TRIPI_UPLOAD_ERR_INVALID_CHUNK;
+            }
         }
     }
 
@@ -1804,12 +2109,25 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
         return TRIPI_UPLOAD_CHUNK_ERROR;
     }
 
+    uint64_t max_wire_bytes = upload_chunk_wire_cap(s);
     size_t pos = 0u;
     while (pos < len && s->chunk_state != CHUNK_ST_DONE && s->chunk_state != CHUNK_ST_ERROR) {
         switch (s->chunk_state) {
             case CHUNK_ST_SIZE_LINE:
             case CHUNK_ST_TRAILERS: {
                 uint8_t b = wire[pos++];
+                if (s->chunk_wire_bytes >= max_wire_bytes ||
+                    s->chunk_framing_bytes >= upload_chunk_framing_cap(s)) {
+                    upload_set_err(err_buf, err_cap,
+                                   "chunked upload wire overhead exceeds limit");
+                    s->chunk_state = CHUNK_ST_ERROR;
+                    upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_TOO_LARGE, false);
+                    if (out_err) *out_err = TRIPI_UPLOAD_ERR_TOO_LARGE;
+                    if (out_consumed) *out_consumed = pos;
+                    return TRIPI_UPLOAD_CHUNK_ERROR;
+                }
+                s->chunk_wire_bytes++;
+                s->chunk_framing_bytes++;
                 if (b == 0u) {
                     upload_set_err(err_buf, err_cap, "embedded NUL byte in chunk framing");
                     s->chunk_state = CHUNK_ST_ERROR;
@@ -1831,6 +2149,17 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
                     s->chunk_line[s->chunk_line_len] = '\0';
 
                     if (s->chunk_state == CHUNK_ST_SIZE_LINE) {
+                        if (s->chunk_count >= TRIPI_UPLOAD_MAX_CHUNKS) {
+                            upload_set_err(err_buf, err_cap,
+                                           "chunked upload exceeds maximum chunk count");
+                            s->chunk_state = CHUNK_ST_ERROR;
+                            upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_TOO_LARGE, false);
+                            if (out_err) *out_err = TRIPI_UPLOAD_ERR_TOO_LARGE;
+                            if (out_consumed) *out_consumed = pos;
+                            return TRIPI_UPLOAD_CHUNK_ERROR;
+                        }
+                        s->chunk_count++;
+
                         uint64_t csz = 0u;
                         TriPiUploadError perr = upload_parse_chunk_size_line(
                             s->chunk_line, s->chunk_line_len, &csz);
@@ -1846,7 +2175,7 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
                         if (csz == 0u) {
                             s->chunk_state = CHUNK_ST_TRAILERS;
                         } else {
-                            /* Check declared chunk against object ceiling BEFORE accepting bytes! */
+                            /* Check declared chunk against object & wire ceilings BEFORE accepting bytes! */
                             uint64_t proj = 0u;
                             if (!upload_u64_add(s->received_bytes, csz, &proj) ||
                                 proj > s->max_object_bytes) {
@@ -1864,6 +2193,17 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
                                 s->chunk_state = CHUNK_ST_ERROR;
                                 upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_SIZE_MISMATCH, false);
                                 if (out_err) *out_err = TRIPI_UPLOAD_ERR_SIZE_MISMATCH;
+                                if (out_consumed) *out_consumed = pos;
+                                return TRIPI_UPLOAD_CHUNK_ERROR;
+                            }
+                            uint64_t proj_wire = 0u;
+                            if (!upload_u64_add(s->chunk_wire_bytes, csz, &proj_wire) ||
+                                proj_wire > max_wire_bytes) {
+                                upload_set_err(err_buf, err_cap,
+                                               "chunked upload wire size exceeds limit");
+                                s->chunk_state = CHUNK_ST_ERROR;
+                                upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_TOO_LARGE, false);
+                                if (out_err) *out_err = TRIPI_UPLOAD_ERR_TOO_LARGE;
                                 if (out_consumed) *out_consumed = pos;
                                 return TRIPI_UPLOAD_CHUNK_ERROR;
                             }
@@ -1934,6 +2274,7 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
                 TriPiUploadError werr = tripi_upload_write_chunk(s, wire + pos, take,
                                                                  err_buf, err_cap);
                 pos += take;
+                s->chunk_wire_bytes += (uint64_t)take;
                 if (werr != TRIPI_UPLOAD_OK) {
                     s->chunk_state = CHUNK_ST_ERROR;
                     if (out_err) *out_err = werr;
@@ -1949,6 +2290,18 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
 
             case CHUNK_ST_DATA_CR: {
                 uint8_t b = wire[pos++];
+                if (s->chunk_wire_bytes >= max_wire_bytes ||
+                    s->chunk_framing_bytes >= upload_chunk_framing_cap(s)) {
+                    upload_set_err(err_buf, err_cap,
+                                   "chunked upload wire overhead exceeds limit");
+                    s->chunk_state = CHUNK_ST_ERROR;
+                    upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_TOO_LARGE, false);
+                    if (out_err) *out_err = TRIPI_UPLOAD_ERR_TOO_LARGE;
+                    if (out_consumed) *out_consumed = pos;
+                    return TRIPI_UPLOAD_CHUNK_ERROR;
+                }
+                s->chunk_wire_bytes++;
+                s->chunk_framing_bytes++;
                 if (b != '\r') {
                     upload_set_err(err_buf, err_cap, "missing CR after chunk payload");
                     s->chunk_state = CHUNK_ST_ERROR;
@@ -1963,6 +2316,18 @@ TriPiUploadChunkResult tripi_upload_feed_chunked(TriPiUploadSession *s,
 
             case CHUNK_ST_DATA_LF: {
                 uint8_t b = wire[pos++];
+                if (s->chunk_wire_bytes >= max_wire_bytes ||
+                    s->chunk_framing_bytes >= upload_chunk_framing_cap(s)) {
+                    upload_set_err(err_buf, err_cap,
+                                   "chunked upload wire overhead exceeds limit");
+                    s->chunk_state = CHUNK_ST_ERROR;
+                    upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_TOO_LARGE, false);
+                    if (out_err) *out_err = TRIPI_UPLOAD_ERR_TOO_LARGE;
+                    if (out_consumed) *out_consumed = pos;
+                    return TRIPI_UPLOAD_CHUNK_ERROR;
+                }
+                s->chunk_wire_bytes++;
+                s->chunk_framing_bytes++;
                 if (b != '\n') {
                     upload_set_err(err_buf, err_cap, "missing LF after chunk payload CR");
                     s->chunk_state = CHUNK_ST_ERROR;
@@ -2083,6 +2448,8 @@ TriPiUploadError tripi_upload_commit(TriPiUploadSession *s,
     obj.expires_mono = (pol->ttl_sec > 0.0) ? (now + pol->ttl_sec) : 0.0;
 
     char parent_dir[TRIPI_UPLOAD_MAX_PATH_LEN];
+    char art_thash[17];
+    art_thash[0] = '\0';
     if (s->ns == TRIPI_UPLOAD_NS_MODEL_BLOB) {
         (void)snprintf(obj.object_id, sizeof(obj.object_id), "sha256:%s", computed_hex);
         (void)snprintf(parent_dir, sizeof(parent_dir), "%s", s->store->blobs_sha256_dir);
@@ -2094,21 +2461,29 @@ TriPiUploadError tripi_upload_commit(TriPiUploadSession *s,
             return TRIPI_UPLOAD_ERR_IO;
         }
     } else {
-        char thash[17];
-        upload_tenant_dir_hash(s->tenant_id, thash);
+        upload_tenant_dir_hash(s->tenant_id, art_thash);
         int dn = snprintf(parent_dir, sizeof(parent_dir), "%s/%s",
-                          s->store->ns_dir[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT], thash);
+                          s->store->ns_dir[TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT], art_thash);
         if (dn <= 0 || (size_t)dn >= sizeof(parent_dir) || upload_ensure_dir(parent_dir) != 0) {
             upload_set_err(err_buf, err_cap, "failed creating tenant artifact directory");
             upload_session_cleanup_fail(s, TRIPI_UPLOAD_ERR_IO, false);
             return TRIPI_UPLOAD_ERR_IO;
         }
-        /* Generate opaque server ID: file_<32-hex>. */
+        /* Generate unpredictable opaque server ID mixed with 128-bit CSPRNG: file_<32-hex>. */
+        uint8_t id_rnd[16];
+        (void)tripi_csprng_bytes(id_rnd, sizeof(id_rnd));
         char id_seed[192];
         int islen = snprintf(id_seed, sizeof(id_seed), "art:%s:%s:%" PRIu64 ":%d:%.9f",
-                             thash, computed_hex, s->seq_id, (int)getpid(), now);
+                             art_thash, computed_hex, s->seq_id, (int)getpid(), now);
+        TriPiSha256 oid_sha;
+        uint8_t oid_dig[TRIPI_SHA256_BYTES];
         char oid_hex[TRIPI_SHA256_HEX];
-        tripi_sha256_bytes_hex(id_seed, islen > 0 ? (size_t)islen : 0u, oid_hex);
+        tripi_sha256_init(&oid_sha);
+        tripi_sha256_update(&oid_sha, "tripi.upload.id.v2:", 19u);
+        tripi_sha256_update(&oid_sha, id_rnd, sizeof(id_rnd));
+        tripi_sha256_update(&oid_sha, id_seed, islen > 0 ? (size_t)islen : 0u);
+        tripi_sha256_final(&oid_sha, oid_dig);
+        tripi_sha256_hex(oid_dig, oid_hex);
         (void)snprintf(obj.object_id, sizeof(obj.object_id), "file_%.32s", oid_hex);
         int pn = snprintf(obj.final_path, sizeof(obj.final_path), "%s/%s.bin",
                           parent_dir, obj.object_id);
@@ -2215,6 +2590,7 @@ TriPiUploadError tripi_upload_commit(TriPiUploadSession *s,
         return TRIPI_UPLOAD_ERR_QUOTA_EXCEEDED;
     }
     slot->in_use = true;
+    (void)snprintf(slot->tenant_hash, sizeof(slot->tenant_hash), "%s", art_thash);
     slot->obj = obj;
     s->store->catalog_used++;
 

@@ -14,7 +14,7 @@
 #    lives exclusively under /var/lib/tripi owned by non-root user `tripi`.
 
 ARG BASE_IMAGE=debian:trixie-slim
-ARG TRIPI_VERSION=1.19.0
+ARG TRIPI_VERSION=1.20.0
 ARG TRIPI_PREFIX=/usr/local
 ARG TRIPI_LTO=1
 ARG TRIPI_WERROR=1

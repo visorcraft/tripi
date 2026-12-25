@@ -1938,6 +1938,378 @@ static void test_disabled_path_zero_overhead(void) {
     printf("  [disabled-path zero-overhead & parity] PASS\n");
 }
 
+/* ============================================================================
+ * 11. Phase 2b Adversarial Hardening Regressions (Mask Error Propagation,
+ *     Strict oneOf & Sibling Keywords, Extra-Key Fail-Closed, Nullable Loops,
+ *     Compile-Op Metering)
+ * ============================================================================ */
+
+static bool gbnf_accepts_exact(const TriPiGrammar *g, const char *s) {
+    TriPiGrammarState *st = tripi_grammar_state_create(g);
+    if (!st) return false;
+    size_t len = strlen(s);
+    TriPiGrammarStatus rc = (len > 0u) ? tripi_grammar_state_advance_bytes(st, s, len) : TRIPI_GRAMMAR_OK;
+    bool ok = (rc == TRIPI_GRAMMAR_OK) && tripi_grammar_can_accept_eos(st) &&
+              (tripi_grammar_state_finish(st, true) == TRIPI_GRAMMAR_OK);
+    tripi_grammar_state_destroy(st);
+    return ok;
+}
+
+static void test_phase2b_hardening(void) {
+    TriPiGrammarStatus st = TRIPI_GRAMMAR_OK;
+    char err[256] = {0};
+
+    /* 11a. Mask computation propagates DEPTH_EXCEEDED & STATE_LIMIT without poisoning cache */
+    {
+        /* DEPTH_EXCEEDED during prefix-trie stepping (d=2 inside prefix_st) */
+        TriPiGrammarLimits lim;
+        tripi_grammar_limits_default(&lim);
+        lim.max_stack_depth = 3u;
+        lim.max_mask_cache  = 4u;
+        const char *nested_g = "root ::= \"[\" root \"]\" | \"x\"\n";
+        TriPiGrammar *g = tripi_grammar_compile_gbnf(nested_g, strlen(nested_g), &lim, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK, "compile nested_g: %s", err);
+
+        TriPiGrammarTokenInfo bad_toks[] = {
+            { "<eos>", 5u, true,  true  },
+            { "[",     1u, false, false },
+            { "[[[[",  4u, false, false }, /* triggers DEPTH_EXCEEDED */
+            { "x",     1u, false, false },
+        };
+        TriPiGrammarTokenInfo good_toks[] = {
+            { "<eos>", 5u, true,  true  },
+            { "[",     1u, false, false },
+            { "x",     1u, false, false },
+        };
+        TriPiGrammarVocab *v_bad  = tripi_grammar_vocab_create(bad_toks, 4, 0xBAD1ULL);
+        TriPiGrammarVocab *v_good = tripi_grammar_vocab_create(good_toks, 3, 0x600DULL);
+        TriPiGrammarState *gs     = tripi_grammar_state_create(g);
+        CHECK(v_bad && v_good && gs, "create vocabs/state");
+
+        uint64_t mb[2] = { 0xFFFFFFFFFFFFFFFFULL, 0 };
+        int32_t na = 99;
+        TriPiGrammarStatus mrc = tripi_grammar_compute_vocab_mask(gs, v_bad, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_ERR_DEPTH_EXCEEDED && na == 0 && mb[0] == 0ULL,
+              "expected DEPTH_EXCEEDED from compute_vocab_mask, got %s (na=%d)",
+              tripi_grammar_status_str(mrc), na);
+
+        TriPiGrammarStateStats stats;
+        tripi_grammar_state_stats(gs, &stats);
+        CHECK(stats.mask_cache_entries == 0u && stats.mask_cache_hits == 0u,
+              "failed mask must NOT populate cache (entries=%u hits=%llu)",
+              stats.mask_cache_entries, (unsigned long long)stats.mask_cache_hits);
+
+        /* Second call must STILL return DEPTH_EXCEEDED (never a cached IMPOSSIBLE!) */
+        mrc = tripi_grammar_compute_vocab_mask(gs, v_bad, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_ERR_DEPTH_EXCEEDED && na == 0,
+              "second call must still return DEPTH_EXCEEDED, got %s", tripi_grammar_status_str(mrc));
+        tripi_grammar_state_stats(gs, &stats);
+        CHECK(stats.mask_cache_entries == 0u && stats.mask_cache_hits == 0u,
+              "repeated error must not poison cache");
+
+        /* Valid vocab caches cleanly */
+        mrc = tripi_grammar_compute_vocab_mask(gs, v_good, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_OK && na == 2 &&
+              tripi_grammar_mask_test(mb, 1) && tripi_grammar_mask_test(mb, 2),
+              "v_good mask must succeed with '[' and 'x'");
+        tripi_grammar_state_stats(gs, &stats);
+        CHECK(stats.mask_cache_entries == 1u, "v_good should occupy 1 cache slot");
+
+        /* Subsequent error with v_bad must NOT evict or corrupt v_good's cached entry */
+        TriPiGrammarAllowCtx actx;
+        mrc = tripi_grammar_allow_ctx_prepare(&actx, gs, v_bad);
+        CHECK(mrc == TRIPI_GRAMMAR_ERR_DEPTH_EXCEEDED && actx.mask_bits == NULL &&
+              !tripi_grammar_allow_token(1, &actx),
+              "allow_ctx_prepare must propagate DEPTH_EXCEEDED");
+
+        mrc = tripi_grammar_compute_vocab_mask(gs, v_good, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_OK && na == 2, "v_good must still hit intact cache");
+        tripi_grammar_state_stats(gs, &stats);
+        CHECK(stats.mask_cache_hits == 1u && stats.mask_cache_entries == 1u,
+              "v_good cache entry must remain uncorrupted (hits=%llu entries=%u)",
+              (unsigned long long)stats.mask_cache_hits, stats.mask_cache_entries);
+
+        tripi_grammar_state_destroy(gs);
+        tripi_grammar_vocab_destroy(v_bad);
+        tripi_grammar_vocab_destroy(v_good);
+        tripi_grammar_destroy(g);
+
+        /* STATE_LIMIT at first byte (b0), prefix_st (d=1), and rolling tail (d>=24) */
+        tripi_grammar_limits_default(&lim);
+        lim.max_active_states = 4u;
+        lim.max_mask_cache    = 4u;
+        const char *sl_b0_g =
+            "root ::= \"a\" br\n"
+            "br ::= \"b\" \"1\" | \"b\" \"2\" | \"b\" \"3\" | \"b\" \"4\" | \"b\" \"5\" | \"b\" \"6\"\n";
+        g = tripi_grammar_compile_gbnf(sl_b0_g, strlen(sl_b0_g), &lim, &st, err, sizeof(err));
+        CHECK(g != NULL, "compile sl_b0_g");
+        gs = tripi_grammar_state_create(g);
+        CHECK(gs != NULL, "state create sl_b0_g");
+        TriPiGrammarTokenInfo sl_toks[] = {
+            { "<eos>", 5u, true,  true  },
+            { "a",     1u, false, false },
+            { "ab1",   3u, false, false },
+        };
+        TriPiGrammarVocab *v_sl = tripi_grammar_vocab_create(sl_toks, 3, 0x51A7ULL);
+        CHECK(v_sl != NULL, "vocab sl");
+        mrc = tripi_grammar_compute_vocab_mask(gs, v_sl, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_ERR_STATE_LIMIT && na == 0,
+              "b0 STATE_LIMIT must propagate, got %s", tripi_grammar_status_str(mrc));
+        tripi_grammar_state_stats(gs, &stats);
+        CHECK(stats.mask_cache_entries == 0u, "b0 STATE_LIMIT must not cache");
+        mrc = tripi_grammar_compute_vocab_mask(gs, v_sl, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_ERR_STATE_LIMIT && na == 0,
+              "b0 STATE_LIMIT retry must still return STATE_LIMIT, got %s", tripi_grammar_status_str(mrc));
+        tripi_grammar_state_destroy(gs);
+        tripi_grammar_vocab_destroy(v_sl);
+        tripi_grammar_destroy(g);
+
+        /* STATE_LIMIT in rolling tail (d >= 24) */
+        const char *sl_tail_g =
+            "root ::= \"aaaaaaaaaaaaaaaaaaaaaaaaaa\" br\n"
+            "br ::= \"b\" \"1\" | \"b\" \"2\" | \"b\" \"3\" | \"b\" \"4\" | \"b\" \"5\" | \"b\" \"6\"\n";
+        g = tripi_grammar_compile_gbnf(sl_tail_g, strlen(sl_tail_g), &lim, &st, err, sizeof(err));
+        CHECK(g != NULL, "compile sl_tail_g");
+        gs = tripi_grammar_state_create(g);
+        CHECK(gs != NULL, "state create sl_tail_g");
+        TriPiGrammarTokenInfo tail_toks[] = {
+            { "<eos>", 5u, true, true },
+            { "aaaaaaaaaaaaaaaaaaaaaaaaaab1", 28u, false, false },
+        };
+        TriPiGrammarVocab *v_tail = tripi_grammar_vocab_create(tail_toks, 2, 0x7A11ULL);
+        CHECK(v_tail != NULL, "vocab tail");
+        mrc = tripi_grammar_compute_vocab_mask(gs, v_tail, mb, 2u, &na);
+        CHECK(mrc == TRIPI_GRAMMAR_ERR_STATE_LIMIT && na == 0,
+              "rolling-tail STATE_LIMIT must propagate, got %s", tripi_grammar_status_str(mrc));
+        tripi_grammar_state_stats(gs, &stats);
+        CHECK(stats.mask_cache_entries == 0u, "rolling-tail STATE_LIMIT must not cache");
+        tripi_grammar_state_destroy(gs);
+        tripi_grammar_vocab_destroy(v_tail);
+        tripi_grammar_destroy(g);
+    }
+
+    /* 11b. Strict oneOf overlap rejection & disjoint oneOf acceptance */
+    {
+        static const char *const bad_oneof[] = {
+            "{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"string\"}]}",
+            "{\"oneOf\":[{\"type\":\"integer\"},{\"type\":\"number\"}]}",
+            "{\"oneOf\":[{\"type\":\"integer\",\"maximum\":10},{\"type\":\"integer\",\"minimum\":10}]}",
+            "{\"oneOf\":[{\"enum\":[\"a\",\"b\"]},{\"enum\":[\"b\",\"c\"]}]}",
+            "{\"oneOf\":[{\"const\":{\"x\":1,\"y\":2}},{\"const\":{\"y\":2,\"x\":1}}]}",
+            "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"]},"
+                        "{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"string\"}},\"required\":[\"b\"]}]}",
+            "{\"oneOf\":[{\"type\":\"object\",\"additionalProperties\":false},"
+                        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false}]}",
+            "{\"oneOf\":[{},{\"type\":\"null\"}]}",
+        };
+        for (size_t i = 0; i < sizeof(bad_oneof) / sizeof(bad_oneof[0]); i++) {
+            TriPiGrammar *g = tripi_grammar_compile_json_schema(
+                bad_oneof[i], strlen(bad_oneof[i]), NULL, &st, err, sizeof(err));
+            CHECK(g == NULL && st == TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+                  "overlapping oneOf[%zu] must fail UNSUPPORTED in strict mode, got %s (%s)",
+                  i, tripi_grammar_status_str(st), err);
+        }
+
+        static const char *const good_oneof[] = {
+            "{\"oneOf\":[{\"type\":\"string\"},{\"type\":\"integer\"},{\"type\":\"null\"}]}",
+            "{\"oneOf\":[{\"type\":\"integer\",\"maximum\":10},{\"type\":\"integer\",\"minimum\":11}]}",
+            "{\"oneOf\":[{\"enum\":[\"a\",\"b\"]},{\"enum\":[\"c\",\"d\"]}]}",
+            "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"}},\"required\":[\"kind\"]},"
+                        "{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"}},\"required\":[\"kind\"]}]}",
+            "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false},"
+                        "{\"type\":\"object\",\"properties\":{\"b\":{\"type\":\"string\"}},\"required\":[\"b\"],\"additionalProperties\":false}]}",
+            "{\"$defs\":{\"A\":{\"const\":\"x\"},\"B\":{\"const\":\"y\"}},\"oneOf\":[{\"$ref\":\"#/$defs/A\"},{\"$ref\":\"#/$defs/B\"}]}",
+        };
+        for (size_t i = 0; i < sizeof(good_oneof) / sizeof(good_oneof[0]); i++) {
+            TriPiGrammar *g = tripi_grammar_compile_json_schema(
+                good_oneof[i], strlen(good_oneof[i]), NULL, &st, err, sizeof(err));
+            CHECK(g != NULL && st == TRIPI_GRAMMAR_OK,
+                  "disjoint oneOf[%zu] must compile in strict mode, got %s (%s)",
+                  i, tripi_grammar_status_str(st), err);
+            tripi_grammar_destroy(g);
+        }
+    }
+
+    /* 11c. Strict sibling keyword rejection on $ref / const / enum / anyOf / oneOf */
+    {
+        static const char *const bad_siblings[] = {
+            "{\"$defs\":{\"S\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/S\",\"minLength\":2}",
+            "{\"const\":\"hi\",\"minLength\":5}",
+            "{\"const\":\"a\",\"enum\":[\"a\",\"b\"]}",
+            "{\"type\":\"string\",\"enum\":[\"a\",\"bb\"],\"minLength\":2}",
+            "{\"type\":\"string\",\"anyOf\":[{\"minLength\":1},{\"maxLength\":3}]}",
+            "{\"properties\":{\"k\":{\"type\":\"integer\"}},\"oneOf\":[{\"type\":\"object\"},{\"type\":\"null\"}]}",
+        };
+        for (size_t i = 0; i < sizeof(bad_siblings) / sizeof(bad_siblings[0]); i++) {
+            TriPiGrammar *g = tripi_grammar_compile_json_schema(
+                bad_siblings[i], strlen(bad_siblings[i]), NULL, &st, err, sizeof(err));
+            CHECK(g == NULL && st == TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+                  "bad_siblings[%zu] must fail UNSUPPORTED in strict mode, got %s (%s)",
+                  i, tripi_grammar_status_str(st), err);
+
+            /* Non-strict mode remains lenient */
+            TriPiGrammarLimits nslim;
+            tripi_grammar_limits_default(&nslim);
+            nslim.strict = false;
+            g = tripi_grammar_compile_json_schema(
+                bad_siblings[i], strlen(bad_siblings[i]), &nslim, &st, err, sizeof(err));
+            CHECK(g != NULL && st == TRIPI_GRAMMAR_OK,
+                  "bad_siblings[%zu] should compile in non-strict mode, got %s (%s)",
+                  i, tripi_grammar_status_str(st), err);
+            tripi_grammar_destroy(g);
+        }
+
+        /* Annotations & $defs/definitions remain allowed as siblings in strict mode */
+        const char *ok_ref_annot =
+            "{\"$defs\":{\"S\":{\"type\":\"string\"}},\"title\":\"T\",\"description\":\"D\",\"$ref\":\"#/$defs/S\"}";
+        TriPiGrammar *g = tripi_grammar_compile_json_schema(
+            ok_ref_annot, strlen(ok_ref_annot), NULL, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK, "annotations+$defs+$ref must succeed: %s", err);
+        tripi_grammar_destroy(g);
+    }
+
+    /* 11d. gb_make_extra_key_rule fails closed in strict mode for non-ASCII / >256B keys */
+    {
+        /* Non-ASCII key with additionalProperties allowed -> UNSUPPORTED in strict=true */
+        const char *non_ascii_addl =
+            "{\"type\":\"object\",\"properties\":{\"caf\\u00e9\":{\"type\":\"integer\"}},"
+            "\"additionalProperties\":{\"type\":\"string\"}}";
+        TriPiGrammar *g = tripi_grammar_compile_json_schema(
+            non_ascii_addl, strlen(non_ascii_addl), NULL, &st, err, sizeof(err));
+        CHECK(g == NULL && st == TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+              "non-ASCII key + additionalProperties must fail UNSUPPORTED in strict mode, got %s",
+              tripi_grammar_status_str(st));
+
+        /* Same non-ASCII key with additionalProperties:false -> OK */
+        const char *non_ascii_closed =
+            "{\"type\":\"object\",\"properties\":{\"caf\\u00e9\":{\"type\":\"integer\"}},"
+            "\"additionalProperties\":false}";
+        g = tripi_grammar_compile_json_schema(
+            non_ascii_closed, strlen(non_ascii_closed), NULL, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK,
+              "non-ASCII key + additionalProperties:false must succeed: %s", err);
+        tripi_grammar_destroy(g);
+
+        /* >256 bytes of known keys with additionalProperties allowed -> UNSUPPORTED in strict=true */
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 1024u);
+        tripi_jb_puts(&jb, "{\"type\":\"object\",\"properties\":{");
+        for (int i = 0; i < 20; i++) {
+            char kv[64];
+            int n = snprintf(kv, sizeof(kv), "%s\"long_property_key_%02d\":{\"type\":\"integer\"}",
+                             i ? "," : "", i);
+            tripi_jb_raw(&jb, kv, (size_t)n);
+        }
+        tripi_jb_puts(&jb, "},\"additionalProperties\":{\"type\":\"string\"}}");
+        g = tripi_grammar_compile_json_schema(jb.buf, jb.len, NULL, &st, err, sizeof(err));
+        CHECK(g == NULL && st == TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+              ">256B known keys + additionalProperties must fail UNSUPPORTED in strict mode, got %s",
+              tripi_grammar_status_str(st));
+
+        /* Non-strict mode still falls back */
+        TriPiGrammarLimits nslim;
+        tripi_grammar_limits_default(&nslim);
+        nslim.strict = false;
+        g = tripi_grammar_compile_json_schema(jb.buf, jb.len, &nslim, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK,
+              ">256B known keys + additionalProperties in non-strict mode should succeed: %s", err);
+        tripi_grammar_destroy(g);
+        tripi_jb_free(&jb);
+    }
+
+    /* 11e. fix_nullable_loop_rules preserves multi-element all-nullable productions */
+    {
+        const char *g_star =
+            "root ::= a*\n"
+            "a ::= b c\n"
+            "b ::= \"x\" | \"\"\n"
+            "c ::= \"y\" | \"\"\n";
+        TriPiGrammar *g = tripi_grammar_compile_gbnf(g_star, strlen(g_star), NULL, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK, "compile nullable-loop a*: %s", err);
+        CHECK(gbnf_accepts_exact(g, ""),     "a* must accept \"\"");
+        CHECK(gbnf_accepts_exact(g, "x"),    "a* must accept \"x\"");
+        CHECK(gbnf_accepts_exact(g, "y"),    "a* must accept \"y\"");
+        CHECK(gbnf_accepts_exact(g, "xy"),   "a* must accept \"xy\"");
+        CHECK(gbnf_accepts_exact(g, "yx"),   "a* must accept \"yx\"");
+        CHECK(gbnf_accepts_exact(g, "xxyy"), "a* must accept \"xxyy\"");
+        CHECK(gbnf_accepts_exact(g, "xyxy"), "a* must accept \"xyxy\"");
+        CHECK(!gbnf_accepts_exact(g, "z"),   "a* must reject \"z\"");
+        CHECK(!gbnf_accepts_exact(g, "xz"),  "a* must reject \"xz\"");
+        tripi_grammar_destroy(g);
+
+        /* Also verify a+ and nested nullable loops */
+        const char *g_plus =
+            "root ::= a+\n"
+            "a ::= b c\n"
+            "b ::= \"x\" | \"\"\n"
+            "c ::= \"y\" | \"\"\n";
+        g = tripi_grammar_compile_gbnf(g_plus, strlen(g_plus), NULL, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK, "compile nullable-loop a+: %s", err);
+        CHECK(gbnf_accepts_exact(g, "") && gbnf_accepts_exact(g, "x") &&
+              gbnf_accepts_exact(g, "y") && gbnf_accepts_exact(g, "xy") &&
+              !gbnf_accepts_exact(g, "z"), "a+ nullable loop language mismatch");
+        tripi_grammar_destroy(g);
+
+        const char *g_nested =
+            "root ::= a*\n"
+            "a ::= b*\n"
+            "b ::= \"x\" | \"\"\n";
+        g = tripi_grammar_compile_gbnf(g_nested, strlen(g_nested), NULL, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK, "compile nested nullable loop: %s", err);
+        CHECK(gbnf_accepts_exact(g, "") && gbnf_accepts_exact(g, "x") &&
+              gbnf_accepts_exact(g, "xxx") && !gbnf_accepts_exact(g, "y"),
+              "nested nullable loop language mismatch");
+        tripi_grammar_destroy(g);
+
+        const char *g_pure_eps =
+            "root ::= a*\n"
+            "a ::= e e\n"
+            "e ::= \"\"\n";
+        g = tripi_grammar_compile_gbnf(g_pure_eps, strlen(g_pure_eps), NULL, &st, err, sizeof(err));
+        CHECK(g != NULL && st == TRIPI_GRAMMAR_OK, "compile pure-eps loop: %s", err);
+        CHECK(gbnf_accepts_exact(g, "") && !gbnf_accepts_exact(g, "x"),
+              "pure-eps loop must accept only \"\"");
+        tripi_grammar_destroy(g);
+    }
+
+    /* 11f. compute_nullable & prune_unproductive charge gb_charge() against max_compile_ops */
+    {
+        /* 600-rule chain requires ~180K fixed-point iterations -> hits max_compile_ops=50000 */
+        TriPiJsonBuf gb_null, gb_prod;
+        tripi_jb_init(&gb_null, 16384u);
+        tripi_jb_init(&gb_prod, 16384u);
+        tripi_jb_puts(&gb_null, "root ::= r0\n");
+        tripi_jb_puts(&gb_prod, "root ::= r0\n");
+        for (int i = 0; i < 600; i++) {
+            char line[48];
+            int n = snprintf(line, sizeof(line), "r%d ::= r%d\n", i, i + 1);
+            tripi_jb_raw(&gb_null, line, (size_t)n);
+            tripi_jb_raw(&gb_prod, line, (size_t)n);
+        }
+        tripi_jb_puts(&gb_null, "r600 ::= \"\"\n");
+        tripi_jb_puts(&gb_prod, "r600 ::= \"a\"\n");
+
+        TriPiGrammarLimits lim;
+        tripi_grammar_limits_default(&lim);
+        lim.max_compile_ops = 50000u;
+
+        TriPiGrammar *g = tripi_grammar_compile_gbnf(gb_null.buf, gb_null.len, &lim, &st, err, sizeof(err));
+        CHECK(g == NULL && st == TRIPI_GRAMMAR_ERR_BUDGET_EXCEEDED,
+              "600-rule nullable chain must hit BUDGET_EXCEEDED in compute_nullable, got %s",
+              tripi_grammar_status_str(st));
+
+        g = tripi_grammar_compile_gbnf(gb_prod.buf, gb_prod.len, &lim, &st, err, sizeof(err));
+        CHECK(g == NULL && st == TRIPI_GRAMMAR_ERR_BUDGET_EXCEEDED,
+              "600-rule productive chain must hit BUDGET_EXCEEDED in prune_unproductive, got %s",
+              tripi_grammar_status_str(st));
+
+        tripi_jb_free(&gb_null);
+        tripi_jb_free(&gb_prod);
+    }
+
+    printf("  [phase2b hardening (mask errors/oneOf/siblings/extra-key/nullable-loop/ops)] PASS\n");
+}
+
 int main(void) {
     (void)setlocale(LC_CTYPE, "C.UTF-8");
     printf("=== test_grammar_unit (E5 Constrained Decoding) ===\n");
@@ -1952,6 +2324,7 @@ int main(void) {
     test_mask_before_truncation_with_sampler();
     test_concurrent_multi_choice_tsan(vocabs[1]);
     test_disabled_path_zero_overhead();
+    test_phase2b_hardening();
 
     for (int f = 0; f < 3; f++) tripi_grammar_vocab_destroy(vocabs[f]);
 

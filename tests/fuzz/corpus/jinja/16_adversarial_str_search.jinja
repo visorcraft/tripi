@@ -1,0 +1,1 @@
+{% set s = 'a' * 2048 %}{% set p = ('a' * 1023) ~ 'b' %}{% set rp = 'b' ~ ('a' * 1023) %}{{ s.find(p) }}|{{ p in s }}|{{ s.replace(p, 'z') | length }}|{{ s.split(p) | length }}|{{ s.rsplit(rp) | length }}

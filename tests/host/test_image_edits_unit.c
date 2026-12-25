@@ -1884,6 +1884,260 @@ static int test_extended_png_dynamic_huff_plte_and_multipart_edge_cases(void) {
 }
 
 /* ============================================================================
+ * Test 9: Phase 2c Adversarial Hardening (DEFLATE Empty-Block Bomb, IDAT Peak
+ *         Memory Budget, Part Content-Type CTL Rejection, RFC 2046 Boundary LWSP)
+ * ============================================================================ */
+
+static uint8_t *build_png_with_zlib(int w, int h, const uint8_t *zbuf, size_t zlen,
+                                    size_t *out_len) {
+    size_t total = 8u + 25u + (12u + zlen) + 12u;
+    uint8_t *png = (uint8_t *)malloc(total);
+    if (!png) return NULL;
+    static const uint8_t sig[8] = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+    uint8_t *p = png;
+    memcpy(p, sig, 8u); p += 8u;
+
+    put_be32(p, 13u); p += 4u;
+    uint8_t *cs = p;
+    memcpy(p, "IHDR", 4u); p += 4u;
+    put_be32(p, (uint32_t)w); p += 4u;
+    put_be32(p, (uint32_t)h); p += 4u;
+    *p++ = 8u; *p++ = 2u; *p++ = 0u; *p++ = 0u; *p++ = 0u;
+    put_be32(p, test_crc32(cs, 17u)); p += 4u;
+
+    put_be32(p, (uint32_t)zlen); p += 4u;
+    cs = p;
+    memcpy(p, "IDAT", 4u); p += 4u;
+    memcpy(p, zbuf, zlen); p += zlen;
+    put_be32(p, test_crc32(cs, 4u + zlen)); p += 4u;
+
+    put_be32(p, 0u); p += 4u;
+    memcpy(p, "IEND", 4u); p += 4u;
+    put_be32(p, 0xAE426082u); p += 4u;
+
+    *out_len = (size_t)(p - png);
+    return png;
+}
+
+typedef struct {
+    char   part0_body[256];
+    size_t part0_len;
+    char   part1_body[256];
+    size_t part1_len;
+    int    parts_ended;
+} LwspCapture;
+
+static TriPiImageEditError lwsp_on_data(const TriPiMultipartPartMeta *meta,
+                                        const uint8_t *data, size_t len, void *user,
+                                        char *err_buf, size_t err_cap) {
+    (void)err_buf; (void)err_cap;
+    LwspCapture *cap = (LwspCapture *)user;
+    if (meta->part_index == 0u && cap->part0_len + len < sizeof(cap->part0_body)) {
+        memcpy(cap->part0_body + cap->part0_len, data, len);
+        cap->part0_len += len;
+        cap->part0_body[cap->part0_len] = '\0';
+    } else if (meta->part_index == 1u && cap->part1_len + len < sizeof(cap->part1_body)) {
+        memcpy(cap->part1_body + cap->part1_len, data, len);
+        cap->part1_len += len;
+        cap->part1_body[cap->part1_len] = '\0';
+    }
+    return TRIPI_IMGEDIT_OK;
+}
+
+static TriPiImageEditError lwsp_on_end(const TriPiMultipartPartMeta *meta,
+                                       uint64_t part_bytes, void *user,
+                                       char *err_buf, size_t err_cap) {
+    (void)meta; (void)part_bytes; (void)err_buf; (void)err_cap;
+    LwspCapture *cap = (LwspCapture *)user;
+    cap->parts_ended++;
+    return TRIPI_IMGEDIT_OK;
+}
+
+static int test_phase2c_image_edit_hardening(void) {
+    char err[256] = {0};
+    TriPiImageEditLimits lim;
+    tripi_image_edit_limits_default(&lim);
+
+    /* 1. DEFLATE empty-block CPU bomb (fixed Huffman BTYPE=1: 200 empty blocks + 1 final block) */
+    {
+        uint8_t raw[4] = { 0u, 11u, 22u, 33u }; /* 1x1 RGB scanline */
+        TestBitWriter bw;
+        memset(&bw, 0, sizeof(bw));
+        bw_push_bits(&bw, 0x78u, 8);
+        bw_push_bits(&bw, 0x9Cu, 8);
+        for (int b = 0; b < 200; b++) {
+            bw_push_bits(&bw, 0u, 1); /* BFINAL=0 */
+            bw_push_bits(&bw, 1u, 2); /* BTYPE=1 (fixed Huffman) */
+            bw_emit_fixed_lit(&bw, 256); /* immediate EOB -> empty block! */
+        }
+        bw_push_bits(&bw, 1u, 1); /* BFINAL=1 */
+        bw_push_bits(&bw, 1u, 2);
+        for (size_t i = 0; i < sizeof(raw); i++) bw_emit_fixed_lit(&bw, raw[i]);
+        bw_emit_fixed_lit(&bw, 256);
+        bw_flush(&bw);
+        size_t zlen = bw.len + 4u;
+        uint8_t *zbuf = (uint8_t *)realloc(bw.buf, zlen);
+        CHECK(zbuf != NULL);
+        put_be32(zbuf + bw.len, test_adler32(raw, sizeof(raw)));
+
+        size_t plen = 0u;
+        uint8_t *png = build_png_with_zlib(1, 1, zbuf, zlen, &plen);
+        CHECK(png != NULL);
+        TriPiImageBuf decoded;
+        CHECK(tripi_image_decode_png(png, plen, &lim, &decoded, err, sizeof(err))
+              == TRIPI_IMGEDIT_ERR_INVALID_IMAGE);
+        CHECK(strstr(err, "block") != NULL);
+        free(png);
+        free(zbuf);
+    }
+
+    /* 2. DEFLATE empty stored-block bomb (BTYPE=0: 100 zero-length stored blocks) */
+    {
+        uint8_t raw[4] = { 0u, 1u, 2u, 3u };
+        size_t zlen = 2u + 100u * 5u + (5u + sizeof(raw)) + 4u;
+        uint8_t *zbuf = (uint8_t *)malloc(zlen);
+        CHECK(zbuf != NULL);
+        size_t off = 0u;
+        zbuf[off++] = 0x78u; zbuf[off++] = 0x01u;
+        for (int b = 0; b < 100; b++) {
+            zbuf[off++] = 0x00u; /* BFINAL=0, BTYPE=0 */
+            zbuf[off++] = 0x00u; zbuf[off++] = 0x00u;
+            zbuf[off++] = 0xFFu; zbuf[off++] = 0xFFu;
+        }
+        zbuf[off++] = 0x01u; /* BFINAL=1, BTYPE=0 */
+        zbuf[off++] = 4u; zbuf[off++] = 0u;
+        zbuf[off++] = (uint8_t)~4u; zbuf[off++] = 0xFFu;
+        memcpy(zbuf + off, raw, sizeof(raw)); off += sizeof(raw);
+        put_be32(zbuf + off, test_adler32(raw, sizeof(raw))); off += 4u;
+
+        size_t plen = 0u;
+        uint8_t *png = build_png_with_zlib(1, 1, zbuf, off, &plen);
+        CHECK(png != NULL);
+        TriPiImageBuf decoded;
+        CHECK(tripi_image_decode_png(png, plen, &lim, &decoded, err, sizeof(err))
+              == TRIPI_IMGEDIT_ERR_INVALID_IMAGE);
+        free(png);
+        free(zbuf);
+    }
+
+    /* 3. Include idat_total in decode_peak working-memory budget check */
+    {
+        /* 32x32 RGB PNG:
+         *   raw_len  = 32 * (32*3 + 1) = 3104 bytes
+         *   rgba     = 32 * 32 * 4     = 4096 bytes
+         *   raw+rgba = 7200 bytes
+         *   idat_total (stored zlib)   = 3115 bytes -> full peak = 10315 bytes! */
+        uint8_t *png = NULL;
+        size_t png_len = 0u;
+        CHECK(make_tile_rgb_png(32, 32, &png, &png_len, NULL) == 0);
+
+        TriPiImageEditLimits tight = lim;
+        tight.max_working_mem_bytes = 8000u; /* > 7200 (raw+rgba), < 10315 (raw+rgba+idat)! */
+        TriPiImageBuf decoded;
+        CHECK(tripi_image_decode_png(png, png_len, &tight, &decoded, err, sizeof(err))
+              == TRIPI_IMGEDIT_ERR_MEMORY_BUDGET);
+        CHECK(strstr(err, "IDAT") != NULL);
+
+        /* With enough headroom for raw + rgba + idat_total, decode succeeds */
+        tight.max_working_mem_bytes = 12000u;
+        CHECK(tripi_image_decode_png(png, png_len, &tight, &decoded, err, sizeof(err))
+              == TRIPI_IMGEDIT_OK);
+        tripi_image_buf_free(&decoded);
+        free(png);
+    }
+
+    /* 4. Reject control characters (< 0x20, 0x7F) in part Content-Type */
+    {
+        const char *ct = "multipart/form-data; boundary=CtlBound";
+        const char bad_ct_del[] =
+            "--CtlBound\r\n"
+            "Content-Disposition: form-data; name=\"prompt\"\r\n"
+            "Content-Type: text/plain\x7F\r\n\r\n"
+            "hi\r\n"
+            "--CtlBound--\r\n";
+        CHECK(tripi_multipart_parse(ct, (const uint8_t *)bad_ct_del, sizeof(bad_ct_del) - 1u,
+                                    NULL, NULL, err, sizeof(err))
+              == TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
+
+        const char bad_ct_ctl[] =
+            "--CtlBound\r\n"
+            "Content-Disposition: form-data; name=\"prompt\"\r\n"
+            "Content-Type: text/\x07plain\r\n\r\n"
+            "hi\r\n"
+            "--CtlBound--\r\n";
+        CHECK(tripi_multipart_parse(ct, (const uint8_t *)bad_ct_ctl, sizeof(bad_ct_ctl) - 1u,
+                                    NULL, NULL, err, sizeof(err))
+              == TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
+
+        const char bad_ct_tab[] =
+            "--CtlBound\r\n"
+            "Content-Disposition: form-data; name=\"prompt\"\r\n"
+            "Content-Type: text/\tplain\r\n\r\n"
+            "hi\r\n"
+            "--CtlBound--\r\n";
+        CHECK(tripi_multipart_parse(ct, (const uint8_t *)bad_ct_tab, sizeof(bad_ct_tab) - 1u,
+                                    NULL, NULL, err, sizeof(err))
+              == TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
+    }
+
+    /* 5. RFC 2046 trailing linear whitespace (SP/HTAB) after multipart boundary delimiters
+     *    + false-match body preservation under both bulk and 1-byte streaming feeds */
+    {
+        const char *ct = "multipart/form-data; boundary=LwspBound";
+        /* Part 0 body deliberately contains false boundary matches with trailing LWSP + non-CRLF
+         * and "\r\n--LwspBound  \r" followed immediately by a real boundary with SP/HTAB LWSP! */
+        const char wire[] =
+            "preamble text\r\n"
+            "--LwspBound   \t \r\n"
+            "Content-Disposition: form-data; name=\"p0\"\r\n\r\n"
+            "head\r\n--LwspBound   XYZ\r\n--LwspBound\t \r"
+            "\r\n--LwspBound \t  \r\n"
+            "Content-Disposition: form-data; name=\"p1\"\r\n\r\n"
+            "second-part-ok"
+            "\r\n--LwspBound--\r\n";
+        const char *expect_p0 = "head\r\n--LwspBound   XYZ\r\n--LwspBound\t \r";
+        const char *expect_p1 = "second-part-ok";
+
+        /* 5a. One-shot parse (4 KiB chunks) */
+        LwspCapture cap1;
+        memset(&cap1, 0, sizeof(cap1));
+        TriPiMultipartCallbacks cbs = { NULL, lwsp_on_data, lwsp_on_end, &cap1 };
+        CHECK(tripi_multipart_parse(ct, (const uint8_t *)wire, sizeof(wire) - 1u,
+                                    NULL, &cbs, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(cap1.parts_ended == 2);
+        CHECK(strcmp(cap1.part0_body, expect_p0) == 0);
+        CHECK(strcmp(cap1.part1_body, expect_p1) == 0);
+
+        /* 5b. 1-byte-at-a-time streaming feed + opening boundary without preamble */
+        const char wire_nopre[] =
+            "--LwspBound \t\r\n"
+            "Content-Disposition: form-data; name=\"p0\"\r\n\r\n"
+            "head\r\n--LwspBound   XYZ\r\n--LwspBound\t \r"
+            "\r\n--LwspBound\t   \r\n"
+            "Content-Disposition: form-data; name=\"p1\"\r\n\r\n"
+            "second-part-ok"
+            "\r\n--LwspBound--\r\n";
+        LwspCapture cap2;
+        memset(&cap2, 0, sizeof(cap2));
+        cbs.user = &cap2;
+        TriPiImageEditError ierr = TRIPI_IMGEDIT_OK;
+        TriPiMultipartParser *mp = tripi_multipart_init(ct, NULL, &cbs, &ierr, err, sizeof(err));
+        CHECK(mp != NULL && ierr == TRIPI_IMGEDIT_OK);
+        for (size_t i = 0u; i < sizeof(wire_nopre) - 1u; i++) {
+            CHECK(tripi_multipart_feed(mp, (const uint8_t *)&wire_nopre[i], 1u, err, sizeof(err))
+                  == TRIPI_IMGEDIT_OK);
+        }
+        CHECK(tripi_multipart_finish(mp, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(cap2.parts_ended == 2);
+        CHECK(strcmp(cap2.part0_body, expect_p0) == 0);
+        CHECK(strcmp(cap2.part1_body, expect_p1) == 0);
+        tripi_multipart_destroy(mp);
+    }
+
+    return 0;
+}
+
+/* ============================================================================
  * Main
  * ============================================================================ */
 
@@ -1921,6 +2175,10 @@ int main(void) {
     if (rc) return rc;
     printf("[PASS] test_extended_png_dynamic_huff_plte_and_multipart_edge_cases\n");
 
-    printf("ALL D5 IMAGE EDIT & VARIATION TESTS PASSED (8/8)\n");
+    rc |= test_phase2c_image_edit_hardening();
+    if (rc) return rc;
+    printf("[PASS] test_phase2c_image_edit_hardening\n");
+
+    printf("ALL D5 IMAGE EDIT & VARIATION TESTS PASSED (9/9)\n");
     return 0;
 }

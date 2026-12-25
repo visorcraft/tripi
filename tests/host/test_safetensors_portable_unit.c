@@ -12,19 +12,23 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tripi_gguf.h"
+#include "tripi_hash.h"
 #include "tripi_safetensors.h"
 #include "tripi_lora.h"
 #include "tripi_detect.h"
 #include "tripi_json.h"
+#include "tripi_siphash.h"
 
 /* Portable FP16 helpers implemented in csrc/tripi_safetensors.c (unconditionally compiled) */
 extern float    tripi_st_fp16_to_f32_portable(uint16_t h);
@@ -1028,12 +1032,601 @@ static void test_st_hardening_regressions(void) {
     printf("ok (5) SafeTensors hardening: UTF-8 validation, escaped/cross-shard dups, snprintf truncation, symlink/FIFO S_ISREG\n");
 }
 
+/* ---- Phase 2a: CSPRNG, Keyed SipHash-2-4, JSON Hardening & Hash-Flooding Tests ---- */
+
+static uint64_t test_ref_fnv1a64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t test_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/*
+ * Generate 2^11 = 2048 distinct 33-byte lowercase ASCII keys that ALL collide on
+ * the low 14 bits of unkeyed FNV-1a-64 ((fnv1a(k) & 0x3FFF) identical).
+ * In any FNV-1a power-of-two table of size <= 16384, all 2048 keys hit 1 bucket.
+ */
+#define FNV_FLOOD_STAGES 11
+#define FNV_FLOOD_COUNT  (1u << FNV_FLOOD_STAGES) /* 2048 */
+#define FNV_FLOOD_KEYLEN (FNV_FLOOD_STAGES * 3u)  /* 33 */
+#define FNV_FLOOD_MOD    16384u                   /* 2^14 */
+#define FNV_FLOOD_MASK   (FNV_FLOOD_MOD - 1u)
+
+static void generate_fnv1a_colliding_keys(char keys[FNV_FLOOD_COUNT][FNV_FLOOD_KEYLEN + 1u]) {
+    char blk[FNV_FLOOD_STAGES][2][3];
+    uint64_t cur_h = 14695981039346656037ULL & (uint64_t)FNV_FLOOD_MASK;
+    int seen[FNV_FLOOD_MOD];
+
+    for (int st = 0; st < FNV_FLOOD_STAGES; st++) {
+        for (uint32_t i = 0; i < FNV_FLOOD_MOD; i++) seen[i] = -1;
+        bool found = false;
+        for (int idx = 0; idx < 26 * 26 * 26; idx++) {
+            char c0 = (char)('a' + (idx / (26 * 26)) % 26);
+            char c1 = (char)('a' + (idx / 26) % 26);
+            char c2 = (char)('a' + idx % 26);
+            uint64_t h = cur_h;
+            h = (h ^ (uint8_t)c0) * 1099511628211ULL;
+            h = (h ^ (uint8_t)c1) * 1099511628211ULL;
+            h = (h ^ (uint8_t)c2) * 1099511628211ULL;
+            uint32_t rem = (uint32_t)(h & (uint64_t)FNV_FLOOD_MASK);
+            if (seen[rem] >= 0) {
+                int p = seen[rem];
+                blk[st][0][0] = (char)('a' + (p / (26 * 26)) % 26);
+                blk[st][0][1] = (char)('a' + (p / 26) % 26);
+                blk[st][0][2] = (char)('a' + p % 26);
+                blk[st][1][0] = c0;
+                blk[st][1][1] = c1;
+                blk[st][1][2] = c2;
+                cur_h = rem;
+                found = true;
+                break;
+            }
+            seen[rem] = idx;
+        }
+        CHECK(found, "FNV-1a collision pair found at stage %d", st);
+    }
+
+    for (uint32_t m = 0; m < FNV_FLOOD_COUNT; m++) {
+        for (int st = 0; st < FNV_FLOOD_STAGES; st++) {
+            int bit = (int)((m >> st) & 1u);
+            memcpy(keys[m] + (size_t)st * 3u, blk[st][bit], 3u);
+        }
+        keys[m][FNV_FLOOD_KEYLEN] = '\0';
+    }
+}
+
+typedef struct {
+    pthread_barrier_t *bar;
+    uint64_t           out_hash;
+    int                bad;
+} SipProcThreadArg;
+
+static void *siphash_proc_worker(void *arg) {
+    SipProcThreadArg *a = (SipProcThreadArg *)arg;
+    pthread_barrier_wait(a->bar);
+    uint64_t h0 = tripi_siphash24_proc("tripi-concurrent-proc-key", 25u);
+    for (int i = 0; i < 500; i++) {
+        if (tripi_siphash24_proc("tripi-concurrent-proc-key", 25u) != h0) {
+            a->bad = 1;
+            break;
+        }
+        uint64_t k0 = 0, k1 = 0;
+        tripi_siphash24_random_key(&k0, &k1);
+        (void)tripi_siphash24("probe", 5u, k0, k1);
+    }
+    a->out_hash = h0;
+    return NULL;
+}
+
+static void test_siphash_and_csprng(void) {
+    /* 1. All 64 official Aumasson-Bernstein SipHash-2-4 test vectors (len=0..63). */
+    static const uint8_t k_vectors[64][8] = {
+        { 0x31, 0x0e, 0x0e, 0xdd, 0x47, 0xdb, 0x6f, 0x72 },
+        { 0xfd, 0x67, 0xdc, 0x93, 0xc5, 0x39, 0xf8, 0x74 },
+        { 0x5a, 0x4f, 0xa9, 0xd9, 0x09, 0x80, 0x6c, 0x0d },
+        { 0x2d, 0x7e, 0xfb, 0xd7, 0x96, 0x66, 0x67, 0x85 },
+        { 0xb7, 0x87, 0x71, 0x27, 0xe0, 0x94, 0x27, 0xcf },
+        { 0x8d, 0xa6, 0x99, 0xcd, 0x64, 0x55, 0x76, 0x18 },
+        { 0xce, 0xe3, 0xfe, 0x58, 0x6e, 0x46, 0xc9, 0xcb },
+        { 0x37, 0xd1, 0x01, 0x8b, 0xf5, 0x00, 0x02, 0xab },
+        { 0x62, 0x24, 0x93, 0x9a, 0x79, 0xf5, 0xf5, 0x93 },
+        { 0xb0, 0xe4, 0xa9, 0x0b, 0xdf, 0x82, 0x00, 0x9e },
+        { 0xf3, 0xb9, 0xdd, 0x94, 0xc5, 0xbb, 0x5d, 0x7a },
+        { 0xa7, 0xad, 0x6b, 0x22, 0x46, 0x2f, 0xb3, 0xf4 },
+        { 0xfb, 0xe5, 0x0e, 0x86, 0xbc, 0x8f, 0x1e, 0x75 },
+        { 0x90, 0x3d, 0x84, 0xc0, 0x27, 0x56, 0xea, 0x14 },
+        { 0xee, 0xf2, 0x7a, 0x8e, 0x90, 0xca, 0x23, 0xf7 },
+        { 0xe5, 0x45, 0xbe, 0x49, 0x61, 0xca, 0x29, 0xa1 },
+        { 0xdb, 0x9b, 0xc2, 0x57, 0x7f, 0xcc, 0x2a, 0x3f },
+        { 0x94, 0x47, 0xbe, 0x2c, 0xf5, 0xe9, 0x9a, 0x69 },
+        { 0x9c, 0xd3, 0x8d, 0x96, 0xf0, 0xb3, 0xc1, 0x4b },
+        { 0xbd, 0x61, 0x79, 0xa7, 0x1d, 0xc9, 0x6d, 0xbb },
+        { 0x98, 0xee, 0xa2, 0x1a, 0xf2, 0x5c, 0xd6, 0xbe },
+        { 0xc7, 0x67, 0x3b, 0x2e, 0xb0, 0xcb, 0xf2, 0xd0 },
+        { 0x88, 0x3e, 0xa3, 0xe3, 0x95, 0x67, 0x53, 0x93 },
+        { 0xc8, 0xce, 0x5c, 0xcd, 0x8c, 0x03, 0x0c, 0xa8 },
+        { 0x94, 0xaf, 0x49, 0xf6, 0xc6, 0x50, 0xad, 0xb8 },
+        { 0xea, 0xb8, 0x85, 0x8a, 0xde, 0x92, 0xe1, 0xbc },
+        { 0xf3, 0x15, 0xbb, 0x5b, 0xb8, 0x35, 0xd8, 0x17 },
+        { 0xad, 0xcf, 0x6b, 0x07, 0x63, 0x61, 0x2e, 0x2f },
+        { 0xa5, 0xc9, 0x1d, 0xa7, 0xac, 0xaa, 0x4d, 0xde },
+        { 0x71, 0x65, 0x95, 0x87, 0x66, 0x50, 0xa2, 0xa6 },
+        { 0x28, 0xef, 0x49, 0x5c, 0x53, 0xa3, 0x87, 0xad },
+        { 0x42, 0xc3, 0x41, 0xd8, 0xfa, 0x92, 0xd8, 0x32 },
+        { 0xce, 0x7c, 0xf2, 0x72, 0x2f, 0x51, 0x27, 0x71 },
+        { 0xe3, 0x78, 0x59, 0xf9, 0x46, 0x23, 0xf3, 0xa7 },
+        { 0x38, 0x12, 0x05, 0xbb, 0x1a, 0xb0, 0xe0, 0x12 },
+        { 0xae, 0x97, 0xa1, 0x0f, 0xd4, 0x34, 0xe0, 0x15 },
+        { 0xb4, 0xa3, 0x15, 0x08, 0xbe, 0xff, 0x4d, 0x31 },
+        { 0x81, 0x39, 0x62, 0x29, 0xf0, 0x90, 0x79, 0x02 },
+        { 0x4d, 0x0c, 0xf4, 0x9e, 0xe5, 0xd4, 0xdc, 0xca },
+        { 0x5c, 0x73, 0x33, 0x6a, 0x76, 0xd8, 0xbf, 0x9a },
+        { 0xd0, 0xa7, 0x04, 0x53, 0x6b, 0xa9, 0x3e, 0x0e },
+        { 0x92, 0x59, 0x58, 0xfc, 0xd6, 0x42, 0x0c, 0xad },
+        { 0xa9, 0x15, 0xc2, 0x9b, 0xc8, 0x06, 0x73, 0x18 },
+        { 0x95, 0x2b, 0x79, 0xf3, 0xbc, 0x0a, 0xa6, 0xd4 },
+        { 0xf2, 0x1d, 0xf2, 0xe4, 0x1d, 0x45, 0x35, 0xf9 },
+        { 0x87, 0x57, 0x75, 0x19, 0x04, 0x8f, 0x53, 0xa9 },
+        { 0x10, 0xa5, 0x6c, 0xf5, 0xdf, 0xcd, 0x9a, 0xdb },
+        { 0xeb, 0x75, 0x09, 0x5c, 0xcd, 0x98, 0x6c, 0xd0 },
+        { 0x51, 0xa9, 0xcb, 0x9e, 0xcb, 0xa3, 0x12, 0xe6 },
+        { 0x96, 0xaf, 0xad, 0xfc, 0x2c, 0xe6, 0x66, 0xc7 },
+        { 0x72, 0xfe, 0x52, 0x97, 0x5a, 0x43, 0x64, 0xee },
+        { 0x5a, 0x16, 0x45, 0xb2, 0x76, 0xd5, 0x92, 0xa1 },
+        { 0xb2, 0x74, 0xcb, 0x8e, 0xbf, 0x87, 0x87, 0x0a },
+        { 0x6f, 0x9b, 0xb4, 0x20, 0x3d, 0xe7, 0xb3, 0x81 },
+        { 0xea, 0xec, 0xb2, 0xa3, 0x0b, 0x22, 0xa8, 0x7f },
+        { 0x99, 0x24, 0xa4, 0x3c, 0xc1, 0x31, 0x57, 0x24 },
+        { 0xbd, 0x83, 0x8d, 0x3a, 0xaf, 0xbf, 0x8d, 0xb7 },
+        { 0x0b, 0x1a, 0x2a, 0x32, 0x65, 0xd5, 0x1a, 0xea },
+        { 0x13, 0x50, 0x79, 0xa3, 0x23, 0x1c, 0xe6, 0x60 },
+        { 0x93, 0x2b, 0x28, 0x46, 0xe4, 0xd7, 0x06, 0x66 },
+        { 0xe1, 0x91, 0x5f, 0x5c, 0xb1, 0xec, 0xa4, 0x6c },
+        { 0xf3, 0x25, 0x96, 0x5c, 0xa1, 0x6d, 0x62, 0x9f },
+        { 0x57, 0x5f, 0xf2, 0x8e, 0x60, 0x38, 0x1b, 0xe5 },
+        { 0x72, 0x45, 0x06, 0xeb, 0x4c, 0x32, 0x8a, 0x95 }
+    };
+    const uint64_t ref_k0 = 0x0706050403020100ULL;
+    const uint64_t ref_k1 = 0x0f0e0d0c0b0a0908ULL;
+    uint8_t msg[67];
+    for (int i = 0; i < 64; i++) msg[i + 3] = (uint8_t)i; /* unaligned +3 offset */
+    for (int len = 0; len < 64; len++) {
+        uint64_t got = tripi_siphash24(msg + 3, (size_t)len, ref_k0, ref_k1);
+        uint64_t exp = tripi_siphash_load_le64(k_vectors[len]);
+        CHECK(got == exp, "SipHash-2-4 vector len=%d: got=0x%016llx exp=0x%016llx",
+              len, (unsigned long long)got, (unsigned long long)exp);
+    }
+    CHECK(tripi_siphash24(msg + 3, 15u, ref_k0, ref_k1) == 0xa129ca6149be45e5ULL,
+          "SipHash-2-4 canonical 15-byte vector");
+    CHECK(tripi_siphash24(NULL, 0u, ref_k0, ref_k1) == 0x726fdb47dd0e0e31ULL,
+          "SipHash-2-4 NULL len=0 matches empty vector");
+
+    /* 2. CSPRNG entropy, uniqueness, boundary args, and errno preservation */
+    CHECK(tripi_csprng_bytes(NULL, 0u) == true, "csprng len=0 succeeds");
+    CHECK(tripi_csprng_bytes(NULL, 16u) == false, "csprng NULL len>0 fails cleanly");
+    errno = ENOENT;
+    uint8_t samples[8][32];
+    for (int i = 0; i < 8; i++) {
+        memset(samples[i], 0, sizeof(samples[i]));
+        CHECK(tripi_csprng_bytes(samples[i], sizeof(samples[i])) == true, "csprng sample %d", i);
+        bool all_zero = true;
+        for (size_t j = 0; j < sizeof(samples[i]); j++) {
+            if (samples[i][j] != 0u) { all_zero = false; break; }
+        }
+        CHECK(!all_zero, "csprng sample %d non-zero", i);
+        for (int p = 0; p < i; p++) {
+            CHECK(memcmp(samples[i], samples[p], sizeof(samples[i])) != 0,
+                  "csprng sample %d distinct from %d", i, p);
+        }
+    }
+    CHECK(errno == ENOENT, "csprng preserves caller errno");
+
+    uint8_t big_rnd[512];
+    CHECK(tripi_csprng_bytes(big_rnd, sizeof(big_rnd)) == true, "csprng 512 bytes");
+    bool seen_byte[256] = {0};
+    int uniq_bytes = 0;
+    for (size_t i = 0; i < sizeof(big_rnd); i++) {
+        if (!seen_byte[big_rnd[i]]) { seen_byte[big_rnd[i]] = true; uniq_bytes++; }
+    }
+    CHECK(uniq_bytes > 150, "csprng 512B has high byte diversity (%d distinct bytes)", uniq_bytes);
+
+    /* Fallback mixer produces non-zero distinct entropy across calls */
+    uint8_t fb1[24] = {0}, fb2[24] = {0};
+    tripi_csprng_fallback_fill(fb1, sizeof(fb1));
+    tripi_csprng_fallback_fill(fb2, sizeof(fb2));
+    CHECK(memcmp(fb1, fb2, sizeof(fb1)) != 0, "fallback entropy distinct across calls");
+
+    /* 3. Per-table random key generation & key sensitivity */
+    uint64_t rk0[8], rk1[8];
+    for (int i = 0; i < 8; i++) {
+        tripi_siphash24_random_key(&rk0[i], &rk1[i]);
+        CHECK((rk0[i] | rk1[i]) != 0ULL, "random key %d non-zero", i);
+        for (int p = 0; p < i; p++) {
+            CHECK(rk0[i] != rk0[p] || rk1[i] != rk1[p], "random key %d distinct from %d", i, p);
+        }
+    }
+    CHECK(tripi_siphash24("same-input", 10u, rk0[0], rk1[0]) !=
+          tripi_siphash24("same-input", 10u, rk0[1], rk1[1]),
+          "different random keys produce different SipHash-2-4 digests");
+
+    /* 4. Concurrent tripi_siphash24_proc() initialization across 8 threads */
+    pthread_barrier_t bar;
+    CHECK(pthread_barrier_init(&bar, NULL, 8u) == 0, "pthread_barrier_init");
+    pthread_t th[8];
+    SipProcThreadArg args[8];
+    for (int i = 0; i < 8; i++) {
+        args[i].bar = &bar;
+        args[i].out_hash = 0;
+        args[i].bad = 0;
+        CHECK(pthread_create(&th[i], NULL, siphash_proc_worker, &args[i]) == 0, "pthread_create %d", i);
+    }
+    for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
+    pthread_barrier_destroy(&bar);
+    for (int i = 0; i < 8; i++) {
+        CHECK(args[i].bad == 0 && args[i].out_hash == args[0].out_hash,
+              "concurrent tripi_siphash24_proc thread %d consistent", i);
+    }
+
+    /* 5. tripi_sha256_file_{full,fast} FIFO rejection without blocking */
+    char dir_tmpl[] = "/tmp/tripi_hash_fifo_XXXXXX";
+    char *dir = mkdtemp(dir_tmpl);
+    CHECK(dir != NULL, "mkdtemp hash fifo");
+    if (dir) {
+        char fpath[512], fifo[512], hex[TRIPI_SHA256_HEX];
+        snprintf(fpath, sizeof(fpath), "%s/reg.bin", dir);
+        snprintf(fifo, sizeof(fifo), "%s/pipe.bin", dir);
+        CHECK(write_file_bytes(fpath, "abc", 3u) == 0, "write reg.bin");
+        CHECK(tripi_sha256_file_full(fpath, hex) == 0 &&
+              strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0,
+              "sha256_file_full exact SHA-256('abc')");
+        CHECK(tripi_sha256_file_fast(fpath, hex) == 0, "sha256_file_fast regular file");
+        CHECK(mkfifo(fifo, 0600) == 0, "mkfifo hash");
+        CHECK(tripi_sha256_file_full(fifo, hex) != 0, "sha256_file_full rejects FIFO without blocking");
+        CHECK(tripi_sha256_file_fast(fifo, hex) != 0, "sha256_file_fast rejects FIFO without blocking");
+        CHECK(tripi_sha256_file_full(dir, hex) != 0, "sha256_file_full rejects directory");
+        unlink(fifo);
+        unlink(fpath);
+        CHECK(rmdir(dir) == 0, "rmdir hash fifo");
+    }
+
+    printf("ok (6) CSPRNG + SipHash-2-4 (all 64 official vectors, entropy, random keys, 8-thread proc, SHA-256 FIFO guard)\n");
+}
+
+static void test_json_and_loaders_phase2(void) {
+    /* 1. Generate 2,048 distinct keys that ALL collide on FNV-1a-64 mod 16384 */
+    char (*keys)[FNV_FLOOD_KEYLEN + 1u] = calloc(FNV_FLOOD_COUNT, sizeof(*keys));
+    CHECK(keys != NULL, "alloc flood keys");
+    generate_fnv1a_colliding_keys(keys);
+
+    uint64_t fnv_bucket0 = test_ref_fnv1a64(keys[0], FNV_FLOOD_KEYLEN) & (uint64_t)FNV_FLOOD_MASK;
+    uint64_t rk0 = 0, rk1 = 0;
+    tripi_siphash24_random_key(&rk0, &rk1);
+    uint16_t sip_counts[FNV_FLOOD_MOD];
+    memset(sip_counts, 0, sizeof(sip_counts));
+    uint32_t sip_distinct = 0, sip_max_chain = 0;
+    for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+        CHECK((test_ref_fnv1a64(keys[i], FNV_FLOOD_KEYLEN) & (uint64_t)FNV_FLOOD_MASK) == fnv_bucket0,
+              "key %u collides in FNV-1a mod 16384", i);
+        uint32_t sb = (uint32_t)(tripi_siphash24(keys[i], FNV_FLOOD_KEYLEN, rk0, rk1) & (uint64_t)FNV_FLOOD_MASK);
+        if (sip_counts[sb] == 0u) sip_distinct++;
+        sip_counts[sb]++;
+        if (sip_counts[sb] > sip_max_chain) sip_max_chain = sip_counts[sb];
+    }
+    CHECK(sip_distinct > 1500u && sip_max_chain < 16u,
+          "SipHash-2-4 breaks FNV-1a flooding (distinct=%u/2048, max_bucket=%u vs FNV 2048)",
+          sip_distinct, sip_max_chain);
+
+    /* 2. JSON KeySet hash-flooding resistance + duplicate detection */
+    {
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, FNV_FLOOD_COUNT * 44u);
+        tripi_jb_putc(&jb, '{');
+        for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+            if (i > 0u) tripi_jb_putc(&jb, ',');
+            tripi_jb_printf(&jb, "\"%s\":%u", keys[i], i);
+        }
+        tripi_jb_putc(&jb, '}');
+
+        char err[128] = {0};
+        uint64_t t0 = test_monotonic_ms();
+        TriPiJson *j = tripi_json_parse_ex(jb.buf, jb.len, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        uint64_t dt_ms = test_monotonic_ms() - t0;
+        CHECK(j != NULL && j->type == TRIPI_JSON_OBJECT && tripi_json_len(j) == FNV_FLOOD_COUNT,
+              "strict JSON parsed 2048 FNV-colliding keys (err=%s)", err);
+        CHECK(dt_ms < 2000ULL, "strict JSON KeySet completed quickly (%llu ms)", (unsigned long long)dt_ms);
+        tripi_json_free(j);
+
+        /* Repeat key #0 at end: strict KeySet must reject duplicate even after SipHash migration */
+        jb.len--; /* strip '}' */
+        tripi_jb_printf(&jb, ",\"%s\":99999}", keys[0]);
+        err[0] = '\0';
+        TriPiJson *jdup = tripi_json_parse_ex(jb.buf, jb.len, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        CHECK(jdup == NULL && strstr(err, "duplicate") != NULL,
+              "strict JSON KeySet rejected duplicate colliding key (err=%s)", err);
+        tripi_json_free(jdup);
+        tripi_jb_free(&jb);
+
+        /* Boundary around linear -> SipHash KeySet transition (16 -> 17 keys) */
+        TriPiJsonBuf jb17;
+        tripi_jb_init(&jb17, 512);
+        tripi_jb_putc(&jb17, '{');
+        for (int i = 0; i < 17; i++) {
+            if (i > 0) tripi_jb_putc(&jb17, ',');
+            tripi_jb_printf(&jb17, "\"k%d\":%d", i, i);
+        }
+        tripi_jb_puts(&jb17, ",\"k0\":99}");
+        err[0] = '\0';
+        TriPiJson *j17 = tripi_json_parse_ex(jb17.buf, jb17.len, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        CHECK(j17 == NULL && strstr(err, "duplicate") != NULL,
+              "strict JSON KeySet rejected dup across 16->17 rehash boundary (err=%s)", err);
+        tripi_json_free(j17);
+        tripi_jb_free(&jb17);
+    }
+
+    /* 3. >= 128-char RFC 8259 numbers in parse_number() */
+    {
+        char err[128] = {0};
+
+        /* (a) 305-char tiny finite decimal: 0.000...<300 zeros>...1 == 1e-301 */
+        char num305[320];
+        num305[0] = '0'; num305[1] = '.';
+        memset(num305 + 2, '0', 300u);
+        num305[302] = '1'; num305[303] = '\0';
+        TriPiJson *j = tripi_json_parse_ex(num305, strlen(num305), TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        double dval = 0.0;
+        CHECK(j != NULL && tripi_json_as_f64_finite(j, &dval) && fabs(dval - 1e-301) < 1e-307,
+              "304-char finite decimal 1e-301 parsed strictly (err=%s, val=%g)", err, dval);
+        tripi_json_free(j);
+
+        /* (b) 356-char scientific notation: 1000...<350 zeros>e-350 == 1.0 */
+        char num356[384];
+        num356[0] = '1';
+        memset(num356 + 1, '0', 350u);
+        memcpy(num356 + 351, "e-350", 6u);
+        j = tripi_json_parse_ex(num356, strlen(num356), TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        dval = 0.0;
+        CHECK(j != NULL && tripi_json_as_f64_finite(j, &dval) && fabs(dval - 1.0) < 1e-12,
+              "356-char scientific 1e0 parsed strictly (err=%s, val=%g)", err, dval);
+        tripi_json_free(j);
+
+        /* (c) 1,076-char exact subnormal-scale fraction (heap buffer path, > 256 bytes) */
+        char num1076[1100];
+        num1076[0] = '0'; num1076[1] = '.';
+        memset(num1076 + 2, '0', 1073u);
+        num1076[1075] = '5'; num1076[1076] = '\0';
+        j = tripi_json_parse_ex(num1076, strlen(num1076), TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        dval = -1.0;
+        CHECK(j != NULL && tripi_json_as_f64_finite(j, &dval) && isfinite(dval),
+              "1076-char RFC 8259 decimal parsed strictly (err=%s)", err);
+        tripi_json_free(j);
+
+        /* (d) 4096-char boundary accepted; 4097-char rejected cleanly */
+        char *num4096 = (char *)malloc(4100u);
+        CHECK(num4096 != NULL, "alloc num4096");
+        num4096[0] = '1'; num4096[1] = '.';
+        memset(num4096 + 2, '0', 4094u);
+        num4096[4096] = '\0';
+        j = tripi_json_parse_ex(num4096, 4096u, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        dval = 0.0;
+        CHECK(j != NULL && tripi_json_as_f64_finite(j, &dval) && dval == 1.0,
+              "4096-char boundary number accepted strictly (err=%s)", err);
+        tripi_json_free(j);
+
+        num4096[4096] = '0';
+        num4096[4097] = '\0';
+        err[0] = '\0';
+        j = tripi_json_parse_ex(num4096, 4097u, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        CHECK(j == NULL && err[0] != '\0', "4097-char number rejected cleanly");
+        tripi_json_free(j);
+        free(num4096);
+
+        /* (e) 200-digit integer (fits finite double, overflows int64/uint64) */
+        char int200[210];
+        int200[0] = '1';
+        memset(int200 + 1, '0', 199u);
+        int200[200] = '\0';
+        j = tripi_json_parse_ex(int200, 200u, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        int64_t iv = 0; uint64_t uv = 0; dval = 0.0;
+        CHECK(j != NULL &&
+              !tripi_json_as_i64_exact(j, &iv) &&
+              !tripi_json_as_u64_exact(j, &uv) &&
+              (j->num_flags & TRIPI_JSON_NUM_INT_OVERFLOW) != 0u &&
+              tripi_json_as_f64_finite(j, &dval) && fabs(dval - 1e199) < 1e188,
+              "200-digit integer sets INT_OVERFLOW and finite double 1e199");
+        tripi_json_free(j);
+
+        /* (f) 400-digit overflowing integer: rejected in STRICT_NUMBERS, marked F64_OVERFLOW in lenient */
+        char int400[410];
+        int400[0] = '1';
+        memset(int400 + 1, '0', 399u);
+        int400[400] = '\0';
+        err[0] = '\0';
+        TriPiJson *js400 = tripi_json_parse_ex(int400, 400u, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
+        CHECK(js400 == NULL && strstr(err, "overflow") != NULL,
+              "400-digit overflowing integer rejected in strict mode (err=%s)", err);
+        tripi_json_free(js400);
+        TriPiJson *jl400 = tripi_json_parse(int400, 400u);
+        CHECK(jl400 != NULL && (jl400->num_flags & TRIPI_JSON_NUM_F64_OVERFLOW) != 0u &&
+              !tripi_json_as_f64_finite(jl400, &dval),
+              "400-digit overflowing integer sets F64_OVERFLOW in lenient mode");
+        tripi_json_free(jl400);
+    }
+
+    /* 4. tripi_json_parse_file() TOCTOU / O_NOFOLLOW / O_NONBLOCK / S_ISREG hardening */
+    {
+        char dir_tmpl[] = "/tmp/tripi_json_file_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        CHECK(dir != NULL, "mkdtemp json file");
+        if (dir) {
+            char reg[512], empty[512], sym[512], fifo[512], sym_fifo[512];
+            snprintf(reg, sizeof(reg), "%s/ok.json", dir);
+            snprintf(empty, sizeof(empty), "%s/empty.json", dir);
+            snprintf(sym, sizeof(sym), "%s/link.json", dir);
+            snprintf(fifo, sizeof(fifo), "%s/pipe.json", dir);
+            snprintf(sym_fifo, sizeof(sym_fifo), "%s/link_pipe.json", dir);
+
+            const char *payload = "{\"ok\":true,\"n\":42}";
+            CHECK(write_file_bytes(reg, payload, strlen(payload)) == 0, "write ok.json");
+            CHECK(write_file_bytes(empty, "", 0u) == 0, "write empty.json");
+            CHECK(symlink(reg, sym) == 0, "symlink json");
+            CHECK(mkfifo(fifo, 0600) == 0, "mkfifo json");
+            CHECK(symlink(fifo, sym_fifo) == 0, "symlink json fifo");
+
+            TriPiJson *jr = tripi_json_parse_file(reg);
+            CHECK(jr != NULL && tripi_json_get_bool(jr, "ok", false) &&
+                  tripi_json_get_i64(jr, "n", 0) == 42,
+                  "tripi_json_parse_file accepts regular file");
+            tripi_json_free(jr);
+
+            CHECK(tripi_json_parse_file(sym) == NULL, "tripi_json_parse_file rejects symlink (O_NOFOLLOW)");
+            CHECK(tripi_json_parse_file(fifo) == NULL, "tripi_json_parse_file rejects FIFO without blocking");
+            CHECK(tripi_json_parse_file(sym_fifo) == NULL, "tripi_json_parse_file rejects symlink to FIFO");
+            CHECK(tripi_json_parse_file(dir) == NULL, "tripi_json_parse_file rejects directory");
+            CHECK(tripi_json_parse_file("/dev/null") == NULL, "tripi_json_parse_file rejects /dev/null char device");
+            CHECK(tripi_json_parse_file(empty) == NULL, "tripi_json_parse_file rejects empty file");
+
+            unlink(sym_fifo);
+            unlink(fifo);
+            unlink(sym);
+            unlink(empty);
+            unlink(reg);
+            CHECK(rmdir(dir) == 0, "rmdir json tmp");
+        }
+    }
+
+    /* 5. GGUF KV + Tensor SipHash-2-4 hash-flooding resistance + lookup + dup rejection */
+    {
+        char dir_tmpl[] = "/tmp/tripi_gguf_sip_XXXXXX";
+        char *dir = mkdtemp(dir_tmpl);
+        CHECK(dir != NULL, "mkdtemp gguf sip");
+        if (dir) {
+            char gpath[512];
+            ByteVec b = {0};
+            bv_put(&b, "GGUF", 4);
+            bv_u32(&b, 3);
+            bv_u64(&b, FNV_FLOOD_COUNT);
+            bv_u64(&b, FNV_FLOOD_COUNT);
+            for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+                bv_str(&b, keys[i]);
+                bv_u32(&b, TRIPI_GGUF_TYPE_UINT32);
+                bv_u32(&b, i);
+            }
+            for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+                bv_str(&b, keys[i]);
+                bv_u32(&b, 1u);
+                bv_u64(&b, 1u);
+                bv_u32(&b, 0u); /* F32 */
+                bv_u64(&b, (uint64_t)i * 4ULL);
+            }
+            bv_pad32(&b);
+            for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+                float v = (float)i;
+                bv_put(&b, &v, 4u);
+            }
+            snprintf(gpath, sizeof(gpath), "%s/flood.gguf", dir);
+            CHECK(write_file_bytes(gpath, b.data, b.len) == 0, "write flood.gguf");
+            bv_free(&b);
+
+            uint64_t t0 = test_monotonic_ms();
+            TriPiGguf *g = tripi_gguf_open(gpath);
+            uint64_t dt_ms = test_monotonic_ms() - t0;
+            CHECK(g != NULL && tripi_gguf_num_tensors(g) == FNV_FLOOD_COUNT,
+                  "GGUF with 2048 FNV-colliding KVs & tensors opened cleanly");
+            CHECK(dt_ms < 2000ULL, "GGUF SipHash build completed quickly (%llu ms)", (unsigned long long)dt_ms);
+            if (g) {
+                for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+                    if (tripi_gguf_get_u64(g, keys[i], UINT64_MAX) != (uint64_t)i) {
+                        CHECK(false, "GGUF SipHash KV lookup mismatch at %u", i);
+                        break;
+                    }
+                    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, keys[i]);
+                    if (!t || t->nbytes != 4u) {
+                        CHECK(false, "GGUF SipHash tensor lookup mismatch at %u", i);
+                        break;
+                    }
+                }
+                CHECK(tripi_gguf_find_kv(g, "nonexistent_key") == NULL, "GGUF missing KV NULL");
+                CHECK(tripi_gguf_find_tensor(g, "nonexistent_tensor") == NULL, "GGUF missing tensor NULL");
+                tripi_gguf_close(g);
+            }
+            unlink(gpath);
+            CHECK(rmdir(dir) == 0, "rmdir gguf sip");
+        }
+    }
+
+    /* 6. SafeTensors SipHash-2-4 hash-flooding resistance + lookup + dup rejection */
+    {
+        char err[256] = {0};
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, FNV_FLOOD_COUNT * 96u);
+        tripi_jb_putc(&jb, '{');
+        for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+            if (i > 0u) tripi_jb_putc(&jb, ',');
+            tripi_jb_printf(&jb, "\"%s\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[%u,%u]}",
+                            keys[i], i * 4u, (i + 1u) * 4u);
+        }
+        tripi_jb_putc(&jb, '}');
+
+        size_t payload_sz = (size_t)FNV_FLOOD_COUNT * 4u;
+        uint8_t *payload = (uint8_t *)calloc(1u, payload_sz);
+        size_t st_sz = 0;
+        uint8_t *st_buf = make_raw_st(jb.buf, payload, payload_sz, &st_sz);
+        CHECK(payload != NULL && st_buf != NULL, "alloc flood safetensors");
+
+        uint64_t t0 = test_monotonic_ms();
+        TriPiSafetensors *st = tripi_st_open_buffer(st_buf, st_sz, err, sizeof(err));
+        uint64_t dt_ms = test_monotonic_ms() - t0;
+        CHECK(st != NULL && tripi_st_num_tensors(st) == FNV_FLOOD_COUNT,
+              "SafeTensors with 2048 FNV-colliding tensors opened cleanly (err=%s)", err);
+        CHECK(dt_ms < 2000ULL, "SafeTensors SipHash build completed quickly (%llu ms)", (unsigned long long)dt_ms);
+        if (st) {
+            for (uint32_t i = 0; i < FNV_FLOOD_COUNT; i++) {
+                const TriPiStTensor *t = tripi_st_find(st, keys[i]);
+                if (!t || t->nbytes != 4u) {
+                    CHECK(false, "SafeTensors SipHash lookup mismatch at %u", i);
+                    break;
+                }
+            }
+            CHECK(tripi_st_find(st, "missing_tensor") == NULL, "SafeTensors missing tensor NULL");
+            tripi_st_close(st);
+        }
+        free(st_buf);
+
+        /* Duplicate colliding tensor name must still be rejected */
+        jb.len--; /* strip '}' */
+        tripi_jb_printf(&jb, ",\"%s\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", keys[0]);
+        st_buf = make_raw_st(jb.buf, payload, payload_sz, &st_sz);
+        err[0] = '\0';
+        TriPiSafetensors *st_dup = tripi_st_open_buffer(st_buf, st_sz, err, sizeof(err));
+        CHECK(st_dup == NULL && strstr(err, "duplicate") != NULL,
+              "SafeTensors SipHash rejected duplicate colliding tensor (err=%s)", err);
+        tripi_st_close(st_dup);
+        free(st_buf);
+        free(payload);
+        tripi_jb_free(&jb);
+    }
+
+    free(keys);
+    printf("ok (7) Phase 2a JSON (>=128-char numbers, O_NOFOLLOW/FIFO parse_file, KeySet SipHash) + GGUF/ST FNV-1a flood resistance\n");
+}
+
 int main(void) {
     test_fp16_exhaustive();
     test_st_open_buffer_and_alloc();
     test_lora_and_detect_open_buffer();
     test_gguf_hardening_regressions();
     test_st_hardening_regressions();
+    test_siphash_and_csprng();
+    test_json_and_loaders_phase2();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_safetensors_portable_unit: %d FAILURE(S)\n", g_failures);

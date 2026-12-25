@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_artifacts.h"
+#include "tripi_siphash.h"
 #include "tripi_strict_cfg.h"
 #include "tripi_time.h"
 
@@ -22,7 +23,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -174,79 +174,145 @@ static void art_tenant_hash16(const char *tenant_id, char out_hex16[17]) {
     out_hex16[16] = '\0';
 }
 
-static bool art_fill_random_bytes(uint8_t *out, size_t len) {
-    size_t off = 0u;
-    while (off < len) {
-        ssize_t r = getrandom(out + off, len - off, 0);
-        if (r > 0) {
-            off += (size_t)r;
-            continue;
-        }
-        if (r < 0 && errno == EINTR) continue;
-        break;
-    }
-    if (off == len) return true;
-
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        while (off < len) {
-            ssize_t r = read(fd, out + off, len - off);
-            if (r > 0) {
-                off += (size_t)r;
-                continue;
-            }
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        (void)close(fd);
-    }
-    return off == len;
-}
-
 static void art_generate_opaque_id(const char *prefix, uint64_t seq,
                                    char *out, size_t out_cap) {
     uint8_t rnd[16];
-    if (!art_fill_random_bytes(rnd, sizeof(rnd))) {
-        /* Fallback entropy mix if kernel RNG unavailable */
-        struct timespec ts;
-        memset(&ts, 0, sizeof(ts));
-        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
-        char seed[128];
-        int slen = snprintf(seed, sizeof(seed), "tripi:%s:%d:%" PRIu64 ":%ld:%ld:%p",
-                            prefix, (int)getpid(), seq, (long)ts.tv_sec, (long)ts.tv_nsec,
-                            (const void *)out);
-        uint8_t dig[TRIPI_SHA256_BYTES];
-        TriPiSha256 sha;
-        tripi_sha256_init(&sha);
-        tripi_sha256_update(&sha, seed, slen > 0 ? (size_t)slen : 0u);
-        tripi_sha256_final(&sha, dig);
-        memcpy(rnd, dig, sizeof(rnd));
+    (void)tripi_csprng_bytes(rnd, sizeof(rnd));
+
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    char meta[128];
+    int mlen = snprintf(meta, sizeof(meta), "tripi.art.id.v2:%s:%d:%" PRIu64 ":%ld:%ld:%p",
+                        prefix, (int)getpid(), seq, (long)ts.tv_sec, (long)ts.tv_nsec,
+                        (const void *)out);
+    TriPiSha256 sha;
+    uint8_t dig[TRIPI_SHA256_BYTES];
+    char full_hex[TRIPI_SHA256_HEX];
+    tripi_sha256_init(&sha);
+    tripi_sha256_update(&sha, rnd, sizeof(rnd));
+    tripi_sha256_update(&sha, meta, mlen > 0 ? (size_t)mlen : 0u);
+    tripi_sha256_final(&sha, dig);
+    tripi_sha256_hex(dig, full_hex);
+    (void)snprintf(out, out_cap, "%s%.32s", prefix, full_hex);
+}
+
+/* Lexically normalize `base` (canonical absolute path, no trailing slash unless "/")
+ * joined with relative `tail` segments (collapsing `//`, `.`, and `..` clamped at `/`). */
+static bool art_lexical_join_norm(const char *base, const char *tail,
+                                  char out[PATH_MAX]) {
+    size_t blen = strlen(base);
+    if (blen == 0u || base[0] != '/' || blen >= PATH_MAX) return false;
+    memcpy(out, base, blen + 1u);
+    size_t out_len = blen;
+    while (out_len > 1u && out[out_len - 1u] == '/') out[--out_len] = '\0';
+
+    const char *p = tail ? tail : "";
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t seg_len = (size_t)(p - seg_start);
+        if (seg_len == 1u && seg_start[0] == '.') {
+            continue;
+        }
+        if (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.') {
+            if (out_len > 1u) {
+                while (out_len > 1u && out[out_len - 1u] != '/') out_len--;
+                if (out_len > 1u) out_len--; /* drop '/' unless root "/" */
+                out[out_len] = '\0';
+            }
+            continue;
+        }
+        size_t need = (out_len == 1u ? 0u : 1u) + seg_len;
+        if (out_len + need >= PATH_MAX) return false;
+        if (out_len > 1u) out[out_len++] = '/';
+        memcpy(out + out_len, seg_start, seg_len);
+        out_len += seg_len;
+        out[out_len] = '\0';
     }
-    static const char kHex[] = "0123456789abcdef";
-    char hex[33];
-    for (size_t i = 0u; i < 16u; i++) {
-        hex[i * 2u]      = kHex[(rnd[i] >> 4) & 0x0Fu];
-        hex[i * 2u + 1u] = kHex[rnd[i] & 0x0Fu];
+    return true;
+}
+
+/* Canonicalize a possibly non-existent path by resolving its deepest existing
+ * ancestor via realpath() and lexically normalizing any remaining segments.
+ * Runs up to 4 passes so symlinks revealed by `..` collapse are also resolved. */
+static bool art_canonicalize_path(const char *in_path, char out[PATH_MAX]) {
+    if (!in_path || in_path[0] == '\0') return false;
+
+    char cur[PATH_MAX];
+    if (in_path[0] == '/') {
+        size_t len = strlen(in_path);
+        if (len >= sizeof(cur)) return false;
+        memcpy(cur, in_path, len + 1u);
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return false;
+        int n = snprintf(cur, sizeof(cur), "%s/%s", cwd, in_path);
+        if (n <= 0 || (size_t)n >= sizeof(cur)) return false;
     }
-    hex[32] = '\0';
-    (void)snprintf(out, out_cap, "%s%s", prefix, hex);
+
+    for (int pass = 0; pass < 4; pass++) {
+        char resolved[PATH_MAX];
+        if (realpath(cur, resolved) != NULL) {
+            size_t rlen = strlen(resolved);
+            while (rlen > 1u && resolved[rlen - 1u] == '/') resolved[--rlen] = '\0';
+            memcpy(out, resolved, rlen + 1u);
+            return true;
+        }
+        if (errno == ELOOP || errno == ENAMETOOLONG) return false;
+
+        /* Walk right-to-left to find deepest existing ancestor directory. */
+        char prefix[PATH_MAX];
+        size_t clen = strlen(cur);
+        memcpy(prefix, cur, clen + 1u);
+        size_t split = clen;
+        bool found = false;
+        const char *tail = "";
+
+        while (split > 0u) {
+            while (split > 0u && prefix[split - 1u] == '/') split--;
+            while (split > 0u && prefix[split - 1u] != '/') split--;
+            size_t anc_len = (split == 0u) ? 1u : split;
+            while (anc_len > 1u && prefix[anc_len - 1u] == '/') anc_len--;
+            char saved = prefix[anc_len];
+            prefix[anc_len] = '\0';
+            if (realpath(prefix, resolved) != NULL) {
+                tail = cur + split;
+                found = true;
+                break;
+            }
+            if (errno == ELOOP || errno == ENAMETOOLONG) return false;
+            prefix[anc_len] = saved;
+            if (split == 0u) break;
+        }
+        if (!found) return false;
+
+        char next[PATH_MAX];
+        if (!art_lexical_join_norm(resolved, tail, next)) return false;
+        if (strcmp(next, cur) == 0) {
+            memcpy(out, next, strlen(next) + 1u);
+            return true;
+        }
+        memcpy(cur, next, strlen(next) + 1u);
+    }
+
+    size_t flen = strlen(cur);
+    while (flen > 1u && cur[flen - 1u] == '/') cur[--flen] = '\0';
+    memcpy(out, cur, flen + 1u);
+    return true;
 }
 
 static bool art_paths_overlap(const char *a, const char *b) {
     if (!a || !b || a[0] == '\0' || b[0] == '\0') return false;
     char ca[PATH_MAX], cb[PATH_MAX];
-    const char *pa = realpath(a, ca);
-    const char *pb = realpath(b, cb);
-    if (!pa) {
-        (void)snprintf(ca, sizeof(ca), "%s", a);
-        pa = ca;
+    /* Fail closed (treat as overlapping) if either path cannot be canonicalized. */
+    if (!art_canonicalize_path(a, ca) || !art_canonicalize_path(b, cb)) {
+        return true;
     }
-    if (!pb) {
-        (void)snprintf(cb, sizeof(cb), "%s", b);
-        pb = cb;
-    }
-    size_t la = strlen(pa);
-    size_t lb = strlen(pb);
+    size_t la = strlen(ca);
+    size_t lb = strlen(cb);
     while (la > 1u && ca[la - 1u] == '/') ca[--la] = '\0';
     while (lb > 1u && cb[lb - 1u] == '/') cb[--lb] = '\0';
 
@@ -290,6 +356,7 @@ typedef struct {
     uint64_t used_bytes;
     uint64_t reserved_bytes;
     uint32_t live_artifacts;
+    uint32_t active_uploads;
 } ArtTenantQuota;
 
 typedef struct {
@@ -822,24 +889,45 @@ static bool art_idempotency_key_valid(const char *k) {
  * Internal Quota, Catalog & Metadata Persistence Helpers
  * ============================================================================ */
 
+static void art_make_opaque_id(const TriPiArtifactStore *store,
+                               const char *prefix, uint64_t seq,
+                               char *out, size_t out_cap) {
+    if (store && store->hooks.id_gen_fn) {
+        store->hooks.id_gen_fn(prefix, seq, out, out_cap, store->hooks.ctx);
+        return;
+    }
+    art_generate_opaque_id(prefix, seq, out, out_cap);
+}
+
 static ArtTenantQuota *art_find_or_add_tenant_locked(TriPiArtifactStore *store,
                                                      const char *tenant_id,
                                                      bool create) {
     ArtTenantQuota *free_slot = NULL;
+    ArtTenantQuota *reclaim_slot = NULL;
     for (size_t i = 0u; i < TRIPI_ART_MAX_TENANTS; i++) {
-        if (store->tenants[i].in_use) {
-            if (strcmp(store->tenants[i].tenant_id, tenant_id) == 0) {
-                return &store->tenants[i];
+        ArtTenantQuota *t = &store->tenants[i];
+        if (t->in_use) {
+            if (strcmp(t->tenant_id, tenant_id) == 0) {
+                return t;
+            }
+            if (!reclaim_slot &&
+                t->used_bytes == 0u &&
+                t->reserved_bytes == 0u &&
+                t->live_artifacts == 0u &&
+                t->active_uploads == 0u) {
+                reclaim_slot = t;
             }
         } else if (!free_slot) {
-            free_slot = &store->tenants[i];
+            free_slot = t;
         }
     }
-    if (!create || !free_slot) return NULL;
-    memset(free_slot, 0, sizeof(*free_slot));
-    free_slot->in_use = true;
-    (void)snprintf(free_slot->tenant_id, sizeof(free_slot->tenant_id), "%s", tenant_id);
-    return free_slot;
+    if (!create) return NULL;
+    ArtTenantQuota *dst = free_slot ? free_slot : reclaim_slot;
+    if (!dst) return NULL;
+    memset(dst, 0, sizeof(*dst));
+    dst->in_use = true;
+    (void)snprintf(dst->tenant_id, sizeof(dst->tenant_id), "%s", tenant_id);
+    return dst;
 }
 
 static TriPiArtError art_reserve_quota_locked(TriPiArtifactStore *store,
@@ -870,13 +958,17 @@ static TriPiArtError art_reserve_quota_locked(TriPiArtifactStore *store,
 
 static void art_release_reserved_locked(TriPiArtifactStore *store,
                                         const char *tenant_id,
-                                        uint64_t amount) {
+                                        uint64_t amount,
+                                        bool release_active_upload) {
     if (store->global_reserved_bytes >= amount) store->global_reserved_bytes -= amount;
     else store->global_reserved_bytes = 0u;
     ArtTenantQuota *tq = art_find_or_add_tenant_locked(store, tenant_id, false);
     if (tq) {
         if (tq->reserved_bytes >= amount) tq->reserved_bytes -= amount;
         else tq->reserved_bytes = 0u;
+        if (release_active_upload && tq->active_uploads > 0u) {
+            tq->active_uploads--;
+        }
     }
 }
 
@@ -1272,16 +1364,8 @@ static bool art_custom_id_valid(const char *s, size_t len) {
     return true;
 }
 
-/* Simple open-addressing string set for O(N) custom_id uniqueness check. */
-static uint64_t art_fnv1a64(const char *s, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0u; i < len; i++) {
-        h ^= (uint8_t)s[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
+/* Keyed open-addressing string set (per-parse random SipHash-2-4) for
+ * hash-flood-resistant O(N) custom_id uniqueness checking. */
 static TriPiArtError art_parse_batch_jsonl(const uint8_t *buf, size_t len,
                                            const char *expected_endpoint,
                                            const char *expected_model_id,
@@ -1296,6 +1380,9 @@ static TriPiArtError art_parse_batch_jsonl(const uint8_t *buf, size_t len,
         art_set_err(err_buf, err_cap, "batch input JSONL is empty");
         return TRIPI_ART_ERR_INVALID_JSONL;
     }
+
+    uint64_t hk0 = 0u, hk1 = 0u;
+    tripi_siphash24_random_key(&hk0, &hk1);
 
     size_t cap = 16u;
     BatchItem *items = (BatchItem *)calloc(cap, sizeof(BatchItem));
@@ -1441,7 +1528,7 @@ static TriPiArtError art_parse_batch_jsonl(const uint8_t *buf, size_t len,
                 return TRIPI_ART_ERR_OOM;
             }
             for (uint32_t i = 0u; i < count; i++) {
-                uint64_t h = art_fnv1a64(items[i].custom_id, strlen(items[i].custom_id));
+                uint64_t h = tripi_siphash24(items[i].custom_id, strlen(items[i].custom_id), hk0, hk1);
                 size_t idx = (size_t)(h & (nhcap - 1u));
                 while (nht[idx] != 0u) idx = (idx + 1u) & (nhcap - 1u);
                 nht[idx] = i + 1u;
@@ -1452,7 +1539,7 @@ static TriPiArtError art_parse_batch_jsonl(const uint8_t *buf, size_t len,
         }
 
         /* Check duplicate custom_id */
-        uint64_t ch = art_fnv1a64(cid, cid_len);
+        uint64_t ch = tripi_siphash24(cid, cid_len, hk0, hk1);
         size_t hidx = (size_t)(ch & (hcap - 1u));
         while (htab[hidx] != 0u) {
             uint32_t existing_i = htab[hidx] - 1u;
@@ -2101,7 +2188,29 @@ static void art_recover_batches_on_open(TriPiArtifactStore *store) {
     closedir(dp);
 }
 
-/* Snapshot of settled batch items used to build output/error JSONL OUTSIDE store->mu. */
+/* Immutable snapshot of settled batch items taken under store->mu so JSON
+ * parsing and up-to-128 MiB output JSONL assembly run strictly OFF-MUTEX. */
+typedef struct {
+    uint32_t       line_index;
+    BatchItemState state;
+    int            http_status;
+    char           custom_id[TRIPI_ART_CUSTOM_ID_MAX + 1u];
+    char           request_id[64];
+    char          *response_json;
+    size_t         response_json_len;
+    char           error_code[TRIPI_ART_ERR_CODE_MAX];
+    char           error_message[TRIPI_ART_ERR_MSG_MAX];
+} BatchItemSnap;
+
+typedef struct {
+    char             batch_id[TRIPI_ART_ID_MAX_LEN + 1u];
+    char             tenant_id[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+    TriPiBatchStatus target_status;
+    BatchItemSnap   *items;
+    uint32_t         n_items;
+} BatchFinalizeSnapshot;
+
+/* Assembled output/error JSONL buffers ready for artifact publication. */
 typedef struct {
     char             batch_id[TRIPI_ART_ID_MAX_LEN + 1u];
     char             tenant_id[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
@@ -2112,13 +2221,14 @@ typedef struct {
     size_t           err_jsonl_len;
 } BatchFinalizePayload;
 
-static void batch_build_deterministic_outputs_locked(const BatchEntry *b,
-                                                     TriPiBatchStatus target_status,
-                                                     BatchFinalizePayload *out_pay);
-static TriPiArtError batch_publish_finalization(TriPiArtifactStore *store,
-                                                BatchFinalizePayload *pay,
-                                                TriPiBatchInfo *out_info,
-                                                char *err_buf, size_t err_cap);
+static void batch_finalize_snapshot_free(BatchFinalizeSnapshot *snap);
+static TriPiArtError batch_snapshot_outputs_locked(const BatchEntry *b,
+                                                   TriPiBatchStatus target_status,
+                                                   BatchFinalizeSnapshot *out_snap);
+static TriPiArtError batch_finalize_off_mutex(TriPiArtifactStore *store,
+                                              BatchFinalizeSnapshot *snap,
+                                              TriPiBatchInfo *out_info,
+                                              char *err_buf, size_t err_cap);
 
 static TriPiBatchStatus batch_target_terminal_status(const BatchEntry *b) {
     if (b->info.failure_code[0] != '\0') return TRIPI_BATCH_STATUS_FAILED;
@@ -2132,16 +2242,28 @@ static TriPiBatchStatus batch_target_terminal_status(const BatchEntry *b) {
  * (e.g. crash after journaling final item or crash while CANCELLING/FINALIZING). */
 static void art_finalize_settled_batches_on_open(TriPiArtifactStore *store) {
     for (size_t i = 0u; i < store->batches_cap; i++) {
-        BatchEntry *b = &store->batches[i];
-        if (!b->in_use || art_batch_status_is_terminal(b->info.status)) continue;
-        if (b->info.counts.pending == 0u && b->info.counts.in_progress == 0u &&
-            !b->finalizing_started) {
-            BatchFinalizePayload fin_pay;
-            b->finalizing_started = true;
-            if (b->info.finalizing_at == 0) b->info.finalizing_at = art_now_wall(store);
-            TriPiBatchStatus target = batch_target_terminal_status(b);
-            batch_build_deterministic_outputs_locked(b, target, &fin_pay);
-            (void)batch_publish_finalization(store, &fin_pay, NULL, NULL, 0u);
+        BatchFinalizeSnapshot snap;
+        memset(&snap, 0, sizeof(snap));
+        bool do_fin = false;
+
+        pthread_mutex_lock(&store->mu);
+        if (i < store->batches_cap) {
+            BatchEntry *b = &store->batches[i];
+            if (b->in_use && !art_batch_status_is_terminal(b->info.status) &&
+                b->info.counts.pending == 0u && b->info.counts.in_progress == 0u &&
+                !b->finalizing_started) {
+                TriPiBatchStatus target = batch_target_terminal_status(b);
+                if (batch_snapshot_outputs_locked(b, target, &snap) == TRIPI_ART_OK) {
+                    b->finalizing_started = true;
+                    if (b->info.finalizing_at == 0) b->info.finalizing_at = art_now_wall(store);
+                    do_fin = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&store->mu);
+
+        if (do_fin) {
+            (void)batch_finalize_off_mutex(store, &snap, NULL, NULL, 0u);
         }
     }
 }
@@ -2476,12 +2598,14 @@ static TriPiArtError art_upload_begin_internal(TriPiArtifactStore *store,
         ArtTenantQuota *tq = art_find_or_add_tenant_locked(store, tenant, true);
         uint64_t tlim = store->per_tenant_quota_bytes ? store->per_tenant_quota_bytes : store->global_quota_bytes;
         uint64_t cur_t = tq ? (tq->used_bytes + tq->reserved_bytes) : tlim;
-        if (cur_g >= store->global_quota_bytes || cur_t >= tlim) {
+        if (!tq || cur_g >= store->global_quota_bytes || cur_t >= tlim) {
             pthread_mutex_unlock(&store->mu);
             art_set_err(err_buf, err_cap, "artifact byte quota exhausted");
             return TRIPI_ART_ERR_QUOTA_EXCEEDED;
         }
     }
+    ArtTenantQuota *tq_act = art_find_or_add_tenant_locked(store, tenant, false);
+    if (tq_act) tq_act->active_uploads++;
     pthread_mutex_unlock(&store->mu);
 
     /* 6. Start underlying H7 streaming upload session */
@@ -2501,22 +2625,18 @@ static TriPiArtError art_upload_begin_internal(TriPiArtifactStore *store,
     TriPiUploadError uerr = tripi_upload_begin(store->upload_store, &h7_req,
                                                &h7_sess, err_buf, err_cap);
     if (uerr != TRIPI_UPLOAD_OK) {
-        if (init_reserve > 0u) {
-            pthread_mutex_lock(&store->mu);
-            art_release_reserved_locked(store, tenant, init_reserve);
-            pthread_mutex_unlock(&store->mu);
-        }
+        pthread_mutex_lock(&store->mu);
+        art_release_reserved_locked(store, tenant, init_reserve, true);
+        pthread_mutex_unlock(&store->mu);
         return art_map_upload_err(uerr);
     }
 
     TriPiArtifactUpload *up = (TriPiArtifactUpload *)calloc(1u, sizeof(*up));
     if (!up) {
         tripi_upload_session_destroy(h7_sess);
-        if (init_reserve > 0u) {
-            pthread_mutex_lock(&store->mu);
-            art_release_reserved_locked(store, tenant, init_reserve);
-            pthread_mutex_unlock(&store->mu);
-        }
+        pthread_mutex_lock(&store->mu);
+        art_release_reserved_locked(store, tenant, init_reserve, true);
+        pthread_mutex_unlock(&store->mu);
         art_set_err(err_buf, err_cap, "out of memory allocating artifact upload handle");
         return TRIPI_ART_ERR_OOM;
     }
@@ -2565,7 +2685,7 @@ static void art_upload_fail_cleanup(TriPiArtifactUpload *up) {
     }
     if (up->quota_held && up->store) {
         pthread_mutex_lock(&up->store->mu);
-        art_release_reserved_locked(up->store, up->tenant_id, up->reserved_bytes);
+        art_release_reserved_locked(up->store, up->tenant_id, up->reserved_bytes, true);
         pthread_mutex_unlock(&up->store->mu);
         up->reserved_bytes = 0u;
         up->quota_held = false;
@@ -2703,23 +2823,40 @@ TriPiArtError tripi_artifact_upload_commit(TriPiArtifactUpload *up,
         if (qerr != TRIPI_ART_OK) {
             (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
                                              &up->principal, h7_obj.object_id, NULL, 0u);
+            if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
+            art_upload_fail_cleanup(up);
             return qerr;
         }
     }
 
-    /* 2. Generate cryptographically random opaque ID (file-<hex> or img-<hex>). */
+    /* 2. Generate cryptographically random opaque ID (file-<hex> or img-<hex>).
+     *    Fail hard if the collision-retry loop is exhausted (NEVER overwrite existing file!). */
     const char *prefix = (up->kind == TRIPI_ARTIFACT_KIND_FILE) ? "file-" : "img-";
     char art_id[TRIPI_ART_ID_MAX_LEN + 1u];
     uint64_t cseq = 0u;
+    bool id_unique = false;
     pthread_mutex_lock(&store->mu);
     for (int tries = 0; tries < 8; tries++) {
         cseq = ++store->next_seq;
-        art_generate_opaque_id(prefix, cseq, art_id, sizeof(art_id));
-        if (!art_find_by_id_locked(store, art_id)) break;
+        art_make_opaque_id(store, prefix, cseq, art_id, sizeof(art_id));
+        if (!art_find_by_id_locked(store, art_id)) {
+            id_unique = true;
+            break;
+        }
     }
     pthread_mutex_unlock(&store->mu);
 
-    /* 3. Atomically adopt payload into dedicated tenant-hashed data directory. */
+    if (!id_unique) {
+        (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
+                                         &up->principal, h7_obj.object_id, NULL, 0u);
+        if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
+        art_upload_fail_cleanup(up);
+        art_set_err(err_buf, err_cap, "failed allocating unique artifact_id after retries");
+        return TRIPI_ART_ERR_CONFLICT;
+    }
+
+    /* 3. Atomically adopt payload into dedicated tenant-hashed data directory without
+     *    overwriting any pre-existing file at data_path. */
     char thash[17];
     art_tenant_hash16(up->tenant_id, thash);
     char tenant_data_dir[TRIPI_ART_PATH_MAX];
@@ -2734,15 +2871,46 @@ TriPiArtError tripi_artifact_upload_commit(TriPiArtifactUpload *up,
         art_ensure_dir(tenant_data_dir) != 0) {
         (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
                                          &up->principal, h7_obj.object_id, NULL, 0u);
+        if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
         art_upload_fail_cleanup(up);
         art_set_err(err_buf, err_cap, "failed preparing tenant artifact data directory");
         return TRIPI_ART_ERR_IO;
     }
 
-    if (rename(h7_obj.final_path, data_path) != 0) {
+    int adopt_rc = link(h7_obj.final_path, data_path);
+    if (adopt_rc == 0) {
+        (void)unlink(h7_obj.final_path);
+    } else if (errno == EEXIST) {
+        (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
+                                         &up->principal, h7_obj.object_id, NULL, 0u);
+        if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
+        art_upload_fail_cleanup(up);
+        art_set_err(err_buf, err_cap, "artifact data path already exists");
+        return TRIPI_ART_ERR_CONFLICT;
+    } else if (errno == EPERM || errno == EXDEV || errno == EOPNOTSUPP) {
+        struct stat exist_sb;
+        if (lstat(data_path, &exist_sb) == 0) {
+            (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
+                                             &up->principal, h7_obj.object_id, NULL, 0u);
+            if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
+            art_upload_fail_cleanup(up);
+            art_set_err(err_buf, err_cap, "artifact data path already exists");
+            return TRIPI_ART_ERR_CONFLICT;
+        }
+        if (rename(h7_obj.final_path, data_path) != 0) {
+            int saved = errno;
+            (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
+                                             &up->principal, h7_obj.object_id, NULL, 0u);
+            if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
+            art_upload_fail_cleanup(up);
+            art_set_err(err_buf, err_cap, "failed adopting uploaded artifact: %s", strerror(saved));
+            return TRIPI_ART_ERR_IO;
+        }
+    } else {
         int saved = errno;
         (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
                                          &up->principal, h7_obj.object_id, NULL, 0u);
+        if (h7_obj.final_path[0] != '\0') (void)unlink(h7_obj.final_path);
         art_upload_fail_cleanup(up);
         art_set_err(err_buf, err_cap, "failed adopting uploaded artifact: %s", strerror(saved));
         return TRIPI_ART_ERR_IO;
@@ -2751,7 +2919,7 @@ TriPiArtError tripi_artifact_upload_commit(TriPiArtifactUpload *up,
         (void)art_fsync_dir(tenant_data_dir);
     }
 
-    /* Release transient H7 catalog slot (final_path already renamed; H7 treats ENOENT as OK). */
+    /* Release transient H7 catalog slot (final_path already moved; H7 treats ENOENT as OK). */
     (void)tripi_upload_delete_object(store->upload_store, TRIPI_UPLOAD_NS_PRIVATE_ARTIFACT,
                                      &up->principal, h7_obj.object_id, NULL, 0u);
 
@@ -2802,20 +2970,25 @@ TriPiArtError tripi_artifact_upload_commit(TriPiArtifactUpload *up,
 
     /* 5. Atomically publish in catalog & reconcile reserved -> used quota. */
     pthread_mutex_lock(&store->mu);
-    ArtEntry *slot = art_alloc_slot_locked(store);
-    if (!slot) {
-        art_release_reserved_locked(store, up->tenant_id, up->reserved_bytes);
+    if (art_find_by_id_locked(store, art_id) != NULL) {
         pthread_mutex_unlock(&store->mu);
         (void)unlink(meta_path);
         (void)unlink(data_path);
-        up->reserved_bytes = 0u;
-        up->quota_held = false;
-        up->active = false;
+        art_upload_fail_cleanup(up);
+        art_set_err(err_buf, err_cap, "concurrent artifact_id collision at commit");
+        return TRIPI_ART_ERR_CONFLICT;
+    }
+    ArtEntry *slot = art_alloc_slot_locked(store);
+    if (!slot) {
+        pthread_mutex_unlock(&store->mu);
+        (void)unlink(meta_path);
+        (void)unlink(data_path);
+        art_upload_fail_cleanup(up);
         art_set_err(err_buf, err_cap, "artifact catalog capacity exhausted at commit");
         return TRIPI_ART_ERR_QUOTA_EXCEEDED;
     }
     *slot = staged;
-    art_release_reserved_locked(store, up->tenant_id, up->reserved_bytes);
+    art_release_reserved_locked(store, up->tenant_id, up->reserved_bytes, true);
     store->global_used_bytes += staged.info.size_bytes;
     store->live_artifacts++;
     store->total_uploads++;
@@ -3592,10 +3765,20 @@ TriPiArtError tripi_batch_create(TriPiArtifactStore *store,
 
     char bid[TRIPI_ART_ID_MAX_LEN + 1u];
     uint64_t cseq = 0u;
+    bool bid_unique = false;
     for (int tries = 0; tries < 8; tries++) {
         cseq = ++store->next_seq;
-        art_generate_opaque_id("batch-", cseq, bid, sizeof(bid));
-        if (!batch_find_by_id_locked(store, bid)) break;
+        art_make_opaque_id(store, "batch-", cseq, bid, sizeof(bid));
+        if (!batch_find_by_id_locked(store, bid)) {
+            bid_unique = true;
+            break;
+        }
+    }
+    if (!bid_unique) {
+        pthread_mutex_unlock(&store->mu);
+        batch_items_free(items, n_items);
+        art_set_err(err_buf, err_cap, "failed allocating unique batch_id after retries");
+        return TRIPI_ART_ERR_CONFLICT;
     }
 
     memset(b, 0, sizeof(*b));
@@ -3768,24 +3951,91 @@ TriPiArtError tripi_batch_list(TriPiArtifactStore *store,
     return TRIPI_ART_OK;
 }
 
-static void batch_build_deterministic_outputs_locked(const BatchEntry *b,
-                                                     TriPiBatchStatus target_status,
-                                                     BatchFinalizePayload *out_pay) {
+static void batch_finalize_snapshot_free(BatchFinalizeSnapshot *snap) {
+    if (!snap) return;
+    if (snap->items) {
+        for (uint32_t i = 0u; i < snap->n_items; i++) {
+            free(snap->items[i].response_json);
+        }
+        free(snap->items);
+    }
+    memset(snap, 0, sizeof(*snap));
+}
+
+/* Phase 1 (called under store->mu): snapshot immutable settled item metadata
+ * so expensive JSON parsing and up-to-128 MiB JSONL serialization run strictly
+ * off-mutex without stalling concurrent tenants. */
+static TriPiArtError batch_snapshot_outputs_locked(const BatchEntry *b,
+                                                   TriPiBatchStatus target_status,
+                                                   BatchFinalizeSnapshot *out_snap) {
+    memset(out_snap, 0, sizeof(*out_snap));
+    (void)snprintf(out_snap->batch_id, sizeof(out_snap->batch_id), "%s", b->info.batch_id);
+    (void)snprintf(out_snap->tenant_id, sizeof(out_snap->tenant_id), "%s", b->info.tenant_id);
+    out_snap->target_status = target_status;
+
+    uint32_t settled = 0u;
+    for (uint32_t i = 0u; i < b->n_items; i++) {
+        if (b->items[i].state == BATCH_ITEM_SUCCEEDED ||
+            b->items[i].state == BATCH_ITEM_FAILED) {
+            settled++;
+        }
+    }
+    if (settled == 0u) return TRIPI_ART_OK;
+
+    BatchItemSnap *snaps = (BatchItemSnap *)calloc(settled, sizeof(BatchItemSnap));
+    if (!snaps) return TRIPI_ART_ERR_OOM;
+
+    uint32_t dst = 0u;
+    for (uint32_t i = 0u; i < b->n_items; i++) {
+        const BatchItem *it = &b->items[i];
+        if (it->state != BATCH_ITEM_SUCCEEDED && it->state != BATCH_ITEM_FAILED) continue;
+        BatchItemSnap *s = &snaps[dst++];
+        s->line_index  = it->line_index;
+        s->state       = it->state;
+        s->http_status = it->http_status;
+        (void)snprintf(s->custom_id, sizeof(s->custom_id), "%s", it->custom_id);
+        (void)snprintf(s->request_id, sizeof(s->request_id), "%s", it->request_id);
+        (void)snprintf(s->error_code, sizeof(s->error_code), "%s", it->error_code);
+        (void)snprintf(s->error_message, sizeof(s->error_message), "%s", it->error_message);
+        if (it->state == BATCH_ITEM_SUCCEEDED && it->response_json && it->response_json_len > 0u) {
+            s->response_json = (char *)malloc(it->response_json_len + 1u);
+            if (!s->response_json) {
+                out_snap->items = snaps;
+                out_snap->n_items = dst;
+                batch_finalize_snapshot_free(out_snap);
+                return TRIPI_ART_ERR_OOM;
+            }
+            memcpy(s->response_json, it->response_json, it->response_json_len);
+            s->response_json[it->response_json_len] = '\0';
+            s->response_json_len = it->response_json_len;
+        }
+    }
+
+    out_snap->items = snaps;
+    out_snap->n_items = dst;
+    return TRIPI_ART_OK;
+}
+
+/* Phase 2 (called strictly OUTSIDE store->mu): parse response JSON and assemble
+ * deterministic input-ordered output & error JSONL buffers (capped at 128 MiB). */
+static TriPiArtError batch_build_outputs_from_snapshot(const BatchFinalizeSnapshot *snap,
+                                                       BatchFinalizePayload *out_pay,
+                                                       char *err_buf, size_t err_cap) {
     memset(out_pay, 0, sizeof(*out_pay));
-    (void)snprintf(out_pay->batch_id, sizeof(out_pay->batch_id), "%s", b->info.batch_id);
-    (void)snprintf(out_pay->tenant_id, sizeof(out_pay->tenant_id), "%s", b->info.tenant_id);
-    out_pay->target_status = target_status;
+    (void)snprintf(out_pay->batch_id, sizeof(out_pay->batch_id), "%s", snap->batch_id);
+    (void)snprintf(out_pay->tenant_id, sizeof(out_pay->tenant_id), "%s", snap->tenant_id);
+    out_pay->target_status = snap->target_status;
 
     TriPiJsonBuf out_jb, err_jb;
     tripi_jb_init(&out_jb, 256u);
     tripi_jb_init(&err_jb, 256u);
 
-    /* Iterate strictly in ascending input line_index order (0 .. n_items - 1) */
-    for (uint32_t i = 0u; i < b->n_items; i++) {
-        const BatchItem *it = &b->items[i];
+    /* Iterate strictly in ascending input line_index order */
+    for (uint32_t i = 0u; i < snap->n_items; i++) {
+        const BatchItemSnap *it = &snap->items[i];
         char req_line_id[96];
         (void)snprintf(req_line_id, sizeof(req_line_id), "batch_req_%.12s_%u",
-                       b->info.batch_id + 6u, it->line_index);
+                       snap->batch_id + 6u, it->line_index);
 
         if (it->state == BATCH_ITEM_SUCCEEDED) {
             tripi_jb_puts(&out_jb, "{\"id\":");
@@ -3809,6 +4059,18 @@ static void batch_build_deterministic_outputs_locked(const BatchEntry *b,
                 tripi_jb_puts(&out_jb, "{}");
             }
             tripi_jb_puts(&out_jb, "},\"error\":null}\n");
+            if (!out_jb.buf) {
+                tripi_jb_free(&out_jb);
+                tripi_jb_free(&err_jb);
+                art_set_err(err_buf, err_cap, "out of memory assembling batch output JSONL");
+                return TRIPI_ART_ERR_OOM;
+            }
+            if ((uint64_t)out_jb.len > ART_BATCH_OUTPUT_MAX) {
+                tripi_jb_free(&out_jb);
+                tripi_jb_free(&err_jb);
+                art_set_err(err_buf, err_cap, "batch output JSONL exceeds 128 MiB limit");
+                return TRIPI_ART_ERR_TOO_LARGE;
+            }
         } else if (it->state == BATCH_ITEM_FAILED) {
             tripi_jb_puts(&err_jb, "{\"id\":");
             tripi_jb_cstr(&err_jb, req_line_id);
@@ -3819,6 +4081,18 @@ static void batch_build_deterministic_outputs_locked(const BatchEntry *b,
             tripi_jb_puts(&err_jb, ",\"message\":");
             tripi_jb_cstr(&err_jb, it->error_message[0] ? it->error_message : "item execution failed");
             tripi_jb_puts(&err_jb, "}}\n");
+            if (!err_jb.buf) {
+                tripi_jb_free(&out_jb);
+                tripi_jb_free(&err_jb);
+                art_set_err(err_buf, err_cap, "out of memory assembling batch error JSONL");
+                return TRIPI_ART_ERR_OOM;
+            }
+            if ((uint64_t)err_jb.len > ART_BATCH_OUTPUT_MAX) {
+                tripi_jb_free(&out_jb);
+                tripi_jb_free(&err_jb);
+                art_set_err(err_buf, err_cap, "batch error JSONL exceeds 128 MiB limit");
+                return TRIPI_ART_ERR_TOO_LARGE;
+            }
         }
     }
 
@@ -3834,6 +4108,43 @@ static void batch_build_deterministic_outputs_locked(const BatchEntry *b,
     } else {
         tripi_jb_free(&err_jb);
     }
+    return TRIPI_ART_OK;
+}
+
+static TriPiArtError batch_publish_finalization(TriPiArtifactStore *store,
+                                                BatchFinalizePayload *pay,
+                                                TriPiBatchInfo *out_info,
+                                                char *err_buf, size_t err_cap);
+
+static TriPiArtError batch_finalize_off_mutex(TriPiArtifactStore *store,
+                                              BatchFinalizeSnapshot *snap,
+                                              TriPiBatchInfo *out_info,
+                                              char *err_buf, size_t err_cap) {
+    BatchFinalizePayload pay;
+    TriPiArtError berr = batch_build_outputs_from_snapshot(snap, &pay, err_buf, err_cap);
+    char batch_id_copy[TRIPI_ART_ID_MAX_LEN + 1u];
+    (void)snprintf(batch_id_copy, sizeof(batch_id_copy), "%s", snap->batch_id);
+    batch_finalize_snapshot_free(snap);
+
+    if (berr != TRIPI_ART_OK) {
+        int64_t now_w = art_now_wall(store);
+        pthread_mutex_lock(&store->mu);
+        BatchEntry *b = batch_find_by_id_locked(store, batch_id_copy);
+        if (b) {
+            b->finalizing_started = false;
+            if (!art_batch_status_is_terminal(b->info.status)) {
+                b->info.status = TRIPI_BATCH_STATUS_FINALIZING;
+                if (b->info.finalizing_at == 0) b->info.finalizing_at = now_w;
+            }
+            batch_recount_locked(b);
+            (void)batch_persist_manifest(store, b, ++store->next_seq);
+            if (out_info) *out_info = b->info;
+        }
+        pthread_mutex_unlock(&store->mu);
+        return berr;
+    }
+
+    return batch_publish_finalization(store, &pay, out_info, err_buf, err_cap);
 }
 
 static TriPiArtError batch_publish_finalization(TriPiArtifactStore *store,
@@ -3981,8 +4292,8 @@ TriPiArtError tripi_batch_cancel(TriPiArtifactStore *store,
 
     int64_t now_w = art_now_wall(store);
     bool do_finalize = false;
-    BatchFinalizePayload fin_pay;
-    memset(&fin_pay, 0, sizeof(fin_pay));
+    BatchFinalizeSnapshot fin_snap;
+    memset(&fin_snap, 0, sizeof(fin_snap));
 
     pthread_mutex_lock(&store->mu);
     BatchEntry *b = batch_find_by_id_locked(store, batch_id);
@@ -3996,9 +4307,9 @@ TriPiArtError tripi_batch_cancel(TriPiArtifactStore *store,
         pthread_mutex_unlock(&store->mu);
         return cerr;
     }
-    if (art_batch_status_is_terminal(b->info.status)) {
+    if (art_batch_status_is_terminal(b->info.status) || b->finalizing_started) {
         pthread_mutex_unlock(&store->mu);
-        art_set_err(err_buf, err_cap, "cannot cancel batch in terminal status '%s'",
+        art_set_err(err_buf, err_cap, "cannot cancel batch in status '%s'",
                     tripi_batch_status_str(b->info.status));
         return TRIPI_ART_ERR_CONFLICT;
     }
@@ -4016,8 +4327,15 @@ TriPiArtError tripi_batch_cancel(TriPiArtifactStore *store,
     batch_recount_locked(b);
 
     if (b->info.counts.in_progress == 0u && !b->finalizing_started) {
+        TriPiArtError serr = batch_snapshot_outputs_locked(b, TRIPI_BATCH_STATUS_CANCELLED, &fin_snap);
+        if (serr != TRIPI_ART_OK) {
+            (void)batch_persist_manifest(store, b, ++store->next_seq);
+            if (out_info) *out_info = b->info;
+            pthread_mutex_unlock(&store->mu);
+            art_set_err(err_buf, err_cap, "out of memory snapshotting batch outputs");
+            return serr;
+        }
         b->finalizing_started = true;
-        batch_build_deterministic_outputs_locked(b, TRIPI_BATCH_STATUS_CANCELLED, &fin_pay);
         do_finalize = true;
     } else {
         (void)batch_persist_manifest(store, b, ++store->next_seq);
@@ -4026,7 +4344,7 @@ TriPiArtError tripi_batch_cancel(TriPiArtifactStore *store,
     pthread_mutex_unlock(&store->mu);
 
     if (do_finalize) {
-        return batch_publish_finalization(store, &fin_pay, out_info, err_buf, err_cap);
+        return batch_finalize_off_mutex(store, &fin_snap, out_info, err_buf, err_cap);
     }
     return TRIPI_ART_OK;
 }
@@ -4050,8 +4368,8 @@ TriPiArtError tripi_batch_claim_next_ticket(TriPiArtifactStore *store,
 
     int64_t now_w = art_now_wall(store);
     bool do_fail_finalize = false;
-    BatchFinalizePayload fin_pay;
-    memset(&fin_pay, 0, sizeof(fin_pay));
+    BatchFinalizeSnapshot fin_snap;
+    memset(&fin_snap, 0, sizeof(fin_snap));
     char mismatch_msg[TRIPI_ART_ERR_MSG_MAX] = {0};
 
     pthread_mutex_lock(&store->mu);
@@ -4091,17 +4409,20 @@ TriPiArtError tripi_batch_claim_next_ticket(TriPiArtifactStore *store,
         /* Gate finalization on in_progress == 0 so concurrent in-flight workers settle cleanly
          * before outputs/errors are written and input_file_id is unpinned. */
         if (b->info.counts.in_progress == 0u && !b->finalizing_started) {
-            b->finalizing_started = true;
             if (b->info.finalizing_at == 0) b->info.finalizing_at = now_w;
-            batch_build_deterministic_outputs_locked(b, TRIPI_BATCH_STATUS_FAILED, &fin_pay);
-            do_fail_finalize = true;
+            if (batch_snapshot_outputs_locked(b, TRIPI_BATCH_STATUS_FAILED, &fin_snap) == TRIPI_ART_OK) {
+                b->finalizing_started = true;
+                do_fail_finalize = true;
+            } else {
+                (void)batch_persist_manifest(store, b, ++store->next_seq);
+            }
         } else {
             (void)batch_persist_manifest(store, b, ++store->next_seq);
         }
         pthread_mutex_unlock(&store->mu);
 
         if (do_fail_finalize) {
-            (void)batch_publish_finalization(store, &fin_pay, NULL, NULL, 0u);
+            (void)batch_finalize_off_mutex(store, &fin_snap, NULL, NULL, 0u);
         }
         art_set_err(err_buf, err_cap, "%s", mismatch_msg);
         return TRIPI_ART_ERR_MODEL_MISMATCH;
@@ -4165,8 +4486,8 @@ TriPiArtError tripi_batch_complete_ticket(TriPiArtifactStore *store,
     }
 
     bool do_finalize = false;
-    BatchFinalizePayload fin_pay;
-    memset(&fin_pay, 0, sizeof(fin_pay));
+    BatchFinalizeSnapshot fin_snap;
+    memset(&fin_snap, 0, sizeof(fin_snap));
     TriPiArtError ret_err = TRIPI_ART_OK;
 
     pthread_mutex_lock(&store->mu);
@@ -4254,8 +4575,6 @@ TriPiArtError tripi_batch_complete_ticket(TriPiArtifactStore *store,
     batch_recount_locked(b);
 
     if (b->info.counts.pending == 0u && b->info.counts.in_progress == 0u && !b->finalizing_started) {
-        b->finalizing_started = true;
-        b->info.finalizing_at = art_now_wall(store);
         TriPiBatchStatus target = TRIPI_BATCH_STATUS_COMPLETED;
         if (b->info.failure_code[0] != '\0') {
             target = TRIPI_BATCH_STATUS_FAILED;
@@ -4263,7 +4582,24 @@ TriPiArtError tripi_batch_complete_ticket(TriPiArtifactStore *store,
                    b->info.counts.cancelled > 0u) {
             target = TRIPI_BATCH_STATUS_CANCELLED;
         }
-        batch_build_deterministic_outputs_locked(b, target, &fin_pay);
+        TriPiArtError serr = batch_snapshot_outputs_locked(b, target, &fin_snap);
+        if (serr != TRIPI_ART_OK) {
+            b->info.status = TRIPI_BATCH_STATUS_FINALIZING;
+            if (b->info.finalizing_at == 0) b->info.finalizing_at = art_now_wall(store);
+            (void)batch_persist_manifest(store, b, ++store->next_seq);
+            if (out_info) *out_info = b->info;
+            pthread_mutex_unlock(&store->mu);
+            if (ret_err == TRIPI_ART_OK) {
+                art_set_err(err_buf, err_cap, "out of memory snapshotting batch outputs");
+                return serr;
+            }
+            return ret_err;
+        }
+        b->finalizing_started = true;
+        b->info.finalizing_at = art_now_wall(store);
+        if (b->info.status != TRIPI_BATCH_STATUS_CANCELLING) {
+            b->info.status = TRIPI_BATCH_STATUS_FINALIZING;
+        }
         do_finalize = true;
     } else {
         (void)batch_persist_manifest(store, b, ++store->next_seq);
@@ -4272,9 +4608,9 @@ TriPiArtError tripi_batch_complete_ticket(TriPiArtifactStore *store,
     pthread_mutex_unlock(&store->mu);
 
     if (do_finalize) {
-        TriPiArtError ferr = batch_publish_finalization(store, &fin_pay, out_info,
-                                                        ret_err == TRIPI_ART_OK ? err_buf : NULL,
-                                                        ret_err == TRIPI_ART_OK ? err_cap : 0u);
+        TriPiArtError ferr = batch_finalize_off_mutex(store, &fin_snap, out_info,
+                                                      ret_err == TRIPI_ART_OK ? err_buf : NULL,
+                                                      ret_err == TRIPI_ART_OK ? err_cap : 0u);
         if (ret_err == TRIPI_ART_OK) ret_err = ferr;
     }
     return ret_err;
@@ -4315,23 +4651,33 @@ TriPiArtError tripi_batch_step(TriPiArtifactStore *store,
             /* If all items are already settled (e.g. FINALIZING retry after quota freed, or
              * recovered settled batch), finalize cleanly now. */
             bool do_fin = false;
-            BatchFinalizePayload fin_pay;
-            memset(&fin_pay, 0, sizeof(fin_pay));
+            BatchFinalizeSnapshot fin_snap;
+            memset(&fin_snap, 0, sizeof(fin_snap));
+            TriPiArtError snap_err = TRIPI_ART_OK;
             pthread_mutex_lock(&store->mu);
             BatchEntry *b = batch_find_by_id_locked(store, batch_id);
             if (b && !art_batch_status_is_terminal(b->info.status) &&
                 b->info.counts.pending == 0u && b->info.counts.in_progress == 0u &&
                 !b->finalizing_started) {
-                b->finalizing_started = true;
-                if (b->info.finalizing_at == 0) b->info.finalizing_at = art_now_wall(store);
                 TriPiBatchStatus target = batch_target_terminal_status(b);
-                batch_build_deterministic_outputs_locked(b, target, &fin_pay);
-                do_fin = true;
+                snap_err = batch_snapshot_outputs_locked(b, target, &fin_snap);
+                if (snap_err == TRIPI_ART_OK) {
+                    b->finalizing_started = true;
+                    if (b->info.finalizing_at == 0) b->info.finalizing_at = art_now_wall(store);
+                    if (b->info.status != TRIPI_BATCH_STATUS_CANCELLING) {
+                        b->info.status = TRIPI_BATCH_STATUS_FINALIZING;
+                    }
+                    do_fin = true;
+                }
             }
             pthread_mutex_unlock(&store->mu);
+            if (snap_err != TRIPI_ART_OK) {
+                art_set_err(err_buf, err_cap, "out of memory snapshotting batch outputs");
+                return snap_err;
+            }
             if (do_fin) {
-                TriPiArtError ferr = batch_publish_finalization(store, &fin_pay, out_info,
-                                                                err_buf, err_cap);
+                TriPiArtError ferr = batch_finalize_off_mutex(store, &fin_snap, out_info,
+                                                              err_buf, err_cap);
                 if (ferr != TRIPI_ART_OK) return ferr;
             }
             break;

@@ -73,6 +73,10 @@ extern "C" {
 #define TRIPI_MFETCH_HARD_MAX_PIXELS       (67108864ULL)          /* 64 MP */
 #define TRIPI_MFETCH_DEFAULT_MAX_DIM       16384u
 #define TRIPI_MFETCH_HARD_MAX_DIM          32768u
+#define TRIPI_MFETCH_MAX_ANIM_FRAMES              256u
+#define TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNKS     32u
+#define TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNK_LEN  65536u
+#define TRIPI_MFETCH_MAX_PNG_COMP_META_TOTAL_LEN  262144u
 
 /* Allowed image format bitmask */
 enum {
@@ -327,6 +331,47 @@ TriPiMediaFetchError tripi_media_fetch_guard_local_path(const TriPiMediaFetcher 
                                                         char *out_canonical_path,
                                                         size_t out_cap,
                                                         char *err_buf, size_t err_cap);
+
+/* TOCTOU-safe guarded local-path open:
+ *   - For TRIPI_MEDIA_CLIENT_NETWORK_HTTP: requires allow_network_local_paths and
+ *     walks relative path components from the allowed root directory using
+ *     openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) and opens the leaf with
+ *     O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK + fstat(S_ISREG) + Linux
+ *     /proc/self/fd containment cross-check (eliminating realpath()->open() TOCTOU).
+ *   - For TRIPI_MEDIA_CLIENT_LOCAL_CLI: opens with O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+ *     | O_NONBLOCK + fstat(S_ISREG).
+ * On success sets *out_fd (>= 0, caller must close()) and optionally copies the
+ * canonical path into out_canonical_path. On error sets *out_fd = -1. */
+TriPiMediaFetchError tripi_media_fetch_open_local_guarded(const TriPiMediaFetcher *fetcher,
+                                                          const char *ref,
+                                                          TriPiMediaClientSource client_source,
+                                                          int *out_fd,
+                                                          char *out_canonical_path,
+                                                          size_t out_cap,
+                                                          char *err_buf, size_t err_cap);
+
+/* Strict length-bounded HTTP/1.x response header parser used by the built-in
+ * transport. Rejects embedded NUL bytes, bare CR/LF, obs-fold, whitespace before
+ * colon, duplicate/invalid Content-Length, duplicate/non-standard Transfer-Encoding
+ * (strictly only "chunked"), duplicate Location/Content-Type, and CL+TE ambiguity. */
+TriPiMediaFetchError tripi_media_fetch_parse_response_headers(const uint8_t *hdr_bytes,
+                                                              size_t hdr_len,
+                                                              TriPiMediaHopResponse *out_resp,
+                                                              bool *out_is_chunked,
+                                                              char *err_buf, size_t err_cap);
+
+/* Timeout-bounded, cancellable DNS resolution using a detached refcounted worker
+ * thread + CLOCK_MONOTONIC pthread_cond_timedwait + cancel-token polling.
+ * Passing resolve_fn_opt == NULL runs POSIX getaddrinfo(). */
+TriPiMediaFetchError tripi_media_fetch_resolve_bounded(const char *host, uint16_t port,
+                                                       uint32_t timeout_ms,
+                                                       const TriPiMediaCancelToken *cancel_token,
+                                                       TriPiMediaResolveFn resolve_fn_opt,
+                                                       void *resolve_ctx_opt,
+                                                       TriPiMediaResolvedAddr *out_addrs,
+                                                       size_t max_addrs,
+                                                       size_t *out_count,
+                                                       char *err_buf, size_t err_cap);
 
 /* Parse strict HTTP(S) URL (rejects control chars, userinfo, non-canonical numeric hosts). */
 TriPiMediaFetchError tripi_media_fetch_parse_url(const char *url,

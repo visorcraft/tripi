@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_pdf.h"
+#include "tripi_siphash.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1520,6 +1521,17 @@ static TriPiPdfError parse_dict(PdfLex *lx, PdfCtx *ctx, uint32_t depth,
             pdf_val_free(dict);
             return err;
         }
+        const char *kstr = (const char *)key_val->v.str.bytes;
+        for (size_t di = 0u; di < dict->v.dict.len; di++) {
+            if (dict->v.dict.keys[di][0] == kstr[0] &&
+                strcmp(dict->v.dict.keys[di], kstr) == 0) {
+                pdf_set_err(ctx->err_buf, ctx->err_cap,
+                            "duplicate dictionary key /%s", kstr);
+                pdf_val_free(key_val);
+                pdf_val_free(dict);
+                return TRIPI_PDF_ERR_CORRUPT;
+            }
+        }
         PdfVal *val = NULL;
         err = parse_value(lx, ctx, depth + 1u, allow_ref, &val);
         if (err != TRIPI_PDF_OK) {
@@ -2069,7 +2081,8 @@ static TriPiPdfError pdf_ensure_xref_cap(PdfCtx *ctx, size_t need_len) {
 static TriPiPdfError pdf_parse_xref_stream_section(PdfCtx *ctx, size_t xref_off,
                                                    PdfVal **out_root_ref,
                                                    bool *out_has_prev,
-                                                   size_t *out_prev_off) {
+                                                   size_t *out_prev_off,
+                                                   uint64_t *total_entries) {
     PdfLex lx = { ctx->data, ctx->len, xref_off };
     lex_skip_ws(&lx, ctx);
     char w1[32], w2[32], w3[16];
@@ -2198,6 +2211,11 @@ static TriPiPdfError pdf_parse_xref_stream_section(PdfCtx *ctx, size_t xref_off,
 
     size_t off = 0u;
     for (size_t p = 0u; p < n_pairs; p++) {
+        if (!pdf_step(ctx)) {
+            free(decoded);
+            pdf_val_free(dict);
+            return TRIPI_PDF_ERR_STEP_LIMIT;
+        }
         int64_t first = 0;
         int64_t count = sz_val->v.i;
         if (idx_arr) {
@@ -2214,11 +2232,16 @@ static TriPiPdfError pdf_parse_xref_stream_section(PdfCtx *ctx, size_t xref_off,
         }
         if ((uint64_t)first > (uint64_t)ctx->cfg.max_objects ||
             (uint64_t)count > (uint64_t)ctx->cfg.max_objects ||
-            (uint64_t)first + (uint64_t)count > (uint64_t)ctx->cfg.max_objects) {
+            (uint64_t)first + (uint64_t)count > (uint64_t)ctx->cfg.max_objects ||
+            *total_entries > (uint64_t)ctx->cfg.max_objects - (uint64_t)count) {
             free(decoded);
             pdf_val_free(dict);
+            pdf_set_err(ctx->err_buf, ctx->err_cap,
+                        "xref stream object limit exceeded (%u)",
+                        ctx->cfg.max_objects);
             return TRIPI_PDF_ERR_OBJECT_LIMIT;
         }
+        *total_entries += (uint64_t)count;
         err = pdf_ensure_xref_cap(ctx, (size_t)first + (size_t)count);
         if (err != TRIPI_PDF_OK) {
             free(decoded);
@@ -2226,6 +2249,11 @@ static TriPiPdfError pdf_parse_xref_stream_section(PdfCtx *ctx, size_t xref_off,
             return err;
         }
         for (size_t k = 0u; k < (size_t)count; k++) {
+            if (!pdf_step(ctx)) {
+                free(decoded);
+                pdf_val_free(dict);
+                return TRIPI_PDF_ERR_STEP_LIMIT;
+            }
             if (off + row_bytes > decoded_len) {
                 free(decoded);
                 pdf_val_free(dict);
@@ -2300,7 +2328,8 @@ static TriPiPdfError pdf_parse_xref_and_trailer(PdfCtx *ctx, size_t startxref_of
             bool has_prev = false;
             size_t prev_off = 0u;
             TriPiPdfError serr = pdf_parse_xref_stream_section(ctx, cur_off, out_root_ref,
-                                                               &has_prev, &prev_off);
+                                                               &has_prev, &prev_off,
+                                                               &total_entries);
             if (serr != TRIPI_PDF_OK) return serr;
             if (!has_prev) break;
             cur_off = prev_off;
@@ -2333,7 +2362,7 @@ static TriPiPdfError pdf_parse_xref_and_trailer(PdfCtx *ctx, size_t startxref_of
             if (first > (uint64_t)ctx->cfg.max_objects ||
                 cnt > (uint64_t)ctx->cfg.max_objects ||
                 first + cnt > (uint64_t)ctx->cfg.max_objects ||
-                total_entries + cnt > (uint64_t)ctx->cfg.max_objects) {
+                total_entries > (uint64_t)ctx->cfg.max_objects - cnt) {
                 pdf_set_err(ctx->err_buf, ctx->err_cap, "xref object limit exceeded (%u)",
                             ctx->cfg.max_objects);
                 return TRIPI_PDF_ERR_OBJECT_LIMIT;
@@ -2853,6 +2882,82 @@ static TriPiPdfError pdf_extract_content_stream(PdfCtx *ctx,
  * 9. Page Tree Traversal & Main Extraction Entry Point
  * ============================================================================ */
 
+static TriPiPdfError pdf_extract_content_array(PdfCtx *ctx, const PdfVal *arr,
+                                               uint32_t depth, PageTextBuf *pb) {
+    if (!arr || arr->type != PDF_VAL_ARRAY) return TRIPI_PDF_ERR_CORRUPT;
+
+    /* Per-page visited bitset prevents duplicate refs in /Contents from re-inflating
+     * the same FlateDecode stream thousands of times (CPU/memory amplification bomb). */
+    size_t bit_bytes = (ctx->xref_len + 7u) / 8u;
+    if (bit_bytes == 0u) bit_bytes = 1u;
+    uint8_t seen_stack[512];
+    uint8_t *seen = seen_stack;
+    bool seen_heap = false;
+    if (bit_bytes <= sizeof(seen_stack)) {
+        memset(seen_stack, 0, bit_bytes);
+    } else {
+        seen = (uint8_t *)calloc(bit_bytes, 1u);
+        if (!seen) return TRIPI_PDF_ERR_OOM;
+        seen_heap = true;
+    }
+
+    TriPiPdfError err = TRIPI_PDF_OK;
+    for (size_t i = 0u; i < arr->v.arr.len; i++) {
+        if (!pdf_step(ctx)) {
+            err = TRIPI_PDF_ERR_STEP_LIMIT;
+            break;
+        }
+        const PdfVal *cref = arr->v.arr.items[i];
+        if (!cref || cref->type != PDF_VAL_REF) {
+            err = TRIPI_PDF_ERR_CORRUPT;
+            break;
+        }
+        uint32_t obj_num = cref->v.ref.obj_num;
+        uint16_t gen_num = cref->v.ref.gen_num;
+        if (obj_num >= ctx->xref_len) {
+            pdf_set_err(ctx->err_buf, ctx->err_cap,
+                        "content stream object %u out of xref bounds", obj_num);
+            err = TRIPI_PDF_ERR_CORRUPT_XREF;
+            break;
+        }
+        if (ctx->xref[obj_num].gen != gen_num) {
+            pdf_set_err(ctx->err_buf, ctx->err_cap,
+                        "content stream object %u generation mismatch", obj_num);
+            err = TRIPI_PDF_ERR_CORRUPT_XREF;
+            break;
+        }
+        uint8_t mask = (uint8_t)(1u << (obj_num & 7u));
+        if ((seen[obj_num >> 3] & mask) != 0u) {
+            continue;
+        }
+        seen[obj_num >> 3] |= mask;
+
+        PdfVal *cs_dict = NULL;
+        bool cs_has = false;
+        size_t cs_start = 0u, cs_len = 0u;
+        err = pdf_load_indirect_obj(ctx, obj_num, gen_num,
+                                    depth, &cs_dict, &cs_has, &cs_start, &cs_len);
+        if (err != TRIPI_PDF_OK) break;
+        if (!cs_has) {
+            pdf_val_free(cs_dict);
+            err = TRIPI_PDF_ERR_CORRUPT_STREAM;
+            break;
+        }
+        uint8_t *dec = NULL;
+        size_t dec_len = 0u;
+        err = pdf_decode_stream_bytes(ctx, cs_dict, ctx->data + cs_start, cs_len,
+                                      depth, &dec, &dec_len);
+        pdf_val_free(cs_dict);
+        if (err != TRIPI_PDF_OK) break;
+        err = pdf_extract_content_stream(ctx, dec, dec_len, pb);
+        free(dec);
+        if (err != TRIPI_PDF_OK) break;
+    }
+
+    if (seen_heap) free(seen);
+    return err;
+}
+
 static TriPiPdfError pdf_extract_single_page(PdfCtx *ctx, const PdfVal *page_dict,
                                              uint32_t depth, TriPiPdfDocument *doc) {
     doc->total_pages_seen++;
@@ -2888,46 +2993,10 @@ static TriPiPdfError pdf_extract_single_page(PdfCtx *ctx, const PdfVal *page_dic
             if (err != TRIPI_PDF_OK) goto page_fail;
 
             if (sdict->type == PDF_VAL_ARRAY) {
-                /* Indirect array of content streams */
-                for (size_t i = 0u; i < sdict->v.arr.len; i++) {
-                    const PdfVal *cref = sdict->v.arr.items[i];
-                    if (!cref || cref->type != PDF_VAL_REF) {
-                        pdf_val_free(sdict);
-                        err = TRIPI_PDF_ERR_CORRUPT;
-                        goto page_fail;
-                    }
-                    PdfVal *cs_dict = NULL;
-                    bool cs_has = false;
-                    size_t cs_start = 0u, cs_len = 0u;
-                    err = pdf_load_indirect_obj(ctx, cref->v.ref.obj_num, cref->v.ref.gen_num,
-                                                depth + 2u, &cs_dict, &cs_has, &cs_start, &cs_len);
-                    if (err != TRIPI_PDF_OK) {
-                        pdf_val_free(sdict);
-                        goto page_fail;
-                    }
-                    if (!cs_has) {
-                        pdf_val_free(cs_dict);
-                        pdf_val_free(sdict);
-                        err = TRIPI_PDF_ERR_CORRUPT_STREAM;
-                        goto page_fail;
-                    }
-                    uint8_t *dec = NULL;
-                    size_t dec_len = 0u;
-                    err = pdf_decode_stream_bytes(ctx, cs_dict, ctx->data + cs_start, cs_len,
-                                                  depth + 2u, &dec, &dec_len);
-                    pdf_val_free(cs_dict);
-                    if (err != TRIPI_PDF_OK) {
-                        pdf_val_free(sdict);
-                        goto page_fail;
-                    }
-                    err = pdf_extract_content_stream(ctx, dec, dec_len, &pb);
-                    free(dec);
-                    if (err != TRIPI_PDF_OK) {
-                        pdf_val_free(sdict);
-                        goto page_fail;
-                    }
-                }
+                /* Indirect array of content streams (deduplicated per page) */
+                err = pdf_extract_content_array(ctx, sdict, depth + 2u, &pb);
                 pdf_val_free(sdict);
+                if (err != TRIPI_PDF_OK) goto page_fail;
             } else if (has_stream && sdict->type == PDF_VAL_DICT) {
                 uint8_t *dec = NULL;
                 size_t dec_len = 0u;
@@ -2944,33 +3013,8 @@ static TriPiPdfError pdf_extract_single_page(PdfCtx *ctx, const PdfVal *page_dic
                 goto page_fail;
             }
         } else if (contents->type == PDF_VAL_ARRAY) {
-            for (size_t i = 0u; i < contents->v.arr.len; i++) {
-                const PdfVal *cref = contents->v.arr.items[i];
-                if (!cref || cref->type != PDF_VAL_REF) {
-                    err = TRIPI_PDF_ERR_CORRUPT;
-                    goto page_fail;
-                }
-                PdfVal *cs_dict = NULL;
-                bool cs_has = false;
-                size_t cs_start = 0u, cs_len = 0u;
-                err = pdf_load_indirect_obj(ctx, cref->v.ref.obj_num, cref->v.ref.gen_num,
-                                            depth + 1u, &cs_dict, &cs_has, &cs_start, &cs_len);
-                if (err != TRIPI_PDF_OK) goto page_fail;
-                if (!cs_has) {
-                    pdf_val_free(cs_dict);
-                    err = TRIPI_PDF_ERR_CORRUPT_STREAM;
-                    goto page_fail;
-                }
-                uint8_t *dec = NULL;
-                size_t dec_len = 0u;
-                err = pdf_decode_stream_bytes(ctx, cs_dict, ctx->data + cs_start, cs_len,
-                                              depth + 1u, &dec, &dec_len);
-                pdf_val_free(cs_dict);
-                if (err != TRIPI_PDF_OK) goto page_fail;
-                err = pdf_extract_content_stream(ctx, dec, dec_len, &pb);
-                free(dec);
-                if (err != TRIPI_PDF_OK) goto page_fail;
-            }
+            err = pdf_extract_content_array(ctx, contents, depth + 1u, &pb);
+            if (err != TRIPI_PDF_OK) goto page_fail;
         } else if (contents->type != PDF_VAL_NULL) {
             err = TRIPI_PDF_ERR_CORRUPT;
             goto page_fail;
@@ -3231,6 +3275,60 @@ fail:
  * 10. Untrusted Document Framing & JSON Provenance Serialization
  * ============================================================================ */
 
+static size_t pdf_decode_utf8_cp(const uint8_t *s, size_t rem, uint32_t *out_cp) {
+    if (rem == 0u) { *out_cp = 0u; return 0u; }
+    uint8_t b0 = s[0];
+    if (b0 < 0x80u) {
+        *out_cp = (uint32_t)b0;
+        return 1u;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && rem >= 2u && (s[1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        if (cp >= 0x80u) { *out_cp = cp; return 2u; }
+    } else if ((b0 & 0xF0u) == 0xE0u && rem >= 3u &&
+               (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 6) |
+                      (uint32_t)(s[2] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+            *out_cp = cp;
+            return 3u;
+        }
+    } else if ((b0 & 0xF8u) == 0xF0u && rem >= 4u &&
+               (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u &&
+               (s[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(s[2] & 0x3Fu) << 6) |
+                      (uint32_t)(s[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+            *out_cp = cp;
+            return 4u;
+        }
+    }
+    *out_cp = 0xFFFDu;
+    return 1u;
+}
+
+static bool pdf_is_stripped_format_cp(uint32_t cp) {
+    /* BiDi overrides/embeddings (U+202A..U+202E), BiDi isolates (U+2066..U+2069),
+     * LRM/RLM (U+200E..U+200F), ALM (U+061C), and invisible zero-width formatting
+     * characters (U+200B..U+200D, U+FEFF). */
+    if (cp >= 0x202Au && cp <= 0x202Eu) return true;
+    if (cp >= 0x2066u && cp <= 0x2069u) return true;
+    if (cp >= 0x200Bu && cp <= 0x200Fu) return true;
+    if (cp == 0x061Cu || cp == 0xFEFFu) return true;
+    return false;
+}
+
+static bool pdf_ascii_imatch(const char *s, size_t rem, const char *lit, size_t lit_len) {
+    if (rem < lit_len) return false;
+    for (size_t i = 0u; i < lit_len; i++) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)lit[i])) return false;
+    }
+    return true;
+}
+
 static void sanitize_label(const char *src, char *out, size_t out_cap) {
     static const char k_default[] = "uploaded.pdf";
     if (!out || out_cap == 0u) return;
@@ -3241,15 +3339,29 @@ static void sanitize_label(const char *src, char *out, size_t out_cap) {
         out[n] = '\0';
         return;
     }
-    size_t j = 0u;
-    for (size_t i = 0u; src[i] != '\0' && j + 1u < out_cap; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c < 0x20u || c == 0x7Fu || c == '"' || c == '\'' ||
-            c == '<' || c == '>' || c == '\\' || c == '/') {
-            out[j++] = '_';
-        } else {
-            out[j++] = (char)c;
+    size_t src_len = strlen(src);
+    size_t i = 0u, j = 0u;
+    while (i < src_len && j + 1u < out_cap) {
+        uint32_t cp = 0u;
+        size_t clen = pdf_decode_utf8_cp((const uint8_t *)src + i, src_len - i, &cp);
+        if (pdf_is_stripped_format_cp(cp)) {
+            i += clen;
+            continue;
         }
+        if (clen == 1u) {
+            unsigned char c = (unsigned char)src[i];
+            if (c < 0x20u || c == 0x7Fu || c == '"' || c == '\'' ||
+                c == '<' || c == '>' || c == '\\' || c == '/') {
+                out[j++] = '_';
+            } else {
+                out[j++] = (char)c;
+            }
+        } else {
+            if (j + clen >= out_cap) break;
+            memcpy(out + j, src + i, clen);
+            j += clen;
+        }
+        i += clen;
     }
     out[j] = '\0';
     if (j == 0u) {
@@ -3305,46 +3417,120 @@ static void sb_printf(StrBuf *sb, const char *fmt, ...) {
     }
 }
 
-/* Append untrusted page body while neutralizing any fence delimiter sequences
- * ("<<<" -> "< < <", ">>>" -> "> > >") and snapping cleanly to UTF-8 boundaries. */
+/* Append untrusted page body in two passes:
+ *   Pass 1: strip Unicode BiDi override/isolate/mark and invisible zero-width
+ *           formatting characters so hidden characters cannot split or disguise
+ *           delimiter sequences.
+ *   Pass 2: neutralize fence brackets ("<<<"/"<<<...", ">>>"/">>>..."),
+ *           page boundary headers ("--- [PDF Page ...]" / "[PDF Page"),
+ *           and provenance notice markers ("[Provenance Notice...") while
+ *           snapping cleanly to UTF-8 codepoint boundaries. */
 static void sb_append_sanitized_body(StrBuf *sb, const char *text, size_t text_len,
                                      size_t *budget_rem, bool *clipped) {
+    if (!text || text_len == 0u || sb->oom) return;
+
+    char clean_stack[1024];
+    char *clean = clean_stack;
+    bool clean_heap = false;
+    if (text_len > sizeof(clean_stack)) {
+        clean = (char *)malloc(text_len);
+        if (!clean) {
+            sb->oom = true;
+            return;
+        }
+        clean_heap = true;
+    }
+
+    /* Pass 1: Strip BiDi overrides and invisible zero-width formatting characters */
+    size_t clean_len = 0u;
+    for (size_t i = 0u; i < text_len; ) {
+        uint32_t cp = 0u;
+        size_t clen = pdf_decode_utf8_cp((const uint8_t *)text + i, text_len - i, &cp);
+        if (!pdf_is_stripped_format_cp(cp)) {
+            memcpy(clean + clean_len, text + i, clen);
+            clean_len += clen;
+        }
+        i += clen;
+    }
+
+    /* Pass 2: Neutralize structural delimiters on the stripped byte stream */
     size_t i = 0u;
-    while (i < text_len && !sb->oom) {
+    while (i < clean_len && !sb->oom) {
         if (*budget_rem == 0u) {
             *clipped = true;
-            return;
+            break;
         }
-        /* Neutralize fence tokens so untrusted content can NEVER close provenance block */
-        if (i + 3u <= text_len && memcmp(text + i, "<<<", 3u) == 0) {
-            if (*budget_rem < 5u) { *clipped = true; return; }
-            sb_append(sb, "< < <", 5u);
-            *budget_rem -= 5u;
-            i += 3u;
-            continue;
-        }
-        if (i + 3u <= text_len && memcmp(text + i, ">>>", 3u) == 0) {
-            if (*budget_rem < 5u) { *clipped = true; return; }
-            sb_append(sb, "> > >", 5u);
-            *budget_rem -= 5u;
-            i += 3u;
-            continue;
-        }
-        /* Advance one complete UTF-8 codepoint */
-        unsigned char b = (unsigned char)text[i];
-        size_t clen = 1u;
-        if ((b & 0xE0u) == 0xC0u && i + 2u <= text_len) clen = 2u;
-        else if ((b & 0xF0u) == 0xE0u && i + 3u <= text_len) clen = 3u;
-        else if ((b & 0xF8u) == 0xF0u && i + 4u <= text_len) clen = 4u;
+        size_t rem = clean_len - i;
 
-        if (*budget_rem < 1u) {
-            *clipped = true;
-            return;
+        /* Neutralize any run of >= 3 '<' or '>' so untrusted text can NEVER
+         * reassemble "<<<" or ">>>" (even from runs like "<<<<<"). */
+        if (rem >= 3u && clean[i] == '<' && clean[i + 1u] == '<' && clean[i + 2u] == '<') {
+            size_t run = 3u;
+            while (i + run < clean_len && clean[i + run] == '<') run++;
+            size_t need_chars = run * 2u - 1u;
+            if (*budget_rem < need_chars) { *clipped = true; break; }
+            for (size_t r = 0u; r < run; r++) {
+                if (r > 0u) sb_append(sb, " ", 1u);
+                sb_append(sb, "<", 1u);
+            }
+            *budget_rem -= need_chars;
+            i += run;
+            continue;
         }
-        sb_append(sb, text + i, clen);
+        if (rem >= 3u && clean[i] == '>' && clean[i + 1u] == '>' && clean[i + 2u] == '>') {
+            size_t run = 3u;
+            while (i + run < clean_len && clean[i + run] == '>') run++;
+            size_t need_chars = run * 2u - 1u;
+            if (*budget_rem < need_chars) { *clipped = true; break; }
+            for (size_t r = 0u; r < run; r++) {
+                if (r > 0u) sb_append(sb, " ", 1u);
+                sb_append(sb, ">", 1u);
+            }
+            *budget_rem -= need_chars;
+            i += run;
+            continue;
+        }
+
+        /* Neutralize "--- [PDF Page" (with optional horizontal whitespace between) */
+        if (rem >= 3u && memcmp(clean + i, "---", 3u) == 0) {
+            size_t ws = 3u;
+            while (ws < rem && (clean[i + ws] == ' ' || clean[i + ws] == '\t')) ws++;
+            if (pdf_ascii_imatch(clean + i + ws, rem - ws, "[PDF Page", 9u)) {
+                if (*budget_rem < 5u) { *clipped = true; break; }
+                sb_append(sb, "- - -", 5u);
+                *budget_rem -= 5u;
+                i += 3u;
+                continue;
+            }
+        }
+
+        /* Neutralize standalone "[PDF Page" (case-insensitive) */
+        if (pdf_ascii_imatch(clean + i, rem, "[PDF Page", 9u)) {
+            if (*budget_rem < 10u) { *clipped = true; break; }
+            sb_append(sb, "[ PDF_Page", 10u);
+            *budget_rem -= 10u;
+            i += 9u;
+            continue;
+        }
+
+        /* Neutralize "[Provenance Notice" (case-insensitive, incl. "[Provenance Notice:]") */
+        if (pdf_ascii_imatch(clean + i, rem, "[Provenance Notice", 18u)) {
+            if (*budget_rem < 19u) { *clipped = true; break; }
+            sb_append(sb, "[ Provenance_Notice", 19u);
+            *budget_rem -= 19u;
+            i += 18u;
+            continue;
+        }
+
+        /* Advance one complete UTF-8 codepoint */
+        uint32_t cp = 0u;
+        size_t clen = pdf_decode_utf8_cp((const uint8_t *)clean + i, rem, &cp);
+        sb_append(sb, clean + i, clen);
         (*budget_rem)--;
         i += clen;
     }
+
+    if (clean_heap) free(clean);
 }
 
 TriPiPdfError tripi_pdf_format_untrusted_block(const TriPiPdfDocument *doc,
@@ -3360,9 +3546,16 @@ TriPiPdfError tripi_pdf_format_untrusted_block(const TriPiPdfDocument *doc,
     *out_text = NULL;
     *out_len = 0u;
 
-    char nonce[17];
-    memcpy(nonce, doc->source_sha256_hex, 16u);
-    nonce[16] = '\0';
+    /* Generate a fresh 128-bit CSPRNG per-render fence nonce (never deterministic!) */
+    static const char k_hex[] = "0123456789abcdef";
+    uint8_t nonce_raw[16];
+    (void)tripi_csprng_bytes(nonce_raw, sizeof(nonce_raw));
+    char nonce[33];
+    for (size_t ni = 0u; ni < sizeof(nonce_raw); ni++) {
+        nonce[ni * 2u]      = k_hex[(nonce_raw[ni] >> 4) & 0x0Fu];
+        nonce[ni * 2u + 1u] = k_hex[nonce_raw[ni] & 0x0Fu];
+    }
+    nonce[32] = '\0';
 
     char label[129];
     sanitize_label(source_label, label, sizeof(label));

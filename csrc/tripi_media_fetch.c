@@ -18,6 +18,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +102,7 @@ struct TriPiMediaFetcher {
     bool                 allow_insecure_http_for_test;
     bool                 allow_network_local_paths;
     char                 local_roots[TRIPI_MFETCH_MAX_LOCAL_ROOTS][PATH_MAX];
+    char                 local_roots_lex[TRIPI_MFETCH_MAX_LOCAL_ROOTS][PATH_MAX];
     size_t               n_local_roots;
     char                 ca_bundle_path[512];
     char                 user_agent[128];
@@ -585,6 +587,265 @@ TriPiMediaFetchError tripi_media_fetch_guard_local_path(const TriPiMediaFetcher 
     return TRIPI_MFETCH_OK;
 }
 
+static bool mf_normalize_path_lexical(const char *raw_path, char out[PATH_MAX]) {
+    if (!raw_path || raw_path[0] == '\0') return false;
+    char combined[PATH_MAX];
+    if (raw_path[0] == '/') {
+        size_t n = strlen(raw_path);
+        if (n >= sizeof(combined)) return false;
+        memcpy(combined, raw_path, n + 1u);
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return false;
+        int n = snprintf(combined, sizeof(combined), "%s/%s", cwd, raw_path);
+        if (n <= 0 || (size_t)n >= sizeof(combined)) return false;
+    }
+
+    const char *segs[256];
+    size_t      lens[256];
+    size_t      depth = 0u;
+
+    const char *p = combined;
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t slen = (size_t)(p - start);
+        if (slen == 1u && start[0] == '.') continue;
+        if (slen == 2u && start[0] == '.' && start[1] == '.') {
+            if (depth > 0u) depth--;
+            continue;
+        }
+        if (depth >= 256u) return false;
+        segs[depth] = start;
+        lens[depth] = slen;
+        depth++;
+    }
+
+    if (depth == 0u) {
+        out[0] = '/';
+        out[1] = '\0';
+        return true;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0u; i < depth; i++) {
+        if (pos + 1u + lens[i] >= PATH_MAX) return false;
+        out[pos++] = '/';
+        memcpy(out + pos, segs[i], lens[i]);
+        pos += lens[i];
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static bool mf_path_strip_root_prefix(const char *norm, const char *root, const char **out_rel) {
+    if (!norm || !root || root[0] == '\0') return false;
+    size_t rlen = strlen(root);
+    size_t nlen = strlen(norm);
+    if (rlen == 1u && root[0] == '/') {
+        if (nlen <= 1u || norm[0] != '/') return false;
+        *out_rel = norm + 1u;
+        return (*out_rel)[0] != '\0';
+    }
+    while (rlen > 1u && root[rlen - 1u] == '/') rlen--;
+    if (nlen <= rlen + 1u) return false;
+    if (memcmp(norm, root, rlen) != 0 || norm[rlen] != '/') return false;
+    *out_rel = norm + rlen + 1u;
+    return (*out_rel)[0] != '\0';
+}
+
+TriPiMediaFetchError tripi_media_fetch_open_local_guarded(const TriPiMediaFetcher *fetcher,
+                                                          const char *ref,
+                                                          TriPiMediaClientSource client_source,
+                                                          int *out_fd,
+                                                          char *out_canonical_path,
+                                                          size_t out_cap,
+                                                          char *err_buf, size_t err_cap) {
+    if (out_fd) *out_fd = -1;
+    if (out_canonical_path && out_cap > 0u) out_canonical_path[0] = '\0';
+    if (!out_fd || !ref || ref[0] == '\0') {
+        mf_set_err(err_buf, err_cap, "invalid arguments to tripi_media_fetch_open_local_guarded");
+        return TRIPI_MFETCH_ERR_INVALID_URL;
+    }
+    TriPiMediaRefKind rk = tripi_media_fetch_classify_ref(ref);
+    if (rk != TRIPI_MEDIA_REF_LOCAL_PATH) {
+        mf_set_err(err_buf, err_cap, "reference is not a local path");
+        return TRIPI_MFETCH_ERR_SCHEME_DENIED;
+    }
+
+    const char *raw_path = ref;
+    if (strncasecmp(ref, "file://", 7u) == 0) {
+        raw_path = ref + 7u;
+        if (strncasecmp(raw_path, "localhost/", 10u) == 0) raw_path += 9u;
+        if (raw_path[0] != '/') {
+            mf_set_err(err_buf, err_cap, "file:// URI must specify an absolute local path");
+            return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+        }
+    }
+    size_t raw_len = strlen(raw_path);
+    if (raw_len == 0u || raw_path[raw_len - 1u] == '/') {
+        mf_set_err(err_buf, err_cap, "local media path must refer to a regular file");
+        return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+    }
+
+    if (client_source == TRIPI_MEDIA_CLIENT_LOCAL_CLI) {
+        int fd = open(raw_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) {
+            mf_set_err(err_buf, err_cap, "failed opening local media file: %s", strerror(errno));
+            return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            (void)close(fd);
+            mf_set_err(err_buf, err_cap, "local media path is not a regular file");
+            return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+        }
+        if (out_canonical_path && out_cap > 0u) {
+            char norm[PATH_MAX];
+            const char *src = mf_normalize_path_lexical(raw_path, norm) ? norm : raw_path;
+            size_t slen = strlen(src);
+            if (slen >= out_cap) {
+                (void)close(fd);
+                mf_set_err(err_buf, err_cap, "canonical path buffer too small");
+                return TRIPI_MFETCH_ERR_INVALID_URL;
+            }
+            memcpy(out_canonical_path, src, slen + 1u);
+        }
+        *out_fd = fd;
+        return TRIPI_MFETCH_OK;
+    }
+
+    /* Network HTTP client: strictly require allowed_local_roots + component-wise O_NOFOLLOW walk */
+    if (!fetcher || !fetcher->allow_network_local_paths || fetcher->n_local_roots == 0u) {
+        mf_set_err(err_buf, err_cap,
+                   "local filesystem paths and file:// URIs are forbidden for network HTTP clients");
+        return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+    }
+
+    char norm[PATH_MAX];
+    if (!mf_normalize_path_lexical(raw_path, norm)) {
+        mf_set_err(err_buf, err_cap, "local media path cannot be normalized");
+        return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+    }
+
+    size_t matched_idx = SIZE_MAX;
+    const char *rel = NULL;
+    for (size_t i = 0u; i < fetcher->n_local_roots; i++) {
+        if (mf_path_strip_root_prefix(norm, fetcher->local_roots[i], &rel) ||
+            mf_path_strip_root_prefix(norm, fetcher->local_roots_lex[i], &rel)) {
+            matched_idx = i;
+            break;
+        }
+    }
+    if (matched_idx == SIZE_MAX || !rel || rel[0] == '\0') {
+        mf_set_err(err_buf, err_cap, "local media path is outside authorized local roots");
+        return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+    }
+
+    const char *root = fetcher->local_roots[matched_idx];
+    int dir_fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        mf_set_err(err_buf, err_cap, "failed opening authorized local root directory");
+        return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+    }
+
+    int fd = -1;
+    const char *p = rel;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            if (p[0] == '\0' || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) {
+                (void)close(dir_fd);
+                mf_set_err(err_buf, err_cap, "invalid leaf filename in local media path");
+                return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+            }
+            fd = openat(dir_fd, p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+            (void)close(dir_fd);
+            if (fd < 0) {
+                mf_set_err(err_buf, err_cap,
+                           "failed to open local media file safely (symlink/missing): %s",
+                           strerror(errno));
+                return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+            }
+            break;
+        }
+        size_t clen = (size_t)(slash - p);
+        if (clen == 0u || clen >= NAME_MAX + 1u ||
+            (clen == 1u && p[0] == '.') || (clen == 2u && p[0] == '.' && p[1] == '.')) {
+            (void)close(dir_fd);
+            mf_set_err(err_buf, err_cap, "invalid directory segment in local media path");
+            return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+        }
+        char comp[NAME_MAX + 1u];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        int next_fd = openat(dir_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        (void)close(dir_fd);
+        if (next_fd < 0) {
+            mf_set_err(err_buf, err_cap,
+                       "blocked symlink or invalid directory component in local media path: %s",
+                       strerror(errno));
+            return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+        }
+        dir_fd = next_fd;
+        p = slash + 1u;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        mf_set_err(err_buf, err_cap, "local media path is not a regular file");
+        return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+    }
+
+    /* Belt-and-suspenders Linux /proc/self/fd containment verification on the open FD */
+    char final_path[PATH_MAX];
+    final_path[0] = '\0';
+    {
+        char proc_link[64], live_path[PATH_MAX];
+        (void)snprintf(proc_link, sizeof(proc_link), "/proc/self/fd/%d", fd);
+        ssize_t nlink = readlink(proc_link, live_path, sizeof(live_path) - 1u);
+        if (nlink > 0) {
+            live_path[(size_t)nlink] = '\0';
+            size_t rlen = strlen(root);
+            while (rlen > 1u && root[rlen - 1u] == '/') rlen--;
+            bool inside = ((size_t)nlink > rlen &&
+                           memcmp(live_path, root, rlen) == 0 &&
+                           (rlen == 1u ? live_path[0] == '/' : live_path[rlen] == '/'));
+            if (!inside) {
+                (void)close(fd);
+                mf_set_err(err_buf, err_cap, "open local media FD escaped authorized root");
+                return TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED;
+            }
+            memcpy(final_path, live_path, (size_t)nlink + 1u);
+        }
+    }
+
+    if (out_canonical_path && out_cap > 0u) {
+        if (final_path[0] == '\0') {
+            int n = (strcmp(root, "/") == 0)
+                ? snprintf(final_path, sizeof(final_path), "/%s", rel)
+                : snprintf(final_path, sizeof(final_path), "%s/%s", root, rel);
+            if (n <= 0 || (size_t)n >= sizeof(final_path)) {
+                (void)close(fd);
+                mf_set_err(err_buf, err_cap, "canonical local path overflow");
+                return TRIPI_MFETCH_ERR_INVALID_URL;
+            }
+        }
+        size_t flen = strlen(final_path);
+        if (flen >= out_cap) {
+            (void)close(fd);
+            mf_set_err(err_buf, err_cap, "canonical path buffer too small");
+            return TRIPI_MFETCH_ERR_INVALID_URL;
+        }
+        memcpy(out_canonical_path, final_path, flen + 1u);
+    }
+
+    *out_fd = fd;
+    return TRIPI_MFETCH_OK;
+}
+
 TriPiMediaFetchError tripi_media_fetch_parse_url(const char *url,
                                                  TriPiMediaParsedUrl *out,
                                                  char *err_buf, size_t err_cap) {
@@ -938,6 +1199,21 @@ TriPiMediaFetchError tripi_media_fetch_config_validate(const TriPiMediaFetchConf
             return TRIPI_MFETCH_ERR_INVALID_CONFIG;
         }
     }
+    if (cfg->user_agent && cfg->user_agent[0] != '\0') {
+        size_t ualen = strlen(cfg->user_agent);
+        if (ualen >= 128u) {
+            mf_set_err(err_buf, err_cap, "user_agent exceeds maximum length (127)");
+            return TRIPI_MFETCH_ERR_INVALID_CONFIG;
+        }
+        for (size_t i = 0u; i < ualen; i++) {
+            unsigned char c = (unsigned char)cfg->user_agent[i];
+            if (c < 0x20u || c >= 0x7Fu) {
+                mf_set_err(err_buf, err_cap,
+                           "user_agent contains forbidden CR/LF/control character");
+                return TRIPI_MFETCH_ERR_INVALID_CONFIG;
+            }
+        }
+    }
     return TRIPI_MFETCH_OK;
 }
 
@@ -991,12 +1267,18 @@ TriPiMediaFetcher *tripi_media_fetcher_create(const TriPiMediaFetchConfig *cfg,
 
     for (size_t i = 0u; i < eff.n_allowed_local_roots; i++) {
         if (!eff.allowed_local_roots[i] || eff.allowed_local_roots[i][0] == '\0') continue;
+        size_t idx = f->n_local_roots++;
         char rp[PATH_MAX];
         if (realpath(eff.allowed_local_roots[i], rp) != NULL) {
-            (void)snprintf(f->local_roots[f->n_local_roots++], PATH_MAX, "%s", rp);
+            (void)snprintf(f->local_roots[idx], PATH_MAX, "%s", rp);
         } else {
-            (void)snprintf(f->local_roots[f->n_local_roots++], PATH_MAX, "%s",
-                           eff.allowed_local_roots[i]);
+            (void)snprintf(f->local_roots[idx], PATH_MAX, "%s", eff.allowed_local_roots[i]);
+        }
+        char lex[PATH_MAX];
+        if (mf_normalize_path_lexical(eff.allowed_local_roots[i], lex)) {
+            (void)snprintf(f->local_roots_lex[idx], PATH_MAX, "%s", lex);
+        } else {
+            memcpy(f->local_roots_lex[idx], f->local_roots[idx], PATH_MAX);
         }
     }
 
@@ -1021,11 +1303,20 @@ bool tripi_media_fetcher_is_enabled(const TriPiMediaFetcher *fetcher) {
  * Magic-Byte, MIME & Header-Only Decoded-Pixel Bomb Validator
  * ============================================================================ */
 
-static bool mf_parse_png_header(const uint8_t *d, size_t len, uint32_t *out_w, uint32_t *out_h) {
+static TriPiMediaFetchError mf_inspect_png(const uint8_t *d, size_t len,
+                                           uint32_t eff_dim, uint64_t eff_pix,
+                                           uint32_t *out_w, uint32_t *out_h,
+                                           char *err_buf, size_t err_cap) {
     static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    if (len < 29u || memcmp(d, kSig, 8u) != 0) return false;
+    if (len < 29u || memcmp(d, kSig, 8u) != 0) {
+        mf_set_err(err_buf, err_cap, "malformed PNG signature");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
     uint32_t ihdr_len = mf_read_be32(d + 8u);
-    if (ihdr_len != 13u || memcmp(d + 12u, "IHDR", 4u) != 0) return false;
+    if (ihdr_len != 13u || memcmp(d + 12u, "IHDR", 4u) != 0) {
+        mf_set_err(err_buf, err_cap, "malformed PNG IHDR header");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
     uint32_t w = mf_read_be32(d + 16u);
     uint32_t h = mf_read_be32(d + 20u);
     uint8_t bit_depth   = d[24u];
@@ -1033,15 +1324,77 @@ static bool mf_parse_png_header(const uint8_t *d, size_t len, uint32_t *out_w, u
     uint8_t compression = d[26u];
     uint8_t filter      = d[27u];
     uint8_t interlace   = d[28u];
-    if (w == 0u || h == 0u) return false;
-    if (bit_depth != 1u && bit_depth != 2u && bit_depth != 4u &&
-        bit_depth != 8u && bit_depth != 16u) return false;
-    if (color_type != 0u && color_type != 2u && color_type != 3u &&
-        color_type != 4u && color_type != 6u) return false;
-    if (compression != 0u || filter != 0u || interlace > 1u) return false;
+    if (w == 0u || h == 0u ||
+        (bit_depth != 1u && bit_depth != 2u && bit_depth != 4u &&
+         bit_depth != 8u && bit_depth != 16u) ||
+        (color_type != 0u && color_type != 2u && color_type != 3u &&
+         color_type != 4u && color_type != 6u) ||
+        compression != 0u || filter != 0u || interlace > 1u) {
+        mf_set_err(err_buf, err_cap, "malformed PNG IHDR header");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+
+    uint64_t pixels = (uint64_t)w * (uint64_t)h;
+    if (w > eff_dim || h > eff_dim || pixels > eff_pix) {
+        mf_set_err(err_buf, err_cap,
+                   "image %ux%u (%" PRIu64 " pixels) exceeds cap (max_dim=%u, max_pixels=%" PRIu64 ")",
+                   w, h, pixels, eff_dim, eff_pix);
+        return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+    }
+
+    /* Walk chunks past IHDR (offset 33) and cap zTXt/iTXt/iCCP compressed metadata bombs */
+    if (len > 33u) {
+        size_t pos = 33u;
+        uint32_t total_chunks = 0u;
+        uint32_t comp_meta_chunks = 0u;
+        uint64_t comp_meta_bytes = 0u;
+        while (pos < len) {
+            if (++total_chunks > 4096u) {
+                mf_set_err(err_buf, err_cap, "PNG chunk count exceeds hard cap (4096)");
+                return TRIPI_MFETCH_ERR_TOO_LARGE;
+            }
+            if (len - pos < 12u) {
+                mf_set_err(err_buf, err_cap, "truncated PNG chunk header");
+                return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+            }
+            uint32_t clen = mf_read_be32(d + pos);
+            if ((uint64_t)clen > (uint64_t)(len - pos - 12u)) {
+                mf_set_err(err_buf, err_cap, "truncated PNG chunk payload");
+                return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+            }
+            const uint8_t *ctype = d + pos + 4u;
+            if (memcmp(ctype, "zTXt", 4u) == 0 ||
+                memcmp(ctype, "iTXt", 4u) == 0 ||
+                memcmp(ctype, "iCCP", 4u) == 0) {
+                if (++comp_meta_chunks > TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNKS) {
+                    mf_set_err(err_buf, err_cap,
+                               "PNG compressed metadata chunk count exceeds cap (%u)",
+                               TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNKS);
+                    return TRIPI_MFETCH_ERR_TOO_LARGE;
+                }
+                if (clen > TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNK_LEN) {
+                    mf_set_err(err_buf, err_cap,
+                               "PNG %.4s metadata chunk size %u exceeds cap (%u)",
+                               (const char *)ctype, clen, TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNK_LEN);
+                    return TRIPI_MFETCH_ERR_TOO_LARGE;
+                }
+                if ((uint64_t)clen > (uint64_t)TRIPI_MFETCH_MAX_PNG_COMP_META_TOTAL_LEN - comp_meta_bytes) {
+                    mf_set_err(err_buf, err_cap,
+                               "PNG cumulative compressed metadata exceeds cap (%u bytes)",
+                               TRIPI_MFETCH_MAX_PNG_COMP_META_TOTAL_LEN);
+                    return TRIPI_MFETCH_ERR_TOO_LARGE;
+                }
+                comp_meta_bytes += (uint64_t)clen;
+            } else if (memcmp(ctype, "IEND", 4u) == 0) {
+                break;
+            }
+            pos += 12u + (size_t)clen;
+        }
+    }
+
     *out_w = w;
     *out_h = h;
-    return true;
+    return TRIPI_MFETCH_OK;
 }
 
 static bool mf_parse_jpeg_header(const uint8_t *d, size_t len, uint32_t *out_w, uint32_t *out_h) {
@@ -1081,54 +1434,376 @@ static bool mf_parse_jpeg_header(const uint8_t *d, size_t len, uint32_t *out_w, 
     return false;
 }
 
-static bool mf_parse_webp_header(const uint8_t *d, size_t len, uint32_t *out_w, uint32_t *out_h) {
-    if (len < 20u || memcmp(d, "RIFF", 4u) != 0 || memcmp(d + 8u, "WEBP", 4u) != 0) return false;
-    const uint8_t *chunk = d + 12u;
-    size_t rem = len - 12u;
-    if (rem < 8u) return false;
-    const uint8_t *pay = chunk + 8u;
-    size_t pay_avail = rem - 8u;
-
-    if (memcmp(chunk, "VP8 ", 4u) == 0) {
-        if (pay_avail < 10u) return false;
-        if ((pay[0] & 0x01u) != 0u) return false; /* Must be keyframe */
-        if (pay[3] != 0x9Du || pay[4] != 0x01u || pay[5] != 0x2Au) return false;
-        uint32_t w = (uint32_t)(mf_read_le16(pay + 6u) & 0x3FFFu);
-        uint32_t h = (uint32_t)(mf_read_le16(pay + 8u) & 0x3FFFu);
-        if (w == 0u || h == 0u) return false;
-        *out_w = w;
-        *out_h = h;
-        return true;
-    }
-    if (memcmp(chunk, "VP8L", 4u) == 0) {
-        if (pay_avail < 5u || pay[0] != 0x2Fu) return false;
-        uint32_t bits = mf_read_le32(pay + 1u);
-        uint32_t w = (bits & 0x3FFFu) + 1u;
-        uint32_t h = ((bits >> 14) & 0x3FFFu) + 1u;
-        *out_w = w;
-        *out_h = h;
-        return true;
-    }
-    if (memcmp(chunk, "VP8X", 4u) == 0) {
-        if (pay_avail < 10u) return false;
-        uint32_t w = mf_read_le24(pay + 4u) + 1u;
-        uint32_t h = mf_read_le24(pay + 7u) + 1u;
-        *out_w = w;
-        *out_h = h;
-        return true;
-    }
-    return false;
-}
-
-static bool mf_parse_gif_header(const uint8_t *d, size_t len, uint32_t *out_w, uint32_t *out_h) {
-    if (len < 10u) return false;
-    if (memcmp(d, "GIF87a", 6u) != 0 && memcmp(d, "GIF89a", 6u) != 0) return false;
-    uint32_t w = (uint32_t)mf_read_le16(d + 6u);
-    uint32_t h = (uint32_t)mf_read_le16(d + 8u);
+static bool mf_parse_webp_vp8_dims(const uint8_t *pay, size_t pay_len,
+                                   uint32_t *out_w, uint32_t *out_h) {
+    if (pay_len < 10u) return false;
+    if ((pay[0] & 0x01u) != 0u) return false; /* Must be keyframe */
+    if (pay[3] != 0x9Du || pay[4] != 0x01u || pay[5] != 0x2Au) return false;
+    uint32_t w = (uint32_t)(mf_read_le16(pay + 6u) & 0x3FFFu);
+    uint32_t h = (uint32_t)(mf_read_le16(pay + 8u) & 0x3FFFu);
     if (w == 0u || h == 0u) return false;
     *out_w = w;
     *out_h = h;
     return true;
+}
+
+static bool mf_parse_webp_vp8l_dims(const uint8_t *pay, size_t pay_len,
+                                    uint32_t *out_w, uint32_t *out_h) {
+    if (pay_len < 5u || pay[0] != 0x2Fu) return false;
+    uint32_t bits = mf_read_le32(pay + 1u);
+    *out_w = (bits & 0x3FFFu) + 1u;
+    *out_h = ((bits >> 14) & 0x3FFFu) + 1u;
+    return true;
+}
+
+static TriPiMediaFetchError mf_inspect_webp(const uint8_t *d, size_t len,
+                                            uint32_t eff_dim, uint64_t eff_pix,
+                                            uint32_t *out_w, uint32_t *out_h,
+                                            char *err_buf, size_t err_cap) {
+    if (len < 20u || memcmp(d, "RIFF", 4u) != 0 || memcmp(d + 8u, "WEBP", 4u) != 0) {
+        mf_set_err(err_buf, err_cap, "malformed WebP RIFF container");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+    uint32_t riff_sz = mf_read_le32(d + 4u);
+    if (riff_sz < 4u) {
+        mf_set_err(err_buf, err_cap, "invalid WebP RIFF size");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+    size_t scan_end = len;
+    if ((uint64_t)riff_sz + 8u < (uint64_t)scan_end) {
+        scan_end = (size_t)riff_sz + 8u;
+    }
+    if (scan_end < 20u) {
+        mf_set_err(err_buf, err_cap, "truncated WebP chunk header");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+
+    const uint8_t *chunk = d + 12u;
+    uint32_t first_csz = mf_read_le32(chunk + 4u);
+    size_t pay_avail = scan_end - 20u;
+    if ((uint64_t)first_csz > (uint64_t)pay_avail) {
+        mf_set_err(err_buf, err_cap, "truncated WebP primary chunk");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+    const uint8_t *pay = chunk + 8u;
+
+    if (memcmp(chunk, "VP8 ", 4u) == 0) {
+        uint32_t w = 0u, h = 0u;
+        if (!mf_parse_webp_vp8_dims(pay, (size_t)first_csz, &w, &h)) {
+            mf_set_err(err_buf, err_cap, "malformed WebP VP8 header");
+            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+        }
+        uint64_t pix = (uint64_t)w * (uint64_t)h;
+        if (w > eff_dim || h > eff_dim || pix > eff_pix) {
+            mf_set_err(err_buf, err_cap,
+                       "WebP %ux%u (%" PRIu64 " pixels) exceeds cap", w, h, pix);
+            return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+        }
+        *out_w = w;
+        *out_h = h;
+        return TRIPI_MFETCH_OK;
+    }
+    if (memcmp(chunk, "VP8L", 4u) == 0) {
+        uint32_t w = 0u, h = 0u;
+        if (!mf_parse_webp_vp8l_dims(pay, (size_t)first_csz, &w, &h)) {
+            mf_set_err(err_buf, err_cap, "malformed WebP VP8L header");
+            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+        }
+        uint64_t pix = (uint64_t)w * (uint64_t)h;
+        if (w > eff_dim || h > eff_dim || pix > eff_pix) {
+            mf_set_err(err_buf, err_cap,
+                       "WebP %ux%u (%" PRIu64 " pixels) exceeds cap", w, h, pix);
+            return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+        }
+        *out_w = w;
+        *out_h = h;
+        return TRIPI_MFETCH_OK;
+    }
+    if (memcmp(chunk, "VP8X", 4u) == 0) {
+        if (first_csz < 10u) {
+            mf_set_err(err_buf, err_cap, "malformed WebP VP8X header");
+            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+        }
+        uint32_t canvas_w = mf_read_le24(pay + 4u) + 1u;
+        uint32_t canvas_h = mf_read_le24(pay + 7u) + 1u;
+        uint64_t canvas_pix = (uint64_t)canvas_w * (uint64_t)canvas_h;
+        if (canvas_w > eff_dim || canvas_h > eff_dim || canvas_pix > eff_pix) {
+            mf_set_err(err_buf, err_cap,
+                       "WebP VP8X canvas %ux%u (%" PRIu64 " pixels) exceeds cap",
+                       canvas_w, canvas_h, canvas_pix);
+            return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+        }
+
+        /* Walk all subsequent VP8/VP8L/ANMF chunks to catch sub-chunk dimension spoofing
+         * and animated WebP frame / cumulative-pixel bombs. */
+        size_t pos = 20u + (size_t)first_csz + ((size_t)first_csz & 1u);
+        uint32_t chunks = 0u;
+        uint32_t anmf_frames = 0u;
+        uint64_t cum_pixels = 0u;
+        while (pos < scan_end) {
+            if (++chunks > 4096u) {
+                mf_set_err(err_buf, err_cap, "WebP chunk count exceeds hard cap (4096)");
+                return TRIPI_MFETCH_ERR_TOO_LARGE;
+            }
+            if (scan_end - pos < 8u) {
+                mf_set_err(err_buf, err_cap, "truncated WebP sub-chunk header");
+                return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+            }
+            const uint8_t *sfcc = d + pos;
+            uint32_t scsz = mf_read_le32(sfcc + 4u);
+            if ((uint64_t)scsz > (uint64_t)(scan_end - pos - 8u)) {
+                mf_set_err(err_buf, err_cap, "truncated WebP sub-chunk payload");
+                return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+            }
+            const uint8_t *spay = sfcc + 8u;
+
+            if (memcmp(sfcc, "VP8 ", 4u) == 0 || memcmp(sfcc, "VP8L", 4u) == 0) {
+                uint32_t sw = 0u, sh = 0u;
+                bool ok = (sfcc[3] == 'L') ? mf_parse_webp_vp8l_dims(spay, (size_t)scsz, &sw, &sh)
+                                           : mf_parse_webp_vp8_dims(spay, (size_t)scsz, &sw, &sh);
+                if (!ok) {
+                    mf_set_err(err_buf, err_cap, "malformed WebP %.4s sub-chunk", (const char *)sfcc);
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                uint64_t spix = (uint64_t)sw * (uint64_t)sh;
+                if (sw > eff_dim || sh > eff_dim || spix > eff_pix) {
+                    mf_set_err(err_buf, err_cap,
+                               "WebP %.4s sub-chunk %ux%u exceeds pixel/dimension cap",
+                               (const char *)sfcc, sw, sh);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                if (sw != canvas_w || sh != canvas_h) {
+                    mf_set_err(err_buf, err_cap,
+                               "WebP %.4s sub-chunk %ux%u mismatches VP8X canvas %ux%u",
+                               (const char *)sfcc, sw, sh, canvas_w, canvas_h);
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+            } else if (memcmp(sfcc, "ANMF", 4u) == 0) {
+                if (scsz < 16u) {
+                    mf_set_err(err_buf, err_cap, "truncated WebP ANMF frame header");
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                uint32_t fx = mf_read_le24(spay + 0u) * 2u;
+                uint32_t fy = mf_read_le24(spay + 3u) * 2u;
+                uint32_t fw = mf_read_le24(spay + 6u) + 1u;
+                uint32_t fh = mf_read_le24(spay + 9u) + 1u;
+                if (fw > eff_dim || fh > eff_dim) {
+                    mf_set_err(err_buf, err_cap,
+                               "WebP ANMF frame %ux%u exceeds max_dimension %u", fw, fh, eff_dim);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                if ((uint64_t)fx + (uint64_t)fw > (uint64_t)canvas_w ||
+                    (uint64_t)fy + (uint64_t)fh > (uint64_t)canvas_h) {
+                    mf_set_err(err_buf, err_cap,
+                               "WebP ANMF frame (%u,%u %ux%u) exceeds VP8X canvas %ux%u",
+                               fx, fy, fw, fh, canvas_w, canvas_h);
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                if (++anmf_frames > TRIPI_MFETCH_MAX_ANIM_FRAMES) {
+                    mf_set_err(err_buf, err_cap,
+                               "WebP ANMF animated frame count exceeds cap (%u)",
+                               TRIPI_MFETCH_MAX_ANIM_FRAMES);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                uint64_t fpix = (uint64_t)fw * (uint64_t)fh;
+                uint64_t charge = (fpix > canvas_pix) ? fpix : canvas_pix;
+                if (charge > eff_pix || cum_pixels > eff_pix - charge) {
+                    mf_set_err(err_buf, err_cap,
+                               "WebP ANMF cumulative decoded pixels exceed max_pixels (%" PRIu64 ")",
+                               eff_pix);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                cum_pixels += charge;
+
+                /* Validate nested VP8/VP8L sub-chunk inside ANMF frame against frame dims */
+                size_t npos = 16u;
+                size_t nend = (size_t)scsz;
+                uint32_t nchunks = 0u;
+                while (npos < nend) {
+                    if (++nchunks > 16u || nend - npos < 8u) {
+                        mf_set_err(err_buf, err_cap, "malformed nested chunk inside WebP ANMF");
+                        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                    }
+                    const uint8_t *nfcc = spay + npos;
+                    uint32_t ncsz = mf_read_le32(nfcc + 4u);
+                    if ((uint64_t)ncsz > (uint64_t)(nend - npos - 8u)) {
+                        mf_set_err(err_buf, err_cap, "truncated nested chunk inside WebP ANMF");
+                        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                    }
+                    const uint8_t *npay = nfcc + 8u;
+                    if (memcmp(nfcc, "VP8 ", 4u) == 0 || memcmp(nfcc, "VP8L", 4u) == 0) {
+                        uint32_t sw = 0u, sh = 0u;
+                        bool ok = (nfcc[3] == 'L') ? mf_parse_webp_vp8l_dims(npay, (size_t)ncsz, &sw, &sh)
+                                                   : mf_parse_webp_vp8_dims(npay, (size_t)ncsz, &sw, &sh);
+                        if (!ok) {
+                            mf_set_err(err_buf, err_cap, "malformed nested WebP ANMF bitstream");
+                            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                        }
+                        if (sw > eff_dim || sh > eff_dim || (uint64_t)sw * (uint64_t)sh > eff_pix) {
+                            mf_set_err(err_buf, err_cap, "WebP ANMF bitstream exceeds pixel cap");
+                            return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                        }
+                        if (sw != fw || sh != fh) {
+                            mf_set_err(err_buf, err_cap,
+                                       "WebP ANMF bitstream %ux%u mismatches frame %ux%u",
+                                       sw, sh, fw, fh);
+                            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                        }
+                    }
+                    size_t nstep = 8u + (size_t)ncsz + ((size_t)ncsz & 1u);
+                    if (nstep > nend - npos) npos = nend;
+                    else npos += nstep;
+                }
+            }
+
+            size_t step = 8u + (size_t)scsz + ((size_t)scsz & 1u);
+            if (step > scan_end - pos) pos = scan_end;
+            else pos += step;
+        }
+
+        *out_w = canvas_w;
+        *out_h = canvas_h;
+        return TRIPI_MFETCH_OK;
+    }
+    mf_set_err(err_buf, err_cap, "unrecognized WebP primary chunk");
+    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+}
+
+static TriPiMediaFetchError mf_gif_skip_subblocks(const uint8_t *d, size_t len, size_t *pos,
+                                                  char *err_buf, size_t err_cap) {
+    uint32_t sblks = 0u;
+    while (*pos < len) {
+        if (++sblks > 65536u) {
+            mf_set_err(err_buf, err_cap, "GIF sub-block count exceeds cap");
+            return TRIPI_MFETCH_ERR_TOO_LARGE;
+        }
+        uint8_t slen = d[(*pos)++];
+        if (slen == 0u) return TRIPI_MFETCH_OK;
+        if ((size_t)slen > len - *pos) {
+            mf_set_err(err_buf, err_cap, "truncated GIF data sub-block");
+            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+        }
+        *pos += (size_t)slen;
+    }
+    mf_set_err(err_buf, err_cap, "unterminated GIF data sub-block chain");
+    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+}
+
+static TriPiMediaFetchError mf_inspect_gif(const uint8_t *d, size_t len,
+                                           uint32_t eff_dim, uint64_t eff_pix,
+                                           uint32_t *out_w, uint32_t *out_h,
+                                           char *err_buf, size_t err_cap) {
+    if (len < 10u || (memcmp(d, "GIF87a", 6u) != 0 && memcmp(d, "GIF89a", 6u) != 0)) {
+        mf_set_err(err_buf, err_cap, "malformed GIF header");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+    uint32_t w = (uint32_t)mf_read_le16(d + 6u);
+    uint32_t h = (uint32_t)mf_read_le16(d + 8u);
+    if (w == 0u || h == 0u) {
+        mf_set_err(err_buf, err_cap, "malformed GIF dimensions");
+        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+    }
+    uint64_t canvas_pix = (uint64_t)w * (uint64_t)h;
+    if (w > eff_dim || h > eff_dim || canvas_pix > eff_pix) {
+        mf_set_err(err_buf, err_cap,
+                   "GIF %ux%u (%" PRIu64 " pixels) exceeds cap", w, h, canvas_pix);
+        return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+    }
+
+    if (len >= 13u) {
+        uint8_t packed = d[10u];
+        size_t pos = 13u;
+        if ((packed & 0x80u) != 0u) {
+            size_t gct_bytes = 3u * (1u << ((packed & 0x07u) + 1u));
+            if (gct_bytes > len - pos) {
+                mf_set_err(err_buf, err_cap, "truncated GIF global color table");
+                return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+            }
+            pos += gct_bytes;
+        }
+
+        uint32_t frames = 0u;
+        uint64_t cum_pixels = 0u;
+        uint32_t blocks = 0u;
+        while (pos < len) {
+            if (++blocks > 8192u) {
+                mf_set_err(err_buf, err_cap, "GIF block count exceeds cap");
+                return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+            }
+            uint8_t intro = d[pos++];
+            if (intro == 0x3Bu) {
+                break; /* GIF Trailer */
+            } else if (intro == 0x21u) {
+                if (pos >= len) {
+                    mf_set_err(err_buf, err_cap, "truncated GIF extension header");
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                pos++; /* extension label */
+                TriPiMediaFetchError serr = mf_gif_skip_subblocks(d, len, &pos, err_buf, err_cap);
+                if (serr != TRIPI_MFETCH_OK) return serr;
+            } else if (intro == 0x2Cu) {
+                if (len - pos < 9u) {
+                    mf_set_err(err_buf, err_cap, "truncated GIF image descriptor");
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                uint32_t fw = (uint32_t)mf_read_le16(d + pos + 4u);
+                uint32_t fh = (uint32_t)mf_read_le16(d + pos + 6u);
+                uint8_t ipacked = d[pos + 8u];
+                pos += 9u;
+                if (fw == 0u || fh == 0u) {
+                    mf_set_err(err_buf, err_cap, "zero-dimension GIF frame");
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                if (fw > eff_dim || fh > eff_dim) {
+                    mf_set_err(err_buf, err_cap,
+                               "GIF frame %ux%u exceeds max_dimension %u", fw, fh, eff_dim);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                if (++frames > TRIPI_MFETCH_MAX_ANIM_FRAMES) {
+                    mf_set_err(err_buf, err_cap,
+                               "animated GIF frame count exceeds cap (%u)",
+                               TRIPI_MFETCH_MAX_ANIM_FRAMES);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                uint64_t fpix = (uint64_t)fw * (uint64_t)fh;
+                uint64_t charge = (fpix > canvas_pix) ? fpix : canvas_pix;
+                if (charge > eff_pix || cum_pixels > eff_pix - charge) {
+                    mf_set_err(err_buf, err_cap,
+                               "animated GIF cumulative decoded pixels exceed max_pixels (%" PRIu64 ")",
+                               eff_pix);
+                    return TRIPI_MFETCH_ERR_PIXEL_LIMIT;
+                }
+                cum_pixels += charge;
+
+                if ((ipacked & 0x80u) != 0u) {
+                    size_t lct_bytes = 3u * (1u << ((ipacked & 0x07u) + 1u));
+                    if (lct_bytes > len - pos) {
+                        mf_set_err(err_buf, err_cap, "truncated GIF local color table");
+                        return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                    }
+                    pos += lct_bytes;
+                }
+                if (pos >= len) {
+                    mf_set_err(err_buf, err_cap, "truncated GIF LZW minimum code size");
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                uint8_t lzw_min = d[pos++];
+                if (lzw_min < 2u || lzw_min > 11u) {
+                    mf_set_err(err_buf, err_cap, "invalid GIF LZW minimum code size %u", lzw_min);
+                    return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+                }
+                TriPiMediaFetchError serr = mf_gif_skip_subblocks(d, len, &pos, err_buf, err_cap);
+                if (serr != TRIPI_MFETCH_OK) return serr;
+            } else {
+                mf_set_err(err_buf, err_cap, "unexpected GIF block introducer 0x%02x", intro);
+                return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+            }
+        }
+    }
+
+    *out_w = w;
+    *out_h = h;
+    return TRIPI_MFETCH_OK;
 }
 
 static bool mf_parse_bmp_header(const uint8_t *d, size_t len, uint32_t *out_w, uint32_t *out_h) {
@@ -1178,48 +1853,32 @@ TriPiMediaFetchError tripi_media_fetch_inspect_image(const uint8_t *data, size_t
         return TRIPI_MFETCH_ERR_INVALID_MEDIA;
     }
 
+    uint32_t eff_fmts = allowed_formats ? allowed_formats : TRIPI_MEDIA_FMT_DEFAULT;
+    uint32_t eff_dim  = max_dimension ? max_dimension : TRIPI_MFETCH_DEFAULT_MAX_DIM;
+    uint64_t eff_pix  = max_pixels ? max_pixels : TRIPI_MFETCH_DEFAULT_MAX_PIXELS;
+
     uint32_t fmt = TRIPI_MEDIA_FMT_NONE;
     const char *mime = NULL;
     const char *ext = NULL;
     uint32_t w = 0u, h = 0u;
 
     if (len >= 8u && data[0] == 0x89u && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
-        if (!mf_parse_png_header(data, len, &w, &h)) {
-            mf_set_err(err_buf, err_cap, "malformed PNG IHDR header");
-            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
-        }
         fmt = TRIPI_MEDIA_FMT_PNG;
         mime = "image/png";
         ext = "png";
     } else if (data[0] == 0xFFu && data[1] == 0xD8u) {
-        if (!mf_parse_jpeg_header(data, len, &w, &h)) {
-            mf_set_err(err_buf, err_cap, "malformed JPEG header (missing SOF dimensions)");
-            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
-        }
         fmt = TRIPI_MEDIA_FMT_JPEG;
         mime = "image/jpeg";
         ext = "jpg";
     } else if (len >= 12u && memcmp(data, "RIFF", 4u) == 0 && memcmp(data + 8u, "WEBP", 4u) == 0) {
-        if (!mf_parse_webp_header(data, len, &w, &h)) {
-            mf_set_err(err_buf, err_cap, "malformed WebP VP8/VP8L/VP8X header");
-            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
-        }
         fmt = TRIPI_MEDIA_FMT_WEBP;
         mime = "image/webp";
         ext = "webp";
     } else if (len >= 6u && (memcmp(data, "GIF87a", 6u) == 0 || memcmp(data, "GIF89a", 6u) == 0)) {
-        if (!mf_parse_gif_header(data, len, &w, &h)) {
-            mf_set_err(err_buf, err_cap, "malformed GIF header");
-            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
-        }
         fmt = TRIPI_MEDIA_FMT_GIF;
         mime = "image/gif";
         ext = "gif";
     } else if (data[0] == 'B' && data[1] == 'M') {
-        if (!mf_parse_bmp_header(data, len, &w, &h)) {
-            mf_set_err(err_buf, err_cap, "malformed BMP header");
-            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
-        }
         fmt = TRIPI_MEDIA_FMT_BMP;
         mime = "image/bmp";
         ext = "bmp";
@@ -1228,14 +1887,11 @@ TriPiMediaFetchError tripi_media_fetch_inspect_image(const uint8_t *data, size_t
         return TRIPI_MFETCH_ERR_MIME_DENIED;
     }
 
-    /* Check format bitmask allowlist */
-    uint32_t eff_fmts = allowed_formats ? allowed_formats : TRIPI_MEDIA_FMT_DEFAULT;
+    /* Check format bitmask allowlist and declared Content-Type BEFORE deep inspection */
     if ((eff_fmts & fmt) == 0u) {
         mf_set_err(err_buf, err_cap, "media format '%s' is not enabled in allowlist", mime);
         return TRIPI_MFETCH_ERR_MIME_DENIED;
     }
-
-    /* Cross-check server-declared Content-Type against detected magic-byte MIME */
     if (declared_content_type && declared_content_type[0] != '\0') {
         char norm_ct[TRIPI_MFETCH_MIME_MAX];
         if (!mf_normalize_mime(declared_content_type, norm_ct) || strcmp(norm_ct, mime) != 0) {
@@ -1246,9 +1902,31 @@ TriPiMediaFetchError tripi_media_fetch_inspect_image(const uint8_t *data, size_t
         }
     }
 
+    if (fmt == TRIPI_MEDIA_FMT_PNG) {
+        TriPiMediaFetchError perr = mf_inspect_png(data, len, eff_dim, eff_pix,
+                                                   &w, &h, err_buf, err_cap);
+        if (perr != TRIPI_MFETCH_OK) return perr;
+    } else if (fmt == TRIPI_MEDIA_FMT_JPEG) {
+        if (!mf_parse_jpeg_header(data, len, &w, &h)) {
+            mf_set_err(err_buf, err_cap, "malformed JPEG header (missing SOF dimensions)");
+            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+        }
+    } else if (fmt == TRIPI_MEDIA_FMT_WEBP) {
+        TriPiMediaFetchError werr = mf_inspect_webp(data, len, eff_dim, eff_pix,
+                                                    &w, &h, err_buf, err_cap);
+        if (werr != TRIPI_MFETCH_OK) return werr;
+    } else if (fmt == TRIPI_MEDIA_FMT_GIF) {
+        TriPiMediaFetchError gerr = mf_inspect_gif(data, len, eff_dim, eff_pix,
+                                                   &w, &h, err_buf, err_cap);
+        if (gerr != TRIPI_MFETCH_OK) return gerr;
+    } else if (fmt == TRIPI_MEDIA_FMT_BMP) {
+        if (!mf_parse_bmp_header(data, len, &w, &h)) {
+            mf_set_err(err_buf, err_cap, "malformed BMP header");
+            return TRIPI_MFETCH_ERR_INVALID_MEDIA;
+        }
+    }
+
     /* Enforce dimension & decoded-pixel decompression-bomb cap BEFORE any decode! */
-    uint32_t eff_dim = max_dimension ? max_dimension : TRIPI_MFETCH_DEFAULT_MAX_DIM;
-    uint64_t eff_pix = max_pixels ? max_pixels : TRIPI_MFETCH_DEFAULT_MAX_PIXELS;
     uint64_t pixels = (uint64_t)w * (uint64_t)h;
     if (w > eff_dim || h > eff_dim || pixels > eff_pix) {
         mf_set_err(err_buf, err_cap,
@@ -1402,9 +2080,9 @@ static TriPiMediaFetchError mf_resolve_redirect(const TriPiMediaParsedUrl *cur,
  * Default POSIX DNS Resolver & Pinned-IP Built-In HTTP/1.1 Transport
  * ============================================================================ */
 
-static int mf_default_resolve(const char *host, uint16_t port,
-                              TriPiMediaResolvedAddr *out_addrs,
-                              size_t max_addrs, size_t *out_count, void *ctx) {
+static int mf_default_resolve_sync(const char *host, uint16_t port,
+                                   TriPiMediaResolvedAddr *out_addrs,
+                                   size_t max_addrs, size_t *out_count, void *ctx) {
     (void)ctx;
     *out_count = 0u;
     struct addrinfo hints;
@@ -1440,6 +2118,210 @@ static int mf_default_resolve(const char *host, uint16_t port,
     freeaddrinfo(res);
     *out_count = cnt;
     return cnt > 0u ? 0 : -1;
+}
+
+typedef struct {
+    pthread_mutex_t        mu;
+    pthread_cond_t         cv;
+    int                    refcount; /* 2 initially: caller + detached helper thread */
+    bool                   done;
+    int                    rc;
+    char                   host[TRIPI_MFETCH_MAX_HOST_LEN + 1u];
+    uint16_t               port;
+    size_t                 max_addrs;
+    TriPiMediaResolveFn    resolve_fn; /* NULL -> mf_default_resolve_sync */
+    void                  *resolve_ctx;
+    TriPiMediaResolvedAddr addrs[TRIPI_MFETCH_MAX_RESOLVED_IPS];
+    size_t                 count;
+} MfDnsTask;
+
+static void mf_dns_task_destroy_unlocked(MfDnsTask *task) {
+    pthread_cond_destroy(&task->cv);
+    pthread_mutex_destroy(&task->mu);
+    free(task);
+}
+
+static void *mf_dns_worker_thread(void *arg) {
+    MfDnsTask *task = (MfDnsTask *)arg;
+    TriPiMediaResolvedAddr local_addrs[TRIPI_MFETCH_MAX_RESOLVED_IPS];
+    memset(local_addrs, 0, sizeof(local_addrs));
+    size_t local_cnt = 0u;
+    TriPiMediaResolveFn fn = task->resolve_fn ? task->resolve_fn : mf_default_resolve_sync;
+    int rc = fn(task->host, task->port, local_addrs, task->max_addrs,
+                &local_cnt, task->resolve_ctx);
+    if (local_cnt > task->max_addrs || local_cnt > TRIPI_MFETCH_MAX_RESOLVED_IPS) {
+        rc = -1;
+        local_cnt = 0u;
+    }
+
+    pthread_mutex_lock(&task->mu);
+    if (rc == 0 && local_cnt > 0u) {
+        memcpy(task->addrs, local_addrs, local_cnt * sizeof(local_addrs[0]));
+        task->count = local_cnt;
+        task->rc = 0;
+    } else {
+        task->count = 0u;
+        task->rc = -1;
+    }
+    task->done = true;
+    pthread_cond_signal(&task->cv);
+    int rem = --task->refcount;
+    pthread_mutex_unlock(&task->mu);
+
+    if (rem == 0) {
+        mf_dns_task_destroy_unlocked(task);
+    }
+    return NULL;
+}
+
+static TriPiMediaFetchError mf_resolve_bounded_deadline(const char *host, uint16_t port,
+                                                        const TriPiMediaFetcher *f,
+                                                        double deadline_mono,
+                                                        const TriPiMediaCancelToken *cancel_tok,
+                                                        TriPiMediaResolveFn resolve_fn_opt,
+                                                        void *resolve_ctx_opt,
+                                                        TriPiMediaResolvedAddr *out_addrs,
+                                                        size_t max_addrs,
+                                                        size_t *out_count,
+                                                        char *err_buf, size_t err_cap) {
+    if (out_count) *out_count = 0u;
+    if (!host || host[0] == '\0' || !out_addrs || !out_count || max_addrs == 0u) {
+        mf_set_err(err_buf, err_cap, "invalid DNS resolution arguments");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+    size_t hlen = strlen(host);
+    if (hlen > TRIPI_MFETCH_MAX_HOST_LEN) {
+        mf_set_err(err_buf, err_cap, "hostname exceeds max length");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+    if (tripi_media_cancel_is_set(cancel_tok)) {
+        mf_set_err(err_buf, err_cap, "DNS resolution cancelled");
+        return TRIPI_MFETCH_ERR_CANCELLED;
+    }
+    if (mf_now_mono(f) >= deadline_mono) {
+        mf_set_err(err_buf, err_cap, "DNS resolution timed out before start");
+        return TRIPI_MFETCH_ERR_TIMEOUT;
+    }
+
+    MfDnsTask *task = (MfDnsTask *)calloc(1u, sizeof(*task));
+    if (!task) {
+        mf_set_err(err_buf, err_cap, "out of memory starting DNS worker");
+        return TRIPI_MFETCH_ERR_OOM;
+    }
+    if (pthread_mutex_init(&task->mu, NULL) != 0) {
+        free(task);
+        mf_set_err(err_buf, err_cap, "failed initializing DNS mutex");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) != 0) {
+        pthread_mutex_destroy(&task->mu);
+        free(task);
+        mf_set_err(err_buf, err_cap, "failed initializing DNS condattr");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    int cv_rc = pthread_cond_init(&task->cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+    if (cv_rc != 0) {
+        pthread_mutex_destroy(&task->mu);
+        free(task);
+        mf_set_err(err_buf, err_cap, "failed initializing DNS condvar");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+
+    memcpy(task->host, host, hlen + 1u);
+    task->port        = port;
+    task->max_addrs   = (max_addrs < TRIPI_MFETCH_MAX_RESOLVED_IPS)
+                        ? max_addrs : TRIPI_MFETCH_MAX_RESOLVED_IPS;
+    task->resolve_fn  = resolve_fn_opt;
+    task->resolve_ctx = resolve_ctx_opt;
+    task->refcount    = 2;
+
+    pthread_attr_t tattr;
+    if (pthread_attr_init(&tattr) != 0) {
+        mf_dns_task_destroy_unlocked(task);
+        mf_set_err(err_buf, err_cap, "failed initializing DNS thread attr");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+    (void)pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int prc = pthread_create(&th, &tattr, mf_dns_worker_thread, task);
+    pthread_attr_destroy(&tattr);
+    if (prc != 0) {
+        mf_dns_task_destroy_unlocked(task);
+        mf_set_err(err_buf, err_cap, "failed spawning DNS worker thread");
+        return TRIPI_MFETCH_ERR_DNS_FAILED;
+    }
+
+    TriPiMediaFetchError ret = TRIPI_MFETCH_ERR_DNS_FAILED;
+    pthread_mutex_lock(&task->mu);
+    for (;;) {
+        if (task->done) {
+            if (task->rc == 0 && task->count > 0u) {
+                memcpy(out_addrs, task->addrs, task->count * sizeof(out_addrs[0]));
+                *out_count = task->count;
+                ret = TRIPI_MFETCH_OK;
+            } else {
+                mf_set_err(err_buf, err_cap, "DNS resolution failed for '%s'", host);
+                ret = TRIPI_MFETCH_ERR_DNS_FAILED;
+            }
+            break;
+        }
+        if (tripi_media_cancel_is_set(cancel_tok)) {
+            mf_set_err(err_buf, err_cap, "DNS resolution cancelled for '%s'", host);
+            ret = TRIPI_MFETCH_ERR_CANCELLED;
+            break;
+        }
+        double rem_s = deadline_mono - mf_now_mono(f);
+        if (rem_s <= 0.0) {
+            mf_set_err(err_buf, err_cap, "DNS resolution timed out for '%s'", host);
+            ret = TRIPI_MFETCH_ERR_TIMEOUT;
+            break;
+        }
+        uint32_t slice_ms = (uint32_t)(rem_s * 1000.0);
+        if (slice_ms > 25u) slice_ms = 25u;
+        if (slice_ms < 1u) slice_ms = 1u;
+
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+            mf_set_err(err_buf, err_cap, "clock_gettime(CLOCK_MONOTONIC) failed");
+            ret = TRIPI_MFETCH_ERR_TIMEOUT;
+            break;
+        }
+        ts.tv_sec  += (time_t)(slice_ms / 1000u);
+        ts.tv_nsec += (long)(slice_ms % 1000u) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec  += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&task->cv, &task->mu, &ts);
+    }
+    int rem = --task->refcount;
+    pthread_mutex_unlock(&task->mu);
+
+    if (rem == 0) {
+        mf_dns_task_destroy_unlocked(task);
+    }
+    return ret;
+}
+
+TriPiMediaFetchError tripi_media_fetch_resolve_bounded(const char *host, uint16_t port,
+                                                       uint32_t timeout_ms,
+                                                       const TriPiMediaCancelToken *cancel_token,
+                                                       TriPiMediaResolveFn resolve_fn_opt,
+                                                       void *resolve_ctx_opt,
+                                                       TriPiMediaResolvedAddr *out_addrs,
+                                                       size_t max_addrs,
+                                                       size_t *out_count,
+                                                       char *err_buf, size_t err_cap) {
+    uint32_t eff_ms = timeout_ms ? timeout_ms : TRIPI_MFETCH_DEFAULT_TIMEOUT_MS;
+    if (eff_ms > TRIPI_MFETCH_MAX_TIMEOUT_MS) eff_ms = TRIPI_MFETCH_MAX_TIMEOUT_MS;
+    double deadline = tripi_mono_sec() + (double)eff_ms * 1e-3;
+    return mf_resolve_bounded_deadline(host, port, NULL, deadline, cancel_token,
+                                       resolve_fn_opt, resolve_ctx_opt,
+                                       out_addrs, max_addrs, out_count,
+                                       err_buf, err_cap);
 }
 
 static int mf_connect_pinned_ip(const TriPiMediaResolvedAddr *addr, uint16_t port,
@@ -1674,6 +2556,184 @@ static bool mf_parse_chunk_size_strict(const char *line, uint64_t *out_size) {
     return true;
 }
 
+TriPiMediaFetchError tripi_media_fetch_parse_response_headers(const uint8_t *hdr_bytes,
+                                                              size_t hdr_len,
+                                                              TriPiMediaHopResponse *out_resp,
+                                                              bool *out_is_chunked,
+                                                              char *err_buf, size_t err_cap) {
+    if (out_is_chunked) *out_is_chunked = false;
+    if (!hdr_bytes || !out_resp || hdr_len < 4u || hdr_len > MFETCH_HDR_BUF_MAX) {
+        mf_set_err(err_buf, err_cap, "invalid upstream HTTP response header buffer");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+    memset(out_resp, 0, sizeof(*out_resp));
+
+    if (memcmp(hdr_bytes + hdr_len - 4u, "\r\n\r\n", 4u) != 0) {
+        mf_set_err(err_buf, err_cap, "unterminated upstream HTTP response header block");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+
+    /* Strictly reject embedded NUL bytes anywhere in response headers */
+    if (memchr(hdr_bytes, '\0', hdr_len) != NULL) {
+        mf_set_err(err_buf, err_cap, "embedded NUL byte in upstream HTTP response headers");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+
+    const uint8_t *first_crlf = (const uint8_t *)memmem(hdr_bytes, hdr_len, "\r\n", 2u);
+    if (!first_crlf) {
+        mf_set_err(err_buf, err_cap, "malformed upstream HTTP status line");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+    size_t slen = (size_t)(first_crlf - hdr_bytes);
+    if (memchr(hdr_bytes, '\r', slen) != NULL || memchr(hdr_bytes, '\n', slen) != NULL) {
+        mf_set_err(err_buf, err_cap, "bare CR/LF in upstream HTTP status line");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+    if (slen < 12u || memcmp(hdr_bytes, "HTTP/1.", 7u) != 0 ||
+        (hdr_bytes[7] != '0' && hdr_bytes[7] != '1') || hdr_bytes[8] != ' ' ||
+        !isdigit(hdr_bytes[9]) || !isdigit(hdr_bytes[10]) || !isdigit(hdr_bytes[11]) ||
+        (slen > 12u && hdr_bytes[12] != ' ')) {
+        mf_set_err(err_buf, err_cap, "malformed upstream HTTP/1.x status line");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+    for (size_t i = 12u; i < slen; i++) {
+        uint8_t c = hdr_bytes[i];
+        if ((c < 0x20u && c != '\t') || c == 0x7Fu) {
+            mf_set_err(err_buf, err_cap, "control character in upstream HTTP status phrase");
+            return TRIPI_MFETCH_ERR_TRANSPORT;
+        }
+    }
+    out_resp->http_status = (hdr_bytes[9] - '0') * 100 +
+                            (hdr_bytes[10] - '0') * 10 +
+                            (hdr_bytes[11] - '0');
+
+    bool is_chunked = false;
+    bool saw_cl = false;
+    bool saw_te = false;
+    bool saw_loc = false;
+    bool saw_ct = false;
+
+    const uint8_t *cur = first_crlf + 2u;
+    const uint8_t *end_hdrs = hdr_bytes + hdr_len - 2u; /* Points to final "\r\n" */
+
+    while (cur < end_hdrs) {
+        size_t rem = (size_t)(end_hdrs - cur);
+        const uint8_t *eol = (const uint8_t *)memmem(cur, rem, "\r\n", 2u);
+        if (!eol) {
+            mf_set_err(err_buf, err_cap, "malformed upstream HTTP header line ending");
+            return TRIPI_MFETCH_ERR_TRANSPORT;
+        }
+        size_t line_len = (size_t)(eol - cur);
+        if (line_len == 0u) break;
+        if (memchr(cur, '\r', line_len) != NULL || memchr(cur, '\n', line_len) != NULL) {
+            mf_set_err(err_buf, err_cap, "bare CR/LF inside upstream HTTP header line");
+            return TRIPI_MFETCH_ERR_TRANSPORT;
+        }
+        if (cur[0] == ' ' || cur[0] == '\t') {
+            mf_set_err(err_buf, err_cap, "obsolete line folding (obs-fold) rejected");
+            return TRIPI_MFETCH_ERR_TRANSPORT;
+        }
+
+        const uint8_t *colon = (const uint8_t *)memchr(cur, ':', line_len);
+        if (!colon || colon == cur) {
+            mf_set_err(err_buf, err_cap, "malformed upstream HTTP header (missing colon)");
+            return TRIPI_MFETCH_ERR_TRANSPORT;
+        }
+        size_t nlen = (size_t)(colon - cur);
+        for (size_t i = 0u; i < nlen; i++) {
+            uint8_t c = cur[i];
+            if (c <= 0x20u || c >= 0x7Fu) {
+                mf_set_err(err_buf, err_cap, "invalid character in upstream HTTP header name");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+        }
+
+        const uint8_t *vp = colon + 1u;
+        const uint8_t *ve = eol;
+        while (vp < ve && (*vp == ' ' || *vp == '\t')) vp++;
+        while (ve > vp && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+        size_t vlen = (size_t)(ve - vp);
+        for (size_t i = 0u; i < vlen; i++) {
+            uint8_t c = vp[i];
+            if ((c < 0x20u && c != '\t') || c == 0x7Fu) {
+                mf_set_err(err_buf, err_cap, "control character in upstream HTTP header value");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+        }
+
+        if (mf_ascii_ieq((const char *)cur, nlen, "location")) {
+            if (saw_loc) {
+                mf_set_err(err_buf, err_cap, "duplicate Location header in upstream response");
+                return TRIPI_MFETCH_ERR_BAD_REDIRECT;
+            }
+            if (vlen >= sizeof(out_resp->location)) {
+                mf_set_err(err_buf, err_cap, "upstream Location header exceeds max URL length");
+                return TRIPI_MFETCH_ERR_BAD_REDIRECT;
+            }
+            memcpy(out_resp->location, vp, vlen);
+            out_resp->location[vlen] = '\0';
+            saw_loc = true;
+        } else if (mf_ascii_ieq((const char *)cur, nlen, "content-type")) {
+            if (saw_ct) {
+                mf_set_err(err_buf, err_cap, "duplicate Content-Type header in upstream response");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            const uint8_t *semi = (const uint8_t *)memchr(vp, ';', vlen);
+            size_t base_len = semi ? (size_t)(semi - vp) : vlen;
+            if (base_len >= sizeof(out_resp->content_type)) {
+                mf_set_err(err_buf, err_cap, "upstream Content-Type exceeds buffer");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            size_t cl = (vlen < sizeof(out_resp->content_type) - 1u)
+                        ? vlen : (sizeof(out_resp->content_type) - 1u);
+            memcpy(out_resp->content_type, vp, cl);
+            out_resp->content_type[cl] = '\0';
+            saw_ct = true;
+        } else if (mf_ascii_ieq((const char *)cur, nlen, "content-length")) {
+            if (saw_cl) {
+                mf_set_err(err_buf, err_cap, "duplicate Content-Length header in upstream response");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            char clbuf[32];
+            if (vlen == 0u || vlen >= sizeof(clbuf)) {
+                mf_set_err(err_buf, err_cap, "invalid Content-Length header in upstream response");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            memcpy(clbuf, vp, vlen);
+            clbuf[vlen] = '\0';
+            uint64_t clv = 0u;
+            if (!mf_parse_u64_strict(clbuf, &clv)) {
+                mf_set_err(err_buf, err_cap, "non-numeric Content-Length header in upstream response");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            out_resp->has_content_length = true;
+            out_resp->content_length = clv;
+            saw_cl = true;
+        } else if (mf_ascii_ieq((const char *)cur, nlen, "transfer-encoding")) {
+            if (saw_te) {
+                mf_set_err(err_buf, err_cap, "duplicate Transfer-Encoding header in upstream response");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            if (!mf_ascii_ieq((const char *)vp, vlen, "chunked")) {
+                mf_set_err(err_buf, err_cap, "unsupported non-standard Transfer-Encoding in upstream response");
+                return TRIPI_MFETCH_ERR_TRANSPORT;
+            }
+            is_chunked = true;
+            saw_te = true;
+        }
+
+        cur = eol + 2u;
+    }
+
+    if (out_resp->has_content_length && is_chunked) {
+        mf_set_err(err_buf, err_cap, "ambiguous Content-Length and Transfer-Encoding response");
+        return TRIPI_MFETCH_ERR_TRANSPORT;
+    }
+
+    if (out_is_chunked) *out_is_chunked = is_chunked;
+    return TRIPI_MFETCH_OK;
+}
+
 static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
                                                      double deadline_mono,
                                                      const TriPiMediaHopRequest *hop_req,
@@ -1803,84 +2863,20 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
             return TRIPI_MFETCH_ERR_TRANSPORT;
         }
         hlen += (size_t)r;
-        for (size_t i = 0u; i + 3u < hlen; i++) {
-            if (hbuf[i] == '\r' && hbuf[i + 1u] == '\n' &&
-                hbuf[i + 2u] == '\r' && hbuf[i + 3u] == '\n') {
-                hdr_end = i + 4u;
-                break;
-            }
+        const uint8_t *end_marker = (const uint8_t *)memmem(hbuf, hlen, "\r\n\r\n", 4u);
+        if (end_marker) {
+            hdr_end = (size_t)(end_marker - hbuf) + 4u;
         }
     }
-
-    /* Parse status line & headers */
-    char *line = (char *)hbuf;
-    char *crlf = strstr(line, "\r\n");
-    if (!crlf || strncmp(line, "HTTP/1.", 7u) != 0) {
-        free(hbuf);
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
-        (void)close(fd);
-        mf_set_err(err_buf, err_cap, "malformed upstream HTTP status line");
-        return TRIPI_MFETCH_ERR_TRANSPORT;
-    }
-    const char *sp = strchr(line, ' ');
-    if (!sp || sp >= crlf || !isdigit((unsigned char)sp[1]) ||
-        !isdigit((unsigned char)sp[2]) || !isdigit((unsigned char)sp[3])) {
-        free(hbuf);
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
-        (void)close(fd);
-        mf_set_err(err_buf, err_cap, "invalid upstream HTTP status code");
-        return TRIPI_MFETCH_ERR_TRANSPORT;
-    }
-    out_resp->http_status = (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + (sp[3] - '0');
 
     bool is_chunked = false;
-    char *cur = crlf + 2u;
-    char *end_hdrs = (char *)hbuf + hdr_end - 2u;
-    while (cur < end_hdrs) {
-        char *eol = strstr(cur, "\r\n");
-        if (!eol || eol == cur) break;
-        char *colon = (char *)memchr(cur, ':', (size_t)(eol - cur));
-        if (colon && colon > cur) {
-            size_t nlen = (size_t)(colon - cur);
-            char *vp = colon + 1u;
-            while (vp < eol && (*vp == ' ' || *vp == '\t')) vp++;
-            char *ve = eol;
-            while (ve > vp && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
-            size_t vlen = (size_t)(ve - vp);
-
-            if (mf_ascii_ieq(cur, nlen, "location")) {
-                if (vlen < sizeof(out_resp->location)) {
-                    memcpy(out_resp->location, vp, vlen);
-                    out_resp->location[vlen] = '\0';
-                }
-            } else if (mf_ascii_ieq(cur, nlen, "content-type")) {
-                size_t cl = vlen < sizeof(out_resp->content_type) - 1u ? vlen : sizeof(out_resp->content_type) - 1u;
-                memcpy(out_resp->content_type, vp, cl);
-                out_resp->content_type[cl] = '\0';
-            } else if (mf_ascii_ieq(cur, nlen, "content-length")) {
-                char clbuf[32];
-                if (vlen < sizeof(clbuf)) {
-                    memcpy(clbuf, vp, vlen);
-                    clbuf[vlen] = '\0';
-                    uint64_t clv = 0u;
-                    if (mf_parse_u64_strict(clbuf, &clv)) {
-                        out_resp->has_content_length = true;
-                        out_resp->content_length = clv;
-                    }
-                }
-            } else if (mf_ascii_ieq(cur, nlen, "transfer-encoding")) {
-                if (mf_ascii_ieq(vp, vlen, "chunked")) is_chunked = true;
-            }
-        }
-        cur = eol + 2u;
-    }
-
-    if (out_resp->has_content_length && is_chunked) {
+    TriPiMediaFetchError herr = tripi_media_fetch_parse_response_headers(
+        hbuf, hdr_end, out_resp, &is_chunked, err_buf, err_cap);
+    if (herr != TRIPI_MFETCH_OK) {
         free(hbuf);
         if (tls_conn) f->hooks.tls_ops.close(tls_conn);
         (void)close(fd);
-        mf_set_err(err_buf, err_cap, "ambiguous Content-Length and Transfer-Encoding response");
-        return TRIPI_MFETCH_ERR_TRANSPORT;
+        return herr;
     }
 
     /* Do not download redirect bodies or non-200 error bodies */
@@ -2187,16 +3183,21 @@ TriPiMediaFetchError tripi_media_fetch(TriPiMediaFetcher *fetcher,
                 return TRIPI_MFETCH_ERR_INVALID_URL;
             }
             n_addrs = 1u;
-        } else {
-            TriPiMediaResolveFn rfn = fetcher->hooks.resolve_fn ? fetcher->hooks.resolve_fn
-                                                                : mf_default_resolve;
-            if (rfn(parsed.host, parsed.port, addrs, TRIPI_MFETCH_MAX_RESOLVED_IPS,
-                    &n_addrs, fetcher->hooks.ctx) != 0 ||
+        } else if (fetcher->hooks.resolve_fn) {
+            if (fetcher->hooks.resolve_fn(parsed.host, parsed.port, addrs,
+                                          TRIPI_MFETCH_MAX_RESOLVED_IPS,
+                                          &n_addrs, fetcher->hooks.ctx) != 0 ||
                 n_addrs == 0u || n_addrs > TRIPI_MFETCH_MAX_RESOLVED_IPS) {
                 mf_set_err(err_buf, err_cap, "DNS resolution failed or exceeded IP cap for '%s' (hop %u)",
                            parsed.host, hop);
                 return TRIPI_MFETCH_ERR_DNS_FAILED;
             }
+        } else {
+            TriPiMediaFetchError derr = mf_resolve_bounded_deadline(
+                parsed.host, parsed.port, fetcher, deadline_mono, req->cancel_token,
+                NULL, NULL, addrs, TRIPI_MFETCH_MAX_RESOLVED_IPS, &n_addrs,
+                err_buf, err_cap);
+            if (derr != TRIPI_MFETCH_OK) return derr;
         }
 
         /* Fail closed if ANY resolved IP for this host is non-public (prevents dual-A SSRF!) */

@@ -29,6 +29,7 @@
  */
 #define _GNU_SOURCE
 #include "tripi_grammar.h"
+#include "tripi_siphash.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -3128,6 +3129,12 @@ static uint32_t gb_make_extra_key_rule(GramBuilder *gb, char *const *known_keys,
         }
     }
     if (!all_simple_ascii || total_len > 256u) {
+        if (gb->limits.strict) {
+            gb_fail(gb, TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+                    "additionalProperties with %s known keys cannot be strictly excluded",
+                    !all_simple_ascii ? "non-ASCII/escaped" : "total length > 256 bytes");
+            return UINT32_MAX;
+        }
         return gb_get_json_string(gb);
     }
 
@@ -3825,6 +3832,559 @@ static uint32_t compile_schema_single_type(SchemaCtx *sc, const TriPiJson *schem
     return UINT32_MAX;
 }
 
+static bool schema_keyword_is_annotation_or_defs(const char *k) {
+    static const char *const non_val[] = {
+        "$defs", "definitions",
+        "$schema", "$id", "title", "description", "default",
+        "examples", "$comment", "readOnly", "writeOnly", "deprecated",
+    };
+    for (size_t i = 0u; i < sizeof(non_val) / sizeof(non_val[0]); i++) {
+        if (strcmp(k, non_val[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool schema_check_strict_siblings(GramBuilder *gb, const TriPiJson *schema,
+                                         const char *primary, const char *allowed_sibling) {
+    if (!gb->limits.strict) return true;
+    for (size_t i = 0u; i < schema->v.obj.len; i++) {
+        const char *k = schema->v.obj.keys[i];
+        if (!k) continue;
+        if (strcmp(k, primary) == 0) continue;
+        if (allowed_sibling && strcmp(k, allowed_sibling) == 0) continue;
+        if (schema_keyword_is_annotation_or_defs(k)) continue;
+        gb_fail(gb, TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+                "sibling validation keyword '%s' with '%s' is unsupported in strict mode",
+                k, primary);
+        return false;
+    }
+    return true;
+}
+
+/* Sound (fail-closed) pairwise disjointness prover for strict JSON Schema `oneOf`.
+ * Returns true ONLY when two branch schemas are provably mutually exclusive. */
+enum {
+    SDISJ_NULL   = 1u << 0,
+    SDISJ_BOOL   = 1u << 1,
+    SDISJ_INT    = 1u << 2,
+    SDISJ_FLOAT  = 1u << 3,
+    SDISJ_STRING = 1u << 4,
+    SDISJ_ARRAY  = 1u << 5,
+    SDISJ_OBJECT = 1u << 6,
+    SDISJ_ALL    = 0x7Fu,
+};
+
+static uint32_t sdisj_type_bit_from_name(const char *t) {
+    if (!t) return 0u;
+    if (strcmp(t, "null") == 0)    return SDISJ_NULL;
+    if (strcmp(t, "boolean") == 0) return SDISJ_BOOL;
+    if (strcmp(t, "integer") == 0) return SDISJ_INT;
+    if (strcmp(t, "number") == 0)  return SDISJ_INT | SDISJ_FLOAT;
+    if (strcmp(t, "string") == 0)  return SDISJ_STRING;
+    if (strcmp(t, "array") == 0)   return SDISJ_ARRAY;
+    if (strcmp(t, "object") == 0)  return SDISJ_OBJECT;
+    return SDISJ_ALL;
+}
+
+static uint32_t sdisj_type_bit_of_val(const TriPiJson *v) {
+    if (!v) return 0u;
+    switch (v->type) {
+        case TRIPI_JSON_NULL:   return SDISJ_NULL;
+        case TRIPI_JSON_BOOL:   return SDISJ_BOOL;
+        case TRIPI_JSON_STRING: return SDISJ_STRING;
+        case TRIPI_JSON_ARRAY:  return SDISJ_ARRAY;
+        case TRIPI_JSON_OBJECT: return SDISJ_OBJECT;
+        case TRIPI_JSON_NUMBER:
+            if (v->num_flags & (TRIPI_JSON_NUM_HAS_INT64 | TRIPI_JSON_NUM_HAS_UINT64)) {
+                return SDISJ_INT;
+            }
+            if (isfinite(v->v.num) && trunc(v->v.num) == v->v.num) return SDISJ_INT;
+            return SDISJ_FLOAT;
+    }
+    return SDISJ_ALL;
+}
+
+static size_t sdisj_utf8_cp_len(const char *s, size_t len) {
+    size_t i = 0u, cnt = 0u;
+    while (i < len) {
+        uint32_t cp = 0u;
+        int n = utf8_decode_cp(s + i, len - i, &cp);
+        i += (n > 0) ? (size_t)n : 1u;
+        cnt++;
+    }
+    return cnt;
+}
+
+static bool sdisj_json_num_equal(const TriPiJson *a, const TriPiJson *b) {
+    if ((a->num_flags & TRIPI_JSON_NUM_HAS_INT64) && (b->num_flags & TRIPI_JSON_NUM_HAS_INT64)) {
+        return a->num_exact.i64 == b->num_exact.i64;
+    }
+    if ((a->num_flags & TRIPI_JSON_NUM_HAS_UINT64) && (b->num_flags & TRIPI_JSON_NUM_HAS_UINT64)) {
+        return a->num_exact.u64 == b->num_exact.u64;
+    }
+    if ((a->num_flags & TRIPI_JSON_NUM_HAS_INT64) && (b->num_flags & TRIPI_JSON_NUM_HAS_UINT64)) {
+        return a->num_exact.i64 >= 0 && (uint64_t)a->num_exact.i64 == b->num_exact.u64;
+    }
+    if ((a->num_flags & TRIPI_JSON_NUM_HAS_UINT64) && (b->num_flags & TRIPI_JSON_NUM_HAS_INT64)) {
+        return b->num_exact.i64 >= 0 && a->num_exact.u64 == (uint64_t)b->num_exact.i64;
+    }
+    if (!isfinite(a->v.num) || !isfinite(b->v.num)) return true; /* fail-closed */
+    return a->v.num == b->v.num;
+}
+
+/* Returns true if values are equal OR depth bound hit (fail-closed: never falsely claims unequal). */
+static bool sdisj_json_val_may_equal(const TriPiJson *a, const TriPiJson *b, int depth) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (depth > 32) return true;
+    if (a->type != b->type) return false;
+    switch (a->type) {
+        case TRIPI_JSON_NULL:   return true;
+        case TRIPI_JSON_BOOL:   return a->v.b == b->v.b;
+        case TRIPI_JSON_NUMBER: return sdisj_json_num_equal(a, b);
+        case TRIPI_JSON_STRING:
+            return a->v.str.len == b->v.str.len &&
+                   (a->v.str.len == 0u || memcmp(a->v.str.s, b->v.str.s, a->v.str.len) == 0);
+        case TRIPI_JSON_ARRAY:
+            if (a->v.arr.len != b->v.arr.len) return false;
+            for (size_t i = 0u; i < a->v.arr.len; i++) {
+                if (!sdisj_json_val_may_equal(a->v.arr.items[i], b->v.arr.items[i], depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        case TRIPI_JSON_OBJECT:
+            if (a->v.obj.len != b->v.obj.len) return false;
+            for (size_t i = 0u; i < a->v.obj.len; i++) {
+                const char *k = a->v.obj.keys[i];
+                if (!k) return true;
+                const TriPiJson *bv = tripi_json_get(b, k);
+                if (!bv || !sdisj_json_val_may_equal(a->v.obj.vals[i], bv, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+    }
+    return true;
+}
+
+static const TriPiJson *sdisj_unwrap_ref(SchemaCtx *sc, const TriPiJson *s) {
+    const TriPiJson *seen[TRIPI_GRAMMAR_HARD_MAX_SCHEMA_DEPTH + 4];
+    int n_seen = 0;
+    while (s && s->type == TRIPI_JSON_OBJECT) {
+        const TriPiJson *jref = tripi_json_get(s, "$ref");
+        if (!jref || jref->type != TRIPI_JSON_STRING || !jref->v.str.s) break;
+        if (n_seen >= (int)sc->gb->limits.max_schema_depth) return NULL;
+        for (int i = 0; i < n_seen; i++) {
+            if (seen[i] == s) return NULL;
+        }
+        seen[n_seen++] = s;
+        s = schema_resolve_ref(sc, jref->v.str.s);
+    }
+    return s;
+}
+
+static bool sdisj_val_matches_type_node(const TriPiJson *val, const TriPiJson *jtype) {
+    if (!jtype) return true;
+    if (jtype->type == TRIPI_JSON_STRING && jtype->v.str.s) {
+        return json_type_matches_name(val, jtype->v.str.s);
+    }
+    if (jtype->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0u; i < jtype->v.arr.len; i++) {
+            const TriPiJson *ti = jtype->v.arr.items[i];
+            if (ti && ti->type == TRIPI_JSON_STRING && ti->v.str.s &&
+                json_type_matches_name(val, ti->v.str.s)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+static uint32_t sdisj_type_mask(SchemaCtx *sc, const TriPiJson *schema, int depth) {
+    if (!schema || schema->type != TRIPI_JSON_OBJECT ||
+        depth > (int)sc->gb->limits.max_schema_depth) {
+        return SDISJ_ALL;
+    }
+    schema = sdisj_unwrap_ref(sc, schema);
+    if (!schema) return SDISJ_ALL;
+
+    const TriPiJson *jconst = tripi_json_get(schema, "const");
+    if (jconst) return sdisj_type_bit_of_val(jconst);
+
+    const TriPiJson *jtype = tripi_json_get(schema, "type");
+    const TriPiJson *jenum = tripi_json_get(schema, "enum");
+    if (jenum && jenum->type == TRIPI_JSON_ARRAY) {
+        uint32_t mask = 0u;
+        for (size_t i = 0u; i < jenum->v.arr.len; i++) {
+            if (sdisj_val_matches_type_node(jenum->v.arr.items[i], jtype)) {
+                mask |= sdisj_type_bit_of_val(jenum->v.arr.items[i]);
+            }
+        }
+        return mask;
+    }
+
+    const TriPiJson *jany = tripi_json_get(schema, "anyOf");
+    const TriPiJson *jone = tripi_json_get(schema, "oneOf");
+    const TriPiJson *jcomb = jany ? jany : jone;
+    if (jcomb && jcomb->type == TRIPI_JSON_ARRAY) {
+        uint32_t mask = 0u;
+        for (size_t i = 0u; i < jcomb->v.arr.len; i++) {
+            mask |= sdisj_type_mask(sc, jcomb->v.arr.items[i], depth + 1);
+        }
+        return mask;
+    }
+
+    if (jtype) {
+        if (jtype->type == TRIPI_JSON_STRING && jtype->v.str.s) {
+            return sdisj_type_bit_from_name(jtype->v.str.s);
+        }
+        if (jtype->type == TRIPI_JSON_ARRAY) {
+            uint32_t mask = 0u;
+            for (size_t i = 0u; i < jtype->v.arr.len; i++) {
+                const TriPiJson *ti = jtype->v.arr.items[i];
+                if (ti && ti->type == TRIPI_JSON_STRING && ti->v.str.s) {
+                    mask |= sdisj_type_bit_from_name(ti->v.str.s);
+                } else {
+                    return SDISJ_ALL;
+                }
+            }
+            return mask;
+        }
+        return SDISJ_ALL;
+    }
+
+    if (tripi_json_get(schema, "properties") || tripi_json_get(schema, "required") ||
+        tripi_json_get(schema, "additionalProperties")) {
+        return SDISJ_OBJECT;
+    }
+    if (tripi_json_get(schema, "items") || tripi_json_get(schema, "minItems") ||
+        tripi_json_get(schema, "maxItems")) {
+        return SDISJ_ARRAY;
+    }
+    if (tripi_json_get(schema, "minLength") || tripi_json_get(schema, "maxLength") ||
+        tripi_json_get(schema, "pattern")) {
+        return SDISJ_STRING;
+    }
+    if (tripi_json_get(schema, "minimum") || tripi_json_get(schema, "maximum")) {
+        return SDISJ_INT | SDISJ_FLOAT;
+    }
+    return SDISJ_ALL;
+}
+
+static bool sdisj_extract_num_bounds(const TriPiJson *s, bool is_int_only,
+                                     bool *has_min, double *min_v,
+                                     bool *has_max, double *max_v) {
+    *has_min = false; *has_max = false;
+    *min_v = 0.0; *max_v = 0.0;
+    const TriPiJson *jmin = tripi_json_get(s, "minimum");
+    const TriPiJson *jmax = tripi_json_get(s, "maximum");
+    if (jmin && jmin->type == TRIPI_JSON_NUMBER && isfinite(jmin->v.num)) {
+        *min_v = is_int_only ? ceil(jmin->v.num) : jmin->v.num;
+        *has_min = true;
+    }
+    if (jmax && jmax->type == TRIPI_JSON_NUMBER && isfinite(jmax->v.num)) {
+        *max_v = is_int_only ? floor(jmax->v.num) : jmax->v.num;
+        *has_max = true;
+    }
+    return *has_min || *has_max;
+}
+
+/* Sound (fail-closed) membership check: returns false ONLY if `val` is provably
+ * rejected by `schema`; returns true if `val` matches OR cannot be proven rejected. */
+static bool sdisj_val_may_match(SchemaCtx *sc, const TriPiJson *val,
+                                const TriPiJson *schema, int depth) {
+    if (!gb_charge(sc->gb, 1u)) return true;
+    if (!val || !schema || schema->type != TRIPI_JSON_OBJECT ||
+        depth > (int)sc->gb->limits.max_schema_depth) {
+        return true;
+    }
+    schema = sdisj_unwrap_ref(sc, schema);
+    if (!schema) return true;
+
+    uint32_t vbit  = sdisj_type_bit_of_val(val);
+    uint32_t smask = sdisj_type_mask(sc, schema, depth);
+    if ((vbit & smask) == 0u) return false;
+
+    const TriPiJson *jconst = tripi_json_get(schema, "const");
+    if (jconst) return sdisj_json_val_may_equal(val, jconst, 0);
+
+    const TriPiJson *jtype = tripi_json_get(schema, "type");
+    const TriPiJson *jenum = tripi_json_get(schema, "enum");
+    if (jenum && jenum->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0u; i < jenum->v.arr.len; i++) {
+            const TriPiJson *ev = jenum->v.arr.items[i];
+            if (!sdisj_val_matches_type_node(ev, jtype)) continue;
+            if (sdisj_json_val_may_equal(val, ev, 0)) return true;
+        }
+        return false;
+    }
+
+    const TriPiJson *jany = tripi_json_get(schema, "anyOf");
+    const TriPiJson *jone = tripi_json_get(schema, "oneOf");
+    const TriPiJson *jcomb = jany ? jany : jone;
+    if (jcomb && jcomb->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0u; i < jcomb->v.arr.len; i++) {
+            if (sdisj_val_may_match(sc, val, jcomb->v.arr.items[i], depth + 1)) return true;
+        }
+        return false;
+    }
+
+    if (val->type == TRIPI_JSON_STRING) {
+        size_t clen = sdisj_utf8_cp_len(val->v.str.s ? val->v.str.s : "", val->v.str.len);
+        uint32_t bound = 0u;
+        if (json_as_nonneg_u32(tripi_json_get(schema, "minLength"), &bound) && clen < bound) {
+            return false;
+        }
+        if (json_as_nonneg_u32(tripi_json_get(schema, "maxLength"), &bound) && clen > bound) {
+            return false;
+        }
+        return true;
+    }
+
+    if (val->type == TRIPI_JSON_NUMBER && isfinite(val->v.num)) {
+        bool has_min = false, has_max = false;
+        double mn = 0.0, mx = 0.0;
+        if (sdisj_extract_num_bounds(schema, (smask == SDISJ_INT), &has_min, &mn, &has_max, &mx)) {
+            if (has_min && val->v.num < mn) return false;
+            if (has_max && val->v.num > mx) return false;
+        }
+        return true;
+    }
+
+    if (val->type == TRIPI_JSON_ARRAY) {
+        uint32_t bound = 0u;
+        if (json_as_nonneg_u32(tripi_json_get(schema, "minItems"), &bound) &&
+            val->v.arr.len < bound) {
+            return false;
+        }
+        if (json_as_nonneg_u32(tripi_json_get(schema, "maxItems"), &bound) &&
+            val->v.arr.len > bound) {
+            return false;
+        }
+        const TriPiJson *jitems = tripi_json_get(schema, "items");
+        if (jitems && jitems->type == TRIPI_JSON_OBJECT) {
+            for (size_t i = 0u; i < val->v.arr.len; i++) {
+                if (!sdisj_val_may_match(sc, val->v.arr.items[i], jitems, depth + 1)) return false;
+            }
+        }
+        return true;
+    }
+
+    if (val->type == TRIPI_JSON_OBJECT) {
+        const TriPiJson *props = tripi_json_get(schema, "properties");
+        const TriPiJson *req   = tripi_json_get(schema, "required");
+        const TriPiJson *addp  = tripi_json_get(schema, "additionalProperties");
+        if (req && req->type == TRIPI_JSON_ARRAY) {
+            for (size_t i = 0u; i < req->v.arr.len; i++) {
+                const TriPiJson *rk = req->v.arr.items[i];
+                if (rk && rk->type == TRIPI_JSON_STRING && rk->v.str.s &&
+                    !tripi_json_get(val, rk->v.str.s)) {
+                    return false;
+                }
+            }
+        }
+        for (size_t i = 0u; i < val->v.obj.len; i++) {
+            const char *k = val->v.obj.keys[i];
+            if (!k) continue;
+            const TriPiJson *ps = (props && props->type == TRIPI_JSON_OBJECT)
+                                ? tripi_json_get(props, k) : NULL;
+            if (ps) {
+                if (!sdisj_val_may_match(sc, val->v.obj.vals[i], ps, depth + 1)) return false;
+            } else if (addp) {
+                if (addp->type == TRIPI_JSON_BOOL && !addp->v.b) return false;
+                if (addp->type == TRIPI_JSON_OBJECT &&
+                    !sdisj_val_may_match(sc, val->v.obj.vals[i], addp, depth + 1)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    return true;
+}
+
+static bool sdisj_obj_has_required(const TriPiJson *obj_schema, const char *key) {
+    const TriPiJson *req = tripi_json_get(obj_schema, "required");
+    if (!req || req->type != TRIPI_JSON_ARRAY) return false;
+    for (size_t i = 0u; i < req->v.arr.len; i++) {
+        const TriPiJson *rk = req->v.arr.items[i];
+        if (rk && rk->type == TRIPI_JSON_STRING && rk->v.str.s &&
+            strcmp(rk->v.str.s, key) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const TriPiJson *sdisj_obj_prop_schema(const TriPiJson *obj_schema, const char *key,
+                                              bool *out_forbidden) {
+    *out_forbidden = false;
+    const TriPiJson *props = tripi_json_get(obj_schema, "properties");
+    if (props && props->type == TRIPI_JSON_OBJECT) {
+        const TriPiJson *ps = tripi_json_get(props, key);
+        if (ps) return ps;
+    }
+    const TriPiJson *addp = tripi_json_get(obj_schema, "additionalProperties");
+    if (addp) {
+        if (addp->type == TRIPI_JSON_BOOL && !addp->v.b) {
+            *out_forbidden = true;
+            return NULL;
+        }
+        if (addp->type == TRIPI_JSON_OBJECT) {
+            return addp;
+        }
+    }
+    return NULL; /* unconstrained */
+}
+
+static bool sdisj_pair_disjoint(SchemaCtx *sc, const TriPiJson *a,
+                                const TriPiJson *b, int depth) {
+    if (!gb_charge(sc->gb, 1u)) return false;
+    if (!a || !b || a->type != TRIPI_JSON_OBJECT || b->type != TRIPI_JSON_OBJECT) return false;
+    if (depth > (int)sc->gb->limits.max_schema_depth) return false;
+
+    a = sdisj_unwrap_ref(sc, a);
+    b = sdisj_unwrap_ref(sc, b);
+    if (!a || !b) return false;
+
+    /* Decompose nested anyOf / oneOf soundly */
+    const TriPiJson *acomb = tripi_json_get(a, "anyOf");
+    if (!acomb) acomb = tripi_json_get(a, "oneOf");
+    if (acomb && acomb->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0u; i < acomb->v.arr.len; i++) {
+            if (!sdisj_pair_disjoint(sc, acomb->v.arr.items[i], b, depth + 1)) return false;
+        }
+        return true;
+    }
+    const TriPiJson *bcomb = tripi_json_get(b, "anyOf");
+    if (!bcomb) bcomb = tripi_json_get(b, "oneOf");
+    if (bcomb && bcomb->type == TRIPI_JSON_ARRAY) {
+        for (size_t i = 0u; i < bcomb->v.arr.len; i++) {
+            if (!sdisj_pair_disjoint(sc, a, bcomb->v.arr.items[i], depth + 1)) return false;
+        }
+        return true;
+    }
+
+    /* 1. Type-mask disjointness (integer & number share SDISJ_INT so NOT disjoint!) */
+    uint32_t ma = sdisj_type_mask(sc, a, depth);
+    uint32_t mb = sdisj_type_mask(sc, b, depth);
+    if ((ma & mb) == 0u) return true;
+
+    /* 2. Finite const / enum disjointness */
+    const TriPiJson *aconst = tripi_json_get(a, "const");
+    if (aconst) return !sdisj_val_may_match(sc, aconst, b, depth + 1);
+    const TriPiJson *bconst = tripi_json_get(b, "const");
+    if (bconst) return !sdisj_val_may_match(sc, bconst, a, depth + 1);
+
+    const TriPiJson *aenum = tripi_json_get(a, "enum");
+    if (aenum && aenum->type == TRIPI_JSON_ARRAY) {
+        const TriPiJson *atype = tripi_json_get(a, "type");
+        bool all_disj = true;
+        for (size_t i = 0u; i < aenum->v.arr.len; i++) {
+            if (!sdisj_val_matches_type_node(aenum->v.arr.items[i], atype)) continue;
+            if (sdisj_val_may_match(sc, aenum->v.arr.items[i], b, depth + 1)) {
+                all_disj = false;
+                break;
+            }
+        }
+        if (all_disj) return true;
+    }
+    const TriPiJson *benum = tripi_json_get(b, "enum");
+    if (benum && benum->type == TRIPI_JSON_ARRAY) {
+        const TriPiJson *btype = tripi_json_get(b, "type");
+        bool all_disj = true;
+        for (size_t i = 0u; i < benum->v.arr.len; i++) {
+            if (!sdisj_val_matches_type_node(benum->v.arr.items[i], btype)) continue;
+            if (sdisj_val_may_match(sc, benum->v.arr.items[i], a, depth + 1)) {
+                all_disj = false;
+                break;
+            }
+        }
+        if (all_disj) return true;
+    }
+
+    /* 3. Numeric interval disjointness */
+    if (((ma | mb) & ~(SDISJ_INT | SDISJ_FLOAT)) == 0u) {
+        bool ha_min = false, ha_max = false, hb_min = false, hb_max = false;
+        double a_min = 0.0, a_max = 0.0, b_min = 0.0, b_max = 0.0;
+        sdisj_extract_num_bounds(a, (ma == SDISJ_INT), &ha_min, &a_min, &ha_max, &a_max);
+        sdisj_extract_num_bounds(b, (mb == SDISJ_INT), &hb_min, &b_min, &hb_max, &b_max);
+        if ((ha_max && hb_min && a_max < b_min) || (hb_max && ha_min && b_max < a_min)) {
+            return true;
+        }
+    }
+
+    /* 4. String length interval disjointness */
+    if (ma == SDISJ_STRING && mb == SDISJ_STRING) {
+        uint32_t amin = 0u, amax = 0u, bmin = 0u, bmax = 0u;
+        (void)json_as_nonneg_u32(tripi_json_get(a, "minLength"), &amin);
+        bool ha_max = json_as_nonneg_u32(tripi_json_get(a, "maxLength"), &amax);
+        (void)json_as_nonneg_u32(tripi_json_get(b, "minLength"), &bmin);
+        bool hb_max = json_as_nonneg_u32(tripi_json_get(b, "maxLength"), &bmax);
+        if ((ha_max && amax < bmin) || (hb_max && bmax < amin)) return true;
+    }
+
+    /* 5. Array length or non-empty item schema disjointness */
+    if (ma == SDISJ_ARRAY && mb == SDISJ_ARRAY) {
+        uint32_t amin = 0u, amax = 0u, bmin = 0u, bmax = 0u;
+        (void)json_as_nonneg_u32(tripi_json_get(a, "minItems"), &amin);
+        bool ha_max = json_as_nonneg_u32(tripi_json_get(a, "maxItems"), &amax);
+        (void)json_as_nonneg_u32(tripi_json_get(b, "minItems"), &bmin);
+        bool hb_max = json_as_nonneg_u32(tripi_json_get(b, "maxItems"), &bmax);
+        if ((ha_max && amax < bmin) || (hb_max && bmax < amin)) return true;
+        if (amin >= 1u && bmin >= 1u) {
+            const TriPiJson *ia = tripi_json_get(a, "items");
+            const TriPiJson *ib = tripi_json_get(b, "items");
+            if (ia && ib && sdisj_pair_disjoint(sc, ia, ib, depth + 1)) return true;
+        }
+    }
+
+    /* 6. Object schema disjointness via required keys / discriminators / additionalProperties */
+    if (ma == SDISJ_OBJECT && mb == SDISJ_OBJECT) {
+        const TriPiJson *req_a = tripi_json_get(a, "required");
+        if (req_a && req_a->type == TRIPI_JSON_ARRAY) {
+            for (size_t i = 0u; i < req_a->v.arr.len; i++) {
+                const TriPiJson *rk = req_a->v.arr.items[i];
+                if (!rk || rk->type != TRIPI_JSON_STRING || !rk->v.str.s) continue;
+                const char *k = rk->v.str.s;
+                bool a_forb = false, b_forb = false;
+                const TriPiJson *va = sdisj_obj_prop_schema(a, k, &a_forb);
+                const TriPiJson *vb = sdisj_obj_prop_schema(b, k, &b_forb);
+                if (b_forb) return true;
+                if (va && vb && (sdisj_obj_has_required(b, k) ||
+                    !(tripi_json_get(b, "properties") &&
+                      tripi_json_get(b, "properties")->type == TRIPI_JSON_OBJECT &&
+                      tripi_json_get(tripi_json_get(b, "properties"), k)))) {
+                    if (sdisj_pair_disjoint(sc, va, vb, depth + 1)) return true;
+                }
+            }
+        }
+        const TriPiJson *req_b = tripi_json_get(b, "required");
+        if (req_b && req_b->type == TRIPI_JSON_ARRAY) {
+            for (size_t i = 0u; i < req_b->v.arr.len; i++) {
+                const TriPiJson *rk = req_b->v.arr.items[i];
+                if (!rk || rk->type != TRIPI_JSON_STRING || !rk->v.str.s) continue;
+                const char *k = rk->v.str.s;
+                bool a_forb = false, b_forb = false;
+                const TriPiJson *va = sdisj_obj_prop_schema(a, k, &a_forb);
+                const TriPiJson *vb = sdisj_obj_prop_schema(b, k, &b_forb);
+                if (a_forb) return true;
+                if (va && vb && (sdisj_obj_has_required(a, k) ||
+                    !(tripi_json_get(a, "properties") &&
+                      tripi_json_get(a, "properties")->type == TRIPI_JSON_OBJECT &&
+                      tripi_json_get(tripi_json_get(a, "properties"), k)))) {
+                    if (sdisj_pair_disjoint(sc, va, vb, depth + 1)) return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int depth) {
     GramBuilder *gb = sc->gb;
     if (!gb_charge(gb, 1u)) return UINT32_MAX;
@@ -3865,6 +4425,7 @@ static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int 
     /* $ref with strict cycle detection & diamond memoization */
     const TriPiJson *jref = tripi_json_get(schema, "$ref");
     if (jref) {
+        if (!schema_check_strict_siblings(gb, schema, "$ref", NULL)) return UINT32_MAX;
         if (jref->type != TRIPI_JSON_STRING || !jref->v.str.s) {
             gb_fail(gb, TRIPI_GRAMMAR_ERR_INVALID_SYNTAX, "'$ref' must be a string");
             return UINT32_MAX;
@@ -3916,6 +4477,7 @@ static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int 
     const TriPiJson *jconst = tripi_json_get(schema, "const");
     const TriPiJson *jtype  = tripi_json_get(schema, "type");
     if (jconst) {
+        if (!schema_check_strict_siblings(gb, schema, "const", "type")) return UINT32_MAX;
         if (jtype) {
             bool ok = false;
             if (jtype->type == TRIPI_JSON_STRING && jtype->v.str.s) {
@@ -3942,6 +4504,7 @@ static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int 
     /* enum */
     const TriPiJson *jenum = tripi_json_get(schema, "enum");
     if (jenum) {
+        if (!schema_check_strict_siblings(gb, schema, "enum", "type")) return UINT32_MAX;
         if (jenum->type != TRIPI_JSON_ARRAY) {
             gb_fail(gb, TRIPI_GRAMMAR_ERR_INVALID_SYNTAX, "'enum' must be an array");
             return UINT32_MAX;
@@ -4000,6 +4563,9 @@ static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int 
     }
     const TriPiJson *jcomb = jany ? jany : jone;
     if (jcomb) {
+        if (!schema_check_strict_siblings(gb, schema, jany ? "anyOf" : "oneOf", NULL)) {
+            return UINT32_MAX;
+        }
         if (jcomb->type != TRIPI_JSON_ARRAY) {
             gb_fail(gb, TRIPI_GRAMMAR_ERR_INVALID_SYNTAX, "'anyOf'/'oneOf' must be an array");
             return UINT32_MAX;
@@ -4014,6 +4580,21 @@ static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int 
             uint32_t br = compile_schema_node(sc, jcomb->v.arr.items[i], depth + 1);
             if (br == UINT32_MAX) return UINT32_MAX;
             if (!gb_add_single_elem_prod(gb, r, elem_rule(br))) return UINT32_MAX;
+        }
+        if (jone && gb->limits.strict && jcomb->v.arr.len >= 2u) {
+            for (size_t i = 0u; i < jcomb->v.arr.len; i++) {
+                for (size_t j = i + 1u; j < jcomb->v.arr.len; j++) {
+                    if (!sdisj_pair_disjoint(sc, jcomb->v.arr.items[i],
+                                             jcomb->v.arr.items[j], depth + 1)) {
+                        if (gb->status == TRIPI_GRAMMAR_OK) {
+                            gb_fail(gb, TRIPI_GRAMMAR_ERR_UNSUPPORTED,
+                                    "'oneOf' branches %zu and %zu are not provably disjoint in strict mode",
+                                    i, j);
+                        }
+                        return UINT32_MAX;
+                    }
+                }
+            }
         }
         return r;
     }
@@ -4078,16 +4659,18 @@ static uint32_t compile_schema_node(SchemaCtx *sc, const TriPiJson *schema, int 
  * 10. IR Analysis, Left-Recursion Elimination, Cycle Check & Flattening
  * ============================================================================ */
 
-static void compute_nullable(const GramBuilder *gb, uint8_t *nullable) {
+static bool compute_nullable(GramBuilder *gb, uint8_t *nullable) {
     memset(nullable, 0, gb->n_rules);
     bool changed = true;
     while (changed) {
         changed = false;
         for (uint32_t r = 0u; r < gb->n_rules; r++) {
+            if (!gb_charge(gb, 1u)) return false;
             if (nullable[r]) continue;
             const BuildRule *br = &gb->rules[r];
             for (uint32_t p = 0u; p < br->len; p++) {
                 const BuildProd *bp = &br->prods[p];
+                if (!gb_charge(gb, bp->len ? bp->len : 1u)) return false;
                 bool all_null = true;
                 for (uint32_t e = 0u; e < bp->len; e++) {
                     if (bp->elems[e].kind != GRAM_ELEM_RULE || !nullable[bp->elems[e].idx]) {
@@ -4103,6 +4686,7 @@ static void compute_nullable(const GramBuilder *gb, uint8_t *nullable) {
             }
         }
     }
+    return true;
 }
 
 /* Eliminate direct left recursion: A ::= A alpha_i | beta_j  =>
@@ -4173,65 +4757,182 @@ static bool eliminate_direct_left_recursion(GramBuilder *gb) {
     return true;
 }
 
-/* Fix compiler-generated GBNF loop rules (R ::= X R | ...) whose forward-referenced
- * body X turned out to be nullable (e.g. `root ::= a*; a ::= "x" | ""`). */
-static bool fix_nullable_loop_rules(GramBuilder *gb, const uint8_t *nullable) {
-    uint32_t orig_n = gb->n_rules;
-    for (uint32_t r = 0u; r < orig_n; r++) {
-        if (!gb->rules[r].is_loop_rule) continue;
-        uint32_t body = gb->rules[r].loop_body_rule;
-        if (body >= gb->n_rules || !nullable[body]) continue;
+/* Build memoized non-empty projection rule deriving exact L(rid) \ {eps}.
+ * For multi-element all-nullable productions R_0 ... R_{k-1}, emits the exact
+ * union over i of (R_i^+ R_{i+1} ... R_{k-1}) so no non-empty derivations are lost. */
+static uint32_t build_nonempty_rule(GramBuilder *gb, uint32_t rid,
+                                    const uint8_t *nullable, uint32_t orig_n,
+                                    uint32_t *ne_map, int depth) {
+    if (rid >= orig_n || !nullable[rid]) return rid;
+    if (ne_map[rid] != UINT32_MAX) return ne_map[rid];
+    if (depth > 64) {
+        gb_fail(gb, TRIPI_GRAMMAR_ERR_BUDGET_EXCEEDED,
+                "nullable loop elimination recursion depth exceeded");
+        return UINT32_MAX;
+    }
+    if (!gb_charge(gb, 1u)) return UINT32_MAX;
 
-        /* Create non-empty copy of `body` keeping only productions that have at least
-         * one non-nullable element (covers `a ::= "x" | ""` cleanly!). */
-        uint32_t ne = gb_new_rule(gb);
-        if (ne == UINT32_MAX) return false;
-        const BuildRule *bsrc = &gb->rules[body];
-        uint32_t n_added = 0u;
-        for (uint32_t p = 0u; p < bsrc->len; p++) {
-            const BuildProd *bp = &bsrc->prods[p];
-            bool all_null = true;
-            for (uint32_t e = 0u; e < bp->len; e++) {
-                if (bp->elems[e].kind != GRAM_ELEM_RULE ||
-                    (bp->elems[e].idx < orig_n && !nullable[bp->elems[e].idx])) {
-                    all_null = false;
-                    break;
-                }
+    uint32_t ne = gb_new_rule(gb);
+    if (ne == UINT32_MAX) return UINT32_MAX;
+    ne_map[rid] = ne;
+
+    /* For a compiler-generated loop rule X ::= body X | ..., L(X)\{eps} = L(body+) L(X) */
+    if (gb->rules[rid].is_loop_rule) {
+        uint32_t lbody = gb->rules[rid].loop_body_rule;
+        if (lbody < orig_n) {
+            uint32_t lbody_ne = build_nonempty_rule(gb, lbody, nullable, orig_n,
+                                                    ne_map, depth + 1);
+            if (lbody_ne == UINT32_MAX) return UINT32_MAX;
+            BuildProd bp = {0};
+            if (!bp_push_elem(gb, &bp, elem_rule(lbody_ne)) ||
+                !bp_push_elem(gb, &bp, elem_rule(rid)) ||
+                !gb_add_prod_move(gb, ne, &bp)) {
+                free(bp.elems);
+                return UINT32_MAX;
             }
-            if (!all_null) {
-                BuildProd cp = {0};
-                bool ok = true;
-                for (uint32_t e = 0u; e < bp->len && ok; e++) {
-                    ok = bp_push_elem(gb, &cp, bp->elems[e]);
-                }
-                if (!ok || !gb_add_prod_move(gb, ne, &cp)) {
-                    free(cp.elems);
-                    return false;
-                }
-                n_added++;
+        }
+        return ne;
+    }
+
+    uint32_t n_prods = gb->rules[rid].len;
+    for (uint32_t p = 0u; p < n_prods; p++) {
+        uint32_t plen = gb->rules[rid].prods[p].len;
+        if (plen == 0u) continue; /* drop pure epsilon production */
+
+        GramElem stack_elems[32];
+        GramElem *elems = stack_elems;
+        if (plen > 32u) {
+            elems = (GramElem *)malloc((size_t)plen * sizeof(GramElem));
+            if (!elems) {
+                gb_fail(gb, TRIPI_GRAMMAR_ERR_OOM, "OOM copying nullable production elements");
+                return UINT32_MAX;
+            }
+        }
+        memcpy(elems, gb->rules[rid].prods[p].elems, (size_t)plen * sizeof(GramElem));
+
+        bool all_null = true;
+        for (uint32_t e = 0u; e < plen; e++) {
+            if (elems[e].kind != GRAM_ELEM_RULE ||
+                elems[e].idx >= orig_n || !nullable[elems[e].idx]) {
+                all_null = false;
+                break;
             }
         }
 
-        /* Replace loop rule r's productions */
+        if (!all_null) {
+            BuildProd cp = {0};
+            bool ok = true;
+            for (uint32_t e = 0u; e < plen && ok; e++) {
+                ok = bp_push_elem(gb, &cp, elems[e]);
+            }
+            if (!ok || !gb_add_prod_move(gb, ne, &cp)) {
+                free(cp.elems);
+                if (elems != stack_elems) free(elems);
+                return UINT32_MAX;
+            }
+        } else {
+            for (uint32_t i = 0u; i < plen; i++) {
+                uint32_t sub_ne = build_nonempty_rule(gb, elems[i].idx, nullable,
+                                                      orig_n, ne_map, depth + 1);
+                if (sub_ne == UINT32_MAX) {
+                    if (elems != stack_elems) free(elems);
+                    return UINT32_MAX;
+                }
+                if (i + 1u == plen && sub_ne == ne) continue; /* skip trivial self-loop */
+                BuildProd cp = {0};
+                bool ok = bp_push_elem(gb, &cp, elem_rule(sub_ne));
+                for (uint32_t j = i + 1u; j < plen && ok; j++) {
+                    ok = bp_push_elem(gb, &cp, elems[j]);
+                }
+                if (!ok || !gb_add_prod_move(gb, ne, &cp)) {
+                    free(cp.elems);
+                    if (elems != stack_elems) free(elems);
+                    return UINT32_MAX;
+                }
+            }
+        }
+
+        if (elems != stack_elems) free(elems);
+    }
+    return ne;
+}
+
+/* Fix compiler-generated GBNF loop rules (R ::= X R | ...) whose forward-referenced
+ * body X turned out to be nullable (e.g. `root ::= a*; a ::= b c; b ::= "x" | ""; c ::= "y" | ""`). */
+static bool fix_nullable_loop_rules(GramBuilder *gb, const uint8_t *nullable) {
+    uint32_t orig_n = gb->n_rules;
+    if (orig_n == 0u) return true;
+
+    bool any_nullable_loop = false;
+    for (uint32_t r = 0u; r < orig_n; r++) {
+        if (!gb->rules[r].is_loop_rule) continue;
+        uint32_t body = gb->rules[r].loop_body_rule;
+        if (body < orig_n && nullable[body]) {
+            any_nullable_loop = true;
+            break;
+        }
+    }
+    if (!any_nullable_loop) return true;
+
+    uint32_t *ne_map  = (uint32_t *)malloc((size_t)orig_n * sizeof(uint32_t));
+    uint32_t *loop_ne = (uint32_t *)malloc((size_t)orig_n * sizeof(uint32_t));
+    if (!ne_map || !loop_ne) {
+        free(ne_map);
+        free(loop_ne);
+        gb_fail(gb, TRIPI_GRAMMAR_ERR_OOM, "OOM allocating nullable loop tables");
+        return false;
+    }
+    for (uint32_t i = 0u; i < orig_n; i++) {
+        ne_map[i]  = UINT32_MAX;
+        loop_ne[i] = UINT32_MAX;
+    }
+
+    /* Phase 1: build non-empty projections before mutating any original loop rule */
+    for (uint32_t r = 0u; r < orig_n; r++) {
+        if (!gb->rules[r].is_loop_rule) continue;
+        uint32_t body = gb->rules[r].loop_body_rule;
+        if (body >= orig_n || !nullable[body]) continue;
+        uint32_t ne = build_nonempty_rule(gb, body, nullable, orig_n, ne_map, 0);
+        if (ne == UINT32_MAX) {
+            free(ne_map);
+            free(loop_ne);
+            return false;
+        }
+        loop_ne[r] = ne;
+    }
+
+    /* Phase 2: replace each nullable-body loop rule with `r ::= ne r | ""` */
+    bool ok = true;
+    for (uint32_t r = 0u; r < orig_n && ok; r++) {
+        uint32_t ne = loop_ne[r];
+        if (ne == UINT32_MAX) continue;
+
         BuildRule *lr = &gb->rules[r];
         for (uint32_t p = 0u; p < lr->len; p++) free(lr->prods[p].elems);
         free(lr->prods);
         lr->prods = NULL;
         lr->len = lr->cap = 0u;
 
-        if (n_added > 0u) {
+        if (gb->rules[ne].len > 0u) {
             BuildProd bp = {0};
             if (!bp_push_elem(gb, &bp, elem_rule(ne)) ||
                 !bp_push_elem(gb, &bp, elem_rule(r)) ||
                 !gb_add_prod_move(gb, r, &bp)) {
                 free(bp.elems);
-                return false;
+                ok = false;
+                break;
             }
         }
         /* Since original body could match empty, both X* and X+ can match empty */
-        if (!gb_add_empty_prod(gb, r)) return false;
+        if (!gb_add_empty_prod(gb, r)) {
+            ok = false;
+            break;
+        }
     }
-    return true;
+
+    free(ne_map);
+    free(loop_ne);
+    return ok;
 }
 
 static bool prune_unproductive(GramBuilder *gb, uint32_t root_rule) {
@@ -4244,10 +4945,18 @@ static bool prune_unproductive(GramBuilder *gb, uint32_t root_rule) {
     while (changed) {
         changed = false;
         for (uint32_t r = 0u; r < gb->n_rules; r++) {
+            if (!gb_charge(gb, 1u)) {
+                free(prod);
+                return false;
+            }
             if (prod[r]) continue;
             const BuildRule *br = &gb->rules[r];
             for (uint32_t p = 0u; p < br->len; p++) {
                 const BuildProd *bp = &br->prods[p];
+                if (!gb_charge(gb, bp->len ? bp->len : 1u)) {
+                    free(prod);
+                    return false;
+                }
                 bool ok = true;
                 for (uint32_t e = 0u; e < bp->len; e++) {
                     if (bp->elems[e].kind == GRAM_ELEM_RULE && !prod[bp->elems[e].idx]) {
@@ -4273,6 +4982,10 @@ static bool prune_unproductive(GramBuilder *gb, uint32_t root_rule) {
 
     /* Drop unproductive productions */
     for (uint32_t r = 0u; r < gb->n_rules; r++) {
+        if (!gb_charge(gb, 1u)) {
+            free(prod);
+            return false;
+        }
         BuildRule *br = &gb->rules[r];
         uint32_t w = 0u;
         for (uint32_t p = 0u; p < br->len; p++) {
@@ -4322,6 +5035,7 @@ static bool check_no_nullable_prefix_cycles(GramBuilder *gb, const uint8_t *null
         sp++;
 
         while (sp > 0u && ok) {
+            if (!gb_charge(gb, 1u)) { ok = false; break; }
             DfsFrame *top = &stack[sp - 1u];
             const BuildRule *br = &gb->rules[top->r];
             bool pushed = false;
@@ -4387,7 +5101,10 @@ static TriPiGrammar *gb_finalize(GramBuilder *gb, TriPiConstraintKind kind, uint
         gb_fail(gb, TRIPI_GRAMMAR_ERR_OOM, "OOM in nullable analysis");
         return NULL;
     }
-    compute_nullable(gb, nullable);
+    if (!compute_nullable(gb, nullable)) {
+        free(nullable);
+        return NULL;
+    }
     bool loop_ok = fix_nullable_loop_rules(gb, nullable);
     free(nullable);
     if (!loop_ok) return NULL;
@@ -4399,7 +5116,10 @@ static TriPiGrammar *gb_finalize(GramBuilder *gb, TriPiConstraintKind kind, uint
         gb_fail(gb, TRIPI_GRAMMAR_ERR_OOM, "OOM in post-prune nullable analysis");
         return NULL;
     }
-    compute_nullable(gb, nullable);
+    if (!compute_nullable(gb, nullable)) {
+        free(nullable);
+        return NULL;
+    }
     bool dag_ok = check_no_nullable_prefix_cycles(gb, nullable);
     free(nullable);
     if (!dag_ok) return NULL;
@@ -4714,9 +5434,12 @@ TriPiGrammar *tripi_grammar_compile(
  * 12. Stop-String Validation Against Compiled Grammar
  * ============================================================================ */
 
-static bool grammar_productive_without_bytes(const TriPiGrammar *g, const ByteSet *forbid) {
+static TriPiGrammarStatus grammar_productive_without_bytes(const TriPiGrammar *g,
+                                                           const ByteSet *forbid,
+                                                           bool *out_productive) {
+    *out_productive = false;
     uint8_t *prod = (uint8_t *)calloc(g->n_rules ? g->n_rules : 1u, 1u);
-    if (!prod) return true; /* fail-open on OOM? caller checks separately */
+    if (!prod) return TRIPI_GRAMMAR_ERR_OOM;
     bool changed = true;
     while (changed) {
         changed = false;
@@ -4752,9 +5475,9 @@ static bool grammar_productive_without_bytes(const TriPiGrammar *g, const ByteSe
             }
         }
     }
-    bool res = prod[g->root_rule] != 0u;
+    *out_productive = (prod[g->root_rule] != 0u);
     free(prod);
-    return res;
+    return TRIPI_GRAMMAR_OK;
 }
 
 static bool buf_contains_any_stop(const char *s, size_t slen,
@@ -4780,7 +5503,7 @@ typedef struct {
     bool     truncated; /* true if shortest derivation exceeded STOP_WIT_MAX_LEN */
 } RuleWitness;
 
-static bool wit_add(RuleWitness *rw, const char *s, size_t len) {
+static bool wit_add(RuleWitness *rw, const char *s, size_t len, bool *out_oom) {
     for (uint32_t i = 0u; i < rw->count; i++) {
         if (rw->lens[i] == len && (len == 0u || memcmp(rw->strs[i], s, len) == 0)) {
             return false;
@@ -4788,7 +5511,10 @@ static bool wit_add(RuleWitness *rw, const char *s, size_t len) {
     }
     if (rw->count >= STOP_WIT_MAX_PER_RULE) return false;
     char *cp = (char *)malloc(len + 1u);
-    if (!cp) return false;
+    if (!cp) {
+        if (out_oom) *out_oom = true;
+        return false;
+    }
     if (len > 0u) memcpy(cp, s, len);
     cp[len] = '\0';
     rw->strs[rw->count] = cp;
@@ -4842,10 +5568,18 @@ TriPiGrammarStatus tripi_grammar_validate_stops(
     }
 
     /* Exact single-byte stop exclusion check */
-    if (has_single && !grammar_productive_without_bytes(g, &forbid_single)) {
-        set_err(err_buf, err_cap,
-                "stop string(s) forbid a required byte of the grammar (no valid output possible)");
-        return TRIPI_GRAMMAR_ERR_INVALID_STOP;
+    if (has_single) {
+        bool productive = false;
+        TriPiGrammarStatus prc = grammar_productive_without_bytes(g, &forbid_single, &productive);
+        if (prc != TRIPI_GRAMMAR_OK) {
+            set_err(err_buf, err_cap, "OOM validating stop strings against grammar");
+            return prc;
+        }
+        if (!productive) {
+            set_err(err_buf, err_cap,
+                    "stop string(s) forbid a required byte of the grammar (no valid output possible)");
+            return TRIPI_GRAMMAR_ERR_INVALID_STOP;
+        }
     }
 
     if (!has_multi) return TRIPI_GRAMMAR_OK;
@@ -4855,23 +5589,24 @@ TriPiGrammarStatus tripi_grammar_validate_stops(
     if (!wits) return TRIPI_GRAMMAR_ERR_OOM;
 
     bool changed = true;
+    bool wit_oom = false;
     uint32_t iters = 0u;
     const uint32_t max_iters = (g->n_rules < 64u) ? 64u : (g->n_rules + 16u);
-    while (changed && iters < max_iters) {
+    while (changed && !wit_oom && iters < max_iters) {
         changed = false;
         iters++;
-        for (uint32_t r = 0u; r < g->n_rules; r++) {
+        for (uint32_t r = 0u; r < g->n_rules && !wit_oom; r++) {
             if (wits[r].count >= STOP_WIT_MAX_PER_RULE) continue;
             GramRule gr = g->rules[r];
-            for (uint32_t pi = 0u; pi < gr.n_prods && wits[r].count < STOP_WIT_MAX_PER_RULE; pi++) {
+            for (uint32_t pi = 0u; pi < gr.n_prods && wits[r].count < STOP_WIT_MAX_PER_RULE && !wit_oom; pi++) {
                 GramProd gp = g->prods[gr.prod_off + pi];
                 if (gp.n_elems == 0u) {
-                    if (wit_add(&wits[r], "", 0u)) changed = true;
+                    if (wit_add(&wits[r], "", 0u, &wit_oom)) changed = true;
                     continue;
                 }
                 /* Try up to STOP_WIT_MAX_PER_RULE variant combinations along this production */
                 for (uint32_t variant = 0u;
-                     variant < STOP_WIT_MAX_PER_RULE && wits[r].count < STOP_WIT_MAX_PER_RULE;
+                     variant < STOP_WIT_MAX_PER_RULE && wits[r].count < STOP_WIT_MAX_PER_RULE && !wit_oom;
                      variant++) {
                     char buf[STOP_WIT_MAX_LEN + 1u];
                     size_t blen = 0u;
@@ -4929,19 +5664,23 @@ TriPiGrammarStatus tripi_grammar_validate_stops(
                     if (!possible) continue;
                     buf[blen] = '\0';
                     if (!buf_contains_any_stop(buf, blen, stops, stop_lens, n_stops)) {
-                        if (wit_add(&wits[r], buf, blen)) changed = true;
+                        if (wit_add(&wits[r], buf, blen, &wit_oom)) changed = true;
                     }
                 }
             }
         }
     }
 
-    bool ok = (wits[g->root_rule].count > 0u) || wits[g->root_rule].truncated;
+    bool ok = !wit_oom && ((wits[g->root_rule].count > 0u) || wits[g->root_rule].truncated);
     for (uint32_t r = 0u; r < g->n_rules; r++) {
         for (uint32_t i = 0u; i < wits[r].count; i++) free(wits[r].strs[i]);
     }
     free(wits);
 
+    if (wit_oom) {
+        set_err(err_buf, err_cap, "OOM validating multi-byte stop strings against grammar");
+        return TRIPI_GRAMMAR_ERR_OOM;
+    }
     if (!ok) {
         set_err(err_buf, err_cap,
                 "stop string combination precludes all valid accepting derivations of grammar");
@@ -4964,7 +5703,7 @@ struct TriPiGrammarVocab {
     uint64_t vocab_id;
     uint8_t *pool;
     size_t   pool_len;
-    uint32_t *tok_off;
+    size_t   *tok_off;
     uint32_t *tok_len;
     uint8_t  *tok_flags;
 
@@ -4980,8 +5719,8 @@ struct TriPiGrammarVocab {
 };
 
 typedef struct {
-    const uint8_t *pool;
-    const uint32_t *off;
+    const uint8_t  *pool;
+    const size_t   *off;
     const uint32_t *len;
 } VocabSortCtx;
 
@@ -5055,7 +5794,7 @@ TriPiGrammarVocab *tripi_grammar_vocab_create_fn(
     v->vocab_size = vocab_size;
     v->vocab_id   = vocab_id;
 
-    v->tok_off   = (uint32_t *)calloc((size_t)vocab_size, sizeof(uint32_t));
+    v->tok_off   = (size_t *)calloc((size_t)vocab_size, sizeof(size_t));
     v->tok_len   = (uint32_t *)calloc((size_t)vocab_size, sizeof(uint32_t));
     v->tok_flags = (uint8_t *)calloc((size_t)vocab_size, 1u);
     if (!v->tok_off || !v->tok_len || !v->tok_flags) {
@@ -5090,6 +5829,10 @@ TriPiGrammarVocab *tripi_grammar_vocab_create_fn(
         v->tok_flags[id] = fl;
         v->tok_len[id]   = ti.len;
         if (ti.len > 0u) {
+            if ((size_t)ti.len > SIZE_MAX - v->pool_len) {
+                tripi_grammar_vocab_destroy(v);
+                return NULL;
+            }
             if (v->pool_len + (size_t)ti.len > pool_cap) {
                 size_t ncap = pool_cap;
                 while (v->pool_len + (size_t)ti.len > ncap) {
@@ -5107,7 +5850,7 @@ TriPiGrammarVocab *tripi_grammar_vocab_create_fn(
                 v->pool  = np;
                 pool_cap = ncap;
             }
-            v->tok_off[id] = (uint32_t)v->pool_len;
+            v->tok_off[id] = v->pool_len;
             memcpy(v->pool + v->pool_len, ti.bytes, ti.len);
             v->pool_len += ti.len;
         }
@@ -5208,16 +5951,8 @@ bool tripi_grammar_vocab_token(const TriPiGrammarVocab *v,
  * 14. Runtime Bounded Pushdown StackSet, Mask Cache & TriPiGrammarState
  * ============================================================================ */
 
-static inline uint64_t fnv1a_u32_slice(const uint32_t *a, uint32_t n) {
-    uint64_t h = 14695981039346656037ULL;
-    for (uint32_t i = 0u; i < n; i++) {
-        uint32_t v = a[i];
-        h ^= (uint64_t)(v & 0xFFu);        h *= 1099511628211ULL;
-        h ^= (uint64_t)((v >> 8) & 0xFFu); h *= 1099511628211ULL;
-        h ^= (uint64_t)((v >> 16) & 0xFFu);h *= 1099511628211ULL;
-        h ^= (uint64_t)((v >> 24) & 0xFFu);h *= 1099511628211ULL;
-    }
-    return h;
+static inline uint64_t siphash_u32_slice(const uint32_t *a, uint32_t n, uint64_t k0, uint64_t k1) {
+    return tripi_siphash24(a, (size_t)n * sizeof(uint32_t), k0, k1);
 }
 
 typedef struct {
@@ -5407,18 +6142,12 @@ static bool ss_canonicalize(StackSet *ss, StackSet *tmp) {
         *tmp = sw;
     }
 
-    uint64_t h = 14695981039346656037ULL;
-    h ^= (uint64_t)(ss->can_accept ? 1u : 0u);
-    h *= 1099511628211ULL;
-    h ^= (uint64_t)ss->n_stacks;
-    h *= 1099511628211ULL;
-    for (uint32_t i = 0u; i < ss->n_stacks; i++) {
-        h ^= (uint64_t)ss->stack_len[i];
-        h *= 1099511628211ULL;
-    }
-    h ^= fnv1a_u32_slice(ss->frames, ss->frames_len);
-    h *= 1099511628211ULL;
-    ss->hash = h;
+    uint64_t hdr_words[4];
+    hdr_words[0] = (uint64_t)(ss->can_accept ? 1u : 0u);
+    hdr_words[1] = (uint64_t)ss->n_stacks;
+    hdr_words[2] = tripi_siphash24_proc(ss->stack_len, (size_t)ss->n_stacks * sizeof(uint16_t));
+    hdr_words[3] = tripi_siphash24_proc(ss->frames, (size_t)ss->frames_len * sizeof(uint32_t));
+    ss->hash = tripi_siphash24_proc(hdr_words, sizeof(hdr_words));
     return true;
 }
 
@@ -5426,15 +6155,25 @@ static bool ss_canonicalize(StackSet *ss, StackSet *tmp) {
 typedef struct {
     uint32_t *slots; /* 1-based stack index in backing StackSet, 0 = empty */
     uint32_t  cap;   /* power of 2 */
+    uint64_t  k0;    /* per-table CSPRNG SipHash-2-4 key */
+    uint64_t  k1;
+    bool      keyed;
 } StackHashSet;
 
 static void shs_free(StackHashSet *hs) {
     free(hs->slots);
     hs->slots = NULL;
     hs->cap   = 0u;
+    hs->k0    = 0ULL;
+    hs->k1    = 0ULL;
+    hs->keyed = false;
 }
 
 static bool shs_reset(StackHashSet *hs, uint32_t min_cap) {
+    if (!hs->keyed) {
+        tripi_siphash24_random_key(&hs->k0, &hs->k1);
+        hs->keyed = true;
+    }
     uint32_t cap = 64u;
     while (cap < min_cap) cap <<= 1;
     if (cap > hs->cap) {
@@ -5451,13 +6190,18 @@ static bool shs_reset(StackHashSet *hs, uint32_t min_cap) {
 
 /* Returns 1 if inserted (new), 0 if duplicate, -1 on OOM. */
 static int shs_insert(StackHashSet *hs, StackSet *ss, const uint32_t *frames, uint16_t len) {
+    if (!hs->keyed) {
+        tripi_siphash24_random_key(&hs->k0, &hs->k1);
+        hs->keyed = true;
+    }
     if ((ss->n_stacks + 1u) * 2u >= hs->cap) {
         uint32_t ncap = hs->cap ? hs->cap * 2u : 64u;
         uint32_t *ns = (uint32_t *)calloc(ncap, sizeof(uint32_t));
         if (!ns) return -1;
         uint32_t mask = ncap - 1u;
         for (uint32_t i = 0u; i < ss->n_stacks; i++) {
-            uint64_t h = fnv1a_u32_slice(ss->frames + ss->stack_off[i], ss->stack_len[i]);
+            uint64_t h = siphash_u32_slice(ss->frames + ss->stack_off[i], ss->stack_len[i],
+                                           hs->k0, hs->k1);
             uint32_t sl = (uint32_t)h & mask;
             while (ns[sl] != 0u) sl = (sl + 1u) & mask;
             ns[sl] = i + 1u;
@@ -5467,7 +6211,7 @@ static int shs_insert(StackHashSet *hs, StackSet *ss, const uint32_t *frames, ui
         hs->cap   = ncap;
     }
     uint32_t mask = hs->cap - 1u;
-    uint32_t sl = (uint32_t)fnv1a_u32_slice(frames, len) & mask;
+    uint32_t sl = (uint32_t)siphash_u32_slice(frames, len, hs->k0, hs->k1) & mask;
     while (hs->slots[sl] != 0u) {
         uint32_t idx = hs->slots[sl] - 1u;
         if (ss->stack_len[idx] == len &&
@@ -5493,6 +6237,8 @@ typedef struct {
     StackSet     prefix_st[GRAMMAR_PREFIX_CACHE_DEPTH + 1];
     StackSet     roll_a;
     StackSet     roll_b;
+    uint64_t    *mask_tmp;
+    size_t       mask_tmp_words;
 } GramScratch;
 
 static void scratch_free(GramScratch *sc) {
@@ -5503,6 +6249,9 @@ static void scratch_free(GramScratch *sc) {
     for (int i = 0; i <= GRAMMAR_PREFIX_CACHE_DEPTH; i++) ss_free(&sc->prefix_st[i]);
     ss_free(&sc->roll_a);
     ss_free(&sc->roll_b);
+    free(sc->mask_tmp);
+    sc->mask_tmp = NULL;
+    sc->mask_tmp_words = 0u;
 }
 
 /* Expand all stacks currently in `sc->work` (seeded by caller) into canonical `out`.
@@ -5944,7 +6693,12 @@ static TriPiGrammarStatus compute_mask_uncached(TriPiGrammarState *st,
 
             /* Advance b0 ONCE for the entire bucket */
             TriPiGrammarStatus rc = step_stack_set_byte(g, sc, &st->cur, b0, &sc->prefix_st[1]);
-            if (rc != TRIPI_GRAMMAR_OK || !ss_is_alive(&sc->prefix_st[1])) {
+            if (rc != TRIPI_GRAMMAR_OK) {
+                memset(out_bits, 0, n_words * sizeof(uint64_t));
+                *out_n_allowed = 0;
+                return rc;
+            }
+            if (!ss_is_alive(&sc->prefix_st[1])) {
                 continue;
             }
 
@@ -5986,7 +6740,12 @@ static TriPiGrammarStatus compute_mask_uncached(TriPiGrammarState *st,
                     while (d < tlen && d < (uint32_t)GRAMMAR_PREFIX_CACHE_DEPTH) {
                         rc = step_stack_set_byte(g, sc, &sc->prefix_st[d],
                                                  tbytes[d], &sc->prefix_st[d + 1u]);
-                        if (rc != TRIPI_GRAMMAR_OK || !ss_is_alive(&sc->prefix_st[d + 1u])) {
+                        if (rc != TRIPI_GRAMMAR_OK) {
+                            memset(out_bits, 0, n_words * sizeof(uint64_t));
+                            *out_n_allowed = 0;
+                            return rc;
+                        }
+                        if (!ss_is_alive(&sc->prefix_st[d + 1u])) {
                             alive = false;
                             memcpy(dead_bytes, tbytes, d + 1u);
                             dead_len = d + 1u;
@@ -6003,7 +6762,12 @@ static TriPiGrammarStatus compute_mask_uncached(TriPiGrammarState *st,
                         StackSet *alt_ss = &sc->roll_b;
                         while (d < tlen) {
                             rc = step_stack_set_byte(g, sc, src_ss, tbytes[d], dst_ss);
-                            if (rc != TRIPI_GRAMMAR_OK || !ss_is_alive(dst_ss)) {
+                            if (rc != TRIPI_GRAMMAR_OK) {
+                                memset(out_bits, 0, n_words * sizeof(uint64_t));
+                                *out_n_allowed = 0;
+                                return rc;
+                            }
+                            if (!ss_is_alive(dst_ss)) {
                                 alive = false;
                                 break;
                             }
@@ -6028,7 +6792,7 @@ static TriPiGrammarStatus compute_mask_uncached(TriPiGrammarState *st,
     return (n_allowed > 0) ? TRIPI_GRAMMAR_OK : TRIPI_GRAMMAR_ERR_IMPOSSIBLE;
 }
 
-/* Lookup or populate mask cache inside `st`; returns pointer to cached bitset (or NULL on OOM). */
+/* Lookup or populate mask cache inside `st`; returns pointer to cached bitset (or NULL on error). */
 static const uint64_t *state_get_or_cache_mask(TriPiGrammarState *st,
                                                const TriPiGrammarVocab *vocab,
                                                int32_t *out_n_allowed,
@@ -6056,8 +6820,30 @@ static const uint64_t *state_get_or_cache_mask(TriPiGrammarState *st,
         }
     }
 
-    /* 2. Miss: select free slot or LRU victim */
+    /* 2. Miss: compute into scratch buffer FIRST so OOM/STATE_LIMIT/DEPTH_EXCEEDED
+     *    errors NEVER evict valid entries or poison the mask cache! */
     st->stats.mask_cache_misses++;
+    if (st->scratch.mask_tmp_words < n_words) {
+        uint64_t *ntmp = (uint64_t *)realloc(st->scratch.mask_tmp, n_words * sizeof(uint64_t));
+        if (!ntmp) {
+            *out_n_allowed = 0;
+            *out_rc = TRIPI_GRAMMAR_ERR_OOM;
+            return NULL;
+        }
+        st->scratch.mask_tmp       = ntmp;
+        st->scratch.mask_tmp_words = n_words;
+    }
+
+    int32_t n_allowed = 0;
+    TriPiGrammarStatus rc = compute_mask_uncached(st, vocab, st->scratch.mask_tmp,
+                                                  n_words, &n_allowed);
+    if (rc != TRIPI_GRAMMAR_OK && rc != TRIPI_GRAMMAR_ERR_IMPOSSIBLE) {
+        *out_n_allowed = 0;
+        *out_rc        = rc;
+        return NULL;
+    }
+
+    /* 3. Select free slot or LRU victim and commit clean result into cache */
     uint32_t victim = 0u;
     bool found_free = false;
     uint64_t oldest = UINT64_MAX;
@@ -6072,18 +6858,13 @@ static const uint64_t *state_get_or_cache_mask(TriPiGrammarState *st,
             victim = i;
         }
     }
-    if (!found_free) {
-        st->stats.mask_cache_evictions++;
-    } else {
-        st->cache_used++;
-    }
 
     MaskCacheEntry *e = &st->cache[victim];
     /* Resize mask_bits if needed */
     if (e->mask_words < n_words) {
         uint64_t *nb = (uint64_t *)realloc(e->mask_bits, n_words * sizeof(uint64_t));
         if (!nb) {
-            if (found_free) st->cache_used--;
+            *out_n_allowed = 0;
             *out_rc = TRIPI_GRAMMAR_ERR_OOM;
             return NULL;
         }
@@ -6096,7 +6877,7 @@ static const uint64_t *state_get_or_cache_mask(TriPiGrammarState *st,
     if (st->cur.n_stacks > 0u) {
         nsl = (uint16_t *)malloc((size_t)st->cur.n_stacks * sizeof(uint16_t));
         if (!nsl) {
-            if (found_free) st->cache_used--;
+            *out_n_allowed = 0;
             *out_rc = TRIPI_GRAMMAR_ERR_OOM;
             return NULL;
         }
@@ -6106,16 +6887,20 @@ static const uint64_t *state_get_or_cache_mask(TriPiGrammarState *st,
         nfr = (uint32_t *)malloc((size_t)st->cur.frames_len * sizeof(uint32_t));
         if (!nfr) {
             free(nsl);
-            if (found_free) st->cache_used--;
+            *out_n_allowed = 0;
             *out_rc = TRIPI_GRAMMAR_ERR_OOM;
             return NULL;
         }
         memcpy(nfr, st->cur.frames, (size_t)st->cur.frames_len * sizeof(uint32_t));
     }
 
-    int32_t n_allowed = 0;
-    TriPiGrammarStatus rc = compute_mask_uncached(st, vocab, e->mask_bits, n_words, &n_allowed);
+    if (!found_free) {
+        st->stats.mask_cache_evictions++;
+    } else {
+        st->cache_used++;
+    }
 
+    memcpy(e->mask_bits, st->scratch.mask_tmp, n_words * sizeof(uint64_t));
     free(e->stack_len);
     free(e->frames);
     e->valid      = true;

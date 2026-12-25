@@ -5,6 +5,7 @@
 
 #include "tripi_hash.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -241,7 +242,11 @@ static int sha256_fd_full_update(TriPiSha256 *ctx, int fd) {
     off_t off = 0;
     for (;;) {
         ssize_t got = pread(fd, buf, 1u << 20, off);
-        if (got < 0) { free(buf); return -1; }
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return -1;
+        }
         if (got == 0) break;
         tripi_sha256_update(ctx, buf, (size_t)got);
         off += got;
@@ -252,8 +257,16 @@ static int sha256_fd_full_update(TriPiSha256 *ctx, int fd) {
 
 int tripi_sha256_file_full(const char *path, char out_hex[TRIPI_SHA256_HEX]) {
     if (!path || !out_hex) return -1;
-    int fd = open(path, O_RDONLY);
+    int fd = -1;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return -1;
+    }
     TriPiSha256 ctx;
     tripi_sha256_init(&ctx);
     int rc = sha256_fd_full_update(&ctx, fd);
@@ -275,7 +288,12 @@ static int sha256_fd_fast_update(TriPiSha256 *ctx, int fd, uint64_t file_size) {
         while ((uint64_t)off < file_size) {
             size_t want = ((file_size - (uint64_t)off) < WIN) ? (size_t)(file_size - (uint64_t)off) : WIN;
             ssize_t got = pread(fd, buf, want, off);
-            if (got <= 0) { free(buf); return -1; }
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                free(buf);
+                return -1;
+            }
+            if (got == 0) { free(buf); return -1; }
             tripi_sha256_update(ctx, buf, (size_t)got);
             off += got;
         }
@@ -285,7 +303,12 @@ static int sha256_fd_fast_update(TriPiSha256 *ctx, int fd, uint64_t file_size) {
             size_t done = 0;
             while (done < WIN) {
                 ssize_t got = pread(fd, buf + done, WIN - done, (off_t)(offs[k] + done));
-                if (got <= 0) { free(buf); return -1; }
+                if (got < 0) {
+                    if (errno == EINTR) continue;
+                    free(buf);
+                    return -1;
+                }
+                if (got == 0) { free(buf); return -1; }
                 done += (size_t)got;
             }
             tripi_sha256_update(ctx, buf, WIN);
@@ -308,10 +331,13 @@ int tripi_sha256_fd_fast(int fd, uint64_t file_size, char out_hex[TRIPI_SHA256_H
 
 int tripi_sha256_file_fast(const char *path, char out_hex[TRIPI_SHA256_HEX]) {
     if (!path || !out_hex) return -1;
-    int fd = open(path, O_RDONLY);
+    int fd = -1;
+    do {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0) { close(fd); return -1; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) { close(fd); return -1; }
     int rc = tripi_sha256_fd_fast(fd, (uint64_t)st.st_size, out_hex);
     close(fd);
     return rc;

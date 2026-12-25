@@ -2,6 +2,25 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.20.0
+
+### Security
+- **Phase 2a — CSPRNG, Keyed SipHash-2-4 & JSON/Loader Hash-Flood Hardening (`csrc/tripi_siphash.h`, `csrc/tripi_hash.{h,c}`, `csrc/tripi_json.c`, `csrc/tripi_gguf.c`, `csrc/tripi_safetensors.c`):**
+  - Added pure-C11/C++-compatible header-only `csrc/tripi_siphash.h` providing `tripi_csprng_bytes()` (`getrandom` -> `/dev/urandom` `O_CLOEXEC` -> monotonic/PID/ASLR fallback), exact Aumasson-Bernstein `tripi_siphash24()`, `tripi_siphash24_random_key()`, and lock-free TSan-safe `tripi_siphash24_proc()`.
+  - Migrated JSON strict-key `KeySet`, GGUF KV/tensor hash tables, and SafeTensors tensor hash tables from unkeyed FNV-1a to per-parse/per-open random-keyed `tripi_siphash24()`, hardened `tripi_json_parse_file()` with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` + `fstat(S_ISREG)` + `fdopen`, hardened `tripi_sha256_file_{full,fast}()` with `O_CLOEXEC | O_NONBLOCK` + `fstat(S_ISREG)`, and lifted the JSON `parse_number()` limit from 128 to 4096 chars.
+- **Phase 2b — Jinja2 & Constrained-Decoding Grammar DoS/Correctness Hardening (`csrc/tripi_jinja.c`, `csrc/tripi_grammar.c`):**
+  - Eliminated $O(N \times M)$ string search/replace/split/strip traps in `csrc/tripi_jinja.c` (linear `memmem` + reverse Two-Way `memrmem_twoway` + 256-bit strip LUT + `exec_charge_bytes()`), added CSPRNG-keyed SipHash-2-4 indexing for `JVal` dicts/namespaces with `exec_tick()` metering on JSON conversion, moved lexer token arrays into `JPool` (`max_compile_mem_bytes`) and honored `lim.max_string_bytes`, and canonical-sorted JSON keys with depth `> 64` rejection in `tripi_jinja_compute_digest()`.
+  - Propagated `OOM`/`DEPTH_EXCEEDED`/`STATE_LIMIT` out of `step_stack_set_byte()` without mask-cache poisoning in `csrc/tripi_grammar.c`, widened `TriPiGrammarVocab.tok_off` to `size_t`, enforced strict-mode sibling-keyword rejection / sound `oneOf` pairwise disjointness / non-ASCII `gb_make_extra_key_rule()` fail-closed checks, metered `compute_nullable()`/`prune_unproductive()`/`check_no_nullable_prefix_cycles()`, fixed multi-element nullable-loop projection (`build_nonempty_rule()`), failed closed on OOM in `tripi_grammar_validate_stops()`, and migrated grammar hash tables to keyed SipHash-2-4.
+- **Phase 2c — PDF, Image-Edit & Media-Fetch Hardening (`csrc/tripi_pdf.c`, `csrc/tripi_image_edit.c`, `csrc/tripi_media_fetch.{h,c}`):**
+  - Enforced cumulative xref-stream object budgets, per-page `/Contents` object-number deduplication, duplicate dictionary key rejection (including `#XX` aliases), and CSPRNG 128-bit fence nonces + Unicode BiDi/zero-width stripping + split-delimiter neutralization in `csrc/tripi_pdf.c`.
+  - Added DEFLATE block/empty-block/step caps, pre-allocation `idat_total` working-memory accounting, header CTL rejection, and RFC 2046 multipart trailing-LWS parsing in `csrc/tripi_image_edit.c`.
+  - Rewrote `csrc/tripi_media_fetch.c` HTTP/1.x response header parsing (`tripi_media_fetch_parse_response_headers()`) rejecting NULs/bare CR-LF/obs-fold/duplicate CL-TE/ambiguous framing + `user_agent` CTL checks, replaced blocking DNS resolution with `CLOCK_MONOTONIC` bounded/cancellable `tripi_media_fetch_resolve_bounded()`, added TOCTOU-free `openat(O_DIRECTORY|O_NOFOLLOW)` `tripi_media_fetch_open_local_guarded()`, and capped animated GIF/WebP frame & cumulative pixels and PNG metadata chunks.
+- **Phase 2d — Upload & Artifact Store Hardening (`csrc/tripi_upload.{h,c}`, `csrc/tripi_artifacts.{h,c}`):**
+  - Switched temp filenames and artifact/batch IDs to 128-bit `tripi_csprng_bytes()`, added startup disk quota & catalog persistence scan across restarts in `tripi_upload_store_create()`, reclaimed idle tenant slots in both stores, aligned chunked upload parsing & all 26 forbidden trailers with `csrc/tripi_server_http.c` (blocking 1-byte-chunk amplification), migrated batch `custom_id` dedup to keyed SipHash-2-4, moved batch JSONL assembly strictly off-mutex, failed hard with cleanup on ID-collision/quota errors using `link()`+`unlink()`, and hardened `art_paths_overlap()` with canonical ancestor `realpath()` + lexical normalization.
+- Added 15 new fuzz corpus seeds across `grammar`, `jinja`, `pdf`, and `upload` plus comprehensive ASan/UBSan/LSan/TSan regression suites (including `test_d6_phase2c_hardening`, 15/15 in `test-artifacts-fetch-unit`).
+
+---
+
 ## v1.19.0
 
 ### Security

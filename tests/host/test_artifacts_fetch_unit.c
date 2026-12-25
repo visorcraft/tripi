@@ -2283,6 +2283,935 @@ static int test_d4_d6_regression_gates(const char *root) {
 }
 
 /* ============================================================================
+ * D4 Phase 2d Hardening Suite: 14. Tenant Reclamation, CSPRNG IDs, ID-Collision
+ *                                  Fail-Hard, Quota-Fail Temp Cleanup, SipHash
+ *                                  custom_id Dedup, Off-Mutex Batch Assembly
+ *                                  Under TSan, and Canonical art_paths_overlap
+ * ============================================================================ */
+
+static size_t count_dir_non_dot(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (!dp) return 0u;
+    size_t n = 0u;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        n++;
+    }
+    closedir(dp);
+    return n;
+}
+
+static void constant_id_gen(const char *prefix, uint64_t seq,
+                            char *out, size_t out_cap, void *ctx) {
+    (void)seq;
+    (void)ctx;
+    (void)snprintf(out, out_cap, "%s0123456789abcdef0123456789abcdef", prefix);
+}
+
+typedef struct {
+    TriPiArtifactStore    *st;
+    const char            *batch_id;
+    TriPiBatchModelBinding mb;
+    size_t                 resp_pad_len;
+    int                    errors;
+} HeavyBatchWorkerArg;
+
+static void *d4_heavy_batch_worker(void *arg) {
+    HeavyBatchWorkerArg *a = (HeavyBatchWorkerArg *)arg;
+    char ebuf[128];
+    char *pad = (char *)malloc(a->resp_pad_len + 1u);
+    if (!pad) { a->errors++; return NULL; }
+    memset(pad, 'x', a->resp_pad_len);
+    pad[a->resp_pad_len] = '\0';
+
+    for (;;) {
+        TriPiBatchExecTicket t;
+        bool has = false;
+        if (tripi_batch_claim_next_ticket(a->st, a->batch_id, &a->mb, &t, &has, ebuf, sizeof(ebuf)) != TRIPI_ART_OK) {
+            a->errors++;
+            break;
+        }
+        if (!has) break;
+
+        TriPiBatchItemExecResult res;
+        memset(&res, 0, sizeof(res));
+        res.outcome = TRIPI_BATCH_EXEC_OK;
+        res.http_status = 200;
+        size_t cap = a->resp_pad_len + 128u;
+        res.response_json = (char *)malloc(cap);
+        if (!res.response_json) {
+            tripi_batch_ticket_free(&t);
+            a->errors++;
+            break;
+        }
+        int rn = snprintf(res.response_json, cap,
+                          "{\"idx\":%u,\"nested\":{\"k\":\"%s\",\"ok\":true}}",
+                          t.line_index, pad);
+        res.response_json_len = (size_t)rn;
+        if (tripi_batch_complete_ticket(a->st, &t, &res, NULL, ebuf, sizeof(ebuf)) != TRIPI_ART_OK) {
+            a->errors++;
+        }
+        tripi_batch_ticket_free(&t);
+        tripi_batch_item_result_free(&res);
+    }
+    free(pad);
+    return NULL;
+}
+
+typedef struct {
+    TriPiArtifactStore *st;
+    const char         *batch_id;
+    TriPiAuthPrincipal  batch_owner;
+    int                 tid;
+    int                 errors;
+} ConcurrentTenantArg;
+
+static void *d4_concurrent_other_tenant(void *arg) {
+    ConcurrentTenantArg *a = (ConcurrentTenantArg *)arg;
+    char tname[32], ebuf[128];
+    snprintf(tname, sizeof(tname), "other-tenant-%d", a->tid);
+    TriPiAuthPrincipal p = make_tenant_principal(tname, TRIPI_AUTH_SCOPE_INFERENCE);
+
+    for (int i = 0; i < 32; i++) {
+        TriPiArtifactUploadReq ureq;
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.principal = &p;
+        ureq.purpose = TRIPI_ARTIFACT_PURPOSE_USER_DATA;
+        ureq.filename = "concurrent.txt";
+        ureq.content_type = "text/plain";
+
+        char body[64];
+        int bl = snprintf(body, sizeof(body), "other-%d-%d", a->tid, i);
+        TriPiArtifactInfo info;
+        if (tripi_artifact_put_bytes(a->st, &ureq, body, (size_t)bl, &info, ebuf, sizeof(ebuf)) != TRIPI_ART_OK) {
+            a->errors++;
+            continue;
+        }
+        TriPiArtifactInfo got;
+        if (tripi_artifact_get(a->st, &p, info.artifact_id, &got, ebuf, sizeof(ebuf)) != TRIPI_ART_OK) {
+            a->errors++;
+        }
+        /* Poll batch status concurrently while off-mutex assembly may be running */
+        TriPiBatchInfo bi;
+        if (tripi_batch_get(a->st, &a->batch_owner, a->batch_id, &bi, ebuf, sizeof(ebuf)) != TRIPI_ART_OK) {
+            a->errors++;
+        }
+        if (tripi_artifact_delete(a->st, &p, info.artifact_id, ebuf, sizeof(ebuf)) != TRIPI_ART_OK) {
+            a->errors++;
+        }
+    }
+    return NULL;
+}
+
+static int test_d4_phase2d_hardening(const char *root) {
+    char ebuf[256];
+
+    /* --- 1. Canonical art_paths_overlap: dir/../other and symlink bypass rejection --- */
+    {
+        char real_blobs[512], link_blobs[512], cand[640];
+        snprintf(real_blobs, sizeof(real_blobs), "%s/p2d_real_blobs", root);
+        snprintf(link_blobs, sizeof(link_blobs), "%s/p2d_link_blobs", root);
+        CHECK(mkdir(real_blobs, 0700) == 0);
+        CHECK(symlink(real_blobs, link_blobs) == 0);
+
+        TriPiArtifactStoreConfig cfg;
+        TriPiArtError err = TRIPI_ART_OK;
+
+        /* 1a. Non-existent dir/../other resolving to model_blobs_dir */
+        snprintf(cand, sizeof(cand), "%s/nonexistent/../p2d_real_blobs", root);
+        tripi_artifact_store_config_default(&cfg, cand);
+        cfg.model_blobs_dir = real_blobs;
+        CHECK(tripi_artifact_store_open(&cfg, &err, ebuf, sizeof(ebuf)) == NULL);
+        CHECK(err == TRIPI_ART_ERR_INVALID_ARG);
+
+        /* 1b. Non-existent multi-level traversal into subdir of model_blobs_dir */
+        snprintf(cand, sizeof(cand), "%s/a/b/../../p2d_real_blobs/nested_art", root);
+        cfg.artifact_dir = cand;
+        CHECK(tripi_artifact_store_open(&cfg, &err, ebuf, sizeof(ebuf)) == NULL);
+        CHECK(err == TRIPI_ART_ERR_INVALID_ARG);
+
+        /* 1c. Redundant slashes & dot segments */
+        snprintf(cand, sizeof(cand), "%s/./p2d_real_blobs//sub", root);
+        cfg.artifact_dir = cand;
+        CHECK(tripi_artifact_store_open(&cfg, &err, ebuf, sizeof(ebuf)) == NULL);
+        CHECK(err == TRIPI_ART_ERR_INVALID_ARG);
+
+        /* 1d. Symlink ancestor with non-existent trailing child */
+        snprintf(cand, sizeof(cand), "%s/future_child", link_blobs);
+        cfg.artifact_dir = cand;
+        CHECK(tripi_artifact_store_open(&cfg, &err, ebuf, sizeof(ebuf)) == NULL);
+        CHECK(err == TRIPI_ART_ERR_INVALID_ARG);
+
+        /* 1e. Non-existent dir/../symlink/child (requires 2-pass canonicalization!) */
+        snprintf(cand, sizeof(cand), "%s/missing_dir/../p2d_link_blobs/future_child", root);
+        cfg.artifact_dir = cand;
+        CHECK(tripi_artifact_store_open(&cfg, &err, ebuf, sizeof(ebuf)) == NULL);
+        CHECK(err == TRIPI_ART_ERR_INVALID_ARG);
+
+        /* 1f. Distinct sibling prefix MUST still succeed (no false positive!) */
+        snprintf(cand, sizeof(cand), "%s/p2d_real_blobs_distinct", root);
+        cfg.artifact_dir = cand;
+        TriPiArtifactStore *ok_st = tripi_artifact_store_open(&cfg, &err, ebuf, sizeof(ebuf));
+        CHECK(ok_st != NULL && err == TRIPI_ART_OK);
+        tripi_artifact_store_close(ok_st);
+    }
+
+    /* --- 2. Tenant-slot reclamation past TRIPI_ART_MAX_TENANTS (64) --- */
+    {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/p2d_reclaim", root);
+        TriPiArtifactStoreConfig cfg;
+        tripi_artifact_store_config_default(&cfg, dir);
+        cfg.sync_on_commit = false;
+        TriPiArtifactStore *st = tripi_artifact_store_open(&cfg, NULL, ebuf, sizeof(ebuf));
+        CHECK(st != NULL);
+
+        const size_t n_churn = TRIPI_ART_MAX_TENANTS + 36u;
+        for (size_t i = 0u; i < n_churn; i++) {
+            char tname[32];
+            snprintf(tname, sizeof(tname), "art-churn-%03zu", i);
+            TriPiAuthPrincipal p = make_tenant_principal(tname, TRIPI_AUTH_SCOPE_INFERENCE);
+            TriPiArtifactUploadReq ureq;
+            memset(&ureq, 0, sizeof(ureq));
+            ureq.principal = &p;
+            ureq.purpose = TRIPI_ARTIFACT_PURPOSE_USER_DATA;
+            ureq.filename = "c.txt";
+            ureq.content_type = "text/plain";
+            TriPiArtifactInfo info;
+            CHECK(tripi_artifact_put_bytes(st, &ureq, "hello", 5u, &info, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            CHECK(tripi_artifact_delete(st, &p, info.artifact_id, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        }
+
+        /* Active tenants with live artifacts MUST NOT be evicted */
+        char ids[TRIPI_ART_MAX_TENANTS][TRIPI_ART_ID_MAX_LEN + 1u];
+        for (size_t i = 0u; i < TRIPI_ART_MAX_TENANTS; i++) {
+            char tname[32];
+            snprintf(tname, sizeof(tname), "art-live-%03zu", i);
+            TriPiAuthPrincipal p = make_tenant_principal(tname, TRIPI_AUTH_SCOPE_INFERENCE);
+            TriPiArtifactUploadReq ureq;
+            memset(&ureq, 0, sizeof(ureq));
+            ureq.principal = &p;
+            ureq.purpose = TRIPI_ARTIFACT_PURPOSE_USER_DATA;
+            ureq.filename = "l.txt";
+            ureq.content_type = "text/plain";
+            TriPiArtifactInfo info;
+            CHECK(tripi_artifact_put_bytes(st, &ureq, "live!", 5u, &info, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            snprintf(ids[i], sizeof(ids[0]), "%s", info.artifact_id);
+        }
+        TriPiAuthPrincipal t65 = make_tenant_principal("art-live-065", TRIPI_AUTH_SCOPE_INFERENCE);
+        TriPiArtifactUploadReq req65;
+        memset(&req65, 0, sizeof(req65));
+        req65.principal = &t65;
+        req65.purpose = TRIPI_ARTIFACT_PURPOSE_USER_DATA;
+        req65.filename = "l.txt";
+        req65.content_type = "text/plain";
+        CHECK(tripi_artifact_put_bytes(st, &req65, "live!", 5u, NULL, ebuf, sizeof(ebuf))
+              == TRIPI_ART_ERR_QUOTA_EXCEEDED);
+
+        /* Delete tenant 0 -> tenant 65 immediately succeeds */
+        TriPiAuthPrincipal t0 = make_tenant_principal("art-live-000", TRIPI_AUTH_SCOPE_INFERENCE);
+        CHECK(tripi_artifact_delete(st, &t0, ids[0], ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        TriPiArtifactInfo i65;
+        CHECK(tripi_artifact_put_bytes(st, &req65, "live!", 5u, &i65, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        tripi_artifact_store_close(st);
+    }
+
+    /* --- 3. ID-collision retry exhaustion fails hard (NEVER overwrites existing file/batch) --- */
+    {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/p2d_collision", root);
+        TriPiArtifactStoreConfig cfg;
+        tripi_artifact_store_config_default(&cfg, dir);
+        cfg.sync_on_commit = false;
+        cfg.hooks.id_gen_fn = constant_id_gen;
+
+        TriPiArtifactStore *st = tripi_artifact_store_open(&cfg, NULL, ebuf, sizeof(ebuf));
+        CHECK(st != NULL);
+
+        TriPiAuthPrincipal alice = make_tenant_principal("alice", TRIPI_AUTH_SCOPE_INFERENCE);
+        const char *orig = "{\"custom_id\":\"k1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{}}\n";
+        const char *evil = "ATTACKER_OVERWRITE_CONTENT_SHOULD_NEVER_LAND";
+
+        TriPiArtifactUploadReq ureq;
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.principal = &alice;
+        ureq.purpose = TRIPI_ARTIFACT_PURPOSE_BATCH;
+        ureq.filename = "orig.jsonl";
+        ureq.content_type = "application/jsonl";
+
+        TriPiArtifactInfo f1;
+        CHECK(tripi_artifact_put_bytes(st, &ureq, orig, strlen(orig), &f1, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+        /* Second upload forces 8/8 ID collisions -> MUST fail with CONFLICT and NEVER overwrite! */
+        CHECK(tripi_artifact_put_bytes(st, &ureq, evil, strlen(evil), NULL, ebuf, sizeof(ebuf))
+              == TRIPI_ART_ERR_CONFLICT);
+
+        /* Verify original content & quota completely intact, zero temp/reserved leaks */
+        uint8_t *got = NULL;
+        size_t got_len = 0u;
+        CHECK(tripi_artifact_read_all(st, &alice, f1.artifact_id, 0u, &got, &got_len, NULL, ebuf, sizeof(ebuf))
+              == TRIPI_ART_OK);
+        CHECK(got_len == strlen(orig) && memcmp(got, orig, got_len) == 0);
+        free(got);
+
+        uint64_t used = 0u, resv = 99u;
+        uint32_t live_cnt = 0u;
+        CHECK(tripi_artifact_store_get_tenant_usage(st, "alice", &used, &resv, &live_cnt) == 0);
+        CHECK(used == strlen(orig) && resv == 0u && live_cnt == 1u);
+
+        char tmpdir[640];
+        snprintf(tmpdir, sizeof(tmpdir), "%s/uploads/artifacts/.tmp", dir);
+        CHECK(count_dir_non_dot(tmpdir) == 0u);
+
+        /* Batch ID collision exhaustion also fails hard without overwriting existing batch */
+        TriPiBatchModelBinding mb;
+        memset(&mb, 0, sizeof(mb));
+        snprintf(mb.model_id, sizeof(mb.model_id), "test-model");
+        mb.model_generation = 1u;
+        memset(mb.weights_digest, 'e', 64u);
+        TriPiBatchCreateReq breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.principal = &alice;
+        breq.input_file_id = f1.artifact_id;
+        breq.endpoint = "/v1/chat/completions";
+        breq.completion_window = "24h";
+        breq.model_binding = mb;
+
+        TriPiBatchInfo b1;
+        CHECK(tripi_batch_create(st, &breq, &b1, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        CHECK(tripi_batch_create(st, &breq, NULL, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_ERR_CONFLICT);
+
+        tripi_artifact_store_close(st);
+    }
+
+    /* --- 4. Quota-failure temp-file & slot cleanup on chunked upload / commit --- */
+    {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/p2d_qfail", root);
+        TriPiArtifactStoreConfig cfg;
+        tripi_artifact_store_config_default(&cfg, dir);
+        cfg.sync_on_commit = false;
+        cfg.per_tenant_quota_bytes = 256u;
+        cfg.global_quota_bytes = 512u;
+
+        TriPiArtifactStore *st = tripi_artifact_store_open(&cfg, NULL, ebuf, sizeof(ebuf));
+        CHECK(st != NULL);
+
+        TriPiAuthPrincipal alice = make_tenant_principal("alice-qf", TRIPI_AUTH_SCOPE_INFERENCE);
+        char fill[180];
+        memset(fill, 'Q', sizeof(fill));
+        TriPiArtifactUploadReq ureq;
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.principal = &alice;
+        ureq.purpose = TRIPI_ARTIFACT_PURPOSE_USER_DATA;
+        ureq.filename = "fill.txt";
+        ureq.content_type = "text/plain";
+        TriPiArtifactInfo fi;
+        CHECK(tripi_artifact_put_bytes(st, &ureq, fill, sizeof(fill), &fi, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+        /* Start unknown-length chunked upload (76B left), feed 100B -> QUOTA_EXCEEDED + clean temp */
+        ureq.framing = TRIPI_UPLOAD_FRAMING_CHUNKED;
+        ureq.filename = "over.txt";
+        TriPiArtifactUpload *up = NULL;
+        CHECK(tripi_artifact_upload_begin(st, &ureq, &up, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        char wire[200];
+        char body100[101];
+        memset(body100, 'X', 100u);
+        body100[100] = '\0';
+        int wn = snprintf(wire, sizeof(wire), "64\r\n%s\r\n0\r\n\r\n", body100);
+        size_t cons = 0u;
+        TriPiArtError cerr = TRIPI_ART_OK;
+        CHECK(tripi_artifact_upload_feed_chunked(up, (const uint8_t *)wire, (size_t)wn,
+                                                 &cons, &cerr, ebuf, sizeof(ebuf))
+              == TRIPI_UPLOAD_CHUNK_ERROR);
+        CHECK(cerr == TRIPI_ART_ERR_QUOTA_EXCEEDED);
+        tripi_artifact_upload_destroy(up);
+
+        char tmpdir[640];
+        snprintf(tmpdir, sizeof(tmpdir), "%s/uploads/artifacts/.tmp", dir);
+        CHECK(count_dir_non_dot(tmpdir) == 0u);
+        uint64_t used = 0u, resv = 99u;
+        uint32_t live_cnt = 0u;
+        CHECK(tripi_artifact_store_get_tenant_usage(st, "alice-qf", &used, &resv, &live_cnt) == 0);
+        CHECK(used == sizeof(fill) && resv == 0u && live_cnt == 1u);
+
+        /* Verify quota-failure right inside tripi_artifact_upload_commit() (catalog slot cap race)
+         * cleans up data_path, meta_path, H7 object, reserved bytes, and active_uploads! */
+        {
+            char dir_cap[512];
+            snprintf(dir_cap, sizeof(dir_cap), "%s/p2d_commit_qfail", root);
+            TriPiArtifactStoreConfig ccfg;
+            tripi_artifact_store_config_default(&ccfg, dir_cap);
+            ccfg.sync_on_commit = false;
+            ccfg.max_artifacts = 1u;
+            TriPiArtifactStore *cst = tripi_artifact_store_open(&ccfg, NULL, ebuf, sizeof(ebuf));
+            CHECK(cst != NULL);
+
+            TriPiAuthPrincipal u1 = make_tenant_principal("alice-cap", TRIPI_AUTH_SCOPE_INFERENCE);
+            TriPiArtifactUploadReq rcap;
+            memset(&rcap, 0, sizeof(rcap));
+            rcap.principal = &u1;
+            rcap.purpose = TRIPI_ARTIFACT_PURPOSE_USER_DATA;
+            rcap.framing = TRIPI_UPLOAD_FRAMING_FIXED;
+            rcap.declared_size = 5u;
+            rcap.filename = "a.txt";
+            rcap.content_type = "text/plain";
+
+            TriPiArtifactUpload *ua = NULL, *ub = NULL;
+            CHECK(tripi_artifact_upload_begin(cst, &rcap, &ua, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            CHECK(tripi_artifact_upload_begin(cst, &rcap, &ub, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            CHECK(tripi_artifact_upload_write(ua, "hello", 5u, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            CHECK(tripi_artifact_upload_write(ub, "world", 5u, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+            TriPiArtifactInfo ia;
+            CHECK(tripi_artifact_upload_commit(ua, &ia, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            CHECK(tripi_artifact_upload_commit(ub, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_ERR_QUOTA_EXCEEDED);
+            tripi_artifact_upload_destroy(ua);
+            tripi_artifact_upload_destroy(ub);
+
+            uint64_t cu = 0u, cr = 99u;
+            uint32_t cl = 0u;
+            CHECK(tripi_artifact_store_get_tenant_usage(cst, "alice-cap", &cu, &cr, &cl) == 0);
+            CHECK(cu == 5u && cr == 0u && cl == 1u);
+            char ctmp[640], cmeta[640];
+            snprintf(ctmp, sizeof(ctmp), "%s/uploads/artifacts/.tmp", dir_cap);
+            snprintf(cmeta, sizeof(cmeta), "%s/meta", dir_cap);
+            CHECK(count_dir_non_dot(ctmp) == 0u);
+            CHECK(count_dir_non_dot(cmeta) == 1u);
+            tripi_artifact_store_close(cst);
+        }
+
+        /* CSPRNG ID uniqueness for files, images, and batches under frozen clocks across restarts */
+        {
+            char dir_rng[512];
+            snprintf(dir_rng, sizeof(dir_rng), "%s/p2d_csprng", root);
+            MockArtHooks mh;
+            mock_art_init(&mh);
+            TriPiArtifactStoreConfig rcfg;
+            tripi_artifact_store_config_default(&rcfg, dir_rng);
+            rcfg.sync_on_commit = false;
+            rcfg.hooks.mono_clock_fn = mock_art_mono;
+            rcfg.hooks.wall_clock_fn = mock_art_wall;
+            rcfg.hooks.ctx = &mh;
+
+            char fids[8][TRIPI_ART_ID_MAX_LEN + 1u];
+            char iids[8][TRIPI_ART_ID_MAX_LEN + 1u];
+            char bids[8][TRIPI_ART_ID_MAX_LEN + 1u];
+            uint8_t png[64];
+            size_t png_len = build_test_png(png, 32u, 32u);
+            const char *line = "{\"custom_id\":\"c1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{}}\n";
+            TriPiAuthPrincipal u = make_tenant_principal("alice-rng", TRIPI_AUTH_SCOPE_INFERENCE);
+            TriPiBatchModelBinding mb;
+            memset(&mb, 0, sizeof(mb));
+            snprintf(mb.model_id, sizeof(mb.model_id), "rng-model");
+            mb.model_generation = 1u;
+            memset(mb.weights_digest, '7', 64u);
+
+            for (size_t i = 0u; i < 8u; i++) {
+                TriPiArtifactStore *rst = tripi_artifact_store_open(&rcfg, NULL, ebuf, sizeof(ebuf));
+                CHECK(rst != NULL);
+                TriPiArtifactUploadReq fr;
+                memset(&fr, 0, sizeof(fr));
+                fr.principal = &u;
+                fr.purpose = TRIPI_ARTIFACT_PURPOSE_BATCH;
+                fr.filename = "in.jsonl";
+                fr.content_type = "application/jsonl";
+                TriPiArtifactInfo f_rng, i_rng;
+                CHECK(tripi_artifact_put_bytes(rst, &fr, line, strlen(line), &f_rng, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+                CHECK(tripi_artifact_publish_image(rst, &u, png, png_len, "image/png", 32, 32, 0.0,
+                                                   &i_rng, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+                TriPiBatchCreateReq br;
+                memset(&br, 0, sizeof(br));
+                br.principal = &u;
+                br.input_file_id = f_rng.artifact_id;
+                br.endpoint = "/v1/chat/completions";
+                br.completion_window = "24h";
+                br.model_binding = mb;
+                TriPiBatchInfo b_rng;
+                CHECK(tripi_batch_create(rst, &br, &b_rng, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+                snprintf(fids[i], sizeof(fids[0]), "%s", f_rng.artifact_id);
+                snprintf(iids[i], sizeof(iids[0]), "%s", i_rng.artifact_id);
+                snprintf(bids[i], sizeof(bids[0]), "%s", b_rng.batch_id);
+                tripi_artifact_store_close(rst);
+
+                for (size_t j = 0u; j < i; j++) {
+                    CHECK(strcmp(fids[i], fids[j]) != 0);
+                    CHECK(strcmp(iids[i], iids[j]) != 0);
+                    CHECK(strcmp(bids[i], bids[j]) != 0);
+                }
+            }
+            mock_art_destroy(&mh);
+        }
+
+        tripi_artifact_store_close(st);
+    }
+
+    /* --- 5. Keyed SipHash custom_id dedup (1024 items incl. FNV-1a collision pairs) --- */
+    {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/p2d_siphash", root);
+        TriPiArtifactStoreConfig cfg;
+        tripi_artifact_store_config_default(&cfg, dir);
+        cfg.sync_on_commit = false;
+        TriPiArtifactStore *st = tripi_artifact_store_open(&cfg, NULL, ebuf, sizeof(ebuf));
+        CHECK(st != NULL);
+
+        TriPiAuthPrincipal alice = make_tenant_principal("alice-sh", TRIPI_AUTH_SCOPE_INFERENCE);
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 65536u);
+        /* Classic FNV-1a colliding pairs + 1020 unique keys */
+        static const char *const kFnvPairs[] = {
+            "costarring", "liquid", "declinate", "macallums",
+            "altarage", "zinke", "altarages", "zinkes",
+        };
+        for (size_t i = 0u; i < sizeof(kFnvPairs) / sizeof(kFnvPairs[0]); i++) {
+            tripi_jb_printf(&jb,
+                "{\"custom_id\":\"%s\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"i\":%zu}}\n",
+                kFnvPairs[i], i);
+        }
+        for (int i = 0; i < 1020; i++) {
+            tripi_jb_printf(&jb,
+                "{\"custom_id\":\"sip-key-%04d\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"i\":%d}}\n",
+                i, i);
+        }
+
+        TriPiArtifactUploadReq ureq;
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.principal = &alice;
+        ureq.purpose = TRIPI_ARTIFACT_PURPOSE_BATCH;
+        ureq.filename = "sip1028.jsonl";
+        ureq.content_type = "application/jsonl";
+        TriPiArtifactInfo f_ok;
+        CHECK(tripi_artifact_put_bytes(st, &ureq, jb.buf, jb.len, &f_ok, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+        TriPiBatchModelBinding mb;
+        memset(&mb, 0, sizeof(mb));
+        snprintf(mb.model_id, sizeof(mb.model_id), "sip-model");
+        mb.model_generation = 1u;
+        memset(mb.weights_digest, 'f', 64u);
+        TriPiBatchCreateReq breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.principal = &alice;
+        breq.input_file_id = f_ok.artifact_id;
+        breq.endpoint = "/v1/chat/completions";
+        breq.completion_window = "24h";
+        breq.model_binding = mb;
+
+        TriPiBatchInfo bi;
+        CHECK(tripi_batch_create(st, &breq, &bi, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        CHECK(bi.counts.total == 1028u);
+
+        /* Append duplicate of an earlier key -> MUST reject with INVALID_JSONL */
+        tripi_jb_puts(&jb,
+            "{\"custom_id\":\"costarring\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"i\":9999}}\n");
+        TriPiArtifactInfo f_dup;
+        ureq.filename = "sip_dup.jsonl";
+        CHECK(tripi_artifact_put_bytes(st, &ureq, jb.buf, jb.len, &f_dup, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        tripi_jb_free(&jb);
+
+        breq.input_file_id = f_dup.artifact_id;
+        CHECK(tripi_batch_create(st, &breq, NULL, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_ERR_INVALID_JSONL);
+
+        tripi_artifact_store_close(st);
+    }
+
+    /* --- 6. Concurrent off-mutex batch output assembly under TSan --- */
+    {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s/p2d_offmutex", root);
+        TriPiArtifactStoreConfig cfg;
+        tripi_artifact_store_config_default(&cfg, dir);
+        cfg.sync_on_commit = false;
+        TriPiArtifactStore *st = tripi_artifact_store_open(&cfg, NULL, ebuf, sizeof(ebuf));
+        CHECK(st != NULL);
+
+        TriPiAuthPrincipal alice = make_tenant_principal("batch-offmu-a", TRIPI_AUTH_SCOPE_INFERENCE);
+        TriPiAuthPrincipal bob   = make_tenant_principal("batch-offmu-b", TRIPI_AUTH_SCOPE_INFERENCE);
+
+        TriPiJsonBuf in_jb;
+        tripi_jb_init(&in_jb, 8192u);
+        for (int i = 0; i < 48; i++) {
+            tripi_jb_printf(&in_jb,
+                "{\"custom_id\":\"om-%03d\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"n\":%d}}\n",
+                i, i);
+        }
+        TriPiArtifactUploadReq ureq;
+        memset(&ureq, 0, sizeof(ureq));
+        ureq.purpose = TRIPI_ARTIFACT_PURPOSE_BATCH;
+        ureq.filename = "om48.jsonl";
+        ureq.content_type = "application/jsonl";
+
+        ureq.principal = &alice;
+        TriPiArtifactInfo in_a;
+        CHECK(tripi_artifact_put_bytes(st, &ureq, in_jb.buf, in_jb.len, &in_a, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        ureq.principal = &bob;
+        TriPiArtifactInfo in_b;
+        CHECK(tripi_artifact_put_bytes(st, &ureq, in_jb.buf, in_jb.len, &in_b, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+        tripi_jb_free(&in_jb);
+
+        TriPiBatchModelBinding mb;
+        memset(&mb, 0, sizeof(mb));
+        snprintf(mb.model_id, sizeof(mb.model_id), "offmutex-model");
+        mb.model_generation = 3u;
+        memset(mb.weights_digest, '9', 64u);
+
+        TriPiBatchCreateReq breq;
+        memset(&breq, 0, sizeof(breq));
+        breq.endpoint = "/v1/chat/completions";
+        breq.completion_window = "24h";
+        breq.model_binding = mb;
+
+        breq.principal = &alice;
+        breq.input_file_id = in_a.artifact_id;
+        TriPiBatchInfo ba;
+        CHECK(tripi_batch_create(st, &breq, &ba, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+        breq.principal = &bob;
+        breq.input_file_id = in_b.artifact_id;
+        TriPiBatchInfo bb;
+        CHECK(tripi_batch_create(st, &breq, &bb, NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+
+        /* 4 batch workers (2 per batch, 4 KiB JSON responses -> ~200 KiB JSONL assembled off-mutex)
+         * + 2 concurrent unrelated tenants doing upload/get/batch_get/delete simultaneously! */
+        pthread_t bth[4], oth[2];
+        HeavyBatchWorkerArg bargs[4];
+        for (int i = 0; i < 4; i++) {
+            bargs[i].st = st;
+            bargs[i].batch_id = (i < 2) ? ba.batch_id : bb.batch_id;
+            bargs[i].mb = mb;
+            bargs[i].resp_pad_len = 4096u;
+            bargs[i].errors = 0;
+            CHECK(pthread_create(&bth[i], NULL, d4_heavy_batch_worker, &bargs[i]) == 0);
+        }
+        ConcurrentTenantArg oargs[2];
+        for (int i = 0; i < 2; i++) {
+            oargs[i].st = st;
+            oargs[i].batch_id = (i == 0) ? ba.batch_id : bb.batch_id;
+            oargs[i].batch_owner = (i == 0) ? alice : bob;
+            oargs[i].tid = i;
+            oargs[i].errors = 0;
+            CHECK(pthread_create(&oth[i], NULL, d4_concurrent_other_tenant, &oargs[i]) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(bth[i], NULL);
+            CHECK(bargs[i].errors == 0);
+        }
+        for (int i = 0; i < 2; i++) {
+            pthread_join(oth[i], NULL);
+            CHECK(oargs[i].errors == 0);
+        }
+
+        /* Verify both batches completed with exact ascending custom_id order */
+        for (int bidx = 0; bidx < 2; bidx++) {
+            const TriPiAuthPrincipal *own = (bidx == 0) ? &alice : &bob;
+            const char *bid = (bidx == 0) ? ba.batch_id : bb.batch_id;
+            TriPiBatchInfo fin;
+            CHECK(tripi_batch_get(st, own, bid, &fin, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            CHECK(fin.status == TRIPI_BATCH_STATUS_COMPLETED && fin.counts.completed == 48u);
+            uint8_t *ob = NULL;
+            size_t olen = 0u;
+            CHECK(tripi_artifact_read_all(st, own, fin.output_file_id, 0u, &ob, &olen,
+                                          NULL, ebuf, sizeof(ebuf)) == TRIPI_ART_OK);
+            const char *cur_pos = (const char *)ob;
+            for (int i = 0; i < 48; i++) {
+                char needle[32];
+                snprintf(needle, sizeof(needle), "\"custom_id\":\"om-%03d\"", i);
+                const char *fnd = strstr(cur_pos, needle);
+                CHECK(fnd != NULL);
+                cur_pos = fnd + strlen(needle);
+            }
+            free(ob);
+        }
+
+        tripi_artifact_store_close(st);
+    }
+
+    printf("  [PASS] test_d4_phase2d_hardening\n");
+    return 0;
+}
+
+#ifdef TRIPI_MFETCH_MAX_ANIM_FRAMES
+/* ============================================================================
+ * D6 Phase 2c Hardening Suite: 15. User-Agent CTL Check, Length-Bounded
+ *                                  Response Header Parser, Bounded/Cancellable
+ *                                  DNS Resolver, TOCTOU-Free Local FD Guard,
+ *                                  and GIF/WebP/PNG Metadata Bomb Caps
+ * ============================================================================ */
+
+static int slow_resolve_mock(const char *host, uint16_t port,
+                             TriPiMediaResolvedAddr *out_addrs,
+                             size_t max_addrs, size_t *out_count, void *ctx) {
+    (void)host; (void)port;
+    int sleep_ms = ctx ? *(const int *)ctx : 200;
+    usleep((useconds_t)sleep_ms * 1000u);
+    if (max_addrs > 0u) {
+        out_addrs[0].family = AF_INET;
+        snprintf(out_addrs[0].ip_str, sizeof(out_addrs[0].ip_str), "93.184.216.34");
+        *out_count = 1u;
+    } else {
+        *out_count = 0u;
+    }
+    return 0;
+}
+
+static int fast_resolve_mock(const char *host, uint16_t port,
+                             TriPiMediaResolvedAddr *out_addrs,
+                             size_t max_addrs, size_t *out_count, void *ctx) {
+    (void)host; (void)port; (void)ctx;
+    if (max_addrs > 0u) {
+        out_addrs[0].family = AF_INET;
+        snprintf(out_addrs[0].ip_str, sizeof(out_addrs[0].ip_str), "93.184.216.34");
+        *out_count = 1u;
+        return 0;
+    }
+    return -1;
+}
+
+static int test_d6_phase2c_hardening(const char *root) {
+    char ebuf[256];
+
+    /* 1. User-Agent CR/LF/CTL/length validation */
+    {
+        TriPiMediaFetchConfig cfg;
+        tripi_media_fetch_config_default(&cfg);
+        cfg.enabled = true;
+        cfg.allowed_origins[0] = "https://cdn.example.com";
+        cfg.n_allowed_origins = 1u;
+
+        cfg.user_agent = "TriPi/1.0\r\nX-Injected: evil";
+        CHECK(tripi_media_fetch_config_validate(&cfg, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_INVALID_CONFIG);
+        cfg.user_agent = "TriPi/1.0\nEvil";
+        CHECK(tripi_media_fetch_config_validate(&cfg, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_INVALID_CONFIG);
+        cfg.user_agent = "TriPi/\x07""1.0";
+        CHECK(tripi_media_fetch_config_validate(&cfg, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_INVALID_CONFIG);
+        char long_ua[140];
+        memset(long_ua, 'A', 130u);
+        long_ua[130] = '\0';
+        cfg.user_agent = long_ua;
+        CHECK(tripi_media_fetch_config_validate(&cfg, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_INVALID_CONFIG);
+
+        cfg.user_agent = "TriPi-MediaFetch/1.20";
+        CHECK(tripi_media_fetch_config_validate(&cfg, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_OK);
+    }
+
+    /* 2. Strict length-bounded HTTP/1.x response header parser */
+    {
+        TriPiMediaHopResponse resp;
+        bool is_chunked = false;
+
+        const char *ok_cl =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: image/png\r\n"
+            "Content-Length: 42\r\n"
+            "\r\n";
+        CHECK(tripi_media_fetch_parse_response_headers(
+                  (const uint8_t *)ok_cl, strlen(ok_cl), &resp, &is_chunked, ebuf, sizeof(ebuf))
+              == TRIPI_MFETCH_OK);
+        CHECK(resp.http_status == 200 && resp.has_content_length && resp.content_length == 42u && !is_chunked);
+
+        const char *ok_te =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: image/png\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "\r\n";
+        CHECK(tripi_media_fetch_parse_response_headers(
+                  (const uint8_t *)ok_te, strlen(ok_te), &resp, &is_chunked, ebuf, sizeof(ebuf))
+              == TRIPI_MFETCH_OK);
+        CHECK(resp.http_status == 200 && !resp.has_content_length && is_chunked);
+
+        /* Embedded NUL */
+        const uint8_t nul_hdr[] = "HTTP/1.1 200 OK\r\nContent-Type: image/png\0evil\r\n\r\n";
+        CHECK(tripi_media_fetch_parse_response_headers(
+                  nul_hdr, sizeof(nul_hdr) - 1u, &resp, &is_chunked, ebuf, sizeof(ebuf))
+              != TRIPI_MFETCH_OK);
+
+        /* Duplicate Content-Length, non-standard TE, CL+TE ambiguity, obs-fold, bare LF */
+        static const char *const kBadHdrs[] = {
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 10\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type : image/png\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n folded\r\n\r\n",
+            "HTTP/1.1 200 OK\nContent-Length: 10\n\n",
+            "HTTP/1.1 302 Found\r\nLocation: /a\r\nLocation: /b\r\n\r\n",
+        };
+        for (size_t i = 0u; i < sizeof(kBadHdrs) / sizeof(kBadHdrs[0]); i++) {
+            CHECK(tripi_media_fetch_parse_response_headers(
+                      (const uint8_t *)kBadHdrs[i], strlen(kBadHdrs[i]),
+                      &resp, &is_chunked, ebuf, sizeof(ebuf)) != TRIPI_MFETCH_OK);
+        }
+    }
+
+    /* 3. Timeout-bounded and cancellable DNS resolution (TSan & LSan clean!) */
+    {
+        TriPiMediaResolvedAddr addrs[4];
+        size_t n_addrs = 0u;
+        CHECK(tripi_media_fetch_resolve_bounded("cdn.example.com", 443u, 1000u, NULL,
+                                                fast_resolve_mock, NULL, addrs, 4u, &n_addrs,
+                                                ebuf, sizeof(ebuf)) == TRIPI_MFETCH_OK);
+        CHECK(n_addrs == 1u && strcmp(addrs[0].ip_str, "93.184.216.34") == 0);
+
+        int slow_ms = 250;
+        CHECK(tripi_media_fetch_resolve_bounded("slow.example.com", 443u, 25u, NULL,
+                                                slow_resolve_mock, &slow_ms, addrs, 4u, &n_addrs,
+                                                ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_TIMEOUT);
+
+        TriPiMediaCancelToken ctok;
+        tripi_media_cancel_init(&ctok);
+        pthread_t cth;
+        CHECK(pthread_create(&cth, NULL, cancel_thread_fn, &ctok) == 0);
+        CHECK(tripi_media_fetch_resolve_bounded("cancel.example.com", 443u, 2000u, &ctok,
+                                                slow_resolve_mock, &slow_ms, addrs, 4u, &n_addrs,
+                                                ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_CANCELLED);
+        pthread_join(cth, NULL);
+        /* Give detached helper thread time to finish cleanly before LSan exit check */
+        usleep(300000);
+    }
+
+    /* 4. TOCTOU-free tripi_media_fetch_open_local_guarded() */
+    {
+        char lroot[512], out_dir[512], sub_dir[580];
+        char ok_file[640], outside_file[640], sym_file[640], sym_dir[640], fifo_file[640];
+        snprintf(lroot, sizeof(lroot), "%s/p2c_local_root", root);
+        snprintf(out_dir, sizeof(out_dir), "%s/p2c_outside", root);
+        snprintf(sub_dir, sizeof(sub_dir), "%s/sub", lroot);
+        CHECK(mkdir(lroot, 0700) == 0);
+        CHECK(mkdir(out_dir, 0700) == 0);
+        CHECK(mkdir(sub_dir, 0700) == 0);
+
+        snprintf(ok_file, sizeof(ok_file), "%s/good.png", sub_dir);
+        snprintf(outside_file, sizeof(outside_file), "%s/secret.png", out_dir);
+        snprintf(sym_file, sizeof(sym_file), "%s/sym.png", lroot);
+        snprintf(sym_dir, sizeof(sym_dir), "%s/symdir", lroot);
+        snprintf(fifo_file, sizeof(fifo_file), "%s/pipe.png", lroot);
+
+        int fd = open(ok_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        CHECK(fd >= 0); CHECK(write(fd, "PNGDATA", 7u) == 7); close(fd);
+        fd = open(outside_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        CHECK(fd >= 0); CHECK(write(fd, "SECRET!", 7u) == 7); close(fd);
+        CHECK(symlink(outside_file, sym_file) == 0);
+        CHECK(symlink(out_dir, sym_dir) == 0);
+        CHECK(mkfifo(fifo_file, 0600) == 0);
+
+        TriPiMediaFetchConfig cfg;
+        tripi_media_fetch_config_default(&cfg);
+        cfg.allow_network_local_paths = true;
+        cfg.allowed_local_roots[0] = lroot;
+        cfg.n_allowed_local_roots = 1u;
+        TriPiMediaFetcher *f = tripi_media_fetcher_create(&cfg, NULL, ebuf, sizeof(ebuf));
+        CHECK(f != NULL);
+
+        int gfd = -1;
+        char canon[PATH_MAX];
+        CHECK(tripi_media_fetch_open_local_guarded(f, ok_file, TRIPI_MEDIA_CLIENT_NETWORK_HTTP,
+                                                   &gfd, canon, sizeof(canon), ebuf, sizeof(ebuf))
+              == TRIPI_MFETCH_OK);
+        CHECK(gfd >= 0);
+        char rbuf[16];
+        ssize_t rn = read(gfd, rbuf, sizeof(rbuf));
+        close(gfd);
+        CHECK(rn == 7 && memcmp(rbuf, "PNGDATA", 7u) == 0);
+
+        /* Leaf symlink, intermediate symlink dir, FIFO, directory, and .. escape ALL denied */
+        char sym_target[700], trav_target[700];
+        snprintf(sym_target, sizeof(sym_target), "%s/secret.png", sym_dir);
+        snprintf(trav_target, sizeof(trav_target), "%s/../p2c_outside/secret.png", lroot);
+        const char *denied[] = { sym_file, sym_target, fifo_file, sub_dir, trav_target };
+        for (size_t i = 0u; i < sizeof(denied) / sizeof(denied[0]); i++) {
+            gfd = 123;
+            CHECK(tripi_media_fetch_open_local_guarded(f, denied[i], TRIPI_MEDIA_CLIENT_NETWORK_HTTP,
+                                                       &gfd, canon, sizeof(canon), ebuf, sizeof(ebuf))
+                  == TRIPI_MFETCH_ERR_LOCAL_PATH_DENIED);
+            CHECK(gfd == -1);
+        }
+        tripi_media_fetcher_destroy(f);
+    }
+
+    /* 5. Pixel-bomb & metadata-bomb checks (animated GIF, WebP VP8X mismatch, PNG zTXt) */
+    {
+        TriPiMediaImageMeta meta;
+
+        /* 5a. Animated GIF with 257 image descriptors (> TRIPI_MFETCH_MAX_ANIM_FRAMES = 256) */
+        size_t n_frames = TRIPI_MFETCH_MAX_ANIM_FRAMES + 1u;
+        size_t gif_cap = 13u + n_frames * 12u + 1u;
+        uint8_t *gif = (uint8_t *)calloc(1u, gif_cap);
+        CHECK(gif != NULL);
+        size_t gp = 0u;
+        memcpy(gif, "GIF89a", 6u); gp = 6u;
+        gif[gp++] = 16u; gif[gp++] = 0u; /* w = 16 */
+        gif[gp++] = 16u; gif[gp++] = 0u; /* h = 16 */
+        gif[gp++] = 0u; gif[gp++] = 0u; gif[gp++] = 0u; /* no GCT */
+        for (size_t fi = 0u; fi < n_frames; fi++) {
+            gif[gp++] = 0x2Cu; /* Image Descriptor */
+            gif[gp++] = 0u; gif[gp++] = 0u; /* left */
+            gif[gp++] = 0u; gif[gp++] = 0u; /* top */
+            gif[gp++] = 16u; gif[gp++] = 0u; /* w */
+            gif[gp++] = 16u; gif[gp++] = 0u; /* h */
+            gif[gp++] = 0u; /* flags */
+            gif[gp++] = 2u; /* LZW min code size */
+            gif[gp++] = 0u; /* empty block terminator */
+        }
+        gif[gp++] = 0x3Bu; /* trailer */
+        CHECK(tripi_media_fetch_inspect_image(gif, gp, "image/gif", TRIPI_MEDIA_FMT_GIF,
+                                              4096u, 16777216ULL, &meta, ebuf, sizeof(ebuf))
+              == TRIPI_MFETCH_ERR_PIXEL_LIMIT);
+        free(gif);
+
+        /* 5b. WebP VP8X small canvas (16x16) with oversized VP8L sub-chunk (5000x5000) */
+        uint8_t wp_mis[64];
+        memset(wp_mis, 0, sizeof(wp_mis));
+        memcpy(wp_mis + 0u, "RIFF", 4u);
+        wp_mis[4] = 38u; /* file_size - 8 */
+        memcpy(wp_mis + 8u, "WEBP", 4u);
+        memcpy(wp_mis + 12u, "VP8X", 4u);
+        wp_mis[16] = 10u;
+        wp_mis[24] = 15u; wp_mis[27] = 15u; /* 16x16 canvas */
+        memcpy(wp_mis + 30u, "VP8L", 4u);
+        wp_mis[34] = 8u;
+        wp_mis[38] = 0x2Fu;
+        uint32_t big_bits = ((5000u - 1u) & 0x3FFFu) | (((5000u - 1u) & 0x3FFFu) << 14);
+        wp_mis[39] = (uint8_t)(big_bits & 0xFFu);
+        wp_mis[40] = (uint8_t)((big_bits >> 8) & 0xFFu);
+        wp_mis[41] = (uint8_t)((big_bits >> 16) & 0xFFu);
+        wp_mis[42] = (uint8_t)((big_bits >> 24) & 0xFFu);
+        TriPiMediaFetchError werr = tripi_media_fetch_inspect_image(
+            wp_mis, 46u, "image/webp", TRIPI_MEDIA_FMT_WEBP,
+            4096u, 4000000ULL, &meta, ebuf, sizeof(ebuf));
+        CHECK(werr == TRIPI_MFETCH_ERR_PIXEL_LIMIT || werr == TRIPI_MFETCH_ERR_INVALID_MEDIA);
+
+        /* 5c. PNG with oversized zTXt chunk (> TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNK_LEN) */
+        uint32_t zlen = TRIPI_MFETCH_MAX_PNG_COMP_META_CHUNK_LEN + 16u;
+        size_t p_cap = 33u + 12u + zlen + 12u;
+        uint8_t *png_z = (uint8_t *)calloc(1u, p_cap);
+        CHECK(png_z != NULL);
+        uint8_t hdr64[64];
+        (void)build_test_png(hdr64, 32u, 32u);
+        memcpy(png_z, hdr64, 33u); /* sig + IHDR(13) + CRC */
+        size_t pp = 33u;
+        png_z[pp++] = (uint8_t)(zlen >> 24);
+        png_z[pp++] = (uint8_t)(zlen >> 16);
+        png_z[pp++] = (uint8_t)(zlen >> 8);
+        png_z[pp++] = (uint8_t)(zlen & 0xFFu);
+        memcpy(png_z + pp, "zTXt", 4u); pp += 4u;
+        pp += zlen + 4u; /* zTXt data + CRC */
+        pp += 4u; /* IEND len 0 */
+        memcpy(png_z + pp, "IEND", 4u); pp += 4u;
+        pp += 4u; /* IEND CRC */
+        CHECK(tripi_media_fetch_inspect_image(png_z, pp, "image/png", TRIPI_MEDIA_FMT_PNG,
+                                              4096u, 4000000ULL, &meta, ebuf, sizeof(ebuf))
+              == TRIPI_MFETCH_ERR_TOO_LARGE);
+        free(png_z);
+    }
+
+    printf("  [PASS] test_d6_phase2c_hardening\n");
+    return 0;
+}
+#endif
+
+/* ============================================================================
  * Main Test Runner
  * ============================================================================ */
 
@@ -2310,10 +3239,18 @@ int main(void) {
     if (rc == 0) rc = test_d6_local_path_guard(root);
     if (rc == 0) rc = test_d6_limits_bombs_mime_cancel_and_valid();
     if (rc == 0) rc = test_d4_d6_regression_gates(root);
+    if (rc == 0) rc = test_d4_phase2d_hardening(root);
+#ifdef TRIPI_MFETCH_MAX_ANIM_FRAMES
+    if (rc == 0) rc = test_d6_phase2c_hardening(root);
+#endif
 
     rm_rf(root);
     if (rc == 0) {
-        printf("ALL 13 D4+D6 TEST SUITES PASSED!\n");
+#ifdef TRIPI_MFETCH_MAX_ANIM_FRAMES
+        printf("ALL 15 D4+D6 TEST SUITES PASSED!\n");
+#else
+        printf("ALL 14 D4+D6 TEST SUITES PASSED!\n");
+#endif
     }
     return rc;
 }

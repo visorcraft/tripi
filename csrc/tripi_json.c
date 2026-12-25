@@ -3,17 +3,22 @@
  */
 #define _GNU_SOURCE
 #include "tripi_json.h"
+#include "tripi_siphash.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-#define JSON_MAX_DEPTH 64
+#define JSON_MAX_DEPTH   64
+#define JSON_MAX_NUM_LEN 4096u
 
 typedef struct {
     const char *s;
@@ -23,6 +28,9 @@ typedef struct {
     unsigned    flags;
     char       *err_buf;
     size_t      err_cap;
+    uint64_t    hash_k0;
+    uint64_t    hash_k1;
+    bool        hash_key_init;
 } Parser;
 
 static void parser_set_err(Parser *p, const char *fmt, ...) {
@@ -273,18 +281,11 @@ static int parse_raw_string(Parser *p, char **out_s, size_t *out_len, bool rejec
     return -1;
 }
 
-static uint64_t json_fnv1a(const char *s, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; i++) {
-        h ^= (uint8_t)s[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 typedef struct {
-    size_t *slots; /* 1-based index into obj->v.obj.keys, 0 = empty */
-    size_t  cap;   /* power of 2 */
+    size_t  *slots; /* 1-based index into obj->v.obj.keys, 0 = empty */
+    size_t   cap;   /* power of 2 */
+    uint64_t k0;
+    uint64_t k1;
 } KeySet;
 
 static int keyset_rebuild(KeySet *ks, char *const *keys, size_t count, size_t min_cap) {
@@ -298,7 +299,7 @@ static int keyset_rebuild(KeySet *ks, char *const *keys, size_t count, size_t mi
     if (!slots) return -1;
     size_t mask = cap - 1;
     for (size_t i = 0; i < count; i++) {
-        size_t sl = (size_t)json_fnv1a(keys[i], strlen(keys[i])) & mask;
+        size_t sl = (size_t)tripi_siphash24(keys[i], strlen(keys[i]), ks->k0, ks->k1) & mask;
         while (slots[sl] != 0) sl = (sl + 1) & mask;
         slots[sl] = i + 1;
     }
@@ -308,7 +309,7 @@ static int keyset_rebuild(KeySet *ks, char *const *keys, size_t count, size_t mi
     return 0;
 }
 
-static int keyset_check_and_insert(KeySet *ks, char *const *keys, size_t cur_len,
+static int keyset_check_and_insert(KeySet *ks, Parser *p, char *const *keys, size_t cur_len,
                                    const char *key, size_t klen) {
     if (cur_len < 16 && !ks->slots) {
         for (size_t i = 0; i < cur_len; i++) {
@@ -316,13 +317,22 @@ static int keyset_check_and_insert(KeySet *ks, char *const *keys, size_t cur_len
         }
         return 0;
     }
-    if (!ks->slots || (cur_len + 1) * 2 >= ks->cap) {
+    if (!ks->slots) {
+        if (!p->hash_key_init) {
+            tripi_siphash24_random_key(&p->hash_k0, &p->hash_k1);
+            p->hash_key_init = true;
+        }
+        ks->k0 = p->hash_k0;
+        ks->k1 = p->hash_k1;
+    }
+    if (!ks->slots || cur_len >= (SIZE_MAX / 4u) - 1u || (cur_len + 1) * 2 >= ks->cap) {
+        if (cur_len >= (SIZE_MAX / 4u) - 1u) return -1;
         size_t want = (cur_len + 1) * 4;
         if (want < 64) want = 64;
         if (keyset_rebuild(ks, keys, cur_len, want) != 0) return -1;
     }
     size_t mask = ks->cap - 1;
-    size_t sl = (size_t)json_fnv1a(key, klen) & mask;
+    size_t sl = (size_t)tripi_siphash24(key, klen, ks->k0, ks->k1) & mask;
     while (ks->slots[sl] != 0) {
         if (strcmp(keys[ks->slots[sl] - 1], key) == 0) return 1; /* duplicate */
         sl = (sl + 1) & mask;
@@ -391,7 +401,7 @@ static TriPiJson *parse_object(Parser *p) {
     p->pos++; /* skip '{' */
     TriPiJson *obj = new_node(TRIPI_JSON_OBJECT);
     if (!obj) { p->depth--; return NULL; }
-    KeySet ks = { NULL, 0 };
+    KeySet ks = { NULL, 0, 0, 0 };
     skip_ws(p);
     if (p->pos < p->len && p->s[p->pos] == '}') {
         p->pos++;
@@ -411,7 +421,7 @@ static TriPiJson *parse_object(Parser *p) {
             return NULL;
         }
         if (p->flags & TRIPI_JSON_PARSE_STRICT_KEYS) {
-            int dup_rc = keyset_check_and_insert(&ks, obj->v.obj.keys, obj->v.obj.len, key, klen);
+            int dup_rc = keyset_check_and_insert(&ks, p, obj->v.obj.keys, obj->v.obj.len, key, klen);
             if (dup_rc != 0) {
                 if (dup_rc > 0) parser_set_err(p, "duplicate JSON object key '%s'", key);
                 else parser_set_err(p, "OOM checking duplicate JSON keys");
@@ -523,17 +533,29 @@ static TriPiJson *parse_number(Parser *p) {
         while (p->pos < p->len && isdigit((unsigned char)p->s[p->pos])) p->pos++;
     }
     size_t n = p->pos - start;
-    char tmp[128];
-    if (n >= sizeof(tmp)) {
-        parser_set_err(p, "JSON number lexeme too long");
+    if (n > JSON_MAX_NUM_LEN) {
+        parser_set_err(p, "JSON number lexeme exceeds maximum length (%u)", (unsigned)JSON_MAX_NUM_LEN);
         return NULL;
     }
-    memcpy(tmp, p->s + start, n);
-    tmp[n] = '\0';
+    char stack_tmp[256];
+    char *heap_tmp = NULL;
+    char *nbuf = stack_tmp;
+    if (n >= sizeof(stack_tmp)) {
+        heap_tmp = (char *)malloc(n + 1u);
+        if (!heap_tmp) {
+            parser_set_err(p, "OOM allocating JSON number buffer");
+            return NULL;
+        }
+        nbuf = heap_tmp;
+    }
+    memcpy(nbuf, p->s + start, n);
+    nbuf[n] = '\0';
     errno = 0;
     char *endp = NULL;
-    double val = strtod(tmp, &endp);
-    if (endp != tmp + n) {
+    double val = strtod(nbuf, &endp);
+    bool bad_num = (endp != nbuf + n);
+    free(heap_tmp);
+    if (bad_num) {
         parser_set_err(p, "malformed JSON number");
         return NULL;
     }
@@ -641,7 +663,7 @@ TriPiJson *tripi_json_parse_ex(const char *src, size_t len, unsigned flags,
         if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "null JSON input");
         return NULL;
     }
-    Parser p = { src, len, 0, 0, flags, err_buf, err_cap };
+    Parser p = { src, len, 0, 0, flags, err_buf, err_cap, 0, 0, false };
     TriPiJson *j = parse_value(&p);
     if (!j) return NULL;
     skip_ws(&p);
@@ -658,19 +680,36 @@ TriPiJson *tripi_json_parse(const char *src, size_t len) {
 }
 
 TriPiJson *tripi_json_parse_file(const char *path) {
-    if (!path) return NULL;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long sz = ftell(fp);
-    if (sz < 0 || sz > (256L * 1024L * 1024L)) { fclose(fp); return NULL; }
-    rewind(fp);
-    char *buf = (char *)malloc((size_t)sz + 1);
-    if (!buf) { fclose(fp); return NULL; }
-    size_t got = fread(buf, 1, (size_t)sz, fp);
+    if (!path || !path[0]) return NULL;
+    int fd = -1;
+    do {
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || st.st_size > (off_t)(256LL * 1024LL * 1024LL)) {
+        close(fd);
+        return NULL;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) {
+        close(fd);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1u);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t got = (sz > 0u) ? fread(buf, 1, sz, fp) : 0u;
     int io_err = ferror(fp);
+    int extra = (!io_err && got == sz) ? fgetc(fp) : EOF;
     fclose(fp);
-    if (io_err || got != (size_t)sz) {
+    if (io_err || got != sz || extra != EOF) {
         free(buf);
         return NULL;
     }

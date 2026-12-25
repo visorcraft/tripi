@@ -81,16 +81,35 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (!fuzz_is_hex64(pg->sha256_hex)) abort();
         }
 
-        /* Untrusted block formatting: must enclose with matching END nonce */
+        /* Untrusted block formatting: must enclose with matching CSPRNG BEGIN/END nonces
+         * and zero stripped BiDi/zero-width characters or spoofed delimiters. */
         char *block = NULL;
         size_t block_len = 0u;
         TriPiPdfError ferr = tripi_pdf_format_untrusted_block(
             &doc, "fuzz_input.pdf", 8192u, &block, &block_len, err_buf, sizeof(err_buf));
         if (ferr == TRIPI_PDF_OK) {
             if (!block || strlen(block) != block_len) abort();
-            if (!strstr(block, "<<<TRIPI_UNTRUSTED_DOCUMENT_BEGIN ") ||
-                !strstr(block, "<<<TRIPI_UNTRUSTED_DOCUMENT_END ")) {
-                abort();
+            const char *beg = strstr(block, "<<<TRIPI_UNTRUSTED_DOCUMENT_BEGIN nonce=");
+            const char *end = strstr(block, "<<<TRIPI_UNTRUSTED_DOCUMENT_END nonce=");
+            if (!beg || !end || end <= beg) abort();
+            /* Exactly one BEGIN and one END fence */
+            if (strstr(end + 1, "<<<TRIPI_UNTRUSTED_DOCUMENT_END") != NULL) abort();
+            /* Matching 32-hex CSPRNG nonce between BEGIN and END */
+            const char *nb = beg + strlen("<<<TRIPI_UNTRUSTED_DOCUMENT_BEGIN nonce=");
+            const char *ne = end + strlen("<<<TRIPI_UNTRUSTED_DOCUMENT_END nonce=");
+            if (memcmp(nb, ne, 32u) != 0) abort();
+            /* Single Provenance Notice header */
+            const char *prov = strstr(block, "[Provenance Notice:");
+            if (!prov || strstr(prov + 1, "[Provenance Notice") != NULL) abort();
+            /* Zero stripped BiDi / zero-width UTF-8 sequences anywhere in formatted block */
+            static const char *const kForbidden[] = {
+                "\xE2\x80\xAA", "\xE2\x80\xAB", "\xE2\x80\xAC", "\xE2\x80\xAD", "\xE2\x80\xAE",
+                "\xE2\x81\xA6", "\xE2\x81\xA7", "\xE2\x81\xA8", "\xE2\x81\xA9",
+                "\xE2\x80\x8E", "\xE2\x80\x8F", "\xD8\x9C",
+                "\xE2\x80\x8B", "\xE2\x80\x8C", "\xE2\x80\x8D", "\xEF\xBB\xBF"
+            };
+            for (size_t fi = 0u; fi < sizeof(kForbidden) / sizeof(kForbidden[0]); fi++) {
+                if (strstr(block, kForbidden[fi]) != NULL) abort();
             }
             free(block);
         }

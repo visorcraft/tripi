@@ -106,9 +106,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         tripi_json_free(j);
     }
 
-    /* 2. Strict JSON parser */
+    /* 2. Strict JSON parser (exercises SipHash KeySet, >=128-char finite numbers, strict UTF-8/NUL) */
     TriPiJson *js = tripi_json_parse_ex(src, size, TRIPI_JSON_PARSE_STRICT, err, sizeof(err));
-    tripi_json_free(js);
+    if (js) {
+        exercise_tree(js, 0);
+        tripi_json_free(js);
+    }
 
     /* 3. Shared strict config reader + declarative schema validation */
     TriPiJson *cfg = tripi_strict_cfg_parse(src, size, FUZZ_JSON_MAX_BYTES, err, sizeof(err));

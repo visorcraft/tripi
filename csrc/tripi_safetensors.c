@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_safetensors.h"
+#include "tripi_siphash.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -36,6 +37,8 @@ struct TriPiSafetensors {
     /* Open-addressing hash table for O(1) lookup + duplicate-key rejection */
     int64_t       *ht;
     uint64_t       ht_mask;
+    uint64_t       hash_k0;
+    uint64_t       hash_k1;
 };
 
 static void st_set_err(char *buf, size_t cap, const char *fmt, ...) {
@@ -46,13 +49,8 @@ static void st_set_err(char *buf, size_t cap, const char *fmt, ...) {
     va_end(ap);
 }
 
-static uint64_t fnv1a_str(const char *s) {
-    uint64_t h = 14695981039346656037ULL;
-    while (*s) {
-        h ^= (uint8_t)(*s++);
-        h *= 1099511628211ULL;
-    }
-    return h;
+static inline uint64_t st_hash_name(const TriPiSafetensors *st, const char *s) {
+    return tripi_siphash24(s, strlen(s), st->hash_k0, st->hash_k1);
 }
 
 static size_t dtype_elem_bytes(TriPiStDtype dt) {
@@ -91,7 +89,7 @@ static int st_ht_rebuild(TriPiSafetensors *st, uint64_t new_cap) {
     for (uint64_t i = 0; i < cap; i++) ht[i] = -1;
     uint64_t mask = cap - 1;
     for (uint64_t i = 0; i < st->n_tensors; i++) {
-        uint64_t slot = fnv1a_str(st->tensors[i].name) & mask;
+        uint64_t slot = st_hash_name(st, st->tensors[i].name) & mask;
         while (ht[slot] >= 0) slot = (slot + 1) & mask;
         ht[slot] = (int64_t)i;
     }
@@ -103,7 +101,7 @@ static int st_ht_rebuild(TriPiSafetensors *st, uint64_t new_cap) {
 
 static int st_insert_tensor(TriPiSafetensors *st, const TriPiStTensor *t, char *err, size_t err_cap) {
     if (st->ht) {
-        uint64_t slot = fnv1a_str(t->name) & st->ht_mask;
+        uint64_t slot = st_hash_name(st, t->name) & st->ht_mask;
         while (st->ht[slot] >= 0) {
             if (strcmp(st->tensors[st->ht[slot]].name, t->name) == 0) {
                 st_set_err(err, err_cap, "duplicate safetensors key: %s", t->name);
@@ -130,7 +128,7 @@ static int st_insert_tensor(TriPiSafetensors *st, const TriPiStTensor *t, char *
         }
     }
     st->tensors[st->n_tensors] = *t;
-    uint64_t slot = fnv1a_str(t->name) & st->ht_mask;
+    uint64_t slot = st_hash_name(st, t->name) & st->ht_mask;
     while (st->ht[slot] >= 0) slot = (slot + 1) & st->ht_mask;
     st->ht[slot] = (int64_t)st->n_tensors;
     st->n_tensors++;
@@ -676,6 +674,7 @@ TriPiSafetensors *tripi_st_open(const char *path, char *err_buf, size_t err_cap)
 
     TriPiSafetensors *st = (TriPiSafetensors *)calloc(1, sizeof(TriPiSafetensors));
     if (!st) { close(fd); return NULL; }
+    tripi_siphash24_random_key(&st->hash_k0, &st->hash_k1);
 
     if (S_ISREG(sb.st_mode)) {
         if (add_fd_shard(st, fd, path, &sb, err_buf, err_cap) != 0) { tripi_st_close(st); return NULL; }
@@ -757,6 +756,7 @@ TriPiSafetensors *tripi_st_open(const char *path, char *err_buf, size_t err_cap)
 TriPiSafetensors *tripi_st_open_buffer(const uint8_t *buf, size_t size, char *err_buf, size_t err_cap) {
     TriPiSafetensors *st = (TriPiSafetensors *)calloc(1, sizeof(TriPiSafetensors));
     if (!st) return NULL;
+    tripi_siphash24_random_key(&st->hash_k0, &st->hash_k1);
     if (parse_shard_buffer(st, buf, size, err_buf, err_cap) != 0) {
         tripi_st_close(st);
         return NULL;
@@ -789,7 +789,7 @@ const TriPiStTensor *tripi_st_tensor_at(const TriPiSafetensors *st, uint64_t idx
 
 const TriPiStTensor *tripi_st_find(const TriPiSafetensors *st, const char *name) {
     if (!st || !st->ht || !name) return NULL;
-    uint64_t slot = fnv1a_str(name) & st->ht_mask;
+    uint64_t slot = st_hash_name(st, name) & st->ht_mask;
     while (st->ht[slot] >= 0) {
         const TriPiStTensor *t = &st->tensors[st->ht[slot]];
         if (strcmp(t->name, name) == 0) return t;

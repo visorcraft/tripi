@@ -1,14 +1,18 @@
 /*
- * tripi_hash.h - Self-contained Pure-C SHA-256 and Multi-Shard GGUF Fingerprinting.
+ * tripi_hash.h - Self-contained Pure-C SHA-256, CSPRNG, Keyed SipHash-2-4,
+ *                and Multi-Shard GGUF Fingerprinting.
  *
  * Used across TNPU 3-way manifests, persistent CPU/GPU pack caches, drafter
- * manifests, benchmark prompt hashes, visual embedding keys, and split-prefix IDs.
+ * manifests, benchmark prompt hashes, visual embedding keys, split-prefix IDs,
+ * and DoS-resistant keyed hash tables.
  */
 #ifndef TRIPI_HASH_H
 #define TRIPI_HASH_H
 
 #include <stddef.h>
 #include <stdint.h>
+
+#include "tripi_siphash.h"
 
 #ifdef __cplusplus
 extern "C" {

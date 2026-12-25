@@ -697,7 +697,10 @@ static bool ie_inflate_block_huff(IeBitReader *br,
                                   const IeHuffTable *dist,
                                   uint8_t *out,
                                   size_t out_cap,
-                                  size_t *out_pos) {
+                                  size_t *out_pos,
+                                  uint64_t *steps,
+                                  uint64_t max_steps,
+                                  bool *step_exceeded) {
     static const uint16_t k_len_base[29] = {
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
         35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
@@ -717,6 +720,10 @@ static bool ie_inflate_block_huff(IeBitReader *br,
     };
 
     for (;;) {
+        if (++(*steps) > max_steps) {
+            if (step_exceeded) *step_exceeded = true;
+            return false;
+        }
         int sym = ie_huff_decode(br, litlen);
         if (sym < 0) return false;
         if (sym < 256) {
@@ -737,6 +744,11 @@ static bool ie_inflate_block_huff(IeBitReader *br,
             if (match_dist == 0u || match_dist > *out_pos) return false;
             if (match_len > out_cap - *out_pos) return false;
 
+            if (match_len > max_steps - *steps) {
+                if (step_exceeded) *step_exceeded = true;
+                return false;
+            }
+            *steps += (uint64_t)match_len;
             for (size_t k = 0; k < match_len; k++) {
                 out[*out_pos] = out[*out_pos - match_dist];
                 (*out_pos)++;
@@ -769,9 +781,35 @@ static bool ie_inflate_zlib(const uint8_t *zdata, size_t zlen,
     br.buf = zdata + 2u;
     br.len = zlen - 6u; /* Exclude 2-byte header and 4-byte trailing Adler-32 */
 
+    /* Hard DEFLATE block-count, empty-block, and step caps to block empty-block CPU bombs */
+    uint64_t max_blocks = 64ULL + ((uint64_t)expected_out_len / 64ULL);
+    if (max_blocks > 16384ULL) max_blocks = 16384ULL;
+    const uint64_t max_empty_blocks = 32ULL;
+    uint64_t max_steps = 65536ULL + ((uint64_t)expected_out_len * 4ULL);
+    if (max_steps > 268435456ULL) max_steps = 268435456ULL;
+
+    uint64_t block_count = 0u;
+    uint64_t empty_blocks = 0u;
+    uint64_t steps = 0u;
+
+    bool fixed_ready = false;
+    IeHuffTable fixed_lit, fixed_dist;
+
     size_t out_pos = 0u;
     uint32_t bfinal = 0u;
     while (!bfinal) {
+        if (++block_count > max_blocks) {
+            ie_set_err(err_buf, err_cap,
+                       "PNG DEFLATE block count exceeds hard cap (%" PRIu64 ")", max_blocks);
+            return false;
+        }
+        if (steps > max_steps - 64u) {
+            ie_set_err(err_buf, err_cap, "PNG DEFLATE step budget exceeded");
+            return false;
+        }
+        steps += 64u;
+
+        size_t block_start_out = out_pos;
         bfinal = ie_br_bits(&br, 1);
         uint32_t btype = ie_br_bits(&br, 2);
         if (br.err) {
@@ -802,25 +840,37 @@ static bool ie_inflate_zlib(const uint8_t *zdata, size_t zlen,
                 ie_set_err(err_buf, err_cap, "stored DEFLATE block out of bounds");
                 return false;
             }
+            if ((uint64_t)blen > max_steps - steps) {
+                ie_set_err(err_buf, err_cap, "PNG DEFLATE step budget exceeded");
+                return false;
+            }
+            steps += (uint64_t)blen;
             if (blen > 0u) {
                 memcpy(out + out_pos, br.buf + br.pos, (size_t)blen);
                 br.pos += (size_t)blen;
                 out_pos += (size_t)blen;
             }
         } else if (btype == 1u) {
-            uint8_t l_lens[288];
-            uint8_t d_lens[32];
-            for (int i = 0; i <= 143; i++) l_lens[i] = 8u;
-            for (int i = 144; i <= 255; i++) l_lens[i] = 9u;
-            for (int i = 256; i <= 279; i++) l_lens[i] = 7u;
-            for (int i = 280; i <= 287; i++) l_lens[i] = 8u;
-            for (int i = 0; i < 32; i++) d_lens[i] = 5u;
-
-            IeHuffTable lit_t, dist_t;
-            if (!ie_huff_build(&lit_t, l_lens, 288, false) ||
-                !ie_huff_build(&dist_t, d_lens, 32, false) ||
-                !ie_inflate_block_huff(&br, &lit_t, &dist_t, out, expected_out_len, &out_pos)) {
-                ie_set_err(err_buf, err_cap, "invalid fixed Huffman DEFLATE stream");
+            if (!fixed_ready) {
+                uint8_t l_lens[288];
+                uint8_t d_lens[32];
+                for (int i = 0; i <= 143; i++) l_lens[i] = 8u;
+                for (int i = 144; i <= 255; i++) l_lens[i] = 9u;
+                for (int i = 256; i <= 279; i++) l_lens[i] = 7u;
+                for (int i = 280; i <= 287; i++) l_lens[i] = 8u;
+                for (int i = 0; i < 32; i++) d_lens[i] = 5u;
+                if (!ie_huff_build(&fixed_lit, l_lens, 288, false) ||
+                    !ie_huff_build(&fixed_dist, d_lens, 32, false)) {
+                    ie_set_err(err_buf, err_cap, "invalid fixed Huffman DEFLATE table");
+                    return false;
+                }
+                fixed_ready = true;
+            }
+            bool step_hit = false;
+            if (!ie_inflate_block_huff(&br, &fixed_lit, &fixed_dist, out, expected_out_len,
+                                       &out_pos, &steps, max_steps, &step_hit)) {
+                ie_set_err(err_buf, err_cap, step_hit ? "PNG DEFLATE step budget exceeded"
+                                                      : "invalid fixed Huffman DEFLATE stream");
                 return false;
             }
         } else if (btype == 2u) {
@@ -853,6 +903,10 @@ static bool ie_inflate_zlib(const uint8_t *zdata, size_t zlen,
             int total = hlit + hdist;
             int idx = 0;
             while (idx < total) {
+                if (++steps > max_steps) {
+                    ie_set_err(err_buf, err_cap, "PNG DEFLATE step budget exceeded");
+                    return false;
+                }
                 int sym = ie_huff_decode(&br, &cl_t);
                 if (sym < 0) {
                     ie_set_err(err_buf, err_cap, "corrupt dynamic Huffman symbol");
@@ -891,15 +945,27 @@ static bool ie_inflate_zlib(const uint8_t *zdata, size_t zlen,
                 return false;
             }
             IeHuffTable lit_t, dist_t;
+            bool step_hit = false;
             if (!ie_huff_build(&lit_t, all_lens, hlit, false) ||
                 !ie_huff_build(&dist_t, all_lens + hlit, hdist, true) ||
-                !ie_inflate_block_huff(&br, &lit_t, &dist_t, out, expected_out_len, &out_pos)) {
-                ie_set_err(err_buf, err_cap, "invalid dynamic Huffman DEFLATE stream");
+                !ie_inflate_block_huff(&br, &lit_t, &dist_t, out, expected_out_len,
+                                       &out_pos, &steps, max_steps, &step_hit)) {
+                ie_set_err(err_buf, err_cap, step_hit ? "PNG DEFLATE step budget exceeded"
+                                                      : "invalid dynamic Huffman DEFLATE stream");
                 return false;
             }
         } else {
             ie_set_err(err_buf, err_cap, "reserved DEFLATE block type 3");
             return false;
+        }
+
+        if (out_pos == block_start_out) {
+            if (++empty_blocks > max_empty_blocks) {
+                ie_set_err(err_buf, err_cap,
+                           "PNG DEFLATE empty block count exceeds cap (%" PRIu64 ")",
+                           max_empty_blocks);
+                return false;
+            }
         }
     }
 
@@ -1195,6 +1261,18 @@ TriPiImageEditError tripi_image_decode_png(const uint8_t *png_bytes,
     if (color_type == 3u && !has_plte) {
         ie_set_err(err_buf, err_cap, "indexed PNG missing PLTE chunk");
         return TRIPI_IMGEDIT_ERR_INVALID_IMAGE;
+    }
+
+    /* Account for idat_total alongside raw_buf and rgba in working-memory budget BEFORE malloc */
+    {
+        uint64_t full_decode_peak = 0u;
+        if (!ie_add_u64(decode_peak, (uint64_t)idat_total, &full_decode_peak) ||
+            full_decode_peak > lim.max_working_mem_bytes) {
+            ie_set_err(err_buf, err_cap,
+                       "PNG decode peak working memory %" PRIu64 " (incl. %zu IDAT) exceeds ceiling %" PRIu64,
+                       full_decode_peak, idat_total, lim.max_working_mem_bytes);
+            return TRIPI_IMGEDIT_ERR_MEMORY_BUDGET;
+        }
     }
 
     uint8_t *idat_buf = (uint8_t *)malloc(idat_total);
@@ -2536,6 +2614,8 @@ typedef enum {
     MP_ST_ERROR    = 4
 } IeMpState;
 
+#define TRIPI_MP_MAX_BOUNDARY_LWSP 128u
+
 struct TriPiMultipartParser {
     TriPiMultipartLimits    limits;
     TriPiMultipartCallbacks cbs;
@@ -2557,8 +2637,8 @@ struct TriPiMultipartParser {
     size_t                  scratch_len;
     size_t                  scratch_cap;
 
-    /* Fixed O(1) sliding tail holdback buffer for body boundary detection */
-    uint8_t                 tail[TRIPI_MP_MAX_BOUNDARY_LEN + 16u];
+    /* Fixed O(1) sliding tail holdback buffer for body boundary + RFC 2046 LWSP detection */
+    uint8_t                 tail[TRIPI_MP_MAX_BOUNDARY_LEN + TRIPI_MP_MAX_BOUNDARY_LWSP + 16u];
     size_t                  tail_len;
 
     uint64_t                epilogue_bytes;
@@ -2721,6 +2801,13 @@ static TriPiImageEditError ie_mp_parse_headers(TriPiMultipartParser *p,
                 ie_set_err(err_buf, err_cap, "invalid part Content-Type length");
                 return TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX;
             }
+            for (size_t ci = 0u; ci < vlen; ci++) {
+                unsigned char c = (unsigned char)vs[ci];
+                if (c < 0x20u || c == 0x7Fu) {
+                    ie_set_err(err_buf, err_cap, "control character in part Content-Type");
+                    return TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX;
+                }
+            }
             memcpy(meta.content_type, vs, vlen);
             meta.content_type[vlen] = '\0';
             meta.has_content_type = true;
@@ -2796,8 +2883,8 @@ TriPiMultipartParser *tripi_multipart_init(const char *content_type,
     p->dlen = p->blen + 4u;
 
     size_t max_sc = p->limits.max_header_bytes;
-    if (p->limits.max_preamble_bytes + p->dlen + 4u > max_sc) {
-        max_sc = p->limits.max_preamble_bytes + p->dlen + 4u;
+    if (p->limits.max_preamble_bytes + p->dlen + TRIPI_MP_MAX_BOUNDARY_LWSP + 4u > max_sc) {
+        max_sc = p->limits.max_preamble_bytes + p->dlen + TRIPI_MP_MAX_BOUNDARY_LWSP + 4u;
     }
     p->scratch_cap = max_sc;
     p->scratch = (uint8_t *)malloc(p->scratch_cap);
@@ -2837,11 +2924,12 @@ TriPiImageEditError tripi_multipart_feed(TriPiMultipartParser *p,
 
     size_t pos = 0u;
     const size_t need = p->dlen + 2u; /* "\r\n--" + boundary + ("\r\n" or "--") */
+    const size_t max_tail = p->dlen + TRIPI_MP_MAX_BOUNDARY_LWSP + 2u;
 
     while (pos < len) {
         if (p->state == MP_ST_PREAMBLE) {
-            /* Accumulate until opening "--<boundary>(\r\n|--)" or "\r\n--<boundary>(\r\n|--)" */
-            size_t max_pre = p->limits.max_preamble_bytes + p->dlen + 2u;
+            /* Accumulate until opening "--<boundary>([LWSP]\r\n|--)" or "\r\n--<boundary>([LWSP]\r\n|--)" */
+            size_t max_pre = p->limits.max_preamble_bytes + p->dlen + TRIPI_MP_MAX_BOUNDARY_LWSP + 2u;
             if (max_pre > p->scratch_cap) max_pre = p->scratch_cap;
 
             while (pos < len) {
@@ -2851,38 +2939,68 @@ TriPiImageEditError tripi_multipart_feed(TriPiMultipartParser *p,
                 }
                 p->scratch[p->scratch_len++] = data[pos++];
 
-                /* Case 1: body begins directly with "--<boundary>" + 2 bytes */
-                size_t open_len = p->blen + 4u; /* "--" + boundary + ("\r\n" or "--") */
-                if (p->scratch_len >= open_len &&
-                    memcmp(p->scratch, p->delim + 2u, p->blen + 2u) == 0) {
-                    const uint8_t *suf = p->scratch + p->blen + 2u;
-                    if (suf[0] == '\r' && suf[1] == '\n') {
-                        p->scratch_len = 0u;
-                        p->state = MP_ST_HEADERS;
-                        break;
-                    } else if (suf[0] == '-' && suf[1] == '-') {
-                        p->scratch_len = 0u;
-                        p->saw_close_boundary = true;
-                        p->state = MP_ST_EPILOGUE;
-                        break;
+                /* Case 1: body begins directly with "--<boundary>" + ("--" or *(SP/HTAB) "\r\n") */
+                size_t open_hdr = p->blen + 2u; /* "--" + boundary */
+                if (p->scratch_len > open_hdr &&
+                    memcmp(p->scratch, p->delim + 2u, open_hdr) == 0) {
+                    const uint8_t *suf = p->scratch + open_hdr;
+                    size_t slen = p->scratch_len - open_hdr;
+                    if (suf[0] == '-') {
+                        if (slen == 1u) continue;
+                        if (suf[1] == '-') {
+                            p->scratch_len = 0u;
+                            p->saw_close_boundary = true;
+                            p->state = MP_ST_EPILOGUE;
+                            break;
+                        }
+                        ie_set_err(err_buf, err_cap, "malformed opening multipart boundary delimiter");
+                        return ie_mp_fail(p, TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
+                    } else if (suf[0] == '\r' || suf[0] == ' ' || suf[0] == '\t') {
+                        size_t lw = 0u;
+                        while (lw < slen && (suf[lw] == ' ' || suf[lw] == '\t')) lw++;
+                        if (lw > TRIPI_MP_MAX_BOUNDARY_LWSP) {
+                            ie_set_err(err_buf, err_cap, "excessive trailing whitespace after opening boundary");
+                            return ie_mp_fail(p, TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
+                        }
+                        if (lw == slen) continue; /* Need CRLF */
+                        if (suf[lw] == '\r') {
+                            if (lw + 1u == slen) continue; /* Need LF */
+                            if (suf[lw + 1u] == '\n') {
+                                p->scratch_len = 0u;
+                                p->state = MP_ST_HEADERS;
+                                break;
+                            }
+                        }
+                        ie_set_err(err_buf, err_cap, "malformed opening multipart boundary delimiter");
+                        return ie_mp_fail(p, TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
                     } else {
                         ie_set_err(err_buf, err_cap, "malformed opening multipart boundary delimiter");
                         return ie_mp_fail(p, TRIPI_IMGEDIT_ERR_MULTIPART_SYNTAX);
                     }
                 }
-                /* Case 2: optional preamble followed by "\r\n--<boundary>" + 2 bytes */
+                /* Case 2: optional preamble followed by "\r\n--<boundary>" + ("--" or *(SP/HTAB) "\r\n") */
                 if (p->scratch_len >= need) {
-                    size_t cand = p->scratch_len - need;
-                    if (memcmp(p->scratch + cand, p->delim, p->dlen) == 0) {
-                        const uint8_t *suf = p->scratch + cand + p->dlen;
-                        if (suf[0] == '\r' && suf[1] == '\n') {
+                    if (p->scratch[p->scratch_len - 2u] == '-' &&
+                        p->scratch[p->scratch_len - 1u] == '-' &&
+                        memcmp(p->scratch + p->scratch_len - need, p->delim, p->dlen) == 0) {
+                        p->scratch_len = 0u;
+                        p->saw_close_boundary = true;
+                        p->state = MP_ST_EPILOGUE;
+                        break;
+                    }
+                    if (p->scratch[p->scratch_len - 2u] == '\r' &&
+                        p->scratch[p->scratch_len - 1u] == '\n') {
+                        size_t j = p->scratch_len - 2u;
+                        size_t lw = 0u;
+                        while (j > p->dlen && lw < TRIPI_MP_MAX_BOUNDARY_LWSP &&
+                               (p->scratch[j - 1u] == ' ' || p->scratch[j - 1u] == '\t')) {
+                            j--;
+                            lw++;
+                        }
+                        if (j >= p->dlen &&
+                            memcmp(p->scratch + j - p->dlen, p->delim, p->dlen) == 0) {
                             p->scratch_len = 0u;
                             p->state = MP_ST_HEADERS;
-                            break;
-                        } else if (suf[0] == '-' && suf[1] == '-') {
-                            p->scratch_len = 0u;
-                            p->saw_close_boundary = true;
-                            p->state = MP_ST_EPILOGUE;
                             break;
                         }
                     }
@@ -2932,18 +3050,43 @@ TriPiImageEditError tripi_multipart_feed(TriPiMultipartParser *p,
                 }
             }
 
-            /* Fill fixed sliding tail holdback buffer (size <= need <= 76 bytes) */
-            while (pos < len && p->tail_len < need) {
+            /* Fill fixed O(1) sliding tail holdback buffer (matching "\r\n--<boundary>" +
+             * either "--" or RFC 2046 optional trailing linear whitespace *(SP/HTAB) + "\r\n"). */
+            while (pos < len && p->tail_len < max_tail) {
                 p->tail[p->tail_len++] = data[pos++];
 
                 /* Check prefix against delim "\r\n--<boundary>" as soon as bytes arrive */
                 size_t cmp_len = (p->tail_len <= p->dlen) ? p->tail_len : p->dlen;
                 bool prefix_ok = (memcmp(p->tail, p->delim, cmp_len) == 0);
 
-                if (prefix_ok && p->tail_len == need) {
-                    uint8_t s0 = p->tail[p->dlen];
-                    uint8_t s1 = p->tail[p->dlen + 1u];
-                    if ((s0 == '\r' && s1 == '\n') || (s0 == '-' && s1 == '-')) {
+                if (prefix_ok && p->tail_len > p->dlen) {
+                    const uint8_t *after = p->tail + p->dlen;
+                    size_t alen = p->tail_len - p->dlen;
+                    int matched = 0; /* 0 = pending, 1 = next part, 2 = close boundary */
+
+                    if (after[0] == '-') {
+                        if (alen == 2u) {
+                            if (after[1] == '-') matched = 2;
+                            else prefix_ok = false;
+                        }
+                    } else if (after[0] == '\r' || after[0] == ' ' || after[0] == '\t') {
+                        uint8_t cur_b = after[alen - 1u];
+                        if (alen >= 2u && after[alen - 2u] == '\r') {
+                            if (cur_b == '\n') matched = 1;
+                            else prefix_ok = false;
+                        } else if (cur_b == ' ' || cur_b == '\t') {
+                            if (alen > TRIPI_MP_MAX_BOUNDARY_LWSP) prefix_ok = false;
+                        } else if (cur_b == '\r') {
+                            /* Valid start of CRLF after optional LWSP; wait for LF */
+                        } else {
+                            prefix_ok = false;
+                        }
+                    } else {
+                        /* False match inside binary body (e.g. "\r\n--boundaryX") */
+                        prefix_ok = false;
+                    }
+
+                    if (matched != 0) {
                         p->tail_len = 0u;
                         if (p->cbs.on_part_end) {
                             TriPiImageEditError erc = p->cbs.on_part_end(&p->cur_meta,
@@ -2952,16 +3095,13 @@ TriPiImageEditError tripi_multipart_feed(TriPiMultipartParser *p,
                                                                          err_buf, err_cap);
                             if (erc != TRIPI_IMGEDIT_OK) return ie_mp_fail(p, erc);
                         }
-                        if (s0 == '-') {
+                        if (matched == 2) {
                             p->saw_close_boundary = true;
                             p->state = MP_ST_EPILOGUE;
                         } else {
                             p->state = MP_ST_HEADERS;
                         }
                         break;
-                    } else {
-                        /* False match inside binary body (e.g. "\r\n--boundaryX") */
-                        prefix_ok = false;
                     }
                 }
 
