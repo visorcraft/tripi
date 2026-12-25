@@ -51,8 +51,12 @@
 
 #include "tripi_affinity.h"
 #include "tripi_anima.h"
+#include "tripi_anima_dit.h"
+#include "tripi_anima_vae.h"
 #include "tripi_anthropic.h"
+#include "tripi_audio.h"
 #include "tripi_auth.h"
+#include "tripi_ckpt_transfer.h"
 #include "tripi_embed_static.h"
 #include "tripi_episodic_archive.h"
 #include "tripi_fanout.h"
@@ -60,6 +64,8 @@
 #include "tripi_gemini.h"
 #include "tripi_gen_compat.h"
 #include "tripi_ideogram4.h"
+#include "tripi_image_edit.h"
+#include "tripi_kokoro.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
 #include "tripi_engine_priv.h"
@@ -92,13 +98,20 @@
 #include "tripi_server_http.h"
 #include "tripi_server_lifecycle.h"
 #include "tripi_server_models.h"
+#include "tripi_server_routes_audio.h"
+#include "tripi_server_routes_ckpt.h"
+#include "tripi_server_routes_imgedit.h"
 #include "tripi_server_routes_int.h"
+#include "tripi_server_routes_video.h"
 #include "tripi_strict_cfg.h"
 #include "tripi_time.h"
 #include "tripi_tls.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
 #include "tripi_version.h"
+#include "tripi_video_gen.h"
+#include "tripi_wan21.h"
+#include "tripi_whisper.h"
 
 #include <limits.h>
 #include <math.h>
@@ -204,6 +217,33 @@ typedef struct {
     bool                    is_legacy_single;
 } ServerFactoryCfg;
 
+#define SERVER_CKPT_V4_STORE_MAX_ENTRIES 16u
+#define SERVER_CKPT_V4_STORE_MAX_BYTES   (128u * 1024u * 1024u)
+
+typedef struct {
+    bool                   used;
+    uint64_t               seq;
+    char                   tenant_id[TRIPI_CKPT_XFER_TENANT_MAX];
+    char                   handle[68];
+    char                   prefix_digest[TRIPI_SHA256_HEX];
+    char                   model_sha256[TRIPI_SHA256_HEX];
+    char                   tokenizer_sha256[TRIPI_SHA256_HEX];
+    char                   adapter_sha256[TRIPI_SHA256_HEX];
+    TriPiKvProfileIdentity kv_layout;
+    uint32_t               n_tokens;
+    uint64_t               page_id;
+    uint8_t               *blob;
+    size_t                 len;
+} ServerCkptV4Entry;
+
+typedef struct {
+    pthread_mutex_t   mu;
+    bool              mu_inited;
+    uint64_t          seq_counter;
+    size_t            total_bytes;
+    ServerCkptV4Entry entries[SERVER_CKPT_V4_STORE_MAX_ENTRIES];
+} ServerCkptV4Store;
+
 typedef struct {
     /* S5 Model-scoped runtime manager (owns ALL engines, schedulers, tokenizers,
      * prefix caches, MKKV caches, mm/detect/image/embed_static states!) */
@@ -273,6 +313,27 @@ typedef struct {
      * remote media fetch, bounded PDF, Ollama hub, KV profile & batch eligibility). */
     TriPiServerP4State      p4;
 
+    /* Phase 5 modular server subsystems (X5 Checkpoint Transfer, D5 Image Edits/Variations,
+     * X7 Whisper ASR + Kokoro-82M TTS, X8 Wan 2.1 1.3B Video Generation). */
+    TriPiCkptRoutesState      ckpt_routes;
+    bool                      ckpt_routes_inited;
+    ServerCkptV4Store         ckpt_v4_store;
+    TriPiCkptExportStateFn    ckpt_export_override;
+    TriPiCkptImportStateFn    ckpt_import_override;
+    void                     *ckpt_override_user;
+
+    TriPiServerImgEditState  *imgedit_routes;
+    const TriPiImageEditRegistry *imgedit_registry;
+    TriPiImgEditResolveBackendFn  imgedit_resolve_override;
+    TriPiImgEditReleaseBackendFn  imgedit_release_override;
+    void                         *imgedit_override_user;
+
+    TriPiWhisper             *whisper;
+    TriPiKokoro              *kokoro;
+    TriPiAudioRoutesState    *audio_routes;
+
+    TriPiVideoRouteState     *video_routes;
+
     pthread_mutex_t         stat_mu;
     uint64_t                req_total;
     uint64_t                req_ok;
@@ -320,6 +381,7 @@ static TriPiMetricsApi server_api_for_path(const char *path) {
     if (!path || !path[0]) return TRIPI_METRICS_API_UNKNOWN;
     if (strncmp(path, "/api/", 5) == 0) return TRIPI_METRICS_API_OLLAMA;
     if (strncmp(path, "/v1/admin/", 10) == 0) return TRIPI_METRICS_API_ADMIN;
+    if (strncmp(path, "/v1/internal/", 13) == 0) return TRIPI_METRICS_API_SYSTEM;
     if (strcmp(path, "/v1/messages") == 0 || strcmp(path, "/v1/messages/count_tokens") == 0) {
         return TRIPI_METRICS_API_ANTHROPIC;
     }
@@ -10881,6 +10943,1079 @@ static void route_gemini_post_p4(TriPiHttpConn *conn, const TriPiHttpReq *req, v
     free(pre_body);
 }
 
+/* ============================================================================
+ * Phase 5 Modular Server Subsystems:
+ *   - 5B (X5): Live Cross-Replica Checkpoint Transfer (/v1/internal/checkpoints/{export,import})
+ *   - 5C (D5): Image Edits & Variations (/v1/images/{edits,variations})
+ *   - 5E (X7): Whisper ASR + Kokoro-82M TTS (/v1/audio/{transcriptions,translations,speech})
+ *   - 5E (X8): Wan 2.1 1.3B T2V Video Generation (/v1/videos/generations*)
+ * ============================================================================ */
+
+static void server_ckpt_v4_store_init(ServerCkptV4Store *st) {
+    if (!st || st->mu_inited) return;
+    memset(st, 0, sizeof(*st));
+    pthread_mutex_init(&st->mu, NULL);
+    st->mu_inited = true;
+}
+
+static void server_ckpt_v4_store_destroy(ServerCkptV4Store *st) {
+    if (!st || !st->mu_inited) return;
+    pthread_mutex_lock(&st->mu);
+    for (size_t i = 0u; i < SERVER_CKPT_V4_STORE_MAX_ENTRIES; i++) {
+        free(st->entries[i].blob);
+        memset(&st->entries[i], 0, sizeof(st->entries[i]));
+    }
+    st->total_bytes = 0u;
+    pthread_mutex_unlock(&st->mu);
+    pthread_mutex_destroy(&st->mu);
+    st->mu_inited = false;
+}
+
+static void server_ckpt_fill_default_kv_layout(TriPiCkptTransferManifest *m,
+                                               const char *model_id,
+                                               uint32_t n_layers,
+                                               uint32_t kv_heads,
+                                               uint32_t head_dim,
+                                               uint32_t tmax,
+                                               TriPiKvCodec codec,
+                                               uint32_t n_tokens) {
+    if (!m) return;
+    uint32_t eff_toks = n_tokens > 0u ? n_tokens : 1u;
+    uint32_t eff_tmax = tmax >= eff_toks ? tmax : eff_toks;
+    TriPiKvAllocConfig alloc;
+    memset(&alloc, 0, sizeof(alloc));
+    alloc.n_layers             = n_layers > 0u ? n_layers : 1u;
+    alloc.kv_heads             = kv_heads > 0u ? kv_heads : 1u;
+    alloc.head_dim             = head_dim > 0u ? head_dim : 64u;
+    alloc.max_tmax             = eff_tmax;
+    alloc.supported_codec_mask = TRIPI_KV_CODEC_BIT_ALL;
+    snprintf(alloc.model_id, sizeof(alloc.model_id), "%s",
+             (model_id && model_id[0]) ? model_id : "tripi-model");
+
+    TriPiKvSlotProfile prof;
+    memset(&prof, 0, sizeof(prof));
+    snprintf(prof.name, sizeof(prof.name), "%s", tripi_kv_codec_name(codec));
+    prof.codec          = codec;
+    prof.tmax           = eff_tmax;
+    prof.layout_version = TRIPI_KV_PROFILE_LAYOUT_VERSION;
+    (void)tripi_ckpt_transfer_bind_kv_profile(m, &alloc, &prof, eff_toks);
+}
+
+static bool server_hex64_valid_lower(const char *s) {
+    if (!s) return false;
+    for (size_t i = 0u; i < 64u; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return s[64] == '\0';
+}
+
+static void server_fill_hex64_or_hash(char dst[TRIPI_SHA256_HEX],
+                                      const char *cand1,
+                                      const char *cand2,
+                                      const char *fallback_tag) {
+    if (server_hex64_valid_lower(cand1)) {
+        memcpy(dst, cand1, TRIPI_SHA256_HEX);
+        return;
+    }
+    if (server_hex64_valid_lower(cand2)) {
+        memcpy(dst, cand2, TRIPI_SHA256_HEX);
+        return;
+    }
+    const char *tag = (fallback_tag && fallback_tag[0]) ? fallback_tag : "tripi:default";
+    tripi_sha256_bytes_hex(tag, strlen(tag), dst);
+}
+
+static int server_ckpt_v4_store_put(ServerCkptV4Store *st,
+                                    const char *tenant_id,
+                                    const char *handle,
+                                    const char *prefix_digest,
+                                    uint64_t page_id,
+                                    const TriPiCkptTransferManifest *meta_opt,
+                                    const uint8_t *blob,
+                                    size_t len,
+                                    char *err_buf, size_t err_cap) {
+    if (!st || !st->mu_inited || !blob || len == 0u) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid v4 checkpoint snapshot");
+        return -1;
+    }
+    if (len > SERVER_CKPT_V4_STORE_MAX_BYTES) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "v4 snapshot exceeds store memory limit");
+        return -1;
+    }
+    TriPiCkptV4SnapshotSummary sum;
+    memset(&sum, 0, sizeof(sum));
+    if (tripi_ckpt_v4_snapshot_parse(blob, len, &sum, NULL, 0u, NULL, err_buf, err_cap) != TRIPI_CKPT_XFER_OK) {
+        return -1;
+    }
+
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM storing v4 snapshot");
+        return -1;
+    }
+    memcpy(copy, blob, len);
+
+    const char *eff_tenant = (tenant_id && tenant_id[0]) ? tenant_id : "default";
+    char blob_sha[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(blob, len, blob_sha);
+
+    char eff_handle[68];
+    if (handle && handle[0]) {
+        snprintf(eff_handle, sizeof(eff_handle), "%s", handle);
+    } else {
+        snprintf(eff_handle, sizeof(eff_handle), "v4_%.24s", blob_sha);
+    }
+
+    pthread_mutex_lock(&st->mu);
+    /* Find existing slot matching (tenant, handle) or an empty/oldest slot */
+    ssize_t slot = -1;
+    for (size_t i = 0u; i < SERVER_CKPT_V4_STORE_MAX_ENTRIES; i++) {
+        if (st->entries[i].used &&
+            strcmp(st->entries[i].tenant_id, eff_tenant) == 0 &&
+            strcmp(st->entries[i].handle, eff_handle) == 0) {
+            slot = (ssize_t)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (size_t i = 0u; i < SERVER_CKPT_V4_STORE_MAX_ENTRIES; i++) {
+            if (!st->entries[i].used) {
+                slot = (ssize_t)i;
+                break;
+            }
+        }
+    }
+    if (slot < 0) {
+        uint64_t best_seq = UINT64_MAX;
+        for (size_t i = 0u; i < SERVER_CKPT_V4_STORE_MAX_ENTRIES; i++) {
+            if (st->entries[i].seq < best_seq) {
+                best_seq = st->entries[i].seq;
+                slot = (ssize_t)i;
+            }
+        }
+    }
+
+    if (st->entries[slot].used) {
+        if (st->total_bytes >= st->entries[slot].len) st->total_bytes -= st->entries[slot].len;
+        free(st->entries[slot].blob);
+        memset(&st->entries[slot], 0, sizeof(st->entries[slot]));
+    }
+    /* Evict oldest entries until total_bytes + len <= cap */
+    while (st->total_bytes + len > SERVER_CKPT_V4_STORE_MAX_BYTES) {
+        ssize_t victim = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (size_t i = 0u; i < SERVER_CKPT_V4_STORE_MAX_ENTRIES; i++) {
+            if (st->entries[i].used && st->entries[i].seq < best_seq) {
+                best_seq = st->entries[i].seq;
+                victim = (ssize_t)i;
+            }
+        }
+        if (victim < 0) break;
+        if (st->total_bytes >= st->entries[victim].len) st->total_bytes -= st->entries[victim].len;
+        free(st->entries[victim].blob);
+        memset(&st->entries[victim], 0, sizeof(st->entries[victim]));
+    }
+
+    ServerCkptV4Entry *e = &st->entries[slot];
+    e->used = true;
+    e->seq  = ++st->seq_counter;
+    snprintf(e->tenant_id, sizeof(e->tenant_id), "%s", eff_tenant);
+    snprintf(e->handle, sizeof(e->handle), "%s", eff_handle);
+    server_fill_hex64_or_hash(e->prefix_digest,
+                              prefix_digest,
+                              meta_opt ? meta_opt->prefix_tokens_sha256 : NULL,
+                              blob_sha);
+    server_fill_hex64_or_hash(e->model_sha256,
+                              meta_opt ? meta_opt->model_sha256 : NULL,
+                              NULL,
+                              "tripi:v4:model");
+    server_fill_hex64_or_hash(e->tokenizer_sha256,
+                              meta_opt ? meta_opt->tokenizer_sha256 : NULL,
+                              NULL,
+                              "tripi:v4:tokenizer");
+    if (meta_opt && server_hex64_valid_lower(meta_opt->adapter_sha256)) {
+        memcpy(e->adapter_sha256, meta_opt->adapter_sha256, TRIPI_SHA256_HEX);
+    } else {
+        (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, e->adapter_sha256);
+    }
+    if (meta_opt && meta_opt->kv_layout.magic == TRIPI_KV_CKPT_MAGIC &&
+        server_hex64_valid_lower(meta_opt->kv_layout.layout_digest)) {
+        e->kv_layout = meta_opt->kv_layout;
+    } else {
+        TriPiCkptTransferManifest tmp_m;
+        tripi_ckpt_transfer_manifest_init(&tmp_m);
+        uint32_t nt = (meta_opt && meta_opt->n_tokens > 0u) ? meta_opt->n_tokens
+                                                            : (sum.position > 0u ? sum.position : 1u);
+        TriPiKvCodec kc = (sum.k_fmt == TRIPI_KV_Q8_0) ? TRIPI_KV_CODEC_Q8_0 : TRIPI_KV_CODEC_F16;
+        server_ckpt_fill_default_kv_layout(&tmp_m, "tripi-v4", sum.n_layers, 1u,
+                                           sum.hidden > 0u ? sum.hidden : 64u,
+                                           nt > 4096u ? nt : 4096u, kc, nt);
+        e->kv_layout = tmp_m.kv_layout;
+    }
+    e->n_tokens = (meta_opt && meta_opt->n_tokens > 0u) ? meta_opt->n_tokens
+                                                        : (sum.position > 0u ? sum.position : 1u);
+    e->page_id  = page_id > 0ULL ? page_id : (meta_opt && meta_opt->page_id > 0ULL ? meta_opt->page_id : 1ULL);
+    e->blob     = copy;
+    e->len      = len;
+    st->total_bytes += len;
+    pthread_mutex_unlock(&st->mu);
+    return 0;
+}
+
+static int server_ckpt_v4_store_copy(ServerCkptV4Store *st,
+                                     const char *tenant_id,
+                                     const char *handle,
+                                     const char *prefix_digest,
+                                     uint64_t page_id,
+                                     TriPiCkptTransferManifest *out_meta,
+                                     uint8_t **out_blob,
+                                     size_t *out_len) {
+    if (!st || !st->mu_inited || !out_blob || !out_len) return -1;
+    *out_blob = NULL;
+    *out_len  = 0u;
+    const char *eff_tenant = (tenant_id && tenant_id[0]) ? tenant_id : "default";
+
+    pthread_mutex_lock(&st->mu);
+    const ServerCkptV4Entry *found = NULL;
+    for (size_t i = 0u; i < SERVER_CKPT_V4_STORE_MAX_ENTRIES; i++) {
+        const ServerCkptV4Entry *e = &st->entries[i];
+        if (!e->used) continue;
+        if (strcmp(e->tenant_id, eff_tenant) != 0) continue;
+        if (handle && handle[0]) {
+            if (strcmp(e->handle, handle) != 0) continue;
+        } else if (prefix_digest && prefix_digest[0]) {
+            if (strcmp(e->prefix_digest, prefix_digest) != 0) continue;
+        } else if (page_id > 0ULL) {
+            if (e->page_id != page_id) continue;
+        }
+        if (!found || e->seq > found->seq) found = e;
+    }
+    if (!found) {
+        pthread_mutex_unlock(&st->mu);
+        return -1;
+    }
+    uint8_t *copy = (uint8_t *)malloc(found->len);
+    if (!copy) {
+        pthread_mutex_unlock(&st->mu);
+        return -1;
+    }
+    memcpy(copy, found->blob, found->len);
+    *out_blob = copy;
+    *out_len  = found->len;
+    if (out_meta) {
+        memcpy(out_meta->model_sha256, found->model_sha256, TRIPI_SHA256_HEX);
+        memcpy(out_meta->tokenizer_sha256, found->tokenizer_sha256, TRIPI_SHA256_HEX);
+        memcpy(out_meta->adapter_sha256, found->adapter_sha256, TRIPI_SHA256_HEX);
+        memcpy(out_meta->prefix_tokens_sha256, found->prefix_digest, TRIPI_SHA256_HEX);
+        out_meta->kv_layout = found->kv_layout;
+        out_meta->n_tokens  = found->n_tokens;
+        out_meta->page_id   = found->page_id;
+    }
+    pthread_mutex_unlock(&st->mu);
+    return 0;
+}
+
+static int server_ckpt_auth_check_cb(void *user_ctx,
+                                     const TriPiHttpConn *conn,
+                                     const TriPiHttpReq *req,
+                                     bool is_import,
+                                     char *out_tenant_id,
+                                     size_t out_tenant_cap,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    (void)user_ctx; (void)req; (void)is_import; (void)err_buf; (void)err_cap;
+    if (out_tenant_id && out_tenant_cap > 0u) out_tenant_id[0] = '\0';
+    TriPiAuthPrincipal princ;
+    if (server_p4_get_principal(conn, &princ) &&
+        princ.mode == TRIPI_AUTH_MODE_SCOPED &&
+        princ.tenant_id[0] != '\0') {
+        if (out_tenant_id && out_tenant_cap > 0u) {
+            snprintf(out_tenant_id, out_tenant_cap, "%s", princ.tenant_id);
+        }
+    }
+    return 0;
+}
+
+static int server_ckpt_export_state_cb(void *user_ctx,
+                                       const TriPiCkptExportRequest *req,
+                                       TriPiCkptExportBundle *out_bundle,
+                                       int *out_http_status,
+                                       char *err_buf,
+                                       size_t err_cap) {
+    ServerState *srv = (ServerState *)user_ctx;
+    if (!srv || !req || !out_bundle) {
+        if (out_http_status) *out_http_status = 500;
+        return -1;
+    }
+    if (srv->ckpt_export_override) {
+        return srv->ckpt_export_override(srv->ckpt_override_user, req, out_bundle,
+                                         out_http_status, err_buf, err_cap);
+    }
+
+    const char *eff_tenant = req->tenant_id[0] ? req->tenant_id : "default";
+    bool want_mkkv   = !req->has_preferred_format || (req->preferred_format == TRIPI_CKPT_FMT_MKKV_V2);
+    bool want_chsp   = !req->has_preferred_format || (req->preferred_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1);
+    bool want_mhsp   = !req->has_preferred_format || (req->preferred_format == TRIPI_CKPT_FMT_HYBRID_MHSP_V1);
+    bool want_v4     = !req->has_preferred_format || (req->preferred_format == TRIPI_CKPT_FMT_V4_SNAPSHOT);
+
+    /* 1. Gemma-4 MKKV v2 page from model-scoped TriPiMkkvCache */
+    if (want_mkkv && srv->models && req->handle[0]) {
+        TriPiModelLease mlease;
+        memset(&mlease, 0, sizeof(mlease));
+        int mhttp = 503;
+        if (tripi_server_models_resolve_and_acquire(
+                srv->models, req->model[0] ? req->model : NULL,
+                TRIPI_SRV_OP_MKKV, false, &mlease, &mhttp, NULL, 0u) == TRIPI_SRV_MODELS_OK) {
+            TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
+            if (rt && rt->mkkv_cache) {
+                TriPiMkkvCacheEntry *ent = tripi_mkkv_cache_get_ref(rt->mkkv_cache, eff_tenant, req->handle);
+                if (ent && ent->blob && ent->len > 0u) {
+                    uint8_t *copy = (uint8_t *)malloc(ent->len);
+                    if (!copy) {
+                        tripi_mkkv_cache_release(rt->mkkv_cache, ent);
+                        (void)tripi_server_models_release_lease(srv->models, &mlease);
+                        if (out_http_status) *out_http_status = 500;
+                        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM exporting MKKV page");
+                        return -1;
+                    }
+                    memcpy(copy, ent->blob, ent->len);
+                    TriPiCkptTransferManifest *m = &out_bundle->manifest;
+                    server_fill_hex64_or_hash(m->model_sha256,
+                                              srv->has_model_fingerprint ? srv->model_fingerprint : NULL,
+                                              rt->digest[0] ? rt->digest : NULL,
+                                              rt->model_id[0] ? rt->model_id : "gemma4-mkkv");
+                    server_fill_hex64_or_hash(m->tokenizer_sha256,
+                                              srv->has_tokenizer_fingerprint ? srv->tokenizer_fingerprint : NULL,
+                                              NULL,
+                                              rt->model_id[0] ? rt->model_id : "gemma4-tok");
+                    if (server_hex64_valid_lower(rt->adapter_digest)) {
+                        memcpy(m->adapter_sha256, rt->adapter_digest, TRIPI_SHA256_HEX);
+                        m->flags |= TRIPI_CKPT_FLAG_HAS_ADAPTERS;
+                    } else {
+                        (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, m->adapter_sha256);
+                    }
+                    server_fill_hex64_or_hash(m->prefix_tokens_sha256,
+                                              ent->provenance.compatible_prefix_sha256[0] ? ent->provenance.compatible_prefix_sha256 : NULL,
+                                              ent->content_sha256,
+                                              req->handle);
+                    m->page_id = req->page_id > 0ULL ? req->page_id : 1ULL;
+                    snprintf(m->tenant_id, sizeof(m->tenant_id), "%s", eff_tenant);
+                    uint32_t nl = ent->n_layers > 0u ? (uint32_t)ent->n_layers : 1u;
+                    uint32_t kh = ent->n_kv_heads > 0u ? (uint32_t)ent->n_kv_heads : 1u;
+                    uint32_t tmax = (rt->info.tmax > 0) ? (uint32_t)rt->info.tmax : 4096u;
+                    if (ent->n_tokens > tmax) tmax = ent->n_tokens;
+                    int s_rc = tripi_ckpt_transfer_seal_mkkv_v2(m, copy, ent->len, NULL, err_buf, err_cap);
+                    if (s_rc == TRIPI_CKPT_XFER_OK) {
+                        server_ckpt_fill_default_kv_layout(m, rt->model_id, nl, kh, 128u, tmax,
+                                                           TRIPI_KV_CODEC_Q8_0, m->n_tokens);
+                    }
+                    tripi_mkkv_cache_release(rt->mkkv_cache, ent);
+                    (void)tripi_server_models_release_lease(srv->models, &mlease);
+                    if (s_rc != TRIPI_CKPT_XFER_OK) {
+                        free(copy);
+                        if (out_http_status) *out_http_status = tripi_server_ckpt_status_to_http((TriPiCkptTransferStatus)s_rc);
+                        return -1;
+                    }
+                    out_bundle->payload_data = copy;
+                    out_bundle->payload_len  = ent->len;
+                    return 0;
+                }
+                if (ent) tripi_mkkv_cache_release(rt->mkkv_cache, ent);
+            }
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+        }
+    }
+
+    /* 2. Cascade 3 CHSP v1 / Qwen4 MHSP v1 hybrid-state page from srv->hybrid_cache */
+    if ((want_chsp || want_mhsp) && srv->hybrid_cache && req->handle[0]) {
+        TriPiHybridPageInfo hinfo;
+        TriPiHybridEnvelope henv;
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        memset(&hinfo, 0, sizeof(hinfo));
+        memset(&henv, 0, sizeof(henv));
+        if (tripi_hybrid_cache_copy(srv->hybrid_cache, eff_tenant, req->handle,
+                                    &hinfo, &henv, &blob, &blen) &&
+            blob && blen > 0u) {
+            bool fam_ok = (henv.family == TRIPI_HYBRID_FAMILY_CASCADE && want_chsp) ||
+                          (henv.family == TRIPI_HYBRID_FAMILY_QWEN4   && want_mhsp);
+            if (fam_ok) {
+                TriPiCkptTransferManifest *m = &out_bundle->manifest;
+                TriPiCkptHybridPageInfo hpi;
+                memset(&hpi, 0, sizeof(hpi));
+                int s_rc = tripi_ckpt_transfer_seal_hybrid_page(m, blob, blen, &hpi, err_buf, err_cap);
+                if (s_rc != TRIPI_CKPT_XFER_OK) {
+                    free(blob);
+                    if (out_http_status) *out_http_status = tripi_server_ckpt_status_to_http((TriPiCkptTransferStatus)s_rc);
+                    return -1;
+                }
+                m->page_id = req->page_id > 0ULL ? req->page_id : 1ULL;
+                snprintf(m->tenant_id, sizeof(m->tenant_id), "%s", eff_tenant);
+                uint32_t tmax = hpi.tmax >= m->n_tokens ? hpi.tmax : m->n_tokens;
+                TriPiKvCodec kc = (hpi.kv_type == 1u) ? TRIPI_KV_CODEC_Q8_0 : TRIPI_KV_CODEC_F16;
+                server_ckpt_fill_default_kv_layout(
+                    m,
+                    (henv.family == TRIPI_HYBRID_FAMILY_CASCADE) ? "cascade3-chsp" : "qwen4-mhsp",
+                    1u, 1u, 64u, tmax, kc, m->n_tokens);
+                out_bundle->payload_data = blob;
+                out_bundle->payload_len  = blen;
+                return 0;
+            }
+            free(blob);
+        }
+    }
+
+    /* 3. Generic v4 TriPiSnapshot ("TV4S" v1) from srv->ckpt_v4_store */
+    if (want_v4) {
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        TriPiCkptTransferManifest *m = &out_bundle->manifest;
+        if (server_ckpt_v4_store_copy(&srv->ckpt_v4_store, eff_tenant,
+                                      req->handle, req->prefix_digest, req->page_id,
+                                      m, &blob, &blen) == 0 &&
+            blob && blen > 0u) {
+            snprintf(m->tenant_id, sizeof(m->tenant_id), "%s", eff_tenant);
+            int s_rc = tripi_ckpt_transfer_seal_v4_snapshot(m, blob, blen, NULL, err_buf, err_cap);
+            if (s_rc != TRIPI_CKPT_XFER_OK) {
+                free(blob);
+                if (out_http_status) *out_http_status = tripi_server_ckpt_status_to_http((TriPiCkptTransferStatus)s_rc);
+                return -1;
+            }
+            if (m->kv_layout.magic != TRIPI_KV_CKPT_MAGIC ||
+                m->kv_layout.saved_tokens != m->n_tokens ||
+                m->n_tokens > m->kv_layout.tmax) {
+                uint32_t tmax = m->kv_layout.tmax >= m->n_tokens ? m->kv_layout.tmax : m->n_tokens;
+                server_ckpt_fill_default_kv_layout(m, req->model[0] ? req->model : "tripi-v4",
+                                                   1u, 1u, 64u, tmax, TRIPI_KV_CODEC_Q8_0, m->n_tokens);
+            }
+            out_bundle->payload_data = blob;
+            out_bundle->payload_len  = blen;
+            return 0;
+        }
+    }
+
+    if (out_http_status) *out_http_status = 404;
+    if (err_buf && err_cap > 0u) {
+        snprintf(err_buf, err_cap, "no matching checkpoint state found for export");
+    }
+    return -1;
+}
+
+static int server_ckpt_import_state_cb(void *user_ctx,
+                                       const TriPiCkptTransferManifest *manifest,
+                                       const uint8_t *payload_data,
+                                       size_t payload_len,
+                                       const char *handle_opt,
+                                       int *out_http_status,
+                                       char *err_buf,
+                                       size_t err_cap) {
+    ServerState *srv = (ServerState *)user_ctx;
+    if (!srv || !manifest || !payload_data || payload_len == 0u) {
+        if (out_http_status) *out_http_status = 400;
+        return -1;
+    }
+    if (srv->ckpt_import_override) {
+        return srv->ckpt_import_override(srv->ckpt_override_user, manifest,
+                                         payload_data, payload_len, handle_opt,
+                                         out_http_status, err_buf, err_cap);
+    }
+
+    const char *eff_tenant = manifest->tenant_id[0] ? manifest->tenant_id : "default";
+
+    /* 1. Gemma-4 MKKV v2 import -> live model-scoped TriPiMkkvCache */
+    if (manifest->state_format == TRIPI_CKPT_FMT_MKKV_V2) {
+        if (!srv->models) {
+            if (out_http_status) *out_http_status = 503;
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "model manager unavailable");
+            return -1;
+        }
+        TriPiModelLease mlease;
+        memset(&mlease, 0, sizeof(mlease));
+        int mhttp = 503;
+        int mrc = tripi_server_models_resolve_and_acquire(
+            srv->models, NULL, TRIPI_SRV_OP_MKKV, false,
+            &mlease, &mhttp, err_buf, err_cap);
+        if (mrc == TRIPI_SRV_MODELS_ERR_AMBIGUOUS) {
+            /* Multi-model server: scan loaded chat models for the MKKV-capable Gemma-4 slot. */
+            TriPiServerRoleMeta metas[32];
+            size_t n_meta = tripi_server_models_list_by_role(srv->models, TRIPI_MODEL_ROLE_CHAT, metas, 32u);
+            for (size_t i = 0u; i < n_meta; i++) {
+                if (!metas[i].loaded) continue;
+                TriPiModelLease cand;
+                memset(&cand, 0, sizeof(cand));
+                int c_http = 503;
+                if (tripi_server_models_resolve_and_acquire(
+                        srv->models, metas[i].id, TRIPI_SRV_OP_MKKV, false,
+                        &cand, &c_http, NULL, 0u) == TRIPI_SRV_MODELS_OK) {
+                    TriPiModelRuntime *crt = tripi_server_models_lease_runtime(&cand);
+                    if (crt && crt->supports_mkkv && crt->mkkv_cache) {
+                        mlease = cand;
+                        mrc = TRIPI_SRV_MODELS_OK;
+                        break;
+                    }
+                    (void)tripi_server_models_release_lease(srv->models, &cand);
+                }
+            }
+        }
+        if (mrc != TRIPI_SRV_MODELS_OK) {
+            if (out_http_status) *out_http_status = mhttp;
+            return -1;
+        }
+        TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
+        if (!rt || !rt->mkkv_cache) {
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            if (out_http_status) *out_http_status = 503;
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "target model has no MKKV cache");
+            return -1;
+        }
+        char eff_h[68];
+        if (handle_opt && handle_opt[0] && tripi_mkkv_cache_handle_valid(handle_opt)) {
+            snprintf(eff_h, sizeof(eff_h), "%s", handle_opt);
+        } else {
+            char auto_h[48];
+            (void)tripi_mkkv_cache_make_content_handle(manifest->payload_sha256, auto_h);
+            snprintf(eff_h, sizeof(eff_h), "%s", auto_h);
+        }
+        int prc = tripi_mkkv_cache_put_ex(rt->mkkv_cache, eff_tenant, eff_h,
+                                          payload_data, payload_len, NULL);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        if (prc != TRIPI_MKKV_CACHE_OK) {
+            if (out_http_status) {
+                *out_http_status = (prc == TRIPI_MKKV_CACHE_ERR_CONFLICT) ? 409
+                                 : (prc == TRIPI_MKKV_CACHE_ERR_FULL) ? 507 : 400;
+            }
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "failed to store imported MKKV v2 page");
+            return -1;
+        }
+        return 0;
+    }
+
+    /* 2. Cascade 3 CHSP v1 / Qwen4 MHSP v1 import -> live srv->hybrid_cache */
+    if (manifest->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1 ||
+        manifest->state_format == TRIPI_CKPT_FMT_HYBRID_MHSP_V1) {
+        if (!srv->hybrid_cache) {
+            if (out_http_status) *out_http_status = 503;
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "hybrid-state cache unavailable");
+            return -1;
+        }
+        TriPiCkptHybridPageInfo hpi;
+        memset(&hpi, 0, sizeof(hpi));
+        if (tripi_ckpt_hybrid_page_inspect(payload_data, payload_len, &hpi,
+                                           err_buf, err_cap) != TRIPI_CKPT_XFER_OK) {
+            if (out_http_status) *out_http_status = 422;
+            return -1;
+        }
+        TriPiHybridFamily fam = (manifest->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1)
+                                ? TRIPI_HYBRID_FAMILY_CASCADE : TRIPI_HYBRID_FAMILY_QWEN4;
+        TriPiHybridFingerprintPolicy pol;
+        memset(&pol, 0, sizeof(pol));
+        pol.model_fingerprint_hex     = srv->has_model_fingerprint ? srv->model_fingerprint : hpi.model_sha256;
+        pol.tokenizer_fingerprint_hex = srv->has_tokenizer_fingerprint ? srv->tokenizer_fingerprint : hpi.tokenizer_sha256;
+        pol.adapter_fingerprint_hex   = hpi.adapter_nonzero ? hpi.adapter_sha256 : NULL;
+
+        char eff_h[68];
+        if (handle_opt && handle_opt[0] && tripi_hybrid_handle_valid(handle_opt)) {
+            snprintf(eff_h, sizeof(eff_h), "%s", handle_opt);
+        } else {
+            snprintf(eff_h, sizeof(eff_h), "%s_%.24s",
+                     (fam == TRIPI_HYBRID_FAMILY_CASCADE) ? "chsp" : "mhsp",
+                     manifest->payload_sha256);
+        }
+        TriPiHybridPageInfo out_info;
+        memset(&out_info, 0, sizeof(out_info));
+        TriPiHybridStatus hst = tripi_hybrid_cache_put(srv->hybrid_cache, eff_tenant, eff_h,
+                                                       payload_data, payload_len, fam, &pol,
+                                                       &out_info, err_buf, err_cap);
+        if (hst != TRIPI_HYBRID_OK) {
+            if (out_http_status) *out_http_status = tripi_hybrid_status_http(hst);
+            return -1;
+        }
+        return 0;
+    }
+
+    /* 3. Generic v4 TriPiSnapshot ("TV4S" v1) import -> live srv->ckpt_v4_store */
+    if (manifest->state_format == TRIPI_CKPT_FMT_V4_SNAPSHOT) {
+        if (server_ckpt_v4_store_put(&srv->ckpt_v4_store, eff_tenant, handle_opt,
+                                     manifest->prefix_tokens_sha256, manifest->page_id,
+                                     manifest, payload_data, payload_len,
+                                     err_buf, err_cap) != 0) {
+            if (out_http_status) *out_http_status = 422;
+            return -1;
+        }
+        return 0;
+    }
+
+    if (out_http_status) *out_http_status = 422;
+    if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "unsupported checkpoint state_format for import");
+    return -1;
+}
+
+/* ---- 5C (D5): Real Anima & Ideogram 4 Backend Adapters for /v1/images/{edits,variations} ---- */
+
+static bool srv_anima_vae_has_enc_cb(const void *vae) {
+    return tripi_anima_vae_has_encoder((const TriPiAnimaVae *)vae);
+}
+static int srv_anima_vae_encode_cb(void *vae, const float *rgb_chw_f32, int height, int width,
+                                   bool normalize_latents, bool use_tiling,
+                                   float *out_latents_16xHxW, char *err, size_t err_cap) {
+    return tripi_anima_vae_encode((TriPiAnimaVae *)vae, rgb_chw_f32, height, width,
+                                  normalize_latents, use_tiling, out_latents_16xHxW, err, err_cap);
+}
+static int srv_anima_vae_decode_cb(void *vae, const float *latents_16xHxW, int lat_h, int lat_w,
+                                   bool unscale_latents, bool use_tiling,
+                                   float *out_rgb_f32, uint8_t *out_rgb_u8, char *err, size_t err_cap) {
+    return tripi_anima_vae_decode((TriPiAnimaVae *)vae, latents_16xHxW, lat_h, lat_w,
+                                  unscale_latents, use_tiling, out_rgb_f32, out_rgb_u8, err, err_cap);
+}
+static int srv_anima_dit_forward_cb(void *dit, const float *latent_in, int batch_size,
+                                    int lat_h, int lat_w, float sigma,
+                                    const float *ctx_embeds, int ctx_len, float *vel_out) {
+    return tripi_anima_dit_forward((TriPiAnimaDit *)dit, latent_in, batch_size,
+                                   lat_h, lat_w, sigma, ctx_embeds, ctx_len, vel_out);
+}
+static int srv_anima_text_encode_cb(void *text_enc, const char *prompt,
+                                    float *out_embeds, int *out_n_tokens, char *err, size_t err_cap) {
+    return tripi_anima_text_encode((TriPiAnimaTextEncoder *)text_enc, prompt,
+                                   out_embeds, out_n_tokens, err, err_cap);
+}
+
+static bool srv_i4_vae_has_enc_cb(const void *vae) {
+    return tripi_i4_vae_has_encoder((const TriPiIdeogram4Vae *)vae);
+}
+static int srv_i4_vae_encode_cb(const void *vae, const float *rgb_chw_f32, int height, int width,
+                                float *out_latents_chw, char *err, size_t err_cap) {
+    return tripi_i4_vae_encode((const TriPiIdeogram4Vae *)vae, rgb_chw_f32, height, width,
+                               out_latents_chw, err, err_cap);
+}
+static int srv_i4_vae_decode_cb(const void *vae, const float *latents_chw, int lat_h, int lat_w,
+                                float *out_rgb_f32, uint8_t *out_rgb_u8, char *err, size_t err_cap) {
+    return tripi_i4_vae_decode((const TriPiIdeogram4Vae *)vae, latents_chw, lat_h, lat_w,
+                               out_rgb_f32, out_rgb_u8, err, err_cap);
+}
+static int srv_i4_vae_norm_chw_cb(const void *vae, const float *lat_in_chw, int lat_h, int lat_w,
+                                  float *lat_out_chw) {
+    return tripi_i4_vae_norm_latents_chw((const TriPiIdeogram4Vae *)vae, lat_in_chw, lat_h, lat_w, lat_out_chw);
+}
+static int srv_i4_vae_denorm_chw_cb(const void *vae, const float *lat_in_chw, int lat_h, int lat_w,
+                                    float *lat_out_chw) {
+    return tripi_i4_vae_denorm_latents_chw((const TriPiIdeogram4Vae *)vae, lat_in_chw, lat_h, lat_w, lat_out_chw);
+}
+static int srv_i4_dit_forward_cb(const void *dit, const float *llm_features, const float *x,
+                                 int seq_len, float t_scalar, const int32_t *position_ids,
+                                 const int32_t *segment_ids, const int32_t *indicator,
+                                 float *out_velocity) {
+    return tripi_i4_dit_forward((const TriPiIdeogram4Dit *)dit, llm_features, x,
+                                seq_len, t_scalar, position_ids, segment_ids, indicator, out_velocity);
+}
+
+typedef struct {
+    ServerState               *srv;
+    TriPiModelLease            mlease;
+    bool                       has_mlease;
+    bool                       is_anima;
+    bool                       is_i4;
+    TriPiAnimaVae             *anima_vae;
+    TriPiAnimaDit             *anima_dit;
+    TriPiAnimaTextEncoder     *anima_text;
+    TriPiImageEditAnimaCtx     anima_ctx;
+    TriPiIdeogram4Vae         *i4_vae;
+    TriPiIdeogram4Dit         *i4_cond;
+    TriPiIdeogram4Dit         *i4_uncond;
+    TriPiImageEditIdeogram4Ctx i4_ctx;
+} ServerImgEditLease;
+
+static void server_imgedit_release_backend(void *lease, void *user) {
+    (void)user;
+    ServerImgEditLease *l = (ServerImgEditLease *)lease;
+    if (!l) return;
+    if (l->is_anima) {
+        tripi_image_edit_anima_ctx_free_cache(&l->anima_ctx);
+        if (l->anima_text) tripi_anima_text_free(l->anima_text);
+        if (l->anima_dit)  tripi_anima_dit_free(l->anima_dit);
+        if (l->anima_vae)  tripi_anima_vae_free(l->anima_vae);
+    }
+    if (l->is_i4) {
+        if (l->i4_uncond) tripi_i4_dit_free(l->i4_uncond);
+        if (l->i4_cond)   tripi_i4_dit_free(l->i4_cond);
+        if (l->i4_vae)    tripi_i4_vae_free(l->i4_vae);
+    }
+    if (l->has_mlease && l->srv && l->srv->models) {
+        (void)tripi_server_models_release_lease(l->srv->models, &l->mlease);
+    }
+    free(l);
+}
+
+static int server_imgedit_resolve_backend(const char *model_id,
+                                          TriPiImageEditOp op,
+                                          TriPiImageEditBackend *out_backend,
+                                          void **out_lease,
+                                          int *out_http_status,
+                                          char *err_buf, size_t err_cap,
+                                          void *user) {
+    (void)op;
+    ServerState *srv = (ServerState *)user;
+    if (out_lease) *out_lease = NULL;
+    if (!srv || !out_backend) {
+        if (out_http_status) *out_http_status = 500;
+        return -1;
+    }
+
+    if (srv->imgedit_registry &&
+        tripi_image_edit_registry_resolve(srv->imgedit_registry,
+                                          (model_id && model_id[0]) ? model_id : NULL,
+                                          out_backend)) {
+        return 0;
+    }
+
+    if (!srv->models || tripi_server_models_count_by_role(srv->models, TRIPI_MODEL_ROLE_IMAGE) == 0u) {
+        if (out_http_status) *out_http_status = 503;
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "no image-edit backend configured on this server");
+        return -1;
+    }
+
+    ServerImgEditLease *l = (ServerImgEditLease *)calloc(1u, sizeof(*l));
+    if (!l) {
+        if (out_http_status) *out_http_status = 500;
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM allocating image-edit lease");
+        return -1;
+    }
+    l->srv = srv;
+
+    int mhttp = 503;
+    if (tripi_server_models_resolve_and_acquire(
+            srv->models, (model_id && model_id[0]) ? model_id : NULL,
+            TRIPI_SRV_OP_IMAGE, false, &l->mlease, &mhttp, err_buf, err_cap) != TRIPI_SRV_MODELS_OK) {
+        free(l);
+        if (out_http_status) *out_http_status = mhttp;
+        return -1;
+    }
+    l->has_mlease = true;
+
+    TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&l->mlease);
+    if (!rt || (!rt->is_anima && !rt->is_ideogram4)) {
+        server_imgedit_release_backend(l, srv);
+        if (out_http_status) *out_http_status = 501;
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "selected model does not support image editing");
+        return -1;
+    }
+
+    if (rt->is_anima) {
+        l->is_anima = true;
+        l->anima_vae = tripi_anima_vae_load_ex(rt->image_dir, rt->anima_default_cfg.n_threads,
+                                               false, err_buf, err_cap);
+        if (!l->anima_vae) {
+            server_imgedit_release_backend(l, srv);
+            if (out_http_status) *out_http_status = 501;
+            if (err_buf && err_cap > 0u && !err_buf[0]) {
+                snprintf(err_buf, err_cap, "failed to load Anima Wan 2.1 VAE from %s", rt->image_dir);
+            }
+            return -1;
+        }
+        if (!tripi_anima_vae_has_encoder(l->anima_vae)) {
+            server_imgedit_release_backend(l, srv);
+            if (out_http_status) *out_http_status = 501;
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "Anima Wan 2.1 VAE checkpoint omits encoder weights (encoder.* / quant_conv.*)");
+            }
+            return -1;
+        }
+        l->anima_dit = tripi_anima_dit_load(rt->image_dir, &rt->anima_default_cfg, err_buf, err_cap);
+        if (!l->anima_dit) {
+            server_imgedit_release_backend(l, srv);
+            if (out_http_status) *out_http_status = 500;
+            return -1;
+        }
+        l->anima_text = tripi_anima_text_load(rt->image_dir, rt->anima_default_cfg.dit_path,
+                                              rt->anima_default_cfg.n_threads, NULL, 0u);
+        tripi_image_edit_anima_ctx_init(&l->anima_ctx);
+        l->anima_ctx.vae             = l->anima_vae;
+        l->anima_ctx.dit             = l->anima_dit;
+        l->anima_ctx.text_enc        = l->anima_text;
+        l->anima_ctx.vae_has_encoder = srv_anima_vae_has_enc_cb;
+        l->anima_ctx.vae_encode      = srv_anima_vae_encode_cb;
+        l->anima_ctx.vae_decode      = srv_anima_vae_decode_cb;
+        l->anima_ctx.dit_forward     = srv_anima_dit_forward_cb;
+        l->anima_ctx.text_encode     = l->anima_text ? srv_anima_text_encode_cb : NULL;
+        l->anima_ctx.cfg_scale       = rt->anima_default_cfg.cfg_scale;
+        l->anima_ctx.vae_tiling      = rt->anima_default_cfg.vae_tiling;
+        TriPiImageEditError irc = tripi_image_edit_backend_init_anima(&l->anima_ctx, out_backend, err_buf, err_cap);
+        if (irc != TRIPI_IMGEDIT_OK) {
+            server_imgedit_release_backend(l, srv);
+            if (out_http_status) *out_http_status = tripi_image_edit_error_http_status(irc);
+            return -1;
+        }
+        if (out_lease) *out_lease = l;
+        return 0;
+    }
+
+    /* Ideogram 4 (FLUX.2 32-ch KL VAE + Single-Stream DiT) */
+    l->is_i4 = true;
+    TriPiIdeogram4Config i4c;
+    tripi_i4_config_default(&i4c);
+    (void)tripi_i4_config_from_dir(rt->image_dir, &i4c);
+
+    char p_vae[1152], p_cond[1152], p_uncond[1152];
+    snprintf(p_vae, sizeof(p_vae), "%s/vae/diffusion_pytorch_model.safetensors", rt->image_dir);
+    snprintf(p_cond, sizeof(p_cond), "%s/transformer", rt->image_dir);
+    snprintf(p_uncond, sizeof(p_uncond), "%s/unconditional_transformer", rt->image_dir);
+
+    l->i4_vae = tripi_i4_vae_load_ex(p_vae, &i4c, rt->i4_default_cfg.n_threads, false, err_buf, err_cap);
+    if (!l->i4_vae) {
+        server_imgedit_release_backend(l, srv);
+        if (out_http_status) *out_http_status = 501;
+        return -1;
+    }
+    if (!tripi_i4_vae_has_encoder(l->i4_vae)) {
+        server_imgedit_release_backend(l, srv);
+        if (out_http_status) *out_http_status = 501;
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "Ideogram 4 FLUX.2 VAE checkpoint omits encoder weights (encoder.* / quant_conv.*)");
+        }
+        return -1;
+    }
+    l->i4_cond = tripi_i4_dit_load(p_cond, &i4c, rt->i4_default_cfg.n_threads, err_buf, err_cap);
+    if (!l->i4_cond) {
+        server_imgedit_release_backend(l, srv);
+        if (out_http_status) *out_http_status = 500;
+        return -1;
+    }
+    struct stat ust;
+    if (stat(p_uncond, &ust) == 0) {
+        l->i4_uncond = tripi_i4_dit_load(p_uncond, &i4c, rt->i4_default_cfg.n_threads, NULL, 0u);
+    }
+    tripi_image_edit_ideogram4_ctx_init(&l->i4_ctx);
+    l->i4_ctx.vae              = l->i4_vae;
+    l->i4_ctx.cond_dit         = l->i4_cond;
+    l->i4_ctx.uncond_dit       = l->i4_uncond;
+    l->i4_ctx.vae_has_encoder  = srv_i4_vae_has_enc_cb;
+    l->i4_ctx.vae_encode       = srv_i4_vae_encode_cb;
+    l->i4_ctx.vae_decode       = srv_i4_vae_decode_cb;
+    l->i4_ctx.vae_norm_chw     = srv_i4_vae_norm_chw_cb;
+    l->i4_ctx.vae_denorm_chw   = srv_i4_vae_denorm_chw_cb;
+    l->i4_ctx.dit_forward      = srv_i4_dit_forward_cb;
+    l->i4_ctx.patchify         = tripi_i4_latent_patchify;
+    l->i4_ctx.unpatchify       = tripi_i4_latent_unpatchify;
+    l->i4_ctx.build_meta       = tripi_i4_build_sequence_meta;
+    l->i4_ctx.llm_features_dim = i4c.llm_features_dim;
+    l->i4_ctx.ae_channels      = i4c.ae_channels;
+    l->i4_ctx.patch_size       = i4c.patch_size;
+    l->i4_ctx.guidance_scale   = rt->i4_default_cfg.guidance_scale;
+
+    TriPiImageEditError irc = tripi_image_edit_backend_init_ideogram4(&l->i4_ctx, out_backend, err_buf, err_cap);
+    if (irc != TRIPI_IMGEDIT_OK) {
+        server_imgedit_release_backend(l, srv);
+        if (out_http_status) *out_http_status = tripi_image_edit_error_http_status(irc);
+        return -1;
+    }
+    if (out_lease) *out_lease = l;
+    return 0;
+}
+
+static bool server_imgedit_get_principal_cb(const TriPiHttpConn *conn,
+                                            TriPiAuthPrincipal *out_princ,
+                                            void *user) {
+    (void)user;
+    return server_p4_get_principal(conn, out_princ);
+}
+
+static void server_imgedit_note_req_result_cb(bool ok, void *user) {
+    server_p4_note_req_result(user, ok);
+}
+
+typedef struct {
+    bool                             enable_ckpt_transfer;
+    const char                      *ckpt_peer_id;
+    const uint8_t                   *ckpt_hmac_secret;
+    size_t                           ckpt_hmac_secret_len;
+    const char                      *ckpt_allowed_source_peer;
+    TriPiCkptExportStateFn           ckpt_export_override;
+    TriPiCkptImportStateFn           ckpt_import_override;
+    void                            *ckpt_override_user;
+
+    const TriPiImageEditRegistry    *imgedit_registry;
+    TriPiImgEditResolveBackendFn     imgedit_resolve_override;
+    TriPiImgEditReleaseBackendFn     imgedit_release_override;
+    void                            *imgedit_override_user;
+
+    const char                      *whisper_model_path;
+    const char                      *kokoro_model_path;
+    const char                      *kokoro_voices_dir;
+    const char                      *kokoro_lexicon_path;
+    int                              audio_threads;
+
+    const char                      *wan21_model_dir;
+    const char                      *video_output_dir;
+    bool                             allow_ffmpeg_mux;
+    int                              video_threads;
+    TriPiVideoBackendExecFn          video_backend_override;
+    void                            *video_override_ctx;
+} ServerP5InitOpts;
+
+static void server_p5_shutdown(ServerState *srv) {
+    if (!srv) return;
+    /* Destroy video worker first while srv->p4.artifacts is still alive */
+    if (srv->video_routes) {
+        tripi_server_video_destroy(srv->video_routes);
+        srv->video_routes = NULL;
+    }
+    if (srv->audio_routes) {
+        tripi_server_audio_routes_destroy(srv->audio_routes);
+        srv->audio_routes = NULL;
+    }
+    if (srv->kokoro) {
+        tripi_kokoro_free(srv->kokoro);
+        srv->kokoro = NULL;
+    }
+    if (srv->whisper) {
+        tripi_whisper_free(srv->whisper);
+        srv->whisper = NULL;
+    }
+    if (srv->imgedit_routes) {
+        tripi_server_imgedit_destroy(srv->imgedit_routes);
+        srv->imgedit_routes = NULL;
+    }
+    if (srv->ckpt_routes_inited) {
+        tripi_server_ckpt_routes_destroy(&srv->ckpt_routes);
+        srv->ckpt_routes_inited = false;
+    }
+    server_ckpt_v4_store_destroy(&srv->ckpt_v4_store);
+}
+
+static int server_p5_init(ServerState *srv,
+                          const ServerP5InitOpts *opts,
+                          char *err_buf, size_t err_cap) {
+    if (!srv || !opts) return -1;
+    server_ckpt_v4_store_init(&srv->ckpt_v4_store);
+    srv->ckpt_export_override     = opts->ckpt_export_override;
+    srv->ckpt_import_override     = opts->ckpt_import_override;
+    srv->ckpt_override_user       = opts->ckpt_override_user;
+    srv->imgedit_registry         = opts->imgedit_registry;
+    srv->imgedit_resolve_override = opts->imgedit_resolve_override;
+    srv->imgedit_release_override = opts->imgedit_release_override;
+    srv->imgedit_override_user    = opts->imgedit_override_user;
+
+    /* 5B: Cross-Replica Checkpoint Transfer (strictly opt-in; default OFF) */
+    {
+        TriPiCkptRoutesConfig ccfg;
+        tripi_server_ckpt_routes_config_default(&ccfg);
+        ccfg.enabled = opts->enable_ckpt_transfer;
+        char default_peer[TRIPI_CKPT_XFER_PEER_ID_MAX];
+        if (opts->enable_ckpt_transfer) {
+            if (opts->ckpt_peer_id && opts->ckpt_peer_id[0]) {
+                ccfg.local_peer_id = opts->ckpt_peer_id;
+            } else {
+                snprintf(default_peer, sizeof(default_peer), "tripi-peer-%d", (int)getpid());
+                ccfg.local_peer_id = default_peer;
+            }
+            ccfg.peer_secret         = opts->ckpt_hmac_secret;
+            ccfg.peer_secret_len     = opts->ckpt_hmac_secret_len;
+            ccfg.allowed_source_peer = opts->ckpt_allowed_source_peer;
+            ccfg.user_ctx            = srv;
+            ccfg.auth_check_fn       = server_ckpt_auth_check_cb;
+            ccfg.export_state_fn     = server_ckpt_export_state_cb;
+            ccfg.import_state_fn     = server_ckpt_import_state_cb;
+        }
+        if (tripi_server_ckpt_routes_init(&srv->ckpt_routes, &ccfg, err_buf, err_cap) != 0) {
+            return -1;
+        }
+        srv->ckpt_routes_inited = true;
+    }
+
+    /* 5C: Image Edits & Variations (/v1/images/edits, /v1/images/variations) */
+    {
+        TriPiServerImgEditConfig icfg;
+        tripi_server_imgedit_config_default(&icfg);
+        icfg.artifacts            = srv->p4.artifacts;
+        icfg.get_principal        = server_imgedit_get_principal_cb;
+        icfg.note_req_result      = server_imgedit_note_req_result_cb;
+        icfg.host_user            = srv;
+        icfg.include_tripi_stats  = srv->default_include_stats;
+        if (opts->imgedit_resolve_override) {
+            icfg.resolve_backend = opts->imgedit_resolve_override;
+            icfg.release_backend = opts->imgedit_release_override;
+            icfg.backend_user    = opts->imgedit_override_user;
+        } else if ((srv->models && tripi_server_models_count_by_role(srv->models, TRIPI_MODEL_ROLE_IMAGE) > 0u) ||
+                   opts->imgedit_registry != NULL) {
+            icfg.resolve_backend = server_imgedit_resolve_backend;
+            icfg.release_backend = server_imgedit_release_backend;
+            icfg.backend_user    = srv;
+            icfg.registry        = opts->imgedit_registry;
+        }
+        srv->imgedit_routes = tripi_server_imgedit_create(&icfg, err_buf, err_cap);
+        if (!srv->imgedit_routes) return -1;
+    }
+
+    /* 5E-Audio: Whisper ASR & Kokoro-82M TTS (/v1/audio/{transcriptions,translations,speech}) */
+    {
+        if (opts->whisper_model_path && opts->whisper_model_path[0]) {
+            TriPiWhisperLoadOptions wopts;
+            tripi_whisper_load_options_default(&wopts);
+            wopts.n_threads = opts->audio_threads;
+            if (tripi_whisper_load(opts->whisper_model_path, &wopts,
+                                   &srv->whisper, err_buf, err_cap) != TRIPI_AUDIO_OK) {
+                return -1;
+            }
+        }
+        if (opts->kokoro_model_path && opts->kokoro_model_path[0]) {
+            TriPiKokoroLoadOptions kopts;
+            tripi_kokoro_load_options_default(&kopts);
+            kopts.voices_dir       = opts->kokoro_voices_dir;
+            kopts.lexicon_override = opts->kokoro_lexicon_path;
+            kopts.n_threads        = opts->audio_threads;
+            if (tripi_kokoro_load(opts->kokoro_model_path, &kopts,
+                                  &srv->kokoro, err_buf, err_cap) != TRIPI_AUDIO_OK) {
+                return -1;
+            }
+        }
+        TriPiAudioRoutesConfig acfg;
+        tripi_server_audio_routes_config_default(&acfg);
+        acfg.whisper         = srv->whisper;
+        acfg.kokoro          = srv->kokoro;
+        acfg.note_req_result = server_p4_note_req_result;
+        acfg.host_ctx        = srv;
+        srv->audio_routes = tripi_server_audio_routes_create(&acfg, err_buf, err_cap);
+        if (!srv->audio_routes) return -1;
+    }
+
+    /* 5E-Video: Wan 2.1 1.3B T2V Async-First Video Routes (/v1/videos/generations*) */
+    {
+        TriPiVideoRouteConfig vcfg;
+        tripi_server_video_config_default(&vcfg);
+        vcfg.model_dir            = opts->wan21_model_dir;
+        vcfg.output_dir           = opts->video_output_dir;
+        vcfg.allow_ffmpeg_mux     = opts->allow_ffmpeg_mux;
+        vcfg.n_threads            = opts->video_threads;
+        vcfg.artifacts            = srv->p4.artifacts;
+        vcfg.get_principal        = server_p4_get_principal;
+        vcfg.note_req_result      = server_p4_note_req_result;
+        vcfg.host_ctx             = srv;
+        vcfg.backend_override     = opts->video_backend_override;
+        vcfg.backend_override_ctx = opts->video_override_ctx;
+        srv->video_routes = tripi_server_video_create(&vcfg, err_buf, err_cap);
+        if (!srv->video_routes) return -1;
+    }
+
+    return 0;
+}
+
+static int server_p5_register_routes(ServerState *srv) {
+    if (!srv) return -1;
+    if (srv->ckpt_routes_inited) {
+        if (tripi_server_ckpt_routes_register(&srv->router, &srv->ckpt_routes) != 0) return -1;
+    }
+    if (srv->imgedit_routes) {
+        if (tripi_server_imgedit_register_routes(&srv->router, srv->imgedit_routes) != 0) return -1;
+    }
+    if (srv->audio_routes) {
+        if (tripi_server_audio_routes_register(&srv->router, srv->audio_routes) != 0) return -1;
+    }
+    if (srv->video_routes) {
+        if (tripi_server_video_register_routes(&srv->router, srv->video_routes) != 0) return -1;
+    }
+    return 0;
+}
+
 static int server_init_router(ServerState *srv) {
     /* Pass api_key=NULL to transport: H2 pre-body server_http_authz_cb owns auth
      * for all three modes (none, legacy --api-key, scoped --auth-config). */
@@ -11042,6 +12177,12 @@ static int server_init_router(ServerState *srv) {
         return -1;
     }
     if (tripi_server_p4_register_embed_rerank_hub_routes(&srv->router, &srv->p4) != 0) {
+        tripi_ollama_ctx_destroy(&srv->ollama_ctx);
+        return -1;
+    }
+
+    /* Phase 5 Modular Routes: Checkpoint Transfer, Image Edits/Variations, Audio, Video */
+    if (server_p5_register_routes(srv) != 0) {
         tripi_ollama_ctx_destroy(&srv->ollama_ctx);
         return -1;
     }
@@ -11487,8 +12628,9 @@ static void server_force_cancel_cb(void *ctx) {
 
 static void server_cleanup_resources(ServerState *srv, bool router_inited) {
     if (!srv) return;
-    /* Stop P4B background batch workers BEFORE cancelling/destroying models so no
-     * worker thread can acquire or dereference a destroyed TriPiServerModels. */
+    /* Stop P4B background batch workers & Phase 5 workers BEFORE cancelling/destroying
+     * models or artifacts so no worker thread can touch destroyed state. */
+    server_p5_shutdown(srv);
     tripi_server_p4_files_stop_workers(&srv->p4);
     if (srv->models) {
         tripi_server_models_cancel_all_active(srv->models, "shutdown");
@@ -11577,7 +12719,11 @@ static void server_register_known_metric_routes(TriPiMetrics *metrics) {
         "/v1/rerank", "/rerank",
         "/v1/files", "/v1/files/*",
         "/v1/batches", "/v1/batches/*",
-        "/v1/images/generations", "/v1/detect",
+        "/v1/images/generations", "/v1/images/edits", "/v1/images/variations",
+        "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech",
+        "/v1/videos/generations", "/v1/videos/generations/*",
+        "/v1/internal/checkpoints/export", "/v1/internal/checkpoints/import",
+        "/v1/detect",
         "/v1/recall/ingest", "/v1/recall/query", "/v1/recall/compress",
         "/v1/recall/range", "/v1/recall/reindex",
         "/v1/mongrelkv/pages", "/v1/mongrelkv/pages/*",
@@ -11996,6 +13142,40 @@ int tripi_server_app_init(TriPiServerApp **out_app,
         }
     }
 
+    /* Phase 5 Subsystems (5B Checkpoint Transfer, 5C Image Edits, 5E Audio & Video) */
+    {
+        ServerP5InitOpts p5;
+        memset(&p5, 0, sizeof(p5));
+        p5.enable_ckpt_transfer     = cfg->enable_ckpt_transfer;
+        p5.ckpt_peer_id             = cfg->ckpt_peer_id;
+        p5.ckpt_hmac_secret         = cfg->ckpt_hmac_secret;
+        p5.ckpt_hmac_secret_len     = cfg->ckpt_hmac_secret_len;
+        p5.ckpt_allowed_source_peer = cfg->ckpt_allowed_source_peer;
+        p5.ckpt_export_override     = cfg->ckpt_export_override;
+        p5.ckpt_import_override     = cfg->ckpt_import_override;
+        p5.ckpt_override_user       = cfg->ckpt_override_user;
+        p5.imgedit_registry         = cfg->imgedit_registry;
+        p5.imgedit_resolve_override = cfg->imgedit_resolve_override;
+        p5.imgedit_release_override = cfg->imgedit_release_override;
+        p5.imgedit_override_user    = cfg->imgedit_override_user;
+        p5.whisper_model_path       = cfg->whisper_model_path;
+        p5.kokoro_model_path        = cfg->kokoro_model_path;
+        p5.kokoro_voices_dir        = cfg->kokoro_voices_dir;
+        p5.kokoro_lexicon_path      = cfg->kokoro_lexicon_path;
+        p5.audio_threads            = cfg->audio_threads;
+        p5.wan21_model_dir          = cfg->wan21_model_dir;
+        p5.video_output_dir         = cfg->video_output_dir;
+        p5.allow_ffmpeg_mux         = cfg->allow_ffmpeg_mux;
+        p5.video_threads            = cfg->video_threads;
+        p5.video_backend_override   = cfg->video_backend_override;
+        p5.video_override_ctx       = cfg->video_override_ctx;
+        char p5_err[256] = {0};
+        if (server_p5_init(srv, &p5, p5_err, sizeof(p5_err)) != 0) {
+            app_set_err(err_buf, err_cap, p5_err[0] ? p5_err : "Phase 5 subsystem init failed");
+            goto fail;
+        }
+    }
+
     *out_app = app;
     return 0;
 
@@ -12163,6 +13343,24 @@ TriPiMetrics *tripi_server_app_metrics(TriPiServerApp *app) {
     return app ? app->srv.metrics : NULL;
 }
 
+int tripi_server_app_ckpt_seed_v4(TriPiServerApp *app,
+                                  const char *tenant_id,
+                                  const char *handle,
+                                  const char *prefix_digest,
+                                  uint64_t page_id,
+                                  const TriPiCkptTransferManifest *meta_opt,
+                                  const uint8_t *tv4s_blob,
+                                  size_t tv4s_len,
+                                  char *err_buf, size_t err_cap) {
+    if (!app) {
+        app_set_err(err_buf, err_cap, "NULL TriPiServerApp");
+        return -1;
+    }
+    return server_ckpt_v4_store_put(&app->srv.ckpt_v4_store, tenant_id, handle,
+                                    prefix_digest, page_id, meta_opt,
+                                    tv4s_blob, tv4s_len, err_buf, err_cap);
+}
+
 static size_t server_split_csv_arg(const char *csv, char out_bufs[][TRIPI_AUTH_CORS_ITEM_MAX_LEN + 1u],
                                    const char **out_ptrs, size_t max_items) {
     if (!csv || !csv[0] || max_items == 0u) return 0u;
@@ -12205,6 +13403,17 @@ static void print_usage(const char *prog) {
         "  --ollama-hub-allow-remote  Allow real HTTPS /api/pull from allowlisted registries (default: off)\n"
         "  --ollama-hub-allow-push    Allow real HTTPS /api/push to allowlisted registries (default: off)\n"
         "  --ollama-hub-allowed-host <h> Allowlisted registry host for Ollama Hub pull/push (repeatable, up to 16)\n"
+        "  --enable-ckpt-transfer     Opt-in X5 cross-replica checkpoint transfer (/v1/internal/checkpoints/{export,import}, default: off)\n"
+        "  --ckpt-hmac-secret <sec>   Shared >=16-byte HMAC secret for checkpoint transfer (prefer TRIPI_CKPT_HMAC_SECRET env)\n"
+        "  --ckpt-peer-id <id>        Local replica peer identifier for checkpoint transfer\n"
+        "  --ckpt-allowed-source-peer <id> Optional exact source peer allowlist for checkpoint imports\n"
+        "  --whisper-model <path>     Optional X7 Whisper ASR model dir/.safetensors/.gguf (/v1/audio/{transcriptions,translations})\n"
+        "  --kokoro-model <dir>       Optional X7 Kokoro-82M TTS model dir/.safetensors (/v1/audio/speech)\n"
+        "  --kokoro-voices-dir <dir>  Optional Kokoro voices/ directory override\n"
+        "  --kokoro-lexicon <path>    Optional external Kokoro G2P lexicon override file\n"
+        "  --wan21-model <dir>        Optional X8 Wan 2.1 1.3B T2V model directory (/v1/videos/generations*)\n"
+        "  --video-output-dir <dir>   Optional directory for Wan 2.1 PNG sequences / temporary MP4 output\n"
+        "  --allow-ffmpeg-mux         Opt-in H.264/MP4 ffmpeg muxing for Wan 2.1 video (default: off; AVI MJPEG built-in)\n"
         "  --host <ip>                Bind address (default: 127.0.0.1)\n"
         "  --port <n>                 TCP port (default: 8000)\n"
         "  --model-name, --alias <id> Model ID advertised on /v1/models (legacy -m mode)\n"
@@ -12420,6 +13629,19 @@ int tripi_server_app_main(int argc, char **argv) {
     bool        ollama_hub_allow_push   = false;
     const char *ollama_hub_hosts[16];
     size_t      n_ollama_hub_hosts = 0u;
+
+    /* Phase 5 opt-in CLI/env configuration state */
+    bool        enable_ckpt_transfer = false;
+    const char *ckpt_hmac_secret     = NULL;
+    const char *ckpt_peer_id         = NULL;
+    const char *ckpt_allowed_peer    = NULL;
+    const char *whisper_model_path   = NULL;
+    const char *kokoro_model_path    = NULL;
+    const char *kokoro_voices_dir    = NULL;
+    const char *kokoro_lexicon_path  = NULL;
+    const char *wan21_model_dir      = NULL;
+    const char *video_output_dir     = NULL;
+    bool        allow_ffmpeg_mux     = false;
 
     /* Wave 6 / R7 / X1 opt-in CLI/env configuration state */
     char        cli_model_fp[65]  = {0};
@@ -12936,6 +14158,27 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--ollama-hub-allowed-host") == 0 && i + 1 < argc) {
             if (n_ollama_hub_hosts < 16u) ollama_hub_hosts[n_ollama_hub_hosts++] = argv[++i];
         }
+        else if (strcmp(a, "--enable-ckpt-transfer") == 0) enable_ckpt_transfer = true;
+        else if (strcmp(a, "--ckpt-hmac-secret") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                fprintf(stderr, "error: --ckpt-hmac-secret requires a secret (>= %u bytes)\n",
+                        (unsigned)TRIPI_CKPT_XFER_MIN_SECRET_BYTES);
+                return 2;
+            }
+            ckpt_hmac_secret = argv[++i];
+            fprintf(stderr,
+                    "[tripi-server] warning: --ckpt-hmac-secret on CLI exposes secrets in process listings; "
+                    "prefer TRIPI_CKPT_HMAC_SECRET env\n");
+        }
+        else if (strcmp(a, "--ckpt-peer-id") == 0 && i + 1 < argc) ckpt_peer_id = argv[++i];
+        else if (strcmp(a, "--ckpt-allowed-source-peer") == 0 && i + 1 < argc) ckpt_allowed_peer = argv[++i];
+        else if (strcmp(a, "--whisper-model") == 0 && i + 1 < argc) whisper_model_path = argv[++i];
+        else if (strcmp(a, "--kokoro-model") == 0 && i + 1 < argc) kokoro_model_path = argv[++i];
+        else if (strcmp(a, "--kokoro-voices-dir") == 0 && i + 1 < argc) kokoro_voices_dir = argv[++i];
+        else if (strcmp(a, "--kokoro-lexicon") == 0 && i + 1 < argc) kokoro_lexicon_path = argv[++i];
+        else if (strcmp(a, "--wan21-model") == 0 && i + 1 < argc) wan21_model_dir = argv[++i];
+        else if (strcmp(a, "--video-output-dir") == 0 && i + 1 < argc) video_output_dir = argv[++i];
+        else if (strcmp(a, "--allow-ffmpeg-mux") == 0) allow_ffmpeg_mux = true;
         else if (strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
             printf("tripi-server %s (Pure-C11, MongrelDB %s ABI)\n", TRIPI_VERSION, TRIPI_MONGRELDB_VERSION);
             return 0;
@@ -12972,6 +14215,50 @@ int tripi_server_app_main(int argc, char **argv) {
     if (!ollama_hub_dir) {
         const char *e = getenv("TRIPI_OLLAMA_HUB_DIR");
         if (e && e[0]) ollama_hub_dir = e;
+    }
+    if (!enable_ckpt_transfer) {
+        const char *e = getenv("TRIPI_ENABLE_CKPT_TRANSFER");
+        if (e && (strcmp(e, "1") == 0 || strcasecmp(e, "true") == 0)) enable_ckpt_transfer = true;
+    }
+    if (!ckpt_hmac_secret) {
+        const char *e = getenv("TRIPI_CKPT_HMAC_SECRET");
+        if (e && e[0]) ckpt_hmac_secret = e;
+    }
+    if (!ckpt_peer_id) {
+        const char *e = getenv("TRIPI_CKPT_PEER_ID");
+        if (e && e[0]) ckpt_peer_id = e;
+    }
+    if (!ckpt_allowed_peer) {
+        const char *e = getenv("TRIPI_CKPT_ALLOWED_SOURCE_PEER");
+        if (e && e[0]) ckpt_allowed_peer = e;
+    }
+    if (!whisper_model_path) {
+        const char *e = getenv("TRIPI_WHISPER_MODEL");
+        if (e && e[0]) whisper_model_path = e;
+    }
+    if (!kokoro_model_path) {
+        const char *e = getenv("TRIPI_KOKORO_MODEL");
+        if (e && e[0]) kokoro_model_path = e;
+    }
+    if (!kokoro_voices_dir) {
+        const char *e = getenv("TRIPI_KOKORO_VOICES_DIR");
+        if (e && e[0]) kokoro_voices_dir = e;
+    }
+    if (!kokoro_lexicon_path) {
+        const char *e = getenv("TRIPI_KOKORO_LEXICON");
+        if (e && e[0]) kokoro_lexicon_path = e;
+    }
+    if (!wan21_model_dir) {
+        const char *e = getenv("TRIPI_WAN21_MODEL");
+        if (e && e[0]) wan21_model_dir = e;
+    }
+    if (!video_output_dir) {
+        const char *e = getenv("TRIPI_VIDEO_OUTPUT_DIR");
+        if (e && e[0]) video_output_dir = e;
+    }
+    if (!allow_ffmpeg_mux) {
+        const char *e = getenv("TRIPI_ALLOW_FFMPEG_MUX");
+        if (e && (strcmp(e, "1") == 0 || strcasecmp(e, "true") == 0)) allow_ffmpeg_mux = true;
     }
     if (!models_catalog_path && !cfg.gguf_path) {
         const char *env_models = getenv("TRIPI_SERVER_MODELS");
@@ -13774,6 +15061,34 @@ int tripi_server_app_main(int argc, char **argv) {
             server_cleanup_resources(&srv, false);
             return 2;
         }
+    }
+
+    /* Phase 5 Subsystems (5B Checkpoint Transfer, 5C Image Edits, 5E Audio & Video) */
+    {
+        ServerP5InitOpts p5;
+        memset(&p5, 0, sizeof(p5));
+        p5.enable_ckpt_transfer     = enable_ckpt_transfer;
+        p5.ckpt_peer_id             = ckpt_peer_id;
+        p5.ckpt_hmac_secret         = (const uint8_t *)ckpt_hmac_secret;
+        p5.ckpt_hmac_secret_len     = ckpt_hmac_secret ? strlen(ckpt_hmac_secret) : 0u;
+        p5.ckpt_allowed_source_peer = ckpt_allowed_peer;
+        p5.whisper_model_path       = whisper_model_path;
+        p5.kokoro_model_path        = kokoro_model_path;
+        p5.kokoro_voices_dir        = kokoro_voices_dir;
+        p5.kokoro_lexicon_path      = kokoro_lexicon_path;
+        p5.audio_threads            = cfg.n_threads;
+        p5.wan21_model_dir          = wan21_model_dir;
+        p5.video_output_dir         = video_output_dir;
+        p5.allow_ffmpeg_mux         = allow_ffmpeg_mux;
+        p5.video_threads            = cfg.n_threads;
+        char p5_err[256] = {0};
+        if (server_p5_init(&srv, &p5, p5_err, sizeof(p5_err)) != 0) {
+            fprintf(stderr, "error: Phase 5 subsystem initialization failed: %s\n",
+                    p5_err[0] ? p5_err : "unknown error");
+            server_cleanup_resources(&srv, false);
+            return 2;
+        }
+        ckpt_hmac_secret = NULL;
     }
 
     if (server_init_router(&srv) != 0) {

@@ -1,19 +1,11 @@
 {
   "schema": "tripi.ci.reachability_allowlist.v1",
-  "description": "Explicit phase-tagged allowlist of currently stranded .o modules and kCanonicalRoutes[] phantom routes scheduled for wiring in Phase 5. Must be burned down to empty by Phase 5 Exit Gate.",
+  "description": "Empty reachability allowlist: Phase 5 Exit Gate achieved with zero stranded .o modules across all 4 audited binaries and zero phantom routes in kCanonicalRoutes[].",
   "stranded_objects": {
-    "tripi-server": [
-      { "object": "tripi_ckpt_transfer",  "phase": "P5", "reason": "Phase 5B (X5): cross-replica checkpoint transfer" },
-      { "object": "tripi_image_edit",     "phase": "P5", "reason": "Phase 5C (D5): /v1/images/edits & /v1/images/variations" },
-      { "object": "tripi_audio",          "phase": "P5", "reason": "Phase 5E (X7): Whisper ASR & Kokoro-82M TTS" },
-      { "object": "tripi_video_gen",      "phase": "P5", "reason": "Phase 5E (X8): Wan 2.1 1.3B T2V /v1/videos/generations" }
-    ],
+    "tripi-server": [],
     "tripi-cli": [],
     "tripi-bench": [],
     "tripi-index": []
   },
-  "phantom_routes": [
-    { "route": "/v1/images/edits",      "phase": "P5", "reason": "Phase 5C (D5): Wan 2.1 + FLUX.2 image edits" },
-    { "route": "/v1/images/variations", "phase": "P5", "reason": "Phase 5C (D5): Wan 2.1 + FLUX.2 image variations" }
-  ]
+  "phantom_routes": []
 }

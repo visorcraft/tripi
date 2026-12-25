@@ -52,6 +52,7 @@ endef
         test-kv-batch-unit test-ollama-hub-unit test-kv-page-unit test-rerank-migrate-unit \
         test-artifacts-fetch-unit test-fanout-unit test-image-edits-unit test-pdf-webui-unit \
         test-deploy-validation-unit test-perf-spec-train-unit test-distributed-unit test-audio-video-unit \
+        test-whisper-kokoro-unit test-wan21-unit \
         test-cascade-hybrid-unit test-qwen4-hybrid-unit test-hybridstate-route-unit test-cascade-server-renderer \
         test-v4-families-unit test-server-e2e-unit
 
@@ -283,6 +284,12 @@ test-distributed-unit:
 
 test-audio-video-unit:
 	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_audio_video_unit.c csrc/tripi_audio.c csrc/tripi_video_gen.c csrc/tripi_json.c csrc/tripi_hash.c -lm -pthread,)
+
+test-whisper-kokoro-unit:
+	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_whisper_kokoro_unit.c csrc/tripi_audio.c csrc/tripi_whisper.c csrc/tripi_kokoro.c csrc/tripi_server_routes_audio.c csrc/tripi_server_http.c csrc/tripi_safetensors.c csrc/tripi_gguf.c csrc/tripi_executor.c csrc/tripi_json.c csrc/tripi_tools.c csrc/tripi_hash.c -lm -pthread,)
+
+test-wan21-unit:
+	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_wan21_unit.c csrc/tripi_wan21.c csrc/tripi_wan21_vae.c csrc/tripi_video_gen.c csrc/tripi_server_routes_video.c csrc/tripi_anima_text.c csrc/tripi_safetensors.c csrc/tripi_executor.c csrc/tripi_png.c csrc/tripi_artifacts.c csrc/tripi_upload.c csrc/tripi_auth.c csrc/tripi_strict_cfg.c csrc/tripi_server_http.c csrc/tripi_json.c csrc/tripi_tools.c csrc/tripi_hash.c -lm -pthread,)
 
 test-cascade-hybrid-unit:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_cascade_hybrid_unit.c csrc/tripi_nemotron_h.c csrc/tripi_executor.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_hybrid_cache.c -lm -pthread,)

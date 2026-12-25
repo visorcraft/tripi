@@ -273,6 +273,12 @@ static const char *const kCanonicalRoutes[] = {
     "/v1/images/generations",
     "/v1/images/edits",
     "/v1/images/variations",
+    "/v1/audio/transcriptions",
+    "/v1/audio/translations",
+    "/v1/audio/speech",
+    "/v1/videos/generations",
+    "/v1/internal/checkpoints/export",
+    "/v1/internal/checkpoints/import",
     "/v1/detect",
     "/v1/recall/ingest",
     "/v1/recall/query",
@@ -370,6 +376,14 @@ void tripi_metrics_normalize_route(const char *raw_path, char *out, size_t out_c
     }
     if (has_prefix_n(raw_path, plen, "/v1/batches/") && plen > strlen("/v1/batches/")) {
         copy_bounded(out, out_cap, "/v1/batches/{id}");
+        return;
+    }
+    if (has_prefix_n(raw_path, plen, "/v1/videos/generations/") && plen > strlen("/v1/videos/generations/")) {
+        if (has_suffix_n(raw_path, plen, "/content") && plen > strlen("/v1/videos/generations//content")) {
+            copy_bounded(out, out_cap, "/v1/videos/generations/{id}/content");
+            return;
+        }
+        copy_bounded(out, out_cap, "/v1/videos/generations/{id}");
         return;
     }
     if (has_prefix_n(raw_path, plen, "/api/blobs/") && plen > strlen("/api/blobs/")) {

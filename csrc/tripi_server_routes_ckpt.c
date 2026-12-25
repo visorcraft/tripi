@@ -428,12 +428,12 @@ int tripi_server_ckpt_routes_register(
     if (!router || !st || !st->initialized) return -1;
     if (!st->enabled) return 0; /* Opt-in disabled: expose zero internal routes */
 
-    if (tripi_http_router_add_conn_body(router, "POST", TRIPI_CKPT_ROUTE_EXPORT, false,
+    if (tripi_http_router_add_conn_body(router, "POST", "/v1/internal/checkpoints/export", false,
                                         st->route_flags, 1024u * 1024u,
                                         tripi_server_ckpt_handle_export, st) != 0) {
         return -1;
     }
-    if (tripi_http_router_add_conn_body(router, "POST", TRIPI_CKPT_ROUTE_IMPORT, false,
+    if (tripi_http_router_add_conn_body(router, "POST", "/v1/internal/checkpoints/import", false,
                                         st->route_flags, st->max_body_bytes,
                                         tripi_server_ckpt_handle_import, st) != 0) {
         return -1;

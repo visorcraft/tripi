@@ -737,16 +737,35 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 10. --check-reachability gate (positive + negative: empty allowlist, new dead .o,
-#     new phantom kCanonicalRoutes[] route, invalid allowlist phase tag)
+# 10. --check-reachability gate (empty production allowlist pass + negative:
+#     un-allowlisted dead .o + phantom route fail, new dead .o fail,
+#     new phantom kCanonicalRoutes[] route fail, invalid allowlist phase tag fail)
 # ---------------------------------------------------------------------------
-if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" >"$TMP/pos10a.log" 2>&1 \
+ALLOWLIST_COUNTS="$(python3 - "$ROOT/scripts/ci_reachability_allowlist.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    d = json.load(f)
+so = sum(len(v) for v in d.get("stranded_objects", {}).values())
+pr = len(d.get("phantom_routes", []))
+print(f"{so} {pr}")
+PYEOF
+)"
+if [[ "$ALLOWLIST_COUNTS" == "0 0" ]] \
+    && bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" >"$TMP/pos10a.log" 2>&1 \
     && grep -q "Reachable: PASS" "$TMP/pos10a.log"; then
-    pass "10a. --check-reachability passes with production scripts/ci_reachability_allowlist.json"
+    pass "10a. --check-reachability passes with EMPTY production scripts/ci_reachability_allowlist.json (0 allowlisted objects, 0 allowlisted routes)"
 else
     cat "$TMP/pos10a.log" >&2 || true
-    fail "10a. --check-reachability failed on production repo"
+    fail "10a. --check-reachability failed or production allowlist not empty (counts=$ALLOWLIST_COUNTS)"
 fi
+
+mkdir -p "$TMP/mk_dead_obj"
+cp "$ROOT/Makefile" "$TMP/mk_dead_obj/Makefile"
+if [[ -d "$ROOT/mk" ]]; then
+    cp -r "$ROOT/mk" "$TMP/mk_dead_obj/mk"
+fi
+sed -i 's|$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o|$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_spec_study.o|' "$TMP/mk_dead_obj/Makefile"
+sed 's|"/health",|"/health",\n    "/v1/phantom/ci_gate_probe",|' "$ROOT/csrc/tripi_metrics.c" > "$TMP/metrics_phantom.c"
 
 cat > "$TMP/empty_allowlist.json" <<'EOF'
 {
@@ -756,8 +775,10 @@ cat > "$TMP/empty_allowlist.json" <<'EOF'
 }
 EOF
 if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
+    --makefile "$TMP/mk_dead_obj/Makefile" \
+    --metrics-file "$TMP/metrics_phantom.c" \
     --reachability-allowlist "$TMP/empty_allowlist.json" >"$TMP/neg10b.log" 2>&1; then
-    fail "10b. --check-reachability did NOT fail with empty allowlist"
+    fail "10b. --check-reachability did NOT fail with un-allowlisted dead object and phantom route"
 else
     if grep -q "links dead object" "$TMP/neg10b.log" && grep -q "phantom canonical route" "$TMP/neg10b.log"; then
         pass "10b. --check-reachability rejects un-allowlisted dead objects and phantom routes"
@@ -767,12 +788,6 @@ else
     fi
 fi
 
-mkdir -p "$TMP/mk_dead_obj"
-cp "$ROOT/Makefile" "$TMP/mk_dead_obj/Makefile"
-if [[ -d "$ROOT/mk" ]]; then
-    cp -r "$ROOT/mk" "$TMP/mk_dead_obj/mk"
-fi
-sed -i 's|$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o|$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_spec_study.o|' "$TMP/mk_dead_obj/Makefile"
 if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
     --makefile "$TMP/mk_dead_obj/Makefile" >"$TMP/neg10c.log" 2>&1; then
     fail "10c. --check-reachability did NOT fail on newly added dead .o in tripi-cli"
@@ -785,7 +800,6 @@ else
     fi
 fi
 
-sed 's|"/health",|"/health",\n    "/v1/phantom/ci_gate_probe",|' "$ROOT/csrc/tripi_metrics.c" > "$TMP/metrics_phantom.c"
 if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
     --metrics-file "$TMP/metrics_phantom.c" >"$TMP/neg10d.log" 2>&1; then
     fail "10d. --check-reachability did NOT fail on new phantom route in kCanonicalRoutes[]"
@@ -798,7 +812,17 @@ else
     fi
 fi
 
-sed -E 's/"P[45]"/"PERMANENT"/' "$ROOT/scripts/ci_reachability_allowlist.json" > "$TMP/bad_phase_allowlist.json"
+cat > "$TMP/bad_phase_allowlist.json" <<'EOF'
+{
+  "schema": "tripi.ci.reachability_allowlist.v1",
+  "stranded_objects": {
+    "tripi-server": [
+      { "object": "tripi_probe_dead", "phase": "PERMANENT", "reason": "invalid phase tag self-test" }
+    ]
+  },
+  "phantom_routes": []
+}
+EOF
 if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
     --reachability-allowlist "$TMP/bad_phase_allowlist.json" >"$TMP/neg10e.log" 2>&1; then
     fail "10e. --check-reachability did NOT reject invalid phase tag in allowlist"

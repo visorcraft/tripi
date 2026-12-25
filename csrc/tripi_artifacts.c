@@ -786,7 +786,9 @@ bool tripi_artifact_mime_allowed(TriPiArtifactPurpose purpose, const char *conte
                   strcmp(base, "application/pdf") == 0 ||
                   strcmp(base, "image/png") == 0 ||
                   strcmp(base, "image/jpeg") == 0 ||
-                  strcmp(base, "image/webp") == 0);
+                  strcmp(base, "image/webp") == 0 ||
+                  strcmp(base, "video/x-msvideo") == 0 ||
+                  strcmp(base, "video/mp4") == 0);
             break;
         case TRIPI_ARTIFACT_PURPOSE_VISION:
         case TRIPI_ARTIFACT_PURPOSE_IMAGE_GEN:

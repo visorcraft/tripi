@@ -29,6 +29,10 @@
 #include "tripi_server_http.h"
 #include "tripi_server_lifecycle.h"
 #include "tripi_server_models.h"
+#include "tripi_server_routes_audio.h"
+#include "tripi_server_routes_ckpt.h"
+#include "tripi_server_routes_imgedit.h"
+#include "tripi_server_routes_video.h"
 #include "tripi_tls.h"
 #include "tripi_tools.h"
 
@@ -170,6 +174,37 @@ typedef struct TriPiServerAppConfig {
     bool                             recall_overwrite;          /* default false */
     int                              recall_embed_dim;          /* default 0 */
     const char                      *recall_embed_gguf;         /* NULL = none */
+
+    /* Phase 5B (X5): Opt-in Cross-Replica Checkpoint Transfer (/v1/internal/checkpoints/{export,import}) */
+    bool                             enable_ckpt_transfer;      /* default false (--enable-ckpt-transfer) */
+    const char                      *ckpt_peer_id;              /* optional peer ID (default "tripi-local") */
+    const uint8_t                   *ckpt_hmac_secret;          /* required >= 16 B when enabled */
+    size_t                           ckpt_hmac_secret_len;
+    const char                      *ckpt_allowed_source_peer;  /* optional exact peer allowlist for imports */
+    TriPiCkptExportStateFn           ckpt_export_override;      /* optional injectable hook (host E2E) */
+    TriPiCkptImportStateFn           ckpt_import_override;      /* optional injectable hook (host E2E) */
+    void                            *ckpt_override_user;
+
+    /* Phase 5C (D5): Optional Image Edit / Variation Registry & Resolver Override (/v1/images/{edits,variations}) */
+    const TriPiImageEditRegistry    *imgedit_registry;          /* optional borrowed registry (host E2E) */
+    TriPiImgEditResolveBackendFn     imgedit_resolve_override;  /* optional dynamic resolver override */
+    TriPiImgEditReleaseBackendFn     imgedit_release_override;
+    void                            *imgedit_override_user;
+
+    /* Phase 5E-Audio (X7): Opt-in Whisper ASR & Kokoro-82M TTS (/v1/audio/{transcriptions,translations,speech}) */
+    const char                      *whisper_model_path;        /* NULL -> unconfigured (503/501) */
+    const char                      *kokoro_model_path;         /* NULL -> unconfigured (503/501) */
+    const char                      *kokoro_voices_dir;         /* optional voices/ override */
+    const char                      *kokoro_lexicon_path;       /* optional external lexicon override */
+    int                              audio_threads;             /* 0 = auto */
+
+    /* Phase 5E-Video (X8): Opt-in Wan 2.1 1.3B T2V (/v1/videos/generations*) */
+    const char                      *wan21_model_dir;           /* NULL -> unconfigured (501) */
+    const char                      *video_output_dir;          /* optional PNG seq / temp MP4 dir */
+    bool                             allow_ffmpeg_mux;          /* default false (--allow-ffmpeg-mux) */
+    int                              video_threads;             /* 0 = auto */
+    TriPiVideoBackendExecFn          video_backend_override;    /* optional backend hook (host E2E) */
+    void                            *video_override_ctx;
 } TriPiServerAppConfig;
 
 typedef struct TriPiServerApp TriPiServerApp;
@@ -223,6 +258,18 @@ bool                  tripi_server_app_is_tls(const TriPiServerApp *app);
 TriPiServerLifecycle *tripi_server_app_lifecycle(TriPiServerApp *app);
 TriPiServerModels    *tripi_server_app_models(TriPiServerApp *app);
 TriPiMetrics         *tripi_server_app_metrics(TriPiServerApp *app);
+
+/* Seed a validated v4 TriPiSnapshot ("TV4S" v1) blob into the server's live
+ * checkpoint transfer store (primarily for embedded callers & host loopback E2E). */
+int tripi_server_app_ckpt_seed_v4(TriPiServerApp *app,
+                                  const char *tenant_id,
+                                  const char *handle,
+                                  const char *prefix_digest,
+                                  uint64_t page_id,
+                                  const TriPiCkptTransferManifest *meta_opt,
+                                  const uint8_t *tv4s_blob,
+                                  size_t tv4s_len,
+                                  char *err_buf, size_t err_cap);
 
 /* Full CLI entrypoint invoked by csrc/tripi_server.c's thin main(). */
 int tripi_server_app_main(int argc, char **argv);

@@ -238,6 +238,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_planner_recommend_moe_split_e;
         tripi_planner_recommend_npu_m1;
         tripi_planner_select_cpus;
+        tripi_hash_gguf_model;
         tripi_sha256_bytes_hex;
         tripi_sha256_file_fast;
         tripi_sha256_file_full;
@@ -275,7 +276,11 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_st_alloc_f32;
         tripi_st_close;
         tripi_st_find;
+        tripi_st_find_fmt;
+        tripi_st_num_tensors;
+        tripi_st_open;
         tripi_st_open_buffer;
+        tripi_st_tensor_at;
 
         /* Tokenizer, PLD, stop matching, JSON, tools & grammar */
         tripi_chat_detect_template;
@@ -316,6 +321,10 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_grammar_vocab_id;
         tripi_grammar_vocab_size;
         tripi_grammar_vocab_token;
+        tripi_hf_tok_encode;
+        tripi_hf_tok_eos_id;
+        tripi_hf_tok_free;
+        tripi_hf_tok_load;
         tripi_hf_tok_vocab_size;
         tripi_jb_cstr;
         tripi_jb_free;
@@ -413,9 +422,15 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_anima_text_load;
         tripi_anima_text_qwen_tok;
         tripi_anima_text_t5_tok;
+        tripi_anima_vae_base_dim;
         tripi_anima_vae_decode;
+        tripi_anima_vae_encode;
+        tripi_anima_vae_encode_rgb_u8;
         tripi_anima_vae_free;
+        tripi_anima_vae_has_encoder;
+        tripi_anima_vae_latents_norm;
         tripi_anima_vae_load;
+        tripi_anima_vae_load_ex;
         tripi_base64_decode;
         tripi_base64_encode;
         tripi_detect_calibrate;
@@ -460,13 +475,30 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_gemma4_stats;
         tripi_gemma4_update_doc_bias;
         tripi_gemma4_verify_batch;
+        tripi_i4_build_sequence_meta;
         tripi_i4_config_default;
         tripi_i4_config_from_dir;
+        tripi_i4_dit_forward;
+        tripi_i4_dit_free;
+        tripi_i4_dit_load;
         tripi_i4_gen_config_preset;
         tripi_i4_generate_png;
         tripi_i4_is_model_dir;
+        tripi_i4_latent_patchify;
+        tripi_i4_latent_unpatchify;
         tripi_i4_pipeline_free;
         tripi_i4_pipeline_load;
+        tripi_i4_vae_decode;
+        tripi_i4_vae_denorm_latents_chw;
+        tripi_i4_vae_denormalize_latents;
+        tripi_i4_vae_encode;
+        tripi_i4_vae_free;
+        tripi_i4_vae_has_bn;
+        tripi_i4_vae_has_encoder;
+        tripi_i4_vae_load;
+        tripi_i4_vae_load_ex;
+        tripi_i4_vae_norm_latents_chw;
+        tripi_i4_vae_normalize_latents;
         tripi_mkkv_attn_sculpt_default;
         tripi_mkkv_attn_sculpt_has_cite_lock;
         tripi_mkkv_attn_sculpt_has_static_bias;

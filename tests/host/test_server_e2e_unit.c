@@ -50,22 +50,32 @@
 #include <unistd.h>
 
 #include "tripi_anima.h"
+#include "tripi_anima_dit.h"
+#include "tripi_audio.h"
+#include "tripi_ckpt_transfer.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
 #include "tripi_engine_priv.h"
 #include "tripi_v4_families.h"
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
+#include "tripi_hybrid_cache.h"
 #include "tripi_ideogram4.h"
+#include "tripi_image_edit.h"
 #include "tripi_json.h"
+#include "tripi_kokoro.h"
 #include "tripi_lora.h"
 #include "tripi_time.h"
 #include "tripi_mkkv.h"
 #include "tripi_mm.h"
 #include "tripi_model_manager.h"
+#include "tripi_png.h"
 #include "tripi_server_app.h"
 #include "tripi_tls.h"
 #include "tripi_tokenizer.h"
+#include "tripi_video_gen.h"
+#include "tripi_wan21.h"
+#include "tripi_whisper.h"
 
 static _Atomic int g_pass = 0;
 static _Atomic int g_fail = 0;
@@ -519,13 +529,31 @@ bool    tripi_eng_try_lazy_npu_init(TriPiEngine *e) { (void)e; return false; }
 /* Hybrid-state CHSP / MHSP engine seam stubs (fail-closed) */
 size_t  tripi_engine_nh_chsp_size(const struct TriPiEngine *e, size_t pc, size_t lp) { (void)e; (void)pc; (void)lp; return 0u; }
 int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], const char *pc, const char *lp, uint8_t *o, size_t c, size_t *ol) { (void)e; (void)m; (void)t; (void)a; (void)p; (void)pc; (void)lp; (void)o; (void)c; (void)ol; return -1; }
-int     tripi_engine_nh_chsp_validate(const struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) { (void)e; (void)b; (void)l; (void)m; (void)t; (void)a; (void)er; (void)ec; return -1; }
+int     tripi_engine_nh_chsp_validate(const struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
+    if (!e || !b || l < TRIPI_HYBRID_ENVELOPE_BYTES || !m || !t || !a) return -1;
+    TriPiHybridEnvelope env;
+    if (tripi_hybrid_envelope_parse(b, l, &env, er, ec) != TRIPI_HYBRID_OK) return -1;
+    if (env.family != TRIPI_HYBRID_FAMILY_CASCADE) return -1;
+    if (memcmp(env.model_fingerprint, m, 32u) != 0 ||
+        memcmp(env.tokenizer_fingerprint, t, 32u) != 0 ||
+        memcmp(env.adapter_fingerprint, a, 32u) != 0) return -1;
+    return 0;
+}
 int     tripi_engine_nh_chsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) { (void)e; (void)b; (void)l; (void)m; (void)t; (void)a; (void)er; (void)ec; return -1; }
 void    tripi_engine_nh_chsp_reset(struct TriPiEngine *e) { (void)e; }
 int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *e) { (void)e; return 0; }
 size_t  tripi_engine_q4_mhsp_size(struct TriPiEngine *e, int n) { (void)e; (void)n; return 0u; }
 int     tripi_engine_q4_mhsp_serialize(struct TriPiEngine *e, int n, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol) { (void)e; (void)n; (void)m; (void)t; (void)a; (void)p; (void)o; (void)c; (void)ol; return -1; }
-int     tripi_engine_q4_mhsp_validate(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) { (void)e; (void)b; (void)l; (void)m; (void)t; (void)a; (void)er; (void)ec; return -1; }
+int     tripi_engine_q4_mhsp_validate(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
+    if (!e || !b || l < TRIPI_HYBRID_ENVELOPE_BYTES || !m || !t || !a) return -1;
+    TriPiHybridEnvelope env;
+    if (tripi_hybrid_envelope_parse(b, l, &env, er, ec) != TRIPI_HYBRID_OK) return -1;
+    if (env.family != TRIPI_HYBRID_FAMILY_QWEN4) return -1;
+    if (memcmp(env.model_fingerprint, m, 32u) != 0 ||
+        memcmp(env.tokenizer_fingerprint, t, 32u) != 0 ||
+        memcmp(env.adapter_fingerprint, a, 32u) != 0) return -1;
+    return 0;
+}
 int     tripi_engine_q4_mhsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], int *on, char *er, size_t ec) { (void)e; (void)b; (void)l; (void)m; (void)t; (void)a; (void)on; (void)er; (void)ec; return -1; }
 void    tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *e) { (void)e; }
 
@@ -681,13 +709,12 @@ int  tripi_pixel_step_batch(TriPiPixelModel *m, TriPiPixelState **s, const TriPi
 int  tripi_pixel_generate(TriPiPixelModel *m, TriPiPixelState *s, const uint8_t *b, size_t n, const TriPiPixelGenParams *p, uint8_t *o, size_t oc, TriPiPixelByteCb cb, void *u, TriPiPixelStats *st) { (void)m; (void)s; (void)b; (void)n; (void)p; (void)o; (void)oc; (void)cb; (void)u; (void)st; return -1; }
 void tripi_zaya_heads_draft(TriPiZayaHeads *z, const float *h, int n, int32_t t, float tp, float th, uint64_t *r, int32_t *o, float *p, double *c, double *m) { (void)z; (void)h; (void)n; (void)t; (void)tp; (void)th; (void)r; (void)o; (void)p; (void)c; (void)m; }
 
-/* Image / Vision / Detect / LoRA CLI helper seam stubs */
-void tripi_anima_config_default(TriPiAnimaGenConfig *cfg) { if (cfg) memset(cfg, 0, sizeof(*cfg)); }
-bool tripi_anima_is_model_dir(const char *path) { (void)path; return false; }
+/* Image (ARM64-only Anima DiT) / Vision / Detect / LoRA CLI helper seam stubs.
+ * Note: tripi_anima_text.c, tripi_anima_vae.c, and tripi_ideogram4.c are linked as REAL TUs! */
+TriPiAnimaDit *tripi_anima_dit_load(const char *d, const TriPiAnimaGenConfig *c, char *e, size_t ec) { (void)d; (void)c; (void)e; (void)ec; return NULL; }
+void tripi_anima_dit_free(TriPiAnimaDit *dit) { (void)dit; }
+int  tripi_anima_dit_forward(TriPiAnimaDit *d, const float *li, int bs, int lh, int lw, float s, const float *ce, int cl, float *vo) { (void)d; (void)li; (void)bs; (void)lh; (void)lw; (void)s; (void)ce; (void)cl; (void)vo; return -1; }
 int  tripi_anima_generate_png(const char *d, const TriPiAnimaGenConfig *c, uint8_t **o, size_t *ol, TriPiAnimaStats *s, char *e, size_t ec) { (void)d; (void)c; (void)o; (void)ol; (void)s; (void)e; (void)ec; return -1; }
-void tripi_i4_gen_config_preset(TriPiIdeogram4GenConfig *gcfg, TriPiI4Preset preset) { (void)preset; if (gcfg) memset(gcfg, 0, sizeof(*gcfg)); }
-bool tripi_i4_is_model_dir(const char *path) { (void)path; return false; }
-int  tripi_i4_generate_png(const char *d, const char *p, const TriPiIdeogram4GenConfig *c, uint8_t **o, size_t *ol, TriPiIdeogram4Stats *s, char *e, size_t ec) { (void)d; (void)p; (void)c; (void)o; (void)ol; (void)s; (void)e; (void)ec; return -1; }
 TriPiDetector *tripi_detect_open(const char *w, const char *m, int H, char *e, size_t ec) { (void)w; (void)m; (void)H; (void)e; (void)ec; return NULL; }
 void tripi_detect_close(TriPiDetector *det) { (void)det; }
 int  tripi_detect_validate_text(const char *u, size_t l, char *e, size_t ec) { (void)u; (void)l; (void)e; (void)ec; return -1; }
@@ -1172,6 +1199,176 @@ static int e2e_http_request(uint16_t port,
         return -1;
     }
 
+    size_t hlen = (size_t)(sep - raw);
+    out->headers = (char *)malloc(hlen + 1u);
+    if (!out->headers) { free(raw); return -1; }
+    memcpy(out->headers, raw, hlen);
+    out->headers[hlen] = '\0';
+    out->headers_len = hlen;
+
+    int status = 0;
+    if (sscanf(out->headers, "HTTP/%*d.%*d %d", &status) != 1) {
+        free(raw);
+        http_resp_free(out);
+        return -1;
+    }
+    out->status = status;
+
+    const char *bstart = sep + 4u;
+    size_t rem = raw_len - (size_t)(bstart - raw);
+    if (header_contains_ci(out->headers, "transfer-encoding: chunked")) {
+        if (decode_chunked_body(bstart, rem, &out->body, &out->body_len) != 0) {
+            free(raw);
+            http_resp_free(out);
+            return -1;
+        }
+    } else {
+        out->body = (char *)malloc(rem + 1u);
+        if (!out->body) { free(raw); http_resp_free(out); return -1; }
+        if (rem > 0u) memcpy(out->body, bstart, rem);
+        out->body[rem] = '\0';
+        out->body_len = rem;
+    }
+    free(raw);
+    return 0;
+}
+
+static int e2e_http_request_bin_ex(uint16_t port,
+                                   const char *method,
+                                   const char *path,
+                                   const char *content_type,
+                                   const char *extra_headers,
+                                   const uint8_t *body,
+                                   size_t body_len,
+                                   bool use_chunked,
+                                   HttpResp *out) {
+    memset(out, 0, sizeof(*out));
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port        = htons(port);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    TriPiTransport tp;
+    memset(&tp, 0, sizeof(tp));
+    volatile sig_atomic_t shut = 0;
+    if (tripi_transport_init_plain(&tp, fd, true, &shut, -1) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char *req = NULL;
+    size_t rlen = 0u, rcap = 0u;
+    char hdr[1536];
+    int hn = 0;
+    if (use_chunked) {
+        hn = snprintf(hdr, sizeof(hdr),
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%u\r\n"
+                      "Connection: close\r\n"
+                      "%s%s%s"
+                      "%s"
+                      "Transfer-Encoding: chunked\r\n\r\n",
+                      method, path, (unsigned)port,
+                      (content_type && content_type[0]) ? "Content-Type: " : "",
+                      (content_type && content_type[0]) ? content_type : "",
+                      (content_type && content_type[0]) ? "\r\n" : "",
+                      (extra_headers && extra_headers[0]) ? extra_headers : "");
+    } else {
+        hn = snprintf(hdr, sizeof(hdr),
+                      "%s %s HTTP/1.1\r\n"
+                      "Host: 127.0.0.1:%u\r\n"
+                      "Connection: close\r\n"
+                      "%s%s%s"
+                      "%s"
+                      "Content-Length: %zu\r\n\r\n",
+                      method, path, (unsigned)port,
+                      (content_type && content_type[0]) ? "Content-Type: " : "",
+                      (content_type && content_type[0]) ? content_type : "",
+                      (content_type && content_type[0]) ? "\r\n" : "",
+                      (extra_headers && extra_headers[0]) ? extra_headers : "",
+                      body_len);
+    }
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
+        !append_bytes(&req, &rlen, &rcap, hdr, (size_t)hn)) {
+        free(req);
+        tripi_transport_destroy(&tp);
+        return -1;
+    }
+    if (use_chunked) {
+        size_t off = 0u;
+        while (off < body_len) {
+            size_t step = (body_len - off > 137u) ? 137u : (body_len - off);
+            char chdr[32];
+            int cn = snprintf(chdr, sizeof(chdr), "%zx\r\n", step);
+            if (cn <= 0 ||
+                !append_bytes(&req, &rlen, &rcap, chdr, (size_t)cn) ||
+                !append_bytes(&req, &rlen, &rcap, (const char *)(body + off), step) ||
+                !append_bytes(&req, &rlen, &rcap, "\r\n", 2u)) {
+                free(req);
+                tripi_transport_destroy(&tp);
+                return -1;
+            }
+            off += step;
+        }
+        if (!append_bytes(&req, &rlen, &rcap, "0\r\n\r\n", 5u)) {
+            free(req);
+            tripi_transport_destroy(&tp);
+            return -1;
+        }
+    } else if (body_len > 0u && body) {
+        if (!append_bytes(&req, &rlen, &rcap, (const char *)body, body_len)) {
+            free(req);
+            tripi_transport_destroy(&tp);
+            return -1;
+        }
+    }
+
+    TriPiTransportIoStatus iost = TRIPI_TP_IO_OK;
+    if (tripi_transport_write_all(&tp, req, rlen, 10000, &iost) != 0) {
+        free(req);
+        tripi_transport_destroy(&tp);
+        return -1;
+    }
+    free(req);
+
+    char *raw = NULL;
+    size_t raw_len = 0u, raw_cap = 0u;
+    char tmp[8192];
+    for (;;) {
+        iost = TRIPI_TP_IO_OK;
+        ssize_t nr = tripi_transport_read(&tp, tmp, sizeof(tmp), 15000, &iost);
+        if (nr > 0) {
+            if (!append_bytes(&raw, &raw_len, &raw_cap, tmp, (size_t)nr)) {
+                free(raw);
+                tripi_transport_destroy(&tp);
+                return -1;
+            }
+        } else if (iost == TRIPI_TP_IO_EOF || iost == TRIPI_TP_IO_SHUTDOWN) {
+            break;
+        } else if (iost == TRIPI_TP_IO_WOULD_BLOCK) {
+            continue;
+        } else {
+            break;
+        }
+    }
+
+    (void)tripi_transport_shutdown(&tp, 500);
+    tripi_transport_destroy(&tp);
+
+    if (!raw || raw_len == 0u) { free(raw); return -1; }
+    const char *sep = (const char *)memmem(raw, raw_len, "\r\n\r\n", 4u);
+    if (!sep) { free(raw); return -1; }
     size_t hlen = (size_t)(sep - raw);
     out->headers = (char *)malloc(hlen + 1u);
     if (!out->headers) { free(raw); return -1; }
@@ -3246,6 +3443,1526 @@ static void run_p4_gate3_bert_gguf_e2e_suite(const char *workdir, const char *qw
     printf("  [PASS] Suite L Gate 3 real BERT GGUF text embeddings (tok_opt==NULL) & pooler.dense+tanh rerank\n");
 }
 
+/* ============================================================================
+ * Phase 5 Loopback E2E Helpers & Suites (Suites M, N, O, P)
+ * ============================================================================ */
+
+static void p5_wr_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+static void p5_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint8_t *p5_make_hybrid_page(const char magic[4],
+                                    const char *model_fp_hex,
+                                    const char *tok_fp_hex,
+                                    uint32_t n_pos,
+                                    uint32_t tmax,
+                                    size_t *out_len) {
+    const bool is_chsp = (memcmp(magic, "CHSP", 4u) == 0);
+    const uint32_t header_bytes = is_chsp ? 210u : 228u;
+    const size_t payload_len = 64u;
+    const size_t total = (size_t)header_bytes + payload_len;
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return NULL;
+    memcpy(buf, magic, 4u);
+    p5_wr_u16_le(buf + 4u, TRIPI_HYBRID_VERSION_V1);
+    p5_wr_u16_le(buf + 6u, 0u);
+    p5_wr_u32_le(buf + 8u, header_bytes);
+    p5_wr_u32_le(buf + 12u, (uint32_t)payload_len);
+    p5_wr_u32_le(buf + 16u, n_pos);
+    p5_wr_u32_le(buf + 20u, tmax);
+    (void)tripi_hybrid_fp_from_hex(model_fp_hex, buf + 24u);
+    (void)tripi_hybrid_fp_from_hex(tok_fp_hex,   buf + 56u);
+    /* adapter_fp [88..120) stays all-zero (no LoRA loaded) */
+    for (size_t i = 0u; i < 32u; i++) buf[120u + i] = (uint8_t)(0xA0u + (i & 0x1Fu));
+    if (is_chsp) {
+        buf[152u + 52u] = 1u; /* kv_type = Q8_0 */
+        buf[152u + 53u] = 0u; /* last_hidden_valid = 0 */
+    } else {
+        buf[152u + 72u] = 1u; /* kv_type = Q8_0 */
+    }
+    for (size_t i = 0u; i < payload_len; i++) buf[header_bytes + i] = (uint8_t)(i ^ 0x5Au);
+    if (out_len) *out_len = total;
+    return buf;
+}
+
+typedef struct {
+    _Atomic int export_calls;
+    _Atomic int import_calls;
+    uint8_t    *stored_blob;
+    size_t      stored_len;
+    pthread_mutex_t mu;
+} P5CkptHookCtx;
+
+static int p5_ckpt_hook_export(void *user_ctx,
+                               const TriPiCkptExportRequest *req,
+                               TriPiCkptExportBundle *out_bundle,
+                               int *out_http_status,
+                               char *err_buf, size_t err_cap) {
+    P5CkptHookCtx *h = (P5CkptHookCtx *)user_ctx;
+    atomic_fetch_add(&h->export_calls, 1);
+    float k_data[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    float v_data[8] = { 8, 7, 6, 5, 4, 3, 2, 1 };
+    TriPiCkptV4LayerView lv;
+    memset(&lv, 0, sizeof(lv));
+    lv.k_data  = k_data; lv.k_bytes = sizeof(k_data);
+    lv.v_data  = v_data; lv.v_bytes = sizeof(v_data);
+    TriPiCkptV4SnapshotView sv;
+    memset(&sv, 0, sizeof(sv));
+    sv.position = 12u; sv.n_layers = 1u; sv.hidden = 8u;
+    sv.k_fmt = TRIPI_KV_F16; sv.v_fmt = TRIPI_KV_F16;
+    sv.layers = &lv;
+    uint8_t *blob = NULL; size_t blen = 0u;
+    if (tripi_ckpt_v4_snapshot_encode(&sv, &blob, &blen, NULL, err_buf, err_cap) != TRIPI_CKPT_XFER_OK) {
+        if (out_http_status) *out_http_status = 500;
+        return -1;
+    }
+    TriPiCkptTransferManifest *m = &out_bundle->manifest;
+    tripi_sha256_bytes_hex("hook-model", 10u, m->model_sha256);
+    tripi_sha256_bytes_hex("hook-tok", 8u, m->tokenizer_sha256);
+    (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, m->adapter_sha256);
+    tripi_sha256_bytes_hex("hook-pfx", 8u, m->prefix_tokens_sha256);
+    m->page_id = req->page_id ? req->page_id : 77ULL;
+    (void)tripi_ckpt_transfer_seal_v4_snapshot(m, blob, blen, NULL, err_buf, err_cap);
+    TriPiKvAllocConfig alloc; memset(&alloc, 0, sizeof(alloc));
+    alloc.n_layers = 1u; alloc.kv_heads = 1u; alloc.head_dim = 8u; alloc.max_tmax = 1024u;
+    alloc.supported_codec_mask = TRIPI_KV_CODEC_BIT_ALL;
+    snprintf(alloc.model_id, sizeof(alloc.model_id), "hook-v4");
+    TriPiKvSlotProfile prof; memset(&prof, 0, sizeof(prof));
+    snprintf(prof.name, sizeof(prof.name), "f16");
+    prof.codec = TRIPI_KV_CODEC_F16; prof.tmax = 1024u; prof.layout_version = TRIPI_KV_PROFILE_LAYOUT_VERSION;
+    (void)tripi_ckpt_transfer_bind_kv_profile(m, &alloc, &prof, 12u);
+    out_bundle->payload_data = blob;
+    out_bundle->payload_len  = blen;
+    return 0;
+}
+
+static int p5_ckpt_hook_import(void *user_ctx,
+                               const TriPiCkptTransferManifest *manifest,
+                               const uint8_t *payload_data, size_t payload_len,
+                               const char *handle_opt,
+                               int *out_http_status, char *err_buf, size_t err_cap) {
+    (void)manifest; (void)handle_opt; (void)out_http_status; (void)err_buf; (void)err_cap;
+    P5CkptHookCtx *h = (P5CkptHookCtx *)user_ctx;
+    atomic_fetch_add(&h->import_calls, 1);
+    pthread_mutex_lock(&h->mu);
+    free(h->stored_blob);
+    h->stored_blob = (uint8_t *)malloc(payload_len);
+    if (h->stored_blob) {
+        memcpy(h->stored_blob, payload_data, payload_len);
+        h->stored_len = payload_len;
+    }
+    pthread_mutex_unlock(&h->mu);
+    return 0;
+}
+
+static int p5_ckpt_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle, TriPiModelRuntime *rt,
+                                uint64_t *out_actual_bytes, char *err_buf, size_t err_cap, void *user) {
+    int rc = p10b_load_backend(spec, dev_handle, rt, out_actual_bytes, err_buf, err_cap, user);
+    if (rc != 0 || !spec || !rt || !rt->eng) return rc;
+    if (strcmp(spec->id, "cascade-ckpt") == 0) {
+        rt->eng->info.family = TRIPI_FAMILY_NEMOTRON_H;
+        rt->info.family      = TRIPI_FAMILY_NEMOTRON_H;
+        rt->supports_mkkv    = false;
+    } else if (strcmp(spec->id, "qwen4-ckpt") == 0) {
+        rt->eng->info.family = TRIPI_FAMILY_QWEN4;
+        rt->info.family      = TRIPI_FAMILY_QWEN4;
+        rt->supports_mkkv    = false;
+    }
+    return 0;
+}
+
+static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf_path) {
+    printf("  [Suite M] Phase 5B live 2-replica checkpoint transfer (v4 TV4S, MKKV v2, CHSP/MHSP v1, HMAC/replay)...\n");
+    (void)workdir;
+    static const char k_secret[] = "tripi-phase5b-shared-hmac-secret-32b!";
+    static const char k_model_fp[] = "1111111111111111111111111111111111111111111111111111111111111111";
+    static const char k_tok_fp[]   = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    /* M0. Default OFF: routes are NOT mounted when enable_ckpt_transfer=false */
+    {
+        E2eFactoryCtx fc0; memset(&fc0, 0, sizeof(fc0));
+        snprintf(fc0.gguf_path, sizeof(fc0.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat0; tripi_model_catalog_init(&cat0);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "m0-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat0, err, sizeof(err)) == 0, "M0 synth cat");
+        TriPiServerBackendFactory bf0 = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc0 };
+        TriPiServerAppConfig c0; tripi_server_app_config_default(&c0);
+        c0.catalog = &cat0; c0.backend_factory = &bf0; c0.ignore_env_auth = true;
+        TriPiServerApp *app0 = NULL; uint16_t p0 = 0u;
+        REQUIRE(tripi_server_app_init(&app0, &c0, err, sizeof(err)) == 0, "M0 init: %s", err);
+        tripi_model_catalog_free(&cat0);
+        REQUIRE(tripi_server_app_start_loopback(app0, &p0, err, sizeof(err)) == 0, "M0 start: %s", err);
+        HttpResp r;
+        CHECK(e2e_http_request(p0, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, "{}", &r) == 0 && r.status == 404,
+              "M0 default-OFF /export -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(p0, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL, "{}", &r) == 0 && r.status == 404,
+              "M0 default-OFF /import -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(tripi_server_app_shutdown(app0) == 0, "M0 shutdown");
+    }
+
+    /* M1. Launch Replica A & Replica B with Gemma-4 MKKV + Hybrid + v4 stores enabled */
+    P10bFactoryCtx fca, fcb;
+    memset(&fca, 0, sizeof(fca));
+    memset(&fcb, 0, sizeof(fcb));
+    snprintf(fca.gguf_path, sizeof(fca.gguf_path), "%s", gguf_path);
+    snprintf(fcb.gguf_path, sizeof(fcb.gguf_path), "%s", gguf_path);
+    fca.has_attn_sculpt = true;
+    fcb.has_attn_sculpt = true;
+
+    TriPiModelCatalog cata, catb;
+    tripi_model_catalog_init(&cata);
+    tripi_model_catalog_init(&catb);
+    char cat_json[2048], err[256] = {0};
+    snprintf(cat_json, sizeof(cat_json),
+             "{\"ram_budget_bytes\":1073741824,\"models\":["
+             "{\"id\":\"gemma4-ckpt\",\"model_path\":\"%s\",\"role\":\"chat\","
+             "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+             "{\"id\":\"cascade-ckpt\",\"model_path\":\"%s\",\"role\":\"chat\","
+             "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+             "{\"id\":\"qwen4-ckpt\",\"model_path\":\"%s\",\"role\":\"chat\","
+             "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}",
+             gguf_path, gguf_path, gguf_path);
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cata, err, sizeof(err)) == 0, "M1 cat A: %s", err);
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &catb, err, sizeof(err)) == 0, "M1 cat B: %s", err);
+
+    TriPiServerBackendFactory bfa = { .load_backend = p5_ckpt_load_backend, .destroy_engine = p10b_destroy_engine, .user = &fca };
+    TriPiServerBackendFactory bfb = { .load_backend = p5_ckpt_load_backend, .destroy_engine = p10b_destroy_engine, .user = &fcb };
+
+    TriPiServerAppConfig cfga, cfgb;
+    tripi_server_app_config_default(&cfga);
+    tripi_server_app_config_default(&cfgb);
+    cfga.catalog = &cata; cfga.backend_factory = &bfa; cfga.ignore_env_auth = true;
+    cfga.model_fingerprint = k_model_fp; cfga.tokenizer_fingerprint = k_tok_fp;
+    cfga.enable_ckpt_transfer = true; cfga.ckpt_peer_id = "replica-a";
+    cfga.ckpt_hmac_secret = (const uint8_t *)k_secret; cfga.ckpt_hmac_secret_len = strlen(k_secret);
+
+    cfgb.catalog = &catb; cfgb.backend_factory = &bfb; cfgb.ignore_env_auth = true;
+    cfgb.model_fingerprint = k_model_fp; cfgb.tokenizer_fingerprint = k_tok_fp;
+    cfgb.enable_ckpt_transfer = true; cfgb.ckpt_peer_id = "replica-b";
+    cfgb.ckpt_allowed_source_peer = "replica-a";
+    cfgb.ckpt_hmac_secret = (const uint8_t *)k_secret; cfgb.ckpt_hmac_secret_len = strlen(k_secret);
+
+    TriPiServerApp *appa = NULL, *appb = NULL;
+    uint16_t porta = 0u, portb = 0u;
+    REQUIRE(tripi_server_app_init(&appa, &cfga, err, sizeof(err)) == 0, "M1 init A: %s", err);
+    REQUIRE(tripi_server_app_init(&appb, &cfgb, err, sizeof(err)) == 0, "M1 init B: %s", err);
+    tripi_model_catalog_free(&cata);
+    tripi_model_catalog_free(&catb);
+    REQUIRE(tripi_server_app_start_loopback(appa, &porta, err, sizeof(err)) == 0, "M1 start A: %s", err);
+    REQUIRE(tripi_server_app_start_loopback(appb, &portb, err, sizeof(err)) == 0, "M1 start B: %s", err);
+
+    HttpResp ra, rb;
+    char req_hmac[TRIPI_SHA256_HEX];
+    char req_json[1024];
+
+    /* M2. v4 TriPiSnapshot ("TV4S" v1): JSON export A -> import B, then binary TCXT0001 export B -> verify */
+    {
+        float kbuf[16], vbuf[16], cbuf[8], gbuf[8], hbuf[8];
+        for (int i = 0; i < 16; i++) { kbuf[i] = (float)i * 0.25f; vbuf[i] = (float)(16 - i) * 0.125f; }
+        for (int i = 0; i < 8; i++)  { cbuf[i] = (float)i * 0.5f; gbuf[i] = (float)i * -0.25f; hbuf[i] = 0.1f * (float)(i + 1); }
+        TriPiCkptV4LayerView lv; memset(&lv, 0, sizeof(lv));
+        lv.k_data = kbuf; lv.k_bytes = sizeof(kbuf);
+        lv.v_data = vbuf; lv.v_bytes = sizeof(vbuf);
+        lv.conv_state = cbuf; lv.conv_bytes = sizeof(cbuf);
+        lv.gdn_state  = gbuf; lv.gdn_bytes  = sizeof(gbuf);
+        TriPiCkptV4SnapshotView sv; memset(&sv, 0, sizeof(sv));
+        sv.position = 24u; sv.n_layers = 1u; sv.hidden = 8u;
+        sv.k_fmt = TRIPI_KV_Q8_0; sv.v_fmt = TRIPI_KV_Q8_0;
+        sv.last_hidden = hbuf; sv.last_hidden_bytes = sizeof(hbuf);
+        sv.layers = &lv;
+        uint8_t *tv4s = NULL; size_t tv4s_len = 0u;
+        REQUIRE(tripi_ckpt_v4_snapshot_encode(&sv, &tv4s, &tv4s_len, NULL, err, sizeof(err)) == TRIPI_CKPT_XFER_OK,
+                "M2 encode TV4S: %s", err);
+        REQUIRE(tripi_server_app_ckpt_seed_v4(appa, "tenant-alpha", "v4_snap_1", NULL, 101ULL,
+                                              NULL, tv4s, tv4s_len, err, sizeof(err)) == 0,
+                "M2 seed TV4S on A: %s", err);
+
+        REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                    (const uint8_t *)k_secret, strlen(k_secret),
+                    "replica-b", "gemma4-ckpt", "tenant-alpha", "", "v4_snap_1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                "M2 sign export req");
+        snprintf(req_json, sizeof(req_json),
+                 "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"v4_snap_1\","
+                 "\"page_id\":101,\"state_format\":\"v4_snapshot\",\"encoding\":\"json\","
+                 "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", req_hmac);
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+              ra.status == 200 && header_contains_ci(ra.headers, "X-TriPi-Ckpt-Format: v4_snapshot"),
+              "M2 JSON TV4S export A -> 200 (got %d body=%s)", ra.status, ra.body ? ra.body : "");
+
+        /* Import JSON envelope into Replica B */
+        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 200,
+              "M2 JSON TV4S import B -> 200 (got %d body=%s)", rb.status, rb.body ? rb.body : "");
+        http_resp_free(&rb);
+
+        /* M5a. Replay the exact same (tenant-alpha, page_id=101, gen) to Replica B -> 409 Conflict! */
+        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 409,
+              "M5a replay import B -> 409 Conflict (got %d body=%s)", rb.status, rb.body ? rb.body : "");
+        http_resp_free(&rb);
+
+        /* M5b. Tamper HMAC in JSON envelope -> 401 Unauthorized! */
+        if (ra.body) {
+            char *tampered = strdup(ra.body);
+            char *hp = strstr(tampered, "\"hmac_sha256\":\"");
+            if (hp) {
+                hp += 15;
+                hp[0] = (hp[0] == 'a') ? 'b' : 'a';
+            }
+            CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                                   tampered, &rb) == 0 && rb.status == 401,
+                  "M5b tampered import HMAC -> 401 Unauthorized (got %d)", rb.status);
+            http_resp_free(&rb);
+            free(tampered);
+        }
+        http_resp_free(&ra);
+
+        /* Binary TCXT0001 export from Replica B (proving Replica B stored TV4S live!) */
+        REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                    (const uint8_t *)k_secret, strlen(k_secret),
+                    "replica-a", "gemma4-ckpt", "tenant-alpha", "", "", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                "M2 sign bin export");
+        snprintf(req_json, sizeof(req_json),
+                 "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"page_id\":101,"
+                 "\"state_format\":\"v4_snapshot\",\"encoding\":\"binary\","
+                 "\"requester_peer_id\":\"replica-a\",\"request_hmac\":\"%s\"}", req_hmac);
+        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &rb) == 0 &&
+              rb.status == 200 && rb.body_len > 20u && memcmp(rb.body, "TCXT0001", 8u) == 0,
+              "M2 binary TCXT0001 TV4S export B -> 200 (got %d len=%zu)", rb.status, rb.body_len);
+        /* M5c. Untrusted source peer: importing Replica B's frame back into Replica B (which only trusts replica-a!) -> 403 */
+        CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
+                                      "application/octet-stream", NULL,
+                                      (const uint8_t *)rb.body, rb.body_len, false, &ra) == 0 &&
+              ra.status == 403,
+              "M5c untrusted source_peer_id -> 403 Forbidden (got %d body=%s)", ra.status, ra.body ? ra.body : "");
+        http_resp_free(&ra);
+        /* Importing Replica B's binary TCXT0001 frame into Replica A (allows any peer) -> 200 */
+        CHECK(e2e_http_request_bin_ex(porta, "POST", "/v1/internal/checkpoints/import",
+                                      "application/octet-stream", NULL,
+                                      (const uint8_t *)rb.body, rb.body_len, false, &ra) == 0 &&
+              ra.status == 200,
+              "M2 binary TCXT0001 TV4S import A -> 200 (got %d body=%s)", ra.status, ra.body ? ra.body : "");
+        http_resp_free(&ra);
+        http_resp_free(&rb);
+        free(tv4s);
+    }
+
+    /* M3. Gemma-4 MKKV v2 live export A -> import B -> verify DELETE on B */
+    {
+        size_t mlen = 0u;
+        uint8_t *mblob = e2e_build_fa4_mkkv_v2(32u, &mlen);
+        REQUIRE(mblob != NULL && mlen > 0u, "M3 build MKKV v2 blob");
+        char msha[TRIPI_SHA256_HEX];
+        tripi_sha256_bytes_hex(mblob, mlen, msha);
+        char m_auto_h[48];
+        (void)tripi_mkkv_cache_make_content_handle(msha, m_auto_h);
+        CHECK(e2e_http_request_bin_ex(porta, "POST", "/v1/mongrelkv/pages",
+                                      "application/octet-stream",
+                                      "X-Tenant-Id: tenant-alpha\r\n"
+                                      "X-TriPi-Model: gemma4-ckpt\r\n"
+                                      "X-TriPi-Mkkv-Handle: page_mkkv_live_1\r\n",
+                                      mblob, mlen, false, &ra) == 0 && ra.status == 200,
+              "M3 seed MKKV v2 on A -> 200 (got %d body=%s)", ra.status, ra.body ? ra.body : "");
+        http_resp_free(&ra);
+        free(mblob);
+
+        REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                    (const uint8_t *)k_secret, strlen(k_secret),
+                    "replica-b", "gemma4-ckpt", "tenant-alpha", "", "page_mkkv_live_1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                "M3 sign export");
+        snprintf(req_json, sizeof(req_json),
+                 "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"page_mkkv_live_1\","
+                 "\"page_id\":202,\"state_format\":\"mkkv_v2\",\"encoding\":\"binary\","
+                 "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", req_hmac);
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+              ra.status == 200 && header_contains_ci(ra.headers, "X-TriPi-Ckpt-Format: mkkv_v2"),
+              "M3 export MKKV v2 A -> 200 (got %d)", ra.status);
+        CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
+                                      "application/octet-stream", NULL,
+                                      (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
+              rb.status == 200 && rb.body && strstr(rb.body, msha) != NULL,
+              "M3 import MKKV v2 B -> 200 (got %d body=%s)", rb.status, rb.body ? rb.body : "");
+        http_resp_free(&ra);
+        http_resp_free(&rb);
+        char m_del_path[128];
+        snprintf(m_del_path, sizeof(m_del_path), "/v1/mongrelkv/pages/%s", m_auto_h);
+        CHECK(e2e_http_request(portb, false, NULL, "DELETE", m_del_path,
+                               "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: gemma4-ckpt\r\n", NULL, &rb) == 0 &&
+              rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
+              "M3 migrated MKKV v2 live in Replica B cache (got %d body=%s)", rb.status, rb.body ? rb.body : "");
+        http_resp_free(&rb);
+    }
+
+    /* M4. Cascade 3 CHSP v1 & Qwen4 MHSP v1 live export A -> import B -> verify DELETE on B */
+    {
+        const char *fams[2][7] = {
+            { "CHSP", "/v1/hybridstate/cascade/load", "/v1/hybridstate/cascade/pages/", "hybrid_chsp_v1", "chsp_live_1", "cascade-ckpt", "chsp" },
+            { "MHSP", "/v1/hybridstate/qwen4/load",   "/v1/hybridstate/qwen4/pages/",   "hybrid_mhsp_v1", "mhsp_live_1", "qwen4-ckpt",   "mhsp" },
+        };
+        for (int fi = 0; fi < 2; fi++) {
+            size_t hlen = 0u;
+            uint8_t *hblob = p5_make_hybrid_page(fams[fi][0], k_model_fp, k_tok_fp, 16u, 4096u, &hlen);
+            REQUIRE(hblob != NULL, "M4 build %s page", fams[fi][0]);
+            char hsha[TRIPI_SHA256_HEX];
+            tripi_sha256_bytes_hex(hblob, hlen, hsha);
+            char hdrs[256];
+            snprintf(hdrs, sizeof(hdrs),
+                     "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\nX-TriPi-Hybrid-Handle: %s\r\n",
+                     fams[fi][5], fams[fi][4]);
+            CHECK(e2e_http_request_bin_ex(porta, "POST", fams[fi][1], "application/octet-stream",
+                                          hdrs, hblob, hlen, false, &ra) == 0 && ra.status == 200,
+                  "M4 load %s on A -> 200 (got %d body=%s)", fams[fi][0], ra.status, ra.body ? ra.body : "");
+            http_resp_free(&ra);
+            free(hblob);
+
+            REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                        (const uint8_t *)k_secret, strlen(k_secret),
+                        "replica-b", fams[fi][5], "tenant-alpha", "", fams[fi][4], 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                    "M4 sign %s export", fams[fi][0]);
+            snprintf(req_json, sizeof(req_json),
+                     "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"%s\","
+                     "\"page_id\":%u,\"state_format\":\"%s\",\"encoding\":\"binary\","
+                     "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}",
+                     fams[fi][5], fams[fi][4], (unsigned)(300 + fi), fams[fi][3], req_hmac);
+            CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                  ra.status == 200,
+                  "M4 export %s A -> 200 (got %d body=%s)", fams[fi][0], ra.status, ra.body ? ra.body : "");
+            CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
+                                          "application/octet-stream", NULL,
+                                          (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
+                  rb.status == 200 && rb.body && strstr(rb.body, hsha) != NULL,
+                  "M4 import %s B -> 200 (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
+            http_resp_free(&ra);
+            http_resp_free(&rb);
+            char del_path[128];
+            snprintf(del_path, sizeof(del_path), "%s%s_%.24s", fams[fi][2], fams[fi][6], hsha);
+            CHECK(e2e_http_request(portb, false, NULL, "DELETE", del_path,
+                                   "X-Tenant-Id: tenant-alpha\r\n", NULL, &rb) == 0 &&
+                  rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
+                  "M4 migrated %s live in Replica B hybrid cache (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
+            http_resp_free(&rb);
+        }
+    }
+
+    /* M5d. Wrong HMAC on export -> 401 Unauthorized */
+    {
+        snprintf(req_json, sizeof(req_json),
+                 "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"v4_snap_1\","
+                 "\"requester_peer_id\":\"replica-b\","
+                 "\"request_hmac\":\"0000000000000000000000000000000000000000000000000000000000000000\"}");
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+              ra.status == 401,
+              "M5d bad export HMAC -> 401 Unauthorized (got %d)", ra.status);
+        http_resp_free(&ra);
+    }
+
+    CHECK(tripi_server_app_shutdown(appa) == 0, "Suite M shutdown A");
+    CHECK(tripi_server_app_shutdown(appb) == 0, "Suite M shutdown B");
+
+    /* M6. Injectable export/import override hooks on TriPiServerAppConfig */
+    {
+        P5CkptHookCtx hctx; memset(&hctx, 0, sizeof(hctx));
+        pthread_mutex_init(&hctx.mu, NULL);
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "m6-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "M6 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
+        cfg.enable_ckpt_transfer = true; cfg.ckpt_peer_id = "hook-peer";
+        cfg.ckpt_hmac_secret = (const uint8_t *)k_secret; cfg.ckpt_hmac_secret_len = strlen(k_secret);
+        cfg.ckpt_export_override = p5_ckpt_hook_export;
+        cfg.ckpt_import_override = p5_ckpt_hook_import;
+        cfg.ckpt_override_user   = &hctx;
+        TriPiServerApp *apph = NULL; uint16_t porth = 0u;
+        REQUIRE(tripi_server_app_init(&apph, &cfg, err, sizeof(err)) == 0, "M6 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(apph, &porth, err, sizeof(err)) == 0, "M6 start: %s", err);
+        REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                    (const uint8_t *)k_secret, strlen(k_secret),
+                    "hook-peer", "m6-chat", "t1", "", "h1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK, "M6 sign");
+        snprintf(req_json, sizeof(req_json),
+                 "{\"model\":\"m6-chat\",\"tenant_id\":\"t1\",\"handle\":\"h1\",\"page_id\":77,"
+                 "\"requester_peer_id\":\"hook-peer\",\"request_hmac\":\"%s\"}", req_hmac);
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+              ra.status == 200 && atomic_load(&hctx.export_calls) == 1,
+              "M6 hook export -> 200 (got %d calls=%d)", ra.status, atomic_load(&hctx.export_calls));
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 &&
+              rb.status == 200 && atomic_load(&hctx.import_calls) == 1 && hctx.stored_len > 0u,
+              "M6 hook import -> 200 (got %d calls=%d)", rb.status, atomic_load(&hctx.import_calls));
+        http_resp_free(&ra);
+        http_resp_free(&rb);
+        CHECK(tripi_server_app_shutdown(apph) == 0, "M6 shutdown");
+        free(hctx.stored_blob);
+        pthread_mutex_destroy(&hctx.mu);
+    }
+    printf("  [PASS] Suite M Phase 5B live 2-replica checkpoint transfer (TV4S + MKKV v2 + CHSP/MHSP v1 + HMAC/replay)\n");
+}
+
+/* ---- Suite N: Phase 5C Image Edits & Variations (/v1/images/{edits,variations}) ---- */
+
+static int p5_img_mock_vae_encode(const float *rgb_chw, int32_t w, int32_t h,
+                                  float *out_lat, int32_t lw, int32_t lh,
+                                  void *ctx, char *err, size_t err_cap) {
+    (void)rgb_chw; (void)w; (void)h; (void)ctx; (void)err; (void)err_cap;
+    size_t n = 16u * (size_t)lh * (size_t)lw;
+    for (size_t i = 0u; i < n; i++) out_lat[i] = 0.25f;
+    return 0;
+}
+static int p5_img_mock_denoise(const float *z, int32_t ch, int32_t lh, int32_t lw,
+                               float sigma, int32_t step, int32_t total,
+                               const char *prompt, float *out_pred, void *ctx,
+                               char *err, size_t err_cap) {
+    (void)z; (void)sigma; (void)step; (void)total; (void)prompt; (void)ctx; (void)err; (void)err_cap;
+    size_t n = (size_t)ch * (size_t)lh * (size_t)lw;
+    memset(out_pred, 0, n * sizeof(float));
+    return 0;
+}
+static int p5_img_mock_vae_decode(const float *lat, int32_t lw, int32_t lh,
+                                  float *out_rgb, int32_t w, int32_t h,
+                                  void *ctx, char *err, size_t err_cap) {
+    (void)lat; (void)lw; (void)lh; (void)ctx; (void)err; (void)err_cap;
+    size_t hw = (size_t)w * (size_t)h;
+    for (size_t i = 0u; i < hw; i++) {
+        out_rgb[i]           =  0.5f;
+        out_rgb[hw + i]      = -0.2f;
+        out_rgb[2u * hw + i] =  0.3f;
+    }
+    return 0;
+}
+
+static uint8_t *p5_build_multipart_img(const char *boundary,
+                                       const uint8_t *img_png, size_t img_len,
+                                       const uint8_t *mask_png, size_t mask_len,
+                                       const char *prompt_opt,
+                                       const char *model_opt,
+                                       const char *resp_fmt_opt,
+                                       size_t *out_len) {
+    char *buf = NULL;
+    size_t len = 0u, cap = 0u;
+    char hdr[512];
+    int n;
+
+    n = snprintf(hdr, sizeof(hdr),
+                 "--%s\r\n"
+                 "Content-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\n"
+                 "Content-Type: image/png\r\n\r\n", boundary);
+    if (!append_bytes(&buf, &len, &cap, hdr, (size_t)n) ||
+        !append_bytes(&buf, &len, &cap, (const char *)img_png, img_len) ||
+        !append_bytes(&buf, &len, &cap, "\r\n", 2u)) { free(buf); return NULL; }
+
+    if (mask_png && mask_len > 0u) {
+        n = snprintf(hdr, sizeof(hdr),
+                     "--%s\r\n"
+                     "Content-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\n"
+                     "Content-Type: image/png\r\n\r\n", boundary);
+        if (!append_bytes(&buf, &len, &cap, hdr, (size_t)n) ||
+            !append_bytes(&buf, &len, &cap, (const char *)mask_png, mask_len) ||
+            !append_bytes(&buf, &len, &cap, "\r\n", 2u)) { free(buf); return NULL; }
+    }
+    if (prompt_opt) {
+        n = snprintf(hdr, sizeof(hdr),
+                     "--%s\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n%s\r\n",
+                     boundary, prompt_opt);
+        if (!append_bytes(&buf, &len, &cap, hdr, (size_t)n)) { free(buf); return NULL; }
+    }
+    if (model_opt) {
+        n = snprintf(hdr, sizeof(hdr),
+                     "--%s\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n%s\r\n",
+                     boundary, model_opt);
+        if (!append_bytes(&buf, &len, &cap, hdr, (size_t)n)) { free(buf); return NULL; }
+    }
+    if (resp_fmt_opt) {
+        n = snprintf(hdr, sizeof(hdr),
+                     "--%s\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n%s\r\n",
+                     boundary, resp_fmt_opt);
+        if (!append_bytes(&buf, &len, &cap, hdr, (size_t)n)) { free(buf); return NULL; }
+    }
+    n = snprintf(hdr, sizeof(hdr), "--%s--\r\n", boundary);
+    if (!append_bytes(&buf, &len, &cap, hdr, (size_t)n)) { free(buf); return NULL; }
+    if (out_len) *out_len = len;
+    return (uint8_t *)buf;
+}
+
+static void run_p5_imgedit_e2e_suite(const char *workdir, const char *gguf_path) {
+    printf("  [Suite N] Phase 5C /v1/images/edits & /v1/images/variations (streaming multipart, D4 url, 503/501)...\n");
+    char art_dir[512];
+    snprintf(art_dir, sizeof(art_dir), "%s/p5_imgedit_artifacts", workdir);
+    (void)mkdir(art_dir, 0700);
+
+    /* Create tiny valid 16x16 RGB PNG (for image) & 16x16 RGB mask PNG (luminance mask) */
+    uint8_t img_rgb[16 * 16 * 3];
+    uint8_t mask_rgb[16 * 16 * 3];
+    for (int y = 0; y < 16; y++) {
+        for (int x = 0; x < 16; x++) {
+            size_t idx = (size_t)(y * 16 + x) * 3u;
+            img_rgb[idx + 0u] = (uint8_t)(x * 16);
+            img_rgb[idx + 1u] = (uint8_t)(y * 16);
+            img_rgb[idx + 2u] = 128u;
+            uint8_t mv = (x >= 8) ? 255u : 0u;
+            mask_rgb[idx + 0u] = mv; mask_rgb[idx + 1u] = mv; mask_rgb[idx + 2u] = mv;
+        }
+    }
+    uint8_t *img_png = NULL, *mask_png = NULL;
+    size_t img_png_len = 0u, mask_png_len = 0u;
+    REQUIRE(tripi_png_encode_mem(img_rgb, 16, 16, 3, &img_png, &img_png_len) == 0 && img_png != NULL, "N encode input PNG");
+    REQUIRE(tripi_png_encode_mem(mask_rgb, 16, 16, 3, &mask_png, &mask_png_len) == 0 && mask_png != NULL, "N encode mask PNG");
+
+    const char *bnd = "TriPiP5Boundary98765";
+    char ct[128];
+    snprintf(ct, sizeof(ct), "multipart/form-data; boundary=%s", bnd);
+
+    /* N1. Unconfigured (chat-only server) -> 503 Service Unavailable */
+    {
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "n1-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "N1 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "N1 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "N1 start: %s", err);
+
+        size_t mlen = 0u;
+        uint8_t *mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u, "edit prompt", NULL, "b64_json", &mlen);
+        HttpResp r;
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 503,
+              "N1 unconfigured /v1/images/edits -> 503 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/variations", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 503,
+              "N1 unconfigured /v1/images/variations -> 503 (got %d)", r.status);
+        http_resp_free(&r);
+        free(mp);
+        CHECK(tripi_server_app_shutdown(app) == 0, "N1 shutdown");
+    }
+
+    /* N2 + N3. Configured registry (ready backend + missing-encoder backend) + D4 ArtifactStore */
+    {
+        TriPiImageEditRegistry *reg = tripi_image_edit_registry_create();
+        REQUIRE(reg != NULL, "N2 create imgedit registry");
+        TriPiImageEditBackend be_ok;
+        memset(&be_ok, 0, sizeof(be_ok));
+        be_ok.family            = TRIPI_IMG_FAMILY_ANIMA;
+        be_ok.mode              = TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND;
+        be_ok.encoder_ready     = true;
+        be_ok.latent_channels   = 16;
+        be_ok.vae_spatial_scale = 8;
+        be_ok.vae_encode        = p5_img_mock_vae_encode;
+        be_ok.denoise_step      = p5_img_mock_denoise;
+        be_ok.vae_decode        = p5_img_mock_vae_decode;
+        REQUIRE(tripi_image_edit_registry_register(reg, "anima-edit-ok", &be_ok, true) == TRIPI_IMGEDIT_OK,
+                "N2 register ready backend");
+
+        TriPiImageEditBackend be_noenc = be_ok;
+        be_noenc.encoder_ready = false;
+        REQUIRE(tripi_image_edit_registry_register(reg, "anima-no-encoder", &be_noenc, false) == TRIPI_IMGEDIT_OK,
+                "N2 register decoder-only backend");
+
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "n2-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "N2 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog          = &cat;
+        cfg.backend_factory  = &bf;
+        cfg.ignore_env_auth  = true;
+        cfg.artifacts_dir    = art_dir;
+        cfg.imgedit_registry = reg;
+
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "N2 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "N2 start: %s", err);
+
+        HttpResp r;
+        /* N2: Decoder-only model (missing VAE encoder) -> 501 Not Implemented */
+        {
+            size_t mlen = 0u;
+            uint8_t *mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                                 "test edit", "anima-no-encoder", "b64_json", &mlen);
+            CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct, NULL, mp, mlen, false, &r) == 0 &&
+                  r.status == 501,
+                  "N2 missing VAE encoder -> 501 Not Implemented (got %d body=%s)", r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+            free(mp);
+        }
+
+        /* N3a: Chunked streaming multipart POST /v1/images/edits (b64_json) -> 200 OK */
+        {
+            size_t mlen = 0u;
+            uint8_t *mp = p5_build_multipart_img(bnd, img_png, img_png_len, mask_png, mask_png_len,
+                                                 "add clouds", "anima-edit-ok", "b64_json", &mlen);
+            CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct, NULL, mp, mlen, true, &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"b64_json\"") != NULL,
+                  "N3a chunked streaming multipart /v1/images/edits (b64_json) -> 200 (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+            free(mp);
+        }
+
+        /* N3b: Streaming multipart POST /v1/images/edits (response_format=url -> D4 artifact) */
+        {
+            size_t mlen = 0u;
+            uint8_t *mp = p5_build_multipart_img(bnd, img_png, img_png_len, mask_png, mask_png_len,
+                                                 "bright sky", "anima-edit-ok", "url", &mlen);
+            CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct,
+                                          "X-Tenant-Id: tenant-img\r\n", mp, mlen, true, &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "/v1/files/img-") != NULL,
+                  "N3b /v1/images/edits response_format=url -> 200 + D4 URL (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            if (r.status == 200 && r.body) {
+                TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                const TriPiJson *jd = jr ? tripi_json_get(jr, "data") : NULL;
+                const char *url = (jd && jd->type == TRIPI_JSON_ARRAY && jd->v.arr.len == 1u)
+                                ? tripi_json_get_str(jd->v.arr.items[0], "url", NULL) : NULL;
+                CHECK(url && strncmp(url, "/v1/files/img-", 14u) == 0, "N3b D4 url=%s", url ? url : "(null)");
+                if (url) {
+                    HttpResp rf;
+                    CHECK(e2e_http_request(port, false, NULL, "GET", url,
+                                           "X-Tenant-Id: tenant-img\r\n", NULL, &rf) == 0 &&
+                          rf.status == 200 && rf.body_len > 8u &&
+                          (uint8_t)rf.body[0] == 0x89u && memcmp(rf.body + 1, "PNG", 3u) == 0,
+                          "N3b D4 artifact PNG download -> 200 valid PNG (got %d len=%zu)", rf.status, rf.body_len);
+                    http_resp_free(&rf);
+                }
+                tripi_json_free(jr);
+            }
+            http_resp_free(&r);
+            free(mp);
+        }
+
+        /* N3c: POST /v1/images/variations (response_format=url -> D4 artifact) */
+        {
+            size_t mlen = 0u;
+            uint8_t *mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                                 NULL, "anima-edit-ok", "url", &mlen);
+            CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/variations", ct,
+                                          "X-Tenant-Id: tenant-img\r\n", mp, mlen, false, &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "/v1/files/img-") != NULL,
+                  "N3c /v1/images/variations response_format=url -> 200 + D4 URL (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+            free(mp);
+        }
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "N2 shutdown");
+        tripi_image_edit_registry_destroy(reg);
+    }
+
+    free(img_png);
+    free(mask_png);
+    printf("  [PASS] Suite N Phase 5C /v1/images/edits & /v1/images/variations\n");
+}
+
+/* ---- Suite O: Phase 5E-Audio (/v1/audio/{transcriptions,translations,speech}) ---- */
+
+typedef struct {
+    char     name[192];
+    int      ndims;
+    uint64_t dims[4];
+    float   *data;
+    size_t   n_elems;
+} P5StTensor;
+
+typedef struct {
+    P5StTensor *items;
+    size_t      len;
+    size_t      cap;
+} P5StBuilder;
+
+static void p5_stb_free(P5StBuilder *b) {
+    for (size_t i = 0u; i < b->len; i++) free(b->items[i].data);
+    free(b->items);
+    memset(b, 0, sizeof(*b));
+}
+
+static void p5_stb_add(P5StBuilder *b, const char *name, int ndims, const uint64_t *dims, const float *vals) {
+    if (b->len >= b->cap) {
+        size_t nc = b->cap ? b->cap * 2u : 64u;
+        P5StTensor *ni = (P5StTensor *)realloc(b->items, nc * sizeof(*ni));
+        if (!ni) return;
+        b->items = ni; b->cap = nc;
+    }
+    P5StTensor *t = &b->items[b->len++];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->ndims = ndims;
+    size_t n = 1u;
+    for (int i = 0; i < ndims; i++) { t->dims[i] = dims[i]; n *= (size_t)dims[i]; }
+    t->n_elems = n;
+    t->data = (float *)calloc(n, sizeof(float));
+    if (t->data && vals) memcpy(t->data, vals, n * sizeof(float));
+}
+
+static void p5_stb_add_const(P5StBuilder *b, const char *name, int ndims, const uint64_t *dims, float c) {
+    size_t n = 1u;
+    for (int i = 0; i < ndims; i++) n *= (size_t)dims[i];
+    float *tmp = (float *)malloc(n * sizeof(float));
+    if (!tmp) return;
+    for (size_t i = 0u; i < n; i++) tmp[i] = c;
+    p5_stb_add(b, name, ndims, dims, tmp);
+    free(tmp);
+}
+
+static void p5_stb_add_pat(P5StBuilder *b, const char *name, int ndims, const uint64_t *dims, float scale, uint32_t seed) {
+    size_t n = 1u;
+    for (int i = 0; i < ndims; i++) n *= (size_t)dims[i];
+    float *tmp = (float *)malloc(n * sizeof(float));
+    if (!tmp) return;
+    uint32_t s = seed * 2654435761u + 1u;
+    for (size_t i = 0u; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        tmp[i] = (((float)((s >> 16) & 0xFFFFu) / 32768.0f) - 1.0f) * scale;
+    }
+    p5_stb_add(b, name, ndims, dims, tmp);
+    free(tmp);
+}
+
+static bool p5_stb_write(const P5StBuilder *b, const char *path) {
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 4096u);
+    tripi_jb_putc(&jb, '{');
+    uint64_t off = 0u;
+    for (size_t i = 0u; i < b->len; i++) {
+        const P5StTensor *t = &b->items[i];
+        uint64_t nb = (uint64_t)t->n_elems * 4u;
+        if (i > 0u) tripi_jb_putc(&jb, ',');
+        tripi_jb_cstr(&jb, t->name);
+        tripi_jb_puts(&jb, ":{\"dtype\":\"F32\",\"shape\":[");
+        for (int d = 0; d < t->ndims; d++) {
+            if (d > 0) tripi_jb_putc(&jb, ',');
+            tripi_jb_printf(&jb, "%llu", (unsigned long long)t->dims[d]);
+        }
+        tripi_jb_printf(&jb, "],\"data_offsets\":[%llu,%llu]}",
+                        (unsigned long long)off, (unsigned long long)(off + nb));
+        off += nb;
+    }
+    tripi_jb_putc(&jb, '}');
+    while ((jb.len & 7u) != 0u) tripi_jb_putc(&jb, ' ');
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { tripi_jb_free(&jb); return false; }
+    uint64_t hlen = (uint64_t)jb.len;
+    bool ok = (fwrite(&hlen, 8u, 1u, fp) == 1u) && (fwrite(jb.buf, 1u, jb.len, fp) == jb.len);
+    for (size_t i = 0u; ok && i < b->len; i++) {
+        ok = (fwrite(b->items[i].data, sizeof(float), b->items[i].n_elems, fp) == b->items[i].n_elems);
+    }
+    if (fclose(fp) != 0) ok = false;
+    tripi_jb_free(&jb);
+    return ok;
+}
+
+static bool p5_write_text_file(const char *path, const char *s) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    size_t n = strlen(s);
+    bool ok = (fwrite(s, 1u, n, fp) == n);
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+static bool p5_write_tiny_whisper_dir(const char *dir) {
+    (void)mkdir(dir, 0700);
+    const uint32_t V = 32u, D = 16u, n_mels = 80u, ffn = 32u, max_src = 1500u, max_tgt = 16u;
+    char p[640];
+    snprintf(p, sizeof(p), "%.512s/config.json", dir);
+    if (!p5_write_text_file(p,
+            "{\"model_type\":\"whisper\",\"d_model\":16,\"encoder_layers\":1,\"decoder_layers\":1,"
+            "\"encoder_attention_heads\":2,\"decoder_attention_heads\":2,"
+            "\"encoder_ffn_dim\":32,\"decoder_ffn_dim\":32,\"num_mel_bins\":80,"
+            "\"vocab_size\":32,\"max_source_positions\":1500,\"max_target_positions\":16,"
+            "\"bos_token_id\":18,\"eos_token_id\":18,\"pad_token_id\":18,"
+            "\"decoder_start_token_id\":19,\"scale_embedding\":false}")) return false;
+    snprintf(p, sizeof(p), "%.512s/generation_config.json", dir);
+    if (!p5_write_text_file(p,
+            "{\"is_multilingual\":true,\"eos_token_id\":18,\"bos_token_id\":18,"
+            "\"decoder_start_token_id\":19,\"no_timestamps_token_id\":27,\"prev_sot_token_id\":25,"
+            "\"max_initial_timestamp_index\":3,"
+            "\"lang_to_id\":{\"<|en|>\":20,\"<|fr|>\":21},"
+            "\"task_to_id\":{\"translate\":22,\"transcribe\":23},"
+            "\"suppress_tokens\":[19,22,23,24,25,26],\"begin_suppress_tokens\":[]}")) return false;
+    snprintf(p, sizeof(p), "%.512s/vocab.json", dir);
+    if (!p5_write_text_file(p,
+            "{\"Hello\":0,\"\xc4\xa0world\":1,\"\xc4\xa0test\":2,\"!\":3,\"\xc4\xa0" "bonjour\":4,"
+            "\"\xc3\xa9\":5,\"a\":6,\"b\":7,\"c\":8,\"d\":9,\"e\":10,\"f\":11,\"g\":12,"
+            "\"h\":13,\"i\":14,\"j\":15,\"k\":16,\"l\":17}")) return false;
+    snprintf(p, sizeof(p), "%.512s/added_tokens.json", dir);
+    if (!p5_write_text_file(p,
+            "{\"<|endoftext|>\":18,\"<|startoftranscript|>\":19,\"<|en|>\":20,\"<|fr|>\":21,"
+            "\"<|translate|>\":22,\"<|transcribe|>\":23,\"<|startoflm|>\":24,\"<|startofprev|>\":25,"
+            "\"<|nospeech|>\":26,\"<|notimestamps|>\":27,\"<|0.00|>\":28,\"<|0.02|>\":29,"
+            "\"<|0.04|>\":30,\"<|0.06|>\":31}")) return false;
+
+    float *emb  = (float *)calloc((size_t)V * D, sizeof(float));
+    float *dpos = (float *)calloc((size_t)max_tgt * D, sizeof(float));
+    const int ktoks[] = { 0, 1, 3, 18, 20, 21, 28, 30 };
+    for (size_t i = 0u; i < 8u; i++) {
+        emb[(size_t)ktoks[i] * D + i * 2u + 0u] =  1.0f;
+        emb[(size_t)ktoks[i] * D + i * 2u + 1u] = -1.0f;
+    }
+    const int targets[5][2] = { {0, 20}, {3, 0}, {4, 1}, {5, 3}, {6, 18} };
+    for (int t = 0; t < 5; t++) {
+        for (uint32_t d = 0u; d < D; d++) {
+            dpos[(size_t)targets[t][0] * D + d] = 20.0f * emb[(size_t)targets[t][1] * D + d];
+        }
+    }
+
+    P5StBuilder sb; memset(&sb, 0, sizeof(sb));
+    uint64_t s1[1] = { D }, s2[2], s3[3];
+    s3[0] = D; s3[1] = n_mels; s3[2] = 3; p5_stb_add_pat(&sb, "model.encoder.conv1.weight", 3, s3, 0.02f, 11u);
+    p5_stb_add_const(&sb, "model.encoder.conv1.bias", 1, s1, 0.0f);
+    s3[0] = D; s3[1] = D; s3[2] = 3; p5_stb_add_pat(&sb, "model.encoder.conv2.weight", 3, s3, 0.02f, 12u);
+    p5_stb_add_const(&sb, "model.encoder.conv2.bias", 1, s1, 0.0f);
+    s2[0] = max_src; s2[1] = D; p5_stb_add_pat(&sb, "model.encoder.embed_positions.weight", 2, s2, 0.01f, 13u);
+    p5_stb_add_const(&sb, "model.encoder.layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.encoder.layer_norm.bias",   1, s1, 0.0f);
+    s2[0] = D; s2[1] = D;
+    p5_stb_add_pat(&sb, "model.encoder.layers.0.self_attn.q_proj.weight", 2, s2, 0.02f, 20u);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.self_attn.q_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.encoder.layers.0.self_attn.k_proj.weight", 2, s2, 0.02f, 30u);
+    p5_stb_add_pat(&sb, "model.encoder.layers.0.self_attn.v_proj.weight", 2, s2, 0.02f, 40u);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.self_attn.v_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.encoder.layers.0.self_attn.out_proj.weight", 2, s2, 0.02f, 50u);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.self_attn.out_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.self_attn_layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.self_attn_layer_norm.bias",   1, s1, 0.0f);
+    s2[0] = ffn; s2[1] = D; p5_stb_add_pat(&sb, "model.encoder.layers.0.fc1.weight", 2, s2, 0.02f, 60u);
+    uint64_t sf1[1] = { ffn }; p5_stb_add_const(&sb, "model.encoder.layers.0.fc1.bias", 1, sf1, 0.0f);
+    s2[0] = D; s2[1] = ffn; p5_stb_add_pat(&sb, "model.encoder.layers.0.fc2.weight", 2, s2, 0.02f, 70u);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.fc2.bias", 1, s1, 0.0f);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.final_layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.encoder.layers.0.final_layer_norm.bias",   1, s1, 0.0f);
+
+    s2[0] = V; s2[1] = D; p5_stb_add(&sb, "model.decoder.embed_tokens.weight", 2, s2, emb);
+    s2[0] = max_tgt; s2[1] = D; p5_stb_add(&sb, "model.decoder.embed_positions.weight", 2, s2, dpos);
+    p5_stb_add_const(&sb, "model.decoder.layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.decoder.layer_norm.bias",   1, s1, 0.0f);
+    s2[0] = D; s2[1] = D;
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.self_attn.q_proj.weight", 2, s2, 0.001f, 80u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.self_attn.q_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.self_attn.k_proj.weight", 2, s2, 0.001f, 81u);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.self_attn.v_proj.weight", 2, s2, 0.001f, 82u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.self_attn.v_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.self_attn.out_proj.weight", 2, s2, 0.001f, 83u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.self_attn.out_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.self_attn_layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.self_attn_layer_norm.bias",   1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.encoder_attn.q_proj.weight", 2, s2, 0.001f, 90u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.encoder_attn.q_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.encoder_attn.k_proj.weight", 2, s2, 0.001f, 91u);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.encoder_attn.v_proj.weight", 2, s2, 0.001f, 92u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.encoder_attn.v_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_pat(&sb, "model.decoder.layers.0.encoder_attn.out_proj.weight", 2, s2, 0.001f, 93u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.encoder_attn.out_proj.bias", 1, s1, 0.0f);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.encoder_attn_layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.encoder_attn_layer_norm.bias",   1, s1, 0.0f);
+    s2[0] = ffn; s2[1] = D; p5_stb_add_pat(&sb, "model.decoder.layers.0.fc1.weight", 2, s2, 0.001f, 100u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.fc1.bias", 1, sf1, 0.0f);
+    s2[0] = D; s2[1] = ffn; p5_stb_add_pat(&sb, "model.decoder.layers.0.fc2.weight", 2, s2, 0.001f, 110u);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.fc2.bias", 1, s1, 0.0f);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.final_layer_norm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "model.decoder.layers.0.final_layer_norm.bias",   1, s1, 0.0f);
+
+    snprintf(p, sizeof(p), "%.512s/model.safetensors", dir);
+    bool ok = p5_stb_write(&sb, p);
+    p5_stb_free(&sb);
+    free(emb); free(dpos);
+    return ok;
+}
+
+static void p5_add_wn_conv(P5StBuilder *sb, const char *pfx, uint64_t d0, uint64_t d1, uint64_t d2, bool bias, uint32_t seed) {
+    char k[256];
+    uint64_t shg[3] = { d0, 1, 1 }, shv[3] = { d0, d1, d2 };
+    snprintf(k, sizeof(k), "%s.weight_g", pfx); p5_stb_add_const(sb, k, 3, shg, 0.5f);
+    snprintf(k, sizeof(k), "%s.weight_v", pfx); p5_stb_add_pat(sb, k, 3, shv, 0.1f, seed);
+    if (bias) { uint64_t shb[1] = { d0 }; snprintf(k, sizeof(k), "%s.bias", pfx); p5_stb_add_const(sb, k, 1, shb, 0.01f); }
+}
+static void p5_add_wn_convt(P5StBuilder *sb, const char *pfx, uint64_t ci, uint64_t cog, uint64_t ksz, uint64_t bd, uint32_t seed) {
+    char k[256];
+    uint64_t shg[3] = { ci, 1, 1 }, shv[3] = { ci, cog, ksz }, shb[1] = { bd };
+    snprintf(k, sizeof(k), "%s.weight_g", pfx); p5_stb_add_const(sb, k, 3, shg, 0.5f);
+    snprintf(k, sizeof(k), "%s.weight_v", pfx); p5_stb_add_pat(sb, k, 3, shv, 0.1f, seed);
+    snprintf(k, sizeof(k), "%s.bias", pfx);     p5_stb_add_const(sb, k, 1, shb, 0.0f);
+}
+static void p5_add_bilstm(P5StBuilder *sb, const char *pfx, uint64_t in_d, uint64_t h_d, uint32_t seed) {
+    char k[256];
+    uint64_t sih[2] = { 4 * h_d, in_d }, shh[2] = { 4 * h_d, h_d }, sb1[1] = { 4 * h_d };
+    snprintf(k, sizeof(k), "%s.weight_ih_l0", pfx); p5_stb_add_pat(sb, k, 2, sih, 0.05f, seed);
+    snprintf(k, sizeof(k), "%s.weight_hh_l0", pfx); p5_stb_add_pat(sb, k, 2, shh, 0.05f, seed + 1u);
+    snprintf(k, sizeof(k), "%s.bias_ih_l0", pfx);   p5_stb_add_const(sb, k, 1, sb1, 0.0f);
+    snprintf(k, sizeof(k), "%s.bias_hh_l0", pfx);   p5_stb_add_const(sb, k, 1, sb1, 0.0f);
+    snprintf(k, sizeof(k), "%s.weight_ih_l0_reverse", pfx); p5_stb_add_pat(sb, k, 2, sih, 0.05f, seed + 2u);
+    snprintf(k, sizeof(k), "%s.weight_hh_l0_reverse", pfx); p5_stb_add_pat(sb, k, 2, shh, 0.05f, seed + 3u);
+    snprintf(k, sizeof(k), "%s.bias_ih_l0_reverse", pfx);   p5_stb_add_const(sb, k, 1, sb1, 0.0f);
+    snprintf(k, sizeof(k), "%s.bias_hh_l0_reverse", pfx);   p5_stb_add_const(sb, k, 1, sb1, 0.0f);
+}
+static void p5_add_lin(P5StBuilder *sb, const char *pfx, uint64_t od, uint64_t id, uint32_t seed) {
+    char k[256]; uint64_t sw[2] = { od, id }, sb1[1] = { od };
+    snprintf(k, sizeof(k), "%s.weight", pfx); p5_stb_add_pat(sb, k, 2, sw, 0.05f, seed);
+    snprintf(k, sizeof(k), "%s.bias", pfx);   p5_stb_add_const(sb, k, 1, sb1, 0.0f);
+}
+static void p5_add_adain_blk(P5StBuilder *sb, const char *pfx, uint64_t di, uint64_t do_, uint64_t sd, bool up, uint32_t seed) {
+    char k[256];
+    snprintf(k, sizeof(k), "%s.conv1", pfx);    p5_add_wn_conv(sb, k, do_, di, 3, true, seed);
+    snprintf(k, sizeof(k), "%s.conv2", pfx);    p5_add_wn_conv(sb, k, do_, do_, 3, true, seed + 1u);
+    snprintf(k, sizeof(k), "%s.norm1.fc", pfx); p5_add_lin(sb, k, di * 2u, sd, seed + 2u);
+    snprintf(k, sizeof(k), "%s.norm2.fc", pfx); p5_add_lin(sb, k, do_ * 2u, sd, seed + 3u);
+    if (di != do_) { snprintf(k, sizeof(k), "%s.conv1x1", pfx); p5_add_wn_conv(sb, k, do_, di, 1, false, seed + 4u); }
+    if (up)        { snprintf(k, sizeof(k), "%s.pool", pfx);    p5_add_wn_convt(sb, k, di, 1, 3, di, seed + 5u); }
+}
+static void p5_add_resblk1(P5StBuilder *sb, const char *pfx, uint64_t ch, uint64_t ks, uint64_t sd, uint32_t seed) {
+    char k[256]; uint64_t sha[3] = { 1, ch, 1 };
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "%s.convs1.%d", pfx, i);    p5_add_wn_conv(sb, k, ch, ch, ks, true, seed + (uint32_t)i * 6u);
+        snprintf(k, sizeof(k), "%s.convs2.%d", pfx, i);    p5_add_wn_conv(sb, k, ch, ch, ks, true, seed + (uint32_t)i * 6u + 1u);
+        snprintf(k, sizeof(k), "%s.adain1.%d.fc", pfx, i); p5_add_lin(sb, k, ch * 2u, sd, seed + (uint32_t)i * 6u + 2u);
+        snprintf(k, sizeof(k), "%s.adain2.%d.fc", pfx, i); p5_add_lin(sb, k, ch * 2u, sd, seed + (uint32_t)i * 6u + 3u);
+        snprintf(k, sizeof(k), "%s.alpha1.%d", pfx, i);    p5_stb_add_const(sb, k, 3, sha, 1.0f);
+        snprintf(k, sizeof(k), "%s.alpha2.%d", pfx, i);    p5_stb_add_const(sb, k, 3, sha, 1.0f);
+    }
+}
+
+static bool p5_write_tiny_kokoro_dir(const char *dir) {
+    (void)mkdir(dir, 0700);
+    char vdir[640], p[640];
+    snprintf(vdir, sizeof(vdir), "%.512s/voices", dir);
+    (void)mkdir(vdir, 0700);
+
+    const uint32_t NT = 178u, PE = 8u, PH = 8u, PI = 16u, MP = 64u;
+    const uint32_t H = 8u, S = 4u, EC = 16u, AC = 4u, UP0 = 8u, NFFT = 8u;
+
+    snprintf(p, sizeof(p), "%.512s/config.json", dir);
+    if (!p5_write_text_file(p,
+            "{\"n_token\":178,\"hidden_dim\":8,\"style_dim\":4,\"n_layer\":3,\"max_dur\":4,"
+            "\"text_encoder_kernel_size\":5,\"n_mels\":16,"
+            "\"plbert\":{\"hidden_size\":8,\"num_attention_heads\":2,\"intermediate_size\":16,"
+            "\"max_position_embeddings\":64,\"num_hidden_layers\":2},"
+            "\"istftnet\":{\"upsample_initial_channel\":8,\"upsample_rates\":[4,2],"
+            "\"upsample_kernel_sizes\":[8,4],\"gen_istft_n_fft\":8,\"gen_istft_hop_size\":2,"
+            "\"resblock_kernel_sizes\":[3,5,7],"
+            "\"resblock_dilation_sizes\":[[1,3,5],[1,3,5],[1,3,5]]}}")) return false;
+
+    P5StBuilder sb; memset(&sb, 0, sizeof(sb));
+    uint64_t s1[1], s2[2], s3[3];
+    char k[256];
+    s2[0] = NT; s2[1] = PE; p5_stb_add_pat(&sb, "bert.embeddings.word_embeddings.weight", 2, s2, 0.1f, 1u);
+    s2[0] = MP; s2[1] = PE; p5_stb_add_pat(&sb, "bert.embeddings.position_embeddings.weight", 2, s2, 0.05f, 2u);
+    s2[0] = 2;  s2[1] = PE; p5_stb_add_const(&sb, "bert.embeddings.token_type_embeddings.weight", 2, s2, 0.0f);
+    s1[0] = PE; p5_stb_add_const(&sb, "bert.embeddings.LayerNorm.weight", 1, s1, 1.0f);
+    p5_stb_add_const(&sb, "bert.embeddings.LayerNorm.bias", 1, s1, 0.0f);
+    p5_add_lin(&sb, "bert.encoder.embedding_hidden_mapping_in", PH, PE, 3u);
+    const char *ap = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+    snprintf(k, sizeof(k), "%s.attention.query", ap); p5_add_lin(&sb, k, PH, PH, 4u);
+    snprintf(k, sizeof(k), "%s.attention.key", ap);   p5_add_lin(&sb, k, PH, PH, 5u);
+    snprintf(k, sizeof(k), "%s.attention.value", ap); p5_add_lin(&sb, k, PH, PH, 6u);
+    snprintf(k, sizeof(k), "%s.attention.dense", ap); p5_add_lin(&sb, k, PH, PH, 7u);
+    s1[0] = PH;
+    snprintf(k, sizeof(k), "%s.attention.LayerNorm.weight", ap); p5_stb_add_const(&sb, k, 1, s1, 1.0f);
+    snprintf(k, sizeof(k), "%s.attention.LayerNorm.bias", ap);   p5_stb_add_const(&sb, k, 1, s1, 0.0f);
+    snprintf(k, sizeof(k), "%s.ffn", ap);        p5_add_lin(&sb, k, PI, PH, 8u);
+    snprintf(k, sizeof(k), "%s.ffn_output", ap); p5_add_lin(&sb, k, PH, PI, 9u);
+    snprintf(k, sizeof(k), "%s.full_layer_layer_norm.weight", ap); p5_stb_add_const(&sb, k, 1, s1, 1.0f);
+    snprintf(k, sizeof(k), "%s.full_layer_layer_norm.bias", ap);   p5_stb_add_const(&sb, k, 1, s1, 0.0f);
+    p5_add_lin(&sb, "bert.pooler", PH, PH, 10u);
+    p5_add_lin(&sb, "bert_encoder", H, PH, 11u);
+
+    s2[0] = NT; s2[1] = H; p5_stb_add_pat(&sb, "text_encoder.embedding.weight", 2, s2, 0.1f, 12u);
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.0", i); p5_add_wn_conv(&sb, k, H, H, 5, true, 20u + (uint32_t)i);
+        s1[0] = H;
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.1.gamma", i); p5_stb_add_const(&sb, k, 1, s1, 1.0f);
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.1.beta", i);  p5_stb_add_const(&sb, k, 1, s1, 0.0f);
+    }
+    p5_add_bilstm(&sb, "text_encoder.lstm", H, H / 2u, 30u);
+
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "predictor.text_encoder.lstms.%d", 2 * i);
+        p5_add_bilstm(&sb, k, H + S, H / 2u, 40u + (uint32_t)i * 4u);
+        snprintf(k, sizeof(k), "predictor.text_encoder.lstms.%d.fc", 2 * i + 1);
+        p5_add_lin(&sb, k, H * 2u, S, 60u + (uint32_t)i);
+    }
+    p5_add_bilstm(&sb, "predictor.lstm", H + S, H / 2u, 70u);
+    p5_add_lin(&sb, "predictor.duration_proj.linear_layer", 4u, H, 75u);
+    p5_add_bilstm(&sb, "predictor.shared", H + S, H / 2u, 80u);
+    p5_add_adain_blk(&sb, "predictor.F0.0", H, H, S, false, 90u);
+    p5_add_adain_blk(&sb, "predictor.F0.1", H, H / 2u, S, true, 100u);
+    p5_add_adain_blk(&sb, "predictor.F0.2", H / 2u, H / 2u, S, false, 110u);
+    s3[0] = 1; s3[1] = H / 2u; s3[2] = 1;
+    p5_stb_add_pat(&sb, "predictor.F0_proj.weight", 3, s3, 0.1f, 115u);
+    s1[0] = 1; p5_stb_add_const(&sb, "predictor.F0_proj.bias", 1, s1, 220.0f);
+    p5_add_adain_blk(&sb, "predictor.N.0", H, H, S, false, 120u);
+    p5_add_adain_blk(&sb, "predictor.N.1", H, H / 2u, S, true, 130u);
+    p5_add_adain_blk(&sb, "predictor.N.2", H / 2u, H / 2u, S, false, 140u);
+    p5_stb_add_pat(&sb, "predictor.N_proj.weight", 3, s3, 0.1f, 145u);
+    p5_stb_add_const(&sb, "predictor.N_proj.bias", 1, s1, 0.0f);
+
+    p5_add_adain_blk(&sb, "decoder.encode", H + 2u, EC, S, false, 150u);
+    p5_add_adain_blk(&sb, "decoder.decode.0", EC + AC + 2u, EC, S, false, 160u);
+    p5_add_adain_blk(&sb, "decoder.decode.1", EC + AC + 2u, EC, S, false, 170u);
+    p5_add_adain_blk(&sb, "decoder.decode.2", EC + AC + 2u, EC, S, false, 180u);
+    p5_add_adain_blk(&sb, "decoder.decode.3", EC + AC + 2u, UP0, S, true, 190u);
+    p5_add_wn_conv(&sb, "decoder.F0_conv", 1, 1, 3, true, 200u);
+    p5_add_wn_conv(&sb, "decoder.N_conv",  1, 1, 3, true, 201u);
+    p5_add_wn_conv(&sb, "decoder.asr_res.0", AC, H, 1, true, 202u);
+
+    p5_add_lin(&sb, "decoder.generator.m_source.l_linear", 1u, 9u, 210u);
+    p5_add_wn_convt(&sb, "decoder.generator.ups.0", UP0, UP0 / 2u, 8u, UP0 / 2u, 220u);
+    p5_add_wn_convt(&sb, "decoder.generator.ups.1", UP0 / 2u, UP0 / 4u, 4u, UP0 / 4u, 225u);
+    s3[0] = UP0 / 2u; s3[1] = NFFT + 2u; s3[2] = 4u;
+    p5_stb_add_pat(&sb, "decoder.generator.noise_convs.0.weight", 3, s3, 0.05f, 230u);
+    s1[0] = UP0 / 2u; p5_stb_add_const(&sb, "decoder.generator.noise_convs.0.bias", 1, s1, 0.0f);
+    s3[0] = UP0 / 4u; s3[1] = NFFT + 2u; s3[2] = 1u;
+    p5_stb_add_pat(&sb, "decoder.generator.noise_convs.1.weight", 3, s3, 0.05f, 231u);
+    s1[0] = UP0 / 4u; p5_stb_add_const(&sb, "decoder.generator.noise_convs.1.bias", 1, s1, 0.0f);
+    p5_add_resblk1(&sb, "decoder.generator.noise_res.0", UP0 / 2u, 7u, S, 240u);
+    p5_add_resblk1(&sb, "decoder.generator.noise_res.1", UP0 / 4u, 11u, S, 260u);
+    const uint64_t rks[3] = { 3u, 5u, 7u };
+    for (int i = 0; i < 2; i++) {
+        uint64_t ch = UP0 >> (i + 1);
+        for (int j = 0; j < 3; j++) {
+            snprintf(k, sizeof(k), "decoder.generator.resblocks.%d", i * 3 + j);
+            p5_add_resblk1(&sb, k, ch, rks[j], S, 300u + (uint32_t)(i * 3 + j) * 20u);
+        }
+    }
+    p5_add_wn_conv(&sb, "decoder.generator.conv_post", NFFT + 2u, UP0 / 4u, 7u, true, 500u);
+
+    snprintf(p, sizeof(p), "%.512s/kokoro-v1_0.safetensors", dir);
+    bool ok = p5_stb_write(&sb, p);
+    p5_stb_free(&sb);
+    if (!ok) return false;
+
+    P5StBuilder vsb; memset(&vsb, 0, sizeof(vsb));
+    uint64_t vsh[3] = { 510u, 1u, S * 2u };
+    p5_stb_add_pat(&vsb, "voice", 3, vsh, 0.25f, 900u);
+    snprintf(p, sizeof(p), "%.512s/voices/af_heart.safetensors", dir);
+    ok = p5_stb_write(&vsb, p);
+    p5_stb_free(&vsb);
+    return ok;
+}
+
+static uint8_t *p5_make_wav(size_t *out_len) {
+    const uint32_t sr = 16000u;
+    const size_t n = 4000u; /* 0.25s */
+    float *pcm = (float *)malloc(n * sizeof(float));
+    if (!pcm) return NULL;
+    for (size_t i = 0u; i < n; i++) pcm[i] = 0.3f * sinf((float)(2.0 * 3.14159265358979323846 * 440.0 * (double)i / (double)sr));
+    uint8_t *wav = NULL;
+    char err[128] = {0};
+    (void)tripi_audio_wav_encode_pcm16(pcm, n, sr, TRIPI_AUDIO_ASR_DEFAULT_MAX_BYTES,
+                                       NULL, &wav, out_len, err, sizeof(err));
+    free(pcm);
+    return wav;
+}
+
+static void run_p5_audio_e2e_suite(const char *workdir, const char *gguf_path) {
+    printf("  [Suite O] Phase 5E-Audio /v1/audio/{transcriptions,translations,speech} (multipart WAV, buffered+stream, 503)...\n");
+
+    uint8_t *wav = NULL; size_t wav_len = 0u;
+    wav = p5_make_wav(&wav_len);
+    REQUIRE(wav != NULL && wav_len > 44u, "O make test WAV");
+
+    const char *bnd = "TriPiAudioBnd42";
+    char mp_ct[128];
+    snprintf(mp_ct, sizeof(mp_ct), "multipart/form-data; boundary=%s", bnd);
+    char *mp_body = NULL; size_t mp_len = 0u, mp_cap = 0u;
+    {
+        char h[512];
+        int n = snprintf(h, sizeof(h),
+                         "--%s\r\n"
+                         "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
+                         "Content-Type: audio/wav\r\n\r\n", bnd);
+        (void)append_bytes(&mp_body, &mp_len, &mp_cap, h, (size_t)n);
+        (void)append_bytes(&mp_body, &mp_len, &mp_cap, (const char *)wav, wav_len);
+        n = snprintf(h, sizeof(h),
+                     "\r\n--%s\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n"
+                     "--%s--\r\n", bnd, bnd);
+        (void)append_bytes(&mp_body, &mp_len, &mp_cap, h, (size_t)n);
+    }
+
+    /* O1. Unconfigured -> 503 Service Unavailable across all 3 /v1/audio routes */
+    {
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "o1-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "O1 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "O1 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "O1 start: %s", err);
+
+        HttpResp r;
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/audio/transcriptions", mp_ct, NULL,
+                                      (const uint8_t *)mp_body, mp_len, false, &r) == 0 && r.status == 503,
+              "O1 unconfigured /v1/audio/transcriptions -> 503 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/audio/translations", mp_ct, NULL,
+                                      (const uint8_t *)mp_body, mp_len, false, &r) == 0 && r.status == 503,
+              "O1 unconfigured /v1/audio/translations -> 503 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/audio/speech", NULL,
+                               "{\"model\":\"kokoro-82m\",\"input\":\"hi\",\"voice\":\"af_heart\"}", &r) == 0 &&
+              r.status == 503,
+              "O1 unconfigured /v1/audio/speech -> 503 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(tripi_server_app_shutdown(app) == 0, "O1 shutdown");
+    }
+
+    /* O2. Configured with real synthetic HF Whisper SafeTensors + real synthetic Kokoro SafeTensors */
+    {
+        char wdir[512], kdir[512];
+        snprintf(wdir, sizeof(wdir), "%s/p5_whisper_hf", workdir);
+        snprintf(kdir, sizeof(kdir), "%s/p5_kokoro_hf",  workdir);
+        REQUIRE(p5_write_tiny_whisper_dir(wdir), "O2 write synthetic Whisper HF dir");
+        REQUIRE(p5_write_tiny_kokoro_dir(kdir),  "O2 write synthetic Kokoro dir");
+
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "o2-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "O2 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog            = &cat;
+        cfg.backend_factory    = &bf;
+        cfg.ignore_env_auth    = true;
+        cfg.whisper_model_path = wdir;
+        cfg.kokoro_model_path  = kdir;
+        cfg.audio_threads      = 2;
+
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "O2 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "O2 start: %s", err);
+
+        HttpResp r;
+        /* O2a: POST /v1/audio/transcriptions (multipart WAV -> verbose_json) */
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/audio/transcriptions", mp_ct, NULL,
+                                      (const uint8_t *)mp_body, mp_len, false, &r) == 0 &&
+              r.status == 200 && r.body && strstr(r.body, "Hello world!") != NULL &&
+              strstr(r.body, "\"language\":\"en\"") != NULL,
+              "O2a /v1/audio/transcriptions -> 200 Hello world! (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* O2b: POST /v1/audio/translations (raw audio/wav -> json) */
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/audio/translations", "audio/wav", NULL,
+                                      wav, wav_len, false, &r) == 0 &&
+              r.status == 200 && r.body && strstr(r.body, "Hello world!") != NULL,
+              "O2b /v1/audio/translations -> 200 Hello world! (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* O2c: POST /v1/audio/speech (buffered WAV) */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/audio/speech", NULL,
+                               "{\"model\":\"kokoro-82m\",\"input\":\"Hello world.\",\"voice\":\"af_heart\",\"response_format\":\"wav\"}",
+                               &r) == 0 &&
+              r.status == 200 && header_contains_ci(r.headers, "audio/wav") &&
+              r.body_len > 44u && memcmp(r.body, "RIFF", 4u) == 0 && memcmp(r.body + 8, "WAVE", 4u) == 0,
+              "O2c /v1/audio/speech buffered WAV -> 200 valid RIFF/WAVE (got %d len=%zu)", r.status, r.body_len);
+        http_resp_free(&r);
+
+        /* O2d: POST /v1/audio/speech (chunked streaming PCM) */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/audio/speech", NULL,
+                               "{\"model\":\"kokoro-82m\",\"input\":\"Hello world. Testing stream.\",\"voice\":\"af_heart\",\"response_format\":\"pcm\",\"stream\":true}",
+                               &r) == 0 &&
+              r.status == 200 && header_contains_ci(r.headers, "transfer-encoding: chunked") &&
+              r.body_len > 0u && (r.body_len % 2u) == 0u,
+              "O2d /v1/audio/speech chunked streaming PCM -> 200 (got %d len=%zu)", r.status, r.body_len);
+        http_resp_free(&r);
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "O2 shutdown");
+    }
+
+    free(mp_body);
+    free(wav);
+    printf("  [PASS] Suite O Phase 5E-Audio /v1/audio/{transcriptions,translations,speech}\n");
+}
+
+/* ---- Suite P: Phase 5E-Video (/v1/videos/generations*) ---- */
+
+typedef struct {
+    _Atomic int slow_started;
+    _Atomic int slow_cancelled;
+} P5VideoMockCtx;
+
+static TriPiVideoError p5_video_mock_exec(const TriPiVideoAsyncReq *req,
+                                          const TriPiVideoCancelToken *cancel,
+                                          TriPiVideoProgressFn on_progress,
+                                          void *progress_ctx,
+                                          TriPiVideoAsyncOutput *out,
+                                          void *backend_ctx,
+                                          char *err,
+                                          size_t err_cap) {
+    P5VideoMockCtx *vc = (P5VideoMockCtx *)backend_ctx;
+    if (req && strstr(req->prompt, "SLOW_CANCEL") != NULL) {
+        if (vc) atomic_store(&vc->slow_started, 1);
+        for (int i = 0; i < 400; i++) {
+            if (tripi_video_cancel_is_set(cancel)) {
+                if (vc) atomic_store(&vc->slow_cancelled, 1);
+                if (err && err_cap > 0u) snprintf(err, err_cap, "cancelled by client");
+                return TRIPI_VIDEO_ERR_CANCELLED;
+            }
+            usleep(10000);
+        }
+    }
+
+    uint32_t w = req->width ? req->width : 32u;
+    uint32_t h = req->height ? req->height : 32u;
+    uint32_t nf = req->n_frames ? req->n_frames : 5u;
+    uint32_t fps = req->fps ? req->fps : 16u;
+    if (on_progress) {
+        TriPiVideoProgress prog;
+        memset(&prog, 0, sizeof(prog));
+        prog.phase = TRIPI_VIDEO_PHASE_DENOISE;
+        prog.current_step = 1u;
+        prog.total_steps = req->steps ? req->steps : 2u;
+        prog.progress = 0.5;
+        prog.stage_rss_bytes = 1024u;
+        prog.peak_rss_bytes = 1024u;
+        on_progress(&prog, progress_ctx);
+        prog.phase = TRIPI_VIDEO_PHASE_VAE_DECODE;
+        prog.current_step = 1u;
+        prog.total_steps = 1u;
+        prog.progress = 0.9;
+        on_progress(&prog, progress_ctx);
+    }
+
+    size_t frame_bytes = (size_t)w * (size_t)h * 3u;
+    uint8_t *frames = (uint8_t *)malloc((size_t)nf * frame_bytes);
+    if (!frames) return TRIPI_VIDEO_ERR_OOM;
+    for (uint32_t f = 0u; f < nf; f++) {
+        for (uint32_t y = 0u; y < h; y++) {
+            for (uint32_t x = 0u; x < w; x++) {
+                size_t idx = (size_t)f * frame_bytes + ((size_t)y * w + x) * 3u;
+                frames[idx + 0u] = (uint8_t)((x * 8u + f * 30u) & 0xFFu);
+                frames[idx + 1u] = (uint8_t)((y * 8u) & 0xFFu);
+                frames[idx + 2u] = 180u;
+            }
+        }
+    }
+
+    uint8_t *avi = NULL; size_t avi_len = 0u;
+    TriPiVideoError rc = tripi_wan21_mux_avi_mjpeg(frames, nf, w, h, fps, 85, cancel,
+                                                   &avi, &avi_len, err, err_cap);
+    uint8_t *poster = NULL; size_t poster_len = 0u;
+    if (rc == TRIPI_VIDEO_OK) {
+        (void)tripi_png_encode_mem(frames, (int)w, (int)h, 3, &poster, &poster_len);
+    }
+    free(frames);
+    if (rc != TRIPI_VIDEO_OK) {
+        free(avi); free(poster);
+        return rc;
+    }
+    out->data           = avi;
+    out->data_len       = avi_len;
+    out->poster_png     = poster;
+    out->poster_png_len = poster_len;
+    out->width          = w;
+    out->height         = h;
+    out->n_frames       = nf;
+    out->fps            = fps;
+    snprintf(out->content_type, sizeof(out->content_type), "video/x-msvideo");
+    snprintf(out->filename, sizeof(out->filename), "tripi_e2e.avi");
+    return TRIPI_VIDEO_OK;
+}
+
+static void run_p5_video_e2e_suite(const char *workdir, const char *gguf_path) {
+    printf("  [Suite P] Phase 5E-Video /v1/videos/generations* (async 202 + D4 AVI, sync 200, DELETE cancel, 501)...\n");
+    char art_dir[512];
+    snprintf(art_dir, sizeof(art_dir), "%s/p5_video_artifacts", workdir);
+    (void)mkdir(art_dir, 0700);
+
+    /* P1. Unconfigured -> 501 Not Implemented */
+    {
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "p1-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "P1 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "P1 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "P1 start: %s", err);
+
+        HttpResp r;
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", NULL,
+                               "{\"prompt\":\"ocean waves\",\"width\":32,\"height\":32,\"n_frames\":5}", &r) == 0 &&
+              r.status == 501,
+              "P1 unconfigured /v1/videos/generations -> 501 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(tripi_server_app_shutdown(app) == 0, "P1 shutdown");
+    }
+
+    /* P2. Configured with D4 TriPiArtifactStore + fast Wan 2.1 MJPEG-in-AVI backend */
+    {
+        P5VideoMockCtx vctx; memset(&vctx, 0, sizeof(vctx));
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "p2-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "P2 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog                = &cat;
+        cfg.backend_factory        = &bf;
+        cfg.ignore_env_auth        = true;
+        cfg.artifacts_dir          = art_dir;
+        cfg.video_backend_override = p5_video_mock_exec;
+        cfg.video_override_ctx     = &vctx;
+
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "P2 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "P2 start: %s", err);
+
+        HttpResp r;
+        const char *ten_hdr = "X-Tenant-Id: tenant-vid\r\n";
+
+        /* P2a: Async POST (202 Accepted) -> poll GET until completed -> download AVI from D4 /v1/files/{id}/content! */
+        char job_id[64] = {0};
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", ten_hdr,
+                               "{\"prompt\":\"sunset ocean\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":2}",
+                               &r) == 0 &&
+              r.status == 202 && header_contains_ci(r.headers, "Location: /v1/videos/generations/"),
+              "P2a async POST /v1/videos/generations -> 202 + Location (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        if (r.status == 202 && r.body) {
+            TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+            const char *id = jr ? tripi_json_get_str(jr, "id", NULL) : NULL;
+            if (id) snprintf(job_id, sizeof(job_id), "%s", id);
+            tripi_json_free(jr);
+        }
+        http_resp_free(&r);
+        REQUIRE(job_id[0] != '\0', "P2a got video job id");
+
+        char poll_path[128];
+        snprintf(poll_path, sizeof(poll_path), "/v1/videos/generations/%s", job_id);
+        char dl_url[256] = {0};
+        char poster_url[256] = {0};
+        bool done = false;
+        for (int tries = 0; tries < 200; tries++) {
+            if (e2e_http_request(port, false, NULL, "GET", poll_path, ten_hdr, NULL, &r) == 0 && r.status == 200 && r.body) {
+                TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                const char *st = jr ? tripi_json_get_str(jr, "status", NULL) : NULL;
+                if (st && strcmp(st, "completed") == 0) {
+                    const char *u = tripi_json_get_str(jr, "download_url", NULL);
+                    const char *pu = tripi_json_get_str(jr, "poster_url", NULL);
+                    if (u) snprintf(dl_url, sizeof(dl_url), "%s", u);
+                    if (pu) snprintf(poster_url, sizeof(poster_url), "%s", pu);
+                    done = true;
+                }
+                tripi_json_free(jr);
+            }
+            http_resp_free(&r);
+            if (done) break;
+            usleep(10000);
+        }
+        CHECK(done, "P2a async video job reached completed status");
+        CHECK(strncmp(dl_url, "/v1/files/file-", 15u) == 0,
+              "P2a AVI published directly to D4 /v1/files/file-... (got %s)", dl_url);
+        if (dl_url[0]) {
+            CHECK(e2e_http_request(port, false, NULL, "GET", dl_url, ten_hdr, NULL, &r) == 0 &&
+                  r.status == 200 && r.body_len > 16u &&
+                  memcmp(r.body, "RIFF", 4u) == 0 && memcmp(r.body + 8, "AVI ", 4u) == 0,
+                  "P2a D4 AVI download -> 200 valid RIFF/AVI (got %d len=%zu)", r.status, r.body_len);
+            http_resp_free(&r);
+        }
+        if (poster_url[0]) {
+            CHECK(e2e_http_request(port, false, NULL, "GET", poster_url, ten_hdr, NULL, &r) == 0 &&
+                  r.status == 200 && r.body_len > 8u &&
+                  (uint8_t)r.body[0] == 0x89u && memcmp(r.body + 1, "PNG", 3u) == 0,
+                  "P2a D4 poster PNG download -> 200 valid PNG (got %d len=%zu)", r.status, r.body_len);
+            http_resp_free(&r);
+        }
+
+        /* P2b: Sync mode ("async": false) -> 200 OK */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", ten_hdr,
+                               "{\"prompt\":\"sync clip\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":1,\"async\":false}",
+                               &r) == 0 &&
+              r.status == 200 && r.body && strstr(r.body, "\"status\":\"completed\"") != NULL &&
+              strstr(r.body, "/v1/files/file-") != NULL,
+              "P2b sync async=false -> 200 completed + D4 URL (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* P2c: Cooperative DELETE cancel on an in-flight async job */
+        char cancel_id[64] = {0};
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", ten_hdr,
+                               "{\"prompt\":\"SLOW_CANCEL job\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":2}",
+                               &r) == 0 && r.status == 202,
+              "P2c submit slow async job -> 202 (got %d)", r.status);
+        if (r.status == 202 && r.body) {
+            TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+            const char *id = jr ? tripi_json_get_str(jr, "id", NULL) : NULL;
+            if (id) snprintf(cancel_id, sizeof(cancel_id), "%s", id);
+            tripi_json_free(jr);
+        }
+        http_resp_free(&r);
+        REQUIRE(cancel_id[0] != '\0', "P2c got cancel job id");
+
+        for (int tries = 0; tries < 200 && atomic_load(&vctx.slow_started) == 0; tries++) usleep(5000);
+        char del_path[128];
+        snprintf(del_path, sizeof(del_path), "/v1/videos/generations/%s", cancel_id);
+        CHECK(e2e_http_request(port, false, NULL, "DELETE", del_path, ten_hdr, NULL, &r) == 0 &&
+              r.status == 200,
+              "P2c DELETE /v1/videos/generations/{id} -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        bool cancelled_ok = false;
+        for (int tries = 0; tries < 200; tries++) {
+            if (e2e_http_request(port, false, NULL, "GET", del_path, ten_hdr, NULL, &r) == 0 && r.status == 200 && r.body) {
+                if (strstr(r.body, "\"status\":\"cancelled\"") != NULL) cancelled_ok = true;
+            }
+            http_resp_free(&r);
+            if (cancelled_ok) break;
+            usleep(10000);
+        }
+        CHECK(cancelled_ok && atomic_load(&vctx.slow_cancelled) == 1,
+              "P2c cooperative DELETE cancellation observed by worker & job status=cancelled");
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "P2 shutdown");
+    }
+    printf("  [PASS] Suite P Phase 5E-Video /v1/videos/generations*\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -3284,6 +5001,10 @@ int main(int argc, char **argv) {
     run_p4b_ollama_hub_suite(workdir, gguf_path);
     run_p4b_scoped_recall_episodic_mcp_suite(workdir, gguf_path);
     run_p4_gate3_bert_gguf_e2e_suite(workdir, gguf_path);
+    run_p5_ckpt_transfer_e2e_suite(workdir, gguf_path);
+    run_p5_imgedit_e2e_suite(workdir, gguf_path);
+    run_p5_audio_e2e_suite(workdir, gguf_path);
+    run_p5_video_e2e_suite(workdir, gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

@@ -24,7 +24,9 @@
 #include <time.h>
 
 #include "tripi_anima.h"
+#include "tripi_audio.h"
 #include "tripi_ideogram4.h"
+#include "tripi_kokoro.h"
 #include "tripi_detect.h"
 #include "tripi_engine_c.h"
 #include "tripi_gen_compat.h"
@@ -41,6 +43,9 @@
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
 #include "tripi_version.h"
+#include "tripi_video_gen.h"
+#include "tripi_wan21.h"
+#include "tripi_whisper.h"
 
 static volatile sig_atomic_t g_interrupted = 0;
 
@@ -347,7 +352,29 @@ static void print_usage(const char *prog) {
         "  --anima-quant <q8|q4|bf16> DiT weight quantization (default: q8)\n"
         "  --teacache <f>             Opt-in TeaCache threshold (0.0 = off)\n"
         "  --dit <path>               Optional DiT .safetensors override\n"
-        "  --vae-tiling               Enable overlapping spatial VAE tiling\n",
+        "  --vae-tiling               Enable overlapping spatial VAE tiling\n"
+        "\n"
+        "Audio & Video Options (Phase 5E: Whisper ASR, Kokoro-82M TTS, Wan 2.1 1.3B T2V):\n"
+        "  --transcribe <wav>         Transcribe WAV file via Whisper ASR\n"
+        "  --whisper-model <path>     Whisper HF model dir, .safetensors, or .gguf\n"
+        "  --translate                Translate speech to English (with --transcribe)\n"
+        "  --language <code>          Language hint ISO code, e.g. en (with --transcribe)\n"
+        "  --timestamps               Emit segment timestamps (with --transcribe)\n"
+        "  --speak <text>             Synthesize speech via Kokoro-82M TTS\n"
+        "  --kokoro-model <dir>       Kokoro-82M model directory or .safetensors\n"
+        "  --kokoro-voices-dir <dir>  Optional Kokoro voices/ directory override\n"
+        "  --kokoro-lexicon <path>    Optional external Kokoro G2P lexicon override\n"
+        "  --voice <name>             Kokoro voice ID or comma-blend (e.g. af_heart)\n"
+        "  --speed <f>                Speech speed in [0.25, 4.0] (default: 1.0)\n"
+        "  --audio-out <wav>          Output WAV path for --speak (default: tripi_speech.wav)\n"
+        "  --phonemes                 Treat --speak text as raw Kokoro/Misaki IPA\n"
+        "  --video-out <path>         Generate Wan 2.1 1.3B video (.avi, .mp4, or PNG dir)\n"
+        "  --wan21-model <dir>        Wan 2.1 1.3B model directory\n"
+        "  --video-frames <n>         Video frame count 1+4*k (default: 17)\n"
+        "  --video-width <n>          Video width divisible by 16 (default: 480)\n"
+        "  --video-height <n>         Video height divisible by 16 (default: 320)\n"
+        "  --video-steps <n>          Video denoising steps (default: 20)\n"
+        "  --allow-ffmpeg-mux         Opt-in H.264/MP4 ffmpeg muxing (default: off)\n",
         prog);
 }
 
@@ -469,6 +496,16 @@ static int run_kv_profile_cli(const char *profile_arg, const TriPiEngineConfig *
 }
 
 static int run_inspect(const char *model_path) {
+    if (tripi_wan21_is_model_dir(model_path)) {
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 512);
+        tripi_jb_puts(&jb, "{\"arch\":\"wan2.1-t2v-1.3b\",\"family\":\"wan21\",\"type\":\"text-to-video\",\"path\":");
+        tripi_jb_cstr(&jb, model_path);
+        tripi_jb_puts(&jb, ",\"dit_layers\":30,\"dit_dim\":1536,\"text_encoder\":\"umt5-xxl\",\"vae\":\"wan2.1-causal-3d\"}\n");
+        fwrite(jb.buf, 1, jb.len, stdout);
+        tripi_jb_free(&jb);
+        return 0;
+    }
     if (tripi_i4_is_model_dir(model_path)) {
         TriPiIdeogram4Config i4c;
         (void)tripi_i4_config_from_dir(model_path, &i4c);
@@ -631,6 +668,30 @@ int main(int argc, char **argv) {
     const char *index_dir     = NULL;
     const char *kv_profile    = NULL;
     bool        kv_profile_json = false;
+
+    /* Phase 5E CLI flags (Whisper ASR, Kokoro-82M TTS, Wan 2.1 1.3B Video) */
+    const char *transcribe_wav    = NULL;
+    const char *whisper_model     = NULL;
+    bool        asr_translate     = false;
+    const char *asr_language      = NULL;
+    bool        asr_timestamps    = false;
+
+    const char *speak_text        = NULL;
+    const char *kokoro_model      = NULL;
+    const char *kokoro_voices_dir = NULL;
+    const char *kokoro_lexicon    = NULL;
+    const char *tts_voice         = NULL;
+    float       tts_speed         = 1.0f;
+    const char *audio_out         = "tripi_speech.wav";
+    bool        tts_phonemes      = false;
+
+    const char *video_out         = NULL;
+    const char *wan21_model       = NULL;
+    uint32_t    video_frames      = 17u;
+    uint32_t    video_width       = 480u;
+    uint32_t    video_height      = 320u;
+    uint32_t    video_steps       = 20u;
+    bool        allow_ffmpeg_mux  = false;
     int         recall_top_k  = 4;
     double      recall_min_sc = 0.0;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
@@ -1160,6 +1221,76 @@ int main(int argc, char **argv) {
             acfg.dit_path = argv[++i];
         } else if (strcmp(a, "--vae-tiling") == 0) {
             acfg.vae_tiling = true;
+        } else if (strcmp(a, "--transcribe") == 0 && i + 1 < argc) {
+            transcribe_wav = argv[++i];
+        } else if (strcmp(a, "--whisper-model") == 0 && i + 1 < argc) {
+            whisper_model = argv[++i];
+        } else if (strcmp(a, "--translate") == 0) {
+            asr_translate = true;
+        } else if (strcmp(a, "--language") == 0 && i + 1 < argc) {
+            asr_language = argv[++i];
+        } else if (strcmp(a, "--timestamps") == 0) {
+            asr_timestamps = true;
+        } else if (strcmp(a, "--speak") == 0 && i + 1 < argc) {
+            speak_text = argv[++i];
+        } else if (strcmp(a, "--kokoro-model") == 0 && i + 1 < argc) {
+            kokoro_model = argv[++i];
+        } else if (strcmp(a, "--kokoro-voices-dir") == 0 && i + 1 < argc) {
+            kokoro_voices_dir = argv[++i];
+        } else if (strcmp(a, "--kokoro-lexicon") == 0 && i + 1 < argc) {
+            kokoro_lexicon = argv[++i];
+        } else if (strcmp(a, "--voice") == 0 && i + 1 < argc) {
+            tts_voice = argv[++i];
+        } else if (strcmp(a, "--speed") == 0) {
+            float sp = 1.0f;
+            if (i + 1 >= argc || !cli_parse_float_strict(argv[++i], &sp) || sp < 0.25f || sp > 4.0f) {
+                fprintf(stderr, "error: --speed requires a finite float in [0.25, 4.0]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            tts_speed = sp;
+        } else if (strcmp(a, "--audio-out") == 0 && i + 1 < argc) {
+            audio_out = argv[++i];
+        } else if (strcmp(a, "--phonemes") == 0) {
+            tts_phonemes = true;
+        } else if (strcmp(a, "--video-out") == 0 && i + 1 < argc) {
+            video_out = argv[++i];
+        } else if (strcmp(a, "--wan21-model") == 0 && i + 1 < argc) {
+            wan21_model = argv[++i];
+        } else if (strcmp(a, "--video-frames") == 0) {
+            int32_t vf = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &vf) || vf < 1 || vf > 257) {
+                fprintf(stderr, "error: --video-frames requires an integer in [1, 257]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            video_frames = (uint32_t)vf;
+        } else if (strcmp(a, "--video-width") == 0) {
+            int32_t vw = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &vw) || vw < 16 || vw > 2048 || (vw % 16) != 0) {
+                fprintf(stderr, "error: --video-width requires a multiple of 16 in [16, 2048]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            video_width = (uint32_t)vw;
+        } else if (strcmp(a, "--video-height") == 0) {
+            int32_t vh = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &vh) || vh < 16 || vh > 2048 || (vh % 16) != 0) {
+                fprintf(stderr, "error: --video-height requires a multiple of 16 in [16, 2048]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            video_height = (uint32_t)vh;
+        } else if (strcmp(a, "--video-steps") == 0) {
+            int32_t vs = 0;
+            if (i + 1 >= argc || !cli_parse_i32_strict(argv[++i], &vs) || vs < 1 || vs > 200) {
+                fprintf(stderr, "error: --video-steps requires an integer in [1, 200]\n");
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            video_steps = (uint32_t)vs;
+        } else if (strcmp(a, "--allow-ffmpeg-mux") == 0) {
+            allow_ffmpeg_mux = true;
         } else if (strcmp(a, "--mtp") == 0) {
             gp.use_mtp = true;
             gp.mtp_policy = TRIPI_POLICY_ON;
@@ -1252,6 +1383,245 @@ int main(int argc, char **argv) {
         if (tripi_kv_codec_to_format(pcodec, &kf, &vf) == TRIPI_KV_OK) {
             cfg.kv_type = (kf == TRIPI_KV_F16 && vf == TRIPI_KV_F16) ? 0 : 1;
         }
+    }
+
+    /* Phase 5E-Audio: Whisper ASR (--transcribe <wav>) */
+    if (transcribe_wav && transcribe_wav[0]) {
+        tripi_req_opts_destroy(&req_opts);
+        const char *wm_path = (whisper_model && whisper_model[0]) ? whisper_model : cfg.gguf_path;
+        if (!wm_path || !wm_path[0]) {
+            fprintf(stderr, "error: --transcribe requires --whisper-model <path> (or -m <path>)\n");
+            return 2;
+        }
+        size_t wav_len = 0u;
+        char *wav_raw = read_entire_file(transcribe_wav, &wav_len);
+        if (!wav_raw || wav_len == 0u) {
+            fprintf(stderr, "error: cannot read WAV file '%s': %s\n", transcribe_wav, strerror(errno));
+            free(wav_raw);
+            return 1;
+        }
+        TriPiWhisperLoadOptions wopts;
+        tripi_whisper_load_options_default(&wopts);
+        wopts.n_threads = cfg.n_threads;
+        TriPiWhisper *w = NULL;
+        char werr[256] = {0};
+        if (tripi_whisper_load(wm_path, &wopts, &w, werr, sizeof(werr)) != TRIPI_AUDIO_OK || !w) {
+            fprintf(stderr, "error: failed to load Whisper model '%s': %s\n",
+                    wm_path, werr[0] ? werr : "load failed");
+            free(wav_raw);
+            return 1;
+        }
+        TriPiWhisperDecodeOptions dopts;
+        tripi_whisper_decode_options_default(&dopts);
+        dopts.is_translation    = asr_translate;
+        dopts.return_timestamps = asr_timestamps;
+        if (asr_language && asr_language[0]) {
+            snprintf(dopts.language, sizeof(dopts.language), "%s", asr_language);
+        }
+        dopts.seed = gp.seed;
+        TriPiAsrResult res;
+        memset(&res, 0, sizeof(res));
+        TriPiAudioError arc = tripi_whisper_transcribe_wav(
+            w, (const uint8_t *)wav_raw, wav_len, &dopts, NULL, &res, werr, sizeof(werr));
+        free(wav_raw);
+        if (arc != TRIPI_AUDIO_OK) {
+            fprintf(stderr, "error: Whisper %s failed (%s): %s\n",
+                    asr_translate ? "translation" : "transcription",
+                    tripi_audio_strerror(arc), werr[0] ? werr : "decode error");
+            tripi_whisper_free(w);
+            return 1;
+        }
+        if (do_bench || asr_timestamps) {
+            char *jbody = NULL;
+            size_t jlen = 0u;
+            const char *jct = NULL;
+            if (tripi_audio_asr_serialize_response(
+                    &res, TRIPI_AUDIO_ASR_FMT_VERBOSE_JSON,
+                    TRIPI_AUDIO_ASR_DEFAULT_MAX_BYTES, &jbody, &jlen, &jct, werr, sizeof(werr)) == TRIPI_AUDIO_OK &&
+                jbody) {
+                fwrite(jbody, 1u, jlen, stdout);
+                fputc('\n', stdout);
+                free(jbody);
+            } else {
+                fprintf(stdout, "%s\n", res.text ? res.text : "");
+            }
+        } else {
+            fprintf(stdout, "%s\n", res.text ? res.text : "");
+        }
+        if (!quiet && !do_bench) {
+            fprintf(stderr, "tripi-cli: whisper %s lang=%s audio=%.2fs wall=%.2fs rtf=%.3f\n",
+                    asr_translate ? "translate" : "transcribe",
+                    res.language[0] ? res.language : "auto",
+                    res.audio_duration_s, res.wall_s, res.rtf);
+        }
+        tripi_audio_asr_result_free(&res);
+        tripi_whisper_free(w);
+        return 0;
+    }
+
+    /* Phase 5E-Audio: Kokoro-82M TTS (--speak <text>) */
+    if (speak_text && speak_text[0]) {
+        tripi_req_opts_destroy(&req_opts);
+        const char *km_path = (kokoro_model && kokoro_model[0]) ? kokoro_model : cfg.gguf_path;
+        if (!km_path || !km_path[0]) {
+            fprintf(stderr, "error: --speak requires --kokoro-model <dir> (or -m <dir>)\n");
+            return 2;
+        }
+        TriPiKokoroLoadOptions kopts;
+        tripi_kokoro_load_options_default(&kopts);
+        kopts.voices_dir       = kokoro_voices_dir;
+        kopts.lexicon_override = kokoro_lexicon;
+        kopts.n_threads        = cfg.n_threads;
+        TriPiKokoro *k = NULL;
+        char kerr[256] = {0};
+        if (tripi_kokoro_load(km_path, &kopts, &k, kerr, sizeof(kerr)) != TRIPI_AUDIO_OK || !k) {
+            fprintf(stderr, "error: failed to load Kokoro model '%s': %s\n",
+                    km_path, kerr[0] ? kerr : "load failed");
+            return 1;
+        }
+        TriPiKokoroSynthOptions sopts;
+        tripi_kokoro_synth_options_default(&sopts);
+        sopts.voice         = (tts_voice && tts_voice[0]) ? tts_voice : NULL;
+        sopts.speed         = tts_speed;
+        sopts.phonemes_mode = tts_phonemes;
+        sopts.seed          = gp.seed;
+        uint8_t *wav_buf = NULL;
+        size_t wav_len = 0u;
+        double t0 = mono_sec();
+        TriPiAudioError krc = tripi_kokoro_synthesize_wav(
+            k, speak_text, &sopts, NULL, &wav_buf, &wav_len, kerr, sizeof(kerr));
+        double wall_ms = (mono_sec() - t0) * 1e3;
+        if (krc != TRIPI_AUDIO_OK || !wav_buf || wav_len == 0u) {
+            fprintf(stderr, "error: Kokoro synthesis failed (%s): %s\n",
+                    tripi_audio_strerror(krc), kerr[0] ? kerr : "synthesis error");
+            free(wav_buf);
+            tripi_kokoro_free(k);
+            return 1;
+        }
+        const char *out_wav = (audio_out && audio_out[0]) ? audio_out : "tripi_speech.wav";
+        FILE *fp = fopen(out_wav, "wb");
+        if (!fp || fwrite(wav_buf, 1u, wav_len, fp) != wav_len || fclose(fp) != 0) {
+            if (fp) fclose(fp);
+            fprintf(stderr, "error: failed to write WAV to '%s': %s\n", out_wav, strerror(errno));
+            free(wav_buf);
+            tripi_kokoro_free(k);
+            return 1;
+        }
+        free(wav_buf);
+        if (do_bench) {
+            TriPiJsonBuf jb;
+            tripi_jb_init(&jb, 512);
+            tripi_jb_puts(&jb, "{\"arch\":\"kokoro-82m\",\"audio_out\":");
+            tripi_jb_cstr(&jb, out_wav);
+            tripi_jb_puts(&jb, ",\"voice\":");
+            tripi_jb_cstr(&jb, (tts_voice && tts_voice[0]) ? tts_voice : "default");
+            tripi_jb_printf(&jb, ",\"speed\":%.3f,\"sample_rate\":%u,\"wav_bytes\":%zu,\"wall_ms\":%.2f}\n",
+                            (double)tts_speed, (unsigned)TRIPI_KOKORO_SAMPLE_RATE, wav_len, wall_ms);
+            fwrite(jb.buf, 1u, jb.len, stdout);
+            tripi_jb_free(&jb);
+        } else if (!quiet) {
+            fprintf(stderr, "tripi-cli: wrote %s (%zu bytes, 24000 Hz) in %.1f ms\n",
+                    out_wav, wav_len, wall_ms);
+        }
+        tripi_kokoro_free(k);
+        return 0;
+    }
+
+    /* Phase 5E-Video: Wan 2.1 1.3B T2V (--video-out <path>) */
+    if (video_out && video_out[0]) {
+        tripi_req_opts_destroy(&req_opts);
+        const char *wm_dir = (wan21_model && wan21_model[0]) ? wan21_model : cfg.gguf_path;
+        if (!wm_dir || !wm_dir[0]) {
+            fprintf(stderr, "error: --video-out requires --wan21-model <dir> (or -m <dir>)\n");
+            return 2;
+        }
+        char *vprompt_owned = NULL;
+        const char *vprompt = prompt;
+        if (prompt_file) {
+            size_t vplen = 0u;
+            vprompt_owned = read_entire_file(prompt_file, &vplen);
+            if (!vprompt_owned) {
+                fprintf(stderr, "error: cannot read prompt file '%s': %s\n", prompt_file, strerror(errno));
+                return 1;
+            }
+            vprompt = vprompt_owned;
+        }
+        if (!vprompt || !vprompt[0]) {
+            fprintf(stderr, "error: --video-out requires -p/--prompt <text> (or --prompt-file)\n");
+            free(vprompt_owned);
+            return 2;
+        }
+        TriPiWan21GenConfig vcfg;
+        tripi_wan21_config_default(&vcfg);
+        vcfg.prompt           = vprompt;
+        vcfg.negative_prompt  = acfg.negative_prompt;
+        vcfg.width            = video_width;
+        vcfg.height           = video_height;
+        vcfg.n_frames         = video_frames;
+        vcfg.steps            = video_steps;
+        vcfg.seed             = gp.seed;
+        vcfg.cfg_scale        = acfg.cfg_scale;
+        vcfg.teacache_thresh  = acfg.teacache_thresh;
+        vcfg.allow_ffmpeg_mux = allow_ffmpeg_mux;
+        vcfg.n_threads        = cfg.n_threads;
+
+        size_t olen = strlen(video_out);
+        bool is_mp4 = (olen >= 4u && strcasecmp(video_out + olen - 4u, ".mp4") == 0);
+        bool is_avi = (olen >= 4u && strcasecmp(video_out + olen - 4u, ".avi") == 0);
+        if (is_mp4) {
+            vcfg.format = TRIPI_VIDEO_FMT_MP4_FFMPEG;
+        } else if (is_avi) {
+            vcfg.format = TRIPI_VIDEO_FMT_AVI_MJPEG;
+        } else {
+            vcfg.format     = TRIPI_VIDEO_FMT_PNG_SEQ;
+            vcfg.output_dir = video_out;
+        }
+
+        TriPiVideoAsyncOutput vout;
+        memset(&vout, 0, sizeof(vout));
+        TriPiWan21Stats vst;
+        memset(&vst, 0, sizeof(vst));
+        char verr[256] = {0};
+        TriPiVideoError vrc = tripi_wan21_generate(wm_dir, &vcfg, &vout, &vst, verr, sizeof(verr));
+        free(vprompt_owned);
+        if (vrc != TRIPI_VIDEO_OK) {
+            fprintf(stderr, "error: Wan 2.1 video generation failed (%s): %s\n",
+                    tripi_video_strerror(vrc), verr[0] ? verr : "generation failed");
+            tripi_video_async_output_free(&vout);
+            return 1;
+        }
+        if ((is_avi || is_mp4) && vout.data && vout.data_len > 0u) {
+            FILE *fp = fopen(video_out, "wb");
+            if (!fp || fwrite(vout.data, 1u, vout.data_len, fp) != vout.data_len || fclose(fp) != 0) {
+                if (fp) fclose(fp);
+                fprintf(stderr, "error: failed to write video to '%s': %s\n", video_out, strerror(errno));
+                tripi_video_async_output_free(&vout);
+                return 1;
+            }
+        }
+        if (do_bench) {
+            TriPiJsonBuf jb;
+            tripi_jb_init(&jb, 512);
+            tripi_jb_puts(&jb, "{\"arch\":\"wan2.1-t2v-1.3b\",\"video_out\":");
+            tripi_jb_cstr(&jb, video_out);
+            tripi_jb_printf(&jb,
+                ",\"width\":%u,\"height\":%u,\"frames\":%u,\"steps\":%u,\"steps_executed\":%u"
+                ",\"bytes\":%zu,\"text_encode_ms\":%.2f,\"dit_ms\":%.2f,\"vae_ms\":%.2f"
+                ",\"mux_ms\":%.2f,\"total_ms\":%.2f}\n",
+                vcfg.width, vcfg.height, vcfg.n_frames, vcfg.steps, vst.steps_executed,
+                vout.data_len, vst.text_encode_ms, vst.dit_ms, vst.vae_ms, vst.mux_ms, vst.total_ms);
+            fwrite(jb.buf, 1u, jb.len, stdout);
+            tripi_jb_free(&jb);
+        } else if (!quiet) {
+            fprintf(stderr,
+                "tripi-cli: wrote %s (%ux%u, %u frames, %zu bytes) in %.2fs "
+                "(umt5=%.1fs, dit=%.1fs, vae=%.1fs, mux=%.1fs)\n",
+                video_out, vcfg.width, vcfg.height, vcfg.n_frames, vout.data_len,
+                vst.total_ms * 1e-3, vst.text_encode_ms * 1e-3, vst.dit_ms * 1e-3,
+                vst.vae_ms * 1e-3, vst.mux_ms * 1e-3);
+        }
+        tripi_video_async_output_free(&vout);
+        return 0;
     }
 
     if (!cfg.gguf_path) {

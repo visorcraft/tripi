@@ -879,6 +879,21 @@ static int test_tls_phase1_security(const TestCerts *tc) {
 static int test_grpc_gateway_selftest(void) {
     CHECK(run_cmd_quiet("python3 tools/grpc_gateway/gateway.py --dry-run >/dev/null") == 0);
     CHECK(run_cmd_quiet("python3 tools/grpc_gateway/gateway.py --self-test") == 0);
+    if (run_cmd_quiet("python3 -c 'import grpc_tools' >/dev/null 2>&1") == 0) {
+        CHECK(run_cmd_quiet("python3 tools/grpc_gateway/gateway.py --check-proto-sync >/dev/null") == 0);
+    } else {
+        /* Static proto-sync check when optional grpc_tools wheel is not installed */
+        CHECK(run_cmd_quiet(
+            "python3 -c '"
+            "import os, re; "
+            "d = \"tools/grpc_gateway\"; "
+            "p = open(os.path.join(d, \"tripi_inference.proto\")).read(); "
+            "pb = open(os.path.join(d, \"tripi_inference_pb2.py\")).read(); "
+            "gr = open(os.path.join(d, \"tripi_inference_pb2_grpc.py\")).read(); "
+            "rpcs = re.findall(r\"\\brpc\\s+([A-Za-z0-9_]+)\\s*\\(\", p); "
+            "assert len(rpcs) >= 5 and all(r in gr for r in rpcs) and \"tripi_inference.proto\" in pb"
+            "'") == 0);
+    }
     printf("  [PASS] test_grpc_gateway_selftest\n");
     return 0;
 }
