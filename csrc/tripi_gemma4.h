@@ -217,6 +217,12 @@ typedef struct {
 
 bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r);
 bool tripi_gemma4_has_kv_min_pos(const TriPiGemma4Runner *r);
+bool tripi_gemma4_has_attn_sculpt(const TriPiGemma4Runner *r);
+int  tripi_gemma4_set_attn_sculpt(TriPiGemma4Runner *r, int32_t rope_shift,
+                                  const float *doc_bias, int32_t doc_bias_len);
+int  tripi_gemma4_update_doc_bias(TriPiGemma4Runner *r,
+                                  const float *doc_bias, int32_t doc_bias_len);
+void tripi_gemma4_clear_attn_sculpt(TriPiGemma4Runner *r);
 int  tripi_gemma4_prefill_topk(
     TriPiGemma4Runner *r,
     const float *embeds_opt,

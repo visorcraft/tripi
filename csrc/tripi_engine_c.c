@@ -3169,6 +3169,17 @@ bool tripi_engine_has_kv_min_pos(const TriPiEngine *eng) {
     return (eng && eng->gemma4_runner) ? tripi_gemma4_has_kv_min_pos(eng->gemma4_runner) : false;
 }
 
+bool tripi_engine_has_mkkv_attn_sculpt(const TriPiEngine *eng) {
+    return (eng && eng->gemma4_runner) ? tripi_gemma4_has_attn_sculpt(eng->gemma4_runner) : false;
+}
+
+int32_t tripi_engine_gemma4_tmax_rope(const TriPiEngine *eng) {
+    if (!eng || !eng->gemma4_runner) return 0;
+    TriPiGemma4Info gi;
+    tripi_gemma4_info(eng->gemma4_runner, &gi);
+    return gi.tmax_rope;
+}
+
 void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (!eng || !out) return;
     *out = eng->info;

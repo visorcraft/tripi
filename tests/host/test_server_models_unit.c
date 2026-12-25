@@ -151,6 +151,8 @@ void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
     if (eng && out) *out = eng->info;
 }
 bool tripi_engine_has_kv_min_pos(const TriPiEngine *eng) { (void)eng; return false; }
+bool tripi_engine_has_mkkv_attn_sculpt(const TriPiEngine *eng) { (void)eng; return false; }
+int32_t tripi_engine_gemma4_tmax_rope(const TriPiEngine *eng) { (void)eng; return 0; }
 const TriPiTokenizer *tripi_engine_tokenizer(const TriPiEngine *eng) { return eng ? eng->tok : NULL; }
 TriPiGemma4Runner *tripi_engine_gemma4_runner(TriPiEngine *eng) { return eng ? eng->gemma4_runner : NULL; }
 TriPiPixelModel *tripi_engine_pixel_model(TriPiEngine *eng) { return eng ? eng->pixel_model : NULL; }

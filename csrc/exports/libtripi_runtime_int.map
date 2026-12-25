@@ -71,6 +71,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_destroy;
         tripi_engine_free_family_slots;
         tripi_engine_gemma4_runner;
+        tripi_engine_gemma4_tmax_rope;
         tripi_engine_generate_embeds;
         tripi_engine_generate_embeds_ex;
         tripi_engine_generate_embeds_handoff;
@@ -85,6 +86,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_get_lora_scale_mult;
         tripi_engine_gguf;
         tripi_engine_has_kv_min_pos;
+        tripi_engine_has_mkkv_attn_sculpt;
         tripi_engine_head_batch_argmax;
         tripi_engine_head_batch_topk;
         tripi_engine_info;
@@ -433,8 +435,10 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_flung_spec_default;
         tripi_g4_logits_cache_invalidate_eng;
         tripi_gemma4_capture_mkkv_v2;
+        tripi_gemma4_clear_attn_sculpt;
         tripi_gemma4_close;
         tripi_gemma4_global_rope_dim;
+        tripi_gemma4_has_attn_sculpt;
         tripi_gemma4_info;
         tripi_gemma4_inject_mkkv_v2;
         tripi_gemma4_is_quarantined;
@@ -446,6 +450,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_gemma4_rebase_count;
         tripi_gemma4_reset;
         tripi_gemma4_rope_theta_global;
+        tripi_gemma4_set_attn_sculpt;
         tripi_gemma4_set_rebase_limit;
         tripi_gemma4_slot_copy;
         tripi_gemma4_slot_detach_active;
@@ -453,6 +458,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_gemma4_slot_reset;
         tripi_gemma4_slot_save_live;
         tripi_gemma4_stats;
+        tripi_gemma4_update_doc_bias;
         tripi_gemma4_verify_batch;
         tripi_i4_config_default;
         tripi_i4_config_from_dir;
@@ -461,9 +467,18 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_i4_is_model_dir;
         tripi_i4_pipeline_free;
         tripi_i4_pipeline_load;
+        tripi_mkkv_attn_sculpt_default;
+        tripi_mkkv_attn_sculpt_has_cite_lock;
+        tripi_mkkv_attn_sculpt_has_static_bias;
+        tripi_mkkv_attn_sculpt_validate;
+        tripi_mkkv_chunk_id_valid;
+        tripi_mkkv_cite_lock_feed;
+        tripi_mkkv_cite_lock_init;
         tripi_mkkv_parse;
         tripi_mkkv_scope_has_local;
         tripi_mkkv_scope_layers;
+        tripi_mkkv_sculpt_build_postcite_bias;
+        tripi_mkkv_sculpt_build_precite_bias;
         tripi_mkkv_validate_numeric;
         tripi_mkkv_validate_numeric_at_offset;
         tripi_mm_close;

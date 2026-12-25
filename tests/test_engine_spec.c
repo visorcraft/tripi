@@ -1445,7 +1445,7 @@ int test_stop_matching_char_2(void) {
             tripi_sdec_init(&h_sdec, tok, true);
             TriPiStopMatcher h_sm;
             EXPECT(tripi_stop_match_init(&h_sm, stops_sp, 1) == 0, "handoff matcher init");
-            TriPiGenEmitHandoff hoff = { &h_sdec, &h_sm, NULL, 0 };
+            TriPiGenEmitHandoff hoff = { .sdec = &h_sdec, .stop_matcher = &h_sm };
             StopCharCbAcc ha;
             memset(&ha, 0, sizeof(ha));
             tripi_jb_init(&ha.jb, 128u);

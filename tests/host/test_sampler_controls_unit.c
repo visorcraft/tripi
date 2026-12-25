@@ -320,6 +320,10 @@ int  tripi_gemma4_is_quarantined(const TriPiGemma4Runner *r) { (void)r; return 0
 int  tripi_gemma4_last_error(const TriPiGemma4Runner *r) { (void)r; return 0; }
 bool tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r) { (void)r; return false; }
 bool tripi_gemma4_has_kv_min_pos(const TriPiGemma4Runner *r) { (void)r; return false; }
+bool tripi_gemma4_has_attn_sculpt(const TriPiGemma4Runner *r) { (void)r; return false; }
+int  tripi_gemma4_set_attn_sculpt(TriPiGemma4Runner *r, int32_t s, const float *b, int32_t n) { (void)r;(void)s;(void)b;(void)n; return -1; }
+int  tripi_gemma4_update_doc_bias(TriPiGemma4Runner *r, const float *b, int32_t n) { (void)r;(void)b;(void)n; return -1; }
+void tripi_gemma4_clear_attn_sculpt(TriPiGemma4Runner *r) { (void)r; }
 void tripi_gemma4_slot_detach_active(TriPiGemma4Runner *r) { (void)r; }
 void tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n) { (void)r;(void)n; }
 int  tripi_gemma4_prefill(TriPiGemma4Runner *r, const int32_t *i, int n, bool d, bool ra, int ta, float *oa, int *oar, float *ol, int32_t *ot) { (void)r;(void)i;(void)n;(void)d;(void)ra;(void)ta;(void)oa;(void)oar;(void)ol;(void)ot; return -1; }

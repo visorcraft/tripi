@@ -52,6 +52,7 @@ typedef struct {
     bool            supports_embeddings;
     bool            supports_mkkv;
     bool            supports_mkkv_kv_min_pos;
+    bool            supports_mkkv_attn_sculpt;
     bool            supports_detect;
     char            resolved_cfg_json[1024];
 
@@ -620,6 +621,7 @@ static void sm_publish_slot_meta_from_rt(TriPiServerModels *sm,
     m->supports_embeddings = (rt->role == TRIPI_MODEL_ROLE_EMBED_STATIC && rt->embed_static != NULL);
     m->supports_mkkv       = (rt->supports_mkkv && rt->mkkv_cache != NULL);
     m->supports_mkkv_kv_min_pos = rt->eng ? tripi_engine_has_kv_min_pos(rt->eng) : false;
+    m->supports_mkkv_attn_sculpt = rt->eng ? tripi_engine_has_mkkv_attn_sculpt(rt->eng) : false;
     m->supports_detect     = (rt->det != NULL || rt->supports_detect);
     m->kv_bytes            = rt->info.kv_bytes;
     m->effective_batch_cap = sst.effective_batch_cap;
@@ -2930,6 +2932,7 @@ void tripi_server_models_health_summary(TriPiServerModels *sm,
         out->primary_is_image_gen        = m->is_image_gen;
         out->primary_supports_mkkv       = m->supports_mkkv;
         out->primary_supports_mkkv_kv_min_pos = m->supports_mkkv_kv_min_pos;
+        out->primary_supports_mkkv_attn_sculpt = m->supports_mkkv_attn_sculpt;
         out->primary_effective_batch_cap = m->effective_batch_cap;
         snprintf(out->primary_resolved_cfg_json, sizeof(out->primary_resolved_cfg_json), "%s",
                  m->resolved_cfg_json[0] ? m->resolved_cfg_json : "{}");

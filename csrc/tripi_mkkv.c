@@ -1271,3 +1271,374 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
     }
     return 0;
 }
+
+/* ============================================================================
+ * p10b MongrelKV Attention Sculpting & Live Post-Citation Cite-Lock
+ * ============================================================================ */
+
+void tripi_mkkv_attn_sculpt_default(TriPiMkkvAttnSculpt *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->head_ramp_tokens     = 128;
+    cfg->cite_lock_max_tokens = 48;
+}
+
+bool tripi_mkkv_chunk_id_valid(const char *s, size_t len) {
+    if (!s || len == 0u || len > TRIPI_MKKV_CHUNK_ID_MAX_LEN) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+    }
+    return true;
+}
+
+bool tripi_mkkv_attn_sculpt_has_static_bias(const TriPiMkkvAttnSculpt *cfg) {
+    if (!cfg || !cfg->enabled || cfg->n_chunks == 0u) return false;
+    return (cfg->rank0_attn_bias != 0.0f ||
+            cfg->rank0_head_ramp != 0.0f ||
+            cfg->slot0_damp      != 0.0f ||
+            cfg->other_damp      != 0.0f);
+}
+
+bool tripi_mkkv_attn_sculpt_has_cite_lock(const TriPiMkkvAttnSculpt *cfg) {
+    if (!cfg || !cfg->enabled || cfg->n_chunks == 0u) return false;
+    return (cfg->cite_lock_head_ramp    != 0.0f ||
+            cfg->cite_lock_noncite_damp != 0.0f);
+}
+
+static bool mkkv_bias_float_ok(float v) {
+    return isfinite(v) && fabsf(v) <= TRIPI_MKKV_MAX_ABS_BIAS;
+}
+
+int tripi_mkkv_attn_sculpt_validate(const TriPiMkkvAttnSculpt *cfg,
+                                    uint32_t n_doc_tokens,
+                                    int32_t pos_offset,
+                                    int32_t n_prompt,
+                                    int32_t global_kv_ring,
+                                    int32_t global_kv_window,
+                                    int32_t tmax,
+                                    int32_t tmax_rope,
+                                    int32_t *out_max_new_cap,
+                                    char *err,
+                                    size_t err_cap) {
+    if (out_max_new_cap) *out_max_new_cap = 0;
+    if (!cfg) {
+        mkkv_set_err(err, err_cap, "null mongrel_kv_attn_sculpt config");
+        return -1;
+    }
+    if (!cfg->enabled) return 0;
+
+    if (n_doc_tokens == 0u) {
+        mkkv_set_err(err, err_cap, "mongrel_kv_attn_sculpt requires n_doc_tokens > 0");
+        return -1;
+    }
+    if (pos_offset < 0 || n_prompt < 0) {
+        mkkv_set_err(err, err_cap, "invalid negative pos_offset or n_prompt");
+        return -1;
+    }
+    if (!mkkv_bias_float_ok(cfg->rank0_attn_bias) ||
+        !mkkv_bias_float_ok(cfg->rank0_head_ramp) ||
+        !mkkv_bias_float_ok(cfg->slot0_damp) ||
+        !mkkv_bias_float_ok(cfg->other_damp) ||
+        !mkkv_bias_float_ok(cfg->cite_lock_head_ramp) ||
+        !mkkv_bias_float_ok(cfg->cite_lock_noncite_damp)) {
+        mkkv_set_err(err, err_cap, "mongrel_kv_attn_sculpt bias values must be finite and within [-64, 64]");
+        return -1;
+    }
+    if (cfg->head_ramp_tokens < 1 || cfg->head_ramp_tokens > TRIPI_MKKV_HEAD_RAMP_MAX_TOKENS) {
+        mkkv_set_err(err, err_cap, "head_ramp_tokens must be in [1, %d]", TRIPI_MKKV_HEAD_RAMP_MAX_TOKENS);
+        return -1;
+    }
+    if (cfg->cite_lock_max_tokens < 1 || cfg->cite_lock_max_tokens > TRIPI_MKKV_CITE_LOCK_MAX_TOK_CAP) {
+        mkkv_set_err(err, err_cap, "cite_lock_max_tokens must be in [1, %d]", TRIPI_MKKV_CITE_LOCK_MAX_TOK_CAP);
+        return -1;
+    }
+    if (cfg->n_chunks > TRIPI_MKKV_MAX_CHUNK_SPANS) {
+        mkkv_set_err(err, err_cap, "chunk_spans length %u exceeds maximum %u",
+                     (unsigned)cfg->n_chunks, (unsigned)TRIPI_MKKV_MAX_CHUNK_SPANS);
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < cfg->n_chunks; i++) {
+        const TriPiMkkvChunkSpan *sp = &cfg->chunks[i];
+        size_t ilen = strnlen(sp->id, TRIPI_MKKV_CHUNK_ID_MAX_LEN + 1u);
+        if (!tripi_mkkv_chunk_id_valid(sp->id, ilen)) {
+            mkkv_set_err(err, err_cap, "chunk_spans[%u].id must be 1..%u ASCII digits",
+                         (unsigned)i, (unsigned)TRIPI_MKKV_CHUNK_ID_MAX_LEN);
+            return -1;
+        }
+        if (sp->start < 0 || sp->end <= sp->start) {
+            mkkv_set_err(err, err_cap, "chunk_spans[%u] has invalid range [%d, %d)",
+                         (unsigned)i, sp->start, sp->end);
+            return -1;
+        }
+        if ((uint64_t)sp->end > (uint64_t)n_doc_tokens) {
+            mkkv_set_err(err, err_cap, "chunk_spans[%u].end=%d exceeds n_doc_tokens=%u",
+                         (unsigned)i, sp->end, (unsigned)n_doc_tokens);
+            return -1;
+        }
+    }
+    for (uint32_t i = 0; i < cfg->n_chunks; i++) {
+        for (uint32_t j = i + 1u; j < cfg->n_chunks; j++) {
+            if (cfg->chunks[i].start < cfg->chunks[j].end &&
+                cfg->chunks[j].start < cfg->chunks[i].end) {
+                mkkv_set_err(err, err_cap, "chunk_spans[%u] [%d,%d) overlaps chunk_spans[%u] [%d,%d)",
+                             (unsigned)i, cfg->chunks[i].start, cfg->chunks[i].end,
+                             (unsigned)j, cfg->chunks[j].start, cfg->chunks[j].end);
+                return -1;
+            }
+        }
+    }
+
+    if (cfg->has_rank0_id) {
+        size_t rlen = strnlen(cfg->rank0_id, TRIPI_MKKV_CHUNK_ID_MAX_LEN + 1u);
+        if (!tripi_mkkv_chunk_id_valid(cfg->rank0_id, rlen)) {
+            mkkv_set_err(err, err_cap, "rank0_id must be 1..%u ASCII digits",
+                         (unsigned)TRIPI_MKKV_CHUNK_ID_MAX_LEN);
+            return -1;
+        }
+        bool found = false;
+        for (uint32_t i = 0; i < cfg->n_chunks; i++) {
+            if (strcmp(cfg->chunks[i].id, cfg->rank0_id) == 0) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            mkkv_set_err(err, err_cap, "rank0_id '%s' not found in chunk_spans", cfg->rank0_id);
+            return -1;
+        }
+    } else if (cfg->rank0_attn_bias != 0.0f || cfg->rank0_head_ramp != 0.0f) {
+        mkkv_set_err(err, err_cap, "rank0_id is required when rank0_attn_bias or rank0_head_ramp is non-zero");
+        return -1;
+    }
+
+    if (cfg->decode_pos_shift < 0) {
+        mkkv_set_err(err, err_cap, "decode_pos_shift must be non-negative");
+        return -1;
+    }
+    if (global_kv_ring <= 0) {
+        mkkv_set_err(err, err_cap, "runner lacks bounded global KV ring for mongrel_kv_attn_sculpt");
+        return -1;
+    }
+    if (cfg->decode_pos_shift >= global_kv_ring) {
+        mkkv_set_err(err, err_cap, "decode_pos_shift=%d must be < global_kv_ring=%d",
+                     cfg->decode_pos_shift, global_kv_ring);
+        return -1;
+    }
+
+    int32_t cap = global_kv_ring;
+    if (global_kv_window > 0 && global_kv_window < cap) cap = global_kv_window;
+    if (tmax > 0 && tmax < cap) cap = tmax;
+    if (tmax_rope > 64 && (tmax_rope - 64) < cap) cap = tmax_rope - 64;
+    if (cap <= 17) {
+        mkkv_set_err(err, err_cap, "effective KV/RoPE capacity %d too small for mongrel_kv_attn_sculpt", cap);
+        return -1;
+    }
+
+    uint64_t base_pos = (uint64_t)pos_offset + (uint64_t)n_doc_tokens + (uint64_t)n_prompt;
+    uint64_t need_min = base_pos + (uint64_t)cfg->decode_pos_shift + 17ULL;
+    if (base_pos >= (uint64_t)global_kv_ring || need_min > (uint64_t)cap) {
+        mkkv_set_err(err, err_cap,
+                     "pos_offset(%d)+n_doc(%u)+n_prompt(%d)+decode_pos_shift(%d)+17 exceeds safe cap(%d)",
+                     pos_offset, (unsigned)n_doc_tokens, n_prompt, cfg->decode_pos_shift, cap);
+        return -1;
+    }
+    if (out_max_new_cap) {
+        uint64_t avail = (uint64_t)cap - (base_pos + (uint64_t)cfg->decode_pos_shift + 16ULL);
+        *out_max_new_cap = (avail > (uint64_t)INT32_MAX) ? INT32_MAX : (int32_t)avail;
+    }
+    return 0;
+}
+
+static inline float mkkv_linspace_ramp_val(float peak, int32_t k, int32_t r_lim) {
+    if (r_lim <= 1) return peak;
+    return (float)((double)peak * (double)(r_lim - 1 - k) / (double)(r_lim - 1));
+}
+
+int tripi_mkkv_sculpt_build_precite_bias(const TriPiMkkvAttnSculpt *cfg,
+                                         uint32_t n_doc_tokens,
+                                         int32_t pos_offset,
+                                         float *out_bias,
+                                         size_t out_cap,
+                                         int32_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!cfg || !out_len) return -1;
+    if (!tripi_mkkv_attn_sculpt_has_static_bias(cfg) || n_doc_tokens == 0u) {
+        return 0;
+    }
+    if (pos_offset < 0) return -1;
+    uint64_t total_u64 = (uint64_t)pos_offset + (uint64_t)n_doc_tokens;
+    if (total_u64 > (uint64_t)INT32_MAX || (size_t)total_u64 > out_cap || !out_bias) return -1;
+
+    memset(out_bias, 0, (size_t)total_u64 * sizeof(float));
+
+    uint32_t slot0_idx = 0u;
+    for (uint32_t i = 1u; i < cfg->n_chunks; i++) {
+        if (cfg->chunks[i].start < cfg->chunks[slot0_idx].start) {
+            slot0_idx = i;
+        }
+    }
+    int32_t ramp_len = (cfg->head_ramp_tokens > 1) ? cfg->head_ramp_tokens : 1;
+
+    for (uint32_t i = 0u; i < cfg->n_chunks; i++) {
+        const TriPiMkkvChunkSpan *sp = &cfg->chunks[i];
+        if (sp->start < 0 || sp->end <= sp->start || (uint32_t)sp->end > n_doc_tokens) return -1;
+        bool is_rank0 = (cfg->has_rank0_id && strcmp(sp->id, cfg->rank0_id) == 0);
+        if (is_rank0) {
+            if (cfg->rank0_attn_bias != 0.0f) {
+                for (int32_t p = sp->start; p < sp->end; p++) {
+                    out_bias[(size_t)pos_offset + (size_t)p] += cfg->rank0_attn_bias;
+                }
+            }
+            if (cfg->rank0_head_ramp != 0.0f) {
+                int32_t span_len = sp->end - sp->start;
+                int32_t r_lim = (span_len < ramp_len) ? span_len : ramp_len;
+                for (int32_t k = 0; k < r_lim; k++) {
+                    out_bias[(size_t)pos_offset + (size_t)(sp->start + k)] +=
+                        mkkv_linspace_ramp_val(cfg->rank0_head_ramp, k, r_lim);
+                }
+            }
+        } else if (cfg->n_chunks >= 2u && i == slot0_idx && cfg->slot0_damp != 0.0f) {
+            for (int32_t p = sp->start; p < sp->end; p++) {
+                out_bias[(size_t)pos_offset + (size_t)p] += cfg->slot0_damp;
+            }
+        } else if (cfg->other_damp != 0.0f) {
+            for (int32_t p = sp->start; p < sp->end; p++) {
+                out_bias[(size_t)pos_offset + (size_t)p] += cfg->other_damp;
+            }
+        }
+    }
+    *out_len = (int32_t)total_u64;
+    return 0;
+}
+
+int tripi_mkkv_sculpt_build_postcite_bias(const TriPiMkkvAttnSculpt *cfg,
+                                          const char *cited_id,
+                                          uint32_t n_doc_tokens,
+                                          int32_t pos_offset,
+                                          float *out_bias,
+                                          size_t out_cap,
+                                          int32_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!cfg || !cited_id || !cited_id[0] || !out_len || pos_offset < 0 || n_doc_tokens == 0u) return -1;
+    if (!tripi_mkkv_attn_sculpt_has_cite_lock(cfg)) return -1;
+
+    uint64_t total_u64 = (uint64_t)pos_offset + (uint64_t)n_doc_tokens;
+    if (total_u64 > (uint64_t)INT32_MAX || (size_t)total_u64 > out_cap || !out_bias) return -1;
+
+    memset(out_bias, 0, (size_t)total_u64 * sizeof(float));
+
+    int32_t ramp_len = (cfg->head_ramp_tokens > 1) ? cfg->head_ramp_tokens : 1;
+    bool matched_any = false;
+    for (uint32_t i = 0u; i < cfg->n_chunks; i++) {
+        const TriPiMkkvChunkSpan *sp = &cfg->chunks[i];
+        if (sp->start < 0 || sp->end <= sp->start || (uint32_t)sp->end > n_doc_tokens) return -1;
+        if (strcmp(sp->id, cited_id) == 0) {
+            matched_any = true;
+            if (cfg->cite_lock_head_ramp != 0.0f) {
+                int32_t span_len = sp->end - sp->start;
+                int32_t r_lim = (span_len < ramp_len) ? span_len : ramp_len;
+                for (int32_t k = 0; k < r_lim; k++) {
+                    out_bias[(size_t)pos_offset + (size_t)(sp->start + k)] =
+                        mkkv_linspace_ramp_val(cfg->cite_lock_head_ramp, k, r_lim);
+                }
+            }
+        } else if (cfg->cite_lock_noncite_damp != 0.0f) {
+            for (int32_t p = sp->start; p < sp->end; p++) {
+                out_bias[(size_t)pos_offset + (size_t)p] = cfg->cite_lock_noncite_damp;
+            }
+        }
+    }
+    if (!matched_any) return -1;
+    *out_len = (int32_t)total_u64;
+    return 0;
+}
+
+void tripi_mkkv_cite_lock_init(TriPiMkkvCiteLockState *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+bool tripi_mkkv_cite_lock_feed(TriPiMkkvCiteLockState *st,
+                               const TriPiMkkvAttnSculpt *cfg,
+                               int32_t total_gen_tokens,
+                               const char *bytes,
+                               size_t len) {
+    if (!st || !cfg || st->done || !tripi_mkkv_attn_sculpt_has_cite_lock(cfg)) return false;
+    if (total_gen_tokens > cfg->cite_lock_max_tokens) {
+        st->done = true;
+        return false;
+    }
+    if (!bytes || len == 0u) return false;
+
+    for (size_t i = 0u; i < len; i++) {
+        char c = bytes[i];
+        switch (st->dfa_state) {
+            case 0:
+                if (c == '[') st->dfa_state = 1;
+                break;
+            case 1:
+                if (c == 'm') st->dfa_state = 2;
+                else st->dfa_state = (c == '[') ? 1 : 0;
+                break;
+            case 2:
+                if (c == 'e') st->dfa_state = 3;
+                else st->dfa_state = (c == '[') ? 1 : 0;
+                break;
+            case 3:
+                if (c == 'm') st->dfa_state = 4;
+                else st->dfa_state = (c == '[') ? 1 : 0;
+                break;
+            case 4:
+                if (c == ':') {
+                    st->dfa_state       = 5;
+                    st->cur_id_len      = 0u;
+                    st->cur_id_overflow = false;
+                } else {
+                    st->dfa_state = (c == '[') ? 1 : 0;
+                }
+                break;
+            case 5:
+                if (c >= '0' && c <= '9') {
+                    st->cur_id[0]       = c;
+                    st->cur_id_len      = 1u;
+                    st->cur_id_overflow = false;
+                    st->dfa_state       = 6;
+                } else {
+                    st->dfa_state = (c == '[') ? 1 : 0;
+                }
+                break;
+            case 6:
+                if (c >= '0' && c <= '9') {
+                    if (st->cur_id_len < TRIPI_MKKV_CHUNK_ID_MAX_LEN) {
+                        st->cur_id[st->cur_id_len++] = c;
+                    } else {
+                        st->cur_id_overflow = true;
+                    }
+                } else if (c == ']') {
+                    /* First complete [mem:(\d+)] match — matches Python re.search(). */
+                    st->done = true;
+                    if (!st->cur_id_overflow && st->cur_id_len > 0u) {
+                        st->cur_id[st->cur_id_len] = '\0';
+                        for (uint32_t ci = 0u; ci < cfg->n_chunks; ci++) {
+                            if (strcmp(cfg->chunks[ci].id, st->cur_id) == 0) {
+                                st->locked = true;
+                                memcpy(st->locked_id, st->cur_id, st->cur_id_len + 1u);
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                } else {
+                    st->cur_id_len      = 0u;
+                    st->cur_id_overflow = false;
+                    st->dfa_state       = (c == '[') ? 1 : 0;
+                }
+                break;
+            default:
+                st->dfa_state = 0;
+                break;
+        }
+    }
+    return false;
+}

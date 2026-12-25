@@ -63,11 +63,18 @@ TriPiStopDecStatus tripi_stop_decode_token(
 );
 
 /* Private emission state handoff for single-stream -> continuous-batch live migration. */
+struct TriPiMkkvAttnSculpt;
 typedef struct {
     TriPiStreamDecoder *sdec;
     TriPiStopMatcher   *stop_matcher;
     const int32_t      *literal_hint_ids; /* optional flat -1-delimited hint token blocks (Tier 2 #10) */
     int32_t             literal_hint_len;
+    /* p10b optional live post-citation cite-lock state (NULL = disabled) */
+    const struct TriPiMkkvAttnSculpt *mkkv_attn_sculpt;
+    int32_t                           mkkv_doc_tokens;
+    int32_t                           mkkv_pos_offset;
+    bool                             *out_cite_lock_triggered;
+    char                             *out_cited_chunk_id; /* caller buffer >= 33 bytes */
 } TriPiGenEmitHandoff;
 
 /* Private generation entry point carrying optional caller-owned decoder/matcher state. */

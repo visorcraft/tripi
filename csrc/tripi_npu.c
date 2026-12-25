@@ -1364,6 +1364,12 @@ struct TriPiNpuGemma4 {
     TriPiG4ChainStepDesc *steps;
     uint32_t              n_steps;
     int32_t               kv_min_pos[TRIPI_NPU_G4_MAX_KV_LAYERS];
+    int32_t               rope_shift;
+    int32_t               doc_bias_len;
+    int32_t               doc_bias_cap;
+    int32_t               doc_bias_hw_written;
+    float                *doc_bias;
+    bool                  doc_bias_dirty;
 };
 
 static void g4_hdr_v3_to_v4(const TriPiG4BundleHeader *v3, TriPiG4BundleHeaderV4 *v4) {
@@ -1828,6 +1834,7 @@ fail:
 void tripi_npu_g4_close(TriPiNpuGemma4 *npu) {
     if (!npu) return;
     dev_close_aipu(&npu->dev);
+    free(npu->doc_bias);
     free(npu->graphs);
     free(npu->jobs);
     free(npu->patches);
@@ -1889,6 +1896,90 @@ void tripi_npu_g4_set_kv_min_pos(TriPiNpuGemma4 *npu, const int32_t *kv_min_pos,
     }
 }
 
+int tripi_npu_g4_has_attn_sculpt(const TriPiNpuGemma4 *npu) {
+    if (!npu || npu->hdr.bid_posb < 0 || (uint32_t)npu->hdr.bid_posb >= npu->dev.n_bufs) return 0;
+    if (npu->info.global_kv_ring <= 0) return 0;
+    uint64_t need = ((uint64_t)TRIPI_NPU_G4_POSB_BIAS_DATA_OFF +
+                     (uint64_t)npu->info.global_kv_ring) * sizeof(int32_t);
+    return (npu->dev.bufs[npu->hdr.bid_posb].nbytes >= need) ? 1 : 0;
+}
+
+static void g4_sync_posb_attn_sculpt(TriPiNpuGemma4 *npu) {
+    if (!npu || !tripi_npu_g4_has_attn_sculpt(npu)) return;
+    int32_t *pb = (int32_t *)npu->dev.bufs[npu->hdr.bid_posb].va;
+    if (!pb) return;
+    pb[TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF] = npu->rope_shift;
+    pb[TRIPI_NPU_G4_POSB_BIAS_LEN_OFF]   = npu->doc_bias_len;
+    if (npu->doc_bias_dirty) {
+        float *pb_f = (float *)(pb + TRIPI_NPU_G4_POSB_BIAS_DATA_OFF);
+        if (npu->doc_bias_len > 0 && npu->doc_bias) {
+            memcpy(pb_f, npu->doc_bias, (size_t)npu->doc_bias_len * sizeof(float));
+        }
+        if (npu->doc_bias_hw_written > npu->doc_bias_len) {
+            memset(pb_f + npu->doc_bias_len, 0,
+                   (size_t)(npu->doc_bias_hw_written - npu->doc_bias_len) * sizeof(float));
+        }
+        npu->doc_bias_hw_written = npu->doc_bias_len;
+        npu->doc_bias_dirty      = false;
+        dev_cache_invalidate(&npu->dev, (uint32_t)npu->hdr.bid_posb);
+    }
+}
+
+void tripi_npu_g4_clear_attn_sculpt(TriPiNpuGemma4 *npu) {
+    if (!npu) return;
+    bool had_state = (npu->rope_shift != 0 || npu->doc_bias_len != 0 ||
+                      npu->doc_bias_hw_written != 0 || npu->doc_bias_dirty);
+    npu->rope_shift   = 0;
+    npu->doc_bias_len = 0;
+    if (npu->doc_bias && npu->doc_bias_cap > 0) {
+        memset(npu->doc_bias, 0, (size_t)npu->doc_bias_cap * sizeof(float));
+    }
+    if (had_state) {
+        npu->doc_bias_dirty = true;
+        g4_sync_posb_attn_sculpt(npu);
+    } else if (tripi_npu_g4_has_attn_sculpt(npu)) {
+        int32_t *pb = (int32_t *)npu->dev.bufs[npu->hdr.bid_posb].va;
+        if (pb) {
+            pb[TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF] = 0;
+            pb[TRIPI_NPU_G4_POSB_BIAS_LEN_OFF]   = 0;
+        }
+    }
+}
+
+int tripi_npu_g4_set_attn_sculpt(TriPiNpuGemma4 *npu, int32_t rope_shift,
+                                 const float *doc_bias, int32_t doc_bias_len) {
+    if (!npu || rope_shift < 0 || doc_bias_len < 0) return -1;
+    if (doc_bias_len > 0 && !doc_bias) return -1;
+    if (rope_shift == 0 && doc_bias_len == 0) {
+        tripi_npu_g4_clear_attn_sculpt(npu);
+        return 0;
+    }
+    if (!tripi_npu_g4_has_attn_sculpt(npu)) return -1;
+    if (rope_shift >= npu->info.global_kv_ring || doc_bias_len > npu->info.global_kv_ring) return -1;
+    for (int32_t i = 0; i < doc_bias_len; i++) {
+        if (!isfinite(doc_bias[i]) || fabsf(doc_bias[i]) > 128.0f) return -1;
+    }
+    if (doc_bias_len > npu->doc_bias_cap) {
+        int32_t new_cap = npu->info.global_kv_ring;
+        float *nb = (float *)calloc((size_t)new_cap, sizeof(float));
+        if (!nb) return -1;
+        free(npu->doc_bias);
+        npu->doc_bias     = nb;
+        npu->doc_bias_cap = new_cap;
+    }
+    if (doc_bias_len > 0) {
+        memcpy(npu->doc_bias, doc_bias, (size_t)doc_bias_len * sizeof(float));
+    }
+    if (npu->doc_bias && npu->doc_bias_cap > doc_bias_len) {
+        memset(npu->doc_bias + doc_bias_len, 0, (size_t)(npu->doc_bias_cap - doc_bias_len) * sizeof(float));
+    }
+    npu->rope_shift     = rope_shift;
+    npu->doc_bias_len   = doc_bias_len;
+    npu->doc_bias_dirty = true;
+    g4_sync_posb_attn_sculpt(npu);
+    return 0;
+}
+
 int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                            uint32_t pos, uint32_t seq_len, uint32_t kv_ring_pos,
                            const uint8_t *block_mask_opt, size_t block_mask_bytes,
@@ -1916,6 +2007,7 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
             memcpy(&pb[TRIPI_NPU_G4_POSB_MIN_POS_OFF], npu->kv_min_pos,
                    TRIPI_NPU_G4_MAX_KV_LAYERS * sizeof(int32_t));
         }
+        g4_sync_posb_attn_sculpt(npu);
     }
 
     /* Apply dynamic runtime patch descriptors before dispatching */

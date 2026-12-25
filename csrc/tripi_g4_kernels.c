@@ -1155,11 +1155,12 @@ int tripi_g4_emit_gattn_kvd_f16_cl(int nkv, int hd, float eps, int m, int kr,
     sb_append_norm_rope(&sb, hd, eps);
     tripi_v3_sb_printf(&sb,
         "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
-        "  int pos0 = idx[0]; int tree = idx[1];\n"
+        "  int pos0 = idx[0]; int tree = idx[1]; int rope_shift = idx[48];\n"
+        "  if (rope_shift < 0) rope_shift = 0;\n"
         "  for (int u = core_id; u < %d; u += 12) {\n"
         "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
         "    int kv_pos = pos0 + t;\n"
-        "    int rope_pos = pos0 + (tree ? (idx[2 + t] >> 16) : t);\n"
+        "    int rope_pos = pos0 + rope_shift + (tree ? (idx[2 + t] >> 16) : t);\n"
         "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
         "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
         "    __global float* dst = LSF(%d);\n"
@@ -1255,10 +1256,30 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             lo_expr, bt, bt);
     }
 
+    const char *bias_decl = (sink > 0)
+        ? "  int bias_len = idx[49]; if (bias_len < 0) bias_len = 0;\n"
+          "  __global float* doc_bias = (__global float*)(idx + 64);\n"
+        : "";
+    char fh_bias_load[256] = "";
+    const char *fh_bias_add = "";
+    const char *sl_bias_load = "";
+    if (sink > 0) {
+        snprintf(fh_bias_load, sizeof(fh_bias_load),
+            "          int has_b = (bias_len > 0 && t < bias_len);\n"
+            "          float8 b8 = BC(0.0f);\n"
+            "          if (has_b) { for (int bj_i = 0; bj_i < %d; bj_i++) { int btt = t + bj_i; if (btt < bias_len) b8[bj_i] = doc_bias[btt]; } }\n",
+            bt);
+        fh_bias_add  = "            if (has_b) { s8a += b8; s8b += b8; }\n";
+        sl_bias_load = "            int has_bj = (bias_len > 0 && tt < bias_len); float bj = has_bj ? doc_bias[tt] : 0.0f;\n";
+    }
+
     tripi_v3_sb_printf(&sb,
         "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
         "  int pos = idx[0]; int tree = idx[1]; int min_pos = idx[16 + kv_src];\n"
+        "  int rope_shift = idx[48];\n"
         "  if (min_pos < 0) min_pos = 0;\n"
+        "  if (rope_shift < 0) rope_shift = 0;\n"
+        "%s"
         "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
         "  for (int u = core_id; u < %d; u += 12) {\n"
         "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
@@ -1267,7 +1288,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         "    for (int r = 0; r < %d; r++) {\n"
         "      int r_off = tree ? (idx[2 + r0 + r] >> 16) : (r0 + r);\n"
         "      DMA_FILL(2, DESC(desc, %d), %d + r * %d, (int)(q_rows + (r0 + r) * %d + h0 * %d));\n"
-        "      DMA_FILL(3, DESC(desc, %d), %d, (int)(cs + (pos + r_off) * %d)); DMA_WAIT(2); DMA_WAIT(3);\n"
+        "      DMA_FILL(3, DESC(desc, %d), %d, (int)(cs + (pos + rope_shift + r_off) * %d)); DMA_WAIT(2); DMA_WAIT(3);\n"
         "      for (int h = 0; h < %d; h++) {\n"
         "        norm_rope(LSF(%d), os + (r * %d + h) * %d, LSF(%d), LSF(%d));\n"
         "        __global half* qd = qs + (r * %d + h) * %d;\n"
@@ -1277,6 +1298,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         "    float mx[%d], sm[%d];\n"
         "    for (int i = 0; i < %d; i++) { mx[i] = -3.0e38f; sm[i] = 0.0f; }\n"
         "    for (int i = 0; i < %d; i += 8) *(__global float8*)(os + i) = BC(0.0f);\n",
+        bias_decl,
         qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr,
         bt + 1, qno, mr, bt, os, hg * hd * 4, qr, hd, bt + 1, cso, hd,
         hg, tmp, hg, hd, qno, cso, hg, hd, hd, tmp, tmp,
@@ -1344,6 +1366,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "        float8 s8a_all[%d], s8b_all[%d];\n"
             "        int j_lo = 0, j_hi = bl;\n"
             "        if %s {\n"
+            "%s"
             "          for (int h = 0; h < %d; h += 2) {\n"
             "            __global half* qa = qs + h * %d; __global half* qb = qa + %d;\n"
             "            float8 s8a = BC(-3.0e38f), s8b = BC(-3.0e38f);\n"
@@ -1360,6 +1383,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "              s8a[j] = hsum8(a0 + a1); s8b[j] = hsum8(b0 + b1);\n"
             "              s8a[j + 1] = hsum8(c0 + c1); s8b[j + 1] = hsum8(d0 + d1);\n"
             "            }\n"
+            "%s"
             "            s8a_all[h >> 1] = s8a; s8b_all[h >> 1] = s8b;\n"
             "          }\n"
             "        } else {\n"
@@ -1371,6 +1395,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "            if ((%s) || tt > hr) continue;\n"
             "            if (tree && tt >= pos && !((r_msk0 >> (tt - pos)) & 1)) continue;\n"
             "            if (j < j_lo) j_lo = j; j_hi = j + 1;\n"
+            "%s"
             "            __global half* kp = kbuf + j * %d;\n"
             "            for (int h = 0; h < %d; h += 2) {\n"
             "              __global half* qa = qs + h * %d; __global half* qb = qa + %d;\n"
@@ -1382,7 +1407,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "                a0 = FMAE(a0, qa0, k0); a1 = FMAO(a1, qa0, k0); b0 = FMAE(b0, qb0, k0); b1 = FMAO(b1, qb0, k0);\n"
             "                a0 = FMAE(a0, qa1, k1); a1 = FMAO(a1, qa1, k1); b0 = FMAE(b0, qb1, k1); b1 = FMAO(b1, qb1, k1);\n"
             "              }\n"
-            "              s8a_all[h >> 1][j] = hsum8(a0 + a1); s8b_all[h >> 1][j] = hsum8(b0 + b1);\n"
+            "              %s\n"
             "            }\n"
             "          }\n"
             "        }\n"
@@ -1453,8 +1478,13 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "      }\n"
             "    }\n",
             kb, nkv * hd, hd, vb, nkv * hd, hd, kb, vb, hg / 2, hg / 2, fh_cond,
+            fh_bias_load,
             hg, hd, hd, bt, hd, hd, hd,
-            hg, skip_cond, hd, hg, hd, hd, hd,
+            fh_bias_add,
+            hg, skip_cond, sl_bias_load, hd, hg, hd, hd, hd,
+            (sink > 0)
+                ? "float sa_v = hsum8(a0 + a1), sb_v = hsum8(b0 + b1); if (has_bj) { sa_v += bj; sb_v += bj; } s8a_all[h >> 1][j] = sa_v; s8b_all[h >> 1][j] = sb_v;"
+                : "s8a_all[h >> 1][j] = hsum8(a0 + a1); s8b_all[h >> 1][j] = hsum8(b0 + b1);",
             kb, nkv * hd, hd,
             hg, bt, bt, hd, hd, hd, hd, hd, hd);
     } else {
@@ -1484,6 +1514,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
                 "        int r_off0 = tree ? (r_ent0 >> 16) : r0;\n"
                 "        int lr0 = _g4_lo(pos, r_off0); if (min_pos > lr0) lr0 = min_pos;\n"
                 "        if %s {\n"
+                "%s"
                 "          for (int h = 0; h < %d; h += 2) {\n"
                 "            __global half* qa = qs + h * %d; __global half* qb = qa + %d;\n"
                 "            float8 s8a = BC(-3.0e38f), s8b = BC(-3.0e38f);\n"
@@ -1500,6 +1531,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
                 "              s8a[j] = hsum8(a0 + a1); s8b[j] = hsum8(b0 + b1);\n"
                 "              s8a[j + 1] = hsum8(c0 + c1); s8b[j + 1] = hsum8(d0 + d1);\n"
                 "            }\n"
+                "%s"
                 "            int ia = h, ib = h + 1;\n"
                 "            float bma = hmax8(s8a), bmb = hmax8(s8b);\n"
                 "            int do_sca = (bma > mx[ia]), do_scb = (bmb > mx[ib]);\n"
@@ -1554,7 +1586,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
                 "            }\n"
                 "          }\n"
                 "        } else {\n",
-                fh_cond, hg, hd, hd, bt, hd, hd, hd, bt, bt, bt, hd, hd, hd, bt, hd, hd, bt, hd);
+                fh_cond, fh_bias_load, hg, hd, hd, bt, hd, hd, hd, fh_bias_add, bt, bt, bt, hd, hd, hd, bt, hd, hd, bt, hd);
         }
 
         tripi_v3_sb_printf(&sb,
@@ -1572,6 +1604,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "            if (tree && tt >= pos && !((r_msk >> (tt - pos)) & 1)) continue;\n"
             "            if (j < j_lo) j_lo = j;\n"
             "            j_hi = j + 1;\n"
+            "%s"
             "            __global half* kp = kbuf + j * %d;\n"
             "            for (int h = 0; h < %d; h += 2) {\n"
             "              __global half* qa = qs + (r * %d + h) * %d; __global half* qb = qa + %d;\n"
@@ -1583,7 +1616,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "                a0 = FMAE(a0, qa0, k0); a1 = FMAO(a1, qa0, k0); b0 = FMAE(b0, qb0, k0); b1 = FMAO(b1, qb0, k0);\n"
             "                a0 = FMAE(a0, qa1, k1); a1 = FMAO(a1, qa1, k1); b0 = FMAE(b0, qb1, k1); b1 = FMAO(b1, qb1, k1);\n"
             "              }\n"
-            "              s8[h][j] = hsum8(a0 + a1); s8[h + 1][j] = hsum8(b0 + b1);\n"
+            "              %s\n"
             "            }\n"
             "          }\n"
             "          if (j_lo >= j_hi) continue;\n"
@@ -1627,7 +1660,10 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "        t = tn; bp ^= 1;\n"
             "      }\n"
             "    }\n",
-            mr, hg, hg, skip_cond, hd, hg, hg, hd, hd, hd,
+            mr, hg, hg, skip_cond, sl_bias_load, hd, hg, hg, hd, hd, hd,
+            (sink > 0)
+                ? "float sa_v = hsum8(a0 + a1), sb_v = hsum8(b0 + b1); if (has_bj) { sa_v += bj; sb_v += bj; } s8[h][j] = sa_v; s8[h + 1][j] = sb_v;"
+                : "s8[h][j] = hsum8(a0 + a1); s8[h + 1][j] = hsum8(b0 + b1);",
             hg, hg, bt, bt, hd, hd, hd, hd,
             use_fast_hist ? "        }\n" : "");
     }

@@ -2236,7 +2236,9 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     int32_t bid_x2      = tripi_v3_bundle_add_buf(b, row_h_bytes, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_ple_in  = tripi_v3_bundle_add_buf(b, (uint64_t)NL * PLE_ROWS * PLE * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t bid_ple_tok = tripi_v3_bundle_add_buf(b, (uint64_t)PLE_ROWS * NL * PLE * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
-    int32_t bid_posb    = tripi_v3_bundle_add_buf(b, (uint64_t)TRIPI_NPU_G4_POSB_WORDS * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
+    uint64_t posb_words = (uint64_t)TRIPI_NPU_G4_POSB_BIAS_DATA_OFF +
+                          (GLOBAL_RING > 0 ? (uint64_t)GLOBAL_RING : 0ULL);
+    int32_t bid_posb    = tripi_v3_bundle_add_buf(b, posb_words * 4ULL, TRIPI_V3_MM_REUSE, 0, NULL, 0);
     int32_t pidx_init[64];
     for (int l = 0; l < NL; l++) pidx_init[l] = l * PLE_ROWS * PLE;
     int32_t bid_pidx_all = tripi_v3_bundle_add_buf(b, (size_t)NL * sizeof(int32_t), TRIPI_V3_MM_STATIC, 0, pidx_init, (size_t)NL * sizeof(int32_t));

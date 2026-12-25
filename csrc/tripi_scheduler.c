@@ -94,6 +94,10 @@ extern __typeof__(tripi_tok_pad_id)                      tripi_tok_pad_id       
 extern __typeof__(tripi_tok_mask_id)                     tripi_tok_mask_id                     __attribute__((weak));
 extern __typeof__(tripi_tok_mode)                        tripi_tok_mode                        __attribute__((weak));
 extern __typeof__(tripi_sdec_push)                       tripi_sdec_push                       __attribute__((weak));
+
+extern __typeof__(tripi_mkkv_sculpt_build_precite_bias)  tripi_mkkv_sculpt_build_precite_bias  __attribute__((weak));
+extern __typeof__(tripi_gemma4_set_attn_sculpt)          tripi_gemma4_set_attn_sculpt          __attribute__((weak));
+extern __typeof__(tripi_gemma4_clear_attn_sculpt)        tripi_gemma4_clear_attn_sculpt        __attribute__((weak));
 #endif
 
 static double sched_mono_sec(void) {
@@ -255,6 +259,10 @@ struct TriPiSchedReq {
     int32_t            mkkv_tokens;
     double             mkkv_dequant_ms;
     double             mkkv_inject_ms;
+    bool               has_mkkv_attn_sculpt;
+    TriPiMkkvAttnSculpt mkkv_attn_sculpt;
+    bool               mkkv_cite_lock_triggered;
+    char               mkkv_cited_chunk_id[TRIPI_MKKV_CHUNK_ID_MAX_LEN + 1u];
     int                pinned_entry_idx; /* >= 0 while holding a checkpoint pin */
     uint64_t           rng_state;
     TriPiStreamDecoder sdec;
@@ -3381,6 +3389,42 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         r->mkkv_dequant_ms = mst.dequant_ms;
         r->mkkv_inject_ms  = mst.inject_ms;
         mkkv_kv_pos        = r->mkkv_pos_offset + mst.injected_tokens;
+        if (r->has_mkkv_attn_sculpt && r->mkkv_attn_sculpt.enabled) {
+            size_t bias_cap = (size_t)r->mkkv_pos_offset + (size_t)mst.injected_tokens;
+            float *bias_buf = NULL;
+            int32_t bias_len = 0;
+            int s_rc = -1;
+            if (tripi_mkkv_sculpt_build_precite_bias && tripi_gemma4_set_attn_sculpt) {
+                if (bias_cap > 0u) {
+                    bias_buf = (float *)malloc(bias_cap * sizeof(float));
+                }
+                if (bias_cap == 0u || bias_buf != NULL) {
+                    s_rc = tripi_mkkv_sculpt_build_precite_bias(
+                        &r->mkkv_attn_sculpt, (uint32_t)mst.injected_tokens,
+                        r->mkkv_pos_offset, bias_buf, bias_cap, &bias_len);
+                    if (s_rc == 0) {
+                        s_rc = tripi_gemma4_set_attn_sculpt(
+                            g4, r->mkkv_attn_sculpt.decode_pos_shift,
+                            bias_len > 0 ? bias_buf : NULL, bias_len);
+                    }
+                }
+            }
+            free(bias_buf);
+            if (s_rc != 0) {
+                fprintf(stderr, "tripi-sched: MKKV attention sculpt activation failed\n");
+                if (tripi_gemma4_clear_attn_sculpt) tripi_gemma4_clear_attn_sculpt(g4);
+                sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
+                tripi_gemma4_slot_detach_active(g4);
+                tripi_gemma4_reset(g4);
+                snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
+                pthread_mutex_lock(&s->mu);
+                s->single_active = NULL;
+                s->stats.active_requests = s->n_active;
+                pthread_mutex_unlock(&s->mu);
+                req_finish(s, r, -1, "error");
+                return false;
+            }
+        }
     }
     if (is_hybrid) {
         const int want_fam = r->hybrid_state_family;
@@ -3538,8 +3582,19 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     }
 
     SingleCbCtx sc = { s, r, can_migrate };
-    TriPiGenEmitHandoff handoff = { &r->sdec, &r->stop_matcher,
-                                    r->literal_hint_ids, r->literal_hint_len };
+    TriPiGenEmitHandoff handoff;
+    memset(&handoff, 0, sizeof(handoff));
+    handoff.sdec             = &r->sdec;
+    handoff.stop_matcher     = &r->stop_matcher;
+    handoff.literal_hint_ids = r->literal_hint_ids;
+    handoff.literal_hint_len = r->literal_hint_len;
+    if (is_mkkv && r->has_mkkv_attn_sculpt && r->mkkv_attn_sculpt.enabled) {
+        handoff.mkkv_attn_sculpt        = &r->mkkv_attn_sculpt;
+        handoff.mkkv_doc_tokens         = r->mkkv_tokens;
+        handoff.mkkv_pos_offset         = r->mkkv_pos_offset;
+        handoff.out_cite_lock_triggered = &r->mkkv_cite_lock_triggered;
+        handoff.out_cited_chunk_id      = r->mkkv_cited_chunk_id;
+    }
     int32_t *out_ids = NULL;
     int n_out = 0;
     TriPiGenStats st;
@@ -3578,8 +3633,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     if (is_hybrid) sched_hybrid_reset(s);
 
     if (is_mkkv && g4) {
-        /* Reset active KV positions on completion/cancel/error so subsequent requests
-         * cannot attend to injected latent KV state (Codex R17 P2-04). */
+        /* Reset active KV positions and attention sculpt state on completion/cancel/error
+         * so subsequent requests cannot attend to injected latent KV state or stale bias. */
+        if (tripi_gemma4_clear_attn_sculpt) tripi_gemma4_clear_attn_sculpt(g4);
         sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
         tripi_gemma4_slot_detach_active(g4);
         tripi_gemma4_reset(g4);
@@ -3732,7 +3788,8 @@ static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSche
 }
 
 static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting) {
-    if (r->mkkv_v2_blob != NULL || r->mkkv_v2_ref_blob != NULL || r->literal_hint_ids != NULL) return true;
+    if (r->mkkv_v2_blob != NULL || r->mkkv_v2_ref_blob != NULL ||
+        r->has_mkkv_attn_sculpt || r->literal_hint_ids != NULL) return true;
     if (r->hybrid_state_blob != NULL || r->hybrid_state_ref_blob != NULL) return true;
     if (!s->info.can_batch || s->info.has_stream || r->prompt_embeds != NULL) return true;
     if (s->cfg.force_batch_path) return false;
@@ -3777,7 +3834,8 @@ static int batch_commit_dispatch(TriPiScheduler *s, int B, const int32_t *sids,
 static bool req_is_batch_eligible(const TriPiScheduler *s, const TriPiSchedReq *r) {
     return s->info.can_batch && !s->info.has_stream && r &&
            r->prompt_embeds == NULL && r->mkkv_v2_blob == NULL &&
-           r->mkkv_v2_ref_blob == NULL && r->literal_hint_ids == NULL &&
+           r->mkkv_v2_ref_blob == NULL && !r->has_mkkv_attn_sculpt &&
+           r->literal_hint_ids == NULL &&
            r->hybrid_state_blob == NULL && r->hybrid_state_ref_blob == NULL;
 }
 
@@ -5779,6 +5837,10 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
         (sub->literal_hint_len > 0 && !sub->literal_hint_ids)) {
         return NULL;
     }
+    if (sub->mkkv_attn_sculpt && sub->mkkv_attn_sculpt->enabled &&
+        (!sub->mkkv_v2_blob || sub->mkkv_v2_len == 0u)) {
+        return NULL;
+    }
     /* T2B-1 hybrid-state continuation: fail closed on every malformed combination. */
     if ((sub->hybrid_state_len > 0u && !sub->hybrid_state_blob) ||
         (sub->hybrid_state_blob && sub->hybrid_state_len == 0u)) {
@@ -5919,6 +5981,11 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
         memcpy(r->mkkv_v2_blob, sub->mkkv_v2_blob, sub->mkkv_v2_len);
         r->mkkv_v2_len     = sub->mkkv_v2_len;
         r->mkkv_pos_offset = sub->mkkv_pos_offset;
+    }
+
+    if (sub->mkkv_attn_sculpt && sub->mkkv_attn_sculpt->enabled) {
+        r->has_mkkv_attn_sculpt = true;
+        r->mkkv_attn_sculpt     = *sub->mkkv_attn_sculpt;
     }
 
     bool borrow_hybrid_ref = (sub->hybrid_state_ref != NULL && sub->hybrid_state_ref_release != NULL &&
@@ -6095,6 +6162,18 @@ bool     tripi_sched_req_was_mkkv_injected(const TriPiSchedReq *r) { return r ? 
 int      tripi_sched_req_mkkv_tokens(const TriPiSchedReq *r) { return r ? r->mkkv_tokens : 0; }
 double   tripi_sched_req_mkkv_dequant_ms(const TriPiSchedReq *r) { return r ? r->mkkv_dequant_ms : 0.0; }
 double   tripi_sched_req_mkkv_inject_ms(const TriPiSchedReq *r) { return r ? r->mkkv_inject_ms : 0.0; }
+bool     tripi_sched_req_mkkv_attn_sculpt_active(const TriPiSchedReq *r) {
+    return r ? (r->mkkv_injected && r->has_mkkv_attn_sculpt) : false;
+}
+int32_t  tripi_sched_req_mkkv_decode_pos_shift(const TriPiSchedReq *r) {
+    return (r && r->has_mkkv_attn_sculpt) ? r->mkkv_attn_sculpt.decode_pos_shift : 0;
+}
+bool     tripi_sched_req_mkkv_cite_lock_triggered(const TriPiSchedReq *r) {
+    return r ? r->mkkv_cite_lock_triggered : false;
+}
+const char *tripi_sched_req_mkkv_cited_chunk_id(const TriPiSchedReq *r) {
+    return r ? r->mkkv_cited_chunk_id : "";
+}
 
 bool tripi_sched_req_is_done(const TriPiSchedReq *r_const) {
     TriPiSchedReq *r = (TriPiSchedReq *)r_const;

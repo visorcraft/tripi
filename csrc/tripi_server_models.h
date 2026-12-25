@@ -281,6 +281,7 @@ typedef struct TriPiServerHealthSummary {
     bool            primary_is_image_gen;
     bool            primary_supports_mkkv;
     bool            primary_supports_mkkv_kv_min_pos;
+    bool            primary_supports_mkkv_attn_sculpt;
     int             primary_effective_batch_cap;
     char            primary_resolved_cfg_json[1024];
 } TriPiServerHealthSummary;

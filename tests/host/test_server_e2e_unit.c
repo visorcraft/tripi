@@ -141,12 +141,35 @@ typedef struct {
 } SynSlotBlob;
 
 struct TriPiGemma4Runner {
-    SynSlot  live;
-    SynSlot  slots[SYN_SLOTS];
-    int32_t  active_slot;
-    int32_t  phys_offset;
-    int32_t  rebase_count;
-    int32_t  mkkv_injections;
+    SynSlot     live;
+    SynSlot     slots[SYN_SLOTS];
+    int32_t     active_slot;
+    int32_t     phys_offset;
+    int32_t     rebase_count;
+    int32_t     mkkv_injections;
+    /* p10b test instrumentation (zero-initialized for non-Gemma-4 suites) */
+    bool        has_attn_sculpt;
+    bool        has_fused_topk;
+    int32_t     tmax_rope;
+    int32_t     rope_shift;
+    int32_t     doc_bias_len;
+    float       doc_bias[512];
+    int32_t     last_set_rope_shift;
+    int32_t     last_set_bias_len;
+    float       last_set_bias[512];
+    int32_t     last_upd_bias_len;
+    float       last_upd_bias[512];
+    _Atomic int set_sculpt_calls;
+    _Atomic int update_bias_calls;
+    _Atomic int clear_sculpt_calls;
+    _Atomic int verify_calls;
+    bool        post_cite_active;
+    int32_t     pre_ids[64];
+    int32_t     pre_len;
+    int32_t     post_ids[64];
+    int32_t     post_len;
+    int32_t     committed_pre_cursor;
+    int32_t     committed_post_cursor;
 };
 
 typedef struct {
@@ -218,7 +241,15 @@ void tripi_gen_params_default(TriPiGenParams *p) {
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) { (void)cfg; return NULL; }
 void         tripi_engine_destroy(TriPiEngine *eng) { (void)eng; }
 void         tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) { if (eng && out) *out = eng->info; }
-bool         tripi_engine_has_kv_min_pos(const TriPiEngine *eng) { (void)eng; return false; }
+bool         tripi_engine_has_kv_min_pos(const TriPiEngine *eng) {
+    return (eng && eng->gemma4_runner) ? eng->gemma4_runner->has_attn_sculpt : false;
+}
+bool         tripi_engine_has_mkkv_attn_sculpt(const TriPiEngine *eng) {
+    return (eng && eng->gemma4_runner) ? eng->gemma4_runner->has_attn_sculpt : false;
+}
+int32_t      tripi_engine_gemma4_tmax_rope(const TriPiEngine *eng) {
+    return (eng && eng->gemma4_runner) ? eng->gemma4_runner->tmax_rope : 0;
+}
 const TriPiTokenizer      *tripi_engine_tokenizer(const TriPiEngine *eng) { return eng ? eng->tok : NULL; }
 const TriPiGguf           *tripi_engine_gguf(const TriPiEngine *eng) { return eng ? eng->gguf : NULL; }
 TriPiPld                  *tripi_engine_pld(TriPiEngine *eng) { return eng ? eng->pld : NULL; }
@@ -266,7 +297,19 @@ void tripi_engine_reset(TriPiEngine *eng) {
 int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                                    int n, int pos0, bool do_head, float *out_h, int32_t *out_tok) {
     (void)embeds_opt;
-    if (!eng || !eng->ops_ctx || !ids || n <= 0) return -1;
+    if (!eng || !ids || n <= 0) return -1;
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        int32_t tok0 = SYN_EOS_ID;
+        int rc = tripi_gemma4_prefill(eng->gemma4_runner, ids, n, do_head, false, 0,
+                                      NULL, NULL, NULL, &tok0);
+        if (rc != 0) return rc;
+        float h[SYN_H];
+        syn_encode_h(eng->gemma4_runner->live.state, tok0, h);
+        if (out_h) memcpy(out_h, h, sizeof(h));
+        if (do_head && out_tok) *out_tok = tok0;
+        return 0;
+    }
+    if (!eng->ops_ctx) return -1;
     SynBackend *sb = (SynBackend *)eng->ops_ctx;
     CHECK(!atomic_load(&sb->destroyed), "prefill after destroy");
     atomic_fetch_add(&sb->active_calls, 1);
@@ -291,8 +334,16 @@ int tripi_engine_prefill_ex(TriPiEngine *eng, const int32_t *ids, int n, int pos
 }
 
 int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h) {
+    if (!eng) return -1;
+    if (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner) {
+        int32_t nt = SYN_EOS_ID;
+        int rc = tripi_gemma4_step(eng->gemma4_runner, tok, false, NULL, NULL, &nt);
+        if (rc != 0) return rc;
+        if (out_h) syn_encode_h(eng->gemma4_runner->live.state, nt, out_h);
+        return 0;
+    }
     (void)tok;
-    if (!eng || !eng->ops_ctx) return -1;
+    if (!eng->ops_ctx) return -1;
     SynBackend *sb = (SynBackend *)eng->ops_ctx;
     CHECK(!atomic_load(&sb->destroyed), "body_step after destroy");
     atomic_fetch_add(&sb->active_calls, 1);
@@ -482,20 +533,122 @@ void    tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *e) { (void)e; }
 void    tripi_gemma4_set_spec_prefill_profile(TriPiGemma4Runner *r, struct TriPiSpecPrefillProfile *p) { (void)r; (void)p; }
 double  tripi_gemma4_rope_theta_global(const TriPiGemma4Runner *r) { (void)r; return 1000000.0; }
 int     tripi_gemma4_global_rope_dim(const TriPiGemma4Runner *r) { (void)r; return 512; }
-int     tripi_gemma4_inject_mkkv_v2(TriPiGemma4Runner *r, const uint8_t *b, size_t l, int32_t o, TriPiMkkvInjectStats *s, char *e, size_t c) { (void)r; (void)b; (void)l; (void)o; (void)s; (void)e; (void)c; return -1; }
-int     tripi_gemma4_prefill(TriPiGemma4Runner *r, const int32_t *i, int n, bool d, bool c, int t, float *a, int *ar, float *ol, int32_t *ot) { (void)r; (void)i; (void)n; (void)d; (void)c; (void)t; (void)a; (void)ar; (void)ol; (void)ot; return -1; }
+bool    tripi_gemma4_has_attn_sculpt(const TriPiGemma4Runner *r) { return r ? r->has_attn_sculpt : false; }
+int     tripi_gemma4_set_attn_sculpt(TriPiGemma4Runner *r, int32_t rope_shift, const float *doc_bias, int32_t doc_bias_len) {
+    if (!r || !r->has_attn_sculpt || rope_shift < 0 || doc_bias_len < 0 || doc_bias_len > 512) return -1;
+    if (doc_bias_len > 0 && !doc_bias) return -1;
+    r->rope_shift = rope_shift;
+    r->doc_bias_len = doc_bias_len;
+    if (doc_bias_len > 0) memcpy(r->doc_bias, doc_bias, (size_t)doc_bias_len * sizeof(float));
+    r->last_set_rope_shift = rope_shift;
+    r->last_set_bias_len = doc_bias_len;
+    if (doc_bias_len > 0) memcpy(r->last_set_bias, doc_bias, (size_t)doc_bias_len * sizeof(float));
+    r->post_cite_active = false;
+    atomic_fetch_add(&r->set_sculpt_calls, 1);
+    return 0;
+}
+int     tripi_gemma4_update_doc_bias(TriPiGemma4Runner *r, const float *doc_bias, int32_t doc_bias_len) {
+    if (!r || !r->has_attn_sculpt || doc_bias_len < 0 || doc_bias_len > 512) return -1;
+    if (doc_bias_len > 0 && !doc_bias) return -1;
+    r->doc_bias_len = doc_bias_len;
+    if (doc_bias_len > 0) memcpy(r->doc_bias, doc_bias, (size_t)doc_bias_len * sizeof(float));
+    r->last_upd_bias_len = doc_bias_len;
+    if (doc_bias_len > 0) memcpy(r->last_upd_bias, doc_bias, (size_t)doc_bias_len * sizeof(float));
+    r->post_cite_active = true;
+    r->committed_post_cursor = 0;
+    atomic_fetch_add(&r->update_bias_calls, 1);
+    return 0;
+}
+void    tripi_gemma4_clear_attn_sculpt(TriPiGemma4Runner *r) {
+    if (!r) return;
+    r->rope_shift = 0;
+    r->doc_bias_len = 0;
+    r->post_cite_active = false;
+    atomic_fetch_add(&r->clear_sculpt_calls, 1);
+}
+int     tripi_gemma4_inject_mkkv_v2(TriPiGemma4Runner *r, const uint8_t *b, size_t l, int32_t o, TriPiMkkvInjectStats *s, char *e, size_t c) {
+    if (!r || !b || l == 0u || o < 0) return -1;
+    TriPiMkkvParsed mp;
+    if (tripi_mkkv_parse(b, l, &mp, e, c) != 0) return -1;
+    r->live.n_pos = o + (int32_t)mp.n_tokens;
+    r->mkkv_injections++;
+    r->post_cite_active = false;
+    r->committed_pre_cursor = 0;
+    r->committed_post_cursor = 0;
+    if (s) {
+        memset(s, 0, sizeof(*s));
+        s->injected_tokens = (int32_t)mp.n_tokens;
+        s->n_layers_written = (int32_t)mp.n_layers;
+        s->dequant_ms = 0.25;
+        s->inject_ms  = 0.15;
+    }
+    return 0;
+}
+int     tripi_gemma4_prefill(TriPiGemma4Runner *r, const int32_t *i, int n, bool d, bool c, int t, float *a, int *ar, float *ol, int32_t *ot) {
+    (void)i; (void)c; (void)t; (void)a; (void)ar;
+    if (!r || n <= 0) return -1;
+    r->live.n_pos += n;
+    int32_t tok0 = (r->pre_len > 0) ? r->pre_ids[0] : SYN_EOS_ID;
+    r->committed_pre_cursor = 1;
+    r->committed_post_cursor = 0;
+    if (d && ot) *ot = tok0;
+    if (ol) syn_logits_for_tok(tok0, ol);
+    return 0;
+}
 int     tripi_gemma4_prefill_embeds(TriPiGemma4Runner *r, const float *em, const int32_t *i, int n, bool d, bool c, int t, float *a, int *ar, float *ol, int32_t *ot) { (void)r; (void)em; (void)i; (void)n; (void)d; (void)c; (void)t; (void)a; (void)ar; (void)ol; (void)ot; return -1; }
-bool    tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r) { (void)r; return false; }
+bool    tripi_gemma4_has_fused_topk(const TriPiGemma4Runner *r) { return r ? r->has_fused_topk : false; }
 int     tripi_gemma4_prefill_topk(TriPiGemma4Runner *r, const float *e, const int32_t *i, int n, TriPiG4Topk *t) { (void)r; (void)e; (void)i; (void)n; (void)t; return -1; }
-int     tripi_gemma4_step(TriPiGemma4Runner *r, int32_t t, bool c, float *a, float *ol, int32_t *ot) { (void)r; (void)t; (void)c; (void)a; (void)ol; (void)ot; return -1; }
+int     tripi_gemma4_step(TriPiGemma4Runner *r, int32_t t, bool c, float *a, float *ol, int32_t *ot) {
+    (void)t; (void)c; (void)a;
+    if (!r) return -1;
+    r->live.n_pos++;
+    int32_t nt = SYN_EOS_ID;
+    if (!r->post_cite_active) {
+        nt = (r->committed_pre_cursor < r->pre_len) ? r->pre_ids[r->committed_pre_cursor] : SYN_EOS_ID;
+        r->committed_pre_cursor++;
+    } else {
+        nt = (r->committed_post_cursor < r->post_len) ? r->post_ids[r->committed_post_cursor] : SYN_EOS_ID;
+        r->committed_post_cursor++;
+    }
+    if (ot) *ot = nt;
+    if (ol) syn_logits_for_tok(nt, ol);
+    return 0;
+}
 int     tripi_gemma4_step_topk(TriPiGemma4Runner *r, int32_t t, TriPiG4Topk *tk) { (void)r; (void)t; (void)tk; return -1; }
 int     tripi_gemma4_step_penalized(TriPiGemma4Runner *r, int32_t t, bool c, float *a, float rp, const int32_t *rec, int nr, int32_t *ot) { (void)r; (void)t; (void)c; (void)a; (void)rp; (void)rec; (void)nr; (void)ot; return -1; }
 int     tripi_gemma4_head_last_topk(TriPiGemma4Runner *r, TriPiG4Topk *tk) { (void)r; (void)tk; return -1; }
-int     tripi_gemma4_verify_batch(TriPiGemma4Runner *r, const int32_t *t, int m, int32_t *g, float *a, float *l) { (void)r; (void)t; (void)m; (void)g; (void)a; (void)l; return -1; }
+int     tripi_gemma4_verify_batch(TriPiGemma4Runner *r, const int32_t *t, int m, int32_t *g, float *a, float *l) {
+    (void)t; (void)a; (void)l;
+    if (!r || !g || m <= 0) return -1;
+    atomic_fetch_add(&r->verify_calls, 1);
+    for (int j = 0; j < m; j++) {
+        if (!r->post_cite_active) {
+            int idx = r->committed_pre_cursor + j;
+            g[j] = (idx < r->pre_len) ? r->pre_ids[idx] : SYN_EOS_ID;
+        } else {
+            int idx = r->committed_post_cursor + j;
+            g[j] = (idx < r->post_len) ? r->post_ids[idx] : SYN_EOS_ID;
+        }
+    }
+    return 0;
+}
 int     tripi_gemma4_verify_batch_penalized(TriPiGemma4Runner *r, const int32_t *t, int m, float rp, const int32_t *rec, int nr, int32_t *g, float *a) { (void)r; (void)t; (void)m; (void)rp; (void)rec; (void)nr; (void)g; (void)a; return -1; }
-void    tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n) { (void)r; (void)n; }
+void    tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n) {
+    if (!r || n <= 0) return;
+    r->live.n_pos += n;
+    if (!r->post_cite_active) r->committed_pre_cursor += n;
+    else                      r->committed_post_cursor += n;
+}
 void    tripi_gemma4_stats(const TriPiGemma4Runner *r, TriPiGemma4Stats *out) { (void)r; if (out) memset(out, 0, sizeof(*out)); }
-void    tripi_gemma4_reset(TriPiGemma4Runner *r) { if (r) r->live.n_pos = 0; }
+void    tripi_gemma4_reset(TriPiGemma4Runner *r) {
+    if (!r) return;
+    r->live.n_pos = 0;
+    r->rope_shift = 0;
+    r->doc_bias_len = 0;
+    r->post_cite_active = false;
+    r->committed_pre_cursor = 0;
+    r->committed_post_cursor = 0;
+}
 int32_t tripi_gemma4_phys_offset(const TriPiGemma4Runner *r) { return r ? r->phys_offset : 0; }
 int32_t tripi_gemma4_phys_pos(const TriPiGemma4Runner *r)    { return r ? r->live.n_pos : 0; }
 int32_t tripi_gemma4_rebase_count(const TriPiGemma4Runner *r){ return r ? r->rebase_count : 0; }
@@ -2118,6 +2271,540 @@ static void run_phase3a_multimodel_device_lease_e2e_suite(const char *gguf_path)
     printf("  [PASS] Suite D Phase 3A-3 multi-model per-domain coexistence, 503 Retry-After, AUTO->CPU fallback & idle NPU LRU eviction\n");
 }
 
+/* ============================================================================
+ * 11. Suite E: p10b MongrelKV Attention Sculpting, Live Post-Citation Cite-Lock,
+ *              HTTP 400/404 Validation Matrix & Speculative Verify Greedy Parity
+ * ============================================================================ */
+
+static char *e2e_b64_encode(const uint8_t *in, size_t len) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_len = ((len + 2u) / 3u) * 4u;
+    char *out = (char *)malloc(out_len + 1u);
+    if (!out) return NULL;
+    size_t j = 0u;
+    for (size_t i = 0u; i < len; i += 3u) {
+        uint32_t a = in[i];
+        uint32_t b = (i + 1u < len) ? in[i + 1u] : 0u;
+        uint32_t c = (i + 2u < len) ? in[i + 2u] : 0u;
+        uint32_t v = (a << 16) | (b << 8) | c;
+        out[j++] = tbl[(v >> 18) & 0x3Fu];
+        out[j++] = tbl[(v >> 12) & 0x3Fu];
+        out[j++] = (i + 1u < len) ? tbl[(v >> 6) & 0x3Fu] : '=';
+        out[j++] = (i + 2u < len) ? tbl[v & 0x3Fu] : '=';
+    }
+    out[j] = '\0';
+    return out;
+}
+
+static uint8_t *e2e_build_fa4_mkkv_v2(uint32_t n_tokens, size_t *out_len) {
+    static const uint8_t lquants[4] = { 3u, 3u, 3u, 2u }; /* l23q8_restq4 */
+    const uint16_t n_kvh = 2u;
+    const size_t elems = (size_t)n_tokens * (size_t)n_kvh * 512u;
+    uint16_t *kbuf = (uint16_t *)calloc(elems, sizeof(uint16_t));
+    uint16_t *vbuf = (uint16_t *)calloc(elems, sizeof(uint16_t));
+    if (!kbuf || !vbuf) { free(kbuf); free(vbuf); return NULL; }
+    for (size_t i = 0u; i < elems; i++) {
+        kbuf[i] = 0x3800u; /* +0.5f in FP16 */
+        vbuf[i] = 0x3400u; /* +0.25f in FP16 */
+    }
+    const uint16_t *ks[4] = { kbuf, kbuf, kbuf, kbuf };
+    const uint16_t *vs[4] = { vbuf, vbuf, vbuf, vbuf };
+    uint8_t *blob = NULL;
+    char err[256] = {0};
+    int rc = tripi_mkkv_encode_v2_from_f16_layers(
+        TRIPI_MKKV_SCOPE_FA_5_11_17_23, lquants, n_kvh, n_tokens,
+        ks, vs, &blob, out_len, err, sizeof(err));
+    free(kbuf);
+    free(vbuf);
+    return (rc == 0) ? blob : NULL;
+}
+
+typedef struct {
+    char               gguf_path[512];
+    bool               has_attn_sculpt;
+    TriPiGemma4Runner *last_g4;
+    _Atomic int        load_calls;
+    _Atomic int        destroy_calls;
+} P10bFactoryCtx;
+
+static int p10b_load_backend(const TriPiCatalogModelSpec *spec,
+                             void *dev_handle,
+                             TriPiModelRuntime *rt,
+                             uint64_t *out_actual_bytes,
+                             char *err_buf, size_t err_cap,
+                             void *user) {
+    (void)dev_handle;
+    P10bFactoryCtx *fc = (P10bFactoryCtx *)user;
+    atomic_fetch_add(&fc->load_calls, 1);
+
+    TriPiGguf *gguf = tripi_gguf_open(fc->gguf_path);
+    if (!gguf) { snprintf(err_buf, err_cap, "open gguf failed"); return -1; }
+    TriPiTokenizer *tok = tripi_tok_from_gguf(gguf);
+    if (!tok) { tripi_gguf_close(gguf); snprintf(err_buf, err_cap, "tok failed"); return -1; }
+
+    TriPiEngine *eng = (TriPiEngine *)calloc(1u, sizeof(TriPiEngine));
+    TriPiGemma4Runner *g4 = (TriPiGemma4Runner *)calloc(1u, sizeof(TriPiGemma4Runner));
+    if (!eng || !g4) {
+        free(eng); free(g4); tripi_tok_free(tok); tripi_gguf_close(gguf);
+        return -1;
+    }
+
+    static const char k_pre[]  = "[mem:59520] PRE";
+    static const char k_post[] = " POST!";
+    int32_t *pre_e = NULL, *post_e = NULL;
+    int32_t n_pre  = tripi_tok_encode(tok, k_pre,  strlen(k_pre),  0, false, &pre_e);
+    int32_t n_post = tripi_tok_encode(tok, k_post, strlen(k_post), 0, false, &post_e);
+    if (n_pre <= 0 || n_pre >= 64 || n_post <= 0 || n_post >= 64) {
+        free(pre_e); free(post_e); free(eng); free(g4);
+        tripi_tok_free(tok); tripi_gguf_close(gguf);
+        return -1;
+    }
+    memcpy(g4->pre_ids,  pre_e,  (size_t)n_pre  * sizeof(int32_t));
+    memcpy(g4->post_ids, post_e, (size_t)n_post * sizeof(int32_t));
+    g4->pre_len         = n_pre;
+    g4->post_len        = n_post;
+    g4->has_attn_sculpt = fc->has_attn_sculpt;
+    g4->has_fused_topk  = true;
+    g4->tmax_rope       = 16384;
+    free(pre_e);
+    free(post_e);
+
+    eng->gguf          = gguf;
+    eng->tok           = tok;
+    eng->gemma4_runner = g4;
+    eng->h_buf         = (float *)calloc(SYN_H, sizeof(float));
+    eng->logits_buf    = (float *)calloc(SYN_VOCAB, sizeof(float));
+    pthread_mutex_init(&eng->spec_prior_mu, NULL);
+    snprintf(eng->info.arch, sizeof(eng->info.arch), "gemma4");
+    snprintf(eng->info.default_template, sizeof(eng->info.default_template), "gemma4");
+    tripi_sha256_bytes_hex(spec->id, strlen(spec->id), eng->info.model_fp);
+    tripi_sha256_bytes_hex("e2e-g4-tok", 10u, eng->info.tok_fp);
+    eng->info.family                   = TRIPI_FAMILY_GEMMA4;
+    eng->info.vocab                    = tripi_tok_vocab_size(tok);
+    eng->info.H                        = SYN_H;
+    eng->info.nl                       = 42;
+    eng->info.NH                       = 8;
+    eng->info.NKV                      = 2;
+    eng->info.tmax                     = 8192;
+    eng->info.global_kv_window         = 8192;
+    eng->info.global_kv_sinks          = 64;
+    eng->info.global_kv_ring           = 8192;
+    eng->info.effective_context_window = 8192;
+    eng->info.has_fused_topk           = true;
+    eng->info.kv_bytes                 = 1024u * 1024u;
+    eng->info.can_batch                = false;
+
+    rt->eng           = eng;
+    rt->owned_tok     = tok;
+    rt->tok           = tok;
+    rt->info          = eng->info;
+    rt->supports_mkkv = true;
+    fc->last_g4       = g4;
+    if (out_actual_bytes) *out_actual_bytes = spec->resident_bytes;
+    return 0;
+}
+
+static void p10b_destroy_engine(const TriPiCatalogModelSpec *spec, TriPiModelRuntime *rt, void *user) {
+    (void)spec;
+    P10bFactoryCtx *fc = (P10bFactoryCtx *)user;
+    atomic_fetch_add(&fc->destroy_calls, 1);
+    if (!rt) return;
+    if (rt->eng) {
+        free(rt->eng->gemma4_runner);
+        rt->eng->gemma4_runner = NULL;
+        if (rt->eng->gguf) { tripi_gguf_close(rt->eng->gguf); rt->eng->gguf = NULL; }
+        free(rt->eng->h_buf);
+        free(rt->eng->logits_buf);
+        free(rt->eng->gen_out_buf);
+        free(rt->eng->gen_itl_buf);
+        free(rt->eng->gen_pass_ms_buf);
+        free(rt->eng->gen_pass_toks_buf);
+        pthread_mutex_destroy(&rt->eng->spec_prior_mu);
+        free(rt->eng);
+        rt->eng = NULL;
+    }
+    if (rt->owned_tok) {
+        tripi_tok_free(rt->owned_tok);
+        rt->owned_tok = NULL;
+        rt->tok       = NULL;
+    }
+}
+
+static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
+    printf("=== Suite E: p10b MongrelKV Attention Sculpting, Live Cite-Lock & Speculative Parity E2E ===\n");
+    size_t blob_len = 0u;
+    uint8_t *blob = e2e_build_fa4_mkkv_v2(200u, &blob_len);
+    REQUIRE(blob != NULL && blob_len > 0u, "build fa4 mkkv v2 blob");
+    char *blob_b64 = e2e_b64_encode(blob, blob_len);
+    REQUIRE(blob_b64 != NULL, "b64 encode mkkv blob");
+
+    /* E0: Legacy bundle (has_attn_sculpt = false) -> /health reports false and POST returns 400 */
+    {
+        TriPiModelCatalog cat;
+        tripi_model_catalog_init(&cat);
+        char cat_json[1024], err[256] = {0};
+        snprintf(cat_json, sizeof(cat_json),
+                 "{\"ram_budget_bytes\":1073741824,\"models\":["
+                 "{\"id\":\"g4-legacy\",\"model_path\":\"%s\",\"role\":\"chat\","
+                 "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}",
+                 gguf_path);
+        REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+                "legacy g4 catalog: %s", err);
+        P10bFactoryCtx fc;
+        memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        fc.has_attn_sculpt = false;
+        TriPiServerBackendFactory bfac = {0};
+        bfac.load_backend   = p10b_load_backend;
+        bfac.destroy_aux    = e2e_destroy_aux;
+        bfac.destroy_engine = p10b_destroy_engine;
+        bfac.user           = &fc;
+        TriPiServerAppConfig cfg;
+        tripi_server_app_config_default(&cfg);
+        cfg.catalog = &cat; cfg.backend_factory = &bfac;
+        cfg.ignore_env_auth = true; cfg.preload_models = true; cfg.shutdown_grace_ms = 5000u;
+        TriPiServerApp *app = NULL;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0 && app != NULL,
+                "legacy g4 app init: %s", err);
+        tripi_model_catalog_free(&cat);
+        uint16_t port = 0u;
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "legacy g4 bind");
+
+        HttpResp r;
+        CHECK(e2e_http_request(port, false, NULL, "GET", "/health", NULL, NULL, &r) == 0 && r.status == 200,
+              "E0 /health -> 200");
+        CHECK(r.body && strstr(r.body, "\"supports_mongrelkv_attn_sculpt\":false") != NULL,
+              "E0 legacy bundle reports supports_mongrelkv_attn_sculpt:false");
+        http_resp_free(&r);
+
+        size_t req_cap = strlen(blob_b64) + 1024u;
+        char *req_body = (char *)malloc(req_cap);
+        REQUIRE(req_body != NULL, "alloc E0 body");
+        snprintf(req_body, req_cap,
+                 "{\"model\":\"g4-legacy\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                 "\"mongrel_kv_v2_b64\":\"%s\","
+                 "\"mongrel_kv_attn_sculpt\":{\"decode_pos_shift\":64}}",
+                 blob_b64);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, req_body, &r) == 0 &&
+              r.status == 400, "E0 legacy bundle rejects mongrel_kv_attn_sculpt with 400 (got %d)", r.status);
+        http_resp_free(&r);
+        free(req_body);
+        CHECK(tripi_server_app_shutdown(app) == 0, "E0 shutdown");
+    }
+
+    /* E1..E6: Expanded sculpt-capable Gemma-4 bundle */
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char cat_json[1024], err[256] = {0};
+    snprintf(cat_json, sizeof(cat_json),
+             "{\"ram_budget_bytes\":1073741824,\"models\":["
+             "{\"id\":\"g4-p10b\",\"model_path\":\"%s\",\"role\":\"chat\","
+             "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}",
+             gguf_path);
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+            "p10b g4 catalog: %s", err);
+
+    P10bFactoryCtx fc;
+    memset(&fc, 0, sizeof(fc));
+    snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+    fc.has_attn_sculpt = true;
+
+    TriPiServerBackendFactory bfac = {0};
+    bfac.load_backend   = p10b_load_backend;
+    bfac.destroy_aux    = e2e_destroy_aux;
+    bfac.destroy_engine = p10b_destroy_engine;
+    bfac.user           = &fc;
+
+    TriPiServerAppConfig cfg;
+    tripi_server_app_config_default(&cfg);
+    cfg.catalog           = &cat;
+    cfg.backend_factory   = &bfac;
+    cfg.ignore_env_auth   = true;
+    cfg.preload_models    = true;
+    cfg.shutdown_grace_ms = 5000u;
+
+    TriPiServerApp *app = NULL;
+    REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0 && app != NULL,
+            "p10b app init: %s", err);
+    tripi_model_catalog_free(&cat);
+
+    uint16_t port = 0u;
+    REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0 && port > 0u,
+            "p10b loopback bind: %s", err);
+
+    TriPiGemma4Runner *g4 = fc.last_g4;
+    REQUIRE(g4 != NULL, "p10b runner allocated");
+
+    HttpResp r;
+    /* E1. /health reports supports_mongrelkv_attn_sculpt: true */
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/health", NULL, NULL, &r) == 0 && r.status == 200,
+          "E1 /health -> 200");
+    CHECK(r.body && strstr(r.body, "\"supports_mongrelkv_attn_sculpt\":true") != NULL,
+          "E1 /health reports supports_mongrelkv_attn_sculpt:true");
+    http_resp_free(&r);
+
+    /* Upload resident MKKV page handle "page_p10b" (n_tokens=200) for handle-based tests */
+    {
+        size_t put_cap = strlen(blob_b64) + 256u;
+        char *put_body = (char *)malloc(put_cap);
+        REQUIRE(put_body != NULL, "alloc put_body");
+        snprintf(put_body, put_cap,
+                 "{\"model\":\"g4-p10b\",\"page_handle\":\"page_p10b\",\"mongrel_kv_v2_b64\":\"%s\"}",
+                 blob_b64);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/mongrelkv/pages", NULL, put_body, &r) == 0 &&
+              (r.status == 200 || r.status == 201),
+              "E1 PUT resident MKKV page handle -> 200/201 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        free(put_body);
+    }
+
+    /* E2. Strict HTTP 400 / 404 validation matrix */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                           "\"mongrel_kv_attn_sculpt\":{\"decode_pos_shift\":64}}",
+                           &r) == 0 && r.status == 400,
+          "E2 sculpt without MKKV rejected 400 (got %d)", r.status);
+    http_resp_free(&r);
+
+    const char *bad_sculpt_objs[] = {
+        "123",
+        "[]",
+        "{\"unknown_key\":1}",
+        "{\"decode_pos_shift\":1.5}",
+        "{\"head_ramp_tokens\":128.5}",
+        "{\"head_ramp_tokens\":0}",
+        "{\"cite_lock_max_tokens\":999}",
+        "{\"rank0_attn_bias\":99.0}",
+        "{\"rank0_id\":\"not_digits\"}",
+        "{\"rank0_id\":\"59520\",\"rank0_attn_bias\":0.5,\"chunk_spans\":[]}",
+        "{\"rank0_attn_bias\":0.5,\"chunk_spans\":[{\"id\":\"59520\",\"start\":0,\"end\":10}]}",
+        "{\"chunk_spans\":[{\"id\":\"59520\",\"start\":0,\"end\":10,\"extra\":1}]}",
+        "{\"chunk_spans\":[{\"id\":\"59520\",\"start\":0}]}",
+        "{\"chunk_spans\":[{\"id\":\"59520\",\"start\":1.5,\"end\":10}]}",
+        "{\"chunk_spans\":[{\"id\":\"59520\",\"start\":10,\"end\":10}]}",
+        "{\"chunk_spans\":[{\"id\":\"59520\",\"start\":0,\"end\":201}]}",
+        "{\"chunk_spans\":[{\"id\":\"1\",\"start\":0,\"end\":50},{\"id\":\"2\",\"start\":49,\"end\":100}]}",
+        "{\"decode_pos_shift\":8100}",
+    };
+    for (size_t i = 0u; i < sizeof(bad_sculpt_objs) / sizeof(bad_sculpt_objs[0]); i++) {
+        char req_bad[1024];
+        snprintf(req_bad, sizeof(req_bad),
+                 "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                 "\"mongrel_kv_page_handle\":\"page_p10b\","
+                 "\"mongrel_kv_attn_sculpt\":%s}",
+                 bad_sculpt_objs[i]);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, req_bad, &r) == 0 &&
+              r.status == 400,
+              "E2 bad sculpt case #%zu rejected 400 (got %d body=%s)",
+              i, r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+    }
+
+    /* Missing handle with syntactically valid sculpt JSON MUST still return 404 (not 400)! */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                           "\"mongrel_kv_page_handle\":\"missing_handle_xyz\","
+                           "\"mongrel_kv_attn_sculpt\":{\"rank0_id\":\"59520\",\"rank0_attn_bias\":0.5,"
+                           "\"chunk_spans\":[{\"id\":\"59520\",\"start\":0,\"end\":9999}]}}",
+                           &r) == 0 && r.status == 404,
+          "E2 missing page_handle preserves HTTP 404 before span bounds check (got %d)", r.status);
+    http_resp_free(&r);
+
+    /* E3. Baseline bit-exact invariance: omitted AND explicit null sculpt -> 0 sculpt calls, legacy stats */
+    const char *null_variants[2] = {
+        "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+        "\"max_tokens\":32,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\"}",
+        "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+        "\"max_tokens\":32,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\",\"mongrel_kv_attn_sculpt\":null}"
+    };
+    for (int nv = 0; nv < 2; nv++) {
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, null_variants[nv], &r) == 0 &&
+              r.status == 200, "E3 baseline MKKV variant %d -> 200", nv);
+        CHECK(r.body && strstr(r.body, "[mem:59520] PRE") != NULL,
+              "E3 baseline emits unmodified pre-cite text (body=%s)", r.body ? r.body : "");
+        CHECK(r.body && strstr(r.body, "mkkv_attn_sculpt") == NULL &&
+              strstr(r.body, "mkkv_cite_lock_triggered") == NULL,
+              "E3 baseline omits sculpt fields from tripi_stats");
+        CHECK(atomic_load(&g4->set_sculpt_calls) == 0 && atomic_load(&g4->update_bias_calls) == 0,
+              "E3 baseline makes zero sculpt calls");
+        http_resp_free(&r);
+    }
+
+    /* E4. Full p10b non-streaming + SSE streaming + nonzero pos_offset + zero cross-request bleed */
+    const char *p10b_sculpt_json =
+        "{"
+        "\"rank0_id\":\"59520\","
+        "\"rank0_attn_bias\":0.5,"
+        "\"rank0_head_ramp\":1.2,"
+        "\"head_ramp_tokens\":16,"
+        "\"slot0_damp\":0.0,"
+        "\"other_damp\":0.0,"
+        "\"cite_lock_head_ramp\":1.5,"
+        "\"cite_lock_noncite_damp\":-1.0,"
+        "\"cite_lock_max_tokens\":48,"
+        "\"decode_pos_shift\":1024,"
+        "\"chunk_spans\":["
+          "{\"id\":\"10001\",\"start\":10,\"end\":60},"
+          "{\"id\":\"59520\",\"start\":120,\"end\":200}"
+        "]"
+        "}";
+    {
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"cite please\"}],"
+                 "\"max_tokens\":32,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\","
+                 "\"mongrel_kv_pos_offset\":32,"
+                 "\"mongrel_kv_attn_sculpt\":%s}",
+                 p10b_sculpt_json);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, body, &r) == 0 &&
+              r.status == 200, "E4 p10b non-stream -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        CHECK(r.body && strstr(r.body, "[mem:59520] POST!") != NULL,
+              "E4 live cite-lock switched decode output to '[mem:59520] POST!' (body=%s)",
+              r.body ? r.body : "");
+        CHECK(r.body &&
+              strstr(r.body, "\"mkkv_attn_sculpt\":true") != NULL &&
+              strstr(r.body, "\"mkkv_decode_pos_shift\":1024") != NULL &&
+              strstr(r.body, "\"mkkv_cite_lock_triggered\":true") != NULL &&
+              strstr(r.body, "\"mkkv_cited_chunk_id\":\"59520\"") != NULL,
+              "E4 tripi_stats reports full p10b telemetry");
+        CHECK(atomic_load(&g4->set_sculpt_calls) == 1 && atomic_load(&g4->update_bias_calls) == 1,
+              "E4 exact 1 set_sculpt + 1 live update_doc_bias");
+        /* Verify pos_offset=32 shifted pre-cite and post-cite bias vectors bit-exact */
+        CHECK(g4->last_set_rope_shift == 1024 && g4->last_set_bias_len == 232,
+              "E4 pre-cite shift=1024 len=32+200 (got shift=%d len=%d)",
+              g4->last_set_rope_shift, g4->last_set_bias_len);
+        CHECK(g4->last_set_bias[0] == 0.0f && g4->last_set_bias[31] == 0.0f &&
+              g4->last_set_bias[32 + 10] == 0.0f &&
+              fabsf(g4->last_set_bias[32 + 120] - 1.7f) < 1e-5f &&
+              fabsf(g4->last_set_bias[32 + 135] - 0.5f) < 1e-5f &&
+              fabsf(g4->last_set_bias[32 + 199] - 0.5f) < 1e-5f,
+              "E4 pre-cite bias math exact at pos_offset=32");
+        CHECK(g4->last_upd_bias_len == 232 &&
+              g4->last_upd_bias[31] == 0.0f &&
+              fabsf(g4->last_upd_bias[32 + 10] - (-1.0f)) < 1e-5f &&
+              fabsf(g4->last_upd_bias[32 + 59] - (-1.0f)) < 1e-5f &&
+              fabsf(g4->last_upd_bias[32 + 120] - 1.5f) < 1e-5f &&
+              fabsf(g4->last_upd_bias[32 + 135] - 0.0f) < 1e-5f &&
+              fabsf(g4->last_upd_bias[32 + 199] - 0.0f) < 1e-5f,
+              "E4 post-cite bias math exact at pos_offset=32");
+        /* Post-completion cleanup: zero stale sculpt state on runner */
+        CHECK(g4->rope_shift == 0 && g4->doc_bias_len == 0 && atomic_load(&g4->clear_sculpt_calls) >= 1,
+              "E4 sculpt state cleared immediately after request");
+        http_resp_free(&r);
+    }
+
+    /* Streaming SSE with p10b + non-chat /v1/completions with p10b */
+    {
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"stream cite\"}],"
+                 "\"max_tokens\":32,\"stream\":true,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\","
+                 "\"mongrel_kv_attn_sculpt\":%s}",
+                 p10b_sculpt_json);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, body, &r) == 0 &&
+              r.status == 200, "E4 p10b SSE stream -> 200");
+        CHECK(r.body &&
+              strstr(r.body, "\"mkkv_attn_sculpt\":true") != NULL &&
+              strstr(r.body, "\"mkkv_decode_pos_shift\":1024") != NULL &&
+              strstr(r.body, "\"mkkv_cite_lock_triggered\":true") != NULL &&
+              strstr(r.body, "\"mkkv_cited_chunk_id\":\"59520\"") != NULL &&
+              strstr(r.body, "data: [DONE]") != NULL,
+              "E4 SSE stream emits full p10b tripi_stats");
+        http_resp_free(&r);
+
+        snprintf(body, sizeof(body),
+                 "{\"model\":\"g4-p10b\",\"prompt\":\"raw completion cite\","
+                 "\"max_tokens\":32,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\","
+                 "\"mongrel_kv_attn_sculpt\":%s}",
+                 p10b_sculpt_json);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/completions", NULL, body, &r) == 0 &&
+              r.status == 200, "E4 p10b /v1/completions -> 200");
+        CHECK(r.body &&
+              strstr(r.body, "[mem:59520] POST!") != NULL &&
+              strstr(r.body, "\"mkkv_attn_sculpt\":true") != NULL &&
+              strstr(r.body, "\"mkkv_decode_pos_shift\":1024") != NULL &&
+              strstr(r.body, "\"mkkv_cite_lock_triggered\":true") != NULL &&
+              strstr(r.body, "\"mkkv_cited_chunk_id\":\"59520\"") != NULL,
+              "E4 /v1/completions emits post-cite text and p10b tripi_stats");
+        http_resp_free(&r);
+    }
+
+    /* Zero cross-request bleed: immediate follow-up non-sculpted request sees zero sculpt */
+    {
+        int prev_set = atomic_load(&g4->set_sculpt_calls);
+        int prev_upd = atomic_load(&g4->update_bias_calls);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                               null_variants[0], &r) == 0 && r.status == 200,
+              "E4 follow-up plain MKKV -> 200");
+        CHECK(r.body && strstr(r.body, "[mem:59520] PRE") != NULL &&
+              strstr(r.body, "mkkv_attn_sculpt") == NULL,
+              "E4 follow-up plain MKKV has zero bleed from prior sculpted request");
+        CHECK(atomic_load(&g4->set_sculpt_calls) == prev_set &&
+              atomic_load(&g4->update_bias_calls) == prev_upd,
+              "E4 follow-up plain MKKV makes zero sculpt calls");
+        http_resp_free(&r);
+    }
+
+    /* E5. Zero-value cite-lock guard (cite_lock_head_ramp=0, cite_lock_noncite_damp=0) */
+    {
+        int prev_upd = atomic_load(&g4->update_bias_calls);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                               "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"zero cl\"}],"
+                               "\"max_tokens\":32,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\","
+                               "\"mongrel_kv_attn_sculpt\":{"
+                                 "\"rank0_id\":\"59520\",\"rank0_attn_bias\":0.5,"
+                                 "\"cite_lock_head_ramp\":0.0,\"cite_lock_noncite_damp\":0.0,"
+                                 "\"chunk_spans\":[{\"id\":\"59520\",\"start\":120,\"end\":200}]"
+                               "}}",
+                               &r) == 0 && r.status == 200, "E5 zero cite-lock -> 200");
+        CHECK(r.body && strstr(r.body, "[mem:59520] PRE") != NULL &&
+              strstr(r.body, "\"mkkv_cite_lock_triggered\":false") != NULL &&
+              strstr(r.body, "mkkv_cited_chunk_id") == NULL,
+              "E5 zero-value cite-lock stays disabled and leaves pre-cite bias untouched");
+        CHECK(atomic_load(&g4->update_bias_calls) == prev_upd,
+              "E5 zero-value cite-lock makes zero update_doc_bias calls");
+        http_resp_free(&r);
+    }
+
+    /* E6. Speculative L2 literal-hint PLD mid-verify-batch cite-lock exact greedy parity!
+     *     literal_hints proposes "[mem:59520] PRE" so verify_batch evaluates ']' AND ' ' + 'P'
+     *     in ONE batch under pre-cite bias. gen_cite_lock_probe_verify_cut MUST cut at ']',
+     *     trigger live cite-lock, and re-decode the suffix under post-cite bias -> "[mem:59520] POST!" */
+    {
+        int prev_ver = atomic_load(&g4->verify_calls);
+        int prev_upd = atomic_load(&g4->update_bias_calls);
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"spec cite\"}],"
+                 "\"max_tokens\":32,\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\","
+                 "\"literal_hints\":[\"[mem:59520] PRE\"],"
+                 "\"mongrel_kv_attn_sculpt\":%s}",
+                 p10b_sculpt_json);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, body, &r) == 0 &&
+              r.status == 200, "E6 speculative PLD + p10b -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        CHECK(atomic_load(&g4->verify_calls) > prev_ver,
+              "E6 actually exercised tripi_gemma4_verify_batch speculative path (delta=%d)",
+              atomic_load(&g4->verify_calls) - prev_ver);
+        CHECK(atomic_load(&g4->update_bias_calls) == prev_upd + 1,
+              "E6 fired live cite-lock update exactly once during speculative decode");
+        CHECK(r.body && strstr(r.body, "[mem:59520] POST!") != NULL &&
+              strstr(r.body, "[mem:59520] PRE") == NULL &&
+              strstr(r.body, "\"mkkv_cite_lock_triggered\":true") != NULL &&
+              strstr(r.body, "\"mkkv_cited_chunk_id\":\"59520\"") != NULL,
+              "E6 speculative mid-verify cite-lock cut achieved 100%% exact greedy parity with plain M=1 (body=%s)",
+              r.body ? r.body : "");
+        http_resp_free(&r);
+    }
+
+    CHECK(tripi_server_app_shutdown(app) == 0, "Suite E graceful shutdown");
+    CHECK(atomic_load(&fc.load_calls) == 1 && atomic_load(&fc.destroy_calls) == 1,
+          "Suite E balanced load/destroy");
+    free(blob_b64);
+    free(blob);
+    printf("  [PASS] Suite E p10b MongrelKV attention sculpting, live cite-lock, HTTP 400/404 matrix & speculative parity\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -2148,6 +2835,7 @@ int main(int argc, char **argv) {
     run_tls_e2e_suite(workdir, gguf_path);
     run_phase1_security_e2e_suite(gguf_path);
     run_phase3a_multimodel_device_lease_e2e_suite(gguf_path);
+    run_p10b_mkkv_attn_sculpt_e2e_suite(gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

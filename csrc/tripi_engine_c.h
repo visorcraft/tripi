@@ -272,6 +272,8 @@ struct TriPiV4GptOss;
 struct TriPiV4Eagle3;
 void                   tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out);
 bool                   tripi_engine_has_kv_min_pos(const TriPiEngine *eng);
+bool                   tripi_engine_has_mkkv_attn_sculpt(const TriPiEngine *eng);
+int32_t                tripi_engine_gemma4_tmax_rope(const TriPiEngine *eng);
 /* Explicit owned TLS context operations (S2): tripi_engine_info() is pure read-only with no
  * thread-binding side effects. Use tripi_engine_bind_context() to explicitly bind eng's CIX
  * drafter contexts on the calling thread (no-op for handle-based libtripi_v4 backends),

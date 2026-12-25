@@ -733,11 +733,112 @@ static void test_g4_kv_min_pos_contract(void) {
     printf("ok (4) Gemma-4 per-layer kv_min_pos & tree-mask contract\n");
 }
 
+static void test_g4_attn_sculpt_posb_contract(void) {
+    CHECK(TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF == 48, "posb rope_shift offset");
+    CHECK(TRIPI_NPU_G4_POSB_BIAS_LEN_OFF == 49, "posb bias_len offset");
+    CHECK(TRIPI_NPU_G4_POSB_BIAS_DATA_OFF == 64, "posb bias_data offset");
+
+    TriPiNpuGemma4 npu;
+    memset(&npu, 0, sizeof(npu));
+    npu.info.global_kv_ring = 256;
+
+    /* Legacy 64-word posb buffer MUST fail closed on attn_sculpt */
+    NpuBuf b_legacy;
+    memset(&b_legacy, 0, sizeof(b_legacy));
+    int32_t legacy_words[TRIPI_NPU_G4_POSB_WORDS];
+    memset(legacy_words, 0, sizeof(legacy_words));
+    b_legacy.va = (uint8_t *)legacy_words;
+    b_legacy.nbytes = sizeof(legacy_words);
+    npu.dev.bufs = &b_legacy;
+    npu.dev.n_bufs = 1;
+    npu.hdr.bid_posb = 0;
+    CHECK(tripi_npu_g4_has_kv_min_pos(&npu) == 1, "legacy 64-word still supports kv_min_pos");
+    CHECK(tripi_npu_g4_has_attn_sculpt(&npu) == 0, "legacy 64-word posb rejects attn_sculpt");
+    float one = 0.5f;
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 16, &one, 1) == -1, "set_attn_sculpt rejected on legacy posb");
+
+    /* Expanded posb buffer (64 + global_kv_ring) * 4 bytes enables attn_sculpt */
+    NpuBuf b_exp;
+    memset(&b_exp, 0, sizeof(b_exp));
+    int32_t exp_words[TRIPI_NPU_G4_POSB_BIAS_DATA_OFF + 256];
+    memset(exp_words, 0, sizeof(exp_words));
+    b_exp.va = (uint8_t *)exp_words;
+    b_exp.nbytes = sizeof(exp_words);
+    npu.dev.bufs = &b_exp;
+    CHECK(tripi_npu_g4_has_attn_sculpt(&npu) == 1, "expanded posb supports attn_sculpt");
+
+    /* Validation rejections: negative/OOB rope_shift, negative/OOB bias_len, NULL ptr, NaN/Inf/extreme */
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, -1, NULL, 0) == -1, "negative rope_shift rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 256, NULL, 0) == -1, "rope_shift >= ring rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, NULL, -1) == -1, "negative bias_len rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, NULL, 257) == -1, "bias_len > ring rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, NULL, 4) == -1, "NULL doc_bias with len>0 rejected");
+    float bad_nan[2] = { 0.5f, NAN };
+    float bad_inf[2] = { 0.5f, INFINITY };
+    float bad_big[2] = { 0.5f, 129.0f };
+    float ok_max[2]  = { -128.0f, 128.0f };
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, bad_nan, 2) == -1, "NaN doc_bias rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, bad_inf, 2) == -1, "Inf doc_bias rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, bad_big, 2) == -1, "|v|>128 doc_bias rejected");
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 0, ok_max, 2) == 0, "|v|==128 combined bias accepted");
+
+    /* Hook minimal FULL_35L graph and verify live posb DMA sync + high-water zeroing */
+    TriPiG4GraphDesc gd;
+    memset(&gd, 0, sizeof(gd));
+    gd.kind = TRIPI_G4_GRAPH_FULL_35L;
+    gd.real_m = 1;
+    gd.n_jobs = 0;
+    gd.n_patches = 0;
+    npu.graphs = &gd;
+    npu.n_graphs = 1;
+    npu.hdr.n_graphs = 1;
+    npu.hdr.bid_h_out = -1;
+    npu.info.is_split = true;
+    npu.dev.quarantined = false;
+    MockAipu m;
+    mock_aipu_init(&m);
+    npu.dev.io = make_mock_ops(&m);
+
+    float pre_bias[8] = { 0.0f, 0.0f, 1.7f, 1.3f, 0.9f, 0.5f, 0.5f, 0.5f };
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 64, pre_bias, 8) == 0, "set pre-cite sculpt ok");
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 20, 21, 20, NULL, 0, NULL) == 0,
+          "run_graph pre-cite ok");
+    CHECK(exp_words[TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF] == 64, "rope_shift synced to posb[48]");
+    CHECK(exp_words[TRIPI_NPU_G4_POSB_BIAS_LEN_OFF] == 8, "bias_len synced to posb[49]");
+    const float *pb_f = (const float *)(exp_words + TRIPI_NPU_G4_POSB_BIAS_DATA_OFF);
+    for (int i = 0; i < 8; i++) {
+        CHECK(pb_f[i] == pre_bias[i], "pre_bias[i] synced bit-exact");
+    }
+
+    /* Live cite-lock update to shorter vector zeros stale tail [5..7] while preserving rope_shift */
+    float post_bias[5] = { 1.5f, 0.75f, -1.0f, -1.0f, -1.0f };
+    CHECK(tripi_npu_g4_set_attn_sculpt(&npu, 64, post_bias, 5) == 0, "set post-cite sculpt ok");
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 21, 22, 21, NULL, 0, NULL) == 0,
+          "run_graph post-cite ok");
+    CHECK(exp_words[TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF] == 64, "rope_shift preserved");
+    CHECK(exp_words[TRIPI_NPU_G4_POSB_BIAS_LEN_OFF] == 5, "post bias_len synced");
+    for (int i = 0; i < 5; i++) CHECK(pb_f[i] == post_bias[i], "post_bias[i] synced");
+    for (int i = 5; i < 8; i++) CHECK(pb_f[i] == 0.0f, "stale tail[i] zeroed");
+
+    /* Clear sculpt state and verify full zeroing on next run_graph */
+    tripi_npu_g4_clear_attn_sculpt(&npu);
+    CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 0, 1, 0, NULL, 0, NULL) == 0,
+          "run_graph after clear ok");
+    CHECK(exp_words[TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF] == 0, "rope_shift cleared");
+    CHECK(exp_words[TRIPI_NPU_G4_POSB_BIAS_LEN_OFF] == 0, "bias_len cleared");
+    for (int i = 0; i < 8; i++) CHECK(pb_f[i] == 0.0f, "bias[i] cleared after clear_attn_sculpt");
+
+    free(npu.doc_bias);
+    npu.doc_bias = NULL;
+    printf("ok (5) Gemma-4 p10b attn_sculpt posb expansion, validation & DMA sync contract\n");
+}
+
 int main(void) {
     test_core_alloc_reloc_and_slot_map();
     test_wait_fallback_timeout_and_quarantine();
     test_w3b_dag_pipelining();
     test_g4_kv_min_pos_contract();
-    printf("ALL PASS (4 groups)\n");
+    test_g4_attn_sculpt_posb_contract();
+    printf("ALL PASS (5 groups)\n");
     return 0;
 }

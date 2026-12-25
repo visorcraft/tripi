@@ -11,6 +11,7 @@
 
 #include "tripi_engine_c.h"
 #include "tripi_hash.h"
+#include "tripi_mkkv.h"
 #include "tripi_req_opts.h"
 
 #ifdef __cplusplus
@@ -130,6 +131,8 @@ typedef struct {
     /* Appended last: expected loaded-adapter fingerprint enforced on restore
      * (all-zero when no adapter is loaded). */
     uint8_t              hybrid_expected_adapter_fp[32];
+    /* p10b append-only MongrelKV attention-sculpting & live cite-lock config (NULL = off). */
+    const TriPiMkkvAttnSculpt *mkkv_attn_sculpt;
 } TriPiSchedSubmit;
 
 typedef struct {
@@ -240,6 +243,10 @@ bool            tripi_sched_req_was_mkkv_injected(const TriPiSchedReq *req);
 int             tripi_sched_req_mkkv_tokens(const TriPiSchedReq *req);
 double          tripi_sched_req_mkkv_dequant_ms(const TriPiSchedReq *req);
 double          tripi_sched_req_mkkv_inject_ms(const TriPiSchedReq *req);
+bool            tripi_sched_req_mkkv_attn_sculpt_active(const TriPiSchedReq *req);
+int32_t         tripi_sched_req_mkkv_decode_pos_shift(const TriPiSchedReq *req);
+bool            tripi_sched_req_mkkv_cite_lock_triggered(const TriPiSchedReq *req);
+const char     *tripi_sched_req_mkkv_cited_chunk_id(const TriPiSchedReq *req);
 
 /* Pop the next complete UTF-8 token fragment from the non-blocking SSE queue.
  * Returns:

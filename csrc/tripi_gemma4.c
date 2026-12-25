@@ -182,6 +182,8 @@ struct TriPiGemma4Runner {
     int32_t          n_rebases;
     int32_t          kv_min_pos[G4_MAX_KV_LAYERS];
     bool             mkkv_active;
+    int32_t          mkkv_rope_shift;
+    int32_t          mkkv_doc_bias_len;
     bool             quarantined;
     int32_t          last_error;
 
@@ -1491,14 +1493,21 @@ static int32_t g4_rebase_bounded_kv(TriPiGemma4Runner *r, int32_t pos) {
     return W_glo;
 }
 
-static void g4_maybe_rebase(TriPiGemma4Runner *r, int max_upcoming_chunk, int max_spec_w, int lookahead) {
-    if (r->info.global_kv_window <= 0) return;
+static int g4_maybe_rebase(TriPiGemma4Runner *r, int max_upcoming_chunk, int max_spec_w, int lookahead) {
+    if (r->info.global_kv_window <= 0) return 0;
     int32_t lim = r->rebase_limit;
     if (lim <= r->info.global_kv_window + 64) lim = r->info.global_kv_window + 64;
     if (lim > r->info.tmax_rope - 64) lim = r->info.tmax_rope - 64;
-    if (r->phys_pos + max_upcoming_chunk + max_spec_w + lookahead >= lim) {
+    int64_t eff_end = (int64_t)r->phys_pos + (int64_t)r->mkkv_rope_shift +
+                      (int64_t)max_upcoming_chunk + (int64_t)max_spec_w + (int64_t)lookahead;
+    if (eff_end >= (int64_t)lim) {
+        if (r->mkkv_rope_shift > 0 || r->mkkv_doc_bias_len > 0) {
+            /* Sculpted MKKV must never rebase mid-request (bounded at preflight). */
+            return -1;
+        }
         r->phys_pos = g4_rebase_bounded_kv(r, r->phys_pos);
     }
+    return 0;
 }
 
 static double g4_est_kv_chunk_ms(int m, int pos) {
@@ -1646,7 +1655,7 @@ static void g4_gather_aux_rows(TriPiGemma4Runner *r, int n_rows, float *dst) {
 static int g4_run_chunk(TriPiGemma4Runner *r, const int32_t *ids, const float *embeds_opt,
                         int n_real, int m_geom, bool kv_only, bool capture_aux, float *out_aux) {
     if (n_real <= 0 || n_real > m_geom || m_geom > 48) return -1;
-    g4_maybe_rebase(r, m_geom, 12, 32);
+    if (g4_maybe_rebase(r, m_geom, 12, 32) != 0) return -1;
 
     int32_t pad_ids[48];
     for (int i = 0; i < n_real; i++) pad_ids[i] = ids[i];
@@ -1921,6 +1930,58 @@ static void g4_sync_kv_min_pos(TriPiGemma4Runner *r) {
     }
 }
 
+static void g4_clean_posb_range(TriPiGemma4Runner *r, int32_t bias_words) {
+    if (!r || !r->fn_clean || !r->npu_info.va_posb) return;
+    size_t words = (size_t)TRIPI_NPU_G4_POSB_BIAS_DATA_OFF;
+    if (bias_words > 0) words += (size_t)bias_words;
+    r->fn_clean(r->npu_info.va_posb, words * sizeof(int32_t));
+}
+
+void tripi_gemma4_clear_attn_sculpt(TriPiGemma4Runner *r) {
+    if (!r) return;
+    int32_t prev_len = r->mkkv_doc_bias_len;
+    r->mkkv_rope_shift   = 0;
+    r->mkkv_doc_bias_len = 0;
+    if (r->npu) {
+        tripi_npu_g4_clear_attn_sculpt(r->npu);
+        if (tripi_npu_g4_has_attn_sculpt(r->npu)) {
+            g4_clean_posb_range(r, prev_len);
+        }
+    }
+}
+
+int tripi_gemma4_set_attn_sculpt(TriPiGemma4Runner *r, int32_t rope_shift,
+                                 const float *doc_bias, int32_t doc_bias_len) {
+    if (!r || rope_shift < 0 || doc_bias_len < 0) return -1;
+    if (tripi_gemma4_is_quarantined(r)) return -2;
+    if (doc_bias_len > 0 && !doc_bias) return -1;
+    if (rope_shift == 0 && doc_bias_len == 0) {
+        tripi_gemma4_clear_attn_sculpt(r);
+        return 0;
+    }
+    if (!tripi_gemma4_has_attn_sculpt(r)) return -1;
+    if (rope_shift >= r->info.global_kv_ring || doc_bias_len > r->info.global_kv_ring) return -1;
+    if (r->info.tmax_rope > 64 &&
+        (int64_t)r->phys_pos + (int64_t)rope_shift + 17LL > (int64_t)(r->info.tmax_rope - 64)) {
+        return -1;
+    }
+    int32_t prev_len = r->mkkv_doc_bias_len;
+    if (tripi_npu_g4_set_attn_sculpt(r->npu, rope_shift, doc_bias, doc_bias_len) != 0) {
+        return -1;
+    }
+    r->mkkv_rope_shift   = rope_shift;
+    r->mkkv_doc_bias_len = doc_bias_len;
+    int32_t clean_words = (doc_bias_len > prev_len) ? doc_bias_len : prev_len;
+    g4_clean_posb_range(r, clean_words);
+    return 0;
+}
+
+int tripi_gemma4_update_doc_bias(TriPiGemma4Runner *r,
+                                 const float *doc_bias, int32_t doc_bias_len) {
+    if (!r) return -1;
+    return tripi_gemma4_set_attn_sculpt(r, r->mkkv_rope_shift, doc_bias, doc_bias_len);
+}
+
 void tripi_gemma4_reset(TriPiGemma4Runner *r) {
     if (!r) return;
     r->phys_pos    = 0;
@@ -1930,6 +1991,7 @@ void tripi_gemma4_reset(TriPiGemma4Runner *r) {
     memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
     r->mkkv_active = false;
     g4_sync_kv_min_pos(r);
+    tripi_gemma4_clear_attn_sculpt(r);
 }
 
 static size_t g4_layer_kv_bytes(const TriPiGemma4Runner *r, int l);
@@ -2510,6 +2572,10 @@ bool tripi_gemma4_has_kv_min_pos(const TriPiGemma4Runner *r) {
     return (r && r->npu && tripi_npu_g4_has_kv_min_pos(r->npu) != 0);
 }
 
+bool tripi_gemma4_has_attn_sculpt(const TriPiGemma4Runner *r) {
+    return (r && r->npu && tripi_npu_g4_has_attn_sculpt(r->npu) != 0);
+}
+
 int tripi_gemma4_prefill_topk(TriPiGemma4Runner *r, const float *embeds_opt,
                               const int32_t *ids, int n, TriPiG4Topk *topk) {
     int vrc = g4_validate_topk_req(r, topk);
@@ -2760,6 +2826,7 @@ int tripi_gemma4_slot_load_live(TriPiGemma4Runner *r, int slot_id) {
     memcpy(r->kv_min_pos, sl->kv_min_pos, sizeof(r->kv_min_pos));
     r->mkkv_active = sl->mkkv_active;
     g4_sync_kv_min_pos(r);
+    tripi_gemma4_clear_attn_sculpt(r);
     if (sl->kv_blob && sl->kv_blob_bytes > 0) {
         size_t off = 0;
         for (int l = 0; l < r->own_lim; l++) {
@@ -2794,6 +2861,7 @@ int tripi_gemma4_slot_reset(TriPiGemma4Runner *r, int slot_id) {
         memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
         r->mkkv_active = false;
         g4_sync_kv_min_pos(r);
+        tripi_gemma4_clear_attn_sculpt(r);
     }
     return 0;
 }
@@ -2936,6 +3004,7 @@ int tripi_gemma4_batch_forward(
 
     const int H = r->H;
     int off = 0;
+    tripi_gemma4_clear_attn_sculpt(r);
     for (int b = 0; b < B; b++) {
         int sid = slot_ids[b];
         int n   = lens[b];

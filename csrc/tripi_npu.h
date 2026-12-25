@@ -26,8 +26,11 @@ extern "C" {
 #define TRIPI_NPU_G4_MAGIC        "TNPU0003"
 #define TRIPI_NPU_G4_V4_MAGIC     "TNPU0004"
 #define TRIPI_NPU_G4_MAX_KV_LAYERS 32
-#define TRIPI_NPU_G4_POSB_MIN_POS_OFF 16
-#define TRIPI_NPU_G4_POSB_WORDS       64 /* [0]=pos, [1]=tree, [2..15]=tree mask, [16..47]=kv_min_pos[32] */
+#define TRIPI_NPU_G4_POSB_MIN_POS_OFF    16
+#define TRIPI_NPU_G4_POSB_ROPE_SHIFT_OFF 48
+#define TRIPI_NPU_G4_POSB_BIAS_LEN_OFF   49
+#define TRIPI_NPU_G4_POSB_WORDS          64 /* [0]=pos, [1]=tree, [2..15]=tree mask, [16..47]=kv_min_pos[32], [48]=rope_shift, [49]=doc_bias_len */
+#define TRIPI_NPU_G4_POSB_BIAS_DATA_OFF  64 /* [64..64+global_kv_ring-1]=float doc_bias[] on p10b-capable bundles */
 #define TRIPI_NPU_MAX_SLOTS       2
 #define TRIPI_NPU_MAX_LADDER      16
 #define TRIPI_NPU_MAX_GEOMS       16
@@ -632,6 +635,10 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                            double *out_exec_s);
 int  tripi_npu_g4_has_kv_min_pos(const TriPiNpuGemma4 *npu);
 void tripi_npu_g4_set_kv_min_pos(TriPiNpuGemma4 *npu, const int32_t *kv_min_pos, int n_layers);
+int  tripi_npu_g4_has_attn_sculpt(const TriPiNpuGemma4 *npu);
+int  tripi_npu_g4_set_attn_sculpt(TriPiNpuGemma4 *npu, int32_t rope_shift,
+                                  const float *doc_bias, int32_t doc_bias_len);
+void tripi_npu_g4_clear_attn_sculpt(TriPiNpuGemma4 *npu);
 
 /* Exact rebase update for a KV owner's lower visibility bound: global permanent sinks [0..s_glo)
  * do not shift during rebase, so invalid sink rows must never be shifted down to become attendable. */

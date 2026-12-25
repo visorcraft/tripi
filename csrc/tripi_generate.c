@@ -6,6 +6,7 @@
 #include "tripi_engine_priv.h"
 #include "tripi_grammar.h"
 #include "tripi_head_select.h"
+#include "tripi_mkkv.h"
 #include "tripi_req_opts.h"
 #include "tripi_sampler_ext.h"
 #include "tripi_spec_econ.h"
@@ -59,7 +60,105 @@ extern __typeof__(tripi_tok_bos_id)                      tripi_tok_bos_id       
 extern __typeof__(tripi_tok_pad_id)                      tripi_tok_pad_id                      __attribute__((weak));
 extern __typeof__(tripi_tok_mask_id)                     tripi_tok_mask_id                     __attribute__((weak));
 extern __typeof__(tripi_tok_mode)                        tripi_tok_mode                        __attribute__((weak));
+
+extern __typeof__(tripi_mkkv_attn_sculpt_has_cite_lock)  tripi_mkkv_attn_sculpt_has_cite_lock  __attribute__((weak));
+extern __typeof__(tripi_mkkv_cite_lock_init)             tripi_mkkv_cite_lock_init             __attribute__((weak));
+extern __typeof__(tripi_mkkv_cite_lock_feed)             tripi_mkkv_cite_lock_feed             __attribute__((weak));
+extern __typeof__(tripi_mkkv_sculpt_build_postcite_bias) tripi_mkkv_sculpt_build_postcite_bias __attribute__((weak));
+extern __typeof__(tripi_gemma4_update_doc_bias)          tripi_gemma4_update_doc_bias          __attribute__((weak));
+extern __typeof__(tripi_engine_gemma4_tmax_rope)         tripi_engine_gemma4_tmax_rope         __attribute__((weak));
 #endif
+
+/* Live post-citation cite-lock controller (p10b). Zero allocations on idle/non-citing paths. */
+typedef struct {
+    bool                       active;
+    const TriPiMkkvAttnSculpt *cfg;
+    uint32_t                   doc_tokens;
+    int32_t                    pos_offset;
+    TriPiStreamDecoder         sdec;
+    TriPiMkkvCiteLockState     state;
+    bool                      *out_triggered;
+    char                      *out_cited_id;
+} GenCiteLockCtx;
+
+static void gen_cite_lock_init(GenCiteLockCtx *cl, const TriPiEngine *eng,
+                               bool g4_kv_active, const TriPiGenEmitHandoff *handoff_opt) {
+    memset(cl, 0, sizeof(*cl));
+    if (handoff_opt) {
+        if (handoff_opt->out_cite_lock_triggered) *handoff_opt->out_cite_lock_triggered = false;
+        if (handoff_opt->out_cited_chunk_id)      handoff_opt->out_cited_chunk_id[0] = '\0';
+        cl->out_triggered = handoff_opt->out_cite_lock_triggered;
+        cl->out_cited_id  = handoff_opt->out_cited_chunk_id;
+    }
+    if (!g4_kv_active || !eng || !eng->gemma4_runner || !eng->tok || !handoff_opt ||
+        !handoff_opt->mkkv_attn_sculpt || !handoff_opt->mkkv_attn_sculpt->enabled ||
+        handoff_opt->mkkv_doc_tokens <= 0 || handoff_opt->mkkv_pos_offset < 0) {
+        return;
+    }
+    if (!tripi_mkkv_attn_sculpt_has_cite_lock || !tripi_mkkv_cite_lock_init ||
+        !tripi_mkkv_cite_lock_feed || !tripi_mkkv_sculpt_build_postcite_bias ||
+        !tripi_gemma4_update_doc_bias) {
+        return;
+    }
+    if (!tripi_mkkv_attn_sculpt_has_cite_lock(handoff_opt->mkkv_attn_sculpt)) {
+        return;
+    }
+    cl->active     = true;
+    cl->cfg        = handoff_opt->mkkv_attn_sculpt;
+    cl->doc_tokens = (uint32_t)handoff_opt->mkkv_doc_tokens;
+    cl->pos_offset = handoff_opt->mkkv_pos_offset;
+    tripi_sdec_init(&cl->sdec, eng->tok, true);
+    tripi_mkkv_cite_lock_init(&cl->state);
+}
+
+/* Probe whether any accepted draft toks[1..a_commit-1] closes [mem:ID].
+ * Returns the first triggering index j in [1, a_commit-1], or 0 if none triggers. */
+static int gen_cite_lock_probe_verify_cut(const GenCiteLockCtx *cl,
+                                          const int32_t *toks, int a_commit, int n_out_before) {
+    if (!cl || !cl->active || cl->state.done || !toks || a_commit <= 1) return 0;
+    TriPiStreamDecoder tmp_sdec = cl->sdec;
+    TriPiMkkvCiteLockState tmp_st = cl->state;
+    char piece[256];
+    for (int j = 1; j < a_commit; j++) {
+        size_t plen = tripi_sdec_push(&tmp_sdec, toks[j], piece, sizeof(piece));
+        if (tripi_mkkv_cite_lock_feed(&tmp_st, cl->cfg, n_out_before + j, piece, plen)) {
+            return j;
+        }
+        if (tmp_st.done) break;
+    }
+    return 0;
+}
+
+/* Feed one committed generated token into the live cite-lock DFA.
+ * On the exact locking transition, rebuilds post-citation doc_bias and updates the
+ * Gemma-4 runner immediately so the NEXT decode step attends under cite-lock.
+ * Returns 0 on success, -1 on allocation/backend update failure. */
+static int gen_cite_lock_on_token(GenCiteLockCtx *cl, TriPiEngine *eng,
+                                  int32_t tok, int total_gen_tokens) {
+    if (!cl || !cl->active || cl->state.done) return 0;
+    char piece[256];
+    size_t plen = tripi_sdec_push(&cl->sdec, tok, piece, sizeof(piece));
+    if (!tripi_mkkv_cite_lock_feed(&cl->state, cl->cfg, total_gen_tokens, piece, plen)) {
+        return 0;
+    }
+    if (cl->out_triggered) *cl->out_triggered = true;
+    if (cl->out_cited_id) {
+        snprintf(cl->out_cited_id, TRIPI_MKKV_CHUNK_ID_MAX_LEN + 1u, "%s", cl->state.locked_id);
+    }
+    size_t bias_cap = (size_t)cl->pos_offset + (size_t)cl->doc_tokens;
+    if (bias_cap == 0u) return 0;
+    float *bias = (float *)malloc(bias_cap * sizeof(float));
+    if (!bias) return -1;
+    int32_t bias_len = 0;
+    int rc = tripi_mkkv_sculpt_build_postcite_bias(cl->cfg, cl->state.locked_id,
+                                                   cl->doc_tokens, cl->pos_offset,
+                                                   bias, bias_cap, &bias_len);
+    if (rc == 0) {
+        rc = tripi_gemma4_update_doc_bias(eng->gemma4_runner, bias, bias_len);
+    }
+    free(bias);
+    return (rc == 0) ? 0 : -1;
+}
 
 /* ============================================================================
  * High-Level Generation (Plain, Qwen4 Native MTP / Hybrid PLD+MTP, MoE PLD, Eagle3)
@@ -1768,6 +1867,21 @@ static int generate_embeds_handoff_impl(
     }
     int rem_ctx = eng->info.tmax - start_pos;
     if (rem_ctx <= 0) return -2;
+    if (g4_from_kv && handoff_opt && handoff_opt->mkkv_attn_sculpt &&
+        handoff_opt->mkkv_attn_sculpt->enabled &&
+        handoff_opt->mkkv_attn_sculpt->decode_pos_shift > 0) {
+        int32_t shift = handoff_opt->mkkv_attn_sculpt->decode_pos_shift;
+        int32_t cap = eng->info.tmax;
+        if (eng->info.global_kv_ring > 0 && eng->info.global_kv_ring < cap) cap = eng->info.global_kv_ring;
+        if (eng->info.global_kv_window > 0 && eng->info.global_kv_window < cap) cap = eng->info.global_kv_window;
+        if (tripi_engine_gemma4_tmax_rope) {
+            int32_t tr = tripi_engine_gemma4_tmax_rope(eng);
+            if (tr > 64 && tr - 64 < cap) cap = tr - 64;
+        }
+        int64_t rem_shift = (int64_t)cap - (int64_t)start_pos - (int64_t)shift - 16;
+        if (rem_shift <= 0) return -2;
+        if (rem_shift < (int64_t)rem_ctx) rem_ctx = (int)rem_shift;
+    }
     if (gp.max_new > rem_ctx) gp.max_new = rem_ctx;
 
     /* E3: Single pre-candidate-discard head routing decision BEFORE inference or specialized dispatch */
@@ -2060,6 +2174,8 @@ static int generate_embeds_handoff_impl(
 
     bool g4_kv_active = (g4_from_kv && resume_pos > 0 && !prompt_embeds_opt &&
                          eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
+    GenCiteLockCtx cite_lock;
+    gen_cite_lock_init(&cite_lock, eng, g4_kv_active, handoff_opt);
     bool g4_resuming = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt && !prompt_embeds_opt &&
                         eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
     bool state_resuming = (g4_resuming || hybrid_resume);
@@ -2444,6 +2560,12 @@ static int generate_embeds_handoff_impl(
             snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
         }
     }
+    if (gen_rc == 0 && !ec.stop_err && gen_cite_lock_on_token(&cite_lock, eng, cur, n_out) != 0) {
+        gen_rc = TRIPI_OPS_ERR_BACKEND;
+        eng->last_error = gen_rc;
+        stopped = true;
+        snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+    }
     if (spf_prof) {
         tripi_spec_prefill_mark_token_emitted(spf_prof, n_out, tripi_spec_prefill_now_ms());
     }
@@ -2594,6 +2716,10 @@ static int generate_embeds_handoff_impl(
                 if (emit_token(&ec, eng->tok, cur)) {
                     snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");
                 }
+                if (!ec.stop_err && gen_cite_lock_on_token(&cite_lock, eng, cur, n_out) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                }
                 break;
             }
 
@@ -2636,6 +2762,12 @@ static int generate_embeds_handoff_impl(
                                                        (tripi_eng_now_sec() - t_pass0) * 1e3, &spec_econ, plain_kind);
                 if (spf_prof && n_before_plain < 2 && n_out >= 2) {
                     tripi_spec_prefill_mark_token_emitted(spf_prof, 2, tripi_spec_prefill_now_ms());
+                }
+                if (!ec.stop_err && n_out > n_before_plain &&
+                    gen_cite_lock_on_token(&cite_lock, eng, cur, n_out) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    break;
                 }
                 if (plain_stop) {
                     break;
@@ -2808,11 +2940,20 @@ static int generate_embeds_handoff_impl(
 
             int a_commit = a;
             bool hit_stop = false;
+            bool cite_lock_cut = false;
             for (int j = 1; j < a; j++) {
                 if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
                     a_commit = j + 1;
                     hit_stop = true;
                     break;
+                }
+            }
+            if (cite_lock.active && !cite_lock.state.done && a_commit > 1) {
+                int cut_j = gen_cite_lock_probe_verify_cut(&cite_lock, toks, a_commit, n_out);
+                if (cut_j > 0 && cut_j < a_commit) {
+                    a_commit = cut_j;
+                    hit_stop = false;
+                    cite_lock_cut = true;
                 }
             }
             if (spec_prof) {
@@ -2865,11 +3006,27 @@ static int generate_embeds_handoff_impl(
                 pass_ms += dt_cm;
                 if (spec_prof) p_commit_ms += dt_cm;
             }
+            for (int ci = 0; ci < n_acc_emitted && gen_rc == 0; ci++) {
+                if (gen_cite_lock_on_token(&cite_lock, eng, toks[1 + ci], n_before + 1 + ci) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                }
+            }
+            if (gen_rc != 0) {
+                pos += (eng->info.family == TRIPI_FAMILY_GEMMA4) ? g4_commit : state_committed;
+                break;
+            }
             if (!term && !hit_stop && n_out < gp.max_new) {
                 int32_t bonus = g_ids[state_committed - 1];
                 out[n_out++] = bonus;
                 if (emit_token(&ec, eng->tok, bonus)) term = true;
                 cur = bonus;
+                if (!ec.stop_err && gen_cite_lock_on_token(&cite_lock, eng, bonus, n_out) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    pos += (eng->info.family == TRIPI_FAMILY_GEMMA4) ? g4_commit : state_committed;
+                    break;
+                }
             } else {
                 cur = (n_acc_emitted > 0) ? toks[n_acc_emitted] : toks[0];
                 if (hit_stop) term = true;
@@ -2882,7 +3039,8 @@ static int generate_embeds_handoff_impl(
             int drafts_accepted = n_acc_emitted;
             record_spec_accept(&st, drafts_accepted, used_hint_pld ? 2 : 0, true);
             if (spec_gate) {
-                bool truncated = (max_vd < step_k) || hit_stop || term || (tokens_emitted < state_committed);
+                bool truncated = (max_vd < step_k) || hit_stop || term || cite_lock_cut ||
+                                 (tokens_emitted < state_committed);
                 if (spec_econ.adaptive_k) {
                     TriPiSpecPassKind pk = truncated ? TRIPI_SPEC_PASS_TRUNCATED
                                          : (sel_kind == TRIPI_SPEC_PASS_WARMUP ? TRIPI_SPEC_PASS_WARMUP
@@ -3011,6 +3169,11 @@ static int generate_embeds_handoff_impl(
                 st.passes++;
                 record_pass(&ec, plain_ms, 1.0);
                 bool term = emit_token(&ec, eng->tok, cur);
+                if (!ec.stop_err && gen_cite_lock_on_token(&cite_lock, eng, cur, n_out) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    break;
+                }
                 if (!term) {
                     tripi_spec_econ_note_plain(econ, plain_ms);
                 } else {
@@ -3048,11 +3211,20 @@ static int generate_embeds_handoff_impl(
             while (a < m_ver && toks[a] == g_ids[a - 1]) a++;
             int a_commit = a;
             bool hit_stop = false;
+            bool cite_lock_cut = false;
             for (int j = 1; j < a; j++) {
                 if (n_out + j >= gp.max_new || tripi_tok_is_eos(eng->tok, toks[j])) {
                     a_commit = j + 1;
                     hit_stop = true;
                     break;
+                }
+            }
+            if (cite_lock.active && !cite_lock.state.done && a_commit > 1) {
+                int cut_j = gen_cite_lock_probe_verify_cut(&cite_lock, toks, a_commit, n_out);
+                if (cut_j > 0 && cut_j < a_commit) {
+                    a_commit = cut_j;
+                    hit_stop = false;
+                    cite_lock_cut = true;
                 }
             }
             int n_before = n_out;
@@ -3064,11 +3236,27 @@ static int generate_embeds_handoff_impl(
             tripi_gemma4_commit_pos(eng->gemma4_runner, g4_commit);
             gen_g4_inval_cache(eng, TRIPI_G4_INVAL_ROLLBACK);
             ph_rollback_ms += (tripi_eng_now_sec() - t_c0) * 1e3;
+            for (int ci = 0; ci < n_acc_emitted && gen_rc == 0; ci++) {
+                if (gen_cite_lock_on_token(&cite_lock, eng, toks[1 + ci], n_before + 1 + ci) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                }
+            }
+            if (gen_rc != 0) {
+                pos += g4_commit;
+                break;
+            }
             if (!term && !hit_stop && n_out < gp.max_new) {
                 int32_t bonus = g_ids[a_commit - 1];
                 out[n_out++] = bonus;
                 if (emit_token(&ec, eng->tok, bonus)) term = true;
                 cur = bonus;
+                if (!ec.stop_err && gen_cite_lock_on_token(&cite_lock, eng, bonus, n_out) != 0) {
+                    gen_rc = -1;
+                    snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                    pos += g4_commit;
+                    break;
+                }
             } else {
                 cur = (n_acc_emitted > 0) ? toks[n_acc_emitted] : toks[0];
                 if (hit_stop) term = true;
@@ -3077,7 +3265,7 @@ static int generate_embeds_handoff_impl(
             record_spec_accept(&st, n_acc_emitted, 2, false);
             st.passes++;
             double pass_ms = (tripi_eng_now_sec() - t_pass0) * 1e3;
-            bool truncated = hit_stop || term || (tokens_emitted < a_commit);
+            bool truncated = hit_stop || term || cite_lock_cut || (tokens_emitted < a_commit);
             if (!truncated && tokens_emitted > 0) {
                 TriPiSpecEconVerdict verdict = tripi_spec_econ_note_pass(econ, pass_ms, tokens_emitted);
                 if (econ->zero_streak >= 2 || verdict == TRIPI_SPEC_ECON_LOSS) {
@@ -4416,6 +4604,12 @@ static int generate_embeds_handoff_impl(
                     snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
                     break;
                 }
+            }
+            if (!ec.stop_err && gen_cite_lock_on_token(&cite_lock, eng, cur, n_out) != 0) {
+                gen_rc = TRIPI_OPS_ERR_BACKEND;
+                eng->last_error = gen_rc;
+                snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
+                break;
             }
             if (term) {
                 snprintf(st.finish_reason, sizeof(st.finish_reason), ec.cancelled ? "cancelled" : "stop");

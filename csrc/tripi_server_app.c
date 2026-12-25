@@ -603,6 +603,222 @@ static double sse_src_mkkv_dequant_ms(void *h) {
 static double sse_src_mkkv_inject_ms(void *h) {
     return tripi_sched_req_mkkv_inject_ms((const TriPiSchedReq *)h);
 }
+static bool sse_src_mkkv_attn_sculpt_active(void *h) {
+    return tripi_sched_req_mkkv_attn_sculpt_active((const TriPiSchedReq *)h);
+}
+static int32_t sse_src_mkkv_decode_pos_shift(void *h) {
+    return tripi_sched_req_mkkv_decode_pos_shift((const TriPiSchedReq *)h);
+}
+static bool sse_src_mkkv_cite_lock_triggered(void *h) {
+    return tripi_sched_req_mkkv_cite_lock_triggered((const TriPiSchedReq *)h);
+}
+static const char *sse_src_mkkv_cited_chunk_id(void *h) {
+    return tripi_sched_req_mkkv_cited_chunk_id((const TriPiSchedReq *)h);
+}
+
+static int parse_mkkv_attn_sculpt_json(const TriPiJson *jobj, TriPiMkkvAttnSculpt *out,
+                                       char *err, size_t err_cap) {
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!out) return -1;
+    tripi_mkkv_attn_sculpt_default(out);
+    if (!jobj || jobj->type != TRIPI_JSON_OBJECT) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "mongrel_kv_attn_sculpt must be a JSON object");
+        return -1;
+    }
+
+    uint32_t seen = 0u;
+    for (size_t i = 0u; i < jobj->v.obj.len; i++) {
+        const char *k = jobj->v.obj.keys[i];
+        const TriPiJson *v = jobj->v.obj.vals[i];
+        if (!k || !v) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "malformed entry in mongrel_kv_attn_sculpt");
+            return -1;
+        }
+        uint32_t bit = 0u;
+        if (strcmp(k, "rank0_id") == 0) {
+            bit = 1u << 0;
+            if (seen & bit) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate field 'rank0_id' in mongrel_kv_attn_sculpt");
+                return -1;
+            }
+            if (v->type == TRIPI_JSON_NULL) {
+                out->has_rank0_id = false;
+                out->rank0_id[0] = '\0';
+            } else if (v->type == TRIPI_JSON_STRING && v->v.str.s && !tripi_json_str_has_nul(v) &&
+                       tripi_mkkv_chunk_id_valid(v->v.str.s, v->v.str.len)) {
+                memcpy(out->rank0_id, v->v.str.s, v->v.str.len);
+                out->rank0_id[v->v.str.len] = '\0';
+                out->has_rank0_id = true;
+            } else {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "rank0_id must be null or 1..32 ASCII digits");
+                return -1;
+            }
+        } else if (strcmp(k, "rank0_attn_bias") == 0 ||
+                   strcmp(k, "rank0_head_ramp") == 0 ||
+                   strcmp(k, "slot0_damp") == 0 ||
+                   strcmp(k, "other_damp") == 0 ||
+                   strcmp(k, "cite_lock_head_ramp") == 0 ||
+                   strcmp(k, "cite_lock_noncite_damp") == 0) {
+            if      (strcmp(k, "rank0_attn_bias") == 0)        bit = 1u << 1;
+            else if (strcmp(k, "rank0_head_ramp") == 0)        bit = 1u << 2;
+            else if (strcmp(k, "slot0_damp") == 0)             bit = 1u << 3;
+            else if (strcmp(k, "other_damp") == 0)             bit = 1u << 4;
+            else if (strcmp(k, "cite_lock_head_ramp") == 0)    bit = 1u << 5;
+            else                                               bit = 1u << 6;
+            if (seen & bit) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate field '%s' in mongrel_kv_attn_sculpt", k);
+                return -1;
+            }
+            double dv = 0.0;
+            if (!tripi_json_as_f64_finite(v, &dv) || !isfinite(dv) ||
+                fabs(dv) > (double)TRIPI_MKKV_MAX_ABS_BIAS) {
+                if (err && err_cap > 0u) {
+                    snprintf(err, err_cap, "%s must be a finite number with |v| <= %.1f",
+                             k, (double)TRIPI_MKKV_MAX_ABS_BIAS);
+                }
+                return -1;
+            }
+            float fv = (float)dv;
+            if      (bit == (1u << 1)) out->rank0_attn_bias        = fv;
+            else if (bit == (1u << 2)) out->rank0_head_ramp        = fv;
+            else if (bit == (1u << 3)) out->slot0_damp             = fv;
+            else if (bit == (1u << 4)) out->other_damp             = fv;
+            else if (bit == (1u << 5)) out->cite_lock_head_ramp    = fv;
+            else                       out->cite_lock_noncite_damp = fv;
+        } else if (strcmp(k, "head_ramp_tokens") == 0) {
+            bit = 1u << 7;
+            if (seen & bit) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate field 'head_ramp_tokens' in mongrel_kv_attn_sculpt");
+                return -1;
+            }
+            int64_t iv = 0;
+            if (!tripi_json_as_i64_exact(v, &iv) || iv < 1 || iv > TRIPI_MKKV_HEAD_RAMP_MAX_TOKENS) {
+                if (err && err_cap > 0u) {
+                    snprintf(err, err_cap, "head_ramp_tokens must be an exact integer in [1, %d]",
+                             TRIPI_MKKV_HEAD_RAMP_MAX_TOKENS);
+                }
+                return -1;
+            }
+            out->head_ramp_tokens = (int32_t)iv;
+        } else if (strcmp(k, "cite_lock_max_tokens") == 0) {
+            bit = 1u << 8;
+            if (seen & bit) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate field 'cite_lock_max_tokens' in mongrel_kv_attn_sculpt");
+                return -1;
+            }
+            int64_t iv = 0;
+            if (!tripi_json_as_i64_exact(v, &iv) || iv < 1 || iv > TRIPI_MKKV_CITE_LOCK_MAX_TOK_CAP) {
+                if (err && err_cap > 0u) {
+                    snprintf(err, err_cap, "cite_lock_max_tokens must be an exact integer in [1, %d]",
+                             TRIPI_MKKV_CITE_LOCK_MAX_TOK_CAP);
+                }
+                return -1;
+            }
+            out->cite_lock_max_tokens = (int32_t)iv;
+        } else if (strcmp(k, "decode_pos_shift") == 0) {
+            bit = 1u << 9;
+            if (seen & bit) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate field 'decode_pos_shift' in mongrel_kv_attn_sculpt");
+                return -1;
+            }
+            int64_t iv = 0;
+            if (!tripi_json_as_i64_exact(v, &iv) || iv < 0 || iv > INT32_MAX) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "decode_pos_shift must be a non-negative exact integer");
+                return -1;
+            }
+            out->decode_pos_shift = (int32_t)iv;
+        } else if (strcmp(k, "chunk_spans") == 0) {
+            bit = 1u << 10;
+            if (seen & bit) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate field 'chunk_spans' in mongrel_kv_attn_sculpt");
+                return -1;
+            }
+            if (v->type != TRIPI_JSON_ARRAY) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "chunk_spans must be a JSON array");
+                return -1;
+            }
+            if (v->v.arr.len > TRIPI_MKKV_MAX_CHUNK_SPANS) {
+                if (err && err_cap > 0u) {
+                    snprintf(err, err_cap, "chunk_spans exceeds maximum count %u",
+                             (unsigned)TRIPI_MKKV_MAX_CHUNK_SPANS);
+                }
+                return -1;
+            }
+            out->n_chunks = (uint32_t)v->v.arr.len;
+            for (size_t c = 0u; c < v->v.arr.len; c++) {
+                const TriPiJson *el = v->v.arr.items[c];
+                if (!el || el->type != TRIPI_JSON_OBJECT) {
+                    if (err && err_cap > 0u) snprintf(err, err_cap, "chunk_spans[%zu] must be a JSON object", c);
+                    return -1;
+                }
+                uint32_t eseen = 0u;
+                TriPiMkkvChunkSpan *sp = &out->chunks[c];
+                memset(sp, 0, sizeof(*sp));
+                for (size_t ej = 0u; ej < el->v.obj.len; ej++) {
+                    const char *ek = el->v.obj.keys[ej];
+                    const TriPiJson *ev = el->v.obj.vals[ej];
+                    if (!ek || !ev) {
+                        if (err && err_cap > 0u) snprintf(err, err_cap, "malformed entry in chunk_spans[%zu]", c);
+                        return -1;
+                    }
+                    if (strcmp(ek, "id") == 0) {
+                        if (eseen & 1u) {
+                            if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate 'id' in chunk_spans[%zu]", c);
+                            return -1;
+                        }
+                        if (ev->type != TRIPI_JSON_STRING || !ev->v.str.s ||
+                            tripi_json_str_has_nul(ev) ||
+                            !tripi_mkkv_chunk_id_valid(ev->v.str.s, ev->v.str.len)) {
+                            if (err && err_cap > 0u) snprintf(err, err_cap, "chunk_spans[%zu].id must be 1..32 ASCII digits", c);
+                            return -1;
+                        }
+                        memcpy(sp->id, ev->v.str.s, ev->v.str.len);
+                        sp->id[ev->v.str.len] = '\0';
+                        eseen |= 1u;
+                    } else if (strcmp(ek, "start") == 0) {
+                        if (eseen & 2u) {
+                            if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate 'start' in chunk_spans[%zu]", c);
+                            return -1;
+                        }
+                        int64_t siv = 0;
+                        if (!tripi_json_as_i64_exact(ev, &siv) || siv < 0 || siv > INT32_MAX) {
+                            if (err && err_cap > 0u) snprintf(err, err_cap, "chunk_spans[%zu].start must be a non-negative exact integer", c);
+                            return -1;
+                        }
+                        sp->start = (int32_t)siv;
+                        eseen |= 2u;
+                    } else if (strcmp(ek, "end") == 0) {
+                        if (eseen & 4u) {
+                            if (err && err_cap > 0u) snprintf(err, err_cap, "duplicate 'end' in chunk_spans[%zu]", c);
+                            return -1;
+                        }
+                        int64_t eiv = 0;
+                        if (!tripi_json_as_i64_exact(ev, &eiv) || eiv < 0 || eiv > INT32_MAX) {
+                            if (err && err_cap > 0u) snprintf(err, err_cap, "chunk_spans[%zu].end must be a non-negative exact integer", c);
+                            return -1;
+                        }
+                        sp->end = (int32_t)eiv;
+                        eseen |= 4u;
+                    } else {
+                        if (err && err_cap > 0u) snprintf(err, err_cap, "unknown field '%s' in chunk_spans[%zu]", ek, c);
+                        return -1;
+                    }
+                }
+                if (eseen != 7u) {
+                    if (err && err_cap > 0u) snprintf(err, err_cap, "chunk_spans[%zu] must contain id, start, and end", c);
+                    return -1;
+                }
+            }
+        } else {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "unknown field '%s' in mongrel_kv_attn_sculpt", k);
+            return -1;
+        }
+        seen |= bit;
+    }
+
+    out->enabled = true;
+    return 0;
+}
 
 static const TriPiJson *rf_extract_schema(const TriPiJson *jrf, int *out_mode) {
     if (out_mode) *out_mode = 0;
@@ -1035,6 +1251,19 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                                 sse_src_mkkv_tokens(sreq),
                                 sse_src_mkkv_dequant_ms(sreq),
                                 sse_src_mkkv_inject_ms(sreq));
+                            if (sse_src_mkkv_attn_sculpt_active(sreq)) {
+                                bool cl_trig = sse_src_mkkv_cite_lock_triggered(sreq);
+                                const char *cl_id = sse_src_mkkv_cited_chunk_id(sreq);
+                                tripi_jb_printf(&tx,
+                                    ",\"mkkv_attn_sculpt\":true,\"mkkv_decode_pos_shift\":%d"
+                                    ",\"mkkv_cite_lock_triggered\":%s",
+                                    (int)sse_src_mkkv_decode_pos_shift(sreq),
+                                    cl_trig ? "true" : "false");
+                                if (cl_trig && cl_id && cl_id[0]) {
+                                    tripi_jb_puts(&tx, ",\"mkkv_cited_chunk_id\":");
+                                    tripi_jb_cstr(&tx, cl_id);
+                                }
+                            }
                         }
                         if (st_out->pld_l2_accepted > 0) {
                             tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", st_out->pld_l2_accepted);
@@ -1293,6 +1522,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"supports_mkkv_kv_min_pos\":%s"
         ",\"supports_mkkv_partial_inject\":%s"
         ",\"supports_mkkv_nonzero_offset\":%s"
+        ",\"supports_mongrelkv_attn_sculpt\":%s"
         ",\"supports_literal_hints\":%s"
         ",\"supports_per_request_lora_scale\":%s,\"lora_memory_scale\":%.4f,\"lora_plain_scale\":%.4f"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
@@ -1317,6 +1547,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
+        hs.primary_supports_mkkv_attn_sculpt ? "true" : "false",
         (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && (hs.primary_info.has_drafter || hs.primary_info.has_fused_topk)) ? "true" : "false",
         hs.primary_info.has_lora ? "true" : "false",
         (double)srv->lora_memory_scale,
@@ -4485,8 +4716,22 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     const char *mkkv_handle_str = NULL;
     const TriPiJson *jmkkv   = tripi_json_get(j, "mongrel_kv_v2_b64");
     const TriPiJson *jhandle = tripi_json_get(j, "mongrel_kv_page_handle");
+    const TriPiJson *jsculpt = tripi_json_get(j, "mongrel_kv_attn_sculpt");
     bool has_jmkkv   = (jmkkv && jmkkv->type != TRIPI_JSON_NULL);
     bool has_jhandle = (jhandle && jhandle->type != TRIPI_JSON_NULL);
+    bool has_jsculpt = (jsculpt && jsculpt->type != TRIPI_JSON_NULL);
+    TriPiMkkvAttnSculpt mkkv_sculpt;
+    tripi_mkkv_attn_sculpt_default(&mkkv_sculpt);
+    if (has_jsculpt && !(has_jmkkv || has_jhandle)) {
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_lora_registry_release(&lora_lease);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_attn_sculpt",
+                                    "mongrel_kv_attn_sculpt requires mongrel_kv_v2_b64 or mongrel_kv_page_handle");
+        return;
+    }
     if (has_jmkkv && has_jhandle) {
         tripi_gen_compat_result_free(&compat_res);
         tripi_lora_registry_release(&lora_lease);
@@ -4547,6 +4792,29 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 return;
             }
             mkkv_pos_offset = (int32_t)jpoff->v.num;
+        }
+        if (has_jsculpt) {
+            if (!rt->eng || !tripi_engine_has_mkkv_attn_sculpt(rt->eng)) {
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_attn_sculpt",
+                                            "server model/bundle does not support mongrel_kv_attn_sculpt");
+                return;
+            }
+            char serr[256] = {0};
+            if (parse_mkkv_attn_sculpt_json(jsculpt, &mkkv_sculpt, serr, sizeof(serr)) != 0) {
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_attn_sculpt",
+                                            serr[0] ? serr : "invalid mongrel_kv_attn_sculpt");
+                return;
+            }
         }
     }
     if (has_jhandle) {
@@ -5101,6 +5369,35 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                         "injected KV tokens + prompt tokens exceed global KV ring/window");
             return;
         }
+        if (has_jsculpt && mkkv_sculpt.enabled) {
+            int32_t sculpt_max_new_cap = 0;
+            char serr[256] = {0};
+            if (tripi_mkkv_attn_sculpt_validate(
+                    &mkkv_sculpt, mkkv_n_tokens, mkkv_pos_offset, eff_n_prompt,
+                    rt->info.global_kv_ring, rt->info.global_kv_window,
+                    rt->info.tmax, tripi_engine_gemma4_tmax_rope(rt->eng),
+                    &sculpt_max_new_cap, serr, sizeof(serr)) != 0) {
+                tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+                tripi_ctx_policy_result_free(&shift_res);
+                tripi_req_opts_destroy(&req_opts);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_fim_prepared_free(&fim_prep);
+                tripi_prompt_prepared_free(&prep);
+                free(mkkv_blob);
+                tripi_mm_prepared_free(&mprep);
+                tripi_json_free(ctx_mod_jmsgs);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_attn_sculpt",
+                                            serr[0] ? serr : "invalid mongrel_kv_attn_sculpt configuration");
+                return;
+            }
+            if (sculpt_max_new_cap > 0 && gp.max_new > sculpt_max_new_cap) {
+                gp.max_new = sculpt_max_new_cap;
+            }
+        }
     }
 
     /* H2: Acquire shared per-tenant quota BEFORE scheduler submission (429 + Retry-After) */
@@ -5166,6 +5463,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     sub.mkkv_v2_blob         = mkkv_src;
     sub.mkkv_v2_len          = mkkv_len;
     sub.mkkv_pos_offset      = mkkv_pos_offset;
+    sub.mkkv_attn_sculpt     = (has_jsculpt && mkkv_sculpt.enabled) ? &mkkv_sculpt : NULL;
     sub.literal_hint_ids     = (!is_chat && has_fim) ? NULL : prep.literal_hint_ids;
     sub.literal_hint_len     = (!is_chat && has_fim) ? 0 : prep.literal_hint_len;
     sub.priority             = sched_prio;
@@ -5406,6 +5704,11 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     int mkkv_toks      = tripi_sched_req_mkkv_tokens(sreq);
     double mkkv_dq_ms  = tripi_sched_req_mkkv_dequant_ms(sreq);
     double mkkv_inj_ms = tripi_sched_req_mkkv_inject_ms(sreq);
+    bool mkkv_sculpt_active = tripi_sched_req_mkkv_attn_sculpt_active(sreq);
+    int32_t mkkv_sculpt_shift = tripi_sched_req_mkkv_decode_pos_shift(sreq);
+    bool mkkv_cite_locked = tripi_sched_req_mkkv_cite_lock_triggered(sreq);
+    char mkkv_cited_id[TRIPI_MKKV_CHUNK_ID_MAX_LEN + 1u];
+    snprintf(mkkv_cited_id, sizeof(mkkv_cited_id), "%s", tripi_sched_req_mkkv_cited_chunk_id(sreq));
     if (was_to) {
         tripi_metrics_inc_queue_timeout(srv->metrics);
     }
@@ -5624,6 +5927,17 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 ",\"mongrel_kv_injected\":true,\"mkkv_tokens\":%d"
                 ",\"mkkv_dequant_ms\":%.2f,\"mkkv_inject_ms\":%.2f",
                 mkkv_toks, mkkv_dq_ms, mkkv_inj_ms);
+            if (mkkv_sculpt_active) {
+                tripi_jb_printf(&jb,
+                    ",\"mkkv_attn_sculpt\":true,\"mkkv_decode_pos_shift\":%d"
+                    ",\"mkkv_cite_lock_triggered\":%s",
+                    (int)mkkv_sculpt_shift,
+                    mkkv_cite_locked ? "true" : "false");
+                if (mkkv_cite_locked && mkkv_cited_id[0]) {
+                    tripi_jb_puts(&jb, ",\"mkkv_cited_chunk_id\":");
+                    tripi_jb_cstr(&jb, mkkv_cited_id);
+                }
+            }
         }
         if (st.pld_l2_accepted > 0) {
             tripi_jb_printf(&jb, ",\"pld_l2_accepted\":%d", st.pld_l2_accepted);

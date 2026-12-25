@@ -1701,6 +1701,226 @@ static void test_mkkv_validate_numeric_bit_exact_fast_bounds(void) {
     printf("ok validate_numeric bit-exact fast bounds (65536 BF16 + INT8/INT4 scale edges)\n");
 }
 
+static void test_mkkv_attn_sculpt_and_cite_lock(void) {
+    /* 1. Pre-citation bias exact math (u_shape Slot 7 rank0 + linspace head ramp) */
+    TriPiMkkvAttnSculpt cfg;
+    tripi_mkkv_attn_sculpt_default(&cfg);
+    cfg.enabled                = true;
+    cfg.has_rank0_id           = true;
+    snprintf(cfg.rank0_id, sizeof(cfg.rank0_id), "59520");
+    cfg.rank0_attn_bias        = 0.5f;
+    cfg.rank0_head_ramp        = 1.2f;
+    cfg.head_ramp_tokens       = 128;
+    cfg.slot0_damp             = 0.0f;
+    cfg.other_damp             = 0.0f;
+    cfg.cite_lock_head_ramp    = 1.5f;
+    cfg.cite_lock_noncite_damp = -1.0f;
+    cfg.cite_lock_max_tokens   = 48;
+    cfg.decode_pos_shift       = 1024;
+    cfg.n_chunks               = 3u;
+    snprintf(cfg.chunks[0].id, sizeof(cfg.chunks[0].id), "10001");
+    cfg.chunks[0].start = 45;   cfg.chunks[0].end = 557;
+    snprintf(cfg.chunks[1].id, sizeof(cfg.chunks[1].id), "20002");
+    cfg.chunks[1].start = 560;  cfg.chunks[1].end = 1072;
+    snprintf(cfg.chunks[2].id, sizeof(cfg.chunks[2].id), "59520");
+    cfg.chunks[2].start = 3598; cfg.chunks[2].end = 4110;
+
+    char err[256] = {0};
+    int32_t max_new_cap = 0;
+    assert(tripi_mkkv_attn_sculpt_has_static_bias(&cfg));
+    assert(tripi_mkkv_attn_sculpt_has_cite_lock(&cfg));
+    assert(tripi_mkkv_attn_sculpt_validate(&cfg, 4110u, 0, 200, 8192, 8192, 8192, 16384,
+                                           &max_new_cap, err, sizeof(err)) == 0);
+    /* cap = min(8192, 8192, 8192, 16384-64) = 8192; 8192 - (0+4110+200+1024+16) = 2842 */
+    assert(max_new_cap == 2842);
+
+    float bias[4200];
+    int32_t blen = -1;
+    assert(tripi_mkkv_sculpt_build_precite_bias(&cfg, 4110u, 0, bias, 4200u, &blen) == 0);
+    assert(blen == 4110);
+    for (int i = 0; i < 3598; i++) assert(bias[i] == 0.0f);
+    for (int k = 0; k < 128; k++) {
+        float exp_v = 0.5f + (float)(1.2 * (double)(127 - k) / 127.0);
+        assert(fabsf(bias[3598 + k] - exp_v) < 1e-6f);
+    }
+    assert(fabsf(bias[3598] - 1.7f) < 1e-6f);
+    assert(fabsf(bias[3598 + 127] - 0.5f) < 1e-6f);
+    for (int i = 3598 + 128; i < 4110; i++) assert(fabsf(bias[i] - 0.5f) < 1e-6f);
+
+    /* 2. Nonzero pos_offset + unsorted slot0_damp / other_damp + duplicate non-overlapping IDs + r_lim=1 */
+    TriPiMkkvAttnSculpt cfg2;
+    tripi_mkkv_attn_sculpt_default(&cfg2);
+    cfg2.enabled          = true;
+    cfg2.has_rank0_id     = true;
+    snprintf(cfg2.rank0_id, sizeof(cfg2.rank0_id), "77");
+    cfg2.rank0_attn_bias  = 0.5f;
+    cfg2.rank0_head_ramp  = 1.0f;
+    cfg2.head_ramp_tokens = 4;
+    cfg2.slot0_damp       = -0.8f;
+    cfg2.other_damp       = -0.3f;
+    cfg2.n_chunks         = 4u;
+    /* Deliberately put minimum-start span at index 2 to verify slot0 = min start */
+    snprintf(cfg2.chunks[0].id, sizeof(cfg2.chunks[0].id), "77");
+    cfg2.chunks[0].start = 20; cfg2.chunks[0].end = 21; /* length 1 -> r_lim == 1 -> ramp = 1.0 */
+    snprintf(cfg2.chunks[1].id, sizeof(cfg2.chunks[1].id), "88");
+    cfg2.chunks[1].start = 10; cfg2.chunks[1].end = 15;
+    snprintf(cfg2.chunks[2].id, sizeof(cfg2.chunks[2].id), "99");
+    cfg2.chunks[2].start = 2;  cfg2.chunks[2].end = 6;  /* slot0 (min start = 2) */
+    snprintf(cfg2.chunks[3].id, sizeof(cfg2.chunks[3].id), "77");
+    cfg2.chunks[3].start = 21; cfg2.chunks[3].end = 27; /* adjacent non-overlapping duplicate ID */
+
+    assert(tripi_mkkv_attn_sculpt_validate(&cfg2, 30u, 16, 10, 4096, 4096, 4096, 8192, NULL, err, sizeof(err)) == 0);
+    assert(tripi_mkkv_sculpt_build_precite_bias(&cfg2, 30u, 16, bias, 4200u, &blen) == 0);
+    assert(blen == 46);
+    for (int i = 0; i < 16; i++) assert(bias[i] == 0.0f);         /* [0..pos_offset) zero */
+    assert(bias[16 + 0] == 0.0f && bias[16 + 1] == 0.0f);         /* gap before slot0 */
+    for (int i = 2; i < 6; i++)   assert(fabsf(bias[16 + i] - (-0.8f)) < 1e-6f);
+    for (int i = 10; i < 15; i++) assert(fabsf(bias[16 + i] - (-0.3f)) < 1e-6f);
+    assert(fabsf(bias[16 + 20] - 1.5f) < 1e-6f);                  /* r_lim=1: 0.5 + 1.0 */
+    assert(fabsf(bias[16 + 21] - 1.5f) < 1e-6f);                  /* dup span k=0: 0.5 + 1.0 */
+    assert(fabsf(bias[16 + 22] - (0.5f + 2.0f / 3.0f)) < 1e-6f);  /* dup span k=1 */
+    assert(fabsf(bias[16 + 23] - (0.5f + 1.0f / 3.0f)) < 1e-6f);  /* dup span k=2 */
+    assert(fabsf(bias[16 + 24] - 0.5f) < 1e-6f);                  /* dup span k=3: ramp ends at 0.0 */
+    assert(fabsf(bias[16 + 25] - 0.5f) < 1e-6f);                  /* tail after head ramp */
+
+    /* 3. Post-citation cite-lock replaces pre-cite bias from fresh zeros */
+    assert(tripi_mkkv_sculpt_build_postcite_bias(&cfg, "10001", 4110u, 0, bias, 4200u, &blen) == 0);
+    assert(blen == 4110);
+    for (int i = 0; i < 45; i++) assert(bias[i] == 0.0f);
+    for (int k = 0; k < 128; k++) {
+        float exp_v = (float)(1.5 * (double)(127 - k) / 127.0);
+        assert(fabsf(bias[45 + k] - exp_v) < 1e-6f);
+    }
+    for (int i = 45 + 128; i < 557; i++) assert(bias[i] == 0.0f);
+    for (int i = 557; i < 560; i++) assert(bias[i] == 0.0f);      /* unspanned gap */
+    for (int i = 560; i < 1072; i++) assert(fabsf(bias[i] - (-1.0f)) < 1e-6f);
+    for (int i = 3598; i < 4110; i++) assert(fabsf(bias[i] - (-1.0f)) < 1e-6f); /* former rank0 damped! */
+
+    /* Duplicate cited ID ramps BOTH spans and damps non-cited spans */
+    cfg2.cite_lock_head_ramp = 1.5f;
+    cfg2.cite_lock_noncite_damp = -1.0f;
+    assert(tripi_mkkv_sculpt_build_postcite_bias(&cfg2, "77", 30u, 16, bias, 4200u, &blen) == 0);
+    assert(blen == 46);
+    assert(fabsf(bias[16 + 2] - (-1.0f)) < 1e-6f);
+    assert(fabsf(bias[16 + 10] - (-1.0f)) < 1e-6f);
+    assert(fabsf(bias[16 + 20] - 1.5f) < 1e-6f);
+    assert(fabsf(bias[16 + 21] - 1.5f) < 1e-6f);
+    assert(fabsf(bias[16 + 24] - 0.0f) < 1e-6f);
+
+    /* 4. Zero-value guards: all-zero static bias -> len 0; zero cite-lock -> disabled */
+    TriPiMkkvAttnSculpt zcfg;
+    tripi_mkkv_attn_sculpt_default(&zcfg);
+    zcfg.enabled = true;
+    zcfg.decode_pos_shift = 512;
+    assert(!tripi_mkkv_attn_sculpt_has_static_bias(&zcfg));
+    assert(!tripi_mkkv_attn_sculpt_has_cite_lock(&zcfg));
+    assert(tripi_mkkv_sculpt_build_precite_bias(&zcfg, 100u, 0, bias, 4200u, &blen) == 0 && blen == 0);
+    zcfg.n_chunks = 1u;
+    snprintf(zcfg.chunks[0].id, sizeof(zcfg.chunks[0].id), "10001");
+    zcfg.chunks[0].start = 0; zcfg.chunks[0].end = 50;
+    assert(!tripi_mkkv_attn_sculpt_has_cite_lock(&zcfg)); /* 0.0 ramp + 0.0 damp => disabled! */
+
+    /* 5. Streaming 7-state KMP DFA edge cases */
+    TriPiMkkvCiteLockState st;
+    /* Split across arbitrary chunks */
+    tripi_mkkv_cite_lock_init(&st);
+    const char *pieces[] = { "The answer is ", "[", "me", "m:", "59", "520", "] done" };
+    bool fired[7] = { false };
+    for (int i = 0; i < 7; i++) {
+        fired[i] = tripi_mkkv_cite_lock_feed(&st, &cfg, i + 1, pieces[i], strlen(pieces[i]));
+    }
+    assert(!fired[0] && !fired[1] && !fired[2] && !fired[3] && !fired[4] && !fired[5] && fired[6]);
+    assert(st.done && st.locked && strcmp(st.locked_id, "59520") == 0);
+    /* Subsequent feed after lock never re-fires */
+    assert(!tripi_mkkv_cite_lock_feed(&st, &cfg, 8, "[mem:10001]", 11));
+
+    /* Tricky prefix overlaps: [[mem:, [me[mem:, [mem:abc[mem:, [mem:][mem: */
+    const char *tricky[] = {
+        "[[mem:59520]",
+        "[me[mem:59520]",
+        "[mem:abc[mem:59520]",
+        "[mem:][mem:59520]",
+        "[mem:12[mem:59520]",
+    };
+    for (size_t ti = 0; ti < sizeof(tricky) / sizeof(tricky[0]); ti++) {
+        tripi_mkkv_cite_lock_init(&st);
+        assert(tripi_mkkv_cite_lock_feed(&st, &cfg, 1, tricky[ti], strlen(tricky[ti])));
+        assert(st.done && st.locked && strcmp(st.locked_id, "59520") == 0);
+    }
+
+    /* First-match semantics matching Python re.search: unknown first ID stops permanently! */
+    tripi_mkkv_cite_lock_init(&st);
+    assert(!tripi_mkkv_cite_lock_feed(&st, &cfg, 1, "[mem:99999] [mem:59520]", 23));
+    assert(st.done && !st.locked);
+    assert(!tripi_mkkv_cite_lock_feed(&st, &cfg, 2, "[mem:10001]", 11));
+    assert(!st.locked);
+
+    /* cite_lock_max_tokens boundary: inclusive at max, disabled past max */
+    tripi_mkkv_cite_lock_init(&st);
+    assert(tripi_mkkv_cite_lock_feed(&st, &cfg, 48, "[mem:10001]", 11));
+    assert(st.locked && strcmp(st.locked_id, "10001") == 0);
+    tripi_mkkv_cite_lock_init(&st);
+    assert(!tripi_mkkv_cite_lock_feed(&st, &cfg, 49, "[mem:10001]", 11));
+    assert(st.done && !st.locked);
+
+    /* 33-digit overflow ID terminates cleanly without locking or OOB */
+    tripi_mkkv_cite_lock_init(&st);
+    const char *ovf = "[mem:123456789012345678901234567890123][mem:59520]";
+    assert(!tripi_mkkv_cite_lock_feed(&st, &cfg, 1, ovf, strlen(ovf)));
+    assert(st.done && !st.locked);
+
+    /* 6. Strict validator rejection cases */
+    TriPiMkkvAttnSculpt bad;
+    /* n_doc_tokens == 0 */
+    assert(tripi_mkkv_attn_sculpt_validate(&cfg, 0u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    /* Non-finite / > 64 bias */
+    bad = cfg; bad.rank0_attn_bias = NAN;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.rank0_attn_bias = INFINITY;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.cite_lock_head_ramp = 64.5f;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    /* Bad head_ramp_tokens / cite_lock_max_tokens / decode_pos_shift */
+    bad = cfg; bad.head_ramp_tokens = 0;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.head_ramp_tokens = 4097;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.cite_lock_max_tokens = 0;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.cite_lock_max_tokens = 513;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.decode_pos_shift = -1;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.decode_pos_shift = 8192;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    /* Capacity overflow: 4110 + 200 + 3866 + 17 = 8193 > 8192 */
+    bad = cfg; bad.decode_pos_shift = 3866;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 200, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad.decode_pos_shift = 3865; /* 4110 + 200 + 3865 + 17 = 8192 -> max_new_cap = 1 */
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 200, 8192, 8192, 8192, 16384, &max_new_cap, err, sizeof(err)) == 0);
+    assert(max_new_cap == 1);
+    /* Bad spans: negative, inverted, OOB, overlapping, >64, invalid ID */
+    bad = cfg; bad.chunks[0].start = -1;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.chunks[0].start = 500; bad.chunks[0].end = 500;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.chunks[2].end = 4111;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.chunks[1].start = 556; /* overlaps [45, 557) */
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.n_chunks = TRIPI_MKKV_MAX_CHUNK_SPANS + 1u;
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; snprintf(bad.chunks[0].id, sizeof(bad.chunks[0].id), "12a");
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    /* Missing rank0_id in chunk_spans, or nonzero rank0 bias without rank0_id */
+    bad = cfg; snprintf(bad.rank0_id, sizeof(bad.rank0_id), "99999");
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+    bad = cfg; bad.has_rank0_id = false; bad.rank0_id[0] = '\0';
+    assert(tripi_mkkv_attn_sculpt_validate(&bad, 4110u, 0, 10, 8192, 8192, 8192, 16384, NULL, err, sizeof(err)) != 0);
+
+    printf("ok p10b MKKV attention sculpt math, post-cite lock, 7-state DFA & strict validation\n");
+}
+
 int main(void) {
     test_f16_bf16_roundtrip();
     test_mkkv_validate_numeric_bit_exact_fast_bounds();
@@ -1715,6 +1935,7 @@ int main(void) {
     test_mkkv_wipes_eviction_and_secondary_index();
     test_mkkv_json_meta_helpers();
     test_mkkv_cache_concurrency_tsan();
+    test_mkkv_attn_sculpt_and_cite_lock();
     printf("test_mkkv_unit: ALL PASS\n");
     return 0;
 }
