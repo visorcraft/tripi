@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tripi_executor.h"
 #include "tripi_gguf.h"
 #include "tripi_registry.h"
 
@@ -102,6 +103,7 @@ typedef struct {
     bool                 lowercase;  /* BERT uncased WordPiece */
     bool                 is_bidirectional; /* MUST be true; causal configs are rejected */
     float                layer_norm_eps;
+    int32_t              n_threads;  /* 0 or 1 = single-threaded; >1 = TriPiExecutor parallel row split */
 } TriPiBertConfig;
 
 /* Explicit capability metadata reporting ONLY demonstrated execution modes. */
@@ -109,6 +111,7 @@ typedef struct {
     bool cpu_fp32;
     bool cpu_f16;
     bool cpu_q8_0;
+    bool neon_simd;         /* true when compiled with ARMv9.2 NEON SDOT/F16/F32 kernels */
     bool npu_verified;      /* ALWAYS false until post-CPU-parity CIX P1 board qualification */
     bool npu_enabled;       /* ALWAYS false until verified */
     bool gpu_verified;      /* ALWAYS false until verified */
@@ -286,6 +289,13 @@ void tripi_bert_enc_destroy(TriPiBertEncoder *enc);
 const TriPiBertConfig *tripi_bert_enc_config(const TriPiBertEncoder *enc);
 const TriPiBertVocab  *tripi_bert_enc_vocab(const TriPiBertEncoder *enc);
 void                   tripi_bert_enc_caps(const TriPiBertEncoder *enc, TriPiBertCaps *out_caps);
+
+/* Optional thread / executor configuration (configure BEFORE concurrent forward calls).
+ * n_threads <= 1 disables parallel dispatch; > 1 enables TriPiExecutor parallel row split
+ * when TriPiExecutor is linked. Borrowed executor stays owned by caller. */
+int                    tripi_bert_enc_set_threads(TriPiBertEncoder *enc, int32_t n_threads);
+int                    tripi_bert_enc_set_executor(TriPiBertEncoder *enc, TriPiExecutor *borrowed_exec);
+int32_t                tripi_bert_enc_effective_threads(const TriPiBertEncoder *enc);
 
 /* Execute the genuine unmasked bidirectional encoder forward pass on a prepared sequence.
  * Optional outputs (any may be NULL if not needed):

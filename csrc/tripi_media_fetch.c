@@ -8,6 +8,7 @@
 
 #include "tripi_media_fetch.h"
 #include "tripi_time.h"
+#include "tripi_tls.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -33,6 +34,32 @@
  * ============================================================================ */
 
 #define MFETCH_HDR_BUF_MAX 32768u
+
+/* Weak linkage for tripi_tls so tripi_media_fetch.o links cleanly into BOTH
+ * tripi-server (where tripi_tls.o provides strong hardened OpenSSL client symbols)
+ * AND standalone host unit suites that omit csrc/tripi_tls.c. */
+#if defined(__GNUC__)
+extern __typeof__(tripi_tls_client_config_default) tripi_tls_client_config_default __attribute__((weak));
+extern __typeof__(tripi_tls_client_connect)        tripi_tls_client_connect        __attribute__((weak));
+extern __typeof__(tripi_tls_error_str)             tripi_tls_error_str             __attribute__((weak));
+extern __typeof__(tripi_tls_conn_destroy)          tripi_tls_conn_destroy          __attribute__((weak));
+extern __typeof__(tripi_transport_init_tls)        tripi_transport_init_tls        __attribute__((weak));
+extern __typeof__(tripi_transport_read)            tripi_transport_read            __attribute__((weak));
+extern __typeof__(tripi_transport_write)           tripi_transport_write           __attribute__((weak));
+extern __typeof__(tripi_transport_shutdown)        tripi_transport_shutdown        __attribute__((weak));
+extern __typeof__(tripi_transport_destroy)         tripi_transport_destroy         __attribute__((weak));
+#endif
+
+static bool mf_tripi_tls_linked(void) {
+    return (tripi_tls_client_config_default != NULL &&
+            tripi_tls_client_connect != NULL &&
+            tripi_tls_conn_destroy != NULL &&
+            tripi_transport_init_tls != NULL &&
+            tripi_transport_read != NULL &&
+            tripi_transport_write != NULL &&
+            tripi_transport_shutdown != NULL &&
+            tripi_transport_destroy != NULL);
+}
 
 static void mf_set_err(char *buf, size_t cap, const char *fmt, ...) {
     if (!buf || cap == 0u) return;
@@ -2452,7 +2479,11 @@ static ssize_t mf_wire_write_all(MFetchWireConn *c, const void *buf, size_t len,
 
         ssize_t w = -1;
         if (c->tls_conn && c->tls_ops && c->tls_ops->write) {
+            errno = 0;
             w = c->tls_ops->write(c->tls_conn, p + off, len - off, wait_ms);
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            }
             if (w <= 0) {
                 *out_err = TRIPI_MFETCH_ERR_TRANSPORT;
                 mf_set_err(err_buf, err_cap, "TLS write failed");
@@ -2505,7 +2536,11 @@ static ssize_t mf_wire_read_some(MFetchWireConn *c, void *buf, size_t cap,
         if (wait_ms < 1u) wait_ms = 1u;
 
         if (c->tls_conn && c->tls_ops && c->tls_ops->read) {
+            errno = 0;
             ssize_t r = c->tls_ops->read(c->tls_conn, buf, cap, wait_ms);
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            }
             if (r < 0) {
                 *out_err = TRIPI_MFETCH_ERR_TRANSPORT;
                 mf_set_err(err_buf, err_cap, "TLS read failed");
@@ -2734,6 +2769,109 @@ TriPiMediaFetchError tripi_media_fetch_parse_response_headers(const uint8_t *hdr
     return TRIPI_MFETCH_OK;
 }
 
+typedef struct {
+    TriPiTransport tp;
+} MfTriPiTlsWrap;
+
+static int mf_tripi_tls_connect_verified(int fd, const char *sni_host, const char *ca_path,
+                                         uint32_t timeout_ms, void **out_tls_conn,
+                                         char *err_buf, size_t err_cap, void *ctx) {
+    (void)ctx;
+    if (out_tls_conn) *out_tls_conn = NULL;
+    if (!mf_tripi_tls_linked() || fd < 0 || !sni_host || sni_host[0] == '\0' || !out_tls_conn) {
+        mf_set_err(err_buf, err_cap, "tripi_tls verified client unavailable or missing original hostname");
+        return -1;
+    }
+
+    TriPiTlsClientConfig tcfg;
+    tripi_tls_client_config_default(&tcfg);
+    /* Always pass original URL authority hostname so tripi_tls sets SNI + SSL_set1_host()
+     * against the requested host even though fd is connected to a pre-resolved pinned IP. */
+    tcfg.server_name          = sni_host;
+    tcfg.ca_path              = (ca_path && ca_path[0] != '\0') ? ca_path : NULL;
+    tcfg.verify_peer          = true;
+    tcfg.min_version          = TRIPI_TLS_VER_1_2;
+    tcfg.alpn_http11          = true;
+    tcfg.handshake_timeout_ms = timeout_ms ? timeout_ms : TRIPI_TLS_DEFAULT_HANDSHAKE_TIMEOUT_MS;
+
+    TriPiTlsConn *conn = NULL;
+    TriPiTlsError terr = tripi_tls_client_connect(&tcfg, fd, /*owns_fd=*/false,
+                                                  NULL, -1, &conn, err_buf, err_cap);
+    if (terr != TRIPI_TLS_OK || !conn) {
+        if (err_buf && err_cap > 0u && err_buf[0] == '\0') {
+            mf_set_err(err_buf, err_cap, "TLS handshake failed: %s",
+                       tripi_tls_error_str ? tripi_tls_error_str(terr) : "tls_error");
+        }
+        return -1;
+    }
+
+    MfTriPiTlsWrap *w = (MfTriPiTlsWrap *)calloc(1u, sizeof(*w));
+    if (!w) {
+        tripi_tls_conn_destroy(conn);
+        mf_set_err(err_buf, err_cap, "OOM allocating TLS transport wrapper");
+        return -1;
+    }
+    if (tripi_transport_init_tls(&w->tp, conn, /*owns_conn=*/true) != 0) {
+        tripi_tls_conn_destroy(conn);
+        free(w);
+        mf_set_err(err_buf, err_cap, "failed initializing TLS transport");
+        return -1;
+    }
+    *out_tls_conn = w;
+    return 0;
+}
+
+static ssize_t mf_tripi_tls_read(void *tls_conn, void *buf, size_t len, uint32_t timeout_ms) {
+    MfTriPiTlsWrap *w = (MfTriPiTlsWrap *)tls_conn;
+    if (!w) { errno = EINVAL; return -1; }
+    TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+    int tms = (timeout_ms > (uint32_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+    ssize_t n = tripi_transport_read(&w->tp, buf, len, tms, &st);
+    if (n > 0) return n;
+    if (n == 0 || st == TRIPI_TP_IO_EOF) return 0;
+    if (st == TRIPI_TP_IO_TIMEOUT || st == TRIPI_TP_IO_WOULD_BLOCK || st == TRIPI_TP_IO_WANT_WRITE) {
+        errno = EAGAIN;
+        return -1;
+    }
+    errno = EIO;
+    return -1;
+}
+
+static ssize_t mf_tripi_tls_write(void *tls_conn, const void *buf, size_t len, uint32_t timeout_ms) {
+    MfTriPiTlsWrap *w = (MfTriPiTlsWrap *)tls_conn;
+    if (!w) { errno = EINVAL; return -1; }
+    TriPiTransportIoStatus st = TRIPI_TP_IO_OK;
+    int tms = (timeout_ms > (uint32_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+    ssize_t n = tripi_transport_write(&w->tp, buf, len, tms, &st);
+    if (n > 0) return n;
+    if (st == TRIPI_TP_IO_TIMEOUT || st == TRIPI_TP_IO_WOULD_BLOCK || st == TRIPI_TP_IO_WANT_WRITE) {
+        errno = EAGAIN;
+        return -1;
+    }
+    errno = EIO;
+    return -1;
+}
+
+static void mf_tripi_tls_close(void *tls_conn) {
+    MfTriPiTlsWrap *w = (MfTriPiTlsWrap *)tls_conn;
+    if (!w) return;
+    (void)tripi_transport_shutdown(&w->tp, 100);
+    tripi_transport_destroy(&w->tp);
+    free(w);
+}
+
+int tripi_media_fetch_default_tls_ops(TriPiMediaTlsOps *out_ops) {
+    if (!out_ops) return -1;
+    memset(out_ops, 0, sizeof(*out_ops));
+    if (!mf_tripi_tls_linked()) return -1;
+    out_ops->connect_verified = mf_tripi_tls_connect_verified;
+    out_ops->read             = mf_tripi_tls_read;
+    out_ops->write            = mf_tripi_tls_write;
+    out_ops->close            = mf_tripi_tls_close;
+    out_ops->ctx              = NULL;
+    return 0;
+}
+
 static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
                                                      double deadline_mono,
                                                      const TriPiMediaHopRequest *hop_req,
@@ -2742,19 +2880,45 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
                                                      void *sink_ctx,
                                                      char *err_buf, size_t err_cap) {
     bool is_https = (strcmp(hop_req->parsed.scheme, "https") == 0);
-    if (is_https && (!f->hooks.tls_ops.connect_verified ||
-                     !f->hooks.tls_ops.read || !f->hooks.tls_ops.write ||
-                     !f->hooks.tls_ops.close)) {
-        mf_set_err(err_buf, err_cap,
-                   "verified TLS transport ops required for https:// fetch (no plaintext downgrade)");
-        return TRIPI_MFETCH_ERR_TLS_REQUIRED;
+    TriPiMediaTlsOps builtin_tls;
+    const TriPiMediaTlsOps *eff_tls_ops = NULL;
+    if (is_https) {
+        if (f->hooks.tls_ops.connect_verified && f->hooks.tls_ops.read &&
+            f->hooks.tls_ops.write && f->hooks.tls_ops.close) {
+            eff_tls_ops = &f->hooks.tls_ops;
+        } else if (tripi_media_fetch_default_tls_ops(&builtin_tls) == 0) {
+            eff_tls_ops = &builtin_tls;
+        } else {
+            mf_set_err(err_buf, err_cap,
+                       "verified TLS transport ops required for https:// fetch (no plaintext downgrade)");
+            return TRIPI_MFETCH_ERR_TLS_REQUIRED;
+        }
+        if (hop_req->parsed.host[0] == '\0') {
+            mf_set_err(err_buf, err_cap, "missing original URL hostname for TLS SNI/host verification");
+            return TRIPI_MFETCH_ERR_INVALID_URL;
+        }
     }
 
     TriPiMediaFetchError err = TRIPI_MFETCH_OK;
-    int fd = mf_connect_pinned_ip(&hop_req->pinned_addr, hop_req->parsed.port,
+    int fd = -1;
+    if (f->hooks.connect_pinned_fn) {
+        double rem_s = deadline_mono - mf_now_mono(f);
+        if (rem_s <= 0.0) {
+            mf_set_err(err_buf, err_cap, "fetch timed out before connect");
+            return TRIPI_MFETCH_ERR_TIMEOUT;
+        }
+        uint32_t rem_ms = (uint32_t)(rem_s * 1000.0);
+        if (rem_ms < 1u) rem_ms = 1u;
+        fd = f->hooks.connect_pinned_fn(&hop_req->pinned_addr, hop_req->parsed.port,
+                                        rem_ms, hop_req->cancel_token,
+                                        err_buf, err_cap, f->hooks.ctx);
+        if (fd < 0) return TRIPI_MFETCH_ERR_TRANSPORT;
+    } else {
+        fd = mf_connect_pinned_ip(&hop_req->pinned_addr, hop_req->parsed.port,
                                   f, deadline_mono, hop_req->cancel_token,
                                   &err, err_buf, err_cap);
-    if (fd < 0) return err;
+        if (fd < 0) return err;
+    }
 
     void *tls_conn = NULL;
     if (is_https) {
@@ -2767,9 +2931,10 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
         uint32_t rem_ms = (uint32_t)(rem_s * 1000.0);
         if (rem_ms < 1u) rem_ms = 1u;
         const char *ca = f->ca_bundle_path[0] ? f->ca_bundle_path : NULL;
-        if (f->hooks.tls_ops.connect_verified(fd, hop_req->parsed.host, ca, rem_ms,
-                                              &tls_conn, err_buf, err_cap,
-                                              f->hooks.tls_ops.ctx) != 0 || !tls_conn) {
+        /* Pass original URL hostname (hop_req->parsed.host), NEVER hop_req->pinned_addr.ip_str! */
+        if (eff_tls_ops->connect_verified(fd, hop_req->parsed.host, ca, rem_ms,
+                                          &tls_conn, err_buf, err_cap,
+                                          eff_tls_ops->ctx) != 0 || !tls_conn) {
             (void)close(fd);
             return TRIPI_MFETCH_ERR_TRANSPORT;
         }
@@ -2778,7 +2943,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
     MFetchWireConn conn = {
         .fd = fd,
         .tls_conn = tls_conn,
-        .tls_ops = is_https ? &f->hooks.tls_ops : NULL,
+        .tls_ops = is_https ? eff_tls_ops : NULL,
         .f = f,
         .deadline_mono = deadline_mono,
         .cancel_tok = hop_req->cancel_token,
@@ -2815,7 +2980,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
         pos += add;
     }
     if (pos <= 0 || (size_t)pos + 3u >= sizeof(req_buf)) {
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+        if (tls_conn) eff_tls_ops->close(tls_conn);
         (void)close(fd);
         mf_set_err(err_buf, err_cap, "outbound HTTP request overflow");
         return TRIPI_MFETCH_ERR_INVALID_URL;
@@ -2825,7 +2990,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
     req_buf[pos] = '\0';
 
     if (mf_wire_write_all(&conn, req_buf, (size_t)pos, &err, err_buf, err_cap) < 0) {
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+        if (tls_conn) eff_tls_ops->close(tls_conn);
         (void)close(fd);
         return err;
     }
@@ -2833,7 +2998,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
     /* Read response headers (capped at 32 KiB) */
     uint8_t *hbuf = (uint8_t *)malloc(MFETCH_HDR_BUF_MAX + 1u);
     if (!hbuf) {
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+        if (tls_conn) eff_tls_ops->close(tls_conn);
         (void)close(fd);
         return TRIPI_MFETCH_ERR_OOM;
     }
@@ -2842,7 +3007,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
     while (hdr_end == 0u) {
         if (hlen >= MFETCH_HDR_BUF_MAX) {
             free(hbuf);
-            if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+            if (tls_conn) eff_tls_ops->close(tls_conn);
             (void)close(fd);
             mf_set_err(err_buf, err_cap, "upstream HTTP response headers exceed 32 KiB");
             return TRIPI_MFETCH_ERR_TRANSPORT;
@@ -2851,13 +3016,13 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
                                       &err, err_buf, err_cap);
         if (r < 0) {
             free(hbuf);
-            if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+            if (tls_conn) eff_tls_ops->close(tls_conn);
             (void)close(fd);
             return err;
         }
         if (r == 0) {
             free(hbuf);
-            if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+            if (tls_conn) eff_tls_ops->close(tls_conn);
             (void)close(fd);
             mf_set_err(err_buf, err_cap, "upstream closed connection before end of headers");
             return TRIPI_MFETCH_ERR_TRANSPORT;
@@ -2874,7 +3039,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
         hbuf, hdr_end, out_resp, &is_chunked, err_buf, err_cap);
     if (herr != TRIPI_MFETCH_OK) {
         free(hbuf);
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+        if (tls_conn) eff_tls_ops->close(tls_conn);
         (void)close(fd);
         return herr;
     }
@@ -2882,13 +3047,13 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
     /* Do not download redirect bodies or non-200 error bodies */
     if (out_resp->http_status != 200) {
         free(hbuf);
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+        if (tls_conn) eff_tls_ops->close(tls_conn);
         (void)close(fd);
         return TRIPI_MFETCH_OK;
     }
     if (out_resp->has_content_length && out_resp->content_length > hop_req->max_bytes) {
         free(hbuf);
-        if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+        if (tls_conn) eff_tls_ops->close(tls_conn);
         (void)close(fd);
         mf_set_err(err_buf, err_cap,
                    "declared Content-Length %" PRIu64 " exceeds max_bytes %zu",
@@ -2925,7 +3090,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
         uint8_t *cbuf = (uint8_t *)malloc(MFETCH_HDR_BUF_MAX);
         if (!cbuf) {
             free(hbuf);
-            if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+            if (tls_conn) eff_tls_ops->close(tls_conn);
             (void)close(fd);
             return TRIPI_MFETCH_ERR_OOM;
         }
@@ -2996,7 +3161,7 @@ static TriPiMediaFetchError mf_builtin_transport_hop(const TriPiMediaFetcher *f,
     }
 
     free(hbuf);
-    if (tls_conn) f->hooks.tls_ops.close(tls_conn);
+    if (tls_conn) eff_tls_ops->close(tls_conn);
     (void)close(fd);
     return body_err;
 }

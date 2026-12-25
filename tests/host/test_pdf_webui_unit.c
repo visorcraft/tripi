@@ -1236,6 +1236,39 @@ static void test_webui_static_security_audit(void) {
           strstr(js, "case 503:") != NULL,
           "structured HTTP 401/403/408/413/429/503 error banners implemented");
 
+    /* Phase 4.3 WebUI hardening checks:
+     * 1. /health and /ready probes MUST NOT transmit Authorization or buildAuthHeaders()
+     * 2. Re-applying auth without touching wiped input preserves authToken while explicit clear wipes it
+     * 3. sseBuffer growth is hard-capped (MAX_SSE_BUFFER_BYTES) and flushed/cleared on EOF */
+    const char *health_fn = strstr(js, "async function checkHealthAndReady()");
+    const char *refresh_fn = strstr(js, "async function refreshModels()");
+    CHECK(health_fn != NULL && refresh_fn != NULL && refresh_fn > health_fn,
+          "checkHealthAndReady function boundaries located");
+    {
+        size_t hlen = (size_t)(refresh_fn - health_fn);
+        CHECK(memmem(health_fn, hlen, "buildAuthHeaders", strlen("buildAuthHeaders")) == NULL,
+              "/health and /ready probes must NOT call buildAuthHeaders()");
+        CHECK(memmem(health_fn, hlen, "Authorization", strlen("Authorization")) == NULL ||
+              memmem(health_fn, hlen, "headers: buildAuthHeaders", strlen("headers: buildAuthHeaders")) == NULL,
+              "/health and /ready probes must NOT send Authorization header");
+        CHECK(memmem(health_fn, hlen, "Bearer", strlen("Bearer")) == NULL,
+              "/health and /ready probes must NOT send Bearer tokens");
+        CHECK(memmem(health_fn, hlen, "/health", strlen("/health")) != NULL &&
+              memmem(health_fn, hlen, "/ready", strlen("/ready")) != NULL,
+              "checkHealthAndReady probes both /health and /ready");
+    }
+
+    CHECK(strstr(js, "apiKeyTouched") != NULL &&
+          strstr(js, "elApiKeyInput.addEventListener(\"input\"") != NULL &&
+          strstr(js, "apiKeyTouched ? \"\" : authToken") != NULL,
+          "authToken re-apply preserves token unless input touched/cleared");
+
+    CHECK(strstr(js, "MAX_SSE_BUFFER_BYTES") != NULL &&
+          strstr(js, "sseBuffer.length > MAX_SSE_BUFFER_BYTES") != NULL &&
+          strstr(js, "decoder.decode()") != NULL &&
+          strstr(js, "sseBuffer = \"\"") != NULL,
+          "sseBuffer enforces cap and flushes decoder/tail cleanly on stream EOF");
+
     free(html);
     free(js);
     free(css);

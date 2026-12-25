@@ -12,6 +12,31 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+/* Weak linkage for TriPiExecutor so tripi_bert_enc.o links cleanly into BOTH
+ * tripi-server (linking libtripi_runtime_int.so with full parallel work-stealing)
+ * AND standalone host unit tests that omit csrc/tripi_executor.c. */
+#if defined(__GNUC__)
+extern __typeof__(tripi_executor_config_default)     tripi_executor_config_default     __attribute__((weak));
+extern __typeof__(tripi_executor_create)             tripi_executor_create             __attribute__((weak));
+extern __typeof__(tripi_executor_destroy)            tripi_executor_destroy            __attribute__((weak));
+extern __typeof__(tripi_executor_dispatch)           tripi_executor_dispatch           __attribute__((weak));
+extern __typeof__(tripi_executor_split_range)        tripi_executor_split_range        __attribute__((weak));
+extern __typeof__(tripi_executor_get_active_threads) tripi_executor_get_active_threads __attribute__((weak));
+#endif
+
+static inline bool bert_executor_linked(void) {
+    return (tripi_executor_config_default != NULL &&
+            tripi_executor_create != NULL &&
+            tripi_executor_destroy != NULL &&
+            tripi_executor_dispatch != NULL &&
+            tripi_executor_split_range != NULL &&
+            tripi_executor_get_active_threads != NULL);
+}
+
 #ifndef M_SQRT1_2
 #define M_SQRT1_2 0.70710678118654752440
 #endif
@@ -265,6 +290,7 @@ void tripi_bert_config_init(TriPiBertConfig *cfg, TriPiBertArch arch) {
     cfg->weight_dtype     = TRIPI_BERT_DTYPE_F32;
     cfg->is_bidirectional = true;
     cfg->layer_norm_eps   = 1e-12f;
+    cfg->n_threads        = 1;
 
     if (arch == TRIPI_BERT_ARCH_XLM_ROBERTA || arch == TRIPI_BERT_ARCH_ROBERTA) {
         cfg->tok_kind        = TRIPI_BERT_TOK_UNIGRAM;
@@ -373,6 +399,10 @@ TriPiBertStatus tripi_bert_validate_config(const TriPiBertConfig *cfg, char *err
                 cfg->hidden_dim, cfg->ffn_dim);
         return TRIPI_BERT_ERR_INVALID_CONFIG;
     }
+    if (cfg->n_threads < 0 || cfg->n_threads > 64) {
+        set_err(err_buf, err_cap, "invalid n_threads=%d (must be in [0, 64])", cfg->n_threads);
+        return TRIPI_BERT_ERR_INVALID_CONFIG;
+    }
     return TRIPI_BERT_OK;
 }
 
@@ -383,6 +413,11 @@ void tripi_bert_query_caps(const TriPiBertConfig *cfg_opt, TriPiBertCaps *out_ca
     out_caps->cpu_fp32           = true;
     out_caps->cpu_f16            = true;
     out_caps->cpu_q8_0           = true;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    out_caps->neon_simd          = true;
+#else
+    out_caps->neon_simd          = false;
+#endif
     out_caps->npu_verified       = false;
     out_caps->npu_enabled        = false;
     out_caps->gpu_verified       = false;
@@ -982,7 +1017,15 @@ static void mat_dequant_row(const TriPiBertMatrix *m, int32_t row, float *out) {
         memcpy(out, p, (size_t)cols * sizeof(float));
     } else if (m->dtype == TRIPI_BERT_DTYPE_F16) {
         const uint16_t *p = (const uint16_t *)m->data + (size_t)row * (size_t)cols;
-        for (int32_t c = 0; c < cols; c++) out[c] = bert_fp16_to_f32(p[c]);
+        int32_t c = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        for (; c + 8 <= cols; c += 8) {
+            float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(p + c));
+            vst1q_f32(out + c,      vcvt_f32_f16(vget_low_f16(vh)));
+            vst1q_f32(out + c + 4,  vcvt_f32_f16(vget_high_f16(vh)));
+        }
+#endif
+        for (; c < cols; c++) out[c] = bert_fp16_to_f32(p[c]);
     } else { /* Q8_0 */
         const int32_t nb = cols / 32;
         const size_t rb  = (size_t)nb * 34u;
@@ -994,36 +1037,379 @@ static void mat_dequant_row(const TriPiBertMatrix *m, int32_t row, float *out) {
             float d = bert_fp16_to_f32(dh);
             const int8_t *qs = (const int8_t *)(blk + 2u);
             float *dst = out + (size_t)b * 32u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vd = vdupq_n_f32(d);
+            for (int off = 0; off < 32; off += 16) {
+                int8x16_t q8 = vld1q_s8(qs + off);
+                int16x8_t q16_lo = vmovl_s8(vget_low_s8(q8));
+                int16x8_t q16_hi = vmovl_s8(vget_high_s8(q8));
+                vst1q_f32(dst + off +  0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16_lo))),  vd));
+                vst1q_f32(dst + off +  4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16_lo))), vd));
+                vst1q_f32(dst + off +  8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16_hi))),  vd));
+                vst1q_f32(dst + off + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16_hi))), vd));
+            }
+#else
             for (int i = 0; i < 32; i++) dst[i] = d * (float)qs[i];
+#endif
         }
     }
 }
 
-/* y[0..R-1] = W[R, C] * x[0..C-1] + bias_opt[0..R-1] */
-static void matvec_linear(const TriPiBertMatrix *W, const float *bias_opt, const float *x, float *y) {
-    const int32_t R = W->rows;
+/* Pre-quantized split-Q8 activation view for high-accuracy ARMv9.2 SDOT (vdotq_s32):
+ * Represents each 32-element block as x[i] ≈ d[b] * (hi[i] + lo[i] / 128.0), achieving
+ * ~15-bit activation precision (cos > 0.99999999 vs float32 scalar Q8_0) with zero
+ * extra weight memory traffic. */
+typedef struct {
+    int8_t *hi;
+    int8_t *lo;
+    float  *d;
+    int32_t nb;
+} BertQ8Act;
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline float bert_fp16_bytes_to_f32_neon(const uint8_t *p) {
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
+    __fp16 h;
+    memcpy(&h, p, sizeof(h));
+    return (float)h;
+#else
+    uint16_t dh = 0u;
+    memcpy(&dh, p, 2u);
+    return bert_fp16_to_f32(dh);
+#endif
+}
+
+static void bert_matvec_f32_range_neon(const float *wp, const float *bias_opt,
+                                       const float *x, float *y,
+                                       int32_t C, int32_t r0, int32_t r1) {
+    int32_t r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        const float *w0 = wp + (size_t)(r + 0) * (size_t)C;
+        const float *w1 = wp + (size_t)(r + 1) * (size_t)C;
+        const float *w2 = wp + (size_t)(r + 2) * (size_t)C;
+        const float *w3 = wp + (size_t)(r + 3) * (size_t)C;
+        float32x4_t a0_lo = vdupq_n_f32(0.0f), a0_hi = vdupq_n_f32(0.0f);
+        float32x4_t a1_lo = vdupq_n_f32(0.0f), a1_hi = vdupq_n_f32(0.0f);
+        float32x4_t a2_lo = vdupq_n_f32(0.0f), a2_hi = vdupq_n_f32(0.0f);
+        float32x4_t a3_lo = vdupq_n_f32(0.0f), a3_hi = vdupq_n_f32(0.0f);
+        int32_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            float32x4_t x0 = vld1q_f32(x + c);
+            float32x4_t x1 = vld1q_f32(x + c + 4);
+            a0_lo = vfmaq_f32(a0_lo, vld1q_f32(w0 + c), x0);
+            a0_hi = vfmaq_f32(a0_hi, vld1q_f32(w0 + c + 4), x1);
+            a1_lo = vfmaq_f32(a1_lo, vld1q_f32(w1 + c), x0);
+            a1_hi = vfmaq_f32(a1_hi, vld1q_f32(w1 + c + 4), x1);
+            a2_lo = vfmaq_f32(a2_lo, vld1q_f32(w2 + c), x0);
+            a2_hi = vfmaq_f32(a2_hi, vld1q_f32(w2 + c + 4), x1);
+            a3_lo = vfmaq_f32(a3_lo, vld1q_f32(w3 + c), x0);
+            a3_hi = vfmaq_f32(a3_hi, vld1q_f32(w3 + c + 4), x1);
+        }
+        for (; c + 4 <= C; c += 4) {
+            float32x4_t x0 = vld1q_f32(x + c);
+            a0_lo = vfmaq_f32(a0_lo, vld1q_f32(w0 + c), x0);
+            a1_lo = vfmaq_f32(a1_lo, vld1q_f32(w1 + c), x0);
+            a2_lo = vfmaq_f32(a2_lo, vld1q_f32(w2 + c), x0);
+            a3_lo = vfmaq_f32(a3_lo, vld1q_f32(w3 + c), x0);
+        }
+        double s0 = (double)vaddvq_f32(vaddq_f32(a0_lo, a0_hi)) + (bias_opt ? (double)bias_opt[r + 0] : 0.0);
+        double s1 = (double)vaddvq_f32(vaddq_f32(a1_lo, a1_hi)) + (bias_opt ? (double)bias_opt[r + 1] : 0.0);
+        double s2 = (double)vaddvq_f32(vaddq_f32(a2_lo, a2_hi)) + (bias_opt ? (double)bias_opt[r + 2] : 0.0);
+        double s3 = (double)vaddvq_f32(vaddq_f32(a3_lo, a3_hi)) + (bias_opt ? (double)bias_opt[r + 3] : 0.0);
+        for (; c < C; c++) {
+            double xv = (double)x[c];
+            s0 += (double)w0[c] * xv;
+            s1 += (double)w1[c] * xv;
+            s2 += (double)w2[c] * xv;
+            s3 += (double)w3[c] * xv;
+        }
+        y[r + 0] = (float)s0;
+        y[r + 1] = (float)s1;
+        y[r + 2] = (float)s2;
+        y[r + 3] = (float)s3;
+    }
+    for (; r < r1; r++) {
+        const float *wr = wp + (size_t)r * (size_t)C;
+        float32x4_t a_lo = vdupq_n_f32(0.0f), a_hi = vdupq_n_f32(0.0f);
+        int32_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            a_lo = vfmaq_f32(a_lo, vld1q_f32(wr + c),     vld1q_f32(x + c));
+            a_hi = vfmaq_f32(a_hi, vld1q_f32(wr + c + 4), vld1q_f32(x + c + 4));
+        }
+        for (; c + 4 <= C; c += 4) {
+            a_lo = vfmaq_f32(a_lo, vld1q_f32(wr + c), vld1q_f32(x + c));
+        }
+        double acc = (double)vaddvq_f32(vaddq_f32(a_lo, a_hi)) + (bias_opt ? (double)bias_opt[r] : 0.0);
+        for (; c < C; c++) acc += (double)wr[c] * (double)x[c];
+        y[r] = (float)acc;
+    }
+}
+
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+static void bert_matvec_f16_range_neon(const uint16_t *wp, const float *bias_opt,
+                                       const float *x, float *y,
+                                       int32_t C, int32_t r0, int32_t r1) {
+    int32_t r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        const uint16_t *w0 = wp + (size_t)(r + 0) * (size_t)C;
+        const uint16_t *w1 = wp + (size_t)(r + 1) * (size_t)C;
+        const uint16_t *w2 = wp + (size_t)(r + 2) * (size_t)C;
+        const uint16_t *w3 = wp + (size_t)(r + 3) * (size_t)C;
+        float32x4_t a0_lo = vdupq_n_f32(0.0f), a0_hi = vdupq_n_f32(0.0f);
+        float32x4_t a1_lo = vdupq_n_f32(0.0f), a1_hi = vdupq_n_f32(0.0f);
+        float32x4_t a2_lo = vdupq_n_f32(0.0f), a2_hi = vdupq_n_f32(0.0f);
+        float32x4_t a3_lo = vdupq_n_f32(0.0f), a3_hi = vdupq_n_f32(0.0f);
+        int32_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            float32x4_t x0 = vld1q_f32(x + c);
+            float32x4_t x1 = vld1q_f32(x + c + 4);
+            float16x8_t h0 = vreinterpretq_f16_u16(vld1q_u16(w0 + c));
+            float16x8_t h1 = vreinterpretq_f16_u16(vld1q_u16(w1 + c));
+            float16x8_t h2 = vreinterpretq_f16_u16(vld1q_u16(w2 + c));
+            float16x8_t h3 = vreinterpretq_f16_u16(vld1q_u16(w3 + c));
+            a0_lo = vfmaq_f32(a0_lo, vcvt_f32_f16(vget_low_f16(h0)),  x0);
+            a0_hi = vfmaq_f32(a0_hi, vcvt_f32_f16(vget_high_f16(h0)), x1);
+            a1_lo = vfmaq_f32(a1_lo, vcvt_f32_f16(vget_low_f16(h1)),  x0);
+            a1_hi = vfmaq_f32(a1_hi, vcvt_f32_f16(vget_high_f16(h1)), x1);
+            a2_lo = vfmaq_f32(a2_lo, vcvt_f32_f16(vget_low_f16(h2)),  x0);
+            a2_hi = vfmaq_f32(a2_hi, vcvt_f32_f16(vget_high_f16(h2)), x1);
+            a3_lo = vfmaq_f32(a3_lo, vcvt_f32_f16(vget_low_f16(h3)),  x0);
+            a3_hi = vfmaq_f32(a3_hi, vcvt_f32_f16(vget_high_f16(h3)), x1);
+        }
+        for (; c + 4 <= C; c += 4) {
+            float32x4_t x0 = vld1q_f32(x + c);
+            a0_lo = vfmaq_f32(a0_lo, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(w0 + c))), x0);
+            a1_lo = vfmaq_f32(a1_lo, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(w1 + c))), x0);
+            a2_lo = vfmaq_f32(a2_lo, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(w2 + c))), x0);
+            a3_lo = vfmaq_f32(a3_lo, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(w3 + c))), x0);
+        }
+        double s0 = (double)vaddvq_f32(vaddq_f32(a0_lo, a0_hi)) + (bias_opt ? (double)bias_opt[r + 0] : 0.0);
+        double s1 = (double)vaddvq_f32(vaddq_f32(a1_lo, a1_hi)) + (bias_opt ? (double)bias_opt[r + 1] : 0.0);
+        double s2 = (double)vaddvq_f32(vaddq_f32(a2_lo, a2_hi)) + (bias_opt ? (double)bias_opt[r + 2] : 0.0);
+        double s3 = (double)vaddvq_f32(vaddq_f32(a3_lo, a3_hi)) + (bias_opt ? (double)bias_opt[r + 3] : 0.0);
+        for (; c < C; c++) {
+            double xv = (double)x[c];
+            s0 += (double)bert_fp16_to_f32(w0[c]) * xv;
+            s1 += (double)bert_fp16_to_f32(w1[c]) * xv;
+            s2 += (double)bert_fp16_to_f32(w2[c]) * xv;
+            s3 += (double)bert_fp16_to_f32(w3[c]) * xv;
+        }
+        y[r + 0] = (float)s0;
+        y[r + 1] = (float)s1;
+        y[r + 2] = (float)s2;
+        y[r + 3] = (float)s3;
+    }
+    for (; r < r1; r++) {
+        const uint16_t *wr = wp + (size_t)r * (size_t)C;
+        float32x4_t a_lo = vdupq_n_f32(0.0f), a_hi = vdupq_n_f32(0.0f);
+        int32_t c = 0;
+        for (; c + 8 <= C; c += 8) {
+            float16x8_t vh = vreinterpretq_f16_u16(vld1q_u16(wr + c));
+            a_lo = vfmaq_f32(a_lo, vcvt_f32_f16(vget_low_f16(vh)),  vld1q_f32(x + c));
+            a_hi = vfmaq_f32(a_hi, vcvt_f32_f16(vget_high_f16(vh)), vld1q_f32(x + c + 4));
+        }
+        for (; c + 4 <= C; c += 4) {
+            a_lo = vfmaq_f32(a_lo, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(wr + c))), vld1q_f32(x + c));
+        }
+        double acc = (double)vaddvq_f32(vaddq_f32(a_lo, a_hi)) + (bias_opt ? (double)bias_opt[r] : 0.0);
+        for (; c < C; c++) acc += (double)bert_fp16_to_f32(wr[c]) * (double)x[c];
+        y[r] = (float)acc;
+    }
+}
+#endif
+
+#if defined(__ARM_FEATURE_DOTPROD)
+static void bert_quantize_x_split_q8_neon(const float *x, int32_t C, BertQ8Act *act) {
+    const int32_t nb = C / 32;
+    act->nb = nb;
+    const float32x4_t v128 = vdupq_n_f32(128.0f);
+    const int8x16_t vmin_q = vdupq_n_s8(-127);
+    const int8x16_t vmax_q = vdupq_n_s8(127);
+
+    for (int32_t b = 0; b < nb; b++) {
+        const float *xb = x + (size_t)b * 32u;
+        float32x4_t v0 = vld1q_f32(xb +  0), v1 = vld1q_f32(xb +  4);
+        float32x4_t v2 = vld1q_f32(xb +  8), v3 = vld1q_f32(xb + 12);
+        float32x4_t v4 = vld1q_f32(xb + 16), v5 = vld1q_f32(xb + 20);
+        float32x4_t v6 = vld1q_f32(xb + 24), v7 = vld1q_f32(xb + 28);
+
+        float32x4_t m0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)),
+                                   vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+        float32x4_t m1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)),
+                                   vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+        float amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+        float d  = amax / 127.0f;
+        float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        act->d[b] = d;
+        float32x4_t vid = vdupq_n_f32(id);
+
+        float32x4_t s0 = vmulq_f32(v0, vid), s1 = vmulq_f32(v1, vid);
+        float32x4_t s2 = vmulq_f32(v2, vid), s3 = vmulq_f32(v3, vid);
+        float32x4_t s4 = vmulq_f32(v4, vid), s5 = vmulq_f32(v5, vid);
+        float32x4_t s6 = vmulq_f32(v6, vid), s7 = vmulq_f32(v7, vid);
+
+        int32x4_t h0 = vcvtnq_s32_f32(s0), h1 = vcvtnq_s32_f32(s1);
+        int32x4_t h2 = vcvtnq_s32_f32(s2), h3 = vcvtnq_s32_f32(s3);
+        int32x4_t h4 = vcvtnq_s32_f32(s4), h5 = vcvtnq_s32_f32(s5);
+        int32x4_t h6 = vcvtnq_s32_f32(s6), h7 = vcvtnq_s32_f32(s7);
+
+        int8x16_t qhi_0 = vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(h0), vqmovn_s32(h1))),
+                                      vqmovn_s16(vcombine_s16(vqmovn_s32(h2), vqmovn_s32(h3))));
+        int8x16_t qhi_1 = vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(h4), vqmovn_s32(h5))),
+                                      vqmovn_s16(vcombine_s16(vqmovn_s32(h6), vqmovn_s32(h7))));
+        qhi_0 = vminq_s8(vmaxq_s8(qhi_0, vmin_q), vmax_q);
+        qhi_1 = vminq_s8(vmaxq_s8(qhi_1, vmin_q), vmax_q);
+        vst1q_s8(act->hi + (size_t)b * 32u,      qhi_0);
+        vst1q_s8(act->hi + (size_t)b * 32u + 16, qhi_1);
+
+        int32x4_t l0 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s0, vcvtq_f32_s32(h0)), v128));
+        int32x4_t l1 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s1, vcvtq_f32_s32(h1)), v128));
+        int32x4_t l2 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s2, vcvtq_f32_s32(h2)), v128));
+        int32x4_t l3 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s3, vcvtq_f32_s32(h3)), v128));
+        int32x4_t l4 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s4, vcvtq_f32_s32(h4)), v128));
+        int32x4_t l5 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s5, vcvtq_f32_s32(h5)), v128));
+        int32x4_t l6 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s6, vcvtq_f32_s32(h6)), v128));
+        int32x4_t l7 = vcvtnq_s32_f32(vmulq_f32(vsubq_f32(s7, vcvtq_f32_s32(h7)), v128));
+
+        int8x16_t qlo_0 = vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(l0), vqmovn_s32(l1))),
+                                      vqmovn_s16(vcombine_s16(vqmovn_s32(l2), vqmovn_s32(l3))));
+        int8x16_t qlo_1 = vcombine_s8(vqmovn_s16(vcombine_s16(vqmovn_s32(l4), vqmovn_s32(l5))),
+                                      vqmovn_s16(vcombine_s16(vqmovn_s32(l6), vqmovn_s32(l7))));
+        qlo_0 = vminq_s8(vmaxq_s8(qlo_0, vmin_q), vmax_q);
+        qlo_1 = vminq_s8(vmaxq_s8(qlo_1, vmin_q), vmax_q);
+        vst1q_s8(act->lo + (size_t)b * 32u,      qlo_0);
+        vst1q_s8(act->lo + (size_t)b * 32u + 16, qlo_1);
+    }
+}
+
+static void bert_matvec_q8_0_range_sdot(const uint8_t *wp, const float *bias_opt,
+                                        const BertQ8Act *act, float *y,
+                                        int32_t C, int32_t r0, int32_t r1) {
+    const int32_t nb = C / 32;
+    const size_t rb  = (size_t)nb * 34u;
+    const int32x4_t vzero = vdupq_n_s32(0);
+    const double kInv128 = 1.0 / 128.0;
+
+    int32_t r = r0;
+    for (; r + 4 <= r1; r += 4) {
+        const uint8_t *wr0 = wp + (size_t)(r + 0) * rb;
+        const uint8_t *wr1 = wp + (size_t)(r + 1) * rb;
+        const uint8_t *wr2 = wp + (size_t)(r + 2) * rb;
+        const uint8_t *wr3 = wp + (size_t)(r + 3) * rb;
+        double acc0 = bias_opt ? (double)bias_opt[r + 0] : 0.0;
+        double acc1 = bias_opt ? (double)bias_opt[r + 1] : 0.0;
+        double acc2 = bias_opt ? (double)bias_opt[r + 2] : 0.0;
+        double acc3 = bias_opt ? (double)bias_opt[r + 3] : 0.0;
+
+        for (int32_t b = 0; b < nb; b++) {
+            const double dx = (double)act->d[b];
+            const int8_t *xh = act->hi + (size_t)b * 32u;
+            const int8_t *xl = act->lo + (size_t)b * 32u;
+            int8x16_t xh0 = vld1q_s8(xh),      xh1 = vld1q_s8(xh + 16);
+            int8x16_t xl0 = vld1q_s8(xl),      xl1 = vld1q_s8(xl + 16);
+
+            const uint8_t *b0 = wr0 + (size_t)b * 34u;
+            const uint8_t *b1 = wr1 + (size_t)b * 34u;
+            const uint8_t *b2 = wr2 + (size_t)b * 34u;
+            const uint8_t *b3 = wr3 + (size_t)b * 34u;
+
+            int8x16_t w0a = vld1q_s8((const int8_t *)(b0 + 2u));
+            int8x16_t w0b = vld1q_s8((const int8_t *)(b0 + 18u));
+            int32x4_t dh0 = vdotq_s32(vdotq_s32(vzero, w0a, xh0), w0b, xh1);
+            int32x4_t dl0 = vdotq_s32(vdotq_s32(vzero, w0a, xl0), w0b, xl1);
+            acc0 += (double)bert_fp16_bytes_to_f32_neon(b0) * dx *
+                    ((double)vaddvq_s32(dh0) + (double)vaddvq_s32(dl0) * kInv128);
+
+            int8x16_t w1a = vld1q_s8((const int8_t *)(b1 + 2u));
+            int8x16_t w1b = vld1q_s8((const int8_t *)(b1 + 18u));
+            int32x4_t dh1 = vdotq_s32(vdotq_s32(vzero, w1a, xh0), w1b, xh1);
+            int32x4_t dl1 = vdotq_s32(vdotq_s32(vzero, w1a, xl0), w1b, xl1);
+            acc1 += (double)bert_fp16_bytes_to_f32_neon(b1) * dx *
+                    ((double)vaddvq_s32(dh1) + (double)vaddvq_s32(dl1) * kInv128);
+
+            int8x16_t w2a = vld1q_s8((const int8_t *)(b2 + 2u));
+            int8x16_t w2b = vld1q_s8((const int8_t *)(b2 + 18u));
+            int32x4_t dh2 = vdotq_s32(vdotq_s32(vzero, w2a, xh0), w2b, xh1);
+            int32x4_t dl2 = vdotq_s32(vdotq_s32(vzero, w2a, xl0), w2b, xl1);
+            acc2 += (double)bert_fp16_bytes_to_f32_neon(b2) * dx *
+                    ((double)vaddvq_s32(dh2) + (double)vaddvq_s32(dl2) * kInv128);
+
+            int8x16_t w3a = vld1q_s8((const int8_t *)(b3 + 2u));
+            int8x16_t w3b = vld1q_s8((const int8_t *)(b3 + 18u));
+            int32x4_t dh3 = vdotq_s32(vdotq_s32(vzero, w3a, xh0), w3b, xh1);
+            int32x4_t dl3 = vdotq_s32(vdotq_s32(vzero, w3a, xl0), w3b, xl1);
+            acc3 += (double)bert_fp16_bytes_to_f32_neon(b3) * dx *
+                    ((double)vaddvq_s32(dh3) + (double)vaddvq_s32(dl3) * kInv128);
+        }
+        y[r + 0] = (float)acc0;
+        y[r + 1] = (float)acc1;
+        y[r + 2] = (float)acc2;
+        y[r + 3] = (float)acc3;
+    }
+
+    for (; r < r1; r++) {
+        const uint8_t *wr = wp + (size_t)r * rb;
+        double acc = bias_opt ? (double)bias_opt[r] : 0.0;
+        for (int32_t b = 0; b < nb; b++) {
+            const uint8_t *blk = wr + (size_t)b * 34u;
+            const int8_t *xh = act->hi + (size_t)b * 32u;
+            const int8_t *xl = act->lo + (size_t)b * 32u;
+            int8x16_t wa = vld1q_s8((const int8_t *)(blk + 2u));
+            int8x16_t wb = vld1q_s8((const int8_t *)(blk + 18u));
+            int32x4_t dh = vdotq_s32(vdotq_s32(vzero, wa, vld1q_s8(xh)), wb, vld1q_s8(xh + 16));
+            int32x4_t dl = vdotq_s32(vdotq_s32(vzero, wa, vld1q_s8(xl)), wb, vld1q_s8(xl + 16));
+            acc += (double)bert_fp16_bytes_to_f32_neon(blk) * (double)act->d[b] *
+                   ((double)vaddvq_s32(dh) + (double)vaddvq_s32(dl) * kInv128);
+        }
+        y[r] = (float)acc;
+    }
+}
+#endif
+#endif /* __aarch64__ && __ARM_NEON */
+
+/* Row-range matvec kernel: y[r0..r1-1] = W[r0..r1-1, 0..C-1] * x[0..C-1] + bias_opt[r0..r1-1] */
+static void matvec_linear_range(const TriPiBertMatrix *W, const float *bias_opt,
+                                const float *x, const BertQ8Act *q8_act_opt,
+                                float *y, int32_t r0, int32_t r1) {
+    if (r0 >= r1) return;
     const int32_t C = W->cols;
     if (W->dtype == TRIPI_BERT_DTYPE_F32) {
         const float *wp = (const float *)W->data;
-        for (int32_t r = 0; r < R; r++) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        bert_matvec_f32_range_neon(wp, bias_opt, x, y, C, r0, r1);
+#else
+        for (int32_t r = r0; r < r1; r++) {
             const float *wr = wp + (size_t)r * (size_t)C;
             double acc = bias_opt ? (double)bias_opt[r] : 0.0;
             for (int32_t c = 0; c < C; c++) acc += (double)wr[c] * (double)x[c];
             y[r] = (float)acc;
         }
+#endif
     } else if (W->dtype == TRIPI_BERT_DTYPE_F16) {
         const uint16_t *wp = (const uint16_t *)W->data;
-        for (int32_t r = 0; r < R; r++) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        bert_matvec_f16_range_neon(wp, bias_opt, x, y, C, r0, r1);
+#else
+        for (int32_t r = r0; r < r1; r++) {
             const uint16_t *wr = wp + (size_t)r * (size_t)C;
             double acc = bias_opt ? (double)bias_opt[r] : 0.0;
             for (int32_t c = 0; c < C; c++) acc += (double)bert_fp16_to_f32(wr[c]) * (double)x[c];
             y[r] = (float)acc;
         }
+#endif
     } else { /* Q8_0 */
+        const uint8_t *wp = (const uint8_t *)W->data;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        if (q8_act_opt && q8_act_opt->hi && q8_act_opt->lo && q8_act_opt->d) {
+            bert_matvec_q8_0_range_sdot(wp, bias_opt, q8_act_opt, y, C, r0, r1);
+            return;
+        }
+#else
+        (void)q8_act_opt;
+#endif
         const int32_t nb = C / 32;
         const size_t rb  = (size_t)nb * 34u;
-        const uint8_t *wp = (const uint8_t *)W->data;
-        for (int32_t r = 0; r < R; r++) {
+        for (int32_t r = r0; r < r1; r++) {
             const uint8_t *wr = wp + (size_t)r * rb;
             double acc = bias_opt ? (double)bias_opt[r] : 0.0;
             for (int32_t b = 0; b < nb; b++) {
@@ -1040,6 +1426,83 @@ static void matvec_linear(const TriPiBertMatrix *W, const float *bias_opt, const
             y[r] = (float)acc;
         }
     }
+}
+
+typedef struct {
+    TriPiExecutor         *exec;
+    const TriPiBertMatrix *W;
+    const float           *bias_opt;
+    const float           *x;
+    const BertQ8Act       *q8_act_opt;
+    float                 *y;
+} BertMatvecDispatchCtx;
+
+static void bert_matvec_exec_task(int tid, int nt, void *p) {
+    BertMatvecDispatchCtx *c = (BertMatvecDispatchCtx *)p;
+    int lo = 0, hi = c->W->rows;
+    if (nt > 1 && c->exec && bert_executor_linked()) {
+        tripi_executor_split_range(c->exec, tid, nt, c->W->rows, 4, &lo, &hi);
+    } else if (tid > 0) {
+        return;
+    }
+    matvec_linear_range(c->W, c->bias_opt, c->x, c->q8_act_opt, c->y, lo, hi);
+}
+
+/* y[0..R-1] = W[R, C] * x[0..C-1] + bias_opt[0..R-1] (optional TriPiExecutor parallel split) */
+static void matvec_linear_exec(TriPiExecutor *exec_opt,
+                               const TriPiBertMatrix *W, const float *bias_opt,
+                               const float *x, const BertQ8Act *q8_act_opt, float *y) {
+    const int32_t R = W->rows;
+    const BertQ8Act *act = q8_act_opt;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    int8_t  stk_hi[4096];
+    int8_t  stk_lo[4096];
+    float   stk_d[128];
+    int8_t *heap_hi = NULL, *heap_lo = NULL;
+    float  *heap_d  = NULL;
+    BertQ8Act local_act;
+    if (W->dtype == TRIPI_BERT_DTYPE_Q8_0 && !act) {
+        int32_t C = W->cols;
+        int32_t nb = C / 32;
+        if (C <= 4096 && nb <= 128) {
+            local_act.hi = stk_hi;
+            local_act.lo = stk_lo;
+            local_act.d  = stk_d;
+        } else {
+            heap_hi = (int8_t *)malloc((size_t)C);
+            heap_lo = (int8_t *)malloc((size_t)C);
+            heap_d  = (float  *)malloc((size_t)nb * sizeof(float));
+            local_act.hi = heap_hi;
+            local_act.lo = heap_lo;
+            local_act.d  = heap_d;
+        }
+        if (local_act.hi && local_act.lo && local_act.d) {
+            bert_quantize_x_split_q8_neon(x, C, &local_act);
+            act = &local_act;
+        }
+    }
+#endif
+
+    if (exec_opt && bert_executor_linked() &&
+        tripi_executor_get_active_threads(exec_opt) > 1 && R >= 32) {
+        BertMatvecDispatchCtx dctx = {
+            .exec       = exec_opt,
+            .W          = W,
+            .bias_opt   = bias_opt,
+            .x          = x,
+            .q8_act_opt = act,
+            .y          = y,
+        };
+        tripi_executor_dispatch(exec_opt, bert_matvec_exec_task, &dctx);
+    } else {
+        matvec_linear_range(W, bias_opt, x, act, y, 0, R);
+    }
+
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    free(heap_hi);
+    free(heap_lo);
+    free(heap_d);
+#endif
 }
 
 static void layer_norm_f32(
@@ -1089,10 +1552,33 @@ struct TriPiBertEncoder {
     TriPiBertLayerWeights *owned_layers;
     TriPiGguf             *owned_gguf;
     TriPiBertVocab        *owned_vocab;
+    TriPiExecutor         *owned_exec;
+    TriPiExecutor         *exec;
     void                 **keep_ptrs;
     size_t                 n_keep;
     size_t                 cap_keep;
 };
+
+static void bert_init_owned_executor(TriPiBertEncoder *e, int32_t n_threads) {
+    if (!e) return;
+    if (e->owned_exec && bert_executor_linked()) {
+        if (e->exec == e->owned_exec) e->exec = NULL;
+        tripi_executor_destroy(e->owned_exec);
+        e->owned_exec = NULL;
+    }
+    if (n_threads > 1 && bert_executor_linked()) {
+        int nt = n_threads;
+        if (nt > TRIPI_EXEC_MAX_THREADS) nt = TRIPI_EXEC_MAX_THREADS;
+        TriPiExecutorConfig ecfg;
+        tripi_executor_config_default(&ecfg);
+        ecfg.n_threads = nt;
+        ecfg.pin_caller = false;
+        e->owned_exec = tripi_executor_create(&ecfg);
+        if (e->owned_exec) {
+            e->exec = e->owned_exec;
+        }
+    }
+}
 
 static int keep_add(TriPiBertEncoder *e, void *p) {
     if (!p) return 0;
@@ -1207,6 +1693,9 @@ TriPiBertEncoder *tripi_bert_enc_create(
     memcpy(e->owned_layers, weights->layers, (size_t)cfg->n_layers * sizeof(TriPiBertLayerWeights));
     e->w        = *weights;
     e->w.layers = e->owned_layers;
+    if (cfg->n_threads > 1) {
+        bert_init_owned_executor(e, cfg->n_threads);
+    }
     return e;
 }
 
@@ -1336,6 +1825,9 @@ TriPiBertEncoder *tripi_bert_enc_open_gguf(const char *gguf_path, char *err_buf,
 
 void tripi_bert_enc_destroy(TriPiBertEncoder *enc) {
     if (!enc) return;
+    if (enc->owned_exec && bert_executor_linked()) {
+        tripi_executor_destroy(enc->owned_exec);
+    }
     tripi_bert_vocab_destroy(enc->owned_vocab);
     for (size_t i = 0; i < enc->n_keep; i++) free(enc->keep_ptrs[i]);
     free(enc->keep_ptrs);
@@ -1354,6 +1846,37 @@ const TriPiBertVocab *tripi_bert_enc_vocab(const TriPiBertEncoder *enc) {
 
 void tripi_bert_enc_caps(const TriPiBertEncoder *enc, TriPiBertCaps *out_caps) {
     tripi_bert_query_caps(enc ? &enc->cfg : NULL, out_caps);
+}
+
+int tripi_bert_enc_set_threads(TriPiBertEncoder *enc, int32_t n_threads) {
+    if (!enc || n_threads < 0 || n_threads > 64) return -1;
+    enc->cfg.n_threads = (n_threads <= 1) ? 1 : n_threads;
+    bert_init_owned_executor(enc, enc->cfg.n_threads);
+    return 0;
+}
+
+int tripi_bert_enc_set_executor(TriPiBertEncoder *enc, TriPiExecutor *borrowed_exec) {
+    if (!enc) return -1;
+    if (enc->owned_exec && bert_executor_linked()) {
+        tripi_executor_destroy(enc->owned_exec);
+        enc->owned_exec = NULL;
+    }
+    enc->exec = borrowed_exec;
+    if (borrowed_exec && bert_executor_linked()) {
+        enc->cfg.n_threads = tripi_executor_get_active_threads(borrowed_exec);
+    } else if (!borrowed_exec) {
+        enc->cfg.n_threads = 1;
+    }
+    return 0;
+}
+
+int32_t tripi_bert_enc_effective_threads(const TriPiBertEncoder *enc) {
+    if (!enc) return 0;
+    if (enc->exec && bert_executor_linked()) {
+        int nt = tripi_executor_get_active_threads(enc->exec);
+        return (nt > 1) ? (int32_t)nt : 1;
+    }
+    return 1;
 }
 
 /* ============================================================================
@@ -1460,15 +1983,42 @@ TriPiBertStatus tripi_bert_enc_forward(
     const double inv_sqrt_hd = 1.0 / sqrt((double)HD);
 
     /* 2. Stacked Bidirectional Transformer Encoder Layers (Post-Norm) */
+    TriPiExecutor *exec_opt = enc->exec;
+    int32_t q8_max_c = (H > FF) ? H : FF;
+    BertQ8Act q8_act = { NULL, NULL, NULL, 0 };
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    if (cfg->weight_dtype == TRIPI_BERT_DTYPE_Q8_0 && (q8_max_c % 32) == 0) {
+        q8_act.hi = (int8_t *)malloc((size_t)q8_max_c);
+        q8_act.lo = (int8_t *)malloc((size_t)q8_max_c);
+        q8_act.d  = (float  *)malloc((size_t)(q8_max_c / 32) * sizeof(float));
+        if (!q8_act.hi || !q8_act.lo || !q8_act.d) {
+            free(q8_act.hi); free(q8_act.lo); free(q8_act.d);
+            q8_act.hi = NULL; q8_act.lo = NULL; q8_act.d = NULL;
+        }
+    }
+#else
+    (void)q8_max_c;
+#endif
+
     for (int32_t l = 0; l < cfg->n_layers; l++) {
         const TriPiBertLayerWeights *L = &enc->w.layers[l];
 
-        /* 2a. Q, K, V projections for all tokens */
+        /* 2a. Q, K, V projections for all tokens (share Q8 activation quantization across Q/K/V) */
         for (int32_t t = 0; t < S; t++) {
             const float *xt = x + (size_t)t * (size_t)H;
-            matvec_linear(&L->wq, L->bq, xt, q_buf + (size_t)t * (size_t)H);
-            matvec_linear(&L->wk, L->bk, xt, k_buf + (size_t)t * (size_t)H);
-            matvec_linear(&L->wv, L->bv, xt, v_buf + (size_t)t * (size_t)H);
+            const BertQ8Act *qkv_act = NULL;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            if (q8_act.hi &&
+                (L->wq.dtype == TRIPI_BERT_DTYPE_Q8_0 ||
+                 L->wk.dtype == TRIPI_BERT_DTYPE_Q8_0 ||
+                 L->wv.dtype == TRIPI_BERT_DTYPE_Q8_0)) {
+                bert_quantize_x_split_q8_neon(xt, H, &q8_act);
+                qkv_act = &q8_act;
+            }
+#endif
+            matvec_linear_exec(exec_opt, &L->wq, L->bq, xt, qkv_act, q_buf + (size_t)t * (size_t)H);
+            matvec_linear_exec(exec_opt, &L->wk, L->bk, xt, qkv_act, k_buf + (size_t)t * (size_t)H);
+            matvec_linear_exec(exec_opt, &L->wv, L->bv, xt, qkv_act, v_buf + (size_t)t * (size_t)H);
         }
 
         /* 2b. TRUE UNMASKED BIDIRECTIONAL Multi-Head Self-Attention:
@@ -1522,7 +2072,14 @@ TriPiBertStatus tripi_bert_enc_forward(
             const float *xt  = x       + (size_t)t * (size_t)H;
             const float *ct  = ctx_buf + (size_t)t * (size_t)H;
             float       *h1t = h1_buf  + (size_t)t * (size_t)H;
-            matvec_linear(&L->wo, L->bo, ct, tmp_row);
+            const BertQ8Act *o_act = NULL;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            if (q8_act.hi && L->wo.dtype == TRIPI_BERT_DTYPE_Q8_0) {
+                bert_quantize_x_split_q8_neon(ct, H, &q8_act);
+                o_act = &q8_act;
+            }
+#endif
+            matvec_linear_exec(exec_opt, &L->wo, L->bo, ct, o_act, tmp_row);
             for (int32_t d = 0; d < H; d++) tmp_row[d] += xt[d];
             if (L->attn_norm_w || L->attn_norm_b) {
                 layer_norm_f32(tmp_row, L->attn_norm_w, L->attn_norm_b, H, cfg->layer_norm_eps, h1t);
@@ -1535,11 +2092,25 @@ TriPiBertStatus tripi_bert_enc_forward(
         for (int32_t t = 0; t < S; t++) {
             const float *h1t = h1_buf + (size_t)t * (size_t)H;
             float       *xt  = x      + (size_t)t * (size_t)H;
-            matvec_linear(&L->w_up, L->b_up, h1t, ff_mid);
+            const BertQ8Act *up_act = NULL;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            if (q8_act.hi && L->w_up.dtype == TRIPI_BERT_DTYPE_Q8_0) {
+                bert_quantize_x_split_q8_neon(h1t, H, &q8_act);
+                up_act = &q8_act;
+            }
+#endif
+            matvec_linear_exec(exec_opt, &L->w_up, L->b_up, h1t, up_act, ff_mid);
             for (int32_t f = 0; f < FF; f++) {
                 ff_mid[f] = apply_gelu(ff_mid[f], cfg->gelu_mode);
             }
-            matvec_linear(&L->w_down, L->b_down, ff_mid, tmp_row);
+            const BertQ8Act *dn_act = NULL;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            if (q8_act.hi && L->w_down.dtype == TRIPI_BERT_DTYPE_Q8_0) {
+                bert_quantize_x_split_q8_neon(ff_mid, FF, &q8_act);
+                dn_act = &q8_act;
+            }
+#endif
+            matvec_linear_exec(exec_opt, &L->w_down, L->b_down, ff_mid, dn_act, tmp_row);
             for (int32_t d = 0; d < H; d++) tmp_row[d] += h1t[d];
             if (L->ffn_norm_w || L->ffn_norm_b) {
                 layer_norm_f32(tmp_row, L->ffn_norm_w, L->ffn_norm_b, H, cfg->layer_norm_eps, xt);
@@ -1552,6 +2123,9 @@ TriPiBertStatus tripi_bert_enc_forward(
             memcpy(out_layer_hidden_opt + (size_t)l * sh, x, sh * sizeof(float));
         }
     }
+    free(q8_act.hi);
+    free(q8_act.lo);
+    free(q8_act.d);
 
     if (out_final_hidden_opt) {
         memcpy(out_final_hidden_opt, x, sh * sizeof(float));

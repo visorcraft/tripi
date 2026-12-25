@@ -278,6 +278,37 @@ typedef struct TriPiHubTransportOps {
     void *user;
 } TriPiHubTransportOps;
 
+/* Optional verified TLS client hooks for the built-in HTTP/1.1+TLS network client
+ * (leave zero-initialized in production to use hardened tripi_tls.c automatically).
+ * `sni_host` is ALWAYS the original URL authority hostname (NEVER the pinned IP). */
+typedef struct TriPiHubTlsOps {
+    int     (*connect_verified)(int fd, const char *sni_host, const char *ca_path,
+                                bool verify_peer, uint32_t timeout_ms,
+                                void **out_tls_conn,
+                                char *err_buf, size_t err_cap, void *ctx);
+    ssize_t (*read)(void *tls_conn, void *buf, size_t len, uint32_t timeout_ms);
+    int     (*write_all)(void *tls_conn, const void *buf, size_t len, uint32_t timeout_ms);
+    void    (*close)(void *tls_conn);
+    void    *ctx;
+} TriPiHubTlsOps;
+
+/* Optional low-level network hooks for offline testing of the built-in HTTP/1.1+TLS client
+ * (zero-initialized in production -> real POSIX getaddrinfo + pinned-IP TCP + tripi_tls.c). */
+typedef struct TriPiHubNetHooks {
+    int (*resolve_fn)(const char *host, uint16_t port,
+                      char out_ips[][64], int out_families[],
+                      size_t max_ips, size_t *out_count, void *ctx);
+    int (*connect_pinned_fn)(int family, const char *pinned_ip, uint16_t port,
+                             uint32_t timeout_ms,
+                             char *err_buf, size_t err_cap, void *ctx);
+    TriPiHubTlsOps tls_ops;
+    void          *ctx;
+} TriPiHubNetHooks;
+
+/* Populate out_ops with the built-in hardened tripi_tls client adapter (SNI + SSL_set1_host +
+ * fail-closed peer verification). Returns 0 if tripi_tls is linked, -1 otherwise. */
+int tripi_ollama_hub_default_tls_ops(TriPiHubTlsOps *out_ops);
+
 /* Versioned TriPiModelCatalog integration hooks (invoked outside hub->mu, serialized
  * under hub->mutation_mu). Returning non-zero from apply_catalog triggers complete
  * atomic rollback of manifest files, refcounts, S7 registrations, and catalog version. */
@@ -320,6 +351,8 @@ typedef struct TriPiHubRemoteConfig {
     TriPiHubPublishAuthFn publish_authorize_fn;
     void                 *publish_authorize_user;
     TriPiHubTransportOps  transport;
+    char                  ca_bundle_path[TRIPI_HUB_MAX_PATH_LEN]; /* Optional custom PEM CA bundle */
+    TriPiHubNetHooks      net_hooks;                              /* Zero-init in prod -> real POSIX + tripi_tls */
 } TriPiHubRemoteConfig;
 
 /* Hub store configuration. Always initialize via tripi_ollama_hub_config_default(). */

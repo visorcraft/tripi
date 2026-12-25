@@ -227,7 +227,10 @@ typedef TriPiMediaFetchError (*TriPiMediaTransportFn)(const TriPiMediaHopRequest
                                                       char *err_buf, size_t err_cap,
                                                       void *ctx);
 
-/* Optional verified TLS hooks for built-in pinned-IP client on https:// hops. */
+/* Optional verified TLS hooks for built-in pinned-IP client on https:// hops.
+ * `sni_host` is ALWAYS the original URL authority hostname (hop_req->parsed.host),
+ * NEVER the pre-resolved pinned IP address, so TLS SNI and SSL_set1_host() verify
+ * the requested authority over the pinned-IP TCP socket. */
 typedef struct {
     int     (*connect_verified)(int fd, const char *sni_host, const char *ca_path,
                                 uint32_t timeout_ms, void **out_tls_conn,
@@ -238,13 +241,25 @@ typedef struct {
     void    *ctx;
 } TriPiMediaTlsOps;
 
+/* Optional pinned-IP TCP connector hook for offline built-in transport tests
+ * (NULL in production -> built-in non-blocking pinned-IP socket/connect). */
+typedef int (*TriPiMediaConnectPinnedFn)(const TriPiMediaResolvedAddr *pinned_addr,
+                                         uint16_t port, uint32_t timeout_ms,
+                                         const TriPiMediaCancelToken *cancel_token,
+                                         char *err_buf, size_t err_cap, void *ctx);
+
 typedef struct {
-    double                (*mono_clock_fn)(void *ctx); /* NULL -> tripi_mono_sec() */
-    TriPiMediaResolveFn     resolve_fn;                /* NULL -> POSIX getaddrinfo() */
-    TriPiMediaTransportFn   transport_fn;              /* NULL -> built-in pinned-IP HTTP/1.1 */
-    TriPiMediaTlsOps        tls_ops;                   /* Optional verified TLS for built-in client */
-    void                   *ctx;
+    double                    (*mono_clock_fn)(void *ctx); /* NULL -> tripi_mono_sec() */
+    TriPiMediaResolveFn         resolve_fn;                /* NULL -> POSIX getaddrinfo() */
+    TriPiMediaTransportFn       transport_fn;              /* NULL -> built-in pinned-IP HTTP/1.1 */
+    TriPiMediaConnectPinnedFn   connect_pinned_fn;         /* NULL -> built-in pinned-IP TCP connect */
+    TriPiMediaTlsOps            tls_ops;                   /* NULL -> built-in tripi_tls if linked */
+    void                       *ctx;
 } TriPiMediaFetchHooks;
+
+/* Populate out_ops with the built-in hardened tripi_tls client adapter (SNI + SSL_set1_host +
+ * fail-closed peer verification). Returns 0 if tripi_tls is linked, -1 otherwise. */
+int tripi_media_fetch_default_tls_ops(TriPiMediaTlsOps *out_ops);
 
 /* ============================================================================
  * Fetcher Configuration, Request & Result Types

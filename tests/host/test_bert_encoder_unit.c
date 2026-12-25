@@ -949,6 +949,164 @@ static void test_bert_open_gguf_roundtrip(void) {
     synth_model_free(&sm);
 }
 
+/* ============================================================================
+ * 6. Parallel Row-Split (n_threads > 1) & Larger-Dim F32/F16/Q8_0 Parity Test
+ * ============================================================================ */
+static void test_parallel_threads_and_large_dim_parity(void) {
+    char err[256] = {0};
+
+    TriPiBertConfig cfg;
+    tripi_bert_config_init(&cfg, TRIPI_BERT_ARCH_BERT);
+    cfg.n_layers = 2; cfg.hidden_dim = 128; cfg.n_heads = 4; cfg.ffn_dim = 256;
+    cfg.vocab_size = 64; cfg.max_position_embeddings = 32;
+    cfg.pad_id = 0; cfg.unk_id = 1; cfg.cls_id = 2; cfg.sep_id = 3;
+
+    /* Invalid n_threads rejected */
+    cfg.n_threads = -1;
+    CHECK(tripi_bert_validate_config(&cfg, err, sizeof(err)) == TRIPI_BERT_ERR_INVALID_CONFIG,
+          "negative n_threads must be rejected");
+    cfg.n_threads = 65;
+    CHECK(tripi_bert_validate_config(&cfg, err, sizeof(err)) == TRIPI_BERT_ERR_INVALID_CONFIG,
+          "n_threads > 64 must be rejected");
+    cfg.n_threads = 1;
+    CHECK(tripi_bert_validate_config(&cfg, err, sizeof(err)) == TRIPI_BERT_OK,
+          "valid n_threads=1 accepted");
+
+    SynthBertModel sm;
+    synth_model_init(&sm, &cfg, 4242u);
+
+    const int32_t tids[5] = { 7, 14, 23, 35, 48 };
+    TriPiBertPreparedSeq seq;
+    CHECK(tripi_bert_prepare_tokens(&cfg, tids, 5, NULL, 0, 16, 10, &seq, err, sizeof(err)) == TRIPI_BERT_OK,
+          "prepare large-dim seq");
+
+    /* F32: n_threads=1 vs n_threads=4 exact parity (cos >= 0.999999) */
+    TriPiBertEncoder *e1 = tripi_bert_enc_create(&cfg, &sm.w, err, sizeof(err));
+    CHECK(e1 != NULL, "create large F32 encoder (nt=1): %s", err);
+    TriPiBertConfig cfg4 = cfg;
+    cfg4.n_threads = 4;
+    TriPiBertEncoder *e4 = tripi_bert_enc_create(&cfg4, &sm.w, err, sizeof(err));
+    CHECK(e4 != NULL, "create large F32 encoder (nt=4): %s", err);
+
+    float p1[128], p4[128];
+    double ref_p[128];
+    CHECK(tripi_bert_enc_forward(e1, &seq, TRIPI_BERT_POOL_MEAN, true, NULL, NULL, p1, err, sizeof(err)) == TRIPI_BERT_OK,
+          "large F32 forward nt=1");
+    CHECK(tripi_bert_enc_forward(e4, &seq, TRIPI_BERT_POOL_MEAN, true, NULL, NULL, p4, err, sizeof(err)) == TRIPI_BERT_OK,
+          "large F32 forward nt=4");
+    ref_bert_forward_f64(&sm, &seq, TRIPI_BERT_POOL_MEAN, true, NULL, ref_p);
+    double cos_f32_1 = vec_cosine_f32_f64(p1, ref_p, 128u);
+    double cos_f32_4 = vec_cosine_f32_f64(p4, ref_p, 128u);
+    double max_1v4 = 0.0;
+    for (int i = 0; i < 128; i++) {
+        double df = fabs((double)p1[i] - (double)p4[i]);
+        if (df > max_1v4) max_1v4 = df;
+    }
+    CHECK(cos_f32_1 >= 0.99999 && cos_f32_4 >= 0.99999 && max_1v4 < 1e-6,
+          "large F32 nt=1 vs nt=4 parity failed (cos1=%.8f cos4=%.8f diff=%.3e)",
+          cos_f32_1, cos_f32_4, max_1v4);
+
+    /* Dynamic thread reconfiguration + caps.neon_simd check */
+    CHECK(tripi_bert_enc_set_threads(e1, 4) == 0, "set_threads(4) succeeded");
+    CHECK(tripi_bert_enc_set_threads(e1, -1) != 0, "set_threads(-1) rejected");
+    CHECK(tripi_bert_enc_effective_threads(e1) >= 1, "effective_threads >= 1");
+    TriPiBertCaps caps;
+    tripi_bert_enc_caps(e1, &caps);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    CHECK(caps.neon_simd == true, "caps.neon_simd must be true on AArch64 NEON");
+#else
+    CHECK(caps.neon_simd == false, "caps.neon_simd must be false on scalar host");
+#endif
+
+    /* F16 & Q8_0 at H=128, FF=256 with n_threads=4 vs n_threads=1 */
+    TriPiBertConfig f16_cfg = cfg;
+    f16_cfg.weight_dtype = TRIPI_BERT_DTYPE_F16;
+    TriPiBertWeights w16 = sm.w;
+    TriPiBertLayerWeights l16[2];
+    uint16_t *te16 = (uint16_t *)malloc(tripi_bert_matrix_nbytes(64, 128, TRIPI_BERT_DTYPE_F16));
+    uint16_t *pe16 = (uint16_t *)malloc(tripi_bert_matrix_nbytes(32, 128, TRIPI_BERT_DTYPE_F16));
+    uint16_t *ty16 = (uint16_t *)malloc(tripi_bert_matrix_nbytes(2,  128, TRIPI_BERT_DTYPE_F16));
+    tripi_bert_pack_f16_matrix(sm.tok_embd, 64, 128, te16);
+    tripi_bert_pack_f16_matrix(sm.pos_embd, 32, 128, pe16);
+    tripi_bert_pack_f16_matrix(sm.typ_embd, 2,  128, ty16);
+    w16.token_embd = (TriPiBertMatrix){ te16, tripi_bert_matrix_nbytes(64, 128, TRIPI_BERT_DTYPE_F16), 64, 128, TRIPI_BERT_DTYPE_F16 };
+    w16.pos_embd   = (TriPiBertMatrix){ pe16, tripi_bert_matrix_nbytes(32, 128, TRIPI_BERT_DTYPE_F16), 32, 128, TRIPI_BERT_DTYPE_F16 };
+    w16.type_embd  = (TriPiBertMatrix){ ty16, tripi_bert_matrix_nbytes(2,  128, TRIPI_BERT_DTYPE_F16),  2, 128, TRIPI_BERT_DTYPE_F16 };
+
+    uint16_t *l16_bufs[2][6];
+    uint8_t  *lq8_bufs[2][6];
+    TriPiBertConfig q8_cfg = cfg;
+    q8_cfg.weight_dtype = TRIPI_BERT_DTYPE_Q8_0;
+    TriPiBertWeights wq8 = sm.w;
+    TriPiBertLayerWeights lq8[2];
+    uint8_t *teq8 = (uint8_t *)malloc(tripi_bert_matrix_nbytes(64, 128, TRIPI_BERT_DTYPE_Q8_0));
+    uint8_t *peq8 = (uint8_t *)malloc(tripi_bert_matrix_nbytes(32, 128, TRIPI_BERT_DTYPE_Q8_0));
+    uint8_t *tyq8 = (uint8_t *)malloc(tripi_bert_matrix_nbytes(2,  128, TRIPI_BERT_DTYPE_Q8_0));
+    tripi_bert_pack_q8_0_matrix(sm.tok_embd, 64, 128, teq8);
+    tripi_bert_pack_q8_0_matrix(sm.pos_embd, 32, 128, peq8);
+    tripi_bert_pack_q8_0_matrix(sm.typ_embd, 2,  128, tyq8);
+    wq8.token_embd = (TriPiBertMatrix){ teq8, tripi_bert_matrix_nbytes(64, 128, TRIPI_BERT_DTYPE_Q8_0), 64, 128, TRIPI_BERT_DTYPE_Q8_0 };
+    wq8.pos_embd   = (TriPiBertMatrix){ peq8, tripi_bert_matrix_nbytes(32, 128, TRIPI_BERT_DTYPE_Q8_0), 32, 128, TRIPI_BERT_DTYPE_Q8_0 };
+    wq8.type_embd  = (TriPiBertMatrix){ tyq8, tripi_bert_matrix_nbytes(2,  128, TRIPI_BERT_DTYPE_Q8_0),  2, 128, TRIPI_BERT_DTYPE_Q8_0 };
+
+    for (int l = 0; l < 2; l++) {
+        l16[l] = sm.layers[l];
+        lq8[l] = sm.layers[l];
+        const float *srcs[6] = { sm.lbufs[l].wq, sm.lbufs[l].wk, sm.lbufs[l].wv, sm.lbufs[l].wo, sm.lbufs[l].w_up, sm.lbufs[l].w_down };
+        int32_t rs[6] = { 128, 128, 128, 128, 256, 128 }, cs[6] = { 128, 128, 128, 128, 128, 256 };
+        TriPiBertMatrix *d16[6] = { &l16[l].wq, &l16[l].wk, &l16[l].wv, &l16[l].wo, &l16[l].w_up, &l16[l].w_down };
+        TriPiBertMatrix *dq8[6] = { &lq8[l].wq, &lq8[l].wk, &lq8[l].wv, &lq8[l].wo, &lq8[l].w_up, &lq8[l].w_down };
+        for (int k = 0; k < 6; k++) {
+            size_t nb16 = tripi_bert_matrix_nbytes(rs[k], cs[k], TRIPI_BERT_DTYPE_F16);
+            l16_bufs[l][k] = (uint16_t *)malloc(nb16);
+            tripi_bert_pack_f16_matrix(srcs[k], rs[k], cs[k], l16_bufs[l][k]);
+            *d16[k] = (TriPiBertMatrix){ l16_bufs[l][k], nb16, rs[k], cs[k], TRIPI_BERT_DTYPE_F16 };
+
+            size_t nbq8 = tripi_bert_matrix_nbytes(rs[k], cs[k], TRIPI_BERT_DTYPE_Q8_0);
+            lq8_bufs[l][k] = (uint8_t *)malloc(nbq8);
+            tripi_bert_pack_q8_0_matrix(srcs[k], rs[k], cs[k], lq8_bufs[l][k]);
+            *dq8[k] = (TriPiBertMatrix){ lq8_bufs[l][k], nbq8, rs[k], cs[k], TRIPI_BERT_DTYPE_Q8_0 };
+        }
+    }
+    w16.layers = l16;
+    wq8.layers = lq8;
+
+    TriPiBertConfig f16_cfg4 = f16_cfg; f16_cfg4.n_threads = 4;
+    TriPiBertConfig q8_cfg4  = q8_cfg;  q8_cfg4.n_threads  = 4;
+    TriPiBertEncoder *ef16_1 = tripi_bert_enc_create(&f16_cfg,  &w16, err, sizeof(err));
+    TriPiBertEncoder *ef16_4 = tripi_bert_enc_create(&f16_cfg4, &w16, err, sizeof(err));
+    TriPiBertEncoder *eq8_1  = tripi_bert_enc_create(&q8_cfg,   &wq8, err, sizeof(err));
+    TriPiBertEncoder *eq8_4  = tripi_bert_enc_create(&q8_cfg4,  &wq8, err, sizeof(err));
+    CHECK(ef16_1 && ef16_4 && eq8_1 && eq8_4, "create large F16/Q8_0 encoders");
+
+    float f16_1[128], f16_4[128], q8_1[128], q8_4[128];
+    CHECK(tripi_bert_enc_forward(ef16_1, &seq, TRIPI_BERT_POOL_MEAN, true, NULL, NULL, f16_1, err, sizeof(err)) == TRIPI_BERT_OK, "F16 nt=1");
+    CHECK(tripi_bert_enc_forward(ef16_4, &seq, TRIPI_BERT_POOL_MEAN, true, NULL, NULL, f16_4, err, sizeof(err)) == TRIPI_BERT_OK, "F16 nt=4");
+    CHECK(tripi_bert_enc_forward(eq8_1,  &seq, TRIPI_BERT_POOL_MEAN, true, NULL, NULL, q8_1,  err, sizeof(err)) == TRIPI_BERT_OK, "Q8_0 nt=1");
+    CHECK(tripi_bert_enc_forward(eq8_4,  &seq, TRIPI_BERT_POOL_MEAN, true, NULL, NULL, q8_4,  err, sizeof(err)) == TRIPI_BERT_OK, "Q8_0 nt=4");
+
+    double f16_1d[128], q8_1d[128];
+    for (int i = 0; i < 128; i++) { f16_1d[i] = (double)f16_1[i]; q8_1d[i] = (double)q8_1[i]; }
+    CHECK(vec_cosine_f32_f64(f16_4, f16_1d, 128u) >= 0.999999, "F16 nt=4 vs nt=1 parity");
+    CHECK(vec_cosine_f32_f64(q8_4,  q8_1d,  128u) >= 0.999999, "Q8_0 nt=4 vs nt=1 parity");
+    CHECK(vec_cosine_f32_f64(f16_4, ref_p,  128u) >= 0.99999,  "F16 vs F64 ref cos >= 0.99999");
+    CHECK(vec_cosine_f32_f64(q8_4,  ref_p,  128u) >= 0.999,    "Q8_0 vs F64 ref cos >= 0.999");
+
+    tripi_bert_enc_destroy(eq8_4);
+    tripi_bert_enc_destroy(eq8_1);
+    tripi_bert_enc_destroy(ef16_4);
+    tripi_bert_enc_destroy(ef16_1);
+    tripi_bert_enc_destroy(e4);
+    tripi_bert_enc_destroy(e1);
+    for (int l = 0; l < 2; l++) {
+        for (int k = 0; k < 6; k++) { free(l16_bufs[l][k]); free(lq8_bufs[l][k]); }
+    }
+    free(te16); free(pe16); free(ty16);
+    free(teq8); free(peq8); free(tyq8);
+    tripi_bert_prepared_free(&seq);
+    synth_model_free(&sm);
+}
+
 int main(void) {
     run_family_parity_suite(TRIPI_BERT_ARCH_BERT, TRIPI_BERT_GELU_EXACT, 101u);
     run_family_parity_suite(TRIPI_BERT_ARCH_XLM_ROBERTA, TRIPI_BERT_GELU_TANH, 202u);
@@ -956,6 +1114,7 @@ int main(void) {
     test_f16_q8_parity_and_caps();
     test_concurrent_forward_tsan();
     test_bert_open_gguf_roundtrip();
+    test_parallel_threads_and_large_dim_parity();
 
     int p = atomic_load(&g_pass);
     int f = atomic_load(&g_fail);

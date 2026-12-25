@@ -9,11 +9,15 @@
  */
 #define _GNU_SOURCE
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tripi_auth.h"
@@ -1544,6 +1549,1041 @@ static int test_concurrent_tsan_stress(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Test 9: Pre-Connect SSRF IPv4/IPv6 Pinning & HTTPS->HTTP / Bearer Downgrade
+ * ============================================================================ */
+
+typedef struct {
+    const char *ips[4];
+    int         fams[4];
+    size_t      n_ips;
+    int         resolve_calls;
+    int         connect_calls;
+} SsrResolveHookCtx;
+
+static int ssrf_mock_resolve(const char *host, uint16_t port,
+                             char out_ips[][64], int out_families[],
+                             size_t max_ips, size_t *out_count, void *ctx) {
+    (void)host; (void)port;
+    SsrResolveHookCtx *sc = (SsrResolveHookCtx *)ctx;
+    sc->resolve_calls++;
+    size_t n = sc->n_ips < max_ips ? sc->n_ips : max_ips;
+    for (size_t i = 0u; i < n; i++) {
+        snprintf(out_ips[i], 64u, "%s", sc->ips[i]);
+        out_families[i] = sc->fams[i];
+    }
+    *out_count = n;
+    return 0;
+}
+
+static int ssrf_mock_connect_should_never_run(int family, const char *pinned_ip,
+                                              uint16_t port, uint32_t timeout_ms,
+                                              char *err_buf, size_t err_cap, void *ctx) {
+    (void)family; (void)pinned_ip; (void)port; (void)timeout_ms;
+    SsrResolveHookCtx *sc = (SsrResolveHookCtx *)ctx;
+    sc->connect_calls++;
+    snprintf(err_buf, err_cap, "unexpected connect_pinned call");
+    return -1;
+}
+
+static int dummy_tls_connect(int fd, const char *sni_host, const char *ca_path,
+                             bool verify_peer, uint32_t timeout_ms,
+                             void **out_tls_conn, char *err_buf, size_t err_cap, void *ctx) {
+    (void)fd; (void)sni_host; (void)ca_path; (void)verify_peer; (void)timeout_ms;
+    (void)out_tls_conn; (void)ctx;
+    snprintf(err_buf, err_cap, "dummy tls connect");
+    return -1;
+}
+static ssize_t dummy_tls_read(void *c, void *b, size_t l, uint32_t t) { (void)c; (void)b; (void)l; (void)t; return -1; }
+static int dummy_tls_write(void *c, const void *b, size_t l, uint32_t t) { (void)c; (void)b; (void)l; (void)t; return -1; }
+static void dummy_tls_close(void *c) { (void)c; }
+
+typedef struct {
+    bool saw_bearer_on_http;
+    int  calls;
+} HttpBearerCheckCtx;
+
+static int http_bearer_check_transport(const TriPiHubTransportReq *req,
+                                       TriPiHubTransportResp *resp, void *user) {
+    HttpBearerCheckCtx *hc = (HttpBearerCheckCtx *)user;
+    hc->calls++;
+    if (strncasecmp(req->url, "http://", 7u) == 0 && req->auth_bearer_opt != NULL) {
+        hc->saw_bearer_on_http = true;
+    }
+    resp->http_status = 404;
+    return 0;
+}
+
+static int test_ssrf_ipv4_ipv6_and_downgrade_rejection(void) {
+    /* 1. Strict global-unicast IPv4/IPv6 allowlist (fail-closed on IPv6 & non-canonical) */
+    const char *blocked_ips[] = {
+        /* IPv4 non-global-unicast */
+        "0.0.0.0", "0.1.2.3",
+        "127.0.0.1", "127.255.255.254",
+        "10.0.0.1", "10.255.255.255",
+        "172.16.0.1", "172.31.255.255",
+        "192.168.0.1", "192.168.255.255",
+        "100.64.0.1", "100.127.255.254",
+        "169.254.169.254", "169.254.0.1",
+        "192.0.0.1", "192.0.2.1", "192.88.99.1",
+        "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.1",
+        "224.0.0.1", "239.255.255.255", "240.0.0.1", "255.255.255.255",
+        /* Obfuscated / unparseable (fail-closed) */
+        "", "not-an-ip", "0177.0.0.1", "0x7f000001", "2130706433", "127.1",
+        /* IPv6 non-global-unicast & fail-closed ranges */
+        "::", "::1",
+        "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:93.184.216.34",
+        "::ffff:0:93.184.216.34",
+        "64:ff9b::93.184.216.34", "64:ff9b:1::1",
+        "100::1",
+        "fc00::1", "fd12:3456:789a::1",
+        "fe80::1", "fe80::1%eth0", "fec0::1",
+        "ff02::1", "ff00::1",
+        "2001:db8::1", "2001::1", "2001:2::1", "2001:10::1", "2001:20::1",
+        "2002:5db8:d822::1",
+        "4000::1", "8000::1", "e000::1",
+        "[::1]", "[fe80::1]", "[::ffff:127.0.0.1]",
+    };
+    for (size_t i = 0u; i < sizeof(blocked_ips) / sizeof(blocked_ips[0]); i++) {
+        CHECK_MSG(tripi_ollama_hub_is_ssrf_ip(blocked_ips[i]),
+                  "expected SSRF block for '%s'", blocked_ips[i]);
+    }
+
+    const char *allowed_ips[] = {
+        "93.184.216.34", "1.1.1.1", "8.8.8.8", "172.32.0.1", "100.128.0.1",
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "[2606:2800:220:1:248:1893:25c8:1946]",
+        "2001:4860:4860::8888",
+    };
+    for (size_t i = 0u; i < sizeof(allowed_ips) / sizeof(allowed_ips[0]); i++) {
+        CHECK_MSG(!tripi_ollama_hub_is_ssrf_ip(allowed_ips[i]),
+                  "expected public global-unicast allow for '%s'", allowed_ips[i]);
+    }
+
+    /* 2. Pre-connect DNS dual-A / dual-AAAA SSRF rejection (connect_pinned NEVER called!) */
+    char tmp_dir[] = "/tmp/tripi_s8_t9.XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    TriPiAuthPrincipal admin = make_principal(TRIPI_AUTH_MODE_SCOPED, true, TRIPI_AUTH_SCOPE_ADMIN, "ops");
+    char err[256] = {0};
+
+    SsrResolveHookCtx sc;
+    memset(&sc, 0, sizeof(sc));
+    TriPiOllamaHubConfig cfg;
+    tripi_ollama_hub_config_default(&cfg, tmp_dir);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    cfg.remote.enabled = true;
+    cfg.remote.require_https = true;
+    cfg.remote.require_tls_verify = true;
+    cfg.remote.require_pinned_digest = true;
+    snprintf(cfg.remote.default_registry, sizeof(cfg.remote.default_registry), "registry.trusted.example");
+    snprintf(cfg.remote.allowed_hosts[0], sizeof(cfg.remote.allowed_hosts[0]), "registry.trusted.example");
+    snprintf(cfg.remote.allowed_hosts[1], sizeof(cfg.remote.allowed_hosts[1]), "cdn.trusted.example");
+    cfg.remote.n_allowed_hosts = 2u;
+    cfg.remote.net_hooks.resolve_fn = ssrf_mock_resolve;
+    cfg.remote.net_hooks.connect_pinned_fn = ssrf_mock_connect_should_never_run;
+    cfg.remote.net_hooks.ctx = &sc;
+    cfg.remote.net_hooks.tls_ops.connect_verified = dummy_tls_connect;
+    cfg.remote.net_hooks.tls_ops.read = dummy_tls_read;
+    cfg.remote.net_hooks.tls_ops.write_all = dummy_tls_write;
+    cfg.remote.net_hooks.tls_ops.close = dummy_tls_close;
+
+    TriPiOllamaHub *hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+    CHECK(hub != NULL);
+
+    const char *pin = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    TriPiHubPullRequest preq = {
+        .model = "org/model:v1",
+        .registry_host = "registry.trusted.example",
+        .pinned_digest = pin,
+    };
+
+    /* Dual-A with public IP first + metadata IP second -> blocked BEFORE connect! */
+    sc.ips[0] = "93.184.216.34";    sc.fams[0] = AF_INET;
+    sc.ips[1] = "169.254.169.254";  sc.fams[1] = AF_INET;
+    sc.n_ips = 2u; sc.connect_calls = 0; sc.resolve_calls = 0;
+    CHECK(tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err)) == TRIPI_HUB_ERR_UNSAFE_URL);
+    CHECK(sc.resolve_calls == 1 && sc.connect_calls == 0);
+
+    /* Dual-AAAA with public IPv6 first + ULA fd00::1 second -> blocked BEFORE connect! */
+    sc.ips[0] = "2606:2800:220:1:248:1893:25c8:1946"; sc.fams[0] = AF_INET6;
+    sc.ips[1] = "fd00::1";                            sc.fams[1] = AF_INET6;
+    sc.n_ips = 2u; sc.connect_calls = 0; sc.resolve_calls = 0;
+    CHECK(tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err)) == TRIPI_HUB_ERR_UNSAFE_URL);
+    CHECK(sc.resolve_calls == 1 && sc.connect_calls == 0);
+
+    /* IPv4-mapped IPv6 -> blocked BEFORE connect! */
+    sc.ips[0] = "::ffff:93.184.216.34"; sc.fams[0] = AF_INET6;
+    sc.n_ips = 1u; sc.connect_calls = 0; sc.resolve_calls = 0;
+    CHECK(tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err)) == TRIPI_HUB_ERR_UNSAFE_URL);
+    CHECK(sc.resolve_calls == 1 && sc.connect_calls == 0);
+
+    /* Non-2000::/3 IPv6 (fail-closed) -> blocked BEFORE connect! */
+    sc.ips[0] = "4000::1"; sc.fams[0] = AF_INET6;
+    sc.n_ips = 1u; sc.connect_calls = 0; sc.resolve_calls = 0;
+    CHECK(tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err)) == TRIPI_HUB_ERR_UNSAFE_URL);
+    CHECK(sc.resolve_calls == 1 && sc.connect_calls == 0);
+    tripi_ollama_hub_destroy(hub);
+
+    /* 3. Unconditional https -> http redirect downgrade rejection EVEN when require_https = false! */
+    MockHubRemote mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.mode = MOCK_MODE_REDIRECT_HTTP_DOWNGRADE;
+    cfg.remote.require_https = false;
+    snprintf(cfg.remote.auth_bearer, sizeof(cfg.remote.auth_bearer), "secret-never-over-http");
+    cfg.remote.transport.execute = mock_remote_execute;
+    cfg.remote.transport.user = &mr;
+    hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+    CHECK(hub != NULL);
+    CHECK(tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err)) == TRIPI_HUB_ERR_UNSAFE_URL);
+    tripi_ollama_hub_destroy(hub);
+
+    /* 4. Bearer token NEVER transmitted over plaintext http:// even when require_https = false! */
+    HttpBearerCheckCtx hbc = { .saw_bearer_on_http = false, .calls = 0 };
+    snprintf(cfg.remote.allowed_hosts[2], sizeof(cfg.remote.allowed_hosts[2]), "registry.trusted.example:80");
+    cfg.remote.n_allowed_hosts = 3u;
+    cfg.remote.transport.execute = http_bearer_check_transport;
+    cfg.remote.transport.user = &hbc;
+    hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+    CHECK(hub != NULL);
+    TriPiHubPullRequest http_req = {
+        .model = "org/model:v1",
+        .registry_host = "registry.trusted.example",
+        .manifest_url_opt = "http://registry.trusted.example/v2/org/model/manifests/latest",
+        .pinned_digest = pin,
+    };
+    (void)tripi_ollama_hub_pull(hub, &admin, &http_req, NULL, err, sizeof(err));
+    CHECK(hbc.calls == 1 && !hbc.saw_bearer_on_http);
+
+    tripi_ollama_hub_destroy(hub);
+    rm_rf(tmp_dir);
+    printf("[PASS] test_ssrf_ipv4_ipv6_and_downgrade_rejection\n");
+    return 0;
+}
+
+/* ============================================================================
+ * Test 10: Built-In Real HTTP/1.1 + TLS SNI Preservation, Streaming O(1) RSS,
+ *          206 Resume & Quota-Counted Atomic Staging
+ * ============================================================================ */
+
+typedef enum {
+    SRV_BLOB_CHUNKED = 0,
+    SRV_BLOB_FIXED,
+    SRV_BLOB_INTERRUPT_ONCE,
+} LoopSrvBlobMode;
+
+typedef struct {
+    int              listen_fd;
+    uint16_t         port;
+    _Atomic int      stop_flag;
+    pthread_mutex_t  mu;
+    LoopSrvBlobMode  blob_mode;
+    bool             interrupted_once;
+    const char      *manifest_json;
+    size_t           manifest_len;
+    const uint8_t   *blob_data;
+    size_t           blob_len;
+    /* Observed wire invariants */
+    bool             saw_origin_host;
+    bool             saw_origin_bearer;
+    bool             saw_cdn_host;
+    bool             saw_cdn_bearer_leaked;
+    bool             saw_range_header;
+    uint64_t         put_blob_bytes;
+    char             put_blob_sha256[TRIPI_SHA256_HEX];
+    int              put_blob_calls;
+    int              put_manifest_calls;
+} HubLoopbackServer;
+
+static int send_all_blocking(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = send(fd, p + off, len - off, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static void handle_loopback_client(HubLoopbackServer *srv, int cfd) {
+    char req_hdr[8192];
+    size_t hlen = 0u, hdr_end = 0u;
+    while (hdr_end == 0u && hlen + 1u < sizeof(req_hdr)) {
+        ssize_t r = recv(cfd, req_hdr + hlen, sizeof(req_hdr) - 1u - hlen, 0);
+        if (r <= 0) return;
+        hlen += (size_t)r;
+        req_hdr[hlen] = '\0';
+        char *eoh = strstr(req_hdr, "\r\n\r\n");
+        if (eoh) hdr_end = (size_t)(eoh - req_hdr) + 4u;
+    }
+    if (hdr_end == 0u) return;
+
+    char method[16] = {0}, target[512] = {0};
+    if (sscanf(req_hdr, "%15s %511s HTTP/1.", method, target) != 2) return;
+
+    char host_val[256] = {0};
+    bool has_auth = false;
+    uint64_t range_start = 0u;
+    bool has_range = false;
+    uint64_t req_cl = 0u;
+    bool has_cl = false;
+
+    const char *p = strstr(req_hdr, "\r\n");
+    if (p) p += 2;
+    const char *end = req_hdr + hdr_end - 2u;
+    while (p && p < end) {
+        const char *eol = strstr(p, "\r\n");
+        if (!eol || eol == p) break;
+        if (strncasecmp(p, "Host:", 5u) == 0) {
+            const char *v = p + 5u;
+            while (v < eol && (*v == ' ' || *v == '\t')) v++;
+            size_t vl = (size_t)(eol - v);
+            if (vl >= sizeof(host_val)) vl = sizeof(host_val) - 1u;
+            memcpy(host_val, v, vl);
+            host_val[vl] = '\0';
+        } else if (strncasecmp(p, "Authorization:", 14u) == 0) {
+            has_auth = true;
+        } else if (strncasecmp(p, "Range: bytes=", 13u) == 0) {
+            range_start = strtoull(p + 13u, NULL, 10);
+            has_range = true;
+        } else if (strncasecmp(p, "Content-Length:", 15u) == 0) {
+            req_cl = strtoull(p + 15u, NULL, 10);
+            has_cl = true;
+        }
+        p = eol + 2;
+    }
+
+    bool is_origin = (strncmp(host_val, "registry.trusted.example", 24u) == 0);
+    bool is_cdn    = (strncmp(host_val, "cdn.trusted.example", 19u) == 0);
+
+    pthread_mutex_lock(&srv->mu);
+    if (is_origin) {
+        srv->saw_origin_host = true;
+        if (has_auth) srv->saw_origin_bearer = true;
+    }
+    if (is_cdn) {
+        srv->saw_cdn_host = true;
+        if (has_auth) srv->saw_cdn_bearer_leaked = true;
+    }
+    if (has_range) srv->saw_range_header = true;
+    LoopSrvBlobMode bmode = srv->blob_mode;
+    bool already_interrupted = srv->interrupted_once;
+    const char *mf_json = srv->manifest_json;
+    size_t mf_len = srv->manifest_len;
+    const uint8_t *bdata = srv->blob_data;
+    size_t blen = srv->blob_len;
+    pthread_mutex_unlock(&srv->mu);
+
+    char resp_hdr[1024];
+    if (strcmp(method, "HEAD") == 0) {
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+        return;
+    }
+
+    if (strcmp(method, "PUT") == 0) {
+        TriPiSha256 sha;
+        tripi_sha256_init(&sha);
+        uint64_t got = 0u;
+        size_t extra = hlen - hdr_end;
+        if (extra > 0u) {
+            if (has_cl && (uint64_t)extra > req_cl) extra = (size_t)req_cl;
+            tripi_sha256_update(&sha, (const uint8_t *)(req_hdr + hdr_end), extra);
+            got += (uint64_t)extra;
+        }
+        uint8_t *buf = (uint8_t *)malloc(65536u);
+        if (buf) {
+            while (!has_cl || got < req_cl) {
+                size_t want = 65536u;
+                if (has_cl && (req_cl - got) < (uint64_t)want) want = (size_t)(req_cl - got);
+                ssize_t r = recv(cfd, buf, want, 0);
+                if (r <= 0) break;
+                tripi_sha256_update(&sha, buf, (size_t)r);
+                got += (uint64_t)r;
+            }
+            free(buf);
+        }
+        uint8_t dig[32];
+        char hex[TRIPI_SHA256_HEX];
+        tripi_sha256_final(&sha, dig);
+        tripi_sha256_hex(dig, hex);
+        pthread_mutex_lock(&srv->mu);
+        if (strstr(target, "/blobs/") != NULL) {
+            srv->put_blob_calls++;
+            srv->put_blob_bytes = got;
+            snprintf(srv->put_blob_sha256, sizeof(srv->put_blob_sha256), "%s", hex);
+        } else if (strstr(target, "/manifests/") != NULL) {
+            srv->put_manifest_calls++;
+        }
+        pthread_mutex_unlock(&srv->mu);
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+        return;
+    }
+
+    if (strstr(target, "/manifests/") != NULL) {
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                         "Content-Length: %zu\r\nConnection: close\r\n\r\n", mf_len);
+        (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+        (void)send_all_blocking(cfd, mf_json, mf_len);
+        return;
+    }
+
+    /* Blob GET: origin redirects 302 -> https://cdn.trusted.example/cdn-blobs/data */
+    if (is_origin && strstr(target, "/blobs/") != NULL) {
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 302 Found\r\n"
+                         "Location: https://cdn.trusted.example/cdn-blobs/data\r\n"
+                         "Content-Length: 14\r\nConnection: close\r\n\r\nredirect body!");
+        (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+        return;
+    }
+
+    /* CDN blob delivery */
+    if (bmode == SRV_BLOB_INTERRUPT_ONCE && !already_interrupted) {
+        pthread_mutex_lock(&srv->mu);
+        srv->interrupted_once = true;
+        pthread_mutex_unlock(&srv->mu);
+        size_t half = blen / 2u;
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", blen);
+        (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+        (void)send_all_blocking(cfd, bdata, half);
+        return; /* abrupt close after half -> triggers interrupted resume staging! */
+    }
+
+    if (has_range) {
+        size_t start = (range_start < (uint64_t)blen) ? (size_t)range_start : blen;
+        size_t rem = blen - start;
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 206 Partial Content\r\n"
+                         "Content-Range: bytes %zu-%zu/%zu\r\n"
+                         "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                         start, blen > 0u ? (blen - 1u) : 0u, blen, rem);
+        (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+        if (rem > 0u) (void)send_all_blocking(cfd, bdata + start, rem);
+        return;
+    }
+
+    if (bmode == SRV_BLOB_CHUNKED) {
+        int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        if (send_all_blocking(cfd, resp_hdr, (size_t)n) != 0) return;
+        size_t off = 0u;
+        while (off < blen) {
+            size_t take = (blen - off < 65536u) ? (blen - off) : 65536u;
+            char csz[32];
+            int cn = snprintf(csz, sizeof(csz), "%zx\r\n", take);
+            if (send_all_blocking(cfd, csz, (size_t)cn) != 0 ||
+                send_all_blocking(cfd, bdata + off, take) != 0 ||
+                send_all_blocking(cfd, "\r\n", 2u) != 0) {
+                return;
+            }
+            off += take;
+        }
+        (void)send_all_blocking(cfd, "0\r\n\r\n", 5u);
+        return;
+    }
+
+    int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                     "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", blen);
+    if (send_all_blocking(cfd, resp_hdr, (size_t)n) == 0) {
+        (void)send_all_blocking(cfd, bdata, blen);
+    }
+}
+
+static void *hub_loopback_server_thread(void *arg) {
+    HubLoopbackServer *srv = (HubLoopbackServer *)arg;
+    while (!atomic_load(&srv->stop_flag)) {
+        struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 50);
+        if (pr <= 0) continue;
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        handle_loopback_client(srv, cfd);
+        close(cfd);
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint16_t server_port;
+    int      connect_count;
+    char     pinned_ips[16][64];
+    int      pinned_fams[16];
+    int      tls_count;
+    char     sni_hosts[16][128];
+    char     ca_paths[16][128];
+    bool     all_verify_peer;
+    bool     saw_ip_as_sni;
+} BuiltinNetProbe;
+
+static int probe_resolve_fn(const char *host, uint16_t port,
+                            char out_ips[][64], int out_families[],
+                            size_t max_ips, size_t *out_count, void *ctx) {
+    (void)port; (void)ctx;
+    if (max_ips < 1u) return -1;
+    if (strcmp(host, "registry.trusted.example") == 0) {
+        snprintf(out_ips[0], 64u, "93.184.216.34");
+        out_families[0] = AF_INET;
+        *out_count = 1u;
+        return 0;
+    }
+    if (strcmp(host, "cdn.trusted.example") == 0) {
+        snprintf(out_ips[0], 64u, "2606:2800:220:1:248:1893:25c8:1946");
+        out_families[0] = AF_INET6;
+        *out_count = 1u;
+        return 0;
+    }
+    return -1;
+}
+
+static int probe_connect_pinned_fn(int family, const char *pinned_ip,
+                                   uint16_t port, uint32_t timeout_ms,
+                                   char *err_buf, size_t err_cap, void *ctx) {
+    (void)port; (void)timeout_ms;
+    BuiltinNetProbe *pr = (BuiltinNetProbe *)ctx;
+    if (pr->connect_count < 16) {
+        snprintf(pr->pinned_ips[pr->connect_count], 64u, "%s", pinned_ip);
+        pr->pinned_fams[pr->connect_count] = family;
+    }
+    pr->connect_count++;
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        snprintf(err_buf, err_cap, "socket failed");
+        return -1;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port   = htons(pr->server_port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (const struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        snprintf(err_buf, err_cap, "loopback connect failed: %s", strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+typedef struct {
+    int fd;
+} PassthroughTlsConn;
+
+static int probe_tls_connect_verified(int fd, const char *sni_host, const char *ca_path,
+                                      bool verify_peer, uint32_t timeout_ms,
+                                      void **out_tls_conn,
+                                      char *err_buf, size_t err_cap, void *ctx) {
+    (void)timeout_ms;
+    BuiltinNetProbe *pr = (BuiltinNetProbe *)ctx;
+    if (!verify_peer) pr->all_verify_peer = false;
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (inet_pton(AF_INET, sni_host, &a4) == 1 || inet_pton(AF_INET6, sni_host, &a6) == 1) {
+        pr->saw_ip_as_sni = true;
+    }
+    if (pr->tls_count < 16) {
+        snprintf(pr->sni_hosts[pr->tls_count], 128u, "%s", sni_host ? sni_host : "");
+        snprintf(pr->ca_paths[pr->tls_count], 128u, "%s", ca_path ? ca_path : "");
+    }
+    pr->tls_count++;
+
+    PassthroughTlsConn *c = (PassthroughTlsConn *)malloc(sizeof(*c));
+    if (!c) {
+        snprintf(err_buf, err_cap, "OOM");
+        return -1;
+    }
+    c->fd = fd;
+    *out_tls_conn = c;
+    return 0;
+}
+
+static ssize_t probe_tls_read(void *tls_conn, void *buf, size_t len, uint32_t timeout_ms) {
+    PassthroughTlsConn *c = (PassthroughTlsConn *)tls_conn;
+    struct pollfd pfd = { .fd = c->fd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, (int)timeout_ms);
+    if (pr == 0) { errno = EAGAIN; return -1; }
+    if (pr < 0) return -1;
+    return recv(c->fd, buf, len, 0);
+}
+
+static int probe_tls_write_all(void *tls_conn, const void *buf, size_t len, uint32_t timeout_ms) {
+    (void)timeout_ms;
+    PassthroughTlsConn *c = (PassthroughTlsConn *)tls_conn;
+    return send_all_blocking(c->fd, buf, len);
+}
+
+static void probe_tls_close(void *tls_conn) {
+    free(tls_conn);
+}
+
+static int test_builtin_http_tls_sni_streaming_and_quota(void) {
+    char tmp_dir[] = "/tmp/tripi_s8_t10.XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    /* Multi-MB payload to verify streaming O(1)-RSS upload + download */
+#if defined(__SANITIZE_THREAD__)
+    const size_t blob_sz = 4u * 1024u * 1024u;
+#else
+    const size_t blob_sz = 8u * 1024u * 1024u;
+#endif
+    uint8_t *blob_buf = (uint8_t *)malloc(blob_sz);
+    CHECK(blob_buf != NULL);
+    for (size_t i = 0u; i < blob_sz; i++) blob_buf[i] = (uint8_t)((i * 73u + 11u) & 0xFFu);
+
+    char blob_dig[TRIPI_HUB_DIGEST_BUF];
+    compute_digest_str(blob_buf, blob_sz, blob_dig);
+
+    char remote_mf[512];
+    snprintf(remote_mf, sizeof(remote_mf),
+             "{\"schema_version\":1,\"model\":\"org/stream:v1\",\"model_digest\":\"%s\","
+             "\"resident_bytes\":%zu,\"ttl_seconds\":300}",
+             blob_dig, blob_sz);
+    char mf_dig[TRIPI_HUB_DIGEST_BUF];
+    compute_digest_str(remote_mf, strlen(remote_mf), mf_dig);
+
+    /* Start local loopback HTTP/1.1 test server */
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(lfd >= 0);
+    int opt = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in bind_sa;
+    memset(&bind_sa, 0, sizeof(bind_sa));
+    bind_sa.sin_family = AF_INET;
+    bind_sa.sin_port   = 0;
+    bind_sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(lfd, (const struct sockaddr *)&bind_sa, sizeof(bind_sa)) == 0);
+    socklen_t slen = (socklen_t)sizeof(bind_sa);
+    CHECK(getsockname(lfd, (struct sockaddr *)&bind_sa, &slen) == 0);
+    CHECK(listen(lfd, 16) == 0);
+
+    HubLoopbackServer srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd     = lfd;
+    srv.port          = ntohs(bind_sa.sin_port);
+    srv.blob_mode     = SRV_BLOB_CHUNKED;
+    srv.manifest_json = remote_mf;
+    srv.manifest_len  = strlen(remote_mf);
+    srv.blob_data     = blob_buf;
+    srv.blob_len      = blob_sz;
+    atomic_init(&srv.stop_flag, 0);
+    CHECK(pthread_mutex_init(&srv.mu, NULL) == 0);
+
+    pthread_t srv_th;
+    CHECK(pthread_create(&srv_th, NULL, hub_loopback_server_thread, &srv) == 0);
+
+    TriPiAuthPrincipal admin = make_principal(TRIPI_AUTH_MODE_SCOPED, true, TRIPI_AUTH_SCOPE_ADMIN, "ops");
+    char err[256] = {0};
+
+    /* 1. Fail-closed when built-in transport used for https:// without TLS runtime */
+    TriPiOllamaHubConfig cfg;
+    tripi_ollama_hub_config_default(&cfg, tmp_dir);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    cfg.remote.enabled = true;
+    cfg.remote.require_https = true;
+    cfg.remote.require_tls_verify = true;
+    cfg.remote.require_pinned_digest = true;
+    snprintf(cfg.remote.default_registry, sizeof(cfg.remote.default_registry), "registry.trusted.example");
+    snprintf(cfg.remote.allowed_hosts[0], sizeof(cfg.remote.allowed_hosts[0]), "registry.trusted.example");
+    snprintf(cfg.remote.allowed_hosts[1], sizeof(cfg.remote.allowed_hosts[1]), "cdn.trusted.example");
+    cfg.remote.n_allowed_hosts = 2u;
+
+    TriPiOllamaHub *hub_notls = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+    CHECK(hub_notls != NULL);
+    TriPiHubPullRequest preq = {
+        .model = "org/stream:v1",
+        .registry_host = "registry.trusted.example",
+        .pinned_digest = mf_dig,
+    };
+    /* Note: test-ollama-hub-unit does not link tripi_tls.c, so default_tls_ops fails closed! */
+    TriPiHubTlsOps check_ops;
+    if (tripi_ollama_hub_default_tls_ops(&check_ops) != 0) {
+        CHECK(tripi_ollama_hub_pull(hub_notls, &admin, &preq, NULL, err, sizeof(err)) ==
+              TRIPI_HUB_ERR_REMOTE_ERROR);
+    }
+    tripi_ollama_hub_destroy(hub_notls);
+
+    /* 2. Built-in real HTTP/1.1 + pinned IPv4/IPv6 + SNI host preservation + chunked streaming pull */
+    BuiltinNetProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.server_port = srv.port;
+    probe.all_verify_peer = true;
+
+    cfg.remote.allow_push = true;
+    cfg.remote.enable_resume = true;
+    snprintf(cfg.remote.auth_bearer, sizeof(cfg.remote.auth_bearer), "built-in-secret-token");
+    snprintf(cfg.remote.ca_bundle_path, sizeof(cfg.remote.ca_bundle_path), "/etc/ssl/custom-ca.pem");
+    cfg.remote.net_hooks.resolve_fn = probe_resolve_fn;
+    cfg.remote.net_hooks.connect_pinned_fn = probe_connect_pinned_fn;
+    cfg.remote.net_hooks.ctx = &probe;
+    cfg.remote.net_hooks.tls_ops.connect_verified = probe_tls_connect_verified;
+    cfg.remote.net_hooks.tls_ops.read = probe_tls_read;
+    cfg.remote.net_hooks.tls_ops.write_all = probe_tls_write_all;
+    cfg.remote.net_hooks.tls_ops.close = probe_tls_close;
+    cfg.remote.net_hooks.tls_ops.ctx = &probe;
+    /* Explicitly NULL transport.execute -> runs hub_builtin_transport_execute()! */
+    cfg.remote.transport.execute = NULL;
+
+    TriPiOllamaHub *hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+    CHECK(hub != NULL);
+
+    uint64_t rss_before = read_self_rss_bytes();
+    TriPiHubPullResult pres;
+    CHECK_MSG(tripi_ollama_hub_pull(hub, &admin, &preq, &pres, err, sizeof(err)) == TRIPI_HUB_OK,
+              "builtin pull failed: %s", err);
+    uint64_t rss_after = read_self_rss_bytes();
+    if (rss_before > 0u && rss_after > rss_before) {
+        CHECK_MSG((rss_after - rss_before) < (8ULL << 20),
+                  "streaming pull RSS delta %" PRIu64 " exceeded O(1) bound", rss_after - rss_before);
+    }
+
+    CHECK(pres.blobs_downloaded == 1u && pres.redirects_followed == 1u);
+    CHECK(probe.all_verify_peer && !probe.saw_ip_as_sni);
+    CHECK(probe.connect_count == 3 && probe.tls_count == 3);
+    /* Hop 0: manifest on origin IPv4 93.184.216.34, SNI registry.trusted.example */
+    CHECK(strcmp(probe.pinned_ips[0], "93.184.216.34") == 0 && probe.pinned_fams[0] == AF_INET);
+    CHECK(strcmp(probe.sni_hosts[0], "registry.trusted.example") == 0);
+    CHECK(strcmp(probe.ca_paths[0], "/etc/ssl/custom-ca.pem") == 0);
+    /* Hop 1: blob on origin -> 302 redirect */
+    CHECK(strcmp(probe.pinned_ips[1], "93.184.216.34") == 0);
+    CHECK(strcmp(probe.sni_hosts[1], "registry.trusted.example") == 0);
+    /* Hop 2: blob on CDN IPv6 2606:... -> SNI MUST be original hostname "cdn.trusted.example"! */
+    CHECK(strcmp(probe.pinned_ips[2], "2606:2800:220:1:248:1893:25c8:1946") == 0 &&
+          probe.pinned_fams[2] == AF_INET6);
+    CHECK(strcmp(probe.sni_hosts[2], "cdn.trusted.example") == 0);
+    CHECK(strcmp(probe.ca_paths[2], "/etc/ssl/custom-ca.pem") == 0);
+
+    pthread_mutex_lock(&srv.mu);
+    CHECK(srv.saw_origin_host && srv.saw_origin_bearer);
+    CHECK(srv.saw_cdn_host && !srv.saw_cdn_bearer_leaked);
+    pthread_mutex_unlock(&srv.mu);
+
+    TriPiHubBlobInfo binfo;
+    CHECK(tripi_ollama_hub_blob_head(hub, &admin, blob_dig, &binfo, err, sizeof(err)) == TRIPI_HUB_OK);
+    CHECK(binfo.size_bytes == blob_sz);
+
+    /* 3. Built-in streaming O(1)-RSS push of multi-MB blob + manifest */
+    TriPiHubPushRequest push_req = {
+        .model = "org/stream:v1",
+        .registry_host = "registry.trusted.example",
+    };
+    rss_before = read_self_rss_bytes();
+    TriPiHubPushResult push_res;
+    CHECK_MSG(tripi_ollama_hub_push(hub, &admin, &push_req, &push_res, err, sizeof(err)) == TRIPI_HUB_OK,
+              "builtin push failed: %s", err);
+    rss_after = read_self_rss_bytes();
+    if (rss_before > 0u && rss_after > rss_before) {
+        CHECK_MSG((rss_after - rss_before) < (8ULL << 20),
+                  "streaming push RSS delta %" PRIu64 " exceeded O(1) bound", rss_after - rss_before);
+    }
+    CHECK(push_res.blobs_pushed == 1u && push_res.blobs_skipped == 0u);
+    pthread_mutex_lock(&srv.mu);
+    CHECK(srv.put_blob_calls == 1 && srv.put_manifest_calls == 1);
+    CHECK(srv.put_blob_bytes == blob_sz);
+    CHECK(strcmp(srv.put_blob_sha256, blob_dig + 7) == 0);
+    pthread_mutex_unlock(&srv.mu);
+
+    /* 4. Built-in HTTP/1.1 interrupted transfer -> atomic rename to resume part -> 206 Range resume! */
+    CHECK(tripi_ollama_hub_delete_model(hub, &admin, "org/stream:v1", NULL, err, sizeof(err)) == TRIPI_HUB_OK);
+    pthread_mutex_lock(&srv.mu);
+    srv.blob_mode = SRV_BLOB_INTERRUPT_ONCE;
+    srv.interrupted_once = false;
+    srv.saw_range_header = false;
+    pthread_mutex_unlock(&srv.mu);
+
+    CHECK(tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err)) ==
+          TRIPI_HUB_ERR_TRANSFER_INTERRUPTED);
+    CHECK(tripi_ollama_hub_blob_head(hub, &admin, blob_dig, NULL, err, sizeof(err)) ==
+          TRIPI_HUB_ERR_BLOB_NOT_FOUND);
+
+    CHECK_MSG(tripi_ollama_hub_pull(hub, &admin, &preq, &pres, err, sizeof(err)) == TRIPI_HUB_OK,
+              "builtin resumed pull failed: %s", err);
+    CHECK(pres.blobs_downloaded == 1u && pres.blobs_resumed == 1u);
+    pthread_mutex_lock(&srv.mu);
+    CHECK(srv.saw_range_header);
+    pthread_mutex_unlock(&srv.mu);
+
+    char rdir[TRIPI_HUB_MAX_PATH_LEN], tdir[TRIPI_HUB_MAX_PATH_LEN];
+    snprintf(rdir, sizeof(rdir), "%s/hub_resume", tmp_dir);
+    snprintf(tdir, sizeof(tdir), "%s/blobs/.tmp", tmp_dir);
+    CHECK(count_dir_entries(rdir) == 0u);
+    CHECK(count_dir_entries(tdir) == 0u);
+    tripi_ollama_hub_destroy(hub);
+
+    /* 5. Quota-counted atomic staging: blob exceeds blob_quota_bytes -> 507 + zero leaked files/quota! */
+    char tmp_q[] = "/tmp/tripi_s8_t10q.XXXXXX";
+    CHECK(mkdtemp(tmp_q) != NULL);
+    TriPiOllamaHubConfig qcfg = cfg;
+    qcfg.store_dir = tmp_q;
+    qcfg.blob_quota_bytes = 256u * 1024u;
+    qcfg.blob_max_bytes = 16u * 1024u * 1024u;
+
+    pthread_mutex_lock(&srv.mu);
+    srv.blob_mode = SRV_BLOB_FIXED;
+    pthread_mutex_unlock(&srv.mu);
+
+    TriPiOllamaHub *qhub = tripi_ollama_hub_create(&qcfg, NULL, NULL, err, sizeof(err));
+    CHECK(qhub != NULL);
+    TriPiHubError qrc = tripi_ollama_hub_pull(qhub, &admin, &preq, NULL, err, sizeof(err));
+    CHECK_MSG(qrc == TRIPI_HUB_ERR_QUOTA_EXCEEDED && tripi_ollama_hub_error_http_status(qrc) == 507,
+              "expected QUOTA_EXCEEDED (507), got %d (%s)", (int)qrc, err);
+
+    snprintf(rdir, sizeof(rdir), "%s/hub_resume", tmp_q);
+    snprintf(tdir, sizeof(tdir), "%s/blobs/.tmp", tmp_q);
+    CHECK(count_dir_entries(rdir) == 0u);
+    CHECK(count_dir_entries(tdir) == 0u);
+
+    /* Verify released pull staging quota allows a subsequent 64 KiB local upload! */
+    uint8_t small_blob[65536];
+    memset(small_blob, 0x5A, sizeof(small_blob));
+    char small_dig[TRIPI_HUB_DIGEST_BUF];
+    CHECK(upload_bytes_helper(qhub, &admin, small_blob, sizeof(small_blob), small_dig, NULL) == 0);
+
+    tripi_ollama_hub_destroy(qhub);
+    atomic_store(&srv.stop_flag, 1);
+    pthread_join(srv_th, NULL);
+    pthread_mutex_destroy(&srv.mu);
+    close(lfd);
+    free(blob_buf);
+    rm_rf(tmp_q);
+    rm_rf(tmp_dir);
+    printf("[PASS] test_builtin_http_tls_sni_streaming_and_quota\n");
+    return 0;
+}
+
+/* ============================================================================
+ * Test 11: Concurrent Same-Digest Pull Locking (ASan+UBSan+LSan & TSan)
+ * ============================================================================ */
+
+typedef struct {
+    const char    *manifest_json;
+    size_t         manifest_len;
+    const uint8_t *blob_data;
+    size_t         blob_len;
+    _Atomic int    blob_get_calls;
+    _Atomic int    in_flight_blobs;
+    _Atomic int    max_in_flight_blobs;
+    _Atomic int    fail_first_blob_once;
+} ConcPullMock;
+
+static int conc_pull_transport(const TriPiHubTransportReq *req,
+                               TriPiHubTransportResp *resp, void *user) {
+    ConcPullMock *cm = (ConcPullMock *)user;
+    if (strstr(req->url, "/manifests/") != NULL) {
+        resp->http_status = 200;
+        if (req->on_body_chunk) {
+            req->on_body_chunk((const uint8_t *)cm->manifest_json, cm->manifest_len, req->on_body_ctx);
+        }
+        return 0;
+    }
+
+    int cur = atomic_fetch_add(&cm->in_flight_blobs, 1) + 1;
+    int prev_max = atomic_load(&cm->max_in_flight_blobs);
+    while (cur > prev_max &&
+           !atomic_compare_exchange_weak(&cm->max_in_flight_blobs, &prev_max, cur)) {}
+    atomic_fetch_add(&cm->blob_get_calls, 1);
+
+    /* Hold lock across a real ~15 ms download window so peer threads genuinely queue */
+    struct timespec ts = { .tv_sec = 0, .tv_nsec = 15000000L };
+    (void)nanosleep(&ts, NULL);
+
+    int should_fail = atomic_exchange(&cm->fail_first_blob_once, 0);
+    if (should_fail) {
+        atomic_fetch_sub(&cm->in_flight_blobs, 1);
+        snprintf(resp->error_msg, sizeof(resp->error_msg), "injected transient network failure");
+        return -1;
+    }
+
+    resp->http_status = 200;
+    resp->has_content_length = true;
+    resp->content_length = cm->blob_len;
+    size_t off = 0u;
+    while (off < cm->blob_len) {
+        size_t take = (cm->blob_len - off < 16384u) ? (cm->blob_len - off) : 16384u;
+        if (req->on_body_chunk(cm->blob_data + off, take, req->on_body_ctx) != 0) {
+            atomic_fetch_sub(&cm->in_flight_blobs, 1);
+            return -1;
+        }
+        off += take;
+    }
+    atomic_fetch_sub(&cm->in_flight_blobs, 1);
+    return 0;
+}
+
+typedef struct {
+    TriPiOllamaHub    *hub;
+    TriPiAuthPrincipal admin;
+    char               model_name[64];
+    const char        *pinned_digest;
+    TriPiHubError      rc;
+    TriPiHubPullResult res;
+    char               err[256];
+} ConcPullWorker;
+
+static void *conc_pull_worker_fn(void *arg) {
+    ConcPullWorker *w = (ConcPullWorker *)arg;
+    TriPiHubPullRequest preq = {
+        .model = w->model_name,
+        .registry_host = "registry.trusted.example",
+        .pinned_digest = w->pinned_digest,
+    };
+    w->rc = tripi_ollama_hub_pull(w->hub, &w->admin, &preq, &w->res, w->err, sizeof(w->err));
+    return NULL;
+}
+
+static int test_concurrent_same_digest_pull_locking(void) {
+    char tmp_dir[] = "/tmp/tripi_s8_t11.XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    const size_t blob_sz = 128u * 1024u;
+    uint8_t *blob_buf = (uint8_t *)malloc(blob_sz);
+    CHECK(blob_buf != NULL);
+    for (size_t i = 0u; i < blob_sz; i++) blob_buf[i] = (uint8_t)((i * 29u + 3u) & 0xFFu);
+
+    char blob_dig[TRIPI_HUB_DIGEST_BUF];
+    compute_digest_str(blob_buf, blob_sz, blob_dig);
+
+    char mf_json[512];
+    snprintf(mf_json, sizeof(mf_json),
+             "{\"schema_version\":1,\"model\":\"shared/base:v1\",\"model_digest\":\"%s\","
+             "\"resident_bytes\":%zu,\"ttl_seconds\":300}",
+             blob_dig, blob_sz);
+    char mf_dig[TRIPI_HUB_DIGEST_BUF];
+    compute_digest_str(mf_json, strlen(mf_json), mf_dig);
+
+    ConcPullMock cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.manifest_json = mf_json;
+    cm.manifest_len  = strlen(mf_json);
+    cm.blob_data     = blob_buf;
+    cm.blob_len      = blob_sz;
+    atomic_init(&cm.blob_get_calls, 0);
+    atomic_init(&cm.in_flight_blobs, 0);
+    atomic_init(&cm.max_in_flight_blobs, 0);
+    atomic_init(&cm.fail_first_blob_once, 0);
+
+    TriPiOllamaHubConfig cfg;
+    tripi_ollama_hub_config_default(&cfg, tmp_dir);
+    cfg.admin_enabled = true;
+    cfg.sync_on_commit = false;
+    cfg.remote.enabled = true;
+    cfg.remote.require_https = true;
+    cfg.remote.require_tls_verify = true;
+    cfg.remote.require_pinned_digest = true;
+    snprintf(cfg.remote.default_registry, sizeof(cfg.remote.default_registry), "registry.trusted.example");
+    snprintf(cfg.remote.allowed_hosts[0], sizeof(cfg.remote.allowed_hosts[0]), "registry.trusted.example");
+    cfg.remote.n_allowed_hosts = 1u;
+    cfg.remote.transport.execute = conc_pull_transport;
+    cfg.remote.transport.user = &cm;
+
+    char err[256] = {0};
+    TriPiOllamaHub *hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+    CHECK(hub != NULL);
+
+    /* Part A: 6 concurrent pulls of distinct models sharing ONE identical blob digest! */
+    enum { N_CONC = 6 };
+    pthread_t th[N_CONC];
+    ConcPullWorker workers[N_CONC];
+    for (int i = 0; i < N_CONC; i++) {
+        memset(&workers[i], 0, sizeof(workers[i]));
+        workers[i].hub = hub;
+        workers[i].admin = make_principal(TRIPI_AUTH_MODE_SCOPED, true, TRIPI_AUTH_SCOPE_ADMIN, "ops");
+        snprintf(workers[i].model_name, sizeof(workers[i].model_name), "conc-m%d:v1", i);
+        workers[i].pinned_digest = mf_dig;
+        CHECK(pthread_create(&th[i], NULL, conc_pull_worker_fn, &workers[i]) == 0);
+    }
+
+    uint32_t total_dl = 0u, total_reused = 0u;
+    for (int i = 0; i < N_CONC; i++) {
+        pthread_join(th[i], NULL);
+        CHECK_MSG(workers[i].rc == TRIPI_HUB_OK, "worker %d pull failed: %d (%s)",
+                  i, (int)workers[i].rc, workers[i].err);
+        total_dl += workers[i].res.blobs_downloaded;
+        total_reused += workers[i].res.blobs_reused;
+    }
+
+    /* Strictly ONE download, max concurrency == 1, 5 waiters cleanly reused committed blob! */
+    CHECK(atomic_load(&cm.blob_get_calls) == 1);
+    CHECK(atomic_load(&cm.max_in_flight_blobs) == 1);
+    CHECK(total_dl == 1u && total_reused == (uint32_t)(N_CONC - 1));
+
+    TriPiAuthPrincipal admin = make_principal(TRIPI_AUTH_MODE_SCOPED, true, TRIPI_AUTH_SCOPE_ADMIN, "ops");
+    TriPiHubBlobInfo bi;
+    CHECK(tripi_ollama_hub_blob_head(hub, &admin, blob_dig, &bi, err, sizeof(err)) == TRIPI_HUB_OK);
+    CHECK(bi.refcount == (uint32_t)N_CONC && bi.size_bytes == blob_sz);
+
+    /* Verify on-disk committed blob matches exact SHA-256 (zero storage corruption) */
+    int bfd = open(bi.path, O_RDONLY | O_CLOEXEC);
+    CHECK(bfd >= 0);
+    uint8_t *verify_buf = (uint8_t *)malloc(blob_sz);
+    CHECK(verify_buf != NULL);
+    size_t vgot = 0u;
+    while (vgot < blob_sz) {
+        ssize_t r = read(bfd, verify_buf + vgot, blob_sz - vgot);
+        CHECK(r > 0);
+        vgot += (size_t)r;
+    }
+    close(bfd);
+    char verify_dig[TRIPI_HUB_DIGEST_BUF];
+    compute_digest_str(verify_buf, vgot, verify_dig);
+    free(verify_buf);
+    CHECK(strcmp(verify_dig, blob_dig) == 0);
+
+    /* Part B: First holder fails -> waiting peer wakes cleanly, acquires lock, downloads & succeeds! */
+    for (int i = 0; i < N_CONC; i++) {
+        CHECK(tripi_ollama_hub_delete_model(hub, &admin, workers[i].model_name, NULL, err, sizeof(err)) == TRIPI_HUB_OK);
+    }
+    CHECK(tripi_ollama_hub_blob_head(hub, &admin, blob_dig, NULL, err, sizeof(err)) == TRIPI_HUB_ERR_BLOB_NOT_FOUND);
+
+    atomic_store(&cm.blob_get_calls, 0);
+    atomic_store(&cm.max_in_flight_blobs, 0);
+    atomic_store(&cm.fail_first_blob_once, 1);
+
+    pthread_t th2[2];
+    ConcPullWorker w2[2];
+    for (int i = 0; i < 2; i++) {
+        memset(&w2[i], 0, sizeof(w2[i]));
+        w2[i].hub = hub;
+        w2[i].admin = admin;
+        snprintf(w2[i].model_name, sizeof(w2[i].model_name), "retry-m%d:v1", i);
+        w2[i].pinned_digest = mf_dig;
+        CHECK(pthread_create(&th2[i], NULL, conc_pull_worker_fn, &w2[i]) == 0);
+    }
+    int ok_cnt = 0, err_cnt = 0;
+    for (int i = 0; i < 2; i++) {
+        pthread_join(th2[i], NULL);
+        if (w2[i].rc == TRIPI_HUB_OK) ok_cnt++;
+        else err_cnt++;
+    }
+    CHECK(ok_cnt == 1 && err_cnt == 1);
+    CHECK(atomic_load(&cm.blob_get_calls) == 2 && atomic_load(&cm.max_in_flight_blobs) == 1);
+    CHECK(tripi_ollama_hub_blob_head(hub, &admin, blob_dig, &bi, err, sizeof(err)) == TRIPI_HUB_OK);
+    CHECK(bi.refcount == 1u);
+
+    char rdir[TRIPI_HUB_MAX_PATH_LEN], tdir[TRIPI_HUB_MAX_PATH_LEN];
+    snprintf(rdir, sizeof(rdir), "%s/hub_resume", tmp_dir);
+    snprintf(tdir, sizeof(tdir), "%s/blobs/.tmp", tmp_dir);
+    CHECK(count_dir_entries(rdir) == 0u);
+    CHECK(count_dir_entries(tdir) == 0u);
+
+    free(blob_buf);
+    tripi_ollama_hub_destroy(hub);
+    rm_rf(tmp_dir);
+    printf("[PASS] test_concurrent_same_digest_pull_locking\n");
+    return 0;
+}
+
 int main(void) {
     if (test_auth_and_validators() != 0) return 1;
     if (test_multigb_streaming_and_failures() != 0) return 1;
@@ -1553,6 +2593,9 @@ int main(void) {
     if (test_remote_hub_pull_and_push() != 0) return 1;
     if (test_http_router_integration() != 0) return 1;
     if (test_concurrent_tsan_stress() != 0) return 1;
-    printf("ALL 8 S8 OLLAMA HUB TESTS PASSED\n");
+    if (test_ssrf_ipv4_ipv6_and_downgrade_rejection() != 0) return 1;
+    if (test_builtin_http_tls_sni_streaming_and_quota() != 0) return 1;
+    if (test_concurrent_same_digest_pull_locking() != 0) return 1;
+    printf("ALL 11 S8 OLLAMA HUB TESTS PASSED\n");
     return 0;
 }

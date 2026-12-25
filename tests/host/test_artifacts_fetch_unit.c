@@ -11,12 +11,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -3212,6 +3215,284 @@ static int test_d6_phase2c_hardening(const char *root) {
 #endif
 
 /* ============================================================================
+ * D6 Phase 4.3 Hardening Suite: 16. Pre-Resolved Pinned-IP Connect Preserves
+ *                                   Original URL Hostname for TLS SNI +
+ *                                   SSL_set1_host() & HTTP Host Header
+ * ============================================================================ */
+
+typedef struct {
+    int            listen_fd;
+    uint16_t       port;
+    const uint8_t *png_bytes;
+    size_t         png_len;
+    int            expected_conns;
+    int            handled_conns;
+    char           seen_hosts[4][128];
+    bool           saw_auth_header;
+} PinnedSniServer;
+
+static void *pinned_sni_server_fn(void *arg) {
+    PinnedSniServer *srv = (PinnedSniServer *)arg;
+    for (int i = 0; i < srv->expected_conns; i++) {
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        char rbuf[4096];
+        size_t rlen = 0u;
+        while (rlen + 1u < sizeof(rbuf)) {
+            ssize_t r = recv(cfd, rbuf + rlen, sizeof(rbuf) - 1u - rlen, 0);
+            if (r <= 0) break;
+            rlen += (size_t)r;
+            rbuf[rlen] = '\0';
+            if (strstr(rbuf, "\r\n\r\n") != NULL) break;
+        }
+        if (strcasestr(rbuf, "\r\nAuthorization:") != NULL ||
+            strcasestr(rbuf, "\r\nX-API-Key:") != NULL ||
+            strcasestr(rbuf, "\r\nCookie:") != NULL ||
+            strcasestr(rbuf, "\r\nX-Tenant-Id:") != NULL) {
+            srv->saw_auth_header = true;
+        }
+        const char *h = strcasestr(rbuf, "\r\nHost:");
+        if (h && i < 4) {
+            h += 7;
+            while (*h == ' ' || *h == '\t') h++;
+            const char *eol = strstr(h, "\r\n");
+            size_t hl = eol ? (size_t)(eol - h) : 0u;
+            if (hl >= sizeof(srv->seen_hosts[0])) hl = sizeof(srv->seen_hosts[0]) - 1u;
+            memcpy(srv->seen_hosts[i], h, hl);
+            srv->seen_hosts[i][hl] = '\0';
+        }
+        srv->handled_conns++;
+
+        if (strstr(rbuf, "GET /start.png ") != NULL) {
+            const char *resp =
+                "HTTP/1.1 302 Found\r\n"
+                "Location: https://img.cdn.example.com/final.png\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            (void)send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        } else {
+            char hdr[256];
+            int hn = snprintf(hdr, sizeof(hdr),
+                              "HTTP/1.1 200 OK\r\n"
+                              "Content-Type: image/png\r\n"
+                              "Transfer-Encoding: chunked\r\n"
+                              "Connection: close\r\n\r\n%zx\r\n",
+                              srv->png_len);
+            (void)send(cfd, hdr, (size_t)hn, MSG_NOSIGNAL);
+            (void)send(cfd, srv->png_bytes, srv->png_len, MSG_NOSIGNAL);
+            const char *tail = "\r\n0\r\n\r\n";
+            (void)send(cfd, tail, strlen(tail), MSG_NOSIGNAL);
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+typedef struct {
+    uint16_t server_port;
+    int      connect_calls;
+    char     pinned_ips[4][64];
+    int      pinned_families[4];
+    int      tls_calls;
+    char     sni_hosts[4][256];
+    char     ca_paths[4][256];
+    bool     fail_next_tls;
+} PinnedSniHookCtx;
+
+static int pinned_sni_resolve(const char *host, uint16_t port,
+                              TriPiMediaResolvedAddr *out_addrs,
+                              size_t max_addrs, size_t *out_count, void *ctx) {
+    (void)port; (void)ctx;
+    if (max_addrs == 0u) return -1;
+    if (strcmp(host, "cdn.example.com") == 0) {
+        out_addrs[0].family = AF_INET;
+        snprintf(out_addrs[0].ip_str, sizeof(out_addrs[0].ip_str), "93.184.216.34");
+        *out_count = 1u;
+        return 0;
+    }
+    if (strcmp(host, "img.cdn.example.com") == 0) {
+        out_addrs[0].family = AF_INET6;
+        snprintf(out_addrs[0].ip_str, sizeof(out_addrs[0].ip_str),
+                 "2606:2800:220:1:248:1893:25c8:1946");
+        *out_count = 1u;
+        return 0;
+    }
+    return -1;
+}
+
+static int pinned_sni_connect(const TriPiMediaResolvedAddr *pinned_addr,
+                              uint16_t port, uint32_t timeout_ms,
+                              const TriPiMediaCancelToken *cancel_token,
+                              char *err_buf, size_t err_cap, void *ctx) {
+    (void)port; (void)timeout_ms; (void)cancel_token; (void)err_buf; (void)err_cap;
+    PinnedSniHookCtx *h = (PinnedSniHookCtx *)ctx;
+    if (h->connect_calls < 4) {
+        h->pinned_families[h->connect_calls] = pinned_addr->family;
+        snprintf(h->pinned_ips[h->connect_calls], sizeof(h->pinned_ips[0]), "%s", pinned_addr->ip_str);
+    }
+    h->connect_calls++;
+
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(h->server_port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (const struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+typedef struct {
+    int fd;
+} MockPassthroughTlsConn;
+
+static int pinned_sni_tls_connect(int fd, const char *sni_host, const char *ca_path,
+                                  uint32_t timeout_ms, void **out_tls_conn,
+                                  char *err_buf, size_t err_cap, void *ctx) {
+    (void)timeout_ms;
+    PinnedSniHookCtx *h = (PinnedSniHookCtx *)ctx;
+    if (h->tls_calls < 4) {
+        snprintf(h->sni_hosts[h->tls_calls], sizeof(h->sni_hosts[0]), "%s", sni_host ? sni_host : "");
+        snprintf(h->ca_paths[h->tls_calls], sizeof(h->ca_paths[0]), "%s", ca_path ? ca_path : "");
+    }
+    h->tls_calls++;
+    if (h->fail_next_tls) {
+        h->fail_next_tls = false;
+        snprintf(err_buf, err_cap, "simulated SSL_set1_host mismatch for %s", sni_host ? sni_host : "");
+        return -1;
+    }
+    MockPassthroughTlsConn *c = (MockPassthroughTlsConn *)calloc(1u, sizeof(*c));
+    if (!c) return -1;
+    c->fd = fd;
+    *out_tls_conn = c;
+    return 0;
+}
+
+static ssize_t pinned_sni_tls_read(void *tls_conn, void *buf, size_t len, uint32_t timeout_ms) {
+    MockPassthroughTlsConn *c = (MockPassthroughTlsConn *)tls_conn;
+    struct pollfd pfd = { .fd = c->fd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, (int)timeout_ms);
+    if (pr == 0) { errno = EAGAIN; return -1; }
+    if (pr < 0) return -1;
+    return recv(c->fd, buf, len, 0);
+}
+
+static ssize_t pinned_sni_tls_write(void *tls_conn, const void *buf, size_t len, uint32_t timeout_ms) {
+    MockPassthroughTlsConn *c = (MockPassthroughTlsConn *)tls_conn;
+    struct pollfd pfd = { .fd = c->fd, .events = POLLOUT, .revents = 0 };
+    int pr = poll(&pfd, 1, (int)timeout_ms);
+    if (pr == 0) { errno = EAGAIN; return -1; }
+    if (pr < 0) return -1;
+    return send(c->fd, buf, len, MSG_NOSIGNAL);
+}
+
+static void pinned_sni_tls_close(void *tls_conn) {
+    free(tls_conn);
+}
+
+static int test_d6_pinned_ip_sni_host_preservation(void) {
+    char ebuf[256] = {0};
+    uint8_t png[64];
+    size_t png_len = build_test_png(png, 80u, 60u);
+
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(lfd >= 0);
+    int opt = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    CHECK(bind(lfd, (const struct sockaddr *)&sa, sizeof(sa)) == 0);
+    socklen_t slen = (socklen_t)sizeof(sa);
+    CHECK(getsockname(lfd, (struct sockaddr *)&sa, &slen) == 0);
+    CHECK(listen(lfd, 8) == 0);
+
+    PinnedSniServer srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = lfd;
+    srv.port = ntohs(sa.sin_port);
+    srv.png_bytes = png;
+    srv.png_len = png_len;
+    srv.expected_conns = 3; /* 2 hops for success + 1 TLS-fail connect */
+
+    pthread_t sth;
+    CHECK(pthread_create(&sth, NULL, pinned_sni_server_fn, &srv) == 0);
+
+    PinnedSniHookCtx hctx;
+    memset(&hctx, 0, sizeof(hctx));
+    hctx.server_port = srv.port;
+
+    TriPiMediaFetchConfig cfg;
+    tripi_media_fetch_config_default(&cfg);
+    cfg.enabled = true;
+    cfg.allowed_origins[0] = "https://cdn.example.com";
+    cfg.allowed_origins[1] = "https://*.cdn.example.com";
+    cfg.n_allowed_origins = 2u;
+    cfg.ca_bundle_path = "/etc/ssl/test-ca.pem";
+    cfg.hooks.resolve_fn        = pinned_sni_resolve;
+    cfg.hooks.transport_fn      = NULL; /* Exercise REAL built-in pinned-IP HTTP/1.1 transport! */
+    cfg.hooks.connect_pinned_fn = pinned_sni_connect;
+    cfg.hooks.tls_ops.connect_verified = pinned_sni_tls_connect;
+    cfg.hooks.tls_ops.read             = pinned_sni_tls_read;
+    cfg.hooks.tls_ops.write            = pinned_sni_tls_write;
+    cfg.hooks.tls_ops.close            = pinned_sni_tls_close;
+    cfg.hooks.tls_ops.ctx              = &hctx;
+    cfg.hooks.ctx                      = &hctx;
+
+    TriPiMediaFetcher *f = tripi_media_fetcher_create(&cfg, NULL, ebuf, sizeof(ebuf));
+    CHECK(f != NULL);
+
+    const TriPiMediaHeader sensitive[] = {
+        { "Authorization", "Bearer never-forward" },
+        { "X-API-Key",     "secret-key" },
+        { "Cookie",        "sid=secret" },
+        { "X-Tenant-Id",   "tenant-1" },
+    };
+    TriPiMediaFetchRequest req;
+    memset(&req, 0, sizeof(req));
+    req.url = "https://cdn.example.com/start.png";
+    req.client_source = TRIPI_MEDIA_CLIENT_NETWORK_HTTP;
+    req.caller_headers = sensitive;
+    req.n_caller_headers = sizeof(sensitive) / sizeof(sensitive[0]);
+
+    TriPiMediaFetchResult res;
+    CHECK(tripi_media_fetch(f, &req, &res, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_OK);
+    CHECK(res.hops_followed == 1u);
+    CHECK(res.len == png_len && memcmp(res.bytes, png, png_len) == 0);
+    CHECK(res.meta.width == 80u && res.meta.height == 60u);
+    tripi_media_fetch_result_free(&res);
+
+    /* Verify BOTH hops pinned the resolved IP at TCP connect AND preserved the ORIGINAL
+     * URL hostname for TLS SNI + SSL_set1_host() AND HTTP Host header! */
+    CHECK(hctx.connect_calls == 2 && hctx.tls_calls == 2);
+    CHECK(strcmp(hctx.pinned_ips[0], "93.184.216.34") == 0);
+    CHECK(strcmp(hctx.sni_hosts[0],  "cdn.example.com") == 0);
+    CHECK(strcmp(hctx.ca_paths[0],   "/etc/ssl/test-ca.pem") == 0);
+    CHECK(strcmp(hctx.pinned_ips[1], "2606:2800:220:1:248:1893:25c8:1946") == 0);
+    CHECK(strcmp(hctx.sni_hosts[1],  "img.cdn.example.com") == 0);
+    CHECK(strcmp(srv.seen_hosts[0],  "cdn.example.com") == 0);
+    CHECK(strcmp(srv.seen_hosts[1],  "img.cdn.example.com") == 0);
+    CHECK(!srv.saw_auth_header);
+
+    /* Verify TLS cert/hostname mismatch fails closed cleanly with TRIPI_MFETCH_ERR_TRANSPORT */
+    hctx.fail_next_tls = true;
+    CHECK(tripi_media_fetch(f, &req, &res, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_ERR_TRANSPORT);
+    CHECK(strstr(ebuf, "cdn.example.com") != NULL);
+
+    tripi_media_fetcher_destroy(f);
+    pthread_join(sth, NULL);
+    close(lfd);
+    printf("  [PASS] test_d6_pinned_ip_sni_host_preservation\n");
+    return 0;
+}
+
+/* ============================================================================
  * Main Test Runner
  * ============================================================================ */
 
@@ -3243,13 +3524,14 @@ int main(void) {
 #ifdef TRIPI_MFETCH_MAX_ANIM_FRAMES
     if (rc == 0) rc = test_d6_phase2c_hardening(root);
 #endif
+    if (rc == 0) rc = test_d6_pinned_ip_sni_host_preservation();
 
     rm_rf(root);
     if (rc == 0) {
 #ifdef TRIPI_MFETCH_MAX_ANIM_FRAMES
-        printf("ALL 15 D4+D6 TEST SUITES PASSED!\n");
+        printf("ALL 16 D4+D6 TEST SUITES PASSED!\n");
 #else
-        printf("ALL 14 D4+D6 TEST SUITES PASSED!\n");
+        printf("ALL 15 D4+D6 TEST SUITES PASSED!\n");
 #endif
     }
     return rc;

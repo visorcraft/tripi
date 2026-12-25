@@ -13,10 +13,12 @@
   "use strict";
 
   const MAX_UPLOAD_BYTES = 16 * 1024 * 1024; /* 16 MiB client pre-check */
+  const MAX_SSE_BUFFER_BYTES = 1024 * 1024; /* 1 MiB cap against unbounded SSE lines */
   const TENANT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 
   /* Volatile closure-private session state (never written to browser persistence) */
   let authToken = "";
+  let apiKeyTouched = false;
   let tenantId = "";
   let conversationId = "";
   let messages = [];
@@ -352,8 +354,12 @@
 
   function clearVolatileSecrets() {
     authToken = "";
+    apiKeyTouched = false;
     tenantId = "";
-    if (elApiKeyInput) elApiKeyInput.value = "";
+    if (elApiKeyInput) {
+      elApiKeyInput.value = "";
+      elApiKeyInput.placeholder = "Enter Bearer token";
+    }
     if (elTenantInput) elTenantInput.value = "";
     if (elAuthStateText) elAuthStateText.textContent = "Auth: anonymous";
   }
@@ -368,11 +374,12 @@
       return;
     }
 
+    /* Public liveness/readiness probes must never transmit Authorization or tenant headers */
     const probe = async function (path, badgeEl, prefix) {
       try {
         const resp = await fetch(base + path, {
           method: "GET",
-          headers: buildAuthHeaders(false),
+          headers: { "Accept": "application/json" },
           cache: "no-store",
           credentials: "omit"
         });
@@ -678,64 +685,123 @@
         let sseBuffer = "";
         let doneFlag = false;
 
-        while (!doneFlag) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          sseBuffer += decoder.decode(chunk.value, { stream: true });
+        const processSseLine = function (rawLine) {
+          if (!rawLine || rawLine.startsWith(":")) return false;
+          if (!rawLine.startsWith("data:")) return false;
 
-          let nlIdx;
-          while ((nlIdx = sseBuffer.indexOf("\n")) !== -1) {
-            const rawLine = sseBuffer.slice(0, nlIdx).replace(/\r$/, "");
-            sseBuffer = sseBuffer.slice(nlIdx + 1);
+          const dataStr = rawLine.slice(5).trim();
+          if (dataStr === "[DONE]") {
+            return true;
+          }
 
-            if (!rawLine || rawLine.startsWith(":")) continue;
-            if (!rawLine.startsWith("data:")) continue;
+          let parsed;
+          try {
+            parsed = JSON.parse(dataStr);
+          } catch (_parseErr) {
+            return false;
+          }
 
-            const dataStr = rawLine.slice(5).trim();
-            if (dataStr === "[DONE]") {
-              doneFlag = true;
-              break;
-            }
+          if (parsed && parsed.error && typeof parsed.error === "object") {
+            showErrorBanner(
+              "Stream Error",
+              typeof parsed.error.message === "string" ? parsed.error.message : "Inference error"
+            );
+            assistantMsg.aborted = true;
+            return true;
+          }
 
-            let parsed;
-            try {
-              parsed = JSON.parse(dataStr);
-            } catch (_parseErr) {
-              continue;
-            }
-
-            if (parsed && parsed.error && typeof parsed.error === "object") {
-              showErrorBanner(
-                "Stream Error",
-                typeof parsed.error.message === "string" ? parsed.error.message : "Inference error"
-              );
-              assistantMsg.aborted = true;
-              doneFlag = true;
-              break;
-            }
-
-            if (parsed && parsed.usage && typeof parsed.usage === "object") {
-              const pt = parsed.usage.prompt_tokens;
-              const ct = parsed.usage.completion_tokens;
-              if (typeof pt === "number" && typeof ct === "number") {
-                usageSummary = " · " + String(pt) + " prompt / " + String(ct) + " completion tok";
-              }
-            }
-
-            const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null;
-            if (choice && choice.delta) {
-              if (typeof choice.delta.content === "string" && choice.delta.content.length > 0) {
-                assistantMsg.content += choice.delta.content;
-                if (bodyEl) {
-                  bodyEl.appendChild(document.createTextNode(choice.delta.content));
-                }
-                elChatLog.scrollTop = elChatLog.scrollHeight;
-              }
-            }
-            if (choice && typeof choice.finish_reason === "string" && choice.finish_reason) {
-              finishReason = choice.finish_reason;
+          if (parsed && parsed.usage && typeof parsed.usage === "object") {
+            const pt = parsed.usage.prompt_tokens;
+            const ct = parsed.usage.completion_tokens;
+            if (typeof pt === "number" && typeof ct === "number") {
+              usageSummary = " · " + String(pt) + " prompt / " + String(ct) + " completion tok";
             }
           }
+
+          const choice = parsed && Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+          if (choice && choice.delta) {
+            if (typeof choice.delta.content === "string" && choice.delta.content.length > 0) {
+              assistantMsg.content += choice.delta.content;
+              if (bodyEl) {
+                bodyEl.appendChild(document.createTextNode(choice.delta.content));
+              }
+              elChatLog.scrollTop = elChatLog.scrollHeight;
+            }
+          }
+          if (choice && typeof choice.finish_reason === "string" && choice.finish_reason) {
+            finishReason = choice.finish_reason;
+          }
+          return false;
+        };
+
+        const abortSseOverflow = async function () {
+          sseBuffer = "";
+          try {
+            await reader.cancel();
+          } catch (_cancelErr) {
+            /* ignore reader cancel errors */
+          }
+          showErrorBanner(
+            "Stream Buffer Limit",
+            "SSE stream exceeded maximum " + String(MAX_SSE_BUFFER_BYTES) + " byte line buffer cap."
+          );
+          assistantMsg.aborted = true;
+          if (lastCard) lastCard.classList.add("msg-aborted");
+          doneFlag = true;
+        };
+
+        try {
+          while (!doneFlag) {
+            const chunk = await reader.read();
+            if (chunk.done) {
+              /* Flush trailing UTF-8 decoder state and any final buffered SSE line on EOF */
+              sseBuffer += decoder.decode();
+              if (sseBuffer.length > MAX_SSE_BUFFER_BYTES) {
+                await abortSseOverflow();
+                break;
+              }
+              if (sseBuffer.length > 0) {
+                const tailLines = sseBuffer.split("\n");
+                sseBuffer = "";
+                for (let li = 0; li < tailLines.length && !doneFlag; li += 1) {
+                  const rawTail = tailLines[li].replace(/\r$/, "");
+                  if (processSseLine(rawTail)) {
+                    doneFlag = true;
+                    break;
+                  }
+                }
+              }
+              break;
+            }
+
+            sseBuffer += decoder.decode(chunk.value, { stream: true });
+            const firstNl = sseBuffer.indexOf("\n");
+            if (sseBuffer.length > MAX_SSE_BUFFER_BYTES &&
+                (firstNl === -1 || firstNl > MAX_SSE_BUFFER_BYTES)) {
+              await abortSseOverflow();
+              break;
+            }
+
+            let nlIdx;
+            while ((nlIdx = sseBuffer.indexOf("\n")) !== -1) {
+              if (nlIdx > MAX_SSE_BUFFER_BYTES) {
+                await abortSseOverflow();
+                break;
+              }
+              const rawLine = sseBuffer.slice(0, nlIdx).replace(/\r$/, "");
+              sseBuffer = sseBuffer.slice(nlIdx + 1);
+              if (processSseLine(rawLine)) {
+                doneFlag = true;
+                break;
+              }
+            }
+            if (!doneFlag && sseBuffer.length > MAX_SSE_BUFFER_BYTES) {
+              await abortSseOverflow();
+              break;
+            }
+          }
+        } finally {
+          sseBuffer = "";
         }
       }
 
@@ -781,18 +847,29 @@
     updateControlsState();
   });
 
+  elApiKeyInput.addEventListener("input", function () {
+    apiKeyTouched = true;
+  });
+
   elApplyAuthBtn.addEventListener("click", function () {
     hideErrorBanner();
-    const newToken = (elApiKeyInput.value || "").trim();
+    const enteredToken = (elApiKeyInput.value || "").trim();
     const newTenant = (elTenantInput.value || "").trim();
     if (newTenant && (!TENANT_PATTERN.test(newTenant) || newTenant.indexOf("..") !== -1)) {
       showErrorBanner("Invalid Tenant ID", "Tenant ID must match [A-Za-z0-9][A-Za-z0-9_.-]{0,62} with no '..'.");
       return;
     }
-    const identityChanged = (newToken !== authToken) || (newTenant !== tenantId);
-    authToken = newToken;
+    /* Preserve existing in-memory authToken when re-applying without touching the wiped input;
+     * clear authToken if user explicitly edited/cleared the input or supplied a new token. */
+    const nextToken = enteredToken ? enteredToken : (apiKeyTouched ? "" : authToken);
+    const identityChanged = (nextToken !== authToken) || (newTenant !== tenantId);
+    authToken = nextToken;
     tenantId = newTenant;
     elApiKeyInput.value = ""; /* Keep token only in private memory, not DOM input */
+    apiKeyTouched = false;
+    elApiKeyInput.placeholder = authToken
+      ? "Bearer token set in memory (leave blank to keep)"
+      : "Enter Bearer token";
 
     const labelParts = [authToken ? "Bearer set (in-memory)" : "anonymous"];
     if (tenantId) labelParts.push("tenant=" + tenantId);
