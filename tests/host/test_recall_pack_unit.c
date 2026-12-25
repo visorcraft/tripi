@@ -10,7 +10,7 @@
 #include "tripi_pld.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -46,9 +46,9 @@ int32_t tripi_tok_encode(const TriPiTokenizer *tok, const char *text, size_t tex
     if (out_ids) *out_ids = NULL;
     return 0;
 }
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids,
                                int n_rows, int K, float *out_f32) {
-    (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
+    (void)rt; (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
 }
 
 static int g_pass = 0;
@@ -417,8 +417,8 @@ static void test_rerank_multi_signal_and_doc_boost(void) {
                      "[csrc/tripi_recall_plan.c:L170-L205]\n"
                      "size_t tripi_utf8_snap_boundary(const char *s, size_t byte_len, size_t byte_off) {\n"
                      "    /* Snap byte offset to valid UTF-8 codepoint boundary */\n}\n");
-    h3[2] = make_hit(22, "csrc/tripi_v2.c", 50, 250, 10, 25,
-                     "[csrc/tripi_v2.c:L10-L25]\n/* matrix quantization tile boundary */\n");
+    h3[2] = make_hit(22, "csrc/tripi_v4_moe.c", 50, 250, 10, 25,
+                     "[csrc/tripi_v4_moe.c:L10-L25]\n/* matrix quantization tile boundary */\n");
     int sp3[3] = { 0, 2, 1 };
     tripi_recall_rerank_hits(NULL, q3, strlen(q3), h3, NULL, sp3, 3);
     CHECK(h3[0].chunk_id == 21,
@@ -458,8 +458,8 @@ static void test_embed_hash_subword_similarity(void) {
 static void test_relevance_floor_and_sources_csv(void) {
     /* Casual chatter must produce relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE even with sp_rank=0 */
     const char *casual = "hello write a poem about cats";
-    TriPiRecallHit ch = make_hit(50, "csrc/tripi_v2.c", 10, 200, 1, 10,
-                                 "[csrc/tripi_v2.c:L1-L10]\nint tripi_v2_forward_layer(void *ctx);\n");
+    TriPiRecallHit ch = make_hit(50, "csrc/tripi_v4_moe.c", 10, 200, 1, 10,
+                                 "[csrc/tripi_v4_moe.c:L1-L10]\nint tripi_v4_forward_layer(void *ctx);\n");
     int spr0 = 0;
     tripi_recall_rerank_hits(NULL, casual, strlen(casual), &ch, NULL, &spr0, 1);
     CHECK(ch.relevance_score < TRIPI_RECALL_DEFAULT_MIN_SCORE,

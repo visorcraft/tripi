@@ -28,7 +28,7 @@
 #include <unistd.h>
 
 #include "tripi_paths.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
 #include "../tests/test_harness.h"
 
 static int g_pass = 0;
@@ -201,9 +201,10 @@ typedef struct {
 
 int main(int argc, char **argv) {
     {
-        uint32_t abi_got = 0, abi_exp = 0;
-        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
-            fprintf(stderr, "tripi-test: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+        uint32_t abi_got = tripi_v4_abi_version();
+        if (abi_got != TRIPI_V4_ABI_VERSION) {
+            fprintf(stderr, "tripi-test: libtripi_v4 ABI mismatch: runtime=0x%08x expected=0x%08x\n",
+                    abi_got, (uint32_t)TRIPI_V4_ABI_VERSION);
             return 1;
         }
     }

@@ -26,7 +26,8 @@
 
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 
 /* MongrelDB v0.70.4 C ABI subset */
 #define MDB_OK                   0
@@ -435,7 +436,7 @@ int tripi_recall_embed_from_table_checked(
         goto cleanup;
     }
 
-    tripi_v2_dequant_rows_f32(emb_tensor->ptr, emb_tensor->ggml_type,
+    tripi_v4_dequant_rows_f32(NULL, emb_tensor->ptr, emb_tensor->ggml_type,
                               ids, cap, emb_H, rows);
 
     for (int r = 0; r < cap; r++) {

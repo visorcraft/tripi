@@ -85,7 +85,7 @@ typedef struct __attribute__((packed)) {
     uint32_t n_ladder;
     int32_t  s_ladder[TRIPI_NPU_MAX_LADDER];
 
-    /* Named buffer indices into bufs[] for zero-copy libtripi_v2 DMA bridge */
+    /* Named buffer indices into bufs[] for zero-copy libtripi_v4 DMA bridge */
     int32_t  bid_gm;            /* -1 if no GM window */
     int32_t  bid_h_in;
     int32_t  bid_delta_out;

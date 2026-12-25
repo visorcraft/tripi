@@ -42,8 +42,8 @@ $(BUILD_SAN)/libtripi_cix.so.$(SOVERSION): $(SAN_PIC)/tripi_cix.o $(SAN_PIC)/tri
 $(BUILD_SAN)/libtripi_vision.so.$(SOVERSION): $(SAN_PIC)/tripi_vision.o $(SAN_PIC)/tripi_quant_common.o $(SAN_PIC)/tripi_executor.o $(SAN_PIC)/tripi_vk_common.o csrc/exports/libtripi_vision.map $(BUILD)/valhall_vis_bf16.spv $(BUILD)/valhall_vis_i8.spv | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_vision.map,$(SAN_PIC)/tripi_vision.o $(SAN_PIC)/tripi_quant_common.o $(SAN_PIC)/tripi_executor.o $(SAN_PIC)/tripi_vk_common.o,-lvulkan -ldl -lm -pthread)
 
-$(BUILD_SAN)/libtripi_runtime_int.so.$(SOVERSION): $(RUNTIME_INT_SAN_OBJS) csrc/exports/libtripi_runtime_int.map $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_npu.so | $(BUILD_SAN)
-	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_runtime_int.map,$(RUNTIME_INT_SAN_OBJS),-L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread)
+$(BUILD_SAN)/libtripi_runtime_int.so.$(SOVERSION): $(RUNTIME_INT_SAN_OBJS) csrc/exports/libtripi_runtime_int.map $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)/libtripi_npu.so | $(BUILD_SAN)
+	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_runtime_int.map,$(RUNTIME_INT_SAN_OBJS),-L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v4 -ltripi_npu -ldl -lm -pthread)
 
 $(BUILD_SAN)/libtripi_engine.so.$(SOVERSION): $(ENGINE_SAN_OBJS) csrc/exports/libtripi_engine.map $(BUILD_SAN)/libtripi_runtime_int.so | $(BUILD_SAN)
 	$(call LINK_SHLIB,$(SAN_FLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_SAN_OBJS),-L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_runtime_int)
@@ -53,16 +53,16 @@ SAN_LIBS := $(BUILD_SAN)/libtripi_v2.so $(BUILD_SAN)/libtripi_v4.so $(BUILD_SAN)
             $(BUILD_SAN)/libtripi_vision.so $(BUILD_SAN)/libtripi_runtime_int.so $(BUILD_SAN)/libtripi_engine.so
 
 $(BUILD_SAN)/tripi-test-san: $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(SAN_OBJ)/tripi_prefix_index.o $(SAN_LIBS) | $(BUILD_SAN)
-	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(SAN_OBJ)/tripi_prefix_index.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_test.o $(TEST_SAN_OBJS) $(SAN_OBJ)/tripi_scheduler.o $(SAN_OBJ)/tripi_recall_plan.o $(SAN_OBJ)/tripi_prefix_index.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
 $(BUILD_SAN)/tripi-abi-test-san: $(SAN_TEST_OBJ)/test_abi_client.o $(BUILD_SAN)/libtripi_engine.so | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_TEST_OBJ)/test_abi_client.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_engine -o $@
 
-$(BUILD_SAN)/tripi-pack-stream-san: $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
-	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
+$(BUILD_SAN)/tripi-pack-stream-san: $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v4.so | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_stream.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v4 -lm -pthread -o $@
 
-$(BUILD_SAN)/tripi-pack-npu-san: $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_safetensors.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v2.so | $(BUILD_SAN)
-	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_safetensors.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v2 -lm -pthread -o $@
+$(BUILD_SAN)/tripi-pack-npu-san: $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_safetensors.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_v4.so | $(BUILD_SAN)
+	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_pack_npu.o $(SAN_OBJ)/tripi_io.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_safetensors.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_v4 -lm -pthread -o $@
 
 $(BUILD_SAN)/tripi-build-tnpu-san: $(SAN_OBJ)/tripi_build_tnpu.o $(SAN_OBJ)/tripi_v3_asm.o $(SAN_OBJ)/tripi_g4_kernels.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o $(BUILD_SAN)/libtripi_npu.so | $(BUILD_SAN)
 	$(CC) $(SAN_FLAGS) $(SAN_OBJ)/tripi_build_tnpu.o $(SAN_OBJ)/tripi_v3_asm.o $(SAN_OBJ)/tripi_g4_kernels.o $(SAN_OBJ)/tripi_gguf.o $(SAN_OBJ)/tripi_hash.o $(SAN_OBJ)/tripi_json.o -L$(BUILD_SAN) $(RPATH_FLAGS) -ltripi_npu -ldl -lm -pthread -o $@

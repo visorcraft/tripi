@@ -68,7 +68,7 @@
 #include "tripi_lora_registry.h"
 #include "tripi_metrics.h"
 #include "tripi_model_manager.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_mkkv.h"
@@ -10832,9 +10832,10 @@ static void print_usage(const char *prog) {
 
 int tripi_server_app_main(int argc, char **argv) {
     {
-        uint32_t abi_got = 0, abi_exp = 0;
-        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
-            fprintf(stderr, "tripi-server: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+        uint32_t abi_got = tripi_v4_abi_version();
+        if (abi_got != TRIPI_V4_ABI_VERSION) {
+            fprintf(stderr, "tripi-server: libtripi_v4 ABI mismatch: runtime=0x%08x expected=0x%08x\n",
+                    abi_got, (uint32_t)TRIPI_V4_ABI_VERSION);
             return 1;
         }
     }

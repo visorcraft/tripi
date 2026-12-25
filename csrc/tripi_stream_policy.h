@@ -18,8 +18,8 @@ extern "C" {
 // (csrc/tripi_stream_policy.h)
 //
 // Model-neutral policy layer above TriPiStreamStore (does NOT alter the store's
-// I/O or cache core). Shared by MoE (tripi_v2.c), Qwen4 (tripi_qwen4.inc), and
-// GPT-OSS (tripi_gptoss.inc), plus model-specific PLE cache sizing/prewarming.
+// I/O or cache core). Shared by MoE (tripi_v4_moe.c), Qwen4 (tripi_v4_qwen4.c), and
+// GPT-OSS (tripi_v4_gptoss.c), plus model-specific PLE cache sizing/prewarming.
 // ============================================================================
 
 #define TRIPI_STREAM_POLICY_MAX_K          32
@@ -33,7 +33,7 @@ typedef enum {
     TRIPI_STREAM_MODEL_GPTOSS  = 3,
 } TriPiStreamModelKind;
 
-// Binary-compatible with TriPiTransitionEntry in tripi_v2.h
+// Binary-compatible with TriPiV4TransitionEntry in tripi_v4_families.h
 typedef struct {
     uint16_t expert_id;
     uint16_t prob_q15;

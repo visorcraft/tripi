@@ -30,8 +30,10 @@
 #include "tripi_scheduler.h"
 #include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "test_harness.h"
+
+struct TriPiV4Moe *tripi_engine_v4_moe(TriPiEngine *eng);
 
 /* ============================================================================
  * 7. Dense GQA & MoE Parallel-Packed Inference Determinism Tests
@@ -175,13 +177,15 @@ int test_engine_safety_0a(void) {
 
         /* Run exact same prompt + M=1 step via continuous-batching executor (slot 0) */
         EXPECT(tripi_engine_bind_context(me) == 0, "bind MiniCPM5 context");
-        tripi_v2_moe_slot_reset(0);
+        TriPiV4Moe *m = tripi_engine_v4_moe(me);
+        EXPECT(m != NULL, "MiniCPM5 v4_moe handle");
+        tripi_v4_moe_slot_reset(m, 0);
         int32_t slots[1] = { 0 }, pos0s[1] = { 0 }, lens[1] = { 4 }, b_arg[4] = { -1, -1, -1, -1 }, b_t1 = -1;
-        EXPECT(tripi_v2_moe_batch_forward(1, slots, pos0s, lens, prompt, 0, b_arg, NULL) == 0,
+        EXPECT(tripi_v4_moe_batch_forward(m, 1, slots, pos0s, lens, prompt, 0, b_arg, NULL) == 0,
                "MiniCPM5 batch prefill");
         int32_t b_t0 = b_arg[3];
         pos0s[0] = 4; lens[0] = 1;
-        EXPECT(tripi_v2_moe_batch_forward(1, slots, pos0s, lens, &b_t0, 0, &b_t1, NULL) == 0,
+        EXPECT(tripi_v4_moe_batch_forward(m, 1, slots, pos0s, lens, &b_t0, 0, &b_t1, NULL) == 0,
                "MiniCPM5 batch M=1 step");
         EXPECT(b_t0 == ord_t0 && b_t1 == ord_t1,
                "MiniCPM5 TOPK=16 ordinary vs batch M=1 must match exactly (ord=%d/%d batch=%d/%d)",
@@ -229,8 +233,15 @@ int test_planner_policy_mem_0c(void) {
 
     /* 2b. Phase 8 F9: zero-overhead active thread shrink/grow switching (parked tid >= active_nt) */
     {
-        EXPECT(tripi_v2_init_pool(4, NULL) == 0, "F9 init 4-thread pool");
-        EXPECT(tripi_v2_get_spawned_threads() == 4 && tripi_v2_get_active_threads() == 4, "F9 spawned=4 active=4");
+        TriPiRuntimeConfig rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.abi_version  = TRIPI_V4_ABI_VERSION;
+        rcfg.struct_size  = sizeof(rcfg);
+        rcfg.worker_count = 4;
+        for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) rcfg.cpu_ids[i] = -1;
+        TriPiRuntime *rt = NULL;
+        EXPECT(tripi_runtime_create(&rcfg, &rt) == TRIPI_OK && rt != NULL, "F9 init 4-thread runtime");
+        EXPECT(tripi_runtime_get_spawned_threads(rt) == 4 && tripi_runtime_get_active_threads(rt) == 4, "F9 spawned=4 active=4");
         float *w = (float *)calloc(128u * 64u, sizeof(float));
         float *x = (float *)calloc(64u, sizeof(float));
         float *y4 = (float *)calloc(128u, sizeof(float));
@@ -239,16 +250,16 @@ int test_planner_policy_mem_0c(void) {
         EXPECT(w && x && y4 && y2 && y4b, "F9 alloc");
         for (int i = 0; i < 128 * 64; i++) w[i] = (float)((i % 19) - 9) * 0.05f;
         for (int i = 0; i < 64; i++) x[i] = (float)((i % 11) - 5) * 0.1f;
-        (void)tripi_v2_test_matvec((const uint8_t *)w, 0, 128, 64, x, y4, 1);
-        EXPECT(tripi_v2_set_active_threads(2) == 2 && tripi_v2_get_active_threads() == 2, "F9 shrink 4->2");
-        (void)tripi_v2_test_matvec((const uint8_t *)w, 0, 128, 64, x, y2, 1);
-        EXPECT(tripi_v2_set_active_threads(4) == 4 && tripi_v2_get_active_threads() == 4, "F9 grow 2->4");
-        (void)tripi_v2_test_matvec((const uint8_t *)w, 0, 128, 64, x, y4b, 1);
+        (void)tripi_v4_test_matvec(rt, (const uint8_t *)w, 0, 128, 64, x, y4, 1);
+        EXPECT(tripi_runtime_set_active_threads(rt, 2) == 2 && tripi_runtime_get_active_threads(rt) == 2, "F9 shrink 4->2");
+        (void)tripi_v4_test_matvec(rt, (const uint8_t *)w, 0, 128, 64, x, y2, 1);
+        EXPECT(tripi_runtime_set_active_threads(rt, 4) == 4 && tripi_runtime_get_active_threads(rt) == 4, "F9 grow 2->4");
+        (void)tripi_v4_test_matvec(rt, (const uint8_t *)w, 0, 128, 64, x, y4b, 1);
         for (int i = 0; i < 128; i++) {
             EXPECT(fabsf(y4[i] - y2[i]) < 1e-4f && fabsf(y4[i] - y4b[i]) < 1e-4f,
                    "F9 phase-thread matvec mismatch at %d", i);
         }
-        tripi_v2_shutdown();
+        tripi_runtime_destroy(rt);
         free(w); free(x); free(y4); free(y2); free(y4b);
     }
 
@@ -543,7 +554,7 @@ int test_silicon_opts_0d(void) {
         int32_t kd[1] = { 3 }, dtoks[3] = { 5, 6, 7 }, topks[1] = { 16 }, nacc[1] = {0}, bonus[1] = {0};
         float temps[1] = { 0.8f }, topps[1] = { 0.9f };
         uint64_t rngs[1] = { 77ULL };
-        EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 32, 4, 3, 0, logits, kd, dtoks, NULL, NULL,
+        EXPECT(tripi_v4_verify_stochastic_batch_f32(NULL, 1, 32, 4, 3, 0, logits, kd, dtoks, NULL, NULL,
                                                     temps, topks, topps, rngs, nacc, bonus) == 0,
                "warm stochastic verify");
         struct mallinfo2 mi1 = mallinfo2();
@@ -579,11 +590,13 @@ int test_silicon_opts_0d(void) {
         memset(tok, 0x7F, 128u * (size_t)ER * sizeof(int32_t));
         tok[zero_row] = 0x12345678;
         EXPECT(tripi_engine_bind_context(eng) == 0, "bind MiniCPM5 context for prep_npu_ex");
+        TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+        EXPECT(m != NULL, "MiniCPM5 v4_moe handle for prep_npu_ex");
         int32_t pids[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-        tripi_v2_moe_embed_batch(pids, n);
-        TriPiNpuPrepTelemetry tel;
-        int s_run = tripi_v2_moe_cpu_layer_prep_npu_ex(
-            1, n, 0, 64, ER, SMAX, 4096, 4096, zero_row, 1,
+        tripi_v4_moe_embed_batch(m, pids, n);
+        TriPiV4NpuPrepTelemetry tel;
+        int s_run = tripi_v4_moe_cpu_layer_prep_npu_ex(
+            m, 1, n, 0, 64, ER, SMAX, 4096, 4096, zero_row, 1,
             ladder, 4, hin, tok, sg, sd, ent, wrow, tids, twts, &tel);
         EXPECT(s_run > 0 && tel.s_bucket > 0 && tel.s_bucket <= SMAX, "prep_npu_ex valid s_run=%d bucket=%d", s_run, tel.s_bucket);
         EXPECT(tok[zero_row] == 0x12345678, "zero_row sentinel must remain untouched");
@@ -626,7 +639,7 @@ int test_spec_parity_sampler_1a(void) {
         int32_t nacc[1] = {0}, bonus[1] = {0};
         float temps[1] = { cs.temperature }, topps[1] = { cs.top_p };
         uint64_t vrng[1] = { 1234ULL + (uint64_t)ki };
-        EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 320, 4, 3, 0, logits, kd, dtoks, NULL, NULL,
+        EXPECT(tripi_v4_verify_stochastic_batch_f32(NULL, 1, 320, 4, 3, 0, logits, kd, dtoks, NULL, NULL,
                                                     temps, topks, topps, vrng, nacc, bonus) == 0,
                "stochastic verify accepts top_k=%d", k_vals[ki]);
         EXPECT(bonus[0] >= 0 && bonus[0] < 320, "stochastic verify bonus in range");
@@ -1468,9 +1481,11 @@ int test_stop_matching_char_2(void) {
             int32_t cur = p_ids[p_n - 1];
             bool m_stopped = false;
             EXPECT(tripi_engine_bind_context(eng) == 0, "bind handoff context");
+            TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+            EXPECT(m != NULL, "handoff v4_moe handle");
             while (m_n < gps.max_new && !m_stopped) {
                 int32_t sid = 0, p0 = pos, ln = 1;
-                EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "handoff step");
+                EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "handoff step");
                 EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "handoff logits");
                 int32_t nt = tripi_engine_sample(lbuf, einfo.vocab, &gps, &hrng, m_ids, m_n);
                 m_ids[m_n++] = nt;
@@ -1495,7 +1510,7 @@ int test_stop_matching_char_2(void) {
             free(hrow); free(lbuf); free(p_ids);
             tripi_jb_free(&ha.jb);
             tripi_stop_match_free(&h_sm);
-            tripi_v2_moe_slot_free_all();
+            tripi_v4_moe_slot_free_all(m);
             tripi_engine_unbind_context(eng);
         }
         free(d_ids); free(b_ids);
@@ -1681,12 +1696,14 @@ int test_spec_emit_contract_3(void) {
         EXPECT(hrow && lbuf, "spec_emit resume bufs");
         int32_t sid = 0, p0 = np + p_n - 1, ln = 1, cur = p_ids[p_n - 1];
         EXPECT(tripi_engine_bind_context(eng) == 0, "bind spec_emit context");
-        EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "spec_emit resume step");
+        TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+        EXPECT(m != NULL, "spec_emit v4_moe handle");
+        EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "spec_emit resume step");
         EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "spec_emit resume logits");
         int32_t next_tok = tripi_engine_sample(lbuf, einfo.vocab, &gp_plain, &rng, p_ids, p_n);
         EXPECT(next_tok == plain_ids[p_n], "spec_emit resumed next token=%d expected=%d", next_tok, plain_ids[p_n]);
         free(hrow); free(lbuf); free(p_ids);
-        tripi_v2_moe_slot_free_all();
+        tripi_v4_moe_slot_free_all(m);
         tripi_engine_unbind_context(eng);
     }
 

@@ -19,9 +19,23 @@
 #include "tripi_flung.h"
 #include "tripi_npu.h"
 #include "tripi_paths.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "tripi_v4.h"
 #include "test_harness.h"
+
+static TriPiRuntime *tq_create_rt(int nt, const int *cpus) {
+    TriPiRuntimeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    cfg.struct_size  = sizeof(cfg);
+    cfg.worker_count = (uint32_t)(nt > 0 ? nt : 1);
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) {
+        cfg.cpu_ids[i] = (cpus && i < nt) ? cpus[i] : -1;
+    }
+    TriPiRuntime *rt = NULL;
+    if (tripi_runtime_create(&cfg, &rt) != TRIPI_OK) return NULL;
+    return rt;
+}
 
 /* ============================================================================
  * 3. TriPi v4 Runtime Lifecycle, Quant, and Tree Validation Tests
@@ -104,11 +118,11 @@ int test_q3k_fast_slice_alignment(void) {
         h[k] = sinf((float)(k + 1) * 0.17f) * 0.5f;
         out_norm[k] = 1.0f;
     }
-    tripi_v2_pack_q3k_to_q3kfast(w_q3k, V, K, w_q3kf);
+    tripi_v4_pack_q3k_to_q3kfast(w_q3k, V, K, w_q3kf);
 
-    TriPiDenseLayer dummy_layer;
+    TriPiV4DenseLayer dummy_layer;
     memset(&dummy_layer, 0, sizeof(dummy_layer));
-    TriPiDenseSpec sp;
+    TriPiV4DenseSpec sp;
     memset(&sp, 0, sizeof(sp));
     sp.nl = 1; sp.H = K; sp.NH = 4; sp.NKV = 4; sp.HD = 64; sp.FF = 256; sp.vocab = V; sp.tmax = 16;
     sp.eps = 1e-6f; sp.rope_theta = 10000.0f;
@@ -116,14 +130,17 @@ int test_q3k_fast_slice_alignment(void) {
     sp.output_w = w_q3k; sp.output_type = 11; /* GGML_TYPE_Q3_K */
     sp.layers = &dummy_layer;
     int cpu_ids[2] = { 0, 5 };
-    tripi_v2_init_pool(2, cpu_ids);
-    EXPECT(tripi_v2_dense_init(&sp) == 0, "dense init raw Q3_K");
-    tripi_v2_dense_logits(h, ref_logits);
-    tripi_v2_dense_free();
+    TriPiRuntime *rt = tq_create_rt(2, cpu_ids);
+    EXPECT(rt != NULL, "q3kf runtime create");
+    TriPiV4Dense *d_raw = NULL;
+    EXPECT(tripi_v4_dense_create(rt, &sp, &d_raw) == 0 && d_raw != NULL, "dense init raw Q3_K");
+    tripi_v4_dense_logits(d_raw, h, ref_logits);
+    tripi_v4_dense_destroy(d_raw);
 
-    sp.output_w = w_q3kf; sp.output_type = TRIPI_FMT_Q3K_FAST;
-    EXPECT(tripi_v2_dense_init(&sp) == 0, "dense init packed Q3K_FAST");
-    tripi_v2_dense_logits(h, fast_logits);
+    sp.output_w = w_q3kf; sp.output_type = TRIPI_V4_FMT_Q3K_FAST;
+    TriPiV4Dense *d_fast = NULL;
+    EXPECT(tripi_v4_dense_create(rt, &sp, &d_fast) == 0 && d_fast != NULL, "dense init packed Q3K_FAST");
+    tripi_v4_dense_logits(d_fast, h, fast_logits);
     for (int r = 0; r < V; r++) {
         EXPECT(fabsf(ref_logits[r] - fast_logits[r]) < 1e-3f, "Q3K_FAST full logit parity");
     }
@@ -138,11 +155,12 @@ int test_q3k_fast_slice_alignment(void) {
         }
         float got_v = -1e30f;
         int32_t got_i = -1;
-        tripi_v2_dense_head_slice(h, r0, r1, &got_v, &got_i);
+        tripi_v4_dense_head_slice(d_fast, h, r0, r1, &got_v, &got_i);
         EXPECT(got_i == ref_i, "Q3K_FAST unaligned slice argmax ID mismatch");
         EXPECT(fabsf(got_v - ref_v) < 1e-3f, "Q3K_FAST unaligned slice max value mismatch");
     }
-    tripi_v2_dense_free();
+    tripi_v4_dense_destroy(d_fast);
+    tripi_runtime_destroy(rt);
     free(w_q3k); free(w_q3kf); free(h); free(ref_logits); free(fast_logits); free(out_norm);
     return 0;
 }
@@ -198,11 +216,11 @@ int test_iq1m_fast_and_q2k_smmla(void) {
     }
     for (int k = 0; k < K; k++) out_norm[k] = 1.0f;
 
-    tripi_v2_pack_iq1m_to_iq1mfast(w_iq1m, V, K, w_iq1mf);
+    tripi_v4_pack_iq1m_to_iq1mfast(w_iq1m, V, K, w_iq1mf);
 
-    TriPiMoeLayer dummy_layer;
+    TriPiV4MoeLayer dummy_layer;
     memset(&dummy_layer, 0, sizeof(dummy_layer));
-    TriPiMoeSpec sp;
+    TriPiV4MoeSpec sp;
     memset(&sp, 0, sizeof(sp));
     sp.nl = 1; sp.H = K; sp.NH = 4; sp.NKV = 4; sp.HD = 128; sp.FF = 512; sp.vocab = V; sp.tmax = 32;
     sp.NE = 0; sp.TOPK = 0; sp.eps = 1e-6f; sp.rope_theta = 10000.0f;
@@ -210,24 +228,27 @@ int test_iq1m_fast_and_q2k_smmla(void) {
     sp.layers = &dummy_layer;
 
     int cpu_ids[2] = { 0, 5 };
-    tripi_v2_init_pool(2, cpu_ids);
+    TriPiRuntime *rt = tq_create_rt(2, cpu_ids);
+    EXPECT(rt != NULL, "iq1mf runtime create");
 
     /* 1. IQ1_M raw vs 304B IQ1M_FAST: M=1 full logits + M=16 batch argmax + unaligned slices */
     sp.output_w = w_iq1m; sp.output_type = 29; /* GGML_TYPE_IQ1_M */
-    EXPECT(tripi_v2_moe_init(&sp) == 0, "moe init raw IQ1_M");
-    tripi_v2_moe_logits(h_all, ref_m1);
+    TriPiV4Moe *moe = NULL;
+    EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "moe init raw IQ1_M");
+    tripi_v4_moe_logits(moe, h_all, ref_m1);
     float ref_bv[16]; int32_t ref_bi[16];
-    tripi_v2_moe_head_batch_slice(h_all, M_tok, 0, V, ref_bv, ref_bi);
-    tripi_v2_moe_free();
+    tripi_v4_moe_head_batch_slice(moe, h_all, M_tok, 0, V, ref_bv, ref_bi);
+    tripi_v4_moe_destroy(moe);
+    moe = NULL;
 
-    sp.output_w = w_iq1mf; sp.output_type = TRIPI_FMT_IQ1M_FAST;
-    EXPECT(tripi_v2_moe_init(&sp) == 0, "moe init packed IQ1M_FAST");
-    tripi_v2_moe_logits(h_all, got_m1);
+    sp.output_w = w_iq1mf; sp.output_type = TRIPI_V4_FMT_IQ1M_FAST;
+    EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "moe init packed IQ1M_FAST");
+    tripi_v4_moe_logits(moe, h_all, got_m1);
     for (int r = 0; r < V; r++) {
         EXPECT(fabsf(ref_m1[r] - got_m1[r]) < 1e-5f, "IQ1M_FAST M=1 logit bit-exact parity");
     }
     float got_bv[16]; int32_t got_bi[16];
-    tripi_v2_moe_head_batch_slice(h_all, M_tok, 0, V, got_bv, got_bi);
+    tripi_v4_moe_head_batch_slice(moe, h_all, M_tok, 0, V, got_bv, got_bi);
     for (int m = 0; m < M_tok; m++) {
         EXPECT(got_bi[m] == ref_bi[m], "IQ1M_FAST M=16 SMMLA argmax ID parity");
         EXPECT(fabsf(got_bv[m] - ref_bv[m]) < 1e-4f, "IQ1M_FAST M=16 SMMLA argmax value parity");
@@ -238,23 +259,25 @@ int test_iq1m_fast_and_q2k_smmla(void) {
         int ri = r0; float rv = ref_m1[r0];
         for (int r = r0 + 1; r < r1; r++) if (ref_m1[r] > rv) { rv = ref_m1[r]; ri = r; }
         float gv = -1e30f; int32_t gi = -1;
-        tripi_v2_moe_head_slice(h_all, r0, r1, &gv, &gi);
+        tripi_v4_moe_head_slice(moe, h_all, r0, r1, &gv, &gi);
         EXPECT(gi == ri, "IQ1M_FAST unaligned slice argmax ID");
         EXPECT(fabsf(gv - rv) < 1e-5f, "IQ1M_FAST unaligned slice max val");
     }
-    tripi_v2_moe_free();
+    tripi_v4_moe_destroy(moe);
+    moe = NULL;
 
     /* 2. Q2_K: M=1 4-row vs M=16 USMMLA 2-row cross-check across all 16 tokens */
     sp.output_w = w_q2k; sp.output_type = 10; /* GGML_TYPE_Q2_K */
-    EXPECT(tripi_v2_moe_init(&sp) == 0, "moe init Q2_K");
-    tripi_v2_moe_head_batch_slice(h_all, M_tok, 0, V, got_bv, got_bi);
+    EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "moe init Q2_K");
+    tripi_v4_moe_head_batch_slice(moe, h_all, M_tok, 0, V, got_bv, got_bi);
     for (int m = 0; m < M_tok; m++) {
         float sv = -1e30f; int32_t si = -1;
-        tripi_v2_moe_head_slice(h_all + (size_t)m * (size_t)K, 0, V, &sv, &si);
+        tripi_v4_moe_head_slice(moe, h_all + (size_t)m * (size_t)K, 0, V, &sv, &si);
         EXPECT(got_bi[m] == si, "Q2_K M=16 USMMLA vs M=1 argmax ID parity");
         EXPECT(fabsf(got_bv[m] - sv) < 1e-3f, "Q2_K M=16 USMMLA vs M=1 max val parity");
     }
-    tripi_v2_moe_free();
+    tripi_v4_moe_destroy(moe);
+    tripi_runtime_destroy(rt);
 
     free(w_iq1m); free(w_iq1mf); free(w_q2k); free(h_all); free(ref_m1); free(got_m1); free(out_norm);
     return 0;
@@ -285,7 +308,8 @@ static float f22_f16_to_f32(uint16_t h) {
 int test_f22_gqa_m1_flashdecoding(void) {
     /* F22: Verify grouped M=1 GQA KV reuse + FlashDecoding splits (G=2/4/8, splits=1..4, SWA+sinks) */
     int cpus[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
-    tripi_v2_init_pool(8, cpus);
+    TriPiRuntime *rt = tq_create_rt(8, cpus);
+    EXPECT(rt != NULL, "f22 runtime create");
 
     typedef struct {
         int NH, NKV, HD, pos0, swa, sinks;
@@ -327,7 +351,7 @@ int test_f22_gqa_m1_flashdecoding(void) {
             vc[i] = f22_f32_to_f16(vf);
         }
 
-        EXPECT(tripi_v2_attn_f16_run(q, kc, vc, got, NH, NKV, HD, 1, pos0, swa, scale, sinks, NH * HD) == 0,
+        EXPECT(tripi_v4_attn_f16_run(rt, q, kc, vc, got, NH, NKV, HD, 1, pos0, swa, scale, sinks, NH * HD) == 0,
                "f22 attn run");
 
         const int act_sinks = (swa > 0 && sinks > 0 && sinks < swa && n_kv > swa) ? sinks : 0;
@@ -371,6 +395,7 @@ int test_f22_gqa_m1_flashdecoding(void) {
         EXPECT(max_err < 1e-4f, "f22 case %zu max_err=%.3e exceeds 1e-4", ci, max_err);
         free(q); free(kc); free(vc); free(got); free(ref); free(scores);
     }
+    tripi_runtime_destroy(rt);
     return 0;
 }
 
@@ -476,11 +501,12 @@ static int32_t w2_ref_sample_topk(const int32_t *ids, const float *vals, int n,
 }
 
 typedef struct {
-    int       pin_cpu;
-    cpu_set_t before;
-    cpu_set_t after;
-    int       rc_get0;
-    int       rc_get1;
+    TriPiRuntime *rt;
+    int           pin_cpu;
+    cpu_set_t     before;
+    cpu_set_t     after;
+    int           rc_get0;
+    int           rc_get1;
 } W2AffProbe;
 
 static void *w2_other_thread_restore_fn(void *arg) {
@@ -493,7 +519,7 @@ static void *w2_other_thread_restore_fn(void *arg) {
     CPU_SET(pr->pin_cpu, &pin0);
     (void)pthread_setaffinity_np(pthread_self(), sizeof(pin0), &pin0);
     pr->rc_get0 = pthread_getaffinity_np(pthread_self(), sizeof(pr->before), &pr->before);
-    tripi_v2_restore_caller_affinity();
+    tripi_runtime_restore_caller_affinity(pr->rt);
     pr->rc_get1 = pthread_getaffinity_np(pthread_self(), sizeof(pr->after), &pr->after);
     return NULL;
 }
@@ -741,32 +767,32 @@ int test_w2_fused_topk_parity(void) {
             int32_t t0 = tripi_engine_sample(l_nan0, 2, &gp0, &s0, NULL, 0);
             EXPECT(t0 == 1, "W2 leading NaN zero-draw must pick finite token 1 (got %d)", t0);
         }
-        /* Case 3d: v2_verify_stochastic_batch top_k=100 strictly stays within top-100 & +Inf selects id=0 */
+        /* Case 3d: v4_verify_stochastic_batch top_k=100 strictly stays within top-100 & +Inf selects id=0 */
         {
-            float v2l[2 * 320];
+            float v4l[2 * 320];
             for (int r = 0; r < 2; r++) {
-                for (int v = 0; v < 320; v++) v2l[r * 320 + v] = (v < 100) ? 2.0f : 1.0f;
+                for (int v = 0; v < 320; v++) v4l[r * 320 + v] = (v < 100) ? 2.0f : 1.0f;
             }
             int32_t kd[1] = { 1 }, dtok[1] = { 250 }, tk100[1] = { 100 };
             int32_t nacc[1] = { 0 }, bonus[1] = { -1 };
             float tm[1] = { 1.0f }, tp[1] = { 1.0f };
             uint64_t vr[1] = { 12345ULL };
             /* Draft token 250 is outside top-100 -> must NEVER be accepted, bonus must be in [0..99]! */
-            EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 320, 2, 1, 0, v2l, kd, dtok, NULL, NULL,
+            EXPECT(tripi_v4_verify_stochastic_batch_f32(NULL, 1, 320, 2, 1, 0, v4l, kd, dtok, NULL, NULL,
                                                         tm, tk100, tp, vr, nacc, bonus) == 0,
-                   "W2 v2 stoch verify top_k=100 rc");
+                   "W2 v4 stoch verify top_k=100 rc");
             EXPECT(nacc[0] == 0 && bonus[0] >= 0 && bonus[0] < 100,
-                   "W2 v2 stoch top_k=100 leaked outside top-k (nacc=%d bonus=%d)", nacc[0], bonus[0]);
+                   "W2 v4 stoch top_k=100 leaked outside top-k (nacc=%d bonus=%d)", nacc[0], bonus[0]);
 
             float inf_l[2 * 8] = { INFINITY, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
                                    INFINITY, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
             int32_t d0[1] = { 1 }, tk4[1] = { 4 };
             nacc[0] = 0; bonus[0] = -1; vr[0] = 777ULL;
-            EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 8, 2, 1, 0, inf_l, kd, d0, NULL, NULL,
+            EXPECT(tripi_v4_verify_stochastic_batch_f32(NULL, 1, 8, 2, 1, 0, inf_l, kd, d0, NULL, NULL,
                                                         tm, tk4, tp, vr, nacc, bonus) == 0,
-                   "W2 v2 stoch +Inf rc");
+                   "W2 v4 stoch +Inf rc");
             EXPECT(nacc[0] == 0 && bonus[0] == 0,
-                   "W2 v2 stoch +Inf must select id=0 (nacc=%d bonus=%d)", nacc[0], bonus[0]);
+                   "W2 v4 stoch +Inf must select id=0 (nacc=%d bonus=%d)", nacc[0], bonus[0]);
 
             /* Leading NaN in wide full-vocab (V=320, top_k=0, top_p=1) must not poison rsum to V-1 */
             float nan_wide[2 * 320];
@@ -778,18 +804,18 @@ int test_w2_fused_topk_parity(void) {
             int seen_non_last = 0;
             for (uint64_t sd = 1; sd <= 8; sd++) {
                 nacc[0] = 0; bonus[0] = -1; vr[0] = sd;
-                EXPECT(tripi_v2_verify_stochastic_batch_f32(1, 320, 2, 1, 0, nan_wide, kd, dnan, NULL, NULL,
+                EXPECT(tripi_v4_verify_stochastic_batch_f32(NULL, 1, 320, 2, 1, 0, nan_wide, kd, dnan, NULL, NULL,
                                                             tm, tk0, tp, vr, nacc, bonus) == 0,
-                       "W2 v2 stoch wide-NaN rc");
+                       "W2 v4 stoch wide-NaN rc");
                 EXPECT(nacc[0] == 0 && bonus[0] >= 1 && bonus[0] < 320,
-                       "W2 v2 stoch wide-NaN picked invalid tok=%d", bonus[0]);
+                       "W2 v4 stoch wide-NaN picked invalid tok=%d", bonus[0]);
                 if (bonus[0] != 319) seen_non_last = 1;
             }
-            EXPECT(seen_non_last == 1, "W2 v2 stoch wide-NaN stuck on last token 319");
+            EXPECT(seen_non_last == 1, "W2 v4 stoch wide-NaN stuck on last token 319");
         }
     }
 
-    /* 4. Owner-checked tripi_v2_restore_caller_affinity() regression (M1) */
+    /* 4. Owner-checked tripi_runtime_restore_caller_affinity() regression (M1) */
     {
         cpu_set_t orig_mask, after_mask;
         CPU_ZERO(&orig_mask); CPU_ZERO(&after_mask);
@@ -800,10 +826,13 @@ int test_w2_fused_topk_parity(void) {
             for (int c = 0; c < CPU_SETSIZE && found < 2; c++) {
                 if (CPU_ISSET(c, &orig_mask)) cpus2[found++] = c;
             }
-            EXPECT(tripi_v2_init_pool(2, cpus2) == 0, "W2 v2 pool init for affinity check");
+            TriPiRuntime *rt_aff = tq_create_rt(2, cpus2);
+            EXPECT(rt_aff != NULL, "W2 v4 runtime init for affinity check");
+            tripi_runtime_pin_caller(rt_aff);
             /* Cross-thread restore call must NOT clobber helper thread's affinity */
             W2AffProbe pr;
             memset(&pr, 0, sizeof(pr));
+            pr.rt      = rt_aff;
             pr.pin_cpu = cpus2[0];
             pthread_t th;
             EXPECT(pthread_create(&th, NULL, w2_other_thread_restore_fn, &pr) == 0, "W2 spawn aff probe");
@@ -811,15 +840,15 @@ int test_w2_fused_topk_parity(void) {
             EXPECT(pr.rc_get0 == 0 && pr.rc_get1 == 0 && CPU_EQUAL(&pr.before, &pr.after),
                    "W2 cross-thread restore must not clobber other thread affinity");
             /* Owner restore must recover full original mask */
-            tripi_v2_restore_caller_affinity();
+            tripi_runtime_restore_caller_affinity(rt_aff);
             EXPECT(pthread_getaffinity_np(pthread_self(), sizeof(after_mask), &after_mask) == 0 &&
                    CPU_EQUAL(&orig_mask, &after_mask),
                    "W2 owner restore recovered original CPU mask");
-            tripi_v2_shutdown();
+            tripi_runtime_destroy(rt_aff);
         }
     }
 
-    /* 5. Direct GGUF Q4_K (type 12) fused FP32 logits & top-k parity vs tripi_v2_dequant_rows_f32 */
+    /* 5. Direct GGUF Q4_K (type 12) fused FP32 logits & top-k parity vs tripi_v4_dequant_rows_f32 */
     {
         cix_logits_fn fn_q4k_logits = (cix_logits_fn)dlsym(dl, "tripi_q4_k_fp32_logits");
         cix_topk_fn   fn_q4k_topk   = (cix_topk_fn)dlsym(dl, "tripi_q4_k_fp32_topk");
@@ -863,7 +892,7 @@ int test_w2_fused_topk_parity(void) {
             if (v == 20) memcpy(qemb + (size_t)v * qrb, qemb + 10u * qrb, qrb);
         }
 
-        tripi_v2_dequant_rows_f32(qemb, 12 /* TRIPI_GGML_Q4_K */, qrows, qV, qH, qdeq);
+        tripi_v4_dequant_rows_f32(NULL, qemb, 12 /* TRIPI_GGML_Q4_K */, qrows, qV, qH, qdeq);
         for (int v = 0; v < qV; v++) {
             const float *dr = qdeq + (size_t)v * (size_t)qH;
             double acc = 0.0;
@@ -906,7 +935,7 @@ int test_w2_fused_topk_parity(void) {
         free(qemb); free(qhn); free(qdeq); free(qgot); free(qref); free(qrows);
     }
 
-    /* 6. Direct GGUF Q6_K (type 14) fused FP32 logits & top-k parity vs tripi_v2_dequant_rows_f32 */
+    /* 6. Direct GGUF Q6_K (type 14) fused FP32 logits & top-k parity vs tripi_v4_dequant_rows_f32 */
     {
         cix_logits_fn fn_q6k_logits = (cix_logits_fn)dlsym(dl, "tripi_q6_k_fp32_logits");
         cix_topk_fn   fn_q6k_topk   = (cix_topk_fn)dlsym(dl, "tripi_q6_k_fp32_topk");
@@ -942,7 +971,7 @@ int test_w2_fused_topk_parity(void) {
             if (v == 20) memcpy(qemb + (size_t)v * qrb, qemb + 10u * qrb, qrb);
         }
 
-        tripi_v2_dequant_rows_f32(qemb, 14 /* TRIPI_GGML_Q6_K */, qrows, qV, qH, qdeq);
+        tripi_v4_dequant_rows_f32(NULL, qemb, 14 /* TRIPI_GGML_Q6_K */, qrows, qV, qH, qdeq);
         for (int v = 0; v < qV; v++) {
             const float *dr = qdeq + (size_t)v * (size_t)qH;
             double acc = 0.0;
@@ -1008,7 +1037,7 @@ static void lr_ref_rmsnorm(const float *x, const float *w, int H, float eps, flo
 }
 
 static void lr_ref_route(
-    const TriPiLoopResSpec *ls,
+    const TriPiV4LoopResSpec *ls,
     int H, float eps,
     float *const *bank_v,
     int pass_idx, int site_idx, int n,
@@ -1114,7 +1143,8 @@ static void lr_ref_route(
 }
 
 int test_loopres_router_and_state(void) {
-    EXPECT(tripi_v2_init_pool(2, NULL) == 0, "loopres init pool");
+    TriPiRuntime *rt = tq_create_rt(2, NULL);
+    EXPECT(rt != NULL, "loopres init runtime");
 
     /* Build a miniature 16-layer Qwen3.5-style hybrid GDN + Full Gated Attn dense model */
     const int NL = 16, H = 64, NH = 2, NKV = 2, HD = 32, FF = 64, VOCAB = 32, TMAX = 96;
@@ -1127,7 +1157,7 @@ int test_loopres_router_and_state(void) {
     float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
     float *out_norm = (float *)calloc((size_t)H, sizeof(float));
     float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
-    TriPiMoeLayer *layers = (TriPiMoeLayer *)calloc((size_t)NL, sizeof(TriPiMoeLayer));
+    TriPiV4MoeLayer *layers = (TriPiV4MoeLayer *)calloc((size_t)NL, sizeof(TriPiV4MoeLayer));
     float **l_allocs = (float **)calloc((size_t)NL * 18u, sizeof(float *));
     int n_allocs = 0;
     EXPECT(tok_embd && out_norm && output_w && layers && l_allocs, "loopres synth base alloc");
@@ -1138,7 +1168,7 @@ int test_loopres_router_and_state(void) {
     for (int i = 0; i < VOCAB * H; i++) output_w[i] = lr_test_val(++s);
 
     for (int l = 0; l < NL; l++) {
-        TriPiMoeLayer *L = &layers[l];
+        TriPiV4MoeLayer *L = &layers[l];
         int is_gdn = ((l % 4) != 3) ? 1 : 0;
         L->is_conv = is_gdn ? 2 : 0;
         L->is_dense_ffn = 1;
@@ -1204,7 +1234,7 @@ int test_loopres_router_and_state(void) {
         L->wdown_exps = (const uint8_t *)(l_allocs[n_allocs++] = wd);
     }
 
-    TriPiMoeSpec sp;
+    TriPiV4MoeSpec sp;
     memset(&sp, 0, sizeof(sp));
     sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.FF = FF;
     sp.vocab = VOCAB; sp.tmax = TMAX;
@@ -1216,15 +1246,16 @@ int test_loopres_router_and_state(void) {
     sp.output_w = (const uint8_t *)output_w; sp.output_type = 0;
     sp.layers = layers;
 
-    EXPECT(tripi_v2_moe_init(&sp) == 0, "loopres synth moe_init");
-    uint64_t kv_r1 = tripi_v2_moe_get_kv_bytes();
+    TriPiV4Moe *moe = NULL;
+    EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "loopres synth moe_create");
+    uint64_t kv_r1 = tripi_v4_moe_get_kv_bytes(moe);
 
     /* 1. Baseline R=1 logits */
     int32_t seq[16] = { 1, 5, 3, 9, 2, 7, 4, 8, 6, 11, 13, 0, 15, 10, 12, 14 };
     float h_r1[64], logits_r1[32];
-    tripi_v2_moe_reset_kv();
-    (void)tripi_v2_moe_prefill(seq, 6, 0, h_r1, 0);
-    tripi_v2_moe_logits(h_r1, logits_r1);
+    tripi_v4_moe_reset_kv(moe);
+    (void)tripi_v4_moe_prefill(moe, seq, 6, 0, h_r1, 0);
+    tripi_v4_moe_logits(moe, h_r1, logits_r1);
 
     /* Allocate LoopRes weights covering max_loops=3, L4..12 (num_sb=2, num_sites=3, num_key_ids=7, heads=4, q_rank=8) */
     const int MAX_L = 3, LSTART = 4, LEND = 12, NUM_SITES = 3, PASS_SLOTS = 2, KEY_IDS = 7, HEADS = 4, QRANK = 8;
@@ -1244,7 +1275,7 @@ int test_loopres_router_and_state(void) {
     for (int i = 0; i < NUM_SITES * QRANK * H; i++)         lr_aq[i] = lr_test_val(++s);
     for (int i = 0; i < NUM_SITES * H * QRANK; i++)         lr_bq[i] = lr_test_val(++s);
 
-    TriPiLoopResSpec lrs;
+    TriPiV4LoopResSpec lrs;
     memset(&lrs, 0, sizeof(lrs));
     lrs.num_loops = 2; lrs.max_loops = MAX_L; lrs.loop_start = LSTART; lrs.loop_end = LEND;
     lrs.window = 2; lrs.include_prelude = 1; lrs.query_rank = QRANK; lrs.exit_attn = 1;
@@ -1254,26 +1285,26 @@ int test_loopres_router_and_state(void) {
 
     /* 2. Fail-closed validation checks */
     {
-        TriPiLoopResSpec bad = lrs;
+        TriPiV4LoopResSpec bad = lrs;
         bad.loop_end = 11; /* (11 - 4) % 4 != 0 */
-        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject non-multiple-of-4 core");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &bad) < 0, "loopres reject non-multiple-of-4 core");
         bad = lrs; bad.num_heads = 3; /* 64 % 3 != 0 */
-        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject non-divisible heads");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &bad) < 0, "loopres reject non-divisible heads");
         bad = lrs; bad.norm_key = NULL;
-        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject NULL norm_key");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &bad) < 0, "loopres reject NULL norm_key");
         bad = lrs; bad.a_q = NULL;
-        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject NULL a_q when query_rank>0");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &bad) < 0, "loopres reject NULL a_q when query_rank>0");
         bad = lrs; bad.loop_end = NL + 4;
-        EXPECT(tripi_v2_moe_set_loopres(&bad) < 0, "loopres reject loop_end > nl");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &bad) < 0, "loopres reject loop_end > nl");
     }
 
     /* 3. Enable R=2 superblock LoopRes and verify metadata + 1.5x KV/state size */
-    EXPECT(tripi_v2_moe_set_loopres(&lrs) == 0, "loopres enable R=2 superblock");
-    TriPiLoopResInfo lri;
-    tripi_v2_moe_get_loopres_info(&lri);
+    EXPECT(tripi_v4_moe_set_loopres(moe, &lrs) == 0, "loopres enable R=2 superblock");
+    TriPiV4LoopResInfo lri;
+    tripi_v4_moe_get_loopres_info(moe, &lri);
     EXPECT(lri.active == 1 && lri.num_loops == 2 && lri.nl_mem == 24 && lri.num_sb == 2,
            "loopres info mismatch (active=%d R=%d nl_mem=%d sb=%d)", lri.active, lri.num_loops, lri.nl_mem, lri.num_sb);
-    uint64_t kv_r2 = tripi_v2_moe_get_kv_bytes();
+    uint64_t kv_r2 = tripi_v4_moe_get_kv_bytes(moe);
     EXPECT(kv_r2 > kv_r1 && kv_r2 * 2ULL == kv_r1 * 3ULL,
            "loopres kv_bytes must scale 1.5x for 16->24 layers (r1=%llu r2=%llu)",
            (unsigned long long)kv_r1, (unsigned long long)kv_r2);
@@ -1285,17 +1316,17 @@ int test_loopres_router_and_state(void) {
         for (int sl = 0; sl < 5; sl++) {
             bank_v[sl] = (float *)calloc((size_t)NT * H, sizeof(float));
             for (int i = 0; i < NT * H; i++) bank_v[sl][i] = lr_test_val(++s) * 2.0f;
-            tripi_v2_moe_embed_override(bank_v[sl], NT);
-            EXPECT(tripi_v2_moe_loopres_store_bank(sl, NT) == 0, "store bank slot %d", sl);
+            tripi_v4_moe_embed_override(moe, bank_v[sl], NT);
+            EXPECT(tripi_v4_moe_loopres_store_bank(moe, sl, NT) == 0, "store bank slot %d", sl);
         }
         int32_t aux0[1] = { 0 };
-        tripi_v2_moe_set_aux_layers(aux0, 1);
+        tripi_v4_moe_set_aux_layers(moe, aux0, 1);
         float *got_all = (float *)calloc((size_t)NT * H, sizeof(float));
         float *ref_all = (float *)calloc((size_t)NT * H, sizeof(float));
         for (int site = 0; site < NUM_SITES; site++) {
-            EXPECT(tripi_v2_moe_loopres_route(2, site, NT) == 0, "route Config A site=%d", site);
-            tripi_v2_moe_capture_aux_at(0, NT);
-            tripi_v2_moe_get_aux(got_all, NT);
+            EXPECT(tripi_v4_moe_loopres_route(moe, 2, site, NT) == 0, "route Config A site=%d", site);
+            tripi_v4_moe_capture_aux_at(moe, 0, NT);
+            tripi_v4_moe_get_aux(moe, got_all, NT);
             lr_ref_route(&lrs, H, sp.eps, bank_v, 2, site, NT, ref_all);
             float max_err = 0.0f;
             for (int i = 0; i < NT * H; i++) {
@@ -1305,34 +1336,34 @@ int test_loopres_router_and_state(void) {
             EXPECT(max_err < 1e-5f, "loopres Config A site=%d max_err=%.2e", site, max_err);
         }
         /* M3 fail-closed checks: re-storing slot 0 invalidates slots 1..4; missing slot must fail route */
-        tripi_v2_moe_embed_override(bank_v[0], NT);
-        EXPECT(tripi_v2_moe_loopres_store_bank(0, NT) == 0, "M3 re-store slot 0");
-        EXPECT(tripi_v2_moe_loopres_route(2, 0, NT) < 0, "M3 stale/missing bank slots must fail closed");
+        tripi_v4_moe_embed_override(moe, bank_v[0], NT);
+        EXPECT(tripi_v4_moe_loopres_store_bank(moe, 0, NT) == 0, "M3 re-store slot 0");
+        EXPECT(tripi_v4_moe_loopres_route(moe, 2, 0, NT) < 0, "M3 stale/missing bank slots must fail closed");
         free(got_all); free(ref_all);
         for (int sl = 0; sl < 5; sl++) free(bank_v[sl]);
-        tripi_v2_moe_set_aux_layers(NULL, 0);
+        tripi_v4_moe_set_aux_layers(moe, NULL, 0);
     }
 
     /* 5. Exact standalone FP32 router parity (Config B: R=3, granularity=loop, query_rank=0, pre=0, exit=1, window=0, heads=2) */
     {
-        TriPiLoopResSpec lrs_b = lrs;
+        TriPiV4LoopResSpec lrs_b = lrs;
         lrs_b.num_loops = 3; lrs_b.max_loops = 3; lrs_b.window = 0;
         lrs_b.include_prelude = 0; lrs_b.query_rank = 0; lrs_b.exit_attn = 1;
         lrs_b.num_heads = 2; lrs_b.granularity_loop = 1;
         lrs_b.norm_query = NULL; lrs_b.a_q = NULL; lrs_b.b_q = NULL;
-        EXPECT(tripi_v2_moe_set_loopres(&lrs_b) == 0, "loopres enable Config B R=3");
-        tripi_v2_moe_get_loopres_info(&lri);
+        EXPECT(tripi_v4_moe_set_loopres(moe, &lrs_b) == 0, "loopres enable Config B R=3");
+        tripi_v4_moe_get_loopres_info(moe, &lri);
         EXPECT(lri.active == 1 && lri.nl_mem == 32, "Config B nl_mem=32 (got %d)", lri.nl_mem);
         const int NT = 3;
         float *bank_v[7];
         for (int sl = 0; sl < 7; sl++) {
             bank_v[sl] = (float *)calloc((size_t)NT * H, sizeof(float));
             for (int i = 0; i < NT * H; i++) bank_v[sl][i] = lr_test_val(++s) * 2.0f;
-            tripi_v2_moe_embed_override(bank_v[sl], NT);
-            EXPECT(tripi_v2_moe_loopres_store_bank(sl, NT) == 0, "Config B store bank %d", sl);
+            tripi_v4_moe_embed_override(moe, bank_v[sl], NT);
+            EXPECT(tripi_v4_moe_loopres_store_bank(moe, sl, NT) == 0, "Config B store bank %d", sl);
         }
         int32_t aux0[1] = { 0 };
-        tripi_v2_moe_set_aux_layers(aux0, 1);
+        tripi_v4_moe_set_aux_layers(moe, aux0, 1);
         float *got_all = (float *)calloc((size_t)NT * H, sizeof(float));
         float *ref_all = (float *)calloc((size_t)NT * H, sizeof(float));
         for (int pass = 2; pass <= 3; pass++) {
@@ -1340,9 +1371,9 @@ int test_loopres_router_and_state(void) {
             const int sites_b[2] = { 0, 2 };
             for (int si = 0; si < 2; si++) {
                 int site = sites_b[si];
-                EXPECT(tripi_v2_moe_loopres_route(pass, site, NT) == 0, "route Config B pass=%d site=%d", pass, site);
-                tripi_v2_moe_capture_aux_at(0, NT);
-                tripi_v2_moe_get_aux(got_all, NT);
+                EXPECT(tripi_v4_moe_loopres_route(moe, pass, site, NT) == 0, "route Config B pass=%d site=%d", pass, site);
+                tripi_v4_moe_capture_aux_at(moe, 0, NT);
+                tripi_v4_moe_get_aux(moe, got_all, NT);
                 lr_ref_route(&lrs_b, H, sp.eps, bank_v, pass, site, NT, ref_all);
                 float max_err = 0.0f;
                 for (int i = 0; i < NT * H; i++) {
@@ -1354,26 +1385,26 @@ int test_loopres_router_and_state(void) {
         }
         free(got_all); free(ref_all);
         for (int sl = 0; sl < 7; sl++) free(bank_v[sl]);
-        tripi_v2_moe_set_aux_layers(NULL, 0);
+        tripi_v4_moe_set_aux_layers(moe, NULL, 0);
     }
 
     /* Restore Config A (R=2 superblock) for full forward, aux, rollback, and Q8_0 KV checks */
-    EXPECT(tripi_v2_moe_set_loopres(&lrs) == 0, "loopres restore Config A");
+    EXPECT(tripi_v4_moe_set_loopres(moe, &lrs) == 0, "loopres restore Config A");
 
     /* 6. Batch prefill vs step-by-step M=1 parity + Pass-2 active check + aux capture parity */
     int32_t aux_ids[5] = { 0, 4, 8, 12, 16 };
-    tripi_v2_moe_set_aux_layers(aux_ids, 5);
+    tripi_v4_moe_set_aux_layers(moe, aux_ids, 5);
     float *aux_batch = (float *)calloc(6u * 5u * H, sizeof(float));
     float *aux_step  = (float *)calloc(1u * 5u * H, sizeof(float));
     float h_batch[64], h_batch_next[64], logits_batch[32], logits_batch_next[32];
     float h_step[64],  h_step_next[64],  logits_step[32],  logits_step_next[32];
 
-    tripi_v2_moe_reset_kv();
-    (void)tripi_v2_moe_prefill(seq, 6, 0, h_batch, 0);
-    tripi_v2_moe_get_aux(aux_batch, 6);
-    tripi_v2_moe_logits(h_batch, logits_batch);
-    (void)tripi_v2_moe_step(seq[6], 6, h_batch_next, 0, -1, NULL);
-    tripi_v2_moe_logits(h_batch_next, logits_batch_next);
+    tripi_v4_moe_reset_kv(moe);
+    (void)tripi_v4_moe_prefill(moe, seq, 6, 0, h_batch, 0);
+    tripi_v4_moe_get_aux(moe, aux_batch, 6);
+    tripi_v4_moe_logits(moe, h_batch, logits_batch);
+    (void)tripi_v4_moe_step(moe, seq[6], 6, h_batch_next, 0, -1, NULL);
+    tripi_v4_moe_logits(moe, h_batch_next, logits_batch_next);
 
     /* Confirm Pass 2 actually changed logits vs R=1 */
     float diff_r1_r2 = 0.0f;
@@ -1384,14 +1415,14 @@ int test_loopres_router_and_state(void) {
     EXPECT(diff_r1_r2 > 1e-2f, "LoopRes R=2 must materially differ from R=1 (diff=%.4e)", diff_r1_r2);
 
     /* Step-by-step M=1 over the exact same 7 tokens */
-    tripi_v2_moe_reset_kv();
+    tripi_v4_moe_reset_kv(moe);
     for (int t = 0; t < 6; t++) {
-        (void)tripi_v2_moe_step(seq[t], t, h_step, 0, -1, NULL);
-        if (t == 5) tripi_v2_moe_get_aux(aux_step, 1);
+        (void)tripi_v4_moe_step(moe, seq[t], t, h_step, 0, -1, NULL);
+        if (t == 5) tripi_v4_moe_get_aux(moe, aux_step, 1);
     }
-    tripi_v2_moe_logits(h_step, logits_step);
-    (void)tripi_v2_moe_step(seq[6], 6, h_step_next, 0, -1, NULL);
-    tripi_v2_moe_logits(h_step_next, logits_step_next);
+    tripi_v4_moe_logits(moe, h_step, logits_step);
+    (void)tripi_v4_moe_step(moe, seq[6], 6, h_step_next, 0, -1, NULL);
+    tripi_v4_moe_logits(moe, h_step_next, logits_step_next);
 
     float max_pf_err = 0.0f, max_next_err = 0.0f, max_aux_err = 0.0f, max_emb_err = 0.0f;
     for (int i = 0; i < VOCAB; i++) {
@@ -1422,21 +1453,21 @@ int test_loopres_router_and_state(void) {
         float h_clean_f[64], h_spec_f[64], l_clean_f[32], l_spec_f[32];
 
         /* Clean reference after seq[0..8] (for partial accept n_acc=2 -> next tok seq[8] at pos=8) */
-        tripi_v2_moe_reset_kv();
-        for (int t = 0; t <= 8; t++) (void)tripi_v2_moe_step(seq[t], t, h_clean_p, 0, -1, NULL);
-        tripi_v2_moe_logits(h_clean_p, l_clean_p);
+        tripi_v4_moe_reset_kv(moe);
+        for (int t = 0; t <= 8; t++) (void)tripi_v4_moe_step(moe, seq[t], t, h_clean_p, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_clean_p, l_clean_p);
         /* Continue to seq[11] at pos=11 (for full accept n_acc=5 -> next tok seq[11] at pos=11) */
-        for (int t = 9; t <= 11; t++) (void)tripi_v2_moe_step(seq[t], t, h_clean_f, 0, -1, NULL);
-        tripi_v2_moe_logits(h_clean_f, l_clean_f);
+        for (int t = 9; t <= 11; t++) (void)tripi_v4_moe_step(moe, seq[t], t, h_clean_f, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_clean_f, l_clean_f);
 
         /* Partial accept (n_acc=2 of M=5): exercises Pass-1 + Pass-2 GDN/KV rollback & replay! */
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
-        tripi_v2_moe_snapshot_state();
-        tripi_v2_moe_verify_batch(ver_part, 5, 6, gids, NULL);
-        tripi_v2_moe_commit_spec_state(ver_part, 6, 2, 5);
-        (void)tripi_v2_moe_step(seq[8], 8, h_spec_p, 0, -1, NULL);
-        tripi_v2_moe_logits(h_spec_p, l_spec_p);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, NULL, 0);
+        tripi_v4_moe_snapshot_state(moe);
+        tripi_v4_moe_verify_batch(moe, ver_part, 5, 6, gids, NULL);
+        tripi_v4_moe_commit_spec_state(moe, ver_part, 6, 2, 5);
+        (void)tripi_v4_moe_step(moe, seq[8], 8, h_spec_p, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_spec_p, l_spec_p);
 
         float max_p_err = 0.0f;
         for (int i = 0; i < VOCAB; i++) {
@@ -1446,13 +1477,13 @@ int test_loopres_router_and_state(void) {
         EXPECT(max_p_err < 1e-4f, "loopres partial-accept rollback/replay mismatch (err=%.2e)", max_p_err);
 
         /* Full accept (n_acc=5 of M=5): exercises Pass-1 + Pass-2 O(1) GDN buffer swap! */
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
-        tripi_v2_moe_snapshot_state();
-        tripi_v2_moe_verify_batch(ver_full, 5, 6, gids, NULL);
-        tripi_v2_moe_commit_spec_state(ver_full, 6, 5, 5);
-        (void)tripi_v2_moe_step(seq[11], 11, h_spec_f, 0, -1, NULL);
-        tripi_v2_moe_logits(h_spec_f, l_spec_f);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, NULL, 0);
+        tripi_v4_moe_snapshot_state(moe);
+        tripi_v4_moe_verify_batch(moe, ver_full, 5, 6, gids, NULL);
+        tripi_v4_moe_commit_spec_state(moe, ver_full, 6, 5, 5);
+        (void)tripi_v4_moe_step(moe, seq[11], 11, h_spec_f, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_spec_f, l_spec_f);
 
         float max_f_err = 0.0f;
         for (int i = 0; i < VOCAB; i++) {
@@ -1461,7 +1492,7 @@ int test_loopres_router_and_state(void) {
         }
         EXPECT(max_f_err < 1e-4f, "loopres full-accept swap mismatch (err=%.2e)", max_f_err);
 
-        /* Tree path commit (tripi_v2_moe_commit_spec_path) across Pass-1 + Pass-2 KV & GDN */
+        /* Tree path commit (tripi_v4_moe_commit_spec_path) across Pass-1 + Pass-2 KV & GDN */
         int32_t tree_toks[4] = { seq[6], 29, seq[7], 31 };
         int32_t tree_pos[4]  = { 0, 1, 1, 2 }; /* relative offsets from pos0=6 */
         int32_t tree_par[4]  = { -1, 0, 0, 2 };
@@ -1473,15 +1504,15 @@ int test_loopres_router_and_state(void) {
         };
         int32_t acc_path[2] = { 0, 2 }; /* seq[6] -> seq[7] */
         float h_tree[64], l_tree[32];
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
-        tripi_v2_moe_snapshot_state();
-        EXPECT(tripi_v2_moe_set_solospec_mask(2, 4, tree_mask, tree_pos, tree_par) == 0, "loopres set tree mask");
-        tripi_v2_moe_verify_batch(tree_toks, 4, 6, gids, NULL);
-        tripi_v2_moe_set_solospec_mask(0, 0, NULL, NULL, NULL);
-        tripi_v2_moe_commit_spec_path(acc_path, 6, 2);
-        (void)tripi_v2_moe_step(seq[8], 8, h_tree, 0, -1, NULL);
-        tripi_v2_moe_logits(h_tree, l_tree);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, NULL, 0);
+        tripi_v4_moe_snapshot_state(moe);
+        EXPECT(tripi_v4_moe_set_solospec_mask(moe, 2, 4, tree_mask, tree_pos, tree_par) == 0, "loopres set tree mask");
+        tripi_v4_moe_verify_batch(moe, tree_toks, 4, 6, gids, NULL);
+        tripi_v4_moe_set_solospec_mask(moe, 0, 0, NULL, NULL, NULL);
+        tripi_v4_moe_commit_spec_path(moe, acc_path, 6, 2);
+        (void)tripi_v4_moe_step(moe, seq[8], 8, h_tree, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_tree, l_tree);
         float max_t_err = 0.0f;
         for (int i = 0; i < VOCAB; i++) {
             float e = fabsf(l_tree[i] - l_clean_p[i]);
@@ -1495,10 +1526,10 @@ int test_loopres_router_and_state(void) {
         int32_t seq70[70];
         for (int i = 0; i < 70; i++) seq70[i] = (i * 7 + 3) % VOCAB;
         float h_pf70[64], h_lx70[64], h_lx0[64], x_raw0[64];
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq70, 70, 0, h_pf70, 0);
-        tripi_v2_moe_get_last_x(70, NULL, h_lx70);
-        tripi_v2_moe_get_last_x(0, x_raw0, h_lx0);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq70, 70, 0, h_pf70, 0);
+        tripi_v4_moe_get_last_x(moe, 70, NULL, h_lx70);
+        tripi_v4_moe_get_last_x(moe, 0, x_raw0, h_lx0);
         float e70 = 0.0f, e0 = 0.0f;
         for (int i = 0; i < H; i++) {
             float d1 = fabsf(h_lx70[i] - h_pf70[i]);
@@ -1510,19 +1541,19 @@ int test_loopres_router_and_state(void) {
 
         /* M1 fail-closed checks on slot/batch APIs under LoopRes */
         int32_t sids[1] = { 0 }, pos0s[1] = { 0 }, lens[1] = { 1 }, fids[1] = { 1 };
-        EXPECT(tripi_v2_moe_slot_save(0, 6) < 0, "M1 slot_save must reject LoopRes");
-        EXPECT(tripi_v2_moe_batch_forward(1, sids, pos0s, lens, fids, 0, NULL, NULL) < 0,
+        EXPECT(tripi_v4_moe_slot_save(moe, 0, 6) < 0, "M1 slot_save must reject LoopRes");
+        EXPECT(tripi_v4_moe_batch_forward(moe, 1, sids, pos0s, lens, fids, 0, NULL, NULL) < 0,
                "M1 batch_forward must reject LoopRes");
-        tripi_v2_moe_clear_error();
+        tripi_v4_moe_clear_error(moe);
 
         /* Verify aux[loop_end=12] directly captures post-exit-router state (differs when exit_attn=0) */
-        TriPiLoopResSpec lrs_noexit = lrs;
+        TriPiV4LoopResSpec lrs_noexit = lrs;
         lrs_noexit.exit_attn = 0;
-        EXPECT(tripi_v2_moe_set_loopres(&lrs_noexit) == 0, "loopres disable exit_attn for aux check");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &lrs_noexit) == 0, "loopres disable exit_attn for aux check");
         float *aux_noexit = (float *)calloc(6u * 5u * H, sizeof(float));
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, NULL, 0);
-        tripi_v2_moe_get_aux(aux_noexit, 6);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, NULL, 0);
+        tripi_v4_moe_get_aux(moe, aux_noexit, 6);
         float aux12_diff = 0.0f;
         for (int i = 0; i < H; i++) {
             float d = fabsf(aux_batch[(5 * 5 + 3) * H + i] - aux_noexit[(5 * 5 + 3) * H + i]);
@@ -1530,16 +1561,16 @@ int test_loopres_router_and_state(void) {
         }
         free(aux_noexit);
         EXPECT(aux12_diff > 1e-2f, "aux[loop_end=12] must reflect exit_attn output (diff=%.2e)", aux12_diff);
-        EXPECT(tripi_v2_moe_set_loopres(&lrs) == 0, "loopres restore Config A after exit_attn check");
+        EXPECT(tripi_v4_moe_set_loopres(moe, &lrs) == 0, "loopres restore Config A after exit_attn check");
     }
 
     /* 8. Q8_0 KV reallocation preserves all nl_mem virtual KV slots cleanly */
     {
-        EXPECT(tripi_v2_moe_configure_kv(1, 0, 0) == 0, "loopres configure Q8_0 KV");
+        EXPECT(tripi_v4_moe_configure_kv(moe, 1, 0, 0) == 0, "loopres configure Q8_0 KV");
         float h_q8[64], l_q8[32];
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, h_q8, 0);
-        tripi_v2_moe_logits(h_q8, l_q8);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, h_q8, 0);
+        tripi_v4_moe_logits(moe, h_q8, l_q8);
         float max_q8_err = 0.0f;
         for (int i = 0; i < VOCAB; i++) {
             float e = fabsf(l_q8[i] - logits_batch[i]);
@@ -1549,13 +1580,13 @@ int test_loopres_router_and_state(void) {
     }
 
     /* 9. Disable LoopRes cleanly shrinks virtual states back to nl */
-    EXPECT(tripi_v2_moe_set_loopres(NULL) == 0, "loopres disable cleanly");
-    tripi_v2_moe_get_loopres_info(&lri);
+    EXPECT(tripi_v4_moe_set_loopres(moe, NULL) == 0, "loopres disable cleanly");
+    tripi_v4_moe_get_loopres_info(moe, &lri);
     EXPECT(lri.active == 0 && lri.nl_mem == NL, "loopres post-disable nl_mem=%d", lri.nl_mem);
 
     free(aux_batch); free(aux_step);
-    tripi_v2_moe_free();
-    tripi_v2_shutdown();
+    tripi_v4_moe_destroy(moe);
+    tripi_runtime_destroy(rt);
     free(lr_nk); free(lr_nq); free(lr_kl); free(lr_wp); free(lr_rb); free(lr_aq); free(lr_bq);
     for (int i = 0; i < n_allocs; i++) free(l_allocs[i]);
     free(l_allocs); free(layers); free(output_w); free(out_norm); free(tok_embd);
@@ -1570,7 +1601,8 @@ int test_six_models_architectures(void) {
     {
         const int NL = 2, H = 64, NH = 4, NKV = 2, HD = 16, FF = 128, VOCAB = 32, TMAX = 32;
         const int Q_DIM = NH * HD, KV_DIM = NKV * HD;
-        tripi_v2_init_pool(2, NULL);
+        TriPiRuntime *rt = tq_create_rt(2, NULL);
+        EXPECT(rt != NULL, "lfm3 runtime");
         float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
         float *out_norm = (float *)calloc((size_t)H, sizeof(float));
         float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
@@ -1580,7 +1612,7 @@ int test_six_models_architectures(void) {
         for (int i = 0; i < H; i++) out_norm[i] = 1.0f + 0.05f * lr_test_val(++s);
         for (int i = 0; i < HD / 4; i++) rfreqs[i] = 1.0f; /* zero-tail partial RoPE on second half */
 
-        TriPiMoeLayer layers[2];
+        TriPiV4MoeLayer layers[2];
         memset(layers, 0, sizeof(layers));
         void *allocs[64];
         int na = 0;
@@ -1642,7 +1674,7 @@ int test_six_models_architectures(void) {
                 layers[l].wattn_gate = (const uint8_t *)(allocs[na++] = ag);
             }
         }
-        TriPiMoeSpec sp;
+        TriPiV4MoeSpec sp;
         memset(&sp, 0, sizeof(sp));
         sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.FF = FF;
         sp.vocab = VOCAB; sp.tmax = TMAX;
@@ -1651,19 +1683,20 @@ int test_six_models_architectures(void) {
         sp.rope_freq_factors = rfreqs;
         sp.tok_embd = (const uint8_t *)tok_embd; sp.out_norm = out_norm;
         sp.output_w = (const uint8_t *)output_w; sp.layers = layers;
-        EXPECT(tripi_v2_moe_init(&sp) == 0, "lfm3 init");
+        TriPiV4Moe *moe = NULL;
+        EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "lfm3 init");
         float hb[64], hs[64], lb[32], ls[32];
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 8, 0, hb, 0);
-        tripi_v2_moe_logits(hb, lb);
-        tripi_v2_moe_reset_kv();
-        for (int t = 0; t < 8; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
-        tripi_v2_moe_logits(hs, ls);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 8, 0, hb, 0);
+        tripi_v4_moe_logits(moe, hb, lb);
+        tripi_v4_moe_reset_kv(moe);
+        for (int t = 0; t < 8; t++) (void)tripi_v4_moe_step(moe, seq[t], t, hs, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, hs, ls);
         float err = 0.0f;
         for (int i = 0; i < VOCAB; i++) { float e = fabsf(lb[i] - ls[i]); if (e > err) err = e; }
         EXPECT(err < 1e-4f, "lfm3 7-tap/sandwich/scalar-gate prefill-vs-step err=%.2e", err);
-        tripi_v2_moe_free();
-        tripi_v2_shutdown();
+        tripi_v4_moe_destroy(moe);
+        tripi_runtime_destroy(rt);
         for (int i = 0; i < na; i++) free(allocs[i]);
         free(rfreqs); free(output_w); free(out_norm); free(tok_embd);
     }
@@ -1672,7 +1705,8 @@ int test_six_models_architectures(void) {
     {
         const int NL = 2, H = 64, NH = 4, NKV = 2, HD = 16, FF = 128, VOCAB = 32, TMAX = 32;
         const int Q_DIM = NH * HD, KV_DIM = NKV * HD;
-        tripi_v2_init_pool(2, NULL);
+        TriPiRuntime *rt = tq_create_rt(2, NULL);
+        EXPECT(rt != NULL, "nb/qk runtime");
         float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
         float *out_norm = (float *)calloc((size_t)H, sizeof(float));
         float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
@@ -1683,7 +1717,7 @@ int test_six_models_architectures(void) {
         for (int i = 0; i < H; i++) { out_norm[i] = 1.0f + 0.05f * lr_test_val(++s); relay_b[i] = lr_test_val(++s) * 0.2f; }
         for (int i = 0; i < H * H; i++) relay_w[i] = lr_test_val(++s) * 0.35f;
 
-        TriPiMoeLayer layers[2];
+        TriPiV4MoeLayer layers[2];
         memset(layers, 0, sizeof(layers));
         void *allocs[64];
         int na = 0;
@@ -1716,7 +1750,7 @@ int test_six_models_architectures(void) {
         }
 
         /* 2a. Nanbeige 2-loop with inter-loop norm and NORM RoPE */
-        TriPiMoeSpec sp;
+        TriPiV4MoeSpec sp;
         memset(&sp, 0, sizeof(sp));
         sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.FF = FF;
         sp.vocab = VOCAB; sp.tmax = TMAX;
@@ -1724,36 +1758,39 @@ int test_six_models_architectures(void) {
         sp.eps = 1e-6f; sp.rope_theta = 1000000.0f;
         sp.tok_embd = (const uint8_t *)tok_embd; sp.out_norm = out_norm;
         sp.output_w = (const uint8_t *)output_w; sp.layers = layers;
-        EXPECT(tripi_v2_moe_init(&sp) == 0, "nanbeige 2-loop init");
-        EXPECT(tripi_v2_moe_num_loops() == 2 && tripi_v2_moe_skip_loop_final_norm() == 0, "nanbeige loop accessors");
+        TriPiV4Moe *moe = NULL;
+        EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "nanbeige 2-loop init");
+        EXPECT(tripi_v4_moe_num_loops(moe) == 2 && tripi_v4_moe_skip_loop_final_norm(moe) == 0, "nanbeige loop accessors");
         float hb[64], hs[64], lb[32], ls[32], l_norelay[32];
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
-        tripi_v2_moe_logits(hb, lb);
-        tripi_v2_moe_reset_kv();
-        for (int t = 0; t < 6; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
-        tripi_v2_moe_logits(hs, ls);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, hb, 0);
+        tripi_v4_moe_logits(moe, hb, lb);
+        tripi_v4_moe_reset_kv(moe);
+        for (int t = 0; t < 6; t++) (void)tripi_v4_moe_step(moe, seq[t], t, hs, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, hs, ls);
         float err = 0.0f;
         for (int i = 0; i < VOCAB; i++) { float e = fabsf(lb[i] - ls[i]); if (e > err) err = e; }
         EXPECT(err < 1e-4f, "nanbeige 2-loop prefill-vs-step err=%.2e", err);
-        tripi_v2_moe_free();
+        tripi_v4_moe_destroy(moe);
+        moe = NULL;
 
         /* 2b. Quokka F32 Relay after layer 0 */
         sp.num_loops = 1; sp.rope_type = 1; sp.relay_w = NULL; sp.relay_b = NULL;
-        EXPECT(tripi_v2_moe_init(&sp) == 0, "quokka no-relay init");
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
-        tripi_v2_moe_logits(hb, l_norelay);
-        tripi_v2_moe_free();
+        EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "quokka no-relay init");
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, hb, 0);
+        tripi_v4_moe_logits(moe, hb, l_norelay);
+        tripi_v4_moe_destroy(moe);
+        moe = NULL;
 
         sp.relay_after_layer = 0; sp.relay_w = (const uint8_t *)relay_w; sp.relay_type = 0; sp.relay_b = relay_b;
-        EXPECT(tripi_v2_moe_init(&sp) == 0, "quokka relay init");
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
-        tripi_v2_moe_logits(hb, lb);
-        tripi_v2_moe_reset_kv();
-        for (int t = 0; t < 6; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
-        tripi_v2_moe_logits(hs, ls);
+        EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "quokka relay init");
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, hb, 0);
+        tripi_v4_moe_logits(moe, hb, lb);
+        tripi_v4_moe_reset_kv(moe);
+        for (int t = 0; t < 6; t++) (void)tripi_v4_moe_step(moe, seq[t], t, hs, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, hs, ls);
         err = 0.0f;
         float rdiff = 0.0f;
         for (int i = 0; i < VOCAB; i++) {
@@ -1762,8 +1799,8 @@ int test_six_models_architectures(void) {
         }
         EXPECT(err < 1e-4f, "quokka relay prefill-vs-step err=%.2e", err);
         EXPECT(rdiff > 1e-2f, "quokka relay must modify logits (diff=%.2e)", rdiff);
-        tripi_v2_moe_free();
-        tripi_v2_shutdown();
+        tripi_v4_moe_destroy(moe);
+        tripi_runtime_destroy(rt);
         for (int i = 0; i < na; i++) free(allocs[i]);
         free(relay_b); free(relay_w); free(output_w); free(out_norm); free(tok_embd);
     }
@@ -1772,7 +1809,8 @@ int test_six_models_architectures(void) {
     {
         const int NL = 2, H = 64, NH = 4, NKV = 2, HD = 16, NE = 4, TOPK = 1, FF = 64, R = 16, VOCAB = 32, TMAX = 32;
         const int Q_DIM = NH * HD, KV_DIM = NKV * HD, N_QK = (NH + NKV) * HD;
-        tripi_v2_init_pool(2, NULL);
+        TriPiRuntime *rt = tq_create_rt(2, NULL);
+        EXPECT(rt != NULL, "zaya runtime");
         float *tok_embd = (float *)calloc((size_t)VOCAB * H, sizeof(float));
         float *out_norm = (float *)calloc((size_t)H, sizeof(float));
         float *output_w = (float *)calloc((size_t)VOCAB * H, sizeof(float));
@@ -1782,7 +1820,7 @@ int test_six_models_architectures(void) {
         for (int i = 0; i < VOCAB * H; i++) { tok_embd[i] = lr_test_val(++s); output_w[i] = lr_test_val(++s); }
         for (int i = 0; i < H; i++) { out_norm[i] = 1.0f; rs_in_w[i] = 0.9f + 0.1f * lr_test_val(++s); rs_in_b[i] = 0.05f * lr_test_val(++s); }
 
-        TriPiMoeLayer layers[2];
+        TriPiV4MoeLayer layers[2];
         memset(layers, 0, sizeof(layers));
         void *allocs[128];
         int na = 0;
@@ -1857,7 +1895,7 @@ int test_six_models_architectures(void) {
             layers[l].up_stride   = (uint64_t)FF * H * sizeof(float);
             layers[l].down_stride = (uint64_t)H * FF * sizeof(float);
         }
-        TriPiMoeSpec sp;
+        TriPiV4MoeSpec sp;
         memset(&sp, 0, sizeof(sp));
         sp.nl = NL; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD; sp.NE = NE; sp.TOPK = TOPK; sp.FF = FF;
         sp.vocab = VOCAB; sp.tmax = TMAX;
@@ -1866,50 +1904,51 @@ int test_six_models_architectures(void) {
         sp.res_scale_in_w = rs_in_w; sp.res_scale_in_b = rs_in_b;
         sp.tok_embd = (const uint8_t *)tok_embd; sp.out_norm = out_norm;
         sp.output_w = (const uint8_t *)output_w; sp.layers = layers;
-        EXPECT(tripi_v2_moe_init(&sp) == 0, "zaya1 init");
+        TriPiV4Moe *moe = NULL;
+        EXPECT(tripi_v4_moe_create(rt, &sp, &moe) == 0 && moe != NULL, "zaya1 init");
 
         /* 3a. Prefill vs step-by-step AR parity */
         float hb[64], hs[64], lb[32], ls[32];
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 6, 0, hb, 0);
-        tripi_v2_moe_logits(hb, lb);
-        tripi_v2_moe_reset_kv();
-        for (int t = 0; t < 6; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
-        tripi_v2_moe_logits(hs, ls);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 6, 0, hb, 0);
+        tripi_v4_moe_logits(moe, hb, lb);
+        tripi_v4_moe_reset_kv(moe);
+        for (int t = 0; t < 6; t++) (void)tripi_v4_moe_step(moe, seq[t], t, hs, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, hs, ls);
         float err = 0.0f;
         for (int i = 0; i < VOCAB; i++) { float e = fabsf(lb[i] - ls[i]); if (e > err) err = e; }
         EXPECT(err < 1e-4f, "zaya1 CCA+EDA prefill-vs-step err=%.2e", err);
 
         /* 3b. single_forward canvas isolation + CCA commit matches exact AR */
         float h_ar6[64], h_ar7[64], l_ar6[32], l_ar7[32];
-        tripi_v2_moe_reset_kv();
-        for (int t = 0; t < 4; t++) (void)tripi_v2_moe_step(seq[t], t, hs, 0, -1, NULL);
-        (void)tripi_v2_moe_step(seq[4], 4, hs, 0, -1, NULL);
-        (void)tripi_v2_moe_step(seq[5], 5, h_ar6, 0, -1, NULL);
-        tripi_v2_moe_logits(h_ar6, l_ar6);
-        (void)tripi_v2_moe_step(seq[6], 6, h_ar7, 0, -1, NULL);
-        tripi_v2_moe_logits(h_ar7, l_ar7);
+        tripi_v4_moe_reset_kv(moe);
+        for (int t = 0; t < 4; t++) (void)tripi_v4_moe_step(moe, seq[t], t, hs, 0, -1, NULL);
+        (void)tripi_v4_moe_step(moe, seq[4], 4, hs, 0, -1, NULL);
+        (void)tripi_v4_moe_step(moe, seq[5], 5, h_ar6, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_ar6, l_ar6);
+        (void)tripi_v4_moe_step(moe, seq[6], 6, h_ar7, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_ar7, l_ar7);
 
-        tripi_v2_moe_reset_kv();
-        (void)tripi_v2_moe_prefill(seq, 4, 0, hs, 0);
+        tripi_v4_moe_reset_kv(moe);
+        (void)tripi_v4_moe_prefill(moe, seq, 4, 0, hs, 0);
         int32_t sf_toks[7] = { seq[4], seq[5], 31, 4, 4, 4, 4 };
         int32_t sf_pos[7]  = { 0, 1, 2, 1, 2, 3, 4 }; /* Relative offsets from pos0=4 */
         uint8_t bm[49];
         memset(bm, 0, sizeof(bm));
         for (int i = 0; i < 3; i++) for (int j = 0; j <= i; j++) bm[i * 7 + j] = 1;
         for (int i = 3; i < 7; i++) { bm[i * 7 + 0] = 1; for (int j = 3; j < 7; j++) bm[i * 7 + j] = 1; }
-        tripi_v2_moe_set_solospec_mask(2, 7, bm, sf_pos, NULL);
-        tripi_v2_moe_set_zaya_canvas(3, 4, 0);
-        (void)tripi_v2_moe_prefill(sf_toks, 7, 4, NULL, 0);
-        tripi_v2_moe_set_zaya_canvas(0, 0, 0);
-        tripi_v2_moe_set_solospec_mask(0, 0, NULL, NULL, NULL);
+        tripi_v4_moe_set_solospec_mask(moe, 2, 7, bm, sf_pos, NULL);
+        tripi_v4_moe_set_zaya_canvas(moe, 3, 4, 0);
+        (void)tripi_v4_moe_prefill(moe, sf_toks, 7, 4, NULL, 0);
+        tripi_v4_moe_set_zaya_canvas(moe, 0, 0, 0);
+        tripi_v4_moe_set_solospec_mask(moe, 0, 0, NULL, NULL, NULL);
         float h_sf[7 * 64], l_sf5[32], h_sf6[64], l_sf6[32];
-        tripi_v2_moe_get_all_h_norm(7, h_sf);
-        tripi_v2_moe_logits(h_sf + 1 * H, l_sf5);
+        tripi_v4_moe_get_all_h_norm(moe, 7, h_sf);
+        tripi_v4_moe_logits(moe, h_sf + 1 * H, l_sf5);
         /* Commit 2 accepted verify rows (seq[4], seq[5]) then advance seq[6] at pos=6 */
-        tripi_v2_moe_zaya_commit_cca(2);
-        (void)tripi_v2_moe_step(seq[6], 6, h_sf6, 0, -1, NULL);
-        tripi_v2_moe_logits(h_sf6, l_sf6);
+        tripi_v4_moe_zaya_commit_cca(moe, 2);
+        (void)tripi_v4_moe_step(moe, seq[6], 6, h_sf6, 0, -1, NULL);
+        tripi_v4_moe_logits(moe, h_sf6, l_sf6);
         float e_sf5 = 0.0f, e_sf6 = 0.0f;
         for (int i = 0; i < VOCAB; i++) {
             float d5 = fabsf(l_sf5[i] - l_ar6[i]); if (d5 > e_sf5) e_sf5 = d5;
@@ -1917,8 +1956,8 @@ int test_six_models_architectures(void) {
         }
         EXPECT(e_sf5 < 1e-4f && e_sf6 < 1e-4f, "zaya1 single_forward canvas/commit parity err=(%.2e, %.2e)", e_sf5, e_sf6);
 
-        tripi_v2_moe_free();
-        tripi_v2_shutdown();
+        tripi_v4_moe_destroy(moe);
+        tripi_runtime_destroy(rt);
         for (int i = 0; i < na; i++) free(allocs[i]);
         free(rs_in_b); free(rs_in_w); free(output_w); free(out_norm); free(tok_embd);
     }
@@ -1998,7 +2037,7 @@ int test_six_models_architectures(void) {
         memcpy(q51 + 4, &qh_bits, 4);
         q51[8] = 0x23u; /* lo=3 (+16=19), hi=2 (+16=18) */
         float dq[32];
-        tripi_v2_dequant_rows_f32(q51, 7, (const int32_t[]){0}, 1, 32, dq);
+        tripi_v4_dequant_rows_f32(NULL, q51, 7, (const int32_t[]){0}, 1, 32, dq);
         EXPECT(fabsf(dq[0] - 19.5f) < 1e-4f && fabsf(dq[16] - 18.5f) < 1e-4f && fabsf(dq[1] - 0.5f) < 1e-4f,
                "Q5_1 dequant mismatch: dq[0]=%.2f dq[16]=%.2f dq[1]=%.2f", dq[0], dq[16], dq[1]);
     }

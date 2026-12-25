@@ -9,6 +9,7 @@
 #include "tripi_device_lease.h"
 #include "tripi_engine_c.h"
 #include "tripi_engine_priv.h"
+#include "tripi_v4_families.h"
 #include "tripi_gguf.h"
 #include "tripi_registry.h"
 
@@ -29,9 +30,15 @@
 } while (0)
 
 /* ============================================================================
- * Instrumented Mock Backend Layer for Real tripi_engine_create() / destroy()
+ * Instrumented Mock v4 Backend Layer for Real tripi_engine_create() / destroy()
  * ============================================================================ */
-struct TriPiV2DenseCtx {
+struct TriPiRuntime {
+    int id;
+    _Atomic int active_threads;
+    _Atomic int destroyed;
+};
+
+struct TriPiV4Dense {
     int id;
     int32_t bias;
     int32_t kv_hash;
@@ -39,7 +46,7 @@ struct TriPiV2DenseCtx {
     _Atomic int freed;
 };
 
-struct TriPiV2MoeCtx {
+struct TriPiV4Moe {
     int id;
     int32_t bias;
     int32_t kv_hash;
@@ -49,15 +56,11 @@ struct TriPiV2MoeCtx {
     _Atomic int destroyed;
 };
 
-struct TriPiV2Q4Ctx {
+struct TriPiV4Q4 {
     int id;
     _Atomic int slot_frees;
     _Atomic int freed;
 };
-
-static _Thread_local TriPiV2DenseCtx *g_tls_mock_dense = NULL;
-static _Thread_local TriPiV2MoeCtx   *g_tls_mock_moe   = NULL;
-static _Thread_local TriPiV2Q4Ctx    *g_tls_mock_q4    = NULL;
 
 static _Atomic int g_next_mock_ctx_id   = 1;
 static _Atomic int g_fail_next_load     = 0;
@@ -67,8 +70,8 @@ static _Atomic int g_npu_probe_calls    = 0;
 static _Atomic int g_drafter_open_calls = 0;
 static _Atomic int g_zaya_open_calls    = 0;
 static _Atomic int g_solospec_detaches  = 0;
-static _Atomic int g_v2_pool_inits      = 0;
-static _Atomic int g_v2_active_threads  = 4;
+static _Atomic int g_rt_creates         = 0;
+static _Atomic int g_rt_active_threads  = 4;
 static _Atomic int g_mock_moe_bias_next = 3;
 
 static void reset_mock_counters(void) {
@@ -81,133 +84,129 @@ static void reset_mock_counters(void) {
     atomic_store(&g_solospec_detaches, 0);
 }
 
-uint32_t tripi_v2_abi_version(void) { return TRIPI_V2_ABI_VERSION; }
-int  tripi_v2_init_pool(int n_threads, const int *cpu_ids) {
-    (void)cpu_ids;
-    atomic_fetch_add(&g_v2_pool_inits, 1);
-    atomic_store(&g_v2_active_threads, n_threads > 0 ? n_threads : 1);
-    return 0;
+uint32_t tripi_v4_abi_version(void) { return TRIPI_V4_ABI_VERSION; }
+int tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out) {
+    if (!out) return TRIPI_EINVAL;
+    TriPiRuntime *rt = (TriPiRuntime *)calloc(1, sizeof(*rt));
+    if (!rt) return TRIPI_ENOMEM;
+    rt->id = atomic_fetch_add(&g_next_mock_ctx_id, 1);
+    int nt = (cfg && cfg->worker_count > 0) ? (int)cfg->worker_count : 1;
+    atomic_store(&rt->active_threads, nt);
+    atomic_fetch_add(&g_rt_creates, 1);
+    atomic_store(&g_rt_active_threads, nt);
+    *out = rt;
+    return TRIPI_OK;
 }
-int  tripi_v2_set_active_threads(int n_active) {
-    atomic_store(&g_v2_active_threads, n_active > 0 ? n_active : 1);
-    return atomic_load(&g_v2_active_threads);
+void tripi_runtime_destroy(TriPiRuntime *rt) {
+    if (!rt) return;
+    atomic_store(&rt->destroyed, 1);
+    free(rt);
 }
-int  tripi_v2_get_spawned_threads(void) { return 4; }
-int  tripi_v2_get_active_threads(void)  { return atomic_load(&g_v2_active_threads); }
-void tripi_v2_restore_caller_affinity(void) {}
-int  tripi_v2_row_type_supported(int ggml_type, int K) { (void)ggml_type; (void)K; return 1; }
-int  tripi_v2_dequant_rows_to_q8(const uint8_t *src, int t, const int32_t *r, int nr, int K, int8_t *q, uint16_t *s) {
-    (void)src; (void)t; (void)r; (void)nr; (void)K; (void)q; (void)s; return -1;
+int tripi_runtime_set_active_threads(TriPiRuntime *rt, int n_active) {
+    int nt = n_active > 0 ? n_active : 1;
+    if (rt) atomic_store(&rt->active_threads, nt);
+    atomic_store(&g_rt_active_threads, nt);
+    return nt;
 }
-int  tripi_v2_dequant_rows_to_q8_f32s(const uint8_t *src, int t, const int32_t *r, int nr, int K, int8_t *q, float *s) {
-    (void)src; (void)t; (void)r; (void)nr; (void)K; (void)q; (void)s; return -1;
+int tripi_runtime_get_spawned_threads(const TriPiRuntime *rt) { (void)rt; return 4; }
+int tripi_runtime_get_active_threads(const TriPiRuntime *rt) {
+    return rt ? atomic_load(&rt->active_threads) : atomic_load(&g_rt_active_threads);
 }
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int t, const int32_t *r, int nr, int K, float *out) {
-    (void)src; (void)t; (void)r; (void)nr; (void)K; (void)out;
+void tripi_runtime_pin_caller(TriPiRuntime *rt) { (void)rt; }
+void tripi_runtime_restore_caller_affinity(TriPiRuntime *rt) { (void)rt; }
+int  tripi_v4_row_type_supported(int ggml_type, int K) { (void)ggml_type; (void)K; return 1; }
+int  tripi_v4_dequant_rows_to_q8(TriPiRuntime *rt, const uint8_t *src, int t, const int32_t *r, int nr, int K, int8_t *q, uint16_t *s) {
+    (void)rt; (void)src; (void)t; (void)r; (void)nr; (void)K; (void)q; (void)s; return -1;
+}
+int  tripi_v4_dequant_rows_to_q8_f32s(TriPiRuntime *rt, const uint8_t *src, int t, const int32_t *r, int nr, int K, int8_t *q, float *s) {
+    (void)rt; (void)src; (void)t; (void)r; (void)nr; (void)K; (void)q; (void)s; return -1;
+}
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int t, const int32_t *r, int nr, int K, float *out) {
+    (void)rt; (void)src; (void)t; (void)r; (void)nr; (void)K; (void)out;
 }
 bool tripi_pixel_is_model_path(const char *path) { (void)path; return false; }
 bool tripi_eng_gguf_has_loopres_tensors(const TriPiGguf *g) { (void)g; return false; }
 
-TriPiV2DenseCtx *tripi_v2_dense_ctx_create(void) {
-    TriPiV2DenseCtx *c = (TriPiV2DenseCtx *)calloc(1, sizeof(*c));
+static TriPiV4Dense *mock_v4_dense_create(void) {
+    TriPiV4Dense *c = (TriPiV4Dense *)calloc(1, sizeof(*c));
     if (c) c->id = atomic_fetch_add(&g_next_mock_ctx_id, 1);
     return c;
 }
-TriPiV2DenseCtx *tripi_v2_dense_ctx_bind(TriPiV2DenseCtx *ctx) {
-    TriPiV2DenseCtx *prev = g_tls_mock_dense;
-    g_tls_mock_dense = ctx;
-    return prev;
+void tripi_v4_dense_destroy(TriPiV4Dense *d) {
+    if (!d) return;
+    atomic_store(&d->freed, 1);
+    free(d);
 }
-void tripi_v2_dense_ctx_destroy(TriPiV2DenseCtx *ctx) {
-    if (!ctx) return;
-    TriPiV2DenseCtx *prev = tripi_v2_dense_ctx_bind(ctx);
-    atomic_store(&ctx->freed, 1);
-    tripi_v2_dense_ctx_bind(prev == ctx ? NULL : prev);
-    free(ctx);
-}
-void tripi_v2_dense_free(void) {}
-void tripi_v2_dense_reset_kv(void) {
-    if (g_tls_mock_dense) {
-        g_tls_mock_dense->kv_hash = g_tls_mock_dense->bias;
-        g_tls_mock_dense->pos     = 0;
+void tripi_v4_dense_reset_kv(TriPiV4Dense *d) {
+    if (d) {
+        d->kv_hash = d->bias;
+        d->pos     = 0;
     }
 }
-int32_t tripi_v2_dense_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
-    TriPiV2DenseCtx *c = g_tls_mock_dense;
-    if (!c || !ids || n <= 0) return -1;
-    if (pos0 == 0) c->kv_hash = c->bias;
-    int32_t h = c->kv_hash;
+int32_t tripi_v4_dense_prefill(TriPiV4Dense *d, const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
+    if (!d || !ids || n <= 0) return -1;
+    if (pos0 == 0) d->kv_hash = d->bias;
+    int32_t h = d->kv_hash;
     for (int i = 0; i < n; i++) h = (h * 11 + ids[i] + (pos0 + i + 1) * 3) & 31;
-    c->kv_hash = h;
-    c->pos     = pos0 + n;
+    d->kv_hash = h;
+    d->pos     = pos0 + n;
     if (out_h_opt) out_h_opt[0] = (float)h;
     return do_head ? ((h + 5) & 31) : -1;
 }
-int32_t tripi_v2_dense_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
+int32_t tripi_v4_dense_step(TriPiV4Dense *d, int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     (void)head_r0; (void)head_r1; (void)out_best_val;
-    TriPiV2DenseCtx *c = g_tls_mock_dense;
-    if (!c) return -1;
-    int32_t h = (c->kv_hash * 5 + tok + (pos + 1) * 7) & 31;
-    c->kv_hash = h;
-    c->pos     = pos + 1;
+    if (!d) return -1;
+    int32_t h = (d->kv_hash * 5 + tok + (pos + 1) * 7) & 31;
+    d->kv_hash = h;
+    d->pos     = pos + 1;
     if (out_h_opt) out_h_opt[0] = (float)h;
     return (h + 3) & 31;
 }
 
-TriPiV2MoeCtx *tripi_v2_moe_ctx_create(void) {
-    TriPiV2MoeCtx *c = (TriPiV2MoeCtx *)calloc(1, sizeof(*c));
+static TriPiV4Moe *mock_v4_moe_create(void) {
+    TriPiV4Moe *c = (TriPiV4Moe *)calloc(1, sizeof(*c));
     if (c) {
         c->id   = atomic_fetch_add(&g_next_mock_ctx_id, 1);
         c->bias = atomic_fetch_add(&g_mock_moe_bias_next, 7);
     }
     return c;
 }
-TriPiV2MoeCtx *tripi_v2_moe_ctx_bind(TriPiV2MoeCtx *ctx) {
-    TriPiV2MoeCtx *prev = g_tls_mock_moe;
-    g_tls_mock_moe = ctx;
-    return prev;
+void tripi_v4_moe_destroy(TriPiV4Moe *m) {
+    if (!m) return;
+    atomic_store(&m->freed, 1);
+    atomic_store(&m->destroyed, 1);
+    free(m);
 }
-void tripi_v2_moe_ctx_destroy(TriPiV2MoeCtx *ctx) {
-    if (!ctx) return;
-    TriPiV2MoeCtx *prev = tripi_v2_moe_ctx_bind(ctx);
-    atomic_store(&ctx->freed, 1);
-    atomic_store(&ctx->destroyed, 1);
-    tripi_v2_moe_ctx_bind(prev == ctx ? NULL : prev);
-    free(ctx);
-}
-void tripi_v2_moe_free(void) {}
-void tripi_v2_moe_mtp_free(void) {}
-void tripi_v2_moe_clear_error(void) {}
-int  tripi_v2_moe_get_last_error(void) { return 0; }
-void tripi_v2_moe_reset_kv(void) {
-    if (g_tls_mock_moe) {
-        g_tls_mock_moe->kv_hash = g_tls_mock_moe->bias;
-        g_tls_mock_moe->pos     = 0;
+void tripi_v4_moe_mtp_free(TriPiV4Moe *m) { (void)m; }
+void tripi_v4_moe_clear_error(TriPiV4Moe *m) { (void)m; }
+int  tripi_v4_moe_get_last_error(const TriPiV4Moe *m) { (void)m; return 0; }
+void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
+    if (m) {
+        m->kv_hash = m->bias;
+        m->pos     = 0;
     }
 }
-void tripi_v2_moe_slot_free_all(void) {
-    if (g_tls_mock_moe) {
-        atomic_fetch_add(&g_tls_mock_moe->slot_frees, 1);
+void tripi_v4_moe_slot_free_all(TriPiV4Moe *m) {
+    if (m) {
+        atomic_fetch_add(&m->slot_frees, 1);
     }
 }
-int32_t tripi_v2_moe_prefill(const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
-    TriPiV2MoeCtx *c = g_tls_mock_moe;
-    if (!c || !ids || n <= 0) return -1;
-    if (pos0 == 0) c->kv_hash = c->bias;
-    int32_t h = c->kv_hash;
+int32_t tripi_v4_moe_prefill(TriPiV4Moe *m, const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
+    if (!m || !ids || n <= 0) return -1;
+    if (pos0 == 0) m->kv_hash = m->bias;
+    int32_t h = m->kv_hash;
     for (int i = 0; i < n; i++) h = (h * 13 + ids[i] + (pos0 + i + 1) * 5) & 31;
-    c->kv_hash = h;
-    c->pos     = pos0 + n;
+    m->kv_hash = h;
+    m->pos     = pos0 + n;
     if (out_h_opt) out_h_opt[0] = (float)h;
     return do_head ? ((h + 7) & 31) : -1;
 }
-int32_t tripi_v2_moe_step(int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
+int32_t tripi_v4_moe_step(TriPiV4Moe *m, int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     (void)head_r0; (void)head_r1; (void)out_best_val;
-    TriPiV2MoeCtx *c = g_tls_mock_moe;
-    if (!c) return -1;
-    int32_t h = (c->kv_hash * 7 + tok + (pos + 1) * 9) & 31;
-    c->kv_hash = h;
-    c->pos     = pos + 1;
+    if (!m) return -1;
+    int32_t h = (m->kv_hash * 7 + tok + (pos + 1) * 9) & 31;
+    m->kv_hash = h;
+    m->pos     = pos + 1;
     if (out_h_opt) out_h_opt[0] = (float)h;
     return (h + 1) & 31;
 }
@@ -225,46 +224,41 @@ static void mock_batch_gpu_head_wait_fail(int M, float *gmax, int32_t *gid, floa
     if (cms) *cms = 0.0;
 }
 
-void tripi_v2_moe_head_batch_argmax(const float *h_rows, int M_tok, int32_t *out_ids) {
-    (void)h_rows;
+void tripi_v4_moe_head_batch_argmax(TriPiV4Moe *m, const float *h_rows, int M_tok, int32_t *out_ids) {
+    (void)m; (void)h_rows;
     atomic_fetch_add(&g_mock_moe_batch_argmax, 1);
     for (int i = 0; i < M_tok; i++) out_ids[i] = (i + 7) & 31;
 }
-void tripi_v2_moe_head_batch_slice(const float *h_rows, int M_tok, int r0, int r1, float *out_vals, int32_t *out_ids) {
-    (void)h_rows; (void)r0; (void)r1;
+void tripi_v4_moe_head_batch_slice(TriPiV4Moe *m, const float *h_rows, int M_tok, int r0, int r1, float *out_vals, int32_t *out_ids) {
+    (void)m; (void)h_rows; (void)r0; (void)r1;
     for (int i = 0; i < M_tok; i++) { out_vals[i] = 1.0f; out_ids[i] = (i + 7) & 31; }
 }
 
-void tripi_v2_moe_set_gpu_shexp(TriPiGpuShexpSubmitFn submit_fn, TriPiGpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
-    (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
+void tripi_v4_moe_set_gpu_shexp(TriPiV4Moe *m, TriPiV4GpuShexpSubmitFn submit_fn, TriPiV4GpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
+    (void)m; (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
 }
 
-TriPiV2Q4Ctx *tripi_v2_q4_ctx_create(void) {
-    TriPiV2Q4Ctx *c = (TriPiV2Q4Ctx *)calloc(1, sizeof(*c));
-    if (c) c->id = atomic_fetch_add(&g_next_mock_ctx_id, 1);
-    return c;
-}
-TriPiV2Q4Ctx *tripi_v2_q4_ctx_bind(TriPiV2Q4Ctx *ctx) {
-    TriPiV2Q4Ctx *prev = g_tls_mock_q4;
-    g_tls_mock_q4 = ctx;
-    return prev;
-}
-void tripi_v2_q4_ctx_destroy(TriPiV2Q4Ctx *ctx) {
-    if (!ctx) return;
-    TriPiV2Q4Ctx *prev = tripi_v2_q4_ctx_bind(ctx);
-    atomic_store(&ctx->freed, 1);
-    tripi_v2_q4_ctx_bind(prev == ctx ? NULL : prev);
-    free(ctx);
-}
-void tripi_v2_q4_free(void) {}
-void tripi_v2_q4_slot_free_all(void) {
-    if (g_tls_mock_q4) atomic_fetch_add(&g_tls_mock_q4->slot_frees, 1);
-}
-void tripi_v2_q4_set_gpu_shexp(TriPiGpuShexpSubmitFn submit_fn, TriPiGpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
-    (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
+int tripi_v4_moe_set_solospec_lora(TriPiV4Moe *m, int nl, int rank, int wo_k, float scale, int fmt,
+                                   const uint8_t *const *lora_a, const uint8_t *const *lora_b) {
+    (void)m; (void)nl; (void)wo_k; (void)scale; (void)fmt;
+    if (rank == 0 && lora_a == NULL && lora_b == NULL) {
+        atomic_fetch_add(&g_solospec_detaches, 1);
+    }
+    return 0;
 }
 
-void tripi_solospec_detach(void) { atomic_fetch_add(&g_solospec_detaches, 1); }
+void tripi_v4_q4_destroy(TriPiV4Q4 *q) {
+    if (!q) return;
+    atomic_store(&q->freed, 1);
+    free(q);
+}
+void tripi_v4_q4_slot_free_all(TriPiV4Q4 *q) {
+    if (q) atomic_fetch_add(&q->slot_frees, 1);
+}
+void tripi_v4_q4_set_gpu_shexp(TriPiV4Q4 *q, TriPiV4GpuShexpSubmitFn submit_fn, TriPiV4GpuShexpWaitAddFn wait_add_fn, int min_m, int max_m) {
+    (void)q; (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
+}
+
 void tripi_solospec_close(TriPiSoloSpecAdapter *ss) { (void)ss; }
 TriPiDrafter *tripi_drafter_open(const char *path, const TriPiGguf *g, const TriPiTokenizer *tok,
                                  const char *spv, int tmax, int u1, int u2, int hv,
@@ -328,6 +322,7 @@ TriPiDense27BRunner *tripi_dense27b_open(const char *dir, const TriPiGguf *g, in
     return NULL;
 }
 void tripi_dense27b_close(TriPiDense27BRunner *r) { (void)r; }
+void tripi_dense27b_attach_v4(TriPiDense27BRunner *r, struct TriPiRuntime *rt, struct TriPiV4Moe *moe) { (void)r; (void)rt; (void)moe; }
 int  tripi_dense27b_is_quarantined(const TriPiDense27BRunner *r) { (void)r; return 0; }
 void tripi_dense27b_info(const TriPiDense27BRunner *r, TriPiNpuDenseInfo *out) { (void)r; if (out) memset(out, 0, sizeof(*out)); }
 TriPiGemma4Runner *tripi_gemma4_open(const char *dir, const TriPiGguf *g, const char *spv, bool allow_split, char *err, size_t cap) {
@@ -341,9 +336,9 @@ void tripi_gemma4_close(TriPiGemma4Runner *r) { (void)r; }
 int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     atomic_fetch_add(&g_load_calls, 1);
     if (atomic_exchange(&g_fail_next_load, 0) != 0) return -1;
-    eng->v2_dense_ctx = tripi_v2_dense_ctx_create();
-    if (!eng->v2_dense_ctx) return -1;
-    eng->v2_dense_ctx->bias = 5;
+    eng->v4_dense = mock_v4_dense_create();
+    if (!eng->v4_dense) return -1;
+    eng->v4_dense->bias = 5;
     eng->HC = 1;
     eng->info.family = TRIPI_FAMILY_DENSE;
     eng->info.nl = 1; eng->info.H = 16; eng->info.NH = 2; eng->info.NKV = 1;
@@ -354,8 +349,8 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
 int tripi_eng_load_moe_family(TriPiEngine *eng) {
     atomic_fetch_add(&g_load_calls, 1);
     if (atomic_exchange(&g_fail_next_load, 0) != 0) return -1;
-    eng->v2_moe_ctx = tripi_v2_moe_ctx_create();
-    if (!eng->v2_moe_ctx) return -1;
+    eng->v4_moe = mock_v4_moe_create();
+    if (!eng->v4_moe) return -1;
     eng->HC = 1;
     eng->info.family = TRIPI_FAMILY_MOE;
     eng->info.nl = 1; eng->info.H = 32; eng->info.NH = 2; eng->info.NKV = 1;
@@ -861,23 +856,20 @@ typedef struct {
 static void *third_thread_destroy_fn(void *arg) {
     ThirdThreadDestroyArg *a = (ThirdThreadDestroyArg *)arg;
     a->rc = 0;
-    TriPiV2MoeCtx *surv_ctx = a->survivor ? a->survivor->v2_moe_ctx : NULL;
+    TriPiV4Moe *surv_moe = a->survivor ? a->survivor->v4_moe : NULL;
     if (a->bind_survivor_on_destroyer && a->survivor) {
         if (tripi_engine_bind_context(a->survivor) != 0) { a->rc = -1; return NULL; }
-        if (g_tls_mock_moe != surv_ctx) { a->rc = -2; return NULL; }
     }
-    /* Explicit slot cleanup on victim from THIRD thread must NOT touch survivor's slots or TLS! */
+    /* Explicit slot cleanup on victim from THIRD thread must NOT touch survivor's slots! */
     tripi_engine_free_family_slots(a->victim);
-    if (a->bind_survivor_on_destroyer && surv_ctx) {
-        if (g_tls_mock_moe != surv_ctx) { a->rc = -3; return NULL; }
-        if (atomic_load(&surv_ctx->slot_frees) != 0) { a->rc = -4; return NULL; }
+    if (a->bind_survivor_on_destroyer && surv_moe) {
+        if (atomic_load(&surv_moe->slot_frees) != 0) { a->rc = -4; return NULL; }
     }
-    /* Destroy victim from THIRD thread: survivor's TLS binding on this thread must remain intact! */
+    /* Destroy victim from THIRD thread: survivor's handle must remain intact! */
     tripi_engine_destroy(a->victim);
-    if (a->bind_survivor_on_destroyer && surv_ctx) {
-        if (g_tls_mock_moe != surv_ctx) { a->rc = -5; return NULL; }
+    if (a->bind_survivor_on_destroyer && surv_moe) {
+        if (atomic_load(&surv_moe->destroyed) != 0) { a->rc = -5; return NULL; }
         tripi_engine_unbind_context(a->survivor);
-        if (g_tls_mock_moe != NULL) { a->rc = -6; return NULL; }
     }
     return NULL;
 }
@@ -915,32 +907,29 @@ static int test_s2_third_thread_destroy_and_explicit_ctx(const char *moe_gguf) {
         TriPiEngine *engA = tripi_engine_create(&cfg);
         TriPiEngine *engB = tripi_engine_create(&cfg);
         CHECK(engA != NULL && engB != NULL, "S2(1) create two same-family MoE engines (dir=%d)", dir);
-        CHECK(engA->v2_moe_ctx != NULL && engB->v2_moe_ctx != NULL && engA->v2_moe_ctx != engB->v2_moe_ctx,
-              "distinct per-instance v2_moe_ctx");
+        CHECK(engA->v4_moe != NULL && engB->v4_moe != NULL && engA->v4_moe != engB->v4_moe,
+              "distinct per-instance v4_moe handles");
 
         int32_t refA[7], refB[7];
         CHECK(run_moe_reference(engA, promptA, 3, 6, refA) == 0, "ref A");
         CHECK(run_moe_reference(engB, promptB, 4, 6, refB) == 0, "ref B");
 
-        /* Prove tripi_engine_info() is pure read-only with ZERO TLS side effects */
+        /* Prove tripi_engine_info() is pure read-only and explicit v4 handles stay isolated */
         CHECK(tripi_engine_bind_context(engB) == 0, "explicit bind engB");
-        CHECK(g_tls_mock_moe == engB->v2_moe_ctx, "engB bound on current thread");
         TriPiEngineInfo infoA;
         tripi_engine_info(engA, &infoA);
-        CHECK(g_tls_mock_moe == engB->v2_moe_ctx,
-              "tripi_engine_info(engA) must NOT overwrite current thread's binding to engB");
-        /* Calling tripi_engine_free_family_slots(engB) while engB is ALREADY bound on this
-         * thread must free engB's slots AND preserve engB's live TLS binding! */
-        int prev_b_frees = atomic_load(&engB->v2_moe_ctx->slot_frees);
+        CHECK(engA->v4_moe != engB->v4_moe && atomic_load(&engB->v4_moe->destroyed) == 0,
+              "tripi_engine_info(engA) must NOT affect engB v4 handle");
+        /* Calling tripi_engine_free_family_slots(engB) must free only engB's slots! */
+        int prev_a_frees = atomic_load(&engA->v4_moe->slot_frees);
+        int prev_b_frees = atomic_load(&engB->v4_moe->slot_frees);
         tripi_engine_free_family_slots(engB);
-        CHECK(atomic_load(&engB->v2_moe_ctx->slot_frees) == prev_b_frees + 1,
-              "self-bound free_family_slots freed engB slots");
-        CHECK(g_tls_mock_moe == engB->v2_moe_ctx &&
-              tripi_ctx_is_bound_on_current_thread(&engB->ctx_v2_moe),
-              "self-bound free_family_slots(engB) must preserve engB binding on calling thread");
-        atomic_store(&engB->v2_moe_ctx->slot_frees, 0);
+        CHECK(atomic_load(&engB->v4_moe->slot_frees) == prev_b_frees + 1,
+              "free_family_slots freed engB slots");
+        CHECK(atomic_load(&engA->v4_moe->slot_frees) == prev_a_frees,
+              "free_family_slots(engB) must NOT touch engA slots");
+        atomic_store(&engB->v4_moe->slot_frees, 0);
         tripi_engine_unbind_context(engB);
-        CHECK(g_tls_mock_moe == NULL, "explicit unbind cleared engB");
 
         TriPiEngine   *victim   = (dir == 0) ? engA : engB;
         TriPiEngine   *survivor = (dir == 0) ? engB : engA;
@@ -1417,8 +1406,8 @@ static int test_s2_ctx_ownership_and_uaf_safety(void) {
     TriPiBoundCtx *hA = (TriPiBoundCtx *)calloc(1, sizeof(*hA));
     TriPiBoundCtx *hB = (TriPiBoundCtx *)calloc(1, sizeof(*hB));
     CHECK(hA && hB, "alloc bound ctxs");
-    CHECK(tripi_ctx_handle_init(hA, TRIPI_CTX_V2_MOE, &dummyA, test_raw_bind) == 0, "init hA");
-    CHECK(tripi_ctx_handle_init(hB, TRIPI_CTX_V2_MOE, &dummyB, test_raw_bind) == 0, "init hB");
+    CHECK(tripi_ctx_handle_init(hA, TRIPI_CTX_CIX_DFLASH2, &dummyA, test_raw_bind) == 0, "init hA");
+    CHECK(tripi_ctx_handle_init(hB, TRIPI_CTX_CIX_DFLASH2, &dummyB, test_raw_bind) == 0, "init hB");
 
     /* Nested same-context scoped bind (persistent + inner enter, and nested enter/enter/leave/leave)
      * must preserve hA's live TLS binding on leave! */
@@ -1459,7 +1448,7 @@ static int test_s2_ctx_ownership_and_uaf_safety(void) {
      * Main thread persistently binds hA2; Thread 2 destroys & frees hA2;
      * Main thread calls tripi_ctx_current() and scoped enter/leave on hB -> ZERO UAF! */
     TriPiBoundCtx *hA2 = (TriPiBoundCtx *)calloc(1, sizeof(*hA2));
-    CHECK(tripi_ctx_handle_init(hA2, TRIPI_CTX_V2_MOE, &dummyA, test_raw_bind) == 0, "init hA2");
+    CHECK(tripi_ctx_handle_init(hA2, TRIPI_CTX_CIX_DFLASH2, &dummyA, test_raw_bind) == 0, "init hA2");
     CHECK(tripi_ctx_bind_persistent(hA2) == 0 && g_tls_test_raw == &dummyA, "persistent bind hA2");
 
     pthread_t dth;
@@ -1467,7 +1456,7 @@ static int test_s2_ctx_ownership_and_uaf_safety(void) {
     pthread_join(dth, NULL);
     free(hA2); /* Freed! Any dereference of hA2 will immediately trap under ASan */
 
-    CHECK(tripi_ctx_current(TRIPI_CTX_V2_MOE) == NULL, "tripi_ctx_current safely drops destroyed ctx");
+    CHECK(tripi_ctx_current(TRIPI_CTX_CIX_DFLASH2) == NULL, "tripi_ctx_current safely drops destroyed ctx");
     TriPiCtxBindGuard gB;
     CHECK(tripi_ctx_bind_enter(hB, &gB) == 0 && g_tls_test_raw == &dummyB, "enter hB after hA2 freed");
     CHECK(tripi_ctx_bind_leave(&gB) == 0 && g_tls_test_raw == NULL, "leave hB restores NULL, never freed hA2");

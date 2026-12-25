@@ -6,14 +6,13 @@
  *   - M=1 paged attention parity vs dense (budget=1.0), trailing partial pages
  *     (seq_len = 1, 15, 16, 17, 63, 64, 71), and zero padding / skipped-page
  *     leakage (portable C11 kernel on x86_64 host, PLUS direct ARM64 NEON
- *     v2_run_attn_m1_paged vs v2_run_attn when compiled with -DTRIPI_KV_PAGE_TEST_V2_ATTN).
+ *     tripi_v4_attn_run_m1_paged vs tripi_v4_attn_run when compiled with -DTRIPI_KV_PAGE_TEST_V4_ATTN).
  */
 
 #include "tripi_kv_page.h"
 
-#ifdef TRIPI_KV_PAGE_TEST_V2_ATTN
-#include "tripi_v2_internal.h"
-#include "tripi_v2_attn.h"
+#ifdef TRIPI_KV_PAGE_TEST_V4_ATTN
+#include "tripi_v4_families.h"
 #endif
 
 #include <float.h>
@@ -34,13 +33,17 @@ static int g_fail = 0;
     } \
 } while (0)
 
-#ifdef TRIPI_KV_PAGE_TEST_V2_ATTN
-/* Single-thread / configurable-width pool stubs for standalone v2_attn verification */
-static int g_stub_nt = 1;
-int v2_pool_active_nt(void) { return g_stub_nt; }
-void v2_parallel(V2TaskFn fn, void *ctx) {
-    int nt = g_stub_nt > 0 ? g_stub_nt : 1;
-    for (int tid = 0; tid < nt; tid++) fn(tid, nt, ctx);
+#ifdef TRIPI_KV_PAGE_TEST_V4_ATTN
+static TriPiRuntime *kvp_make_rt(int nt) {
+    TriPiRuntimeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    cfg.struct_size  = sizeof(cfg);
+    cfg.worker_count = (uint32_t)(nt > 0 ? nt : 1);
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) cfg.cpu_ids[i] = -1;
+    TriPiRuntime *rt = NULL;
+    if (tripi_runtime_create(&cfg, &rt) != TRIPI_OK) return NULL;
+    return rt;
 }
 #endif
 
@@ -121,7 +124,7 @@ static float f16_bits_to_f32(uint16_t bits) {
     return f;
 }
 
-/* Portable Q8_0 head quantizer matching v2_kv_quant_head_q8_0 (34B / 32 dims) */
+/* Portable Q8_0 head quantizer matching v4 Q8_0 KV layout (34B / 32 dims) */
 static void quant_head_q8_0(const float *src, uint32_t hd, uint8_t *dst) {
     uint32_t nb = hd / 32u;
     for (uint32_t b = 0u; b < nb; b++) {
@@ -788,8 +791,8 @@ static void ref_dense_m1_attn_tokens(
     free(acc);
 }
 
-/* Portable C11 paged M=1 attention kernel mirroring v2_run_attn_m1_paged() tile-by-tile
- * (always tested on x86_64 host; on AArch64 we ALSO test the real NEON v2_run_attn_m1_paged!) */
+/* Portable C11 paged M=1 attention kernel mirroring tripi_v4_attn_run_m1_paged() tile-by-tile
+ * (always tested on x86_64 host; with -DTRIPI_KV_PAGE_TEST_V4_ATTN we ALSO test tripi_v4_attn_run_m1_paged!) */
 static int portable_paged_m1_attn(
     const float *q_all, const void *k_cache, const void *v_cache, float *out_all,
     uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t pos0, float scale, int kv_type,
@@ -991,35 +994,38 @@ static void test_paged_m1_attention_parity(void) {
                       "portable paged b=1 matches dense (kv=%d ci=%zu seq=%u max_diff=%g)",
                       kv_type, ci, seq_len, max_diff);
 
-#ifdef TRIPI_KV_PAGE_TEST_V2_ATTN
-                /* Direct ARM64 NEON v2_run_attn_m1_paged vs v2_run_attn (1-thread & 4-thread!) */
-                float *out_v2_dense = (float *)malloc((size_t)nh * hd * sizeof(float));
-                float *out_v2_paged = (float *)malloc((size_t)nh * hd * sizeof(float));
+#ifdef TRIPI_KV_PAGE_TEST_V4_ATTN
+                /* Direct tripi_v4_attn_run_m1_paged vs tripi_v4_attn_run (1-thread & 4-thread!) */
+                float *out_v4_dense = (float *)malloc((size_t)nh * hd * sizeof(float));
+                float *out_v4_paged = (float *)malloc((size_t)nh * hd * sizeof(float));
                 for (int nt_try = 0; nt_try < 2; nt_try++) {
-                    g_stub_nt = (nt_try == 0) ? 1 : 4;
-                    V2AttnCtx ac_d = {
-                        q, k_cache, v_cache, out_v2_dense,
-                        (int)nh, (int)nkv, (int)hd, 1, (int)(seq_len - 1u), 0, scale, 0, 0,
-                        0, NULL, 0, kv_type, 0, 0
-                    };
-                    V2AttnCtx ac_p = ac_d;
-                    ac_p.out_all = out_v2_paged;
-                    v2_run_attn(&ac_d);
-                    CHECK(v2_run_attn_m1_paged(&ac_p, all_pages, n_full) == 0,
-                          "v2_run_attn_m1_paged b=1 ok (nt=%d kv=%d seq=%u)", g_stub_nt, kv_type, seq_len);
-                    float d_v2 = 0.0f;
-                    int fin_v2 = 1;
+                    int nt_cur = (nt_try == 0) ? 1 : 4;
+                    TriPiRuntime *rt = kvp_make_rt(nt_cur);
+                    CHECK(rt != NULL, "kvp_make_rt(%d)", nt_cur);
+                    TriPiV4AttnParams ac_d;
+                    memset(&ac_d, 0, sizeof(ac_d));
+                    ac_d.q_all = q; ac_d.k_cache = k_cache; ac_d.v_cache = v_cache; ac_d.out_all = out_v4_dense;
+                    ac_d.NH = (int)nh; ac_d.NKV = (int)nkv; ac_d.HD = (int)hd; ac_d.M = 1;
+                    ac_d.pos0 = (int)(seq_len - 1u); ac_d.scale = scale; ac_d.kv_type = kv_type; ac_d.v_kv_type = -1;
+                    TriPiV4AttnParams ac_p = ac_d;
+                    ac_p.out_all = out_v4_paged;
+                    CHECK(tripi_v4_attn_run(rt, &ac_d) == 0, "tripi_v4_attn_run ok");
+                    CHECK(tripi_v4_attn_run_m1_paged(rt, &ac_p, all_pages, n_full) == 0,
+                          "tripi_v4_attn_run_m1_paged b=1 ok (nt=%d kv=%d seq=%u)", nt_cur, kv_type, seq_len);
+                    float d_v4 = 0.0f;
+                    int fin_v4 = 1;
                     for (uint32_t i = 0u; i < nh * hd; i++) {
-                        if (!isfinite(out_v2_paged[i])) fin_v2 = 0;
-                        float df = fabsf(out_v2_paged[i] - out_v2_dense[i]);
-                        if (df > d_v2) d_v2 = df;
+                        if (!isfinite(out_v4_paged[i])) fin_v4 = 0;
+                        float df = fabsf(out_v4_paged[i] - out_v4_dense[i]);
+                        if (df > d_v4) d_v4 = df;
                     }
-                    CHECK(fin_v2 && d_v2 < 1e-5f,
-                          "ARM64 NEON v2_run_attn_m1_paged vs v2_run_attn b=1 (nt=%d kv=%d ci=%zu seq=%u max_diff=%g)",
-                          g_stub_nt, kv_type, ci, seq_len, d_v2);
+                    CHECK(fin_v4 && d_v4 < 1e-5f,
+                          "v4_attn_run_m1_paged vs v4_attn_run b=1 (nt=%d kv=%d ci=%zu seq=%u max_diff=%g)",
+                          nt_cur, kv_type, ci, seq_len, d_v4);
+                    tripi_runtime_destroy(rt);
                 }
-                free(out_v2_dense);
-                free(out_v2_paged);
+                free(out_v4_dense);
+                free(out_v4_paged);
 #endif
 
                 /* Sparse subset test on seq_len == 71 (n_full = 4, tail = 7):
@@ -1051,25 +1057,27 @@ static void test_paged_m1_attention_parity(void) {
                           "portable sparse skips poisoned pages & keeps tail (kv=%d ci=%zu md=%g)",
                           kv_type, ci, md_sp);
 
-#ifdef TRIPI_KV_PAGE_TEST_V2_ATTN
-                    g_stub_nt = 4;
-                    V2AttnCtx ac_sp = {
-                        q, k_cache, v_cache, out_paged,
-                        (int)nh, (int)nkv, (int)hd, 1, (int)(seq_len - 1u), 0, scale, 0, 0,
-                        0, NULL, 0, kv_type, 0, 0
-                    };
-                    CHECK(v2_run_attn_m1_paged(&ac_sp, sel_pages, 2u) == 0,
-                          "ARM64 NEON sparse seq=71 ok");
-                    float md_v2sp = 0.0f;
-                    int fin_v2sp = 1;
+#ifdef TRIPI_KV_PAGE_TEST_V4_ATTN
+                    TriPiRuntime *rt_sp = kvp_make_rt(4);
+                    CHECK(rt_sp != NULL, "kvp_make_rt(4) sparse");
+                    TriPiV4AttnParams ac_sp;
+                    memset(&ac_sp, 0, sizeof(ac_sp));
+                    ac_sp.q_all = q; ac_sp.k_cache = k_cache; ac_sp.v_cache = v_cache; ac_sp.out_all = out_paged;
+                    ac_sp.NH = (int)nh; ac_sp.NKV = (int)nkv; ac_sp.HD = (int)hd; ac_sp.M = 1;
+                    ac_sp.pos0 = (int)(seq_len - 1u); ac_sp.scale = scale; ac_sp.kv_type = kv_type; ac_sp.v_kv_type = -1;
+                    CHECK(tripi_v4_attn_run_m1_paged(rt_sp, &ac_sp, sel_pages, 2u) == 0,
+                          "v4 sparse seq=71 ok");
+                    float md_v4sp = 0.0f;
+                    int fin_v4sp = 1;
                     for (uint32_t i = 0u; i < nh * hd; i++) {
-                        if (!isfinite(out_paged[i])) fin_v2sp = 0;
+                        if (!isfinite(out_paged[i])) fin_v4sp = 0;
                         float df = fabsf(out_paged[i] - out_dense[i]);
-                        if (df > md_v2sp) md_v2sp = df;
+                        if (df > md_v4sp) md_v4sp = df;
                     }
-                    CHECK(fin_v2sp && md_v2sp < 2e-4f,
-                          "ARM64 NEON sparse matches exact subset+tail with zero skipped-page leakage (kv=%d ci=%zu md=%g)",
-                          kv_type, ci, md_v2sp);
+                    CHECK(fin_v4sp && md_v4sp < 2e-4f,
+                          "v4 sparse matches exact subset+tail with zero skipped-page leakage (kv=%d ci=%zu md=%g)",
+                          kv_type, ci, md_v4sp);
+                    tripi_runtime_destroy(rt_sp);
 #endif
                 }
 
@@ -1080,7 +1088,7 @@ static void test_paged_m1_attention_parity(void) {
         }
     }
 
-#ifdef TRIPI_KV_PAGE_TEST_V2_ATTN
+#ifdef TRIPI_KV_PAGE_TEST_V4_ATTN
     /* Split-K Flash-Decoding parity (seq_len=600, NH=16, NKV=2, G=8, splits=4) + fail-closed checks */
     {
         const uint32_t nh = 16u, nkv = 2u, hd = 64u, seq_len = 600u, n_full = seq_len / 16u;
@@ -1108,44 +1116,48 @@ static void test_paged_m1_attention_parity(void) {
         poison_kv_rows(kc, vc, 1, nkv, hd, seq_len, seq_len + 16u);
         for (uint32_t p = 0u; p < n_full; p++) pages[p] = p;
 
-        g_stub_nt = 8; /* forces G=8, splits=4 Flash-Decoding path! */
-        V2AttnCtx ac_d = {
-            q, kc, vc, od, (int)nh, (int)nkv, (int)hd, 1, (int)(seq_len - 1u), 0,
-            1.0f / sqrtf((float)hd), 0, 0, 0, NULL, 0, 1, 0, 0
-        };
-        V2AttnCtx ac_p = ac_d;
+        TriPiRuntime *rt8 = kvp_make_rt(8); /* forces G=8, splits=4 Flash-Decoding path! */
+        CHECK(rt8 != NULL, "kvp_make_rt(8)");
+        TriPiV4AttnParams ac_d;
+        memset(&ac_d, 0, sizeof(ac_d));
+        ac_d.q_all = q; ac_d.k_cache = kc; ac_d.v_cache = vc; ac_d.out_all = od;
+        ac_d.NH = (int)nh; ac_d.NKV = (int)nkv; ac_d.HD = (int)hd; ac_d.M = 1;
+        ac_d.pos0 = (int)(seq_len - 1u); ac_d.scale = 1.0f / sqrtf((float)hd);
+        ac_d.kv_type = 1; ac_d.v_kv_type = -1;
+        TriPiV4AttnParams ac_p = ac_d;
         ac_p.out_all = op;
-        v2_run_attn(&ac_d);
-        CHECK(v2_run_attn_m1_paged(&ac_p, pages, n_full) == 0, "ARM64 split-K G=8 Q8_0 ok");
+        CHECK(tripi_v4_attn_run(rt8, &ac_d) == 0, "v4 split-K dense ok");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &ac_p, pages, n_full) == 0, "v4 split-K G=8 Q8_0 ok");
         float md = 0.0f;
         for (uint32_t i = 0u; i < nh * hd; i++) {
             float df = fabsf(op[i] - od[i]);
             if (df > md) md = df;
         }
-        CHECK(md < 1e-5f, "ARM64 split-K G=8 Q8_0 paged vs dense exact parity (md=%g)", md);
+        CHECK(md < 1e-5f, "v4 split-K G=8 Q8_0 paged vs dense exact parity (md=%g)", md);
 
         /* Fail-closed precondition checks (must return -1 and leave out_all untouched) */
         op[0] = 42.5f;
-        V2AttnCtx bad = ac_p;
+        TriPiV4AttnParams bad = ac_p;
         bad.M = 2;
-        CHECK(v2_run_attn_m1_paged(&bad, pages, n_full) == -1 && op[0] == 42.5f, "reject M!=1");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &bad, pages, n_full) == -1 && op[0] == 42.5f, "reject M!=1");
         bad = ac_p; bad.attn_mode = 1;
-        CHECK(v2_run_attn_m1_paged(&bad, pages, n_full) == -1, "reject attn_mode!=0");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &bad, pages, n_full) == -1, "reject attn_mode!=0");
         bad = ac_p; bad.swa_window = 256;
-        CHECK(v2_run_attn_m1_paged(&bad, pages, n_full) == -1, "reject swa_window!=0");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &bad, pages, n_full) == -1, "reject swa_window!=0");
         bad = ac_p; bad.kv_ring_cap = 256;
-        CHECK(v2_run_attn_m1_paged(&bad, pages, n_full) == -1, "reject kv_ring_cap!=0");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &bad, pages, n_full) == -1, "reject kv_ring_cap!=0");
         bad = ac_p; bad.kv_type = 2;
-        CHECK(v2_run_attn_m1_paged(&bad, pages, n_full) == -1, "reject kv_type!=0,1");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &bad, pages, n_full) == -1, "reject kv_type!=0,1");
         uint32_t bad_ord[2] = { 3u, 2u };
-        CHECK(v2_run_attn_m1_paged(&ac_p, bad_ord, 2u) == -1, "reject unsorted pages");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &ac_p, bad_ord, 2u) == -1, "reject unsorted pages");
         uint32_t bad_dup[2] = { 2u, 2u };
-        CHECK(v2_run_attn_m1_paged(&ac_p, bad_dup, 2u) == -1, "reject duplicate pages");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &ac_p, bad_dup, 2u) == -1, "reject duplicate pages");
         uint32_t bad_oob[1] = { n_full };
-        CHECK(v2_run_attn_m1_paged(&ac_p, bad_oob, 1u) == -1, "reject OOB page");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &ac_p, bad_oob, 1u) == -1, "reject OOB page");
         bad = ac_p; bad.pos0 = 15; /* seq_len = 16, tail = 0, n_sel = 0 => total_kv == 0 */
-        CHECK(v2_run_attn_m1_paged(&bad, NULL, 0u) == -1, "reject total_kv == 0");
+        CHECK(tripi_v4_attn_run_m1_paged(rt8, &bad, NULL, 0u) == -1, "reject total_kv == 0");
 
+        tripi_runtime_destroy(rt8);
         free(q); free(od); free(op); free(kc); free(vc); free(rk); free(rv);
     }
 #endif

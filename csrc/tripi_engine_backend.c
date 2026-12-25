@@ -150,7 +150,7 @@ int tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, floa
             for (int r0 = 0; r0 < gpu_N; r0 += 1024) {
                 int nr = (gpu_N - r0 < 1024) ? (gpu_N - r0) : 1024;
                 for (int i = 0; i < nr; i++) rids[i] = gpu_row_off + r0 + i;
-                tripi_v2_dequant_rows_f32(out_t->ptr, out_t->ggml_type, rids, nr, K, ftmp);
+                tripi_v4_dequant_rows_f32(eng->v4_rt, out_t->ptr, out_t->ggml_type, rids, nr, K, ftmp);
                 for (int i = 0; i < nr; i++) {
                     const float *row = ftmp + (size_t)i * K;
                     uint8_t *ur = u_alloc + (size_t)(r0 + i) * K;
@@ -222,7 +222,7 @@ int tripi_eng_init_gpu_head(TriPiEngine *eng, const TriPiGgufTensor *out_t, floa
             int32_t *rids = (int32_t *)malloc((size_t)gpu_N * sizeof(int32_t));
             if (!rids) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
             for (int i = 0; i < gpu_N; i++) rids[i] = gpu_row_off + i;
-            int qrc = tripi_v2_dequant_rows_to_q8(out_t->ptr, out_t->ggml_type, rids, gpu_N, K, wq_alloc, ws_alloc);
+            int qrc = tripi_v4_dequant_rows_to_q8(eng->v4_rt, out_t->ptr, out_t->ggml_type, rids, gpu_N, K, wq_alloc, ws_alloc);
             free(rids);
             if (qrc != 0) { free(wq_alloc); free(ws_alloc); dlclose(dl); memset(gh, 0, sizeof(*gh)); return -1; }
             if (eng->model_fp[0]) {
@@ -269,16 +269,11 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
     if (!eng) return;
     GpuSharedState *gs = &eng->gpu_shared;
     if (gs->active) {
-        /* P0-4 / S2: Bind this engine's own v2 context with save/restore before clearing
-         * GPU callbacks so we never wipe another live engine's callbacks or clobber caller TLS. */
-        if (eng->info.family == TRIPI_FAMILY_MOE) {
-            TriPiV2MoeCtx *prev = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
-            tripi_v2_moe_set_gpu_shexp(NULL, NULL, 0, 0);
-            if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev == eng->v2_moe_ctx ? NULL : prev);
-        } else if (eng->info.family == TRIPI_FAMILY_QWEN4) {
-            TriPiV2Q4Ctx *prev = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
-            tripi_v2_q4_set_gpu_shexp(NULL, NULL, 0, 0);
-            if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev == eng->v2_q4_ctx ? NULL : prev);
+        /* Clear GPU shared-expert callbacks on this engine's explicit v4 handle. */
+        if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe) {
+            tripi_v4_moe_set_gpu_shexp(eng->v4_moe, NULL, NULL, 0, 0);
+        } else if (eng->info.family == TRIPI_FAMILY_QWEN4 && eng->v4_q4) {
+            tripi_v4_q4_set_gpu_shexp(eng->v4_q4, NULL, NULL, 0, 0);
         }
         if (gs->bank_free_owned && gs->owner_token != 0ULL) {
             gs->bank_free_owned(gs->owner_token);
@@ -303,7 +298,7 @@ void tripi_eng_free_gpu_shared(TriPiEngine *eng) {
 }
 
 /* W3a / W5b: Mali-G720 M=1-only shared-expert offload (MoE and Qwen4).
- * Uses FP32 block scales (tripi_v2_dequant_rows_to_q8_f32s + tripi_gpu_shared_bank_set_layer_f32s)
+ * Uses FP32 block scales (tripi_v4_dequant_rows_to_q8_f32s + tripi_gpu_shared_bank_set_layer_f32s)
  * to avoid FP16 subnormal flush-to-zero and 10-bit scale truncation (fixes Qwen4 4/48 parity).
  * Strictly sets min_m = 1, max_m = 1 so prefill (M > 1) and verify stay on CPU/NPU. */
 int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
@@ -323,11 +318,11 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         sff = eng->moe_spec.layers[0].shexp_ff;
         if (sff <= 0) return 0;
         for (int l = 0; l < nl; l++) {
-            const TriPiMoeLayer *L = &eng->moe_spec.layers[l];
+            const TriPiV4MoeLayer *L = &eng->moe_spec.layers[l];
             if (L->shexp_ff != sff || !L->wshexp_gate || !L->wshexp_up || !L->wshexp_down) return 0;
-            if (!tripi_v2_row_type_supported(L->tshexp_gate, H) ||
-                !tripi_v2_row_type_supported(L->tshexp_up, H) ||
-                !tripi_v2_row_type_supported(L->tshexp_down, sff)) return 0;
+            if (!tripi_v4_row_type_supported(L->tshexp_gate, H) ||
+                !tripi_v4_row_type_supported(L->tshexp_up, H) ||
+                !tripi_v4_row_type_supported(L->tshexp_down, sff)) return 0;
         }
     } else {
         nl = eng->q4_spec.nl;
@@ -336,11 +331,11 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         sff = eng->q4_spec.layers[0].shexp_ff;
         if (sff <= 0) return 0;
         for (int l = 0; l < nl; l++) {
-            const TriPiQ4Layer *L = &eng->q4_spec.layers[l];
+            const TriPiV4Q4Layer *L = &eng->q4_spec.layers[l];
             if (L->shexp_ff != sff || !L->wshexp_gate || !L->wshexp_up || !L->wshexp_down) return 0;
-            if (!tripi_v2_row_type_supported(L->tshexp_gate, H) ||
-                !tripi_v2_row_type_supported(L->tshexp_up, H) ||
-                !tripi_v2_row_type_supported(L->tshexp_down, sff)) return 0;
+            if (!tripi_v4_row_type_supported(L->tshexp_gate, H) ||
+                !tripi_v4_row_type_supported(L->tshexp_up, H) ||
+                !tripi_v4_row_type_supported(L->tshexp_down, sff)) return 0;
         }
     }
     if ((H % 32) != 0 || (sff % 32) != 0) return 0;
@@ -454,21 +449,21 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         int sg_t, su_t, sd_t;
         const float *ginp;
         if (eng->info.family == TRIPI_FAMILY_MOE) {
-            const TriPiMoeLayer *L = &eng->moe_spec.layers[l];
+            const TriPiV4MoeLayer *L = &eng->moe_spec.layers[l];
             sg_p = L->wshexp_gate; sg_t = L->tshexp_gate;
             su_p = L->wshexp_up;   su_t = L->tshexp_up;
             sd_p = L->wshexp_down; sd_t = L->tshexp_down;
             ginp = L->shexp_gate_inp;
         } else {
-            const TriPiQ4Layer *L = &eng->q4_spec.layers[l];
+            const TriPiV4Q4Layer *L = &eng->q4_spec.layers[l];
             sg_p = L->wshexp_gate; sg_t = L->tshexp_gate;
             su_p = L->wshexp_up;   su_t = L->tshexp_up;
             sd_p = L->wshexp_down; sd_t = L->tshexp_down;
             ginp = L->shexp_gate_inp;
         }
-        if (tripi_v2_dequant_rows_to_q8_f32s(sg_p, sg_t, NULL, sff, H,   wg_q, wg_s) != 0 ||
-            tripi_v2_dequant_rows_to_q8_f32s(su_p, su_t, NULL, sff, H,   wu_q, wu_s) != 0 ||
-            tripi_v2_dequant_rows_to_q8_f32s(sd_p, sd_t, NULL, H,   sff, wd_q, wd_s) != 0 ||
+        if (tripi_v4_dequant_rows_to_q8_f32s(eng->v4_rt, sg_p, sg_t, NULL, sff, H,   wg_q, wg_s) != 0 ||
+            tripi_v4_dequant_rows_to_q8_f32s(eng->v4_rt, su_p, su_t, NULL, sff, H,   wu_q, wu_s) != 0 ||
+            tripi_v4_dequant_rows_to_q8_f32s(eng->v4_rt, sd_p, sd_t, NULL, H,   sff, wd_q, wd_s) != 0 ||
             gs->bank_set_layer_f32s((uint32_t)l, wg_q, wg_s, wu_q, wu_s, wd_q, wd_s, ginp) != 0) {
             rc = -1;
             break;
@@ -490,15 +485,11 @@ int tripi_eng_init_gpu_shared(TriPiEngine *eng) {
         return -1;
     }
 
-    /* Wire strictly for M=1 decode (min_m=1, max_m=1) with scoped context bind so caller TLS is preserved. */
-    if (eng->info.family == TRIPI_FAMILY_MOE) {
-        TriPiV2MoeCtx *prev = eng->v2_moe_ctx ? tripi_v2_moe_ctx_bind(eng->v2_moe_ctx) : NULL;
-        tripi_v2_moe_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
-        if (eng->v2_moe_ctx) (void)tripi_v2_moe_ctx_bind(prev);
-    } else {
-        TriPiV2Q4Ctx *prev = eng->v2_q4_ctx ? tripi_v2_q4_ctx_bind(eng->v2_q4_ctx) : NULL;
-        tripi_v2_q4_set_gpu_shexp(gs->bank_submit, gs->bank_wait_add, 1, 1);
-        if (eng->v2_q4_ctx) (void)tripi_v2_q4_ctx_bind(prev);
+    /* Wire strictly for M=1 decode (min_m=1, max_m=1) on this engine's explicit v4 handle. */
+    if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe) {
+        tripi_v4_moe_set_gpu_shexp(eng->v4_moe, gs->bank_submit, gs->bank_wait_add, 1, 1);
+    } else if (eng->v4_q4) {
+        tripi_v4_q4_set_gpu_shexp(eng->v4_q4, gs->bank_submit, gs->bank_wait_add, 1, 1);
     }
     gs->active = true;
     eng->info.has_gpu_shared = true;
@@ -925,7 +916,7 @@ bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng) {
                 (double)eng->plan.mem.cma_reclaimable_bytes / (1024.0 * 1024.0));
         eng->dense27b_lazy_failed = true;
         eng->dense27b_lazy_pending = false;
-        (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
+        if (eng->v4_rt) (void)tripi_runtime_set_active_threads(eng->v4_rt, tripi_runtime_get_spawned_threads(eng->v4_rt));
         return false;
     }
 
@@ -938,9 +929,10 @@ bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng) {
         fprintf(stderr, "tripi_engine: Dense-27B NPU open failed (%s)\n", derr);
         eng->dense27b_lazy_failed = true;
         eng->dense27b_lazy_pending = false;
-        (void)tripi_v2_set_active_threads(tripi_v2_get_spawned_threads());
+        if (eng->v4_rt) (void)tripi_runtime_set_active_threads(eng->v4_rt, tripi_runtime_get_spawned_threads(eng->v4_rt));
         return false;
     }
+    tripi_dense27b_attach_v4(dr, eng->v4_rt, eng->v4_moe);
     eng->info.load_timers.npu_open_ms += (tripi_eng_now_sec() - t_no0) * 1e3;
     {
         TriPiNpuDenseInfo dni;

@@ -6,7 +6,7 @@
  *              AND llama.cpp GGUF LoRA adapters (.gguf)
  *   - Stacking: Merge up to TRIPI_MAX_LORAS adapters with independent scales into one
  *               flat TriPiLoraSpec (single GEMM pass per projection)
- *   - Portable kernel: tripi_lora_apply_f32() for backends outside libtripi_v2
+ *   - Portable kernel: tripi_lora_apply_f32() for backends outside libtripi_v4
  */
 #ifndef TRIPI_LORA_H
 #define TRIPI_LORA_H

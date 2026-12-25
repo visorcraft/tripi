@@ -49,7 +49,8 @@ root, out_c = sys.argv[1], sys.argv[2]
 cc = os.environ.get("CC", "gcc")
 
 headers = [
-    "tripi_v2.h",
+    "tripi_v4.h",
+    "tripi_v4_families.h",
     "tripi_npu.h",
     "tripi_dense27b.h",
     "tripi_gemma4.h",
@@ -101,7 +102,7 @@ for h in headers:
             break
         txt = nxt
     for m in re.finditer(
-        r"(?m)^\s*((?:const\s+)?(?:unsigned\s+)?[A-Za-z_][A-Za-z0-9_*\s]*?\b(tripi_[A-Za-z0-9_]+)\s*\(([^;{}]*)\))\s*;",
+        r"(?m)^\s*((?:const\s+)?(?:unsigned\s+)?(?:struct\s+)?[A-Za-z_][A-Za-z0-9_*\s]*?\b(tripi_[A-Za-z0-9_]+)\s*\(([^;{}]*)\))\s*;",
         txt,
     ):
         proto = " ".join(m.group(1).split())
@@ -130,6 +131,9 @@ lines.append("")
 
 for name in need:
     proto, params = protos[name]
+    if name == "tripi_v4_abi_version":
+        lines.append(f"{proto} {{ return TRIPI_V4_ABI_VERSION; }}")
+        continue
     ret = proto[: proto.index(name)].strip()
     if params == "void" or params == "":
         unused = ""

@@ -100,10 +100,17 @@ int g_stub_gemma4_open_calls  = 0;
 int g_stub_flung_open_calls   = 0;
 int g_stub_device_probe_calls = 0;
 
-uint32_t tripi_v2_abi_version(void) { return 0x00040000u; }
-int  tripi_v2_init_pool(int n, const int *ids) { (void)n; (void)ids; g_stub_v2_pool_calls++; return 0; }
-int  tripi_v2_set_active_threads(int n) { return n; }
-void tripi_v2_restore_caller_affinity(void) {}
+uint32_t tripi_v4_abi_version(void) { return 0x00040000u; }
+void tripi_runtime_config_default(void *cfg) { (void)cfg; }
+int  tripi_runtime_create(const void *cfg, void **out) {
+    (void)cfg;
+    g_stub_v2_pool_calls++;
+    if (out) *out = (void *)(uintptr_t)0x1u;
+    return 0;
+}
+void tripi_runtime_destroy(void *rt) { (void)rt; }
+int  tripi_runtime_set_active_threads(void *rt, int n) { (void)rt; return n; }
+void tripi_runtime_restore_caller_affinity(void *rt) { (void)rt; }
 bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
 int  tripi_eng_load_dense_gqa(void *e) { (void)e; g_stub_dense_load_calls++; return -1; }
 int  tripi_eng_load_moe_family(void *e) { (void)e; g_stub_moe_load_calls++; return -1; }
@@ -141,8 +148,9 @@ EOF
     while IFS= read -r sym; do
         [ -z "$sym" ] && continue
         case "$sym" in
-            tripi_v2_abi_version|tripi_v2_init_pool|tripi_v2_set_active_threads|\
-            tripi_v2_restore_caller_affinity|tripi_pixel_is_model_path|\
+            tripi_v4_abi_version|tripi_runtime_config_default|tripi_runtime_create|\
+            tripi_runtime_destroy|tripi_runtime_set_active_threads|\
+            tripi_runtime_restore_caller_affinity|tripi_pixel_is_model_path|\
             tripi_eng_load_dense_gqa|tripi_eng_load_moe_family|\
             tripi_eng_load_qwen4|tripi_eng_load_gptoss|\
             tripi_gemma4_open|tripi_flung_open_gguf|\

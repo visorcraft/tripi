@@ -23,7 +23,8 @@
 #include <unistd.h>
 
 #include "tripi_hash.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_vision.h"
 #include "tripi_vpu.h"
@@ -2566,7 +2567,7 @@ int tripi_mm_apply_prism_inverse_hadamard(const TriPiGguf *gguf, float *embs, in
         if (!found) return -EINVAL;
     }
 
-    tripi_v2_fwht_rows_f32(embs, n_rows, H, had_bs, 0);
+    tripi_v4_fwht_rows_f32(NULL, embs, n_rows, H, had_bs, 0);
 
     if (signs) {
         for (int r = 0; r < n_rows; r++) {
@@ -2670,7 +2671,7 @@ int tripi_mm_splice_prompt(
 
     float *embs = (float *)aligned64_alloc((size_t)n_ids * (size_t)H * sizeof(float));
     if (!embs) { free(ids); return -ENOMEM; }
-    tripi_v2_dequant_rows_f32(emb_t->ptr, emb_t->ggml_type, ids, n_ids, H, embs);
+    tripi_v4_dequant_rows_f32(NULL, emb_t->ptr, emb_t->ggml_type, ids, n_ids, H, embs);
 
     /* Gemma-4 scales token_embd rows by sqrt(H) before splicing pre-scaled vision embeddings */
     if (arch && strcasestr(arch, "gemma4")) {

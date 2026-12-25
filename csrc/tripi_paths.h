@@ -117,16 +117,16 @@ static inline const char *tripi_resolve_lib_dir(const char *override_dir, char *
     if (tripi_exe_dir(exe, sizeof(exe)) == 0) {
         if (tripi_dir_has_file(exe, "libtripi_cix.so.1") ||
             tripi_dir_has_file(exe, "libtripi_cix.so") ||
-            tripi_dir_has_file(exe, "libtripi_v2.so.1") ||
-            tripi_dir_has_file(exe, "libtripi_v2.so")) {
+            tripi_dir_has_file(exe, "libtripi_v4.so.1") ||
+            tripi_dir_has_file(exe, "libtripi_v4.so")) {
             return (tripi_copy_str(buf, cap, exe) == 0) ? buf : NULL;
         }
         char cand[1280];
         if (tripi_join_path(cand, sizeof(cand), exe, "../lib") == 0 &&
             (tripi_dir_has_file(cand, "libtripi_cix.so.1") ||
              tripi_dir_has_file(cand, "libtripi_cix.so") ||
-             tripi_dir_has_file(cand, "libtripi_v2.so.1") ||
-             tripi_dir_has_file(cand, "libtripi_v2.so"))) {
+             tripi_dir_has_file(cand, "libtripi_v4.so.1") ||
+             tripi_dir_has_file(cand, "libtripi_v4.so"))) {
             return (tripi_copy_str(buf, cap, cand) == 0) ? buf : NULL;
         }
         if (tripi_join_path(cand, sizeof(cand), exe, "../build") == 0 &&
@@ -137,7 +137,7 @@ static inline const char *tripi_resolve_lib_dir(const char *override_dir, char *
     }
     if (tripi_dir_has_file(TRIPI_INSTALL_LIBDIR, "libtripi_cix.so.1") ||
         tripi_dir_has_file(TRIPI_INSTALL_LIBDIR, "libtripi_cix.so") ||
-        tripi_dir_has_file(TRIPI_INSTALL_LIBDIR, "libtripi_v2.so.1")) {
+        tripi_dir_has_file(TRIPI_INSTALL_LIBDIR, "libtripi_v4.so.1")) {
         return (tripi_copy_str(buf, cap, TRIPI_INSTALL_LIBDIR) == 0) ? buf : NULL;
     }
     return NULL;

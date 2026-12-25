@@ -52,8 +52,11 @@ comm -23 \
     echo '#include <stdint.h>'
     echo '#include <stdio.h>'
     echo '#include <stdlib.h>'
-    echo 'uint32_t tripi_v2_abi_version(void) { return 0x00040000u; }'
-    echo 'int  tripi_v2_check_abi(uint32_t *g, uint32_t *e) { if (g) *g = 0x00040000u; if (e) *e = 0x00040000u; return 0; }'
+    echo 'uint32_t tripi_v4_abi_version(void) { return 0x00040000u; }'
+    echo 'void tripi_runtime_config_default(void *c) { (void)c; }'
+    echo 'int  tripi_runtime_create(const void *c, void **o) { (void)c; if (o) *o = (void *)(uintptr_t)1u; return 0; }'
+    echo 'void tripi_runtime_destroy(void *r) { (void)r; }'
+    echo 'void tripi_runtime_restore_caller_affinity(void *r) { (void)r; }'
     echo 'bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }'
     echo 'bool tripi_eng_arch_supports_tnpu_moe(const char *a) { (void)a; return false; }'
     echo 'bool tripi_eng_gguf_has_loopres_tensors(const void *g) { (void)g; return false; }'
@@ -69,7 +72,8 @@ comm -23 \
     while IFS= read -r sym; do
         [ -z "$sym" ] && continue
         case "$sym" in
-            tripi_v2_abi_version|tripi_v2_check_abi|tripi_pixel_is_model_path|\
+            tripi_v4_abi_version|tripi_runtime_config_default|tripi_runtime_create|\
+            tripi_runtime_destroy|tripi_runtime_restore_caller_affinity|tripi_pixel_is_model_path|\
             tripi_eng_arch_supports_tnpu_moe|tripi_eng_gguf_has_loopres_tensors|tripi_eng_gpu_head_wants_q4|\
             tripi_eng_discover_dense27b_cache|tripi_eng_free_gpu_shared|\
             tripi_solospec_detach|tripi_solospec_close|tripi_drafter_close|\

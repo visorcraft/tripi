@@ -4,7 +4,7 @@
  *                         primal vision embedding splicing, and qwen3vl_merger shapes.
  *
  * Links directly against csrc/tripi_mm.c + csrc/tripi_gguf.c with a portable scalar
- * tripi_v2_fwht_rows_f32() implementation so the real production code paths are
+ * tripi_v4_fwht_rows_f32() implementation so the real production code paths are
  * exercised under ASan + UBSan on x86_64 hosts.
  */
 #include <assert.h>
@@ -18,10 +18,12 @@
 
 #include "tripi_gguf.h"
 #include "tripi_mm.h"
+#include "tripi_v4_families.h"
 
-/* Exact scalar equivalent of tripi_quant.inc::tripi_fwht_f32_inplace() +
- * tripi_v2.c::tripi_v2_fwht_rows_f32() (radix-4 stages 1-2 + radix-2 stages h=4..bs/2). */
-void tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, const float *signs_opt) {
+/* Exact scalar equivalent of tripi_v4_pack.c::tripi_v4_fwht_rows_f32()
+ * (radix-4 stages 1-2 + radix-2 stages h=4..bs/2). */
+void tripi_v4_fwht_rows_f32(TriPiRuntime *rt, float *x, int n_rows, int K, int block_size, const float *signs_opt) {
+    (void)rt;
     assert(block_size > 1 && (block_size & (block_size - 1)) == 0);
     assert((K % block_size) == 0);
     const float inv_s = 1.0f / sqrtf((float)block_size);
@@ -54,7 +56,8 @@ void tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, const f
     }
 }
 
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
+    (void)rt;
     (void)type;
     const float *fsrc = (const float *)src;
     for (int r = 0; r < n_rows; r++) {
@@ -188,7 +191,7 @@ static void test_bonsai2_hadamard_and_splice(int H, int block_size, const char *
 
     /* Forward PrismML rotation stored in token_embd.weight: y = FWHT(x * signs) */
     memcpy(stored_emb, primal_text, (size_t)n_tokens * (size_t)H * sizeof(float));
-    tripi_v2_fwht_rows_f32(stored_emb, n_tokens, H, block_size, signs_f32);
+    tripi_v4_fwht_rows_f32(NULL, stored_emb, n_tokens, H, block_size, signs_f32);
 
     /* Build real GGUF with PrismML Hadamard metadata and invoke production helper */
     char path[128];

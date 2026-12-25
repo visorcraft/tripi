@@ -28,7 +28,7 @@
 #include "tripi_recall_arbiter.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -60,9 +60,9 @@ int32_t tripi_tok_encode(const TriPiTokenizer *tok, const char *text, size_t tex
     if (out_ids) *out_ids = NULL;
     return 0;
 }
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids,
                                int n_rows, int K, float *out_f32) {
-    (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
+    (void)rt; (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
 }
 
 static int g_pass = 0;

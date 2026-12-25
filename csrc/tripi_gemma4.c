@@ -12,7 +12,8 @@
 #include "tripi_json.h"
 #include "tripi_mkkv.h"
 #include "tripi_paths.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -437,7 +438,7 @@ static int extract_gguf_q8_slice(const TriPiGgufTensor *t, int r0, int n_rows, i
     if (!t || !t->ptr || r0 < 0 || n_rows <= 0 || K <= 0) return -1;
     if (t->ndims < 2 || t->dims[0] != (uint64_t)K ||
         (uint64_t)r0 + (uint64_t)n_rows > t->dims[1]) return -1;
-    if (!tripi_v2_row_type_supported(t->ggml_type, K)) return -1;
+    if (!tripi_v4_row_type_supported(t->ggml_type, K)) return -1;
     uint32_t bs = 0, tb = 0;
     if (tripi_ggml_type_info(t->ggml_type, NULL, &bs, &tb) != 0 || bs == 0 || (uint32_t)K % bs != 0) return -1;
     uint64_t need_bytes = ((uint64_t)r0 + (uint64_t)n_rows) * ((uint64_t)K / (uint64_t)bs) * (uint64_t)tb;
@@ -445,7 +446,7 @@ static int extract_gguf_q8_slice(const TriPiGgufTensor *t, int r0, int n_rows, i
     int32_t *rids = (int32_t *)malloc((size_t)n_rows * sizeof(int32_t));
     if (!rids) return -1;
     for (int i = 0; i < n_rows; i++) rids[i] = r0 + i;
-    int rc = tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, rids, n_rows, K, out_wq, out_ws);
+    int rc = tripi_v4_dequant_rows_to_q8(NULL, t->ptr, t->ggml_type, rids, n_rows, K, out_wq, out_ws);
     free(rids);
     return rc;
 }
@@ -1041,7 +1042,7 @@ static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, cons
         stage_q8_rows_fallback(va_x, r->emb_ptr, ids_padded, m_geom, H, H, emb_sc);
         if (r->fn_clean) r->fn_clean(va_x, (size_t)m_geom * (size_t)H * sizeof(float));
     } else {
-        tripi_v2_dequant_rows_f32(r->emb_ptr, r->emb_type, ids_padded, m_geom, H, va_x);
+        tripi_v4_dequant_rows_f32(NULL, r->emb_ptr, r->emb_type, ids_padded, m_geom, H, va_x);
         const size_t n_el = (size_t)m_geom * (size_t)H;
         for (size_t i = 0; i < n_el; i++) va_x[i] *= emb_sc;
         if (r->fn_clean) r->fn_clean(va_x, n_el * sizeof(float));
@@ -1056,7 +1057,7 @@ static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, cons
             stage_q8_rows_fallback(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, want_cols, ple_sc);
             if (r->fn_clean) r->fn_clean(va_pt, (size_t)m_geom * (size_t)want_cols * sizeof(float));
         } else if (r->ple_tok_cols == want_cols) {
-            tripi_v2_dequant_rows_f32(r->ple_tok_ptr, r->ple_tok_type, ids_padded, m_geom, want_cols, va_pt);
+            tripi_v4_dequant_rows_f32(NULL, r->ple_tok_ptr, r->ple_tok_type, ids_padded, m_geom, want_cols, va_pt);
             const size_t n_el = (size_t)m_geom * (size_t)want_cols;
             for (size_t i = 0; i < n_el; i++) va_pt[i] *= ple_sc;
             if (r->fn_clean) r->fn_clean(va_pt, n_el * sizeof(float));
@@ -1064,7 +1065,7 @@ static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, cons
             float *tmp = (float *)malloc((size_t)r->ple_tok_cols * sizeof(float));
             if (!tmp) return -1;
             for (int m = 0; m < m_geom; m++) {
-                tripi_v2_dequant_rows_f32(r->ple_tok_ptr, r->ple_tok_type, &ids_padded[m], 1, r->ple_tok_cols, tmp);
+                tripi_v4_dequant_rows_f32(NULL, r->ple_tok_ptr, r->ple_tok_type, &ids_padded[m], 1, r->ple_tok_cols, tmp);
                 float *dst = va_pt + (size_t)m * (size_t)want_cols;
                 for (int c = 0; c < want_cols; c++) dst[c] = tmp[c] * ple_sc;
             }
@@ -1161,7 +1162,7 @@ static int g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, 
     for (int v0 = 0; v0 < V; v0 += tile) {
         int n = (v0 + tile <= V) ? tile : (V - v0);
         for (int i = 0; i < n; i++) rids[i] = v0 + i;
-        tripi_v2_dequant_rows_f32(r->emb_ptr, r->emb_type, rids, n, H, wbuf);
+        tripi_v4_dequant_rows_f32(NULL, r->emb_ptr, r->emb_type, rids, n, H, wbuf);
         for (int i = 0; i < n; i++) {
             const float *wr = wbuf + (size_t)i * (size_t)H;
             float acc = 0.0f;
@@ -1807,8 +1808,8 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
         emb->dims[0] != (uint64_t)r->H || emb->dims[1] != (uint64_t)r->info.vocab ||
         ple->dims[1] != (uint64_t)r->info.vocab ||
         ple->dims[0] < (uint64_t)(r->nl * r->PLE) || ple->dims[0] > (uint64_t)INT32_MAX ||
-        !tripi_v2_row_type_supported(emb->ggml_type, r->H) ||
-        !tripi_v2_row_type_supported(ple->ggml_type, (int)ple->dims[0])) {
+        !tripi_v4_row_type_supported(emb->ggml_type, r->H) ||
+        !tripi_v4_row_type_supported(ple->ggml_type, (int)ple->dims[0])) {
         set_err(err_buf, err_cap, "Gemma-4 requires valid supported-quant token_embd, per_layer_token_embd, and output_norm matching bundle H=%d vocab=%d", r->H, r->info.vocab);
         tripi_gemma4_close(r);
         return NULL;

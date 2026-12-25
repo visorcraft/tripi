@@ -21,7 +21,8 @@
 #include "tripi_pack_cache.h"
 #include "tripi_pixel.h"
 #include "tripi_spec_econ.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -152,11 +153,11 @@ struct TriPiEngine {
     int                dma_lat_fd;
 
     /* Persistent per-family model specs and scratch buffers */
-    TriPiDenseSpec     dense_spec;
-    TriPiMoeSpec       moe_spec;
-    TriPiQ4Spec        q4_spec;
-    TriPiGptOssSpec    go_spec;
-    TriPiEagle3Spec    e3_spec;
+    TriPiV4DenseSpec   dense_spec;
+    TriPiV4MoeSpec     moe_spec;
+    TriPiV4Q4Spec      q4_spec;
+    TriPiV4GptOssSpec  go_spec;
+    TriPiV4Eagle3Spec  e3_spec;
 
     float             *out_norm_ref; /* borrowed from keep */
     float              eps;
@@ -210,7 +211,7 @@ struct TriPiEngine {
     float             *spec_h2;      /* [HC * H] */
     float             *spec_h3;      /* [H] */
     float             *spec_hall;    /* [17 * H] */
-    TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v2_moe_free) */
+    TriPiLoraAdapter  *lora;         /* optional runtime PEFT LoRA adapter (must outlive tripi_v4_moe_destroy) */
     float              lora_scale_mult; /* active runtime LoRA scale multiplier (default 1.0f) */
     TriPiSpecGateStats spec_gate;    /* speculation auto-gate aggregate (W1); never reset per request */
     TriPiSpecEconPrior spec_prior;   /* per-engine persisted adaptive-k steady cost & weak acceptance prior */
@@ -223,18 +224,19 @@ struct TriPiEngine {
     void                      *ops_ctx;
     TriPiResolvedConfig        resolved_cfg;
 
-    /* R1: per-instance v2 & CIX drafter backend contexts */
-    TriPiV2DenseCtx           *v2_dense_ctx;
-    TriPiV2MoeCtx             *v2_moe_ctx;
-    TriPiV2Q4Ctx              *v2_q4_ctx;
-    TriPiV2GptOssCtx          *v2_gptoss_ctx;
+    /* Phase 3C: explicit handle-based libtripi_v4 runtime & family handles + CIX drafter contexts */
+    TriPiRuntime              *v4_rt;
+    TriPiV4Dense              *v4_dense;
+    TriPiV4Moe                *v4_moe;
+    TriPiV4Q4                 *v4_q4;
+    TriPiV4GptOss             *v4_gptoss;
+    TriPiV4Eagle3             *v4_eagle3;
     void                      *cix_dflash2_ctx;
     void                     *(*cix_df_bind)(void *);
     void                      (*cix_df_destroy)(void *);
     void                      *cix_zaya_ctx;
     void                     *(*cix_zd_bind)(void *);
     void                      (*cix_zd_destroy)(void *);
-    bool                       owns_v2_pool_ref;
 
     /* W2: per-phase runtime placement policy (strictly separate from resource ownership) */
     int                        w2_pf_threads;     /* 0 = default (spawned) */
@@ -250,10 +252,6 @@ struct TriPiEngine {
     uint32_t                   mandatory_dev_mask;
     bool                       unreserved_cpu_only;
     bool                       gpu_head_faulted;
-    TriPiBoundCtx              ctx_v2_dense;
-    TriPiBoundCtx              ctx_v2_moe;
-    TriPiBoundCtx              ctx_v2_q4;
-    TriPiBoundCtx              ctx_v2_gptoss;
     TriPiBoundCtx              ctx_cix_df;
     TriPiBoundCtx              ctx_cix_zd;
 };
@@ -352,8 +350,7 @@ int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
                                 uint8_t *out_buf,
                                 size_t out_cap,
                                 size_t *out_len);
-/* tripi_v2_q4_mhsp_validate is declared in tripi_v2.h so libtripi_v2.so exports it
- * under -fvisibility=hidden. */
+/* tripi_v4_q4_mhsp_validate is declared in tripi_v4_families.h and exported by libtripi_v4.so. */
 int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,
                               const uint8_t *buf,
                               size_t len,

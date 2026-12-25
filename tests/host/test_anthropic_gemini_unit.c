@@ -44,14 +44,15 @@
 #include "tripi_server_http.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
+#include "tripi_v4_families.h"
 
-/* Portable host stubs for tripi_v2 NEON helpers referenced by tripi_mm.c / tripi_recall_plan.c */
-void tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, const float *signs_opt) {
-    (void)x; (void)n_rows; (void)K; (void)block_size; (void)signs_opt;
+/* Portable host stubs for tripi_v4 helpers referenced by tripi_mm.c / tripi_recall_plan.c */
+void tripi_v4_fwht_rows_f32(TriPiRuntime *rt, float *x, int n_rows, int K, int block_size, const float *signs_opt) {
+    (void)rt; (void)x; (void)n_rows; (void)K; (void)block_size; (void)signs_opt;
 }
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids,
                                int n_rows, int K, float *out_f32) {
-    (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K;
+    (void)rt; (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K;
     if (out_f32 && n_rows > 0 && K > 0) {
         memset(out_f32, 0, (size_t)n_rows * (size_t)K * sizeof(float));
     }

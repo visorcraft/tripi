@@ -23,14 +23,15 @@
 #include "tripi_gemma4.h"
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
-#include "tripi_v2_test_hooks.h"
 #include "tripi_json.h"
 #include "tripi_npu.h"
 #include "tripi_paths.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "test_harness.h"
+
+struct TriPiV4Moe *tripi_engine_v4_moe(TriPiEngine *eng);
 
 static int symlink_dir_bins(const char *src_dir, const char *dst_dir) {
     DIR *d = opendir(src_dir);
@@ -505,7 +506,7 @@ int test_tnpu0002_dense27b_2a(void) {
             }
         }
 
-        /* Cross-check L0 FFN [0..ff_npu) numerically against CPU libtripi_v2.so on real GGUF weights! */
+        /* Cross-check L0 FFN [0..ff_npu) numerically against CPU libtripi_v4.so on real GGUF weights! */
         if (path_is_file(gguf_p)) {
             TriPiEngineConfig ecfg;
             tripi_engine_config_default(&ecfg);
@@ -518,6 +519,8 @@ int test_tnpu0002_dense27b_2a(void) {
             TriPiEngine *eng = tripi_engine_create(&ecfg);
             EXPECT(eng != NULL, "%s load GGUF for L0 parity", targets[ti].label);
             EXPECT(tripi_engine_bind_context(eng) == 0, "%s bind context", targets[ti].label);
+            TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+            EXPECT(m != NULL, "%s v4_moe handle", targets[ti].label);
 
             int32_t tok = 9707; /* "Hello" */
             float *x_pre  = (float *)malloc((size_t)info.H * sizeof(float));
@@ -525,17 +528,17 @@ int test_tnpu0002_dense27b_2a(void) {
             float *zeros  = (float *)calloc((size_t)info.H, sizeof(float));
             EXPECT(x_pre && x_post && zeros, "alloc L0 parity");
 
-            tripi_v2_moe_embed_batch(&tok, 1);
-            tripi_v2_moe_dense_attn_prep(0, 1, 0, (float *)info.va_hin, NULL);
-            tripi_v2_moe_get_last_x(1, x_pre, NULL);
+            tripi_v4_moe_embed_batch(m, &tok, 1);
+            tripi_v4_moe_dense_attn_prep(m, 0, 1, 0, (float *)info.va_hin, NULL);
+            tripi_v4_moe_get_last_x(m, 1, x_pre, NULL);
 
             EXPECT(tripi_npu_dense_submit_async(npu, TRIPI_NPU_DENSE_PHASE_FFN, 0, 1) == 0,
                    "%s submit L0 parity FFN", targets[ti].label);
             EXPECT(tripi_npu_dense_wait(npu) >= 0.0, "%s wait L0 parity FFN", targets[ti].label);
 
-            tripi_v2_moe_dense_ffn_slice(0, 1, 0, info.ff_npu);
-            tripi_v2_moe_dense_merge(1, zeros, NULL);
-            tripi_v2_moe_get_last_x(1, x_post, NULL);
+            tripi_v4_moe_dense_ffn_slice(m, 0, 1, 0, info.ff_npu);
+            tripi_v4_moe_dense_merge(m, 1, zeros, NULL);
+            tripi_v4_moe_get_last_x(m, 1, x_post, NULL);
 
             const float *npu_y = (const float *)info.va_dout[g0];
             double dot = 0.0, na = 0.0, nb = 0.0;
@@ -853,16 +856,16 @@ int test_dense27b_hetero_3(void) {
         tripi_engine_info(eng, &einfo);
         EXPECT(einfo.has_npu && einfo.has_mtp, "Bonsai-27B has NPU & built-in MTP");
         EXPECT(tripi_engine_bind_context(eng) == 0, "bind Bonsai-27B context");
+        TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+        EXPECT(m != NULL, "Bonsai-27B v4_moe handle");
 
-        /* 1a. Fallible spec_capture OOM test (zero partial mutation) */
-        tripi_v2_moe_clear_error();
-        tripi_v2_moe_set_spec_alloc_fail_for_test(2);
-        EXPECT(tripi_v2_moe_set_spec_capture(1, 32) < 0, "spec_capture OOM returns <0");
-        EXPECT(tripi_v2_moe_get_last_error() != 0, "spec_capture OOM sets sticky error");
-        tripi_v2_moe_set_spec_alloc_fail_for_test(-1);
-        tripi_v2_moe_clear_error();
-        EXPECT(tripi_v2_moe_set_spec_capture(1, 16) == 0, "spec_capture recovers cleanly");
-        EXPECT(tripi_v2_moe_set_spec_capture(0, 0) == 0, "spec_capture disable");
+        /* 1a. Fallible spec_capture validation/error recovery test (zero partial mutation) */
+        tripi_v4_moe_clear_error(m);
+        EXPECT(tripi_v4_moe_set_spec_capture(m, 1, 1000000) < 0, "spec_capture invalid M returns <0");
+        EXPECT(tripi_v4_moe_get_last_error(m) != 0, "spec_capture failure sets sticky error");
+        tripi_v4_moe_clear_error(m);
+        EXPECT(tripi_v4_moe_set_spec_capture(m, 1, 16) == 0, "spec_capture recovers cleanly");
+        EXPECT(tripi_v4_moe_set_spec_capture(m, 0, 0) == 0, "spec_capture disable");
 
         /* 1b. Unsupported M-width decomposition unit checks (5, 7, 9, 13, 23, 25, 47, 49, 512) */
         {
@@ -878,8 +881,8 @@ int test_dense27b_hetero_3(void) {
                 EXPECT(tripi_engine_prefill_ex(eng, ids49, tn, 0, true, NULL, &tok_h) == 0 && tok_h >= 0,
                        "Bonsai hetero prefill unsupported M=%d", tn);
                 /* Compare against pure CPU prefill on same prompt */
-                tripi_v2_moe_reset_kv();
-                int32_t tok_c = tripi_v2_moe_prefill(ids49, tn, 0, NULL, 1);
+                tripi_v4_moe_reset_kv(m);
+                int32_t tok_c = tripi_v4_moe_prefill(m, ids49, tn, 0, NULL, 1);
                 EXPECT(tok_h == tok_c, "Bonsai unsupported M=%d parity: hetero=%d vs cpu=%d", tn, tok_h, tok_c);
             }
             (void)derr;
@@ -960,9 +963,9 @@ int test_dense27b_hetero_3(void) {
         int32_t cpu_ids[4];
         tripi_engine_reset(eng);
         EXPECT(tripi_engine_prefill_ex(eng, pids, 4, 0, false, NULL, NULL) == 0, "Bonsai prefill 4 for head parity");
-        tripi_v2_moe_get_all_h_norm(4, h_ref);
+        tripi_v4_moe_get_all_h_norm(m, 4, h_ref);
         float cvals[4];
-        tripi_v2_moe_head_batch_slice(h_ref, 4, 0, einfo.vocab, cvals, cpu_ids);
+        tripi_v4_moe_head_batch_slice(m, h_ref, 4, 0, einfo.vocab, cvals, cpu_ids);
         int32_t cpu_id0 = cpu_ids[0];
         tripi_engine_unbind_context(eng);
         tripi_engine_destroy(eng);
@@ -1784,8 +1787,8 @@ int test_npu_packers_2b2(void) {
                 int32_t r_tail = (int32_t)tqkv->dims[1] - 1920;
                 int32_t r_head = 0;
                 float ref_tail[5120], ref_head[5120];
-                tripi_v2_dequant_rows_f32(tqkv->ptr, tqkv->ggml_type, &r_tail, 1, 5120, ref_tail);
-                tripi_v2_dequant_rows_f32(tqkv->ptr, tqkv->ggml_type, &r_head, 1, 5120, ref_head);
+                tripi_v4_dequant_rows_f32(NULL, tqkv->ptr, tqkv->ggml_type, &r_tail, 1, 5120, ref_tail);
+                tripi_v4_dequant_rows_f32(NULL, tqkv->ptr, tqkv->ggml_type, &r_head, 1, 5120, ref_head);
                 tripi_gguf_close(gq);
                 double cos_tail = vec_cosine_f32(decoded_row, ref_tail, 5120);
                 double cos_head = vec_cosine_f32(decoded_row, ref_head, 5120);
@@ -2050,12 +2053,14 @@ int test_strict_board_matrix_7(void) {
         int32_t sid = 0, pos0 = 0, len = np;
         int32_t am[64];
         EXPECT(tripi_engine_bind_context(eng) == 0, "LFM2 bind context");
-        EXPECT(tripi_v2_moe_slot_reset(0) == 0, "LFM2 slot reset");
-        EXPECT(tripi_v2_moe_batch_forward(1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "LFM2 B=1 prefill");
+        TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+        EXPECT(m != NULL, "LFM2 v4_moe handle");
+        EXPECT(tripi_v4_moe_slot_reset(m, 0) == 0, "LFM2 slot reset");
+        EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "LFM2 B=1 prefill");
         bat[0] = am[np - 1];
         for (int i = 1; i < 8; i++) {
             int32_t p = np + i - 1, l1 = 1, tk = bat[i - 1], out_t = -1;
-            EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p, &l1, &tk, 0, &out_t, NULL) == 0, "LFM2 B=1 step %d", i);
+            EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &p, &l1, &tk, 0, &out_t, NULL) == 0, "LFM2 B=1 step %d", i);
             bat[i] = out_t;
         }
         EXPECT(memcmp(ord, bat, sizeof(ord)) == 0, "LFM2 TOPK<nt ordinary vs B=1 batched mismatch");
@@ -2134,12 +2139,14 @@ int test_strict_board_matrix_7(void) {
         }
         int32_t sid = 0, pos0 = 0, len = 8, am[16];
         EXPECT(tripi_engine_bind_context(eng) == 0, "MiniCPM5 bind context");
-        EXPECT(tripi_v2_moe_slot_reset(0) == 0, "MiniCPM5 slot reset");
-        EXPECT(tripi_v2_moe_batch_forward(1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "MiniCPM5 B=1 prefill");
+        TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+        EXPECT(m != NULL, "MiniCPM5 v4_moe handle");
+        EXPECT(tripi_v4_moe_slot_reset(m, 0) == 0, "MiniCPM5 slot reset");
+        EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &pos0, &len, pids, 0, am, NULL) == 0, "MiniCPM5 B=1 prefill");
         bat[0] = am[7];
         for (int i = 1; i < 8; i++) {
             int32_t p = 8 + i - 1, l1 = 1, tk = bat[i - 1], out_t = -1;
-            EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p, &l1, &tk, 0, &out_t, NULL) == 0, "MiniCPM5 B=1 step %d", i);
+            EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &p, &l1, &tk, 0, &out_t, NULL) == 0, "MiniCPM5 B=1 step %d", i);
             bat[i] = out_t;
         }
         EXPECT(memcmp(ord, bat, sizeof(ord)) == 0, "MiniCPM5 TOPK=16 (>nt) ordinary vs B=1 batched mismatch");

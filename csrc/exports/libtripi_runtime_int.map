@@ -115,6 +115,13 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_stream_stats;
         tripi_engine_tokenizer;
         tripi_engine_unbind_context;
+        tripi_engine_v4_dense;
+        tripi_engine_v4_eagle3;
+        tripi_engine_v4_gptoss;
+        tripi_engine_v4_moe;
+        tripi_engine_v4_q4;
+        tripi_engine_v4_runtime;
+        tripi_dense27b_attach_v4;
         tripi_gen_params_default;
         tripi_proc_mem_mib;
 

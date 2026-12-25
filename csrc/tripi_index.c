@@ -23,7 +23,7 @@
 #include "tripi_json.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
 #include "tripi_version.h"
 
 static double mono_sec(void) {
@@ -54,9 +54,10 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     {
-        uint32_t abi_got = 0, abi_exp = 0;
-        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
-            fprintf(stderr, "tripi-index: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+        uint32_t abi_got = tripi_v4_abi_version();
+        if (abi_got != TRIPI_V4_ABI_VERSION) {
+            fprintf(stderr, "tripi-index: libtripi_v4 ABI mismatch: runtime=0x%08x expected=0x%08x\n",
+                    abi_got, (uint32_t)TRIPI_V4_ABI_VERSION);
             return 1;
         }
     }

@@ -312,11 +312,11 @@ with open(out_c, "w", encoding="utf-8") as out:
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "tripi_v2.h"
+#include "tripi_v4.h"
 #include "test_harness.h"
 
-uint32_t tripi_v2_abi_version(void) {
-    return TRIPI_V2_ABI_VERSION;
+uint32_t tripi_v4_abi_version(void) {
+    return TRIPI_V4_ABI_VERSION;
 }
 
 static void noop_sig(int sig) { (void)sig; }

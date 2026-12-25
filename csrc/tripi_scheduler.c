@@ -30,7 +30,8 @@
 #include "tripi_stop_match.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 
 /* Weak linkage for the T2B-1 engine-side hybrid-state wrappers so partial-linkage
  * host unit harnesses (test-sched-unit, test-sched-fairness-unit, ...) keep linking
@@ -1420,8 +1421,8 @@ static TriPiHeadRoute sched_decide_head(const TriPiScheduler *s,
 }
 
 static int backend_slot_reset(TriPiScheduler *s, int slot_id) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_reset(slot_id);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_reset(slot_id);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_slot_reset(tripi_engine_v4_q4(s->eng), slot_id);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_slot_reset(tripi_engine_v4_moe(s->eng), slot_id);
     if (s->info.family == TRIPI_FAMILY_GEMMA4) {
         sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
         TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(s->eng);
@@ -1431,8 +1432,8 @@ static int backend_slot_reset(TriPiScheduler *s, int slot_id) {
 }
 
 static int backend_slot_copy(TriPiScheduler *s, int dst_slot, int src_slot) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_copy(dst_slot, src_slot);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_copy(dst_slot, src_slot);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_slot_copy(tripi_engine_v4_q4(s->eng), dst_slot, src_slot);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_slot_copy(tripi_engine_v4_moe(s->eng), dst_slot, src_slot);
     if (s->info.family == TRIPI_FAMILY_GEMMA4) {
         sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
         TriPiGemma4Runner *g4 = tripi_engine_gemma4_runner(s->eng);
@@ -1442,20 +1443,20 @@ static int backend_slot_copy(TriPiScheduler *s, int dst_slot, int src_slot) {
 }
 
 static size_t backend_slot_serialized_size(TriPiScheduler *s, int slot_id) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_serialized_size(slot_id);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_serialized_size(slot_id);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_slot_serialized_size(tripi_engine_v4_q4(s->eng), slot_id);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_slot_serialized_size(tripi_engine_v4_moe(s->eng), slot_id);
     return 0;
 }
 
 static int backend_slot_serialize(TriPiScheduler *s, int slot_id, void *buf, size_t cap, size_t *out_bytes) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_serialize(slot_id, buf, cap, out_bytes);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_serialize(slot_id, buf, cap, out_bytes);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_slot_serialize(tripi_engine_v4_q4(s->eng), slot_id, buf, cap, out_bytes);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_slot_serialize(tripi_engine_v4_moe(s->eng), slot_id, buf, cap, out_bytes);
     return -1;
 }
 
 static int backend_slot_deserialize(TriPiScheduler *s, int slot_id, const void *buf, size_t len, int *out_n_pos) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_slot_deserialize(slot_id, buf, len, out_n_pos);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_slot_deserialize(slot_id, buf, len, out_n_pos);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_slot_deserialize(tripi_engine_v4_q4(s->eng), slot_id, buf, len, out_n_pos);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_slot_deserialize(tripi_engine_v4_moe(s->eng), slot_id, buf, len, out_n_pos);
     return -1;
 }
 
@@ -3761,15 +3762,15 @@ static int batch_forward_dispatch(
 }
 
 static int batch_snapshot_dispatch(TriPiScheduler *s, int B, const int32_t *sids) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_batch_snapshot(B, sids);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_batch_snapshot(B, sids);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_batch_snapshot(tripi_engine_v4_q4(s->eng), B, sids);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_batch_snapshot(tripi_engine_v4_moe(s->eng), B, sids);
     return -1;
 }
 
 static int batch_commit_dispatch(TriPiScheduler *s, int B, const int32_t *sids,
                                  const int32_t *pos0s, const int32_t *n_accs, const int32_t *m_vers) {
-    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v2_q4_batch_commit(B, sids, pos0s, n_accs, m_vers);
-    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v2_moe_batch_commit(B, sids, pos0s, n_accs, m_vers);
+    if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_batch_commit(tripi_engine_v4_q4(s->eng), B, sids, pos0s, n_accs, m_vers);
+    if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_batch_commit(tripi_engine_v4_moe(s->eng), B, sids, pos0s, n_accs, m_vers);
     return -1;
 }
 
@@ -3995,7 +3996,7 @@ static void sched_admit_batch_ex_locked(TriPiScheduler *s,
     (void)sched_compute_effective_B_locked(s);
 }
 
-static inline void sched_admit_batch_locked(TriPiScheduler *s) {
+static inline __attribute__((unused)) void sched_admit_batch_locked(TriPiScheduler *s) {
     sched_admit_batch_ex_locked(s, NULL, 0, NULL, NULL);
 }
 
@@ -4935,7 +4936,7 @@ static void sched_admit_pixellm_ex_locked(TriPiScheduler *s,
     if (s->n_active > s->stats.max_observed_batch) s->stats.max_observed_batch = s->n_active;
 }
 
-static inline void sched_admit_pixellm_locked(TriPiScheduler *s) {
+static inline __attribute__((unused)) void sched_admit_pixellm_locked(TriPiScheduler *s) {
     sched_admit_pixellm_ex_locked(s, NULL, 0, NULL);
 }
 
@@ -5208,14 +5209,14 @@ static void *sched_expiry_timer_main(void *arg) {
 /* Phase 3A-3: Default to unpinned (-1, OS scheduler across available cores) so
  * concurrent models do not pile onto cpu0. Explicit opt-in via TRIPI_SCHED_PIN_CPU:
  *   - unset / empty / "-1" / "off" / "none": unpinned (default)
- *   - "v2" / "auto" / "caller": legacy tripi_v2_pin_caller()
+ *   - "v4" / "v2" / "auto" / "caller": tripi_runtime_pin_caller(rt)
  *   - non-negative integer N: pin scheduler thread to explicit CPU N */
-static void sched_apply_optional_thread_pin(void) {
+static void sched_apply_optional_thread_pin(TriPiScheduler *s) {
     const char *e = getenv("TRIPI_SCHED_PIN_CPU");
     if (!e || !e[0]) return;
     if (strcmp(e, "-1") == 0 || strcmp(e, "off") == 0 || strcmp(e, "none") == 0) return;
-    if (strcmp(e, "v2") == 0 || strcmp(e, "auto") == 0 || strcmp(e, "caller") == 0) {
-        tripi_v2_pin_caller();
+    if (strcmp(e, "v4") == 0 || strcmp(e, "v2") == 0 || strcmp(e, "auto") == 0 || strcmp(e, "caller") == 0) {
+        tripi_runtime_pin_caller((s && s->eng) ? tripi_engine_v4_runtime(s->eng) : NULL);
         return;
     }
     char *ep = NULL;
@@ -5236,7 +5237,7 @@ static void *scheduler_main(void *arg) {
         (void)tripi_engine_bind_context(s->eng);
     }
     /* Leave scheduler thread unpinned by default so concurrent models spread across cores. */
-    sched_apply_optional_thread_pin();
+    sched_apply_optional_thread_pin(s);
 
     TriPiSchedReq *expired[TRIPI_SCHED_MAX_QUEUED_CAP];
     for (;;) {
@@ -5522,7 +5523,7 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
 
     /* Restore creator thread's original affinity BEFORE spawning timer & scheduler threads
      * so neither child thread inherits a 1-core cpu0 pin left by engine init! */
-    tripi_v2_restore_caller_affinity();
+    tripi_runtime_restore_caller_affinity(s->eng ? tripi_engine_v4_runtime(s->eng) : NULL);
 
     if (pthread_create(&s->timer_thread, NULL, sched_expiry_timer_main, s) != 0) {
         if (s->prefix_idx && tripi_prefix_index_close) {
@@ -5564,7 +5565,7 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
     }
     s->thread_started = true;
     /* Restore creator thread's original affinity so accept/recall/HTTP workers never inherit 1-core A720 pin */
-    tripi_v2_restore_caller_affinity();
+    tripi_runtime_restore_caller_affinity(s->eng ? tripi_engine_v4_runtime(s->eng) : NULL);
     return s;
 }
 
@@ -5631,9 +5632,6 @@ void tripi_scheduler_destroy(TriPiScheduler *s) {
     }
     if (s->eng) {
         tripi_engine_free_family_slots(s->eng);
-    } else {
-        if (s->info.family == TRIPI_FAMILY_MOE)   tripi_v2_moe_slot_free_all();
-        if (s->info.family == TRIPI_FAMILY_QWEN4) tripi_v2_q4_slot_free_all();
     }
     if (s->timer_cv_init) {
         pthread_cond_destroy(&s->timer_cv);

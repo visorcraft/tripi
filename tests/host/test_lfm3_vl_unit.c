@@ -18,12 +18,14 @@
 #include "tripi_gguf.h"
 #include "tripi_mm.h"
 #include "tripi_vision.h"
+#include "tripi_v4_families.h"
 
-/* Portable stubs for tripi_v2 helpers referenced by tripi_mm.c */
-void tripi_v2_fwht_rows_f32(float *x, int n_rows, int K, int block_size, const float *signs_opt) {
-    (void)x; (void)n_rows; (void)K; (void)block_size; (void)signs_opt;
+/* Portable stubs for tripi_v4 helpers referenced by tripi_mm.c */
+void tripi_v4_fwht_rows_f32(TriPiRuntime *rt, float *x, int n_rows, int K, int block_size, const float *signs_opt) {
+    (void)rt; (void)x; (void)n_rows; (void)K; (void)block_size; (void)signs_opt;
 }
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids, int n_rows, int K, float *out_f32) {
+    (void)rt;
     (void)type;
     const float *fsrc = (const float *)src;
     for (int r = 0; r < n_rows; r++) {

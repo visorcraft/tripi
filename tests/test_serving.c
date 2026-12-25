@@ -27,8 +27,10 @@
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "test_harness.h"
+
+struct TriPiV4Moe *tripi_engine_v4_moe(TriPiEngine *eng);
 
 /* ============================================================================
  * 8. Live Pure-C HTTP/1.1 + SSE + Auth + Recall Server Test (Pure POSIX Sockets!)
@@ -1245,9 +1247,11 @@ int test_phase5_serving_sched_b1(void) {
         int pos = np + part_n - 1;
         int32_t cur = part_ids[part_n - 1];
         EXPECT(tripi_engine_bind_context(eng) == 0, "p5 bind context");
+        TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+        EXPECT(m != NULL, "p5 v4_moe handle");
         while (cur_n < 12) {
             int32_t sid = 0, p0 = pos, ln = 1;
-            EXPECT(tripi_v2_moe_batch_forward(1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "p5 cont step");
+            EXPECT(tripi_v4_moe_batch_forward(m, 1, &sid, &p0, &ln, &cur, 0, NULL, hrow) == 0, "p5 cont step");
             EXPECT(tripi_engine_logits(eng, hrow, lbuf) == 0, "p5 cont logits");
             int32_t nt = tripi_engine_sample(lbuf, einfo.vocab, &gp_s, &rng, merged, cur_n);
             merged[cur_n++] = nt;
@@ -1257,7 +1261,7 @@ int test_phase5_serving_sched_b1(void) {
         EXPECT(memcmp(merged, full_ids, 12u * sizeof(int32_t)) == 0,
                "p5 seeded stochastic migration RNG parity mismatch");
         free(hrow); free(lbuf); free(part_ids); free(full_ids);
-        tripi_v2_moe_slot_free_all();
+        tripi_v4_moe_slot_free_all(m);
         tripi_engine_unbind_context(eng);
     }
 

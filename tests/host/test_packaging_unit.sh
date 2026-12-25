@@ -77,8 +77,8 @@ RT_SRCS=(
     "$ROOT/csrc/tripi_hash.c"
 )
 
-V2_ABI_VER="$(sed -n 's/^#define[[:space:]]\+TRIPI_V2_ABI_VERSION[[:space:]]\+\(0x[0-9a-fA-F]\+u\?\)/\1/p' "$ROOT/csrc/tripi_v2.h" | head -n 1)"
-V2_ABI_VER="${V2_ABI_VER:-0x00040000u}"
+V4_ABI_VER="$(sed -n 's/^#define[[:space:]]\+TRIPI_V4_ABI_VERSION[[:space:]]\+\(0x[0-9a-fA-F]\+u\?\)/\1/p' "$ROOT/csrc/tripi_v4.h" | head -n 1)"
+V4_ABI_VER="${V4_ABI_VER:-0x00040000u}"
 
 mkdir -p "$WORK/obj" "$WORK/libs" "$WORK/shaders"
 RT_OBJS=()
@@ -97,7 +97,7 @@ comm -23 \
 cat > "$WORK/stubs_typed.c" <<EOF
 #include <stdbool.h>
 #include <stdint.h>
-uint32_t tripi_v2_abi_version(void) { return ${V2_ABI_VER}; }
+uint32_t tripi_v4_abi_version(void) { return ${V4_ABI_VER}; }
 bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
 EOF
 "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
@@ -108,7 +108,7 @@ RT_OBJS+=("$WORK/obj/stubs_typed.o")
     while IFS= read -r sym; do
         [[ -z "$sym" ]] && continue
         case "$sym" in
-            tripi_v2_abi_version|tripi_pixel_is_model_path) continue ;;
+            tripi_v4_abi_version|tripi_pixel_is_model_path) continue ;;
         esac
         echo "int ${sym}(void) { return -1; }"
     done < "$WORK/undef.txt"

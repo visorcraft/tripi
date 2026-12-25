@@ -18,7 +18,7 @@
 #include "tripi_pld.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -38,9 +38,10 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
 int tripi_pld_add_corpus_block(TriPiPld *pld, const int32_t *tokens, int n_tokens) {
     (void)pld; (void)tokens; (void)n_tokens; return 0;
 }
-/* Real portable row dequantizer stub for tripi_recall_plan.c -> tripi_v2_dequant_rows_f32 */
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+/* Real portable row dequantizer stub for tripi_recall_plan.c -> tripi_v4_dequant_rows_f32 */
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids,
                                int n_rows, int K, float *out_f32) {
+    (void)rt;
     size_t rb = 0u;
     if (!src || !row_ids || !out_f32 || n_rows <= 0 || K <= 0 ||
         !tripi_embed_static_dtype_supported(type, K, &rb)) {

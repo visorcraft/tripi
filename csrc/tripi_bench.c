@@ -42,7 +42,7 @@
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
 #include "tripi_version.h"
 
 #ifndef TRIPI_GIT_REV
@@ -928,7 +928,7 @@ static int run_pixellm_batch_once(TriPiEngine *eng, const int32_t *pids, int eff
  *
  * Lifecycle: one scheduler per target, created before the cold run and destroyed after the warm
  * runs. It is deliberately NOT created/destroyed per run: tripi_scheduler_destroy() frees every
- * v2 slot (tripi_v2_moe_slot_free_all), so a per-run lifecycle would re-allocate and zero B KV
+ * v4 slot (tripi_v4_moe_slot_free_all), so a per-run lifecycle would re-allocate and zero B KV
  * caches inside each "warm" prefill window, a cost the single-request path never pays because its
  * slot memory persists across runs.
  *
@@ -3051,9 +3051,10 @@ static void print_bench_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     {
-        uint32_t abi_got = 0, abi_exp = 0;
-        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
-            fprintf(stderr, "tripi-bench: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+        uint32_t abi_got = tripi_v4_abi_version();
+        if (abi_got != TRIPI_V4_ABI_VERSION) {
+            fprintf(stderr, "tripi-bench: libtripi_v4 ABI mismatch: runtime=0x%08x expected=0x%08x\n",
+                    abi_got, (uint32_t)TRIPI_V4_ABI_VERSION);
             return 1;
         }
     }

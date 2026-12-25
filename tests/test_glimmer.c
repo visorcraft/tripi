@@ -8,7 +8,7 @@
 #define _GNU_SOURCE
 
 #include "test_harness.h"
-#include "../csrc/tripi_v2.h"
+#include "../csrc/tripi_v4_families.h"
 #include "../csrc/tripi_vision.h"
 #include "../csrc/tripi_mm.h"
 #include "../csrc/tripi_paths.h"
@@ -158,7 +158,7 @@ int test_glimmer_math_parity(void) {
     float *out_norm = gl_make_norm(&rng, H);
     EXPECT(emb_q && out_q && out_norm, "alloc global weights");
 
-    TriPiMoeLayer layers[4];
+    TriPiV4MoeLayer layers[4];
     memset(layers, 0, sizeof(layers));
     float *wq_f[4], *wk_f[4], *wv_f[4], *wo_f[4], *wg_f[4], *wfg_f[4], *wfu_f[4], *wfd_f[4];
     uint8_t *wq_q[4], *wk_q[4], *wv_q[4], *wo_q[4], *wg_q[4], *wfg_q[4], *wfu_q[4], *wfd_q[4];
@@ -201,7 +201,7 @@ int test_glimmer_math_parity(void) {
         layers[l].use_rope = layers[l].is_swa;
     }
 
-    TriPiMoeSpec sp;
+    TriPiV4MoeSpec sp;
     memset(&sp, 0, sizeof(sp));
     sp.nl = nl; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD;
     sp.NE = 0; sp.TOPK = 0; sp.FF = FF; sp.vocab = V; sp.tmax = tmax;
@@ -220,9 +220,17 @@ int test_glimmer_math_parity(void) {
     sp.logit_scale = logit_scale;
     sp.final_logit_softcapping = softcap;
 
-    tripi_v2_init_pool(4, NULL);
-    tripi_v2_moe_set_next_kv_config(0 /* F16 */, 0, 0);
-    EXPECT(tripi_v2_moe_init(&sp) == 0, "tripi_v2_moe_init failed");
+    TriPiRuntimeConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    rcfg.struct_size  = sizeof(rcfg);
+    rcfg.worker_count = 4;
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) rcfg.cpu_ids[i] = -1;
+    TriPiRuntime *rt = NULL;
+    EXPECT(tripi_runtime_create(&rcfg, &rt) == TRIPI_OK && rt != NULL, "tripi_runtime_create failed");
+    TriPiV4Moe *moe = NULL;
+    EXPECT(tripi_v4_moe_create_kv(rt, &sp, 0 /* F16 */, 0, 0, &moe) == 0 && moe != NULL,
+           "tripi_v4_moe_create_kv failed");
 
     const int32_t seq[6] = { 3, 17, 5, 42, 11, 29 };
     const int n_seq = 6;
@@ -305,11 +313,11 @@ int test_glimmer_math_parity(void) {
 
     /* 1. Prefill + aux capture + logits parity */
     const int32_t aux_ids[2] = { 1, 3 };
-    tripi_v2_moe_set_aux_layers(aux_ids, 2);
+    tripi_v4_moe_set_aux_layers(moe, aux_ids, 2);
     float h_pf[128], logits_pf[64], aux_out[6 * 2 * 128];
-    int32_t pf_tok = tripi_v2_moe_prefill(seq, n_seq, 0, h_pf, 1);
-    tripi_v2_moe_logits(h_pf, logits_pf);
-    int n_aux_got = tripi_v2_moe_get_aux(aux_out, n_seq);
+    int32_t pf_tok = tripi_v4_moe_prefill(moe, seq, n_seq, 0, h_pf, 1);
+    tripi_v4_moe_logits(moe, h_pf, logits_pf);
+    int n_aux_got = tripi_v4_moe_get_aux(moe, aux_out, n_seq);
     EXPECT(n_aux_got == n_seq, "aux capture count mismatch: %d", n_aux_got);
 
     float max_logit_err = 0.0f;
@@ -332,13 +340,13 @@ int test_glimmer_math_parity(void) {
     EXPECT(max_aux_err < 0.25f, "aux hidden max_err=%.6f", max_aux_err);
 
     /* 2. Step-by-step decode parity */
-    tripi_v2_moe_reset_kv();
+    tripi_v4_moe_reset_kv(moe);
     float h_step[128], logits_step[64];
     for (int t = 0; t < n_seq; t++) {
-        int32_t st_tok = tripi_v2_moe_step(seq[t], t, h_step, 0, 0, NULL);
+        int32_t st_tok = tripi_v4_moe_step(moe, seq[t], t, h_step, 0, 0, NULL);
         EXPECT(st_tok == ref_argmax[t], "step t=%d argmax %d != ref %d", t, st_tok, ref_argmax[t]);
     }
-    tripi_v2_moe_logits(h_step, logits_step);
+    tripi_v4_moe_logits(moe, h_step, logits_step);
     float max_pf_step_err = 0.0f;
     for (int i = 0; i < V; i++) {
         float e = fabsf(logits_step[i] - logits_pf[i]);
@@ -347,15 +355,16 @@ int test_glimmer_math_parity(void) {
     EXPECT(max_pf_step_err < 1.5e-2f, "prefill vs step logit max_err=%.6f", max_pf_step_err);
 
     /* 3. Speculative batch verify parity */
-    tripi_v2_moe_reset_kv();
-    (void)tripi_v2_moe_prefill(seq, 2, 0, NULL, 0);
+    tripi_v4_moe_reset_kv(moe);
+    (void)tripi_v4_moe_prefill(moe, seq, 2, 0, NULL, 0);
     int32_t ver_ids[4] = { -1, -1, -1, -1 };
-    tripi_v2_moe_verify_batch(seq + 2, 4, 2, ver_ids, NULL);
+    tripi_v4_moe_verify_batch(moe, seq + 2, 4, 2, ver_ids, NULL);
     for (int i = 0; i < 4; i++) {
         EXPECT(ver_ids[i] == ref_argmax[2 + i], "verify_batch[%d]=%d != ref=%d", i, ver_ids[i], ref_argmax[2 + i]);
     }
 
-    tripi_v2_moe_free();
+    tripi_v4_moe_destroy(moe);
+    tripi_runtime_destroy(rt);
     free(emb_q); free(emb_f); free(out_q); free(out_f); free(out_norm);
     for (int l = 0; l < nl; l++) {
         free(an[l]); free(fn[l]); free(pan[l]); free(pfn[l]); free(qn[l]); free(kn[l]);
@@ -1040,7 +1049,7 @@ int test_v2_attn_parity(void) {
     float *v_f32 = gl_make_f32(&rng, (size_t)TMAX * NKV * HD, 1.0f);
     uint16_t *k_f16 = (uint16_t *)malloc((size_t)TMAX * NKV * HD * sizeof(uint16_t));
     uint16_t *v_f16 = (uint16_t *)malloc((size_t)TMAX * NKV * HD * sizeof(uint16_t));
-    EXPECT(q_all && k_f32 && v_f32 && k_f16 && v_f16, "alloc v2_attn_parity buffers");
+    EXPECT(q_all && k_f32 && v_f32 && k_f16 && v_f16, "alloc v4_attn_parity buffers");
     for (size_t i = 0; i < (size_t)TMAX * NKV * HD; i++) {
         __fp16 kh = (__fp16)k_f32[i], vh = (__fp16)v_f32[i];
         memcpy(&k_f16[i], &kh, 2);
@@ -1049,7 +1058,16 @@ int test_v2_attn_parity(void) {
 
     float *ref = (float *)calloc((size_t)16 * NH * HD, sizeof(float));
     float *got = (float *)calloc((size_t)16 * NH * HD, sizeof(float));
-    EXPECT(ref && got, "alloc v2_attn_parity outputs");
+    EXPECT(ref && got, "alloc v4_attn_parity outputs");
+
+    TriPiRuntimeConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    rcfg.struct_size  = sizeof(rcfg);
+    rcfg.worker_count = 4;
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) rcfg.cpu_ids[i] = -1;
+    TriPiRuntime *rt = NULL;
+    EXPECT(tripi_runtime_create(&rcfg, &rt) == TRIPI_OK && rt != NULL, "alloc v4_attn_parity runtime");
 
     const struct { int pos0; int swa; int sinks; const char *name; } cases[] = {
         { 120,  0, 0, "causal_tile128_boundary" },
@@ -1064,16 +1082,16 @@ int test_v2_attn_parity(void) {
         const int swa  = cases[ci].swa;
         const int sk   = cases[ci].sinks;
         for (int t = 0; t < 16; t++) {
-            int rc = tripi_v2_attn_f16_run_masked(
-                q_all + (size_t)(pos0 + t) * NH * HD, k_f16, v_f16,
+            int rc = tripi_v4_attn_f16_run_masked(
+                rt, q_all + (size_t)(pos0 + t) * NH * HD, k_f16, v_f16,
                 ref + (size_t)t * NH * HD, NH, NKV, HD, 1, pos0 + t,
                 swa, scale, sk, 0, 0, NULL);
             EXPECT(rc == 0, "M=1 attn failed on %s t=%d", cases[ci].name, t);
         }
         for (size_t mi = 0; mi < sizeof(ms) / sizeof(ms[0]); mi++) {
             const int M = ms[mi];
-            int rc = tripi_v2_attn_f16_run_masked(
-                q_all + (size_t)pos0 * NH * HD, k_f16, v_f16,
+            int rc = tripi_v4_attn_f16_run_masked(
+                rt, q_all + (size_t)pos0 * NH * HD, k_f16, v_f16,
                 got, NH, NKV, HD, M, pos0, swa, scale, sk, 0, 0, NULL);
             EXPECT(rc == 0, "M=%d attn failed on %s", M, cases[ci].name);
             float max_err = 0.0f;
@@ -1081,10 +1099,12 @@ int test_v2_attn_parity(void) {
                 float e = fabsf(got[i] - ref[i]);
                 if (e > max_err) max_err = e;
             }
-            EXPECT(max_err <= 1e-6f, "v2_attn_parity %s M=%d max_err=%.3e > 1e-6",
+            EXPECT(max_err <= 1e-6f, "v4_attn_parity %s M=%d max_err=%.3e > 1e-6",
                    cases[ci].name, M, max_err);
         }
     }
+
+    tripi_runtime_destroy(rt);
 
     free(ref); free(got); free(q_all); free(k_f32); free(v_f32); free(k_f16); free(v_f16);
     return 0;

@@ -23,7 +23,7 @@
 #include "tripi_json.h"
 #include "tripi_stream.h"
 #include "tripi_time.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
 
 static inline uint64_t align_up(uint64_t x, uint64_t a) {
     return (x + a - 1u) & ~(a - 1u);
@@ -50,9 +50,10 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     {
-        uint32_t abi_got = 0, abi_exp = 0;
-        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
-            fprintf(stderr, "tripi-pack-stream: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+        uint32_t abi_got = tripi_v4_abi_version();
+        if (abi_got != TRIPI_V4_ABI_VERSION) {
+            fprintf(stderr, "tripi-pack-stream: libtripi_v4 ABI mismatch: runtime=0x%08x expected=0x%08x\n",
+                    abi_got, (uint32_t)TRIPI_V4_ABI_VERSION);
             return 1;
         }
     }

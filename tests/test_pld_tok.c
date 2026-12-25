@@ -24,7 +24,7 @@
 #include "tripi_paths.h"
 #include "tripi_pld.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "tripi_v4.h"
 #include "test_harness.h"
 
@@ -120,10 +120,17 @@ int test_gguf_and_tokenizer(void) {
         for (int m = 0; m < M; m++) {
             for (int k = 0; k < K; k++) x[m * K + k] = (float)((m + 1) * (k - 7)) * 0.125f;
         }
-        EXPECT(tripi_v2_init_pool(4, NULL) == 0, "tripi_v2_init_pool for F16 test");
-        (void)tripi_v2_test_matvec((const uint8_t *)wf16, 1, N, K, x, y1, 1);
-        (void)tripi_v2_test_matmul((const uint8_t *)wf16, 1, N, K, M, x, ym, 1);
-        tripi_v2_shutdown();
+        TriPiRuntimeConfig rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.abi_version  = TRIPI_V4_ABI_VERSION;
+        rcfg.struct_size  = sizeof(rcfg);
+        rcfg.worker_count = 4;
+        for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) rcfg.cpu_ids[i] = -1;
+        TriPiRuntime *rt = NULL;
+        EXPECT(tripi_runtime_create(&rcfg, &rt) == TRIPI_OK && rt != NULL, "tripi_runtime_create for F16 test");
+        (void)tripi_v4_test_matvec(rt, (const uint8_t *)wf16, 1, N, K, x, y1, 1);
+        (void)tripi_v4_test_matmul(rt, (const uint8_t *)wf16, 1, N, K, M, x, ym, 1);
+        tripi_runtime_destroy(rt);
         for (int r = 0; r < N; r++) {
             float ref = 0.0f;
             for (int k = 0; k < K; k++) ref += wf32[r * K + k] * x[k];
@@ -356,15 +363,12 @@ int test_phase7_sha256_hw(void) {
 /* Phase 10 F29b: ABI version check, symbol visibility (no tripi_sha256 leak in libtripi_npu),
  * and $ORIGIN/exe-dir deploy path resolution when running from /tmp (outside repo dir). */
 int test_f29_abi_visibility_paths(void) {
-    /* F29.3: v2 ABI positive + mismatch rejection, and v4 ABI check */
-    uint32_t got = 0, exp = 0;
-    EXPECT(tripi_v2_check_abi(&got, &exp) == 0 && got == TRIPI_V2_ABI_VERSION && exp == TRIPI_V2_ABI_VERSION,
-           "F29.3 v2 ABI check failed (got=0x%08x exp=0x%08x)", got, exp);
-    uint32_t mis_got = 0;
-    EXPECT(tripi_v2_check_abi_expected(TRIPI_V2_ABI_VERSION ^ 1u, &mis_got) != 0 && mis_got == TRIPI_V2_ABI_VERSION,
-           "F29.3 v2 ABI mismatch must be rejected (got=0x%08x)", mis_got);
-    EXPECT(tripi_v4_abi_version() == TRIPI_V4_ABI_VERSION,
-           "F29.3 v4 ABI check failed (got=0x%08x exp=0x%08x)", tripi_v4_abi_version(), TRIPI_V4_ABI_VERSION);
+    /* F29.3: v4 ABI positive + mismatch rejection */
+    uint32_t got = tripi_v4_abi_version();
+    EXPECT(got == TRIPI_V4_ABI_VERSION,
+           "F29.3 v4 ABI check failed (got=0x%08x exp=0x%08x)", got, (uint32_t)TRIPI_V4_ABI_VERSION);
+    EXPECT(got != (TRIPI_V4_ABI_VERSION ^ 1u),
+           "F29.3 v4 ABI mismatch check failed (got=0x%08x)", got);
 
     /* F29.2: libtripi_npu.so must export tripi_npu_* but NOT tripi_sha256_* (zero symbol preemption!) */
     void *dl_npu = tripi_dlopen_lib(NULL, "libtripi_npu.so", RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);

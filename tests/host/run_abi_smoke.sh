@@ -25,7 +25,7 @@ CC="${CC:-gcc}"
 SOVERSION=1
 ENG_MAP="$ROOT/csrc/exports/libtripi_engine.map"
 RT_MAP="$ROOT/csrc/exports/libtripi_runtime_int.map"
-V2_MAP="$ROOT/csrc/exports/libtripi_v2.map"
+V4_MAP="$ROOT/csrc/exports/libtripi_v4.map"
 NPU_MAP="$ROOT/csrc/exports/libtripi_npu.map"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 
@@ -143,77 +143,74 @@ int tripi_anima_generate_png(const char *model_dir, const TriPiAnimaGenConfig *c
 }
 EOF
 
-# Generate strictly typed, header-checked ARM64-NEON host-unavailable shims directly from tripi_v2.h
-python3 - "$ROOT/csrc/tripi_v2.h" "$TMP/host_v2_arm64_shims.c" <<'PYEOF'
+# Generate strictly typed, header-checked host-unavailable shims directly from tripi_v4_families.h + tripi_v4.h
+python3 - "$ROOT/csrc/tripi_v4.h" "$ROOT/csrc/tripi_v4_families.h" "$TMP/host_v4_shims.c" <<'PYEOF'
 import re, sys
 
-hdr_path, out_c = sys.argv[1], sys.argv[2]
-txt = open(hdr_path, "r", encoding="utf-8").read()
-txt = re.sub(r"//.*", "", txt)
-txt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
-txt = re.sub(r"#ifdef\s+__cplusplus\b.*?#endif", "", txt, flags=re.S)
-txt = re.sub(r"(?m)^\s*#[^\n]*", "", txt)
-# Strip inline function / struct bodies so statements inside braces are never parsed as prototypes
-while True:
-    nxt = re.sub(r"\{[^{}]*\}", ";", txt)
-    if nxt == txt:
-        break
-    txt = nxt
+hdr_v4, hdr_fam, out_c = sys.argv[1], sys.argv[2], sys.argv[3]
 
 lines = [
-    '#include "tripi_v2.h"',
+    '#include "tripi_v4.h"',
+    '#include "tripi_v4_families.h"',
     '#include <stdbool.h>',
     '#include <stddef.h>',
     '#include <stdint.h>',
     '',
-    '/* Explicit typed host-unavailable shims for ARM64-NEON-only libtripi_v2 kernels.',
-    ' * Compiled with -Wall -Wextra -Werror against tripi_v2.h; ZERO abort() calls. */',
+    '/* Explicit typed host-unavailable shims for non-compiled libtripi_v4 family kernels.',
+    ' * Compiled with -Wall -Wextra -Werror against tripi_v4*.h; ZERO abort() calls. */',
     '',
 ]
 
-seen = set()
-for m in re.finditer(
-    r"(?m)^\s*((?:const\s+)?(?:unsigned\s+)?[A-Za-z_][A-Za-z0-9_*\s]*?\b(tripi_v2_[A-Za-z0-9_]+)\s*\(([^;{}]*)\))\s*;",
-    txt,
-):
-    proto = " ".join(m.group(1).split())
-    name = m.group(2)
-    params = m.group(3).strip()
-    if "static inline" in proto or "typedef" in proto or proto.startswith("return ") or name in seen:
-        continue
-    seen.add(name)
+seen = {"tripi_v4_abi_version"}
+for hdr_path in (hdr_fam,):
+    txt = open(hdr_path, "r", encoding="utf-8").read()
+    txt = re.sub(r"//.*", "", txt)
+    txt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+    txt = re.sub(r"#ifdef\s+__cplusplus\b.*?#endif", "", txt, flags=re.S)
+    txt = re.sub(r"(?m)^\s*#[^\n]*", "", txt)
+    while True:
+        nxt = re.sub(r"\{[^{}]*\}", ";", txt)
+        if nxt == txt:
+            break
+        txt = nxt
+    for m in re.finditer(
+        r"(?m)^\s*((?:const\s+)?(?:unsigned\s+)?(?:struct\s+)?[A-Za-z_][A-Za-z0-9_*\s]*?\b(tripi_v4_[A-Za-z0-9_]+)\s*\(([^;{}]*)\))\s*;",
+        txt,
+    ):
+        proto = " ".join(m.group(1).split())
+        name = m.group(2)
+        params = m.group(3).strip()
+        if "static inline" in proto or "typedef" in proto or proto.startswith("return ") or name in seen:
+            continue
+        seen.add(name)
 
-    ret = proto[: proto.index(name)].strip()
-    if name == "tripi_v2_abi_version":
-        lines.append(f"{proto} {{ return TRIPI_V2_ABI_VERSION; }}")
-        continue
+        ret = proto[: proto.index(name)].strip()
+        if params == "void" or params == "":
+            unused = ""
+        else:
+            pnames = []
+            for p in params.split(","):
+                p = p.strip()
+                if not p or p == "...":
+                    continue
+                pm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", p)
+                if pm:
+                    pnames.append(f"(void){pm.group(1)};")
+            unused = " ".join(pnames)
 
-    if params == "void" or params == "":
-        unused = ""
-    else:
-        pnames = []
-        for p in params.split(","):
-            p = p.strip()
-            if not p or p == "...":
-                continue
-            pm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", p)
-            if pm:
-                pnames.append(f"(void){pm.group(1)};")
-        unused = " ".join(pnames)
-
-    if ret == "void":
-        body = f"{unused}"
-    elif "*" in ret:
-        body = f"{unused} return NULL;"
-    elif ret == "bool":
-        body = f"{unused} return false;"
-    elif ret in ("double", "float"):
-        body = f"{unused} return 0.0;"
-    elif ret in ("uint64_t", "uint32_t", "size_t"):
-        body = f"{unused} return 0;"
-    else:
-        body = f"{unused} return -1;"
-    lines.append(f"{proto} {{ {body} }}")
+        if ret == "void":
+            body = f"{unused}"
+        elif "*" in ret:
+            body = f"{unused} return NULL;"
+        elif ret == "bool":
+            body = f"{unused} return false;"
+        elif ret in ("double", "float"):
+            body = f"{unused} return 0.0;"
+        elif ret in ("uint64_t", "uint32_t", "size_t"):
+            body = f"{unused} return 0;"
+        else:
+            body = f"{unused} return -1;"
+        lines.append(f"{proto} {{ {body} }}")
 
 with open(out_c, "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
@@ -241,7 +238,9 @@ NPU_SRCS=(
     "$ROOT/csrc/tripi_hash.c"
 )
 
-V2_PORTABLE_SRCS=(
+V4_PORTABLE_SRCS=(
+    "$ROOT/csrc/tripi_runtime.c"
+    "$ROOT/csrc/tripi_arena.c"
     "$ROOT/csrc/tripi_stream.c"
     "$ROOT/csrc/tripi_stream_policy.c"
     "$ROOT/csrc/tripi_kv_hadamard.c"
@@ -250,7 +249,7 @@ V2_PORTABLE_SRCS=(
     "$ROOT/csrc/tripi_kv_page.c"
     "$ROOT/csrc/tripi_executor.c"
     "$ROOT/csrc/tripi_hash.c"
-    "$TMP/host_v2_arm64_shims.c"
+    "$TMP/host_v4_shims.c"
 )
 
 compile_parallel() {
@@ -284,10 +283,10 @@ build_and_test() {
     local extra_str="${extra_flags[*]:-}"
     local work="$TMP/$label"
     local stage="$work/stage"
-    mkdir -p "$work/obj_npu" "$work/obj_v2" "$work/obj_rt" "$work/obj_eng" "$work/v10" \
+    mkdir -p "$work/obj_npu" "$work/obj_v4" "$work/obj_rt" "$work/obj_eng" "$work/v10" \
              "$stage/usr/local/bin" "$stage/usr/local/lib" "$stage/usr/local/include/tripi"
 
-    echo "== [$label] building REAL 4-DSO host stack (npu + v2 + 41-TU runtime_int + 25-sym engine)"
+    echo "== [$label] building REAL 4-DSO host stack (npu + v4 + 41-TU runtime_int + 25-sym engine)"
 
     # 2a. REAL libtripi_npu.so.1
     compile_parallel "$work/obj_npu" \
@@ -301,17 +300,17 @@ build_and_test() {
         -o "$work/libtripi_npu.so.${SOVERSION}"
     ln -sf "libtripi_npu.so.${SOVERSION}" "$work/libtripi_npu.so"
 
-    # 2b. Host libtripi_v2.so.1 (portable TUs + header-checked typed ARM64-NEON host-unavailable shims)
-    compile_parallel "$work/obj_v2" \
+    # 2b. Host libtripi_v4.so.1 (portable V4 runtime/support TUs + header-checked typed family shims)
+    compile_parallel "$work/obj_v4" \
         "-std=gnu11 -O1 -g -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-parameter ${extra_str}" \
-        "${V2_PORTABLE_SRCS[@]}"
+        "${V4_PORTABLE_SRCS[@]}"
     "$CC" -std=gnu11 -O1 -g "${extra_flags[@]}" -shared \
-        -Wl,-soname,"libtripi_v2.so.${SOVERSION}" \
-        -Wl,--version-script="$V2_MAP" \
+        -Wl,-soname,"libtripi_v4.so.${SOVERSION}" \
+        -Wl,--version-script="$V4_MAP" \
         -Wl,--no-undefined \
-        "$work/obj_v2/"*.o -lm -pthread \
-        -o "$work/libtripi_v2.so.${SOVERSION}"
-    ln -sf "libtripi_v2.so.${SOVERSION}" "$work/libtripi_v2.so"
+        "$work/obj_v4/"*.o -lm -pthread \
+        -o "$work/libtripi_v4.so.${SOVERSION}"
+    ln -sf "libtripi_v4.so.${SOVERSION}" "$work/libtripi_v4.so"
 
     # 2c. REAL libtripi_runtime_int.so.1 (ALL 41 portable RUNTIME_INT_SRCS + typed anima_dit shims)
     # Note: non-ARM64 fallback branches in a few model kernels (e.g. tripi_pixel_q8.inc) have
@@ -327,7 +326,7 @@ build_and_test() {
         -Wl,--version-script="$RT_MAP" \
         -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' \
         -Wl,--no-undefined \
-        "$work/obj_rt/"*.o -L"$work" -ltripi_v2 -ltripi_npu -ldl -lm -pthread \
+        "$work/obj_rt/"*.o -L"$work" -ltripi_v4 -ltripi_npu -ldl -lm -pthread \
         -o "$work/libtripi_runtime_int.so.${SOVERSION}"
     ln -sf "libtripi_runtime_int.so.${SOVERSION}" "$work/libtripi_runtime_int.so"
 
@@ -392,7 +391,7 @@ build_and_test() {
     fi
 
     # Stage installed headers + all 4 DSOs (exact Makefile install layout)
-    for libname in npu v2 runtime_int engine; do
+    for libname in npu v4 runtime_int engine; do
         install -m 0755 "$work/libtripi_${libname}.so.${SOVERSION}" "$stage/usr/local/lib/"
         ln -sf "libtripi_${libname}.so.${SOVERSION}" "$stage/usr/local/lib/libtripi_${libname}.so"
     done
@@ -406,10 +405,10 @@ build_and_test() {
         -L"$stage/usr/local/lib" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
         -o "$stage/usr/local/bin/test_abi_client"
 
-    # Prove ldd resolves libtripi_engine.so.1 AND transitive libtripi_runtime_int/v2/npu via $ORIGIN
+    # Prove ldd resolves libtripi_engine.so.1 AND transitive libtripi_runtime_int/v4/npu via $ORIGIN
     local ldd_out
     ldd_out="$(cd /tmp && env -u LD_LIBRARY_PATH ldd "$stage/usr/local/bin/test_abi_client")"
-    for libname in engine runtime_int v2 npu; do
+    for libname in engine runtime_int v4 npu; do
         local resolved expected
         resolved="$(awk -v lib="libtripi_${libname}.so.${SOVERSION}" '$1 == lib && $2 == "=>" { print $3 }' <<< "$ldd_out")"
         expected="$(readlink -f "$stage/usr/local/lib/libtripi_${libname}.so.${SOVERSION}")"

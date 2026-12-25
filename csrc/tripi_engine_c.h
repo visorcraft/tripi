@@ -1,7 +1,7 @@
 /*
  * tripi_engine_c.h - Unified Pure-C Inference Engine for TriPi (Zero Python!).
  *
- * Drives libtripi_v2.so (Dense GQA, MoE, ShortConv, GDN, Qwen4 HC+PLE+QSA+MTP,
+ * Drives libtripi_v4.so (Dense GQA, MoE, ShortConv, GDN, Qwen4 HC+PLE+QSA+MTP,
  * gpt-oss+Eagle3, Q8_0 KV, bounded KV rings, NVMe streaming), optional Mali-G720
  * GPU LM head (libtripi_cix.so), Pure-C Two-Level PLD, and optional direct C
  * Zhouyi V3 NPU runner (tripi_npu.c).
@@ -128,7 +128,7 @@ typedef struct {
     float   top_p;                 /* (0, 1], 1.0 = disabled */
     float   repeat_penalty;        /* >= 1.0 (1.0 = off) */
     bool    greedy;
-    bool    stoch_verify_supported;/* true iff compatible with tripi_v2_verify_stochastic_batch_* */
+    bool    stoch_verify_supported;/* true iff compatible with tripi_v4_verify_stochastic_batch_* */
 } TriPiCanonSampler;
 
 typedef struct {
@@ -264,13 +264,19 @@ const TriPiArchDescriptor  *tripi_engine_descriptor(const TriPiEngine *eng);
 
 struct TriPiGemma4Runner;
 struct TriPiPixelModel;
+struct TriPiRuntime;
+struct TriPiV4Dense;
+struct TriPiV4Moe;
+struct TriPiV4Q4;
+struct TriPiV4GptOss;
+struct TriPiV4Eagle3;
 void                   tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out);
 bool                   tripi_engine_has_kv_min_pos(const TriPiEngine *eng);
 /* Explicit owned TLS context operations (S2): tripi_engine_info() is pure read-only with no
- * thread-binding side effects. Use tripi_engine_bind_context() to explicitly bind eng on the
- * calling thread, tripi_engine_unbind_context() to clear eng if bound on this thread, and
- * tripi_engine_free_family_slots() to safely free MoE/Qwen4 slots on ANY thread while preserving
- * the calling thread's prior context binding. */
+ * thread-binding side effects. Use tripi_engine_bind_context() to explicitly bind eng's CIX
+ * drafter contexts on the calling thread (no-op for handle-based libtripi_v4 backends),
+ * tripi_engine_unbind_context() to clear eng if bound on this thread, and
+ * tripi_engine_free_family_slots() to safely free MoE/Qwen4 slots on ANY thread. */
 int                    tripi_engine_bind_context(const TriPiEngine *eng);
 void                   tripi_engine_unbind_context(const TriPiEngine *eng);
 void                   tripi_engine_free_family_slots(TriPiEngine *eng);
@@ -280,6 +286,12 @@ const TriPiGguf       *tripi_engine_gguf(const TriPiEngine *eng);
 TriPiPld              *tripi_engine_pld(TriPiEngine *eng);
 struct TriPiGemma4Runner *tripi_engine_gemma4_runner(TriPiEngine *eng);
 struct TriPiPixelModel   *tripi_engine_pixel_model(TriPiEngine *eng);
+struct TriPiRuntime      *tripi_engine_v4_runtime(TriPiEngine *eng);
+struct TriPiV4Dense      *tripi_engine_v4_dense(TriPiEngine *eng);
+struct TriPiV4Moe        *tripi_engine_v4_moe(TriPiEngine *eng);
+struct TriPiV4Q4         *tripi_engine_v4_q4(TriPiEngine *eng);
+struct TriPiV4GptOss     *tripi_engine_v4_gptoss(TriPiEngine *eng);
+struct TriPiV4Eagle3     *tripi_engine_v4_eagle3(TriPiEngine *eng);
 
 /* Reset KV / recurrent state for a new sequence. */
 void tripi_engine_reset(TriPiEngine *eng);

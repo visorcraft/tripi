@@ -12,7 +12,8 @@
 #include "tripi_json.h"
 #include "tripi_pack_cache.h"
 #include "tripi_safetensors.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -280,7 +281,7 @@ static int dr_gguf_cat_q8(const TriPiGguf *gf, const char *const *names, int n_n
             for (int r = 0; r < n_r; r++) rids[r] = r;
             use_ids = rids;
         }
-        int qrc = tripi_v2_dequant_rows_to_q8(t->ptr, t->ggml_type, use_ids, n_r, K,
+        int qrc = tripi_v4_dequant_rows_to_q8(NULL, t->ptr, t->ggml_type, use_ids, n_r, K,
                                               wq + (size_t)cur_r * K, ws + (size_t)cur_r * nb);
         free(rids);
         if (qrc != 0) { free(wq); free(ws); return -1; }
@@ -705,7 +706,7 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = 0;
     for (int i = 0; i < n_aux; i++) {
         int32_t lid = (int32_t)tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
-        /* Gemma 4 NPU va_aux captures post-layer outputs (0-indexed), while tripi_v2 captures pre-layer inputs. */
+        /* Gemma 4 NPU va_aux captures post-layer outputs (0-indexed), while libtripi_v4 captures pre-layer inputs. */
         dr->info.capture_layers[i] = target_is_gemma4 ? (lid - 1) : lid;
     }
 
@@ -1497,13 +1498,13 @@ TriPiSoloSpecAdapter *tripi_solospec_open(
 }
 
 int tripi_solospec_attach(const TriPiSoloSpecAdapter *ss) {
-    if (!ss) return -1;
-    return tripi_v2_moe_set_solospec_lora(ss->nl, ss->rank, ss->wo_k, ss->scale, 30 /* BF16 */,
-                                          ss->a_ptrs, ss->b_ptrs);
+    /* Legacy TLS attach retired; callers bind explicitly via tripi_v4_moe_set_solospec_lora(). */
+    (void)ss;
+    return -1;
 }
 
 void tripi_solospec_detach(void) {
-    (void)tripi_v2_moe_set_solospec_lora(0, 0, 0, 0.0f, 0, NULL, NULL);
+    /* Legacy TLS detach retired; callers unbind explicitly via tripi_v4_moe_set_solospec_lora(). */
 }
 
 void tripi_solospec_close(TriPiSoloSpecAdapter *ss) {

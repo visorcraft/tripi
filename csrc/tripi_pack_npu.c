@@ -33,7 +33,7 @@
 #include "tripi_io.h"
 #include "tripi_json.h"
 #include "tripi_time.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "tripi_version.h"
 
 #define NPU_NS 3
@@ -717,7 +717,7 @@ static bool check_tensor_2d_supported(const TriPiGgufTensor *t, const char *labe
                 label, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1], want_K, min_N);
         return false;
     }
-    if (!tripi_v2_row_type_supported(t->ggml_type, want_K)) {
+    if (!tripi_v4_row_type_supported(t->ggml_type, want_K)) {
         const char *tn = NULL;
         tripi_ggml_type_info(t->ggml_type, &tn, NULL, NULL);
         fprintf(stderr, "error: unsupported GGML type %d (%s) or alignment for %s (K=%d)\n",
@@ -730,7 +730,7 @@ static bool check_tensor_2d_supported(const TriPiGgufTensor *t, const char *labe
 /* ============================================================================
  * 2. Mode: moe-q4m (MoE Experts [0..split_e))
  * ============================================================================ */
-static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_layers) {
+static int run_moe_q4m(TriPiRuntime *rt, TriPiGguf *g, const char *out_dir, int split_e, int max_layers) {
     const char *arch = tripi_gguf_arch(g);
     int leading_dense = (int)tripi_gguf_arch_i64(g, "leading_dense_block_count", 0);
     int nl_tot = tripi_gguf_base_block_count(g, NULL);
@@ -814,7 +814,7 @@ static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_l
             if (t) {
                 if (!t->ptr || t->ndims != 3 ||
                     (int)t->dims[0] != K_mat || (int)t->dims[1] != N_mat || (int)t->dims[2] != NE ||
-                    !tripi_v2_row_type_supported(t->ggml_type, K_mat) ||
+                    !tripi_v4_row_type_supported(t->ggml_type, K_mat) ||
                     (t->nbytes % (uint64_t)NE) != 0) {
                     fprintf(stderr, "error: missing, incompatible shape, or unsupported type for blk.%d.ffn_%s_exps.weight\n",
                             blk, kinds[ki]);
@@ -827,7 +827,7 @@ static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_l
             } else if (tgu) {
                 if (!tgu->ptr || tgu->ndims != 3 ||
                     (int)tgu->dims[0] != K_mat || (int)tgu->dims[1] != 2 * N_mat || (int)tgu->dims[2] != NE ||
-                    !tripi_v2_row_type_supported(tgu->ggml_type, K_mat) ||
+                    !tripi_v4_row_type_supported(tgu->ggml_type, K_mat) ||
                     (tgu->nbytes % (uint64_t)NE) != 0) {
                     fprintf(stderr, "error: incompatible fused blk.%d.ffn_gate_up_exps.weight\n", blk);
                     free(row_ids); free(tmp_q4m); free(tmp_f32);
@@ -852,7 +852,7 @@ static int run_moe_q4m(TriPiGguf *g, const char *out_dir, int split_e, int max_l
             if (!f) { free(row_ids); free(tmp_q4m); free(tmp_f32); return 1; }
 
             for (int e = 0; e < split_e; e++) {
-                tripi_v2_dequant_rows_f32(src_base + (size_t)e * exp_stride + slice_off, src_type,
+                tripi_v4_dequant_rows_f32(rt, src_base + (size_t)e * exp_stride + slice_off, src_type,
                                           row_ids, N_mat, K_mat, tmp_f32);
                 size_t got = pack_q4m_matrix(tmp_f32, N_mat, K_mat, tmp_q4m);
                 if (got != S_exp || fwrite(tmp_q4m, 1, got, f) != got) {
@@ -927,7 +927,7 @@ static bool gguf_hdmd_has_weight(const TriPiGguf *g, const char *wname) {
     return false;
 }
 
-static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_dir,
+static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, const char *out_dir,
                          bool is_tern, int ff_npu, int attn_npu, int wo_npu,
                          bool tscale_f16, int l_start, int l_end) {
     const char *arch = tripi_gguf_arch(g);
@@ -1187,7 +1187,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
                     free(st_buf); free(row_ids); free(signs_ff); free(post_signs_h); free(post_signs_ff); free(post_signs_wo);
                     return 1;
                 }
-                tripi_v2_dequant_rows_f32(t_src_ptr, t->ggml_type, row_ids, N_mat, (int)t->dims[0], wf);
+                tripi_v4_dequant_rows_f32(rt, t_src_ptr, t->ggml_type, row_ids, N_mat, (int)t->dims[0], wf);
                 float *wsub = wf;
                 if (K_mat < (int)t->dims[0]) {
                     wsub = (float *)malloc((size_t)N_mat * (size_t)K_mat * sizeof(float));
@@ -1387,7 +1387,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
                 }
                 if (is_gdn && attn_npu > n_prim) {
                     int extra = attn_npu - n_prim;
-                    tripi_v2_dequant_rows_f32(prim_ptr, t->ggml_type, row_ids, n_prim, H, wf);
+                    tripi_v4_dequant_rows_f32(rt, prim_ptr, t->ggml_type, row_ids, n_prim, H, wf);
                     int32_t *tail_ids = (int32_t *)malloc((size_t)extra * sizeof(int32_t));
                     if (!tail_ids) {
                         free(wf);
@@ -1395,11 +1395,11 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
                         return 1;
                     }
                     for (int r = 0; r < extra; r++) tail_ids[r] = (qkv_rows - extra) + r;
-                    tripi_v2_dequant_rows_f32(qkv_ptr, qkv_type, tail_ids, extra, H,
+                    tripi_v4_dequant_rows_f32(rt, qkv_ptr, qkv_type, tail_ids, extra, H,
                                               wf + (size_t)n_prim * (size_t)H);
                     free(tail_ids);
                 } else {
-                    tripi_v2_dequant_rows_f32(prim_ptr, t->ggml_type, row_ids, attn_npu, H, wf);
+                    tripi_v4_dequant_rows_f32(rt, prim_ptr, t->ggml_type, row_ids, attn_npu, H, wf);
                 }
                 if (is_tern) {
                     int8_t *wi8 = (int8_t *)malloc((size_t)attn_npu * (size_t)H);
@@ -1495,7 +1495,7 @@ static int run_dense_27b(TriPiGguf *g, const char *gguf_path, const char *out_di
                     free(st_buf); free(row_ids); free(signs_ff); free(post_signs_h); free(post_signs_ff); free(post_signs_wo);
                     return 1;
                 }
-                tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, row_ids, wo_npu, wo_k, wf);
+                tripi_v4_dequant_rows_f32(rt, t->ptr, t->ggml_type, row_ids, wo_npu, wo_k, wf);
                 if (is_tern) {
                     int8_t *wi8 = (int8_t *)malloc((size_t)wo_npu * (size_t)wo_k);
                     float  *sc  = (float  *)malloc((size_t)wo_npu * (size_t)(wo_k / 128) * sizeof(float));
@@ -1634,7 +1634,7 @@ static int validate_gemma4_recipe(const TriPiJson *recipe) {
     return 0;
 }
 
-static uint8_t *pack_gemma4_subpart(const TriPiGguf *g, const char *const *names, int n_names,
+static uint8_t *pack_gemma4_subpart(TriPiRuntime *rt, const TriPiGguf *g, const char *const *names, int n_names,
                                     int exp_K, const int *exp_ns,
                                     const char *fmt, bool gsq_clip, size_t *out_sz, int *out_npad, int *out_K) {
     if (!gemma4_layer_fmt_supported(fmt)) {
@@ -1667,7 +1667,7 @@ static uint8_t *pack_gemma4_subpart(const TriPiGguf *g, const char *const *names
                     names[i], (unsigned long long)t->dims[0], K);
             return NULL;
         }
-        if (!tripi_v2_row_type_supported(t->ggml_type, K)) {
+        if (!tripi_v4_row_type_supported(t->ggml_type, K)) {
             fprintf(stderr, "error: unsupported GGML type %d for Gemma-4 tensor '%s' (K=%d)\n",
                     t->ggml_type, names[i], K);
             return NULL;
@@ -1700,7 +1700,7 @@ static uint8_t *pack_gemma4_subpart(const TriPiGguf *g, const char *const *names
                 float   *wf   = (float   *)malloc((size_t)nr * (size_t)K * sizeof(float));
                 if (!rids || !wf) { free(rids); free(wf); free(out); free(q); free(d); return NULL; }
                 for (int r = 0; r < nr; r++) rids[r] = r;
-                tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, rids, nr, K, wf);
+                tripi_v4_dequant_rows_f32(rt, t->ptr, t->ggml_type, rids, nr, K, wf);
                 quant_f32_to_q8_0(wf, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32));
                 free(wf); free(rids);
             }
@@ -1720,7 +1720,7 @@ static uint8_t *pack_gemma4_subpart(const TriPiGguf *g, const char *const *names
         int32_t *rids = (int32_t *)malloc((size_t)nr * sizeof(int32_t));
         if (!rids) { free(w); return NULL; }
         for (int r = 0; r < nr; r++) rids[r] = r;
-        tripi_v2_dequant_rows_f32(t->ptr, t->ggml_type, rids, nr, K, w + (size_t)off_r * (size_t)K);
+        tripi_v4_dequant_rows_f32(rt, t->ptr, t->ggml_type, rids, nr, K, w + (size_t)off_r * (size_t)K);
         free(rids);
         off_r += nr;
     }
@@ -1794,7 +1794,7 @@ static int64_t g4_arch_i64_or_arr0(const TriPiGguf *g, const char *suffix, int64
     return tripi_gguf_arch_i64(g, suffix, def);
 }
 
-static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
+static int run_gemma4(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, const char *out_dir,
                       const char *mode, const char *recipe_path, bool gsq_clip,
                       int max_layers, bool pack_head) {
     int nl      = (int)tripi_gguf_arch_i64(g, "block_count", 35);
@@ -1888,7 +1888,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
         const TriPiGgufTensor *tple_tok = tripi_gguf_find_tensor(g, "per_layer_token_embd.weight");
         if (!tple_tok || !tple_tok->ptr || !gguf_is_2d(tple_tok) ||
             (int)tple_tok->dims[0] < nl * PLE || (int)tple_tok->dims[1] != vocab ||
-            !tripi_v2_row_type_supported(tple_tok->ggml_type, (int)tple_tok->dims[0])) {
+            !tripi_v4_row_type_supported(tple_tok->ggml_type, (int)tple_tok->dims[0])) {
             fprintf(stderr, "error: missing or unsupported per_layer_token_embd.weight\n");
             return 1;
         }
@@ -1971,8 +1971,8 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
             const char *p0[1] = { n0 };
             const char *p1[2] = { n1, n2 };
             size_t sz0 = 0, sz1 = 0; int np0 = 0, np1 = 0, K0 = 0, K1 = 0;
-            uint8_t *b0 = pack_gemma4_subpart(g, p0, 1, H, q_exp_n, qfmt, gsq_clip, &sz0, &np0, &K0);
-            uint8_t *b1 = pack_gemma4_subpart(g, p1, vsame ? 1 : 2, H, kv_exp_n, qfmt, gsq_clip, &sz1, &np1, &K1);
+            uint8_t *b0 = pack_gemma4_subpart(rt, g, p0, 1, H, q_exp_n, qfmt, gsq_clip, &sz0, &np0, &K0);
+            uint8_t *b1 = pack_gemma4_subpart(rt, g, p1, vsame ? 1 : 2, H, kv_exp_n, qfmt, gsq_clip, &sz1, &np1, &K1);
             if (!b0 || !b1) { free(b0); free(b1); tripi_json_free(recipe); return 1; }
             uint8_t *cat = (uint8_t *)malloc(sz0 + sz1);
             if (!cat) { free(b0); free(b1); tripi_json_free(recipe); return 1; }
@@ -1985,7 +1985,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
             snprintf(n0, sizeof(n0), "blk.%d.attn_q.weight", l);
             const char *p0[1] = { n0 };
             size_t sz0 = 0; int np0 = 0, K0 = 0;
-            uint8_t *b0 = pack_gemma4_subpart(g, p0, 1, H, q_exp_n, qfmt, gsq_clip, &sz0, &np0, &K0);
+            uint8_t *b0 = pack_gemma4_subpart(rt, g, p0, 1, H, q_exp_n, qfmt, gsq_clip, &sz0, &np0, &K0);
             if (!b0) { tripi_json_free(recipe); return 1; }
             snprintf(outp, sizeof(outp), "%s/L%d_q.bin", out_dir, l);
             int wrc = tripi_io_write_file_atomic(outp, b0, sz0);
@@ -2037,7 +2037,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
             }
             const char *lfmt = gemma4_pick_fmt(mode, recipe, nl, l, lins[li].key);
             size_t sz = 0; int np = 0, K = 0;
-            uint8_t *buf = pack_gemma4_subpart(g, pts, npts, lins[li].ek, ens, lfmt, gsq_clip, &sz, &np, &K);
+            uint8_t *buf = pack_gemma4_subpart(rt, g, pts, npts, lins[li].ek, ens, lfmt, gsq_clip, &sz, &np, &K);
             if (!buf) { tripi_json_free(recipe); return 1; }
             snprintf(outp, sizeof(outp), "%s/L%d_%s.bin", out_dir, l, lins[li].key);
             int wrc = tripi_io_write_file_atomic(outp, buf, sz);
@@ -2053,7 +2053,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
         const char *pn[1] = { "per_layer_model_proj.weight" };
         int ple_exp_n[1] = { nl * PLE };
         size_t psz = 0; int pnp = 0, pK = 0;
-        uint8_t *pb = pack_gemma4_subpart(g, pn, 1, H, ple_exp_n, ple_fmt, gsq_clip, &psz, &pnp, &pK);
+        uint8_t *pb = pack_gemma4_subpart(rt, g, pn, 1, H, ple_exp_n, ple_fmt, gsq_clip, &psz, &pnp, &pK);
         if (!pb) {
             fprintf(stderr, "error: failed to pack per_layer_model_proj.weight\n");
             tripi_json_free(recipe);
@@ -2100,7 +2100,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
                     float *wf = (float *)malloc((size_t)nr * (size_t)H * sizeof(float));
                     if (!wf) { free(out); free(q); free(d); free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
                     for (int i = 0; i < nr; i++) rids[i] = r0 + i;
-                    tripi_v2_dequant_rows_f32(temb->ptr, temb->ggml_type, rids, nr, H, wf);
+                    tripi_v4_dequant_rows_f32(rt, temb->ptr, temb->ggml_type, rids, nr, H, wf);
                     quant_f32_to_q8_0(wf, nr, H, q, d);
                     free(wf);
                 }
@@ -2110,7 +2110,7 @@ static int run_gemma4(TriPiGguf *g, const char *gguf_path, const char *out_dir,
                 float *wf = (float *)malloc((size_t)nr * (size_t)H * sizeof(float));
                 if (!wf) { free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
                 for (int i = 0; i < nr; i++) rids[i] = r0 + i;
-                tripi_v2_dequant_rows_f32(temb->ptr, temb->ggml_type, rids, nr, H, wf);
+                tripi_v4_dequant_rows_f32(rt, temb->ptr, temb->ggml_type, rids, nr, H, wf);
                 if (strcmp(head_fmt, "q4m") == 0) {
                     size_t sz = (size_t)(g1 - g0) * (size_t)(H / 128) * 3840u;
                     out = (uint8_t *)malloc(sz);
@@ -2247,7 +2247,7 @@ static size_t anima_cpu_pack_q8(const float *w, int N, int K, uint8_t *dst) {
             }
         }
     }
-    tripi_v2_pack_q8_0_to_q8i8mm4(q8_raw, N, K, dst);
+    tripi_v4_pack_q8_0_to_q8i8mm4(q8_raw, N, K, dst);
     free(q8_raw);
     return (size_t)(N / 4) * (size_t)(K / 64) * 272u;
 }
@@ -2535,9 +2535,10 @@ static void print_usage(const char *prog) {
 
 int main(int argc, char **argv) {
     {
-        uint32_t abi_got = 0, abi_exp = 0;
-        if (tripi_v2_check_abi(&abi_got, &abi_exp) != 0) {
-            fprintf(stderr, "tripi-pack-npu: libtripi_v2 ABI mismatch: runtime=0x%08x expected=0x%08x\n", abi_got, abi_exp);
+        uint32_t abi_got = tripi_v4_abi_version();
+        if (abi_got != TRIPI_V4_ABI_VERSION) {
+            fprintf(stderr, "tripi-pack-npu: libtripi_v4 ABI mismatch: runtime=0x%08x expected=0x%08x\n",
+                    abi_got, (uint32_t)TRIPI_V4_ABI_VERSION);
             return 1;
         }
     }
@@ -2602,20 +2603,36 @@ int main(int argc, char **argv) {
         memcpy(CIX_CPUS, tripi_cpu_topo()->workers, 7 * sizeof(int));
         CIX_CPUS[7] = tripi_cpu_topo()->host;
     }
-    tripi_v2_init_pool(n_threads > 8 ? 8 : n_threads, CIX_CPUS);
+    TriPiRuntimeConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    rcfg.struct_size  = sizeof(rcfg);
+    rcfg.worker_count = (uint32_t)(n_threads > 8 ? 8 : (n_threads > 0 ? n_threads : 1));
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) rcfg.cpu_ids[i] = CIX_CPUS[i];
+    TriPiRuntime *rt = NULL;
+    if (tripi_runtime_create(&rcfg, &rt) != TRIPI_OK || !rt) {
+        fprintf(stderr, "error: failed to create TriPiRuntime\n");
+        return 1;
+    }
 
     if (strcmp(mode, "anima-q8") == 0 || strcmp(mode, "anima-q4t") == 0) {
         bool is_q4t = (strcmp(mode, "anima-q4t") == 0);
         double eff_ratio = (npu_ratio >= 0.0) ? npu_ratio : (is_q4t ? 0.20 : 0.15);
-        return run_anima_pack(gguf_path, out_dir, is_q4t, eff_ratio, l_start, l_end);
+        int arc = run_anima_pack(gguf_path, out_dir, is_q4t, eff_ratio, l_start, l_end);
+        tripi_runtime_destroy(rt);
+        return arc;
     }
 
     TriPiGguf *g = tripi_gguf_open(gguf_path);
-    if (!g) { fprintf(stderr, "error: failed to open %s\n", gguf_path); return 1; }
+    if (!g) {
+        fprintf(stderr, "error: failed to open %s\n", gguf_path);
+        tripi_runtime_destroy(rt);
+        return 1;
+    }
 
     int rc = 0;
     if (strcmp(mode, "moe-q4m") == 0) {
-        rc = run_moe_q4m(g, out_dir, split_e, max_layers);
+        rc = run_moe_q4m(rt, g, out_dir, split_e, max_layers);
     } else if (strcmp(mode, "dense-q4t") == 0 || strcmp(mode, "dense-tern") == 0 || strcmp(mode, "flung-q4t") == 0) {
         if (strcmp(mode, "flung-q4t") == 0) {
             if (ff_npu   < 0) ff_npu   = 1536;
@@ -2626,15 +2643,16 @@ int main(int argc, char **argv) {
             if (attn_npu < 0) attn_npu = 0;
             if (wo_npu   < 0) wo_npu   = 0;
         }
-        rc = run_dense_27b(g, gguf_path, out_dir, strcmp(mode, "dense-tern") == 0,
+        rc = run_dense_27b(rt, g, gguf_path, out_dir, strcmp(mode, "dense-tern") == 0,
                            ff_npu, attn_npu, wo_npu, tscale_f16, l_start, l_end);
     } else if (strcmp(mode, "gemma4-q4t") == 0 || strcmp(mode, "gemma4-rco") == 0 || strcmp(mode, "gemma4-q8") == 0) {
-        rc = run_gemma4(g, gguf_path, out_dir, mode, recipe_path, gsq_clip, max_layers, pack_head);
+        rc = run_gemma4(rt, g, gguf_path, out_dir, mode, recipe_path, gsq_clip, max_layers, pack_head);
     } else {
         fprintf(stderr, "error: unknown mode '%s'\n", mode);
         rc = 2;
     }
 
     tripi_gguf_close(g);
+    tripi_runtime_destroy(rt);
     return rc;
 }

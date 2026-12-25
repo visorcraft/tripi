@@ -14,8 +14,10 @@
 
 #include "tripi_engine_c.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 #include "test_harness.h"
+
+struct TriPiV4Moe *tripi_engine_v4_moe(TriPiEngine *eng);
 
 static double smol_mono_sec(void) {
     struct timespec ts;
@@ -132,8 +134,10 @@ int test_smol_engine_batched_ckpt(void) {
     EXPECT(flat_pf != NULL && pf_arg != NULL, "alloc batch prefill buffers");
     int off = 0;
     EXPECT(tripi_engine_bind_context(eng) == 0, "bind SmolSwarm context");
+    TriPiV4Moe *m = tripi_engine_v4_moe(eng);
+    EXPECT(m != NULL, "SmolSwarm v4_moe handle");
     for (int b = 0; b < 4; b++) {
-        EXPECT(tripi_v2_moe_slot_reset(sids[b]) == 0, "slot_reset %d", b);
+        EXPECT(tripi_v4_moe_slot_reset(m, sids[b]) == 0, "slot_reset %d", b);
         memcpy(flat_pf + off, pids[b], (size_t)plen[b] * sizeof(int32_t));
         off += plen[b];
     }
@@ -154,12 +158,12 @@ int test_smol_engine_batched_ckpt(void) {
     free(pf_arg);
 
     /* Save turn-boundary checkpoint of slot 0 at pos=plen[0] into slot 4 (RAM copy) and serialized blob */
-    EXPECT(tripi_v2_moe_slot_copy(4, 0) == 0, "slot_copy 0->4");
-    size_t blob_sz = tripi_v2_moe_slot_serialized_size(4);
+    EXPECT(tripi_v4_moe_slot_copy(m, 4, 0) == 0, "slot_copy 0->4");
+    size_t blob_sz = tripi_v4_moe_slot_serialized_size(m, 4);
     EXPECT(blob_sz > 1024u, "serialized GDN+KV checkpoint size > 1 KiB (got %zu)", blob_sz);
     uint8_t *blob = (uint8_t *)malloc(blob_sz);
     size_t wrote = 0;
-    EXPECT(blob != NULL && tripi_v2_moe_slot_serialize(4, blob, blob_sz, &wrote) == 0 && wrote == blob_sz,
+    EXPECT(blob != NULL && tripi_v4_moe_slot_serialize(m, 4, blob, blob_sz, &wrote) == 0 && wrote == blob_sz,
            "slot_serialize GDN+KV checkpoint");
 
     /* Run 7 batched decode steps at B=4 and measure throughput */
@@ -182,7 +186,7 @@ int test_smol_engine_batched_ckpt(void) {
 
     /* 3. Restore checkpoint from serialized blob into slot 5 and verify exact parity on steps 1..7 */
     int restored_pos = -1;
-    EXPECT(tripi_v2_moe_slot_deserialize(5, blob, blob_sz, &restored_pos) == 0 && restored_pos == plen[0],
+    EXPECT(tripi_v4_moe_slot_deserialize(m, 5, blob, blob_sz, &restored_pos) == 0 && restored_pos == plen[0],
            "slot_deserialize into slot 5 (pos=%d want %d)", restored_pos, plen[0]);
     free(blob);
 
@@ -202,7 +206,7 @@ int test_smol_engine_batched_ckpt(void) {
 
     /* 4. Batched snapshot + verify + partial commit rollback check on slot 4 */
     int sid4 = 4;
-    EXPECT(tripi_v2_moe_batch_snapshot(1, &sid4) == 0, "batch_snapshot slot 4");
+    EXPECT(tripi_v4_moe_batch_snapshot(m, 1, &sid4) == 0, "batch_snapshot slot 4");
     int32_t ver_toks[3] = { ref_toks[0][0], ref_toks[0][1], 999 };
     int32_t ver_out[3]  = { -1, -1, -1 };
     int p4 = plen[0];
@@ -213,7 +217,7 @@ int test_smol_engine_batched_ckpt(void) {
            "batch verify greedy match: got (%d,%d) want (%d,%d)",
            ver_out[0], ver_out[1], ref_toks[0][1], ref_toks[0][2]);
     int n_acc = 2, m_ver = 3;
-    EXPECT(tripi_v2_moe_batch_commit(1, &sid4, &p4, &n_acc, &m_ver) == 0,
+    EXPECT(tripi_v4_moe_batch_commit(m, 1, &sid4, &p4, &n_acc, &m_ver) == 0,
            "batch_commit partial accept (2 of 3)");
     int p4_after = plen[0] + 2;
     int32_t c4_after = ref_toks[0][2];
@@ -224,7 +228,7 @@ int test_smol_engine_batched_ckpt(void) {
            n4_after, ref_toks[0][3]);
 
     for (int b = 0; b < 4; b++) free(pids[b]);
-    tripi_v2_moe_slot_free_all();
+    tripi_v4_moe_slot_free_all(m);
     tripi_engine_unbind_context(eng);
     tripi_engine_destroy(eng);
 
@@ -265,8 +269,10 @@ int test_smol_engine_batched_ckpt(void) {
         EXPECT(nflat != NULL && narg != NULL, "alloc NPU batch prefill buffers");
         int noff = 0;
         EXPECT(tripi_engine_bind_context(neng) == 0, "bind NPU+GPU SmolSwarm context");
+        TriPiV4Moe *nm = tripi_engine_v4_moe(neng);
+        EXPECT(nm != NULL, "NPU SmolSwarm v4_moe handle");
         for (int b = 0; b < 4; b++) {
-            EXPECT(tripi_v2_moe_slot_reset(sids[b]) == 0, "NPU slot_reset %d", b);
+            EXPECT(tripi_v4_moe_slot_reset(nm, sids[b]) == 0, "NPU slot_reset %d", b);
             memcpy(nflat + noff, npids[b], (size_t)nplen[b] * sizeof(int32_t));
             noff += nplen[b];
         }
@@ -286,7 +292,7 @@ int test_smol_engine_batched_ckpt(void) {
         free(nflat);
         free(narg);
         nref0[0] = ncur[0];
-        EXPECT(tripi_v2_moe_slot_copy(4, 0) == 0, "NPU slot_copy 0->4");
+        EXPECT(tripi_v4_moe_slot_copy(nm, 4, 0) == 0, "NPU slot_copy 0->4");
 
         double nt0 = smol_mono_sec();
         for (int s = 1; s < 16; s++) {
@@ -320,7 +326,7 @@ int test_smol_engine_batched_ckpt(void) {
         }
 
         for (int b = 0; b < 4; b++) free(npids[b]);
-        tripi_v2_moe_slot_free_all();
+        tripi_v4_moe_slot_free_all(nm);
         tripi_engine_unbind_context(neng);
         tripi_engine_destroy(neng);
     }

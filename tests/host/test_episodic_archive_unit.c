@@ -24,7 +24,7 @@
 #include "tripi_pld.h"
 #include "tripi_recall_plan.h"
 #include "tripi_tokenizer.h"
-#include "tripi_v2.h"
+#include "tripi_v4_families.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -79,9 +79,9 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
     return 0;
 }
 
-void tripi_v2_dequant_rows_f32(const uint8_t *src, int type, const int32_t *row_ids,
+void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, const int32_t *row_ids,
                                int n_rows, int K, float *out_f32) {
-    (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
+    (void)rt; (void)src; (void)type; (void)row_ids; (void)n_rows; (void)K; (void)out_f32;
 }
 
 /* ============================================================================

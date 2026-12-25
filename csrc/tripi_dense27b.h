@@ -21,6 +21,8 @@ extern "C" {
 #endif
 
 typedef struct TriPiDense27BRunner TriPiDense27BRunner;
+struct TriPiRuntime;
+struct TriPiV4Moe;
 
 typedef struct {
     uint64_t chunks_run;
@@ -49,6 +51,7 @@ TriPiDense27BRunner *tripi_dense27b_open(
     size_t err_cap
 );
 
+void tripi_dense27b_attach_v4(TriPiDense27BRunner *r, struct TriPiRuntime *rt, struct TriPiV4Moe *moe);
 void tripi_dense27b_close(TriPiDense27BRunner *r);
 
 void tripi_dense27b_info(const TriPiDense27BRunner *r, TriPiNpuDenseInfo *out);

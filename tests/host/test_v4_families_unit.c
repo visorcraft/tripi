@@ -1,0 +1,1878 @@
+/*
+ * test_v4_families_unit.c - Permanent portable host verification suite for libtripi_v4.
+ *
+ * Exercises EVERY migrated libtripi_v4 model family, kernel, packer, quantized KV
+ * attention path, speculative rollback / tree commit, MHSP v1, continuous batching,
+ * and concurrent dual-TriPiRuntime execution on x86_64 AND ARM64 under:
+ *   - ASan + UBSan + LSan (detect_leaks=1, 0 leaks, 0 errors)
+ *   - ThreadSanitizer     (halt_on_error=1, 0 data races)
+ *
+ * Suites:
+ *   1. Packers (Q4_g32, Q8_i8mm4, Q3K_FAST, IQ1M_FAST), MatVec/MatMul, BF16 linear,
+ *      dequant rows, FWHT involution, and batched stochastic speculative verify (F32/F16)
+ *   2. Attention & Flash-Decode across F16, Q8_0, Q4_0, HAD4, K8V4_HAD, SWA+sinks,
+ *      bounded ring KV, custom block masks, and paged M=1 attention
+ *   3. Family 1: Dense GQA (TriPiV4Dense) — prefill/step parity, LoRA, head_slice, logits
+ *   4. Family 2A: Standard MoE + Shared Expert + Q8_0 KV + Ring KV + Continuous Batching
+ *   5. Family 2B: Pre-Attn ReLU MoE + SWA (SmallThinker)
+ *   6. Family 2C: ShortConv 3-tap & 7-tap + LFM3 gated Q + sandwich norms (LFM2/LFM3)
+ *   7. Family 2D: GDN + Hadamard Rotation + Aux + Spec Rollback + Tree Commit (Qwen3.5/Bonsai)
+ *   8. Family 2E: LoopRes Recurrent-Depth Routing (Sabi-Noema-1.5)
+ *   9. Family 2F: Relay + Multi-Loop + Glimmer (embd_rms_norm, logit_scale, softcap)
+ *  10. Family 2G: ZAYA1.5 (CCA conv + EDA router + res_scale_in + canvas commit)
+ *  11. Family 3: Qwen4 (4-stream HC + GDN + QSA + MoE + Native MTP + MHSP v1 + B=2 batching)
+ *  12. Family 4 & 5: GPT-OSS (MXFP4 + SWA/Full + Sinks + YaRN + biases) + Eagle3 Drafter
+ *  13. Concurrent Dual TriPiRuntime Stress: two independent TriPiRuntime instances
+ *      running parallel matmul, Flash-Decode attention, and multi-family forward passes
+ *      (Dense, MoE, Qwen4, GPT-OSS) simultaneously with exact golden parity (TSan + ASan).
+ */
+#define _GNU_SOURCE
+
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
+#include "tripi_kv.h"
+#include "tripi_kv_hadamard.h"
+#include "tripi_quant_common.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* GGML type codes used by libtripi_v4 */
+#define GGML_T_F32   0
+#define GGML_T_F16   1
+#define GGML_T_Q8_0  8
+#define GGML_T_Q3_K  11
+#define GGML_T_Q4_K  12
+#define GGML_T_Q5_K  13
+#define GGML_T_Q6_K  14
+#define GGML_T_IQ1_M 29
+#define GGML_T_BF16  30
+#define GGML_T_MXFP4 39
+
+static _Atomic int g_checks = 0;
+
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s -- ", __FILE__, __LINE__, #cond); \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n"); \
+        exit(1); \
+    } \
+    atomic_fetch_add(&g_checks, 1); \
+} while (0)
+
+/* ============================================================================
+ * Deterministic PRNG, FP16/BF16 Helpers, and Leak-Free Test Allocator
+ * ============================================================================ */
+
+static uint64_t rng_next(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *s = x;
+    return x * 2685821657736338717ULL;
+}
+
+static float rng_f32(uint64_t *s, float scale) {
+    uint32_t u = (uint32_t)(rng_next(s) >> 40);
+    return (((float)u / (float)(1u << 24)) * 2.0f - 1.0f) * scale;
+}
+
+static uint16_t f32_to_bf16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static uint16_t f32_to_fp16(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+static float fp16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t u;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            float v = ldexpf((float)mant, -24);
+            return sign ? -v : v;
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Simple tracking allocator so every suite frees 100% of synthetic buffers cleanly */
+typedef struct TestAllocNode {
+    struct TestAllocNode *next;
+    void                 *ptr;
+} TestAllocNode;
+
+typedef struct {
+    TestAllocNode *head;
+} TestBag;
+
+static void *bag_calloc(TestBag *bag, size_t nbytes) {
+    size_t sz = nbytes ? nbytes : 64u;
+    void *p = NULL;
+    if (posix_memalign(&p, 64u, sz) != 0 || !p) {
+        fprintf(stderr, "OOM allocating %zu bytes\n", sz);
+        exit(1);
+    }
+    memset(p, 0, sz);
+    TestAllocNode *node = (TestAllocNode *)malloc(sizeof(*node));
+    CHECK(node != NULL, "alloc node");
+    node->ptr  = p;
+    node->next = bag->head;
+    bag->head  = node;
+    return p;
+}
+
+static void bag_free(TestBag *bag) {
+    TestAllocNode *cur = bag->head;
+    while (cur) {
+        TestAllocNode *nxt = cur->next;
+        free(cur->ptr);
+        free(cur);
+        cur = nxt;
+    }
+    bag->head = NULL;
+}
+
+static float *mk_f32(TestBag *bag, uint64_t *rng, size_t n, float scale) {
+    float *p = (float *)bag_calloc(bag, n * sizeof(float));
+    for (size_t i = 0; i < n; i++) p[i] = rng_f32(rng, scale);
+    return p;
+}
+
+static float *mk_ones(TestBag *bag, size_t n, float val) {
+    float *p = (float *)bag_calloc(bag, n * sizeof(float));
+    for (size_t i = 0; i < n; i++) p[i] = val;
+    return p;
+}
+
+static uint16_t *mk_bf16(TestBag *bag, uint64_t *rng, size_t n, float scale) {
+    uint16_t *p = (uint16_t *)bag_calloc(bag, n * sizeof(uint16_t));
+    for (size_t i = 0; i < n; i++) p[i] = f32_to_bf16(rng_f32(rng, scale));
+    return p;
+}
+
+/* Build valid Q8_0 weight matrix [N, K] (K % 32 == 0) */
+static uint8_t *mk_q8_0(TestBag *bag, uint64_t *rng, int N, int K, float scale) {
+    CHECK((K % 32) == 0, "Q8_0 K=%d", K);
+    size_t rb = tripi_ggml_row_bytes(GGML_T_Q8_0, K);
+    uint8_t *buf = (uint8_t *)bag_calloc(bag, (size_t)N * rb);
+    const int nb = K / 32;
+    for (int r = 0; r < N; r++) {
+        uint8_t *row = buf + (size_t)r * rb;
+        for (int b = 0; b < nb; b++) {
+            float vals[32];
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                vals[i] = rng_f32(rng, scale);
+                float a = fabsf(vals[i]);
+                if (a > amax) amax = a;
+            }
+            uint16_t dh = f32_to_fp16(amax / 127.0f);
+            float df = fp16_to_f32(dh);
+            float inv = (df > 0.0f) ? (1.0f / df) : 0.0f;
+            uint8_t *blk = row + (size_t)b * 34u;
+            memcpy(blk, &dh, 2u);
+            for (int i = 0; i < 32; i++) {
+                int q = (int)lrintf(vals[i] * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                ((int8_t *)(blk + 2))[i] = (int8_t)q;
+            }
+        }
+    }
+    return buf;
+}
+
+/* Build valid MXFP4 weight matrix [N, K] (K % 32 == 0, 17 bytes per 32-elem block) */
+static uint8_t *mk_mxfp4(TestBag *bag, uint64_t *rng, int N, int K) {
+    CHECK((K % 32) == 0, "MXFP4 K=%d", K);
+    size_t rb = tripi_ggml_row_bytes(GGML_T_MXFP4, K);
+    CHECK(rb == (size_t)(K / 32) * 17u, "MXFP4 row bytes %zu", rb);
+    uint8_t *buf = (uint8_t *)bag_calloc(bag, (size_t)N * rb);
+    const int nb = K / 32;
+    for (int r = 0; r < N; r++) {
+        uint8_t *row = buf + (size_t)r * rb;
+        for (int b = 0; b < nb; b++) {
+            uint8_t *blk = row + (size_t)b * 17u;
+            /* E8M0 exponent ~ 121..124 -> small finite scales ~ 2^-6 .. 2^-3 */
+            blk[0] = (uint8_t)(121u + (rng_next(rng) & 3u));
+            for (int i = 0; i < 16; i++) {
+                blk[1 + i] = (uint8_t)(rng_next(rng) & 0xFFu);
+            }
+        }
+    }
+    return buf;
+}
+
+/* Build valid Q4_K / Q5_K / Q6_K / Q3_K / IQ1_M superblock matrices (K % 256 == 0) */
+static uint8_t *mk_superblocks(TestBag *bag, uint64_t *rng, int ggml_type, int N, int K) {
+    CHECK((K % 256) == 0, "superblock K=%d", K);
+    size_t rb = tripi_ggml_row_bytes(ggml_type, K);
+    CHECK(rb > 0u, "row_bytes type=%d K=%d", ggml_type, K);
+    uint8_t *buf = (uint8_t *)bag_calloc(bag, (size_t)N * rb);
+    const int nb = K / 256;
+    const size_t sb = rb / (size_t)nb;
+    for (int r = 0; r < N; r++) {
+        uint8_t *row = buf + (size_t)r * rb;
+        for (int b = 0; b < nb; b++) {
+            uint8_t *blk = row + (size_t)b * sb;
+            for (size_t i = 0; i < sb; i++) blk[i] = (uint8_t)(rng_next(rng) & 0xFFu);
+            /* Force finite small FP16 scale fields so dequant never produces NaN/Inf */
+            uint16_t d1 = f32_to_fp16(0.02f + 0.01f * (float)(b & 3));
+            uint16_t d2 = f32_to_fp16(0.01f + 0.005f * (float)(r & 3));
+            if (ggml_type == GGML_T_Q4_K || ggml_type == GGML_T_Q5_K) {
+                memcpy(blk + 0, &d1, 2u);
+                memcpy(blk + 2, &d2, 2u);
+            } else if (ggml_type == GGML_T_Q6_K) {
+                memcpy(blk + 208, &d1, 2u);
+            } else if (ggml_type == GGML_T_Q3_K) {
+                memcpy(blk + 108, &d1, 2u);
+            } else if (ggml_type == GGML_T_IQ1_M) {
+                /* IQ1_M packs scales inside uint16_t scales[4] at offset 48..55 */
+                for (int s = 0; s < 4; s++) {
+                    uint16_t sv = (uint16_t)(0x1111u + (uint16_t)((rng_next(rng) & 0x0333u)));
+                    memcpy(blk + 48 + s * 2, &sv, 2u);
+                }
+            }
+        }
+    }
+    return buf;
+}
+
+static TriPiRuntime *mk_runtime(uint32_t workers) {
+    TriPiRuntimeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    cfg.struct_size  = sizeof(cfg);
+    cfg.worker_count = workers;
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) cfg.cpu_ids[i] = -1;
+    TriPiRuntime *rt = NULL;
+    CHECK(tripi_runtime_create(&cfg, &rt) == TRIPI_OK && rt != NULL, "tripi_runtime_create(%u)", workers);
+    return rt;
+}
+
+static float max_abs_diff(const float *a, const float *b, size_t n) {
+    float mx = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        CHECK(isfinite(a[i]) && isfinite(b[i]), "non-finite at idx=%zu (a=%g b=%g)", i, a[i], b[i]);
+        float d = fabsf(a[i] - b[i]);
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+
+static int32_t argmax_f32(const float *x, int n) {
+    int32_t best = 0;
+    float bv = x[0];
+    for (int i = 1; i < n; i++) {
+        if (x[i] > bv) { bv = x[i]; best = i; }
+    }
+    return best;
+}
+
+/* ============================================================================
+ * Suite 1: Packers, Linear Kernels, Row Dequant, FWHT & Stochastic Verify
+ * ============================================================================ */
+static void test_suite_1_packers_linear_and_verify(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x1111222233334444ULL;
+
+    CHECK(tripi_v4_abi_version() == TRIPI_V4_ABI_VERSION, "v4 ABI version");
+    TriPiRuntime *rt = mk_runtime(2u);
+    CHECK(tripi_runtime_get_spawned_threads(rt) == 2, "spawned threads");
+    CHECK(tripi_runtime_get_active_threads(rt) == 2, "active threads");
+    CHECK(tripi_runtime_set_active_threads(rt, 1) == 1, "set active=1");
+    CHECK(tripi_runtime_set_active_threads(rt, 2) == 2, "set active=2");
+    TriPiRuntimeStats rstats;
+    CHECK(tripi_runtime_stats(rt, &rstats) == TRIPI_OK && rstats.worker_count == 2u, "runtime stats");
+
+    CHECK(tripi_v4_row_type_supported(GGML_T_Q8_0, 64) == 1, "Q8_0 supported");
+    CHECK(tripi_v4_row_type_supported(GGML_T_Q4_K, 256) == 1, "Q4_K supported");
+    CHECK(tripi_v4_row_type_supported(GGML_T_MXFP4, 64) == 1, "MXFP4 supported");
+
+    const int N = 32, K = 256, M = 4;
+    float *x = mk_f32(&bag, &rng, (size_t)M * (size_t)K, 0.5f);
+    float *y_mv = (float *)bag_calloc(&bag, (size_t)N * sizeof(float));
+    float *y_mm = (float *)bag_calloc(&bag, (size_t)M * (size_t)N * sizeof(float));
+    float *w_ref = (float *)bag_calloc(&bag, (size_t)N * (size_t)K * sizeof(float));
+    int32_t rids[32];
+    for (int i = 0; i < N; i++) rids[i] = i;
+
+    /* Helper lambda-style loop over packed formats */
+    const int src_types[5] = { GGML_T_Q4_K, GGML_T_Q8_0, GGML_T_Q5_K, GGML_T_Q6_K, GGML_T_Q3_K };
+    const int dst_fmts[5]  = {
+        TRIPI_V4_FMT_Q4_G32, TRIPI_V4_FMT_Q8_I8MM4, TRIPI_V4_FMT_Q8_I8MM4,
+        TRIPI_V4_FMT_Q8_I8MM4, TRIPI_V4_FMT_Q3K_FAST
+    };
+    for (int tc = 0; tc < 5; tc++) {
+        uint8_t *w_raw = (src_types[tc] == GGML_T_Q8_0)
+            ? mk_q8_0(&bag, &rng, N, K, 0.25f)
+            : mk_superblocks(&bag, &rng, src_types[tc], N, K);
+
+        /* Reference FP32 weights via tripi_v4_dequant_rows_f32 */
+        tripi_v4_dequant_rows_f32(rt, w_raw, src_types[tc], rids, N, K, w_ref);
+
+        size_t packed_sz = 0;
+        if (dst_fmts[tc] == TRIPI_V4_FMT_Q4_G32)       packed_sz = (size_t)(N / 4) * (size_t)(K / 64) * 160u;
+        else if (dst_fmts[tc] == TRIPI_V4_FMT_Q8_I8MM4) packed_sz = (size_t)(N / 4) * (size_t)(K / 64) * 272u;
+        else if (dst_fmts[tc] == TRIPI_V4_FMT_Q3K_FAST) packed_sz = (size_t)(N / 4) * (size_t)(K / 256) * 464u;
+        uint8_t *w_pk = (uint8_t *)bag_calloc(&bag, packed_sz);
+
+        if (src_types[tc] == GGML_T_Q4_K)      tripi_v4_pack_q4k_to_q4g32(w_raw, N, K, w_pk);
+        else if (src_types[tc] == GGML_T_Q8_0) tripi_v4_pack_q8_0_to_q8i8mm4(w_raw, N, K, w_pk);
+        else if (src_types[tc] == GGML_T_Q5_K) tripi_v4_pack_q5k_to_q8i8mm4(w_raw, N, K, w_pk);
+        else if (src_types[tc] == GGML_T_Q6_K) tripi_v4_pack_q6k_to_q8i8mm4(w_raw, N, K, w_pk);
+        else if (src_types[tc] == GGML_T_Q3_K) tripi_v4_pack_q3k_to_q3kfast(w_raw, N, K, w_pk);
+
+        CHECK(tripi_v4_test_matvec(rt, w_pk, dst_fmts[tc], N, K, x, y_mv, 1) >= 0.0, "matvec fmt=%d", dst_fmts[tc]);
+        CHECK(tripi_v4_test_matmul(rt, w_pk, dst_fmts[tc], N, K, M, x, y_mm, 1) >= 0.0, "matmul fmt=%d", dst_fmts[tc]);
+
+        for (int m = 0; m < M; m++) {
+            for (int r = 0; r < N; r++) {
+                double ref = 0.0, wn2 = 0.0, xn2 = 0.0;
+                for (int k = 0; k < K; k++) {
+                    double wk = (double)w_ref[(size_t)r * K + k];
+                    double xk = (double)x[(size_t)m * K + k];
+                    ref += wk * xk;
+                    wn2 += wk * wk;
+                    xn2 += xk * xk;
+                }
+                float got = y_mm[(size_t)m * N + r];
+                float err = fabsf(got - (float)ref);
+                float tol = 0.02f * (float)sqrt(wn2 * xn2) + 0.05f;
+                CHECK(isfinite(got) && err <= tol, "pack mm tc=%d m=%d r=%d got=%g ref=%g err=%g tol=%g",
+                      tc, m, r, got, (float)ref, err, tol);
+                if (m == 0) {
+                    float mv_err = fabsf(y_mv[r] - (float)ref);
+                    CHECK(isfinite(y_mv[r]) && mv_err <= tol, "pack mv tc=%d r=%d err=%g tol=%g", tc, r, mv_err, tol);
+                }
+            }
+        }
+    }
+
+    /* IQ1_M -> IQ1M_FAST pack + matvec/matmul */
+    {
+        uint8_t *w_iq = mk_superblocks(&bag, &rng, GGML_T_IQ1_M, N, K);
+        uint8_t *w_pk = (uint8_t *)bag_calloc(&bag, (size_t)(N / 4) * (size_t)(K / 256) * 304u);
+        tripi_v4_pack_iq1m_to_iq1mfast(w_iq, N, K, w_pk);
+        tripi_v4_dequant_rows_f32(rt, w_iq, GGML_T_IQ1_M, rids, N, K, w_ref);
+        CHECK(tripi_v4_test_matvec(rt, w_pk, TRIPI_V4_FMT_IQ1M_FAST, N, K, x, y_mv, 1) >= 0.0, "iq1m mv");
+        CHECK(tripi_v4_test_matmul(rt, w_pk, TRIPI_V4_FMT_IQ1M_FAST, N, K, M, x, y_mm, 1) >= 0.0, "iq1m mm");
+        for (int r = 0; r < N; r++) {
+            double ref = 0.0, wn2 = 0.0, xn2 = 0.0;
+            for (int k = 0; k < K; k++) {
+                double wk = (double)w_ref[(size_t)r * K + k];
+                double xk = (double)x[k];
+                ref += wk * xk; wn2 += wk * wk; xn2 += xk * xk;
+            }
+            float tol = 0.03f * (float)sqrt(wn2 * xn2) + 0.05f;
+            CHECK(isfinite(y_mv[r]) && fabsf(y_mv[r] - (float)ref) <= tol,
+                  "iq1m mv r=%d got=%g ref=%g err=%g tol=%g", r, y_mv[r], (float)ref, fabsf(y_mv[r] - (float)ref), tol);
+        }
+    }
+
+    /* BF16 linear + dequant_rows_to_q8 / f32s / bf16_to_q8 */
+    {
+        uint16_t *w_bf = mk_bf16(&bag, &rng, (size_t)N * (size_t)K, 0.2f);
+        tripi_v4_bf16_linear(rt, w_bf, N, K, M, x, y_mm);
+        for (int m = 0; m < M; m++) {
+            for (int r = 0; r < N; r++) {
+                double ref = 0.0;
+                for (int k = 0; k < K; k++) {
+                    uint32_t u = (uint32_t)w_bf[(size_t)r * K + k] << 16;
+                    float wf;
+                    memcpy(&wf, &u, sizeof(wf));
+                    ref += (double)wf * (double)x[(size_t)m * K + k];
+                }
+                CHECK(fabsf(y_mm[(size_t)m * N + r] - (float)ref) < 1e-3f, "bf16 linear parity");
+            }
+        }
+        int8_t   *q8_out = (int8_t *)bag_calloc(&bag, (size_t)N * (size_t)K);
+        uint16_t *d_f16  = (uint16_t *)bag_calloc(&bag, (size_t)N * (size_t)(K / 32) * sizeof(uint16_t));
+        float    *d_f32  = (float *)bag_calloc(&bag, (size_t)N * (size_t)(K / 32) * sizeof(float));
+        uint8_t  *w_q8   = mk_q8_0(&bag, &rng, N, K, 0.25f);
+        CHECK(tripi_v4_dequant_rows_to_q8(rt, w_q8, GGML_T_Q8_0, rids, N, K, q8_out, d_f16) == 0, "dequant to q8");
+        CHECK(tripi_v4_dequant_rows_to_q8_f32s(rt, w_q8, GGML_T_Q8_0, rids, N, K, q8_out, d_f32) == 0, "dequant to q8 f32s");
+        CHECK(tripi_v4_bf16_to_q8(rt, w_bf, rids, N, K, q8_out, d_f16) == 0, "bf16 to q8");
+    }
+
+    /* FWHT involution: FWHT(FWHT(v)) == v (with & without signs) */
+    {
+        float *v0 = mk_f32(&bag, &rng, (size_t)4 * 64u, 1.0f);
+        float *v1 = (float *)bag_calloc(&bag, (size_t)4 * 64u * sizeof(float));
+        float *signs = (float *)bag_calloc(&bag, 64u * sizeof(float));
+        for (int i = 0; i < 64; i++) signs[i] = (i & 1) ? -1.0f : 1.0f;
+        memcpy(v1, v0, 4u * 64u * sizeof(float));
+        tripi_v4_fwht_rows_f32(rt, v1, 4, 64, 32, NULL);
+        tripi_v4_fwht_rows_f32(rt, v1, 4, 64, 32, NULL);
+        CHECK(max_abs_diff(v0, v1, 4u * 64u) < 1e-4f, "FWHT involution");
+
+        memcpy(v1, v0, 4u * 64u * sizeof(float));
+        tripi_v4_fwht_rows_f32(rt, v1, 4, 64, 32, signs);
+        /* Inverse of diag(s)*H is H*diag(s) -> apply FWHT then multiply by signs */
+        tripi_v4_fwht_rows_f32(rt, v1, 4, 64, 32, NULL);
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 64; c++) v1[r * 64 + c] *= signs[c];
+        }
+        CHECK(max_abs_diff(v0, v1, 4u * 64u) < 1e-4f, "FWHT signed involution");
+    }
+
+    /* Batched Stochastic Speculative Verify (F32 + F16) */
+    {
+        const int B = 2, V = 32, Ks = 4, Km = 3;
+        float    *lg32 = mk_f32(&bag, &rng, (size_t)B * (size_t)Ks * (size_t)V, 1.5f);
+        uint16_t *lg16 = (uint16_t *)bag_calloc(&bag, (size_t)B * (size_t)Ks * (size_t)V * sizeof(uint16_t));
+        for (size_t i = 0; i < (size_t)B * Ks * V; i++) lg16[i] = f32_to_fp16(lg32[i]);
+        /* Make batch 0 greedy match draft[0..1], reject draft[2] */
+        lg32[0 * Ks * V + 0 * V + 5] = 20.0f; lg16[0 * Ks * V + 0 * V + 5] = f32_to_fp16(20.0f);
+        lg32[0 * Ks * V + 1 * V + 9] = 20.0f; lg16[0 * Ks * V + 1 * V + 9] = f32_to_fp16(20.0f);
+        lg32[0 * Ks * V + 2 * V + 12] = 20.0f; lg16[0 * Ks * V + 2 * V + 12] = f32_to_fp16(20.0f);
+
+        int32_t k_draft[2]    = { 3, 2 };
+        int32_t draft_toks[6] = { 5, 9, 3,  1, 2, 0 };
+        float   temps[2]      = { 0.0f, 0.8f };
+        int32_t top_ks[2]     = { 0, 8 };
+        float   top_ps[2]     = { 1.0f, 0.9f };
+        uint64_t rng32[2]     = { 12345ULL, 67890ULL };
+        uint64_t rng16[2]     = { 12345ULL, 67890ULL };
+        int32_t acc32[2] = {0}, bonus32[2] = {0};
+        int32_t acc16[2] = {0}, bonus16[2] = {0};
+
+        CHECK(tripi_v4_verify_stochastic_batch_f32(
+                  rt, B, V, Ks, Km, 0, lg32, k_draft, draft_toks, NULL, NULL,
+                  temps, top_ks, top_ps, rng32, acc32, bonus32) == 0, "verify f32");
+        CHECK(acc32[0] == 2 && bonus32[0] == 12, "greedy verify f32 acc=%d bonus=%d", acc32[0], bonus32[0]);
+        CHECK(acc32[1] >= 0 && acc32[1] <= 2 && bonus32[1] >= 0 && bonus32[1] < V, "stochastic verify f32");
+
+        CHECK(tripi_v4_verify_stochastic_batch_f16(
+                  rt, B, V, Ks, Km, 0, lg16, k_draft, draft_toks, NULL, NULL,
+                  temps, top_ks, top_ps, rng16, acc16, bonus16) == 0, "verify f16");
+        CHECK(acc16[0] == 2 && bonus16[0] == 12, "greedy verify f16 acc=%d bonus=%d", acc16[0], bonus16[0]);
+        CHECK(acc16[1] >= 0 && acc16[1] <= 2 && bonus16[1] >= 0 && bonus16[1] < V, "stochastic verify f16");
+    }
+
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 1: Packers, Linear, Dequant, FWHT & Stochastic Verify\n");
+}
+
+/* ============================================================================
+ * Suite 2: Attention & Flash-Decode (F16, Q8_0, Q4_0, HAD4, K8V4_HAD, Ring, Paged)
+ * ============================================================================ */
+static void ref_attn_f64(
+    const float *q, const float *k_f32, const float *v_f32, float *out,
+    int NH, int NKV, int HD, int M, int pos0, int swa_window, int kv_sinks,
+    float scale, int attn_mode, const uint8_t *block_mask
+) {
+    const int n_rep = NH / NKV;
+    const int tot_len = pos0 + M;
+    for (int m = 0; m < M; m++) {
+        const int cur_pos = pos0 + m;
+        for (int h = 0; h < NH; h++) {
+            const int kvh = h / n_rep;
+            const float *qh = q + ((size_t)m * NH + h) * HD;
+            double scores[512];
+            double mx = -1e300;
+            for (int p = 0; p < tot_len; p++) {
+                int vis = 0;
+                if (attn_mode == 0) {
+                    vis = (p <= cur_pos);
+                } else if (attn_mode == 1) {
+                    vis = 1;
+                } else {
+                    if (p < pos0) vis = 1;
+                    else vis = (block_mask[m * M + (p - pos0)] != 0);
+                }
+                if (vis && swa_window > 0 && (cur_pos + 1) > swa_window) {
+                    int s_eff = (kv_sinks > 0 && kv_sinks < swa_window) ? kv_sinks : 0;
+                    int t0 = cur_pos + 1 - (swa_window - s_eff);
+                    if (p >= s_eff && p < t0) vis = 0;
+                }
+                if (!vis) { scores[p] = -1e300; continue; }
+                const float *kh = k_f32 + ((size_t)p * NKV + kvh) * HD;
+                double dot = 0.0;
+                for (int d = 0; d < HD; d++) dot += (double)qh[d] * (double)kh[d];
+                scores[p] = dot * (double)scale;
+                if (scores[p] > mx) mx = scores[p];
+            }
+            double sum = 0.0;
+            for (int p = 0; p < tot_len; p++) {
+                if (scores[p] > -1e200) { scores[p] = exp(scores[p] - mx); sum += scores[p]; }
+                else scores[p] = 0.0;
+            }
+            double inv = (sum > 0.0) ? (1.0 / sum) : 0.0;
+            float *oh = out + ((size_t)m * NH + h) * HD;
+            for (int d = 0; d < HD; d++) {
+                double acc = 0.0;
+                for (int p = 0; p < tot_len; p++) {
+                    if (scores[p] > 0.0) acc += (scores[p] * inv) * (double)v_f32[((size_t)p * NKV + kvh) * HD + d];
+                }
+                oh[d] = (float)acc;
+            }
+        }
+    }
+}
+
+static void test_suite_2_attention_and_flash_decode(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x2222333344445555ULL;
+    TriPiRuntime *rt = mk_runtime(2u);
+
+    const int NH = 4, NKV = 2, HD = 32, TMAX = 350;
+    const float scale = 1.0f / sqrtf((float)HD);
+    float *k_f32 = mk_f32(&bag, &rng, (size_t)TMAX * NKV * HD, 0.5f);
+    float *v_f32 = mk_f32(&bag, &rng, (size_t)TMAX * NKV * HD, 0.5f);
+    uint16_t *k_f16 = (uint16_t *)bag_calloc(&bag, (size_t)TMAX * NKV * HD * sizeof(uint16_t));
+    uint16_t *v_f16 = (uint16_t *)bag_calloc(&bag, (size_t)TMAX * NKV * HD * sizeof(uint16_t));
+    for (size_t i = 0; i < (size_t)TMAX * NKV * HD; i++) {
+        k_f16[i] = f32_to_fp16(k_f32[i]);
+        v_f16[i] = f32_to_fp16(v_f32[i]);
+        k_f32[i] = fp16_to_f32(k_f16[i]);
+        v_f32[i] = fp16_to_f32(v_f16[i]);
+    }
+
+    /* 2A: Causal M=4, All-visible M=4, Custom Block-Mask M=4, SWA+sinks, and M=1 Flash-Decode (pos0=320) */
+    {
+        float *q4   = mk_f32(&bag, &rng, (size_t)4 * NH * HD, 0.5f);
+        float *got  = (float *)bag_calloc(&bag, (size_t)4 * NH * HD * sizeof(float));
+        float *ref  = (float *)bag_calloc(&bag, (size_t)4 * NH * HD * sizeof(float));
+
+        CHECK(tripi_v4_attn_f16_run(rt, q4, k_f16, v_f16, got, NH, NKV, HD, 4, 24, 0, scale, 0, 0) == 0, "attn f16 causal");
+        ref_attn_f64(q4, k_f32, v_f32, ref, NH, NKV, HD, 4, 24, 0, 0, scale, 0, NULL);
+        CHECK(max_abs_diff(got, ref, (size_t)4 * NH * HD) < 2e-3f, "attn f16 causal parity");
+
+        /* SWA + sinks */
+        CHECK(tripi_v4_attn_f16_run(rt, q4, k_f16, v_f16, got, NH, NKV, HD, 4, 24, 8, scale, 2, 0) == 0, "attn f16 swa");
+        ref_attn_f64(q4, k_f32, v_f32, ref, NH, NKV, HD, 4, 24, 8, 2, scale, 0, NULL);
+        CHECK(max_abs_diff(got, ref, (size_t)4 * NH * HD) < 2e-3f, "attn f16 swa+sinks parity");
+
+        /* Custom tree block mask */
+        uint8_t bm[16] = {
+            1, 0, 0, 0,
+            1, 1, 0, 0,
+            1, 0, 1, 0,
+            1, 1, 0, 1
+        };
+        CHECK(tripi_v4_attn_f16_run_masked(rt, q4, k_f16, v_f16, got, NH, NKV, HD, 4, 20, 0, scale, 0, 0, 2, bm) == 0,
+              "attn f16 custom mask");
+        ref_attn_f64(q4, k_f32, v_f32, ref, NH, NKV, HD, 4, 20, 0, 0, scale, 2, bm);
+        CHECK(max_abs_diff(got, ref, (size_t)4 * NH * HD) < 2e-3f, "attn f16 custom mask parity");
+
+        /* Long-context M=1 Flash-Decode split-K (pos0=320) */
+        CHECK(tripi_v4_attn_f16_run(rt, q4, k_f16, v_f16, got, NH, NKV, HD, 1, 320, 0, scale, 0, 0) == 0, "attn FD m1");
+        ref_attn_f64(q4, k_f32, v_f32, ref, NH, NKV, HD, 1, 320, 0, 0, scale, 0, NULL);
+        CHECK(max_abs_diff(got, ref, (size_t)NH * HD) < 2e-3f, "attn FD m1 parity");
+    }
+
+    /* 2B: Quantized KV formats (Q8_0, Q4_0, HAD4, K8V4_HAD) + Ring KV + Paged M=1 */
+    {
+        const int L = 64;
+        float *q1  = mk_f32(&bag, &rng, (size_t)NH * HD, 0.5f);
+        float *ref = (float *)bag_calloc(&bag, (size_t)NH * HD * sizeof(float));
+        float *got = (float *)bag_calloc(&bag, (size_t)NH * HD * sizeof(float));
+        ref_attn_f64(q1, k_f32, v_f32, ref, NH, NKV, HD, 1, L - 1, 0, 0, scale, 0, NULL);
+
+        const int fmts[4][2] = {
+            { TRIPI_KV_Q8_0, TRIPI_KV_Q8_0 },
+            { TRIPI_KV_Q4_0, TRIPI_KV_Q4_0 },
+            { TRIPI_KV_HAD4, TRIPI_KV_HAD4 },
+            { TRIPI_KV_Q8_0, TRIPI_KV_HAD4 }, /* K8V4_HAD! */
+        };
+        const float tols[4] = { 0.02f, 0.08f, 0.08f, 0.08f };
+        for (int fc = 0; fc < 4; fc++) {
+            int kt = fmts[fc][0], vt = fmts[fc][1];
+            size_t kb = tripi_kv_had_head_bytes((uint32_t)HD, (TriPiKvFormat)kt);
+            size_t vb = tripi_kv_had_head_bytes((uint32_t)HD, (TriPiKvFormat)vt);
+            uint8_t *kc = (uint8_t *)bag_calloc(&bag, (size_t)L * NKV * kb);
+            uint8_t *vc = (uint8_t *)bag_calloc(&bag, (size_t)L * NKV * vb);
+            for (int p = 0; p < L; p++) {
+                for (int h = 0; h < NKV; h++) {
+                    const float *kf = k_f32 + ((size_t)p * NKV + h) * HD;
+                    const float *vf = v_f32 + ((size_t)p * NKV + h) * HD;
+                    uint8_t *kd = kc + ((size_t)p * NKV + h) * kb;
+                    uint8_t *vd = vc + ((size_t)p * NKV + h) * vb;
+                    CHECK(tripi_kv_had_quant_head(kf, HD, (TriPiKvFormat)kt, kd) == 0, "quant k");
+                    CHECK(tripi_kv_had_quant_head(vf, HD, (TriPiKvFormat)vt, vd) == 0, "quant v");
+                }
+            }
+            TriPiV4AttnParams ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.q_all     = q1;
+            ap.k_cache   = kc;
+            ap.v_cache   = vc;
+            ap.out_all   = got;
+            ap.NH        = NH;
+            ap.NKV       = NKV;
+            ap.HD        = HD;
+            ap.M         = 1;
+            ap.pos0      = L - 1;
+            ap.scale     = scale;
+            ap.kv_type   = kt;
+            ap.v_kv_type = vt;
+            CHECK(tripi_v4_attn_run(rt, &ap) == 0, "attn_run kv=(%d,%d)", kt, vt);
+            float err = max_abs_diff(got, ref, (size_t)NH * HD);
+            CHECK(err < tols[fc], "attn kv=(%d,%d) err=%g tol=%g", kt, vt, err, tols[fc]);
+        }
+
+        /* Ring KV wrapping + Paged M=1 */
+        {
+            const int ring_cap = 20, ring_sinks = 4, logical_pos = 35;
+            uint16_t *rk = (uint16_t *)bag_calloc(&bag, (size_t)ring_cap * NKV * HD * sizeof(uint16_t));
+            uint16_t *rv = (uint16_t *)bag_calloc(&bag, (size_t)ring_cap * NKV * HD * sizeof(uint16_t));
+            const int ring_tail = ring_cap - ring_sinks;
+            for (int p = 0; p <= logical_pos; p++) {
+                int slot = (p < ring_sinks) ? p : (ring_sinks + ((p - ring_sinks) % ring_tail));
+                memcpy(rk + (size_t)slot * NKV * HD, k_f16 + (size_t)p * NKV * HD, (size_t)NKV * HD * sizeof(uint16_t));
+                memcpy(rv + (size_t)slot * NKV * HD, v_f16 + (size_t)p * NKV * HD, (size_t)NKV * HD * sizeof(uint16_t));
+            }
+            TriPiV4AttnParams rp;
+            memset(&rp, 0, sizeof(rp));
+            rp.q_all         = q1;
+            rp.k_cache       = rk;
+            rp.v_cache       = rv;
+            rp.out_all       = got;
+            rp.NH            = NH;
+            rp.NKV           = NKV;
+            rp.HD            = HD;
+            rp.M             = 1;
+            rp.pos0          = logical_pos;
+            rp.scale         = scale;
+            rp.kv_type       = TRIPI_KV_F16;
+            rp.v_kv_type     = -1;
+            rp.kv_ring_cap   = ring_cap;
+            rp.kv_ring_sinks = ring_sinks;
+            CHECK(tripi_v4_attn_run(rt, &rp) == 0, "ring kv attn");
+            for (int i = 0; i < NH * HD; i++) CHECK(isfinite(got[i]), "ring kv finite");
+
+            /* Paged M=1 on linear F16 KV (select pages 0 and 1 out of 4) */
+            TriPiV4AttnParams pp;
+            memset(&pp, 0, sizeof(pp));
+            pp.q_all     = q1;
+            pp.k_cache   = k_f16;
+            pp.v_cache   = v_f16;
+            pp.out_all   = got;
+            pp.NH        = NH;
+            pp.NKV       = NKV;
+            pp.HD        = HD;
+            pp.M         = 1;
+            pp.pos0      = 63;
+            pp.scale     = scale;
+            pp.kv_type   = TRIPI_KV_F16;
+            pp.v_kv_type = -1;
+            const uint32_t sel_pages[2] = { 0u, 1u };
+            CHECK(tripi_v4_attn_run_m1_paged(rt, &pp, sel_pages, 2u) == 0, "paged m1 attn");
+            for (int i = 0; i < NH * HD; i++) CHECK(isfinite(got[i]), "paged m1 finite");
+        }
+    }
+
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 2: Attention & Flash-Decode (F16/Q8_0/Q4_0/HAD4/K8V4_HAD/Ring/Paged)\n");
+}
+
+/* ============================================================================
+ * Synthetic Family Builders (reused by Suites 3..12 and Suite 13 Dual-Runtime!)
+ * ============================================================================ */
+
+static TriPiV4Dense *build_dense_model(TestBag *bag, TriPiRuntime *rt, uint64_t seed) {
+    uint64_t rng = seed;
+    const int nl = 2, H = 64, NH = 4, NKV = 2, HD = 16, FF = 64, V = 32, tmax = 64;
+    TriPiV4DenseLayer *layers = (TriPiV4DenseLayer *)bag_calloc(bag, (size_t)nl * sizeof(*layers));
+    for (int l = 0; l < nl; l++) {
+        layers[l].attn_norm = mk_ones(bag, (size_t)H, 1.0f);
+        layers[l].ffn_norm  = mk_ones(bag, (size_t)H, 1.0f);
+        layers[l].q_norm    = mk_ones(bag, (size_t)HD, 1.0f);
+        layers[l].k_norm    = mk_ones(bag, (size_t)HD, 1.0f);
+        layers[l].wq    = mk_q8_0(bag, &rng, NH * HD, H, 0.12f);  layers[l].tq = GGML_T_Q8_0;
+        layers[l].wk    = mk_q8_0(bag, &rng, NKV * HD, H, 0.12f); layers[l].tk = GGML_T_Q8_0;
+        layers[l].wv    = mk_q8_0(bag, &rng, NKV * HD, H, 0.12f); layers[l].tv = GGML_T_Q8_0;
+        layers[l].wo    = mk_q8_0(bag, &rng, H, NH * HD, 0.12f);  layers[l].to = GGML_T_Q8_0;
+        layers[l].wgate = mk_q8_0(bag, &rng, FF, H, 0.12f);       layers[l].tgate = GGML_T_Q8_0;
+        layers[l].wup   = mk_q8_0(bag, &rng, FF, H, 0.12f);       layers[l].tup = GGML_T_Q8_0;
+        layers[l].wdown = mk_q8_0(bag, &rng, H, FF, 0.12f);       layers[l].tdown = GGML_T_Q8_0;
+    }
+    TriPiV4DenseSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.nl = nl; spec.H = H; spec.NH = NH; spec.NKV = NKV; spec.HD = HD;
+    spec.FF = FF; spec.vocab = V; spec.tmax = tmax;
+    spec.rope_type = 1;
+    spec.eps = 1e-5f;
+    spec.rope_theta = 10000.0f;
+    spec.tok_embd = mk_q8_0(bag, &rng, V, H, 0.25f);
+    spec.tok_embd_type = GGML_T_Q8_0;
+    spec.out_norm = mk_ones(bag, (size_t)H, 1.0f);
+    spec.output_w = mk_q8_0(bag, &rng, V, H, 0.15f);
+    spec.output_type = GGML_T_Q8_0;
+    spec.layers = layers;
+
+    TriPiV4Dense *d = NULL;
+    CHECK(tripi_v4_dense_create(rt, &spec, &d) == 0 && d != NULL, "tripi_v4_dense_create");
+    return d;
+}
+
+typedef enum {
+    MOE_KIND_STANDARD = 0,
+    MOE_KIND_PREATTN_RELU_SWA,
+    MOE_KIND_SHORTCONV_LFM3,
+    MOE_KIND_GDN_HDMD,
+    MOE_KIND_LOOPRES,
+    MOE_KIND_RELAY_GLIMMER,
+    MOE_KIND_ZAYA15,
+} MoeTestKind;
+
+static TriPiV4Moe *build_moe_variant(
+    TestBag *bag, TriPiRuntime *rt, uint64_t seed, MoeTestKind kind,
+    int kv_type, int kv_window, int kv_sinks, int shortconv_l_cache
+) {
+    uint64_t rng = seed;
+    const int nl  = (kind == MOE_KIND_LOOPRES) ? 4 : 2;
+    const int H   = 64;
+    const int NH  = 4, NKV = 2, HD = 32;
+    const int NE  = 4, TOPK = (kind == MOE_KIND_ZAYA15) ? 1 : 2;
+    const int FF  = 64;
+    const int V   = 32, tmax = 64;
+    const int q_dim  = NH * HD;
+    const int kv_dim = NKV * HD;
+    const int gdn_nk = 2, gdn_nv = 4, gdn_dk = 16, gdn_dv = 16, gdn_dconv = 4;
+    const int gdn_c  = 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
+    const int gdn_z  = gdn_nv * gdn_dv;
+
+    TriPiV4MoeLayer *layers = (TriPiV4MoeLayer *)bag_calloc(bag, (size_t)nl * sizeof(*layers));
+    const size_t gate_rb = tripi_ggml_row_bytes(GGML_T_Q8_0, H);
+    const size_t down_rb = tripi_ggml_row_bytes(GGML_T_Q8_0, FF);
+
+    for (int l = 0; l < nl; l++) {
+        TriPiV4MoeLayer *L = &layers[l];
+        L->attn_norm = mk_ones(bag, (size_t)H, 1.0f);
+        L->ffn_norm  = mk_ones(bag, (size_t)H, 1.0f);
+        L->use_rope  = 1;
+        L->ff_exp    = FF;
+
+        if (kind == MOE_KIND_SHORTCONV_LFM3 || kind == MOE_KIND_RELAY_GLIMMER) {
+            L->post_attn_norm = mk_ones(bag, (size_t)H, 1.0f);
+            L->post_ffw_norm  = mk_ones(bag, (size_t)H, 1.0f);
+        }
+
+        if (kind == MOE_KIND_SHORTCONV_LFM3 && l == 0) {
+            L->is_conv = 1;
+            L->wq = mk_q8_0(bag, &rng, 3 * H, H, 0.1f); L->tq = GGML_T_Q8_0;
+            L->wo = mk_q8_0(bag, &rng, H, H, 0.1f);     L->to = GGML_T_Q8_0;
+            L->conv_w = mk_f32(bag, &rng, (size_t)shortconv_l_cache * (size_t)H, 0.25f);
+        } else if (kind == MOE_KIND_GDN_HDMD && l == 0) {
+            L->is_conv = 2;
+            L->wq = mk_q8_0(bag, &rng, gdn_c, H, 0.1f); L->tq = GGML_T_Q8_0;
+            L->wk = mk_q8_0(bag, &rng, gdn_z, H, 0.1f); L->tk = GGML_T_Q8_0;
+            L->wo = mk_q8_0(bag, &rng, H, gdn_z, 0.1f); L->to = GGML_T_Q8_0;
+            L->conv_w      = mk_f32(bag, &rng, (size_t)gdn_c * (size_t)gdn_dconv, 0.2f);
+            L->ssm_alpha_w = mk_q8_0(bag, &rng, gdn_nv, H, 0.1f); L->t_alpha = GGML_T_Q8_0;
+            L->ssm_beta_w  = mk_q8_0(bag, &rng, gdn_nv, H, 0.1f); L->t_beta  = GGML_T_Q8_0;
+            L->ssm_a       = mk_ones(bag, (size_t)gdn_nv, -0.5f);
+            L->ssm_dt_bias = mk_ones(bag, (size_t)gdn_nv, 0.1f);
+            L->ssm_norm    = mk_ones(bag, (size_t)gdn_dv, 1.0f);
+        } else if (kind == MOE_KIND_ZAYA15 && l == 0) {
+            const int n_qk = q_dim + kv_dim;
+            const int n_group = NH + NKV;
+            L->is_conv = 3;
+            L->wq = mk_q8_0(bag, &rng, q_dim, H, 0.1f);  L->tq = GGML_T_Q8_0;
+            L->wk = mk_q8_0(bag, &rng, kv_dim, H, 0.1f); L->tk = GGML_T_Q8_0;
+            L->wv = mk_q8_0(bag, &rng, kv_dim, H, 0.1f); L->tv = GGML_T_Q8_0;
+            L->wo = mk_q8_0(bag, &rng, H, q_dim, 0.1f);  L->to = GGML_T_Q8_0;
+            L->conv_w         = mk_f32(bag, &rng, 2u * (size_t)n_qk, 0.2f);
+            L->cca_conv_dw_b  = mk_f32(bag, &rng, (size_t)n_qk, 0.05f);
+            L->cca_conv_grp_w = mk_f32(bag, &rng, 2u * (size_t)n_group * (size_t)HD * (size_t)HD, 0.05f);
+            L->cca_conv_grp_b = mk_f32(bag, &rng, (size_t)n_qk, 0.02f);
+            L->cca_temp       = mk_ones(bag, (size_t)NH, 1.0f);
+        } else {
+            L->is_conv = 0;
+            int q_out = (kind == MOE_KIND_GDN_HDMD) ? (2 * q_dim) : q_dim;
+            L->wq = mk_q8_0(bag, &rng, q_out, H, 0.1f);  L->tq = GGML_T_Q8_0;
+            L->wk = mk_q8_0(bag, &rng, kv_dim, H, 0.1f); L->tk = GGML_T_Q8_0;
+            L->wv = mk_q8_0(bag, &rng, kv_dim, H, 0.1f); L->tv = GGML_T_Q8_0;
+            L->wo = mk_q8_0(bag, &rng, H, q_dim, 0.1f);  L->to = GGML_T_Q8_0;
+            L->q_norm = mk_ones(bag, (size_t)HD, 1.0f);
+            L->k_norm = mk_ones(bag, (size_t)HD, 1.0f);
+            if (kind == MOE_KIND_SHORTCONV_LFM3) {
+                L->wattn_gate = mk_q8_0(bag, &rng, NH, H, 0.1f);
+                L->tattn_gate = GGML_T_Q8_0;
+            }
+            if (kind == MOE_KIND_PREATTN_RELU_SWA && l == 0) {
+                L->is_swa = 1;
+            }
+        }
+
+        if (kind == MOE_KIND_ZAYA15) {
+            const int RH = 16;
+            L->attn_res_hs = mk_ones(bag, (size_t)H, 1.0f);
+            L->attn_res_s  = mk_ones(bag, (size_t)H, 1.0f);
+            L->attn_res_b  = mk_f32(bag, &rng, (size_t)H, 0.02f);
+            L->ffn_res_hs  = mk_ones(bag, (size_t)H, 1.0f);
+            L->ffn_res_s   = mk_ones(bag, (size_t)H, 1.0f);
+            L->ffn_res_b   = mk_f32(bag, &rng, (size_t)H, 0.02f);
+            L->router_w     = mk_f32(bag, &rng, (size_t)RH * H, 0.15f);
+            L->router_inp_b = mk_f32(bag, &rng, (size_t)RH, 0.05f);
+            L->router_eda   = mk_ones(bag, (size_t)RH, 0.25f);
+            L->router_norm  = mk_ones(bag, (size_t)RH, 1.0f);
+            L->router_fc1_w = mk_f32(bag, &rng, (size_t)RH * RH, 0.15f);
+            L->router_fc1_b = mk_f32(bag, &rng, (size_t)RH, 0.02f);
+            L->router_fc2_w = mk_f32(bag, &rng, (size_t)RH * RH, 0.15f);
+            L->router_fc2_b = mk_f32(bag, &rng, (size_t)RH, 0.02f);
+            L->router_out_w = mk_f32(bag, &rng, (size_t)(NE + 1) * RH, 0.15f);
+            L->router_bias  = mk_f32(bag, &rng, (size_t)(NE + 1), 0.05f);
+            /* Bias skip class negative so an expert is normally selected */
+            ((float *)L->router_bias)[NE] = -2.0f;
+        } else {
+            L->router_w = mk_f32(bag, &rng, (size_t)NE * H, 0.15f);
+            if (kind == MOE_KIND_SHORTCONV_LFM3) {
+                L->router_bias = mk_f32(bag, &rng, (size_t)NE, 0.05f);
+            }
+        }
+
+        if (kind == MOE_KIND_LOOPRES && l == 0) {
+            /* Mix dense FFN + MoE layers in LoopRes */
+            L->is_dense_ffn = 1;
+            L->wgate_exps = mk_q8_0(bag, &rng, FF, H, 0.1f); L->tgate = GGML_T_Q8_0;
+            L->wup_exps   = mk_q8_0(bag, &rng, FF, H, 0.1f); L->tup   = GGML_T_Q8_0;
+            L->wdown_exps = mk_q8_0(bag, &rng, H, FF, 0.1f); L->tdown = GGML_T_Q8_0;
+        } else {
+            L->is_dense_ffn = 0;
+            L->gate_stride = (uint64_t)FF * (uint64_t)gate_rb;
+            L->up_stride   = (uint64_t)FF * (uint64_t)gate_rb;
+            L->down_stride = (uint64_t)H  * (uint64_t)down_rb;
+            L->wgate_exps = mk_q8_0(bag, &rng, NE * FF, H, 0.1f); L->tgate = GGML_T_Q8_0;
+            L->wup_exps   = mk_q8_0(bag, &rng, NE * FF, H, 0.1f); L->tup   = GGML_T_Q8_0;
+            L->wdown_exps = mk_q8_0(bag, &rng, NE * H, FF, 0.1f); L->tdown = GGML_T_Q8_0;
+        }
+
+        if (kind == MOE_KIND_STANDARD || kind == MOE_KIND_GDN_HDMD) {
+            L->shexp_ff       = 32;
+            L->shexp_gate_inp = mk_f32(bag, &rng, (size_t)H, 0.1f);
+            L->wshexp_gate    = mk_q8_0(bag, &rng, 32, H, 0.1f); L->tshexp_gate = GGML_T_Q8_0;
+            L->wshexp_up      = mk_q8_0(bag, &rng, 32, H, 0.1f); L->tshexp_up   = GGML_T_Q8_0;
+            L->wshexp_down    = mk_q8_0(bag, &rng, H, 32, 0.1f); L->tshexp_down = GGML_T_Q8_0;
+        }
+    }
+
+    TriPiV4MoeSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.nl = nl; spec.H = H; spec.NH = NH; spec.NKV = NKV; spec.HD = HD;
+    spec.NE = NE; spec.TOPK = TOPK; spec.FF = FF; spec.vocab = V; spec.tmax = tmax;
+    spec.rope_type = 1;
+    spec.eps = 1e-5f;
+    spec.rope_theta = 10000.0f;
+    spec.rope_theta_swa = 10000.0f;
+    spec.norm_topk_prob = 1;
+    spec.tok_embd = mk_q8_0(bag, &rng, V, H, 0.25f);
+    spec.tok_embd_type = GGML_T_Q8_0;
+    spec.out_norm = mk_ones(bag, (size_t)H, 1.0f);
+    spec.output_w = mk_q8_0(bag, &rng, V, H, 0.15f);
+    spec.output_type = GGML_T_Q8_0;
+    spec.layers = layers;
+
+    if (kind == MOE_KIND_PREATTN_RELU_SWA) {
+        spec.pre_attn_router = 1;
+        spec.act_type        = 1; /* ReLU */
+        spec.router_func     = 1; /* Sigmoid */
+        spec.swa_window      = 4;
+    } else if (kind == MOE_KIND_SHORTCONV_LFM3) {
+        spec.attn_q_gated      = 3;
+        spec.shortconv_l_cache = shortconv_l_cache;
+        spec.rope_freq_factors = mk_ones(bag, (size_t)(HD / 2), 1.0f);
+    } else if (kind == MOE_KIND_GDN_HDMD) {
+        spec.attn_q_gated = 1;
+        spec.gdn_nk = gdn_nk; spec.gdn_nv = gdn_nv;
+        spec.gdn_dk = gdn_dk; spec.gdn_dv = gdn_dv;
+        spec.gdn_dconv = gdn_dconv;
+    } else if (kind == MOE_KIND_RELAY_GLIMMER) {
+        spec.relay_after_layer       = 0;
+        spec.relay_w                 = mk_q8_0(bag, &rng, H, H, 0.1f);
+        spec.relay_type              = GGML_T_Q8_0;
+        spec.relay_b                 = mk_f32(bag, &rng, (size_t)H, 0.02f);
+        spec.num_loops               = 2;
+        spec.embd_rms_norm           = 1;
+        spec.post_norm_eps           = 1e-5f;
+        spec.logit_scale             = 0.85f;
+        spec.final_logit_softcapping = 30.0f;
+    } else if (kind == MOE_KIND_ZAYA15) {
+        spec.router_type    = 1;
+        spec.router_hidden  = 16;
+        spec.res_scale_in_w = mk_ones(bag, (size_t)H, 1.0f);
+        spec.res_scale_in_b = mk_f32(bag, &rng, (size_t)H, 0.02f);
+    }
+
+    TriPiV4Moe *m = NULL;
+    CHECK(tripi_v4_moe_create_kv(rt, &spec, kv_type, kv_window, kv_sinks, &m) == 0 && m != NULL,
+          "tripi_v4_moe_create_kv kind=%d", (int)kind);
+    return m;
+}
+
+static TriPiV4Q4 *build_qwen4_model(TestBag *bag, TriPiRuntime *rt, uint64_t seed, int kv_type) {
+    uint64_t rng = seed;
+    const int nl = 2, has_mtp = 1, n_all = nl + has_mtp;
+    const int H = 64, HC = 4, HC_LR = 16, D = HC * H;
+    const int NH = 4, NKV = 2, HD = 32, rope_dim = 16;
+    const int NE = 4, TOPK = 2, FF = 64, V = 32, tmax = 64;
+    const int gdn_nk = 2, gdn_nv = 4, gdn_dk = 16, gdn_dv = 16, gdn_dconv = 4;
+    const int gdn_c = 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
+    const int gdn_z = gdn_nv * gdn_dv;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+
+    TriPiV4Q4Layer *layers = (TriPiV4Q4Layer *)bag_calloc(bag, (size_t)n_all * sizeof(*layers));
+    const size_t gate_rb = tripi_ggml_row_bytes(GGML_T_Q8_0, H);
+    const size_t down_rb = tripi_ggml_row_bytes(GGML_T_Q8_0, FF);
+
+    for (int l = 0; l < n_all; l++) {
+        TriPiV4Q4Layer *L = &layers[l];
+        L->hc_attn_norm   = mk_ones(bag, (size_t)D, 1.0f);
+        L->hc_attn_di     = mk_q8_0(bag, &rng, HC_LR + HC, D, 0.08f); L->t_hc_attn_di = GGML_T_Q8_0;
+        L->hc_attn_down   = mk_q8_0(bag, &rng, HC_LR, D, 0.08f);      L->t_hc_attn_down = GGML_T_Q8_0;
+        L->hc_attn_inject = mk_q8_0(bag, &rng, HC, D, 0.08f);         L->t_hc_attn_inject = GGML_T_Q8_0;
+        L->hc_attn_up     = (const uint8_t *)mk_f32(bag, &rng, (size_t)D * HC_LR, 0.08f); L->t_hc_attn_up = GGML_T_F32;
+
+        L->hc_ffn_norm   = mk_ones(bag, (size_t)D, 1.0f);
+        L->hc_ffn_di     = mk_q8_0(bag, &rng, HC_LR + HC, D, 0.08f); L->t_hc_ffn_di = GGML_T_Q8_0;
+        L->hc_ffn_down   = mk_q8_0(bag, &rng, HC_LR, D, 0.08f);      L->t_hc_ffn_down = GGML_T_Q8_0;
+        L->hc_ffn_inject = mk_q8_0(bag, &rng, HC, D, 0.08f);         L->t_hc_ffn_inject = GGML_T_Q8_0;
+        L->hc_ffn_up     = (const uint8_t *)mk_f32(bag, &rng, (size_t)D * HC_LR, 0.08f); L->t_hc_ffn_up = GGML_T_F32;
+
+        if (l == 0) {
+            /* GDN recurrent layer */
+            L->is_recr = 1;
+            L->wqkv_z      = mk_q8_0(bag, &rng, gdn_c + gdn_z, H, 0.1f); L->t_qkv_z   = GGML_T_Q8_0;
+            L->wba         = mk_q8_0(bag, &rng, 2 * gdn_nv, H, 0.1f);    L->t_ba      = GGML_T_Q8_0;
+            L->ssm_out     = mk_q8_0(bag, &rng, H, gdn_z, 0.1f);         L->t_ssm_out = GGML_T_Q8_0;
+            L->conv_w      = mk_f32(bag, &rng, (size_t)gdn_c * (size_t)gdn_dconv, 0.2f);
+            L->ssm_a       = mk_ones(bag, (size_t)gdn_nv, -0.5f);
+            L->ssm_dt_bias = mk_ones(bag, (size_t)gdn_nv, 0.1f);
+            L->ssm_norm    = mk_ones(bag, (size_t)gdn_dv, 1.0f);
+        } else {
+            /* QSA Gated Full Attention (layer 1 AND MTP layer 2) */
+            L->is_recr = 0;
+            L->wq = mk_q8_0(bag, &rng, 2 * q_dim, H, 0.1f); L->tq = GGML_T_Q8_0;
+            L->wk = mk_q8_0(bag, &rng, kv_dim, H, 0.1f);    L->tk = GGML_T_Q8_0;
+            L->wv = mk_q8_0(bag, &rng, kv_dim, H, 0.1f);    L->tv = GGML_T_Q8_0;
+            L->wo = mk_q8_0(bag, &rng, H, q_dim, 0.1f);     L->to = GGML_T_Q8_0;
+            L->q_norm = mk_ones(bag, (size_t)HD, 1.0f);
+            L->k_norm = mk_ones(bag, (size_t)HD, 1.0f);
+        }
+
+        L->router_w    = mk_f32(bag, &rng, (size_t)NE * H, 0.15f);
+        L->gate_stride = (uint64_t)FF * (uint64_t)gate_rb;
+        L->up_stride   = (uint64_t)FF * (uint64_t)gate_rb;
+        L->down_stride = (uint64_t)H  * (uint64_t)down_rb;
+        L->wgate_exps  = mk_q8_0(bag, &rng, NE * FF, H, 0.1f); L->tgate = GGML_T_Q8_0;
+        L->wup_exps    = mk_q8_0(bag, &rng, NE * FF, H, 0.1f); L->tup   = GGML_T_Q8_0;
+        L->wdown_exps  = mk_q8_0(bag, &rng, NE * H, FF, 0.1f); L->tdown = GGML_T_Q8_0;
+
+        L->shexp_ff       = 32;
+        L->shexp_gate_inp = mk_f32(bag, &rng, (size_t)H, 0.1f);
+        L->wshexp_gate    = mk_q8_0(bag, &rng, 32, H, 0.1f); L->tshexp_gate = GGML_T_Q8_0;
+        L->wshexp_up      = mk_q8_0(bag, &rng, 32, H, 0.1f); L->tshexp_up   = GGML_T_Q8_0;
+        L->wshexp_down    = mk_q8_0(bag, &rng, H, 32, 0.1f); L->tshexp_down = GGML_T_Q8_0;
+    }
+
+    TriPiV4Q4Spec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.nl = nl; spec.has_mtp = has_mtp;
+    spec.H = H; spec.HC = HC; spec.HC_LR = HC_LR;
+    spec.NH = NH; spec.NKV = NKV; spec.HD = HD; spec.rope_dim = rope_dim;
+    spec.NE = NE; spec.TOPK = TOPK; spec.FF = FF; spec.vocab = V; spec.tmax = tmax;
+    spec.gdn_nk = gdn_nk; spec.gdn_nv = gdn_nv;
+    spec.gdn_dk = gdn_dk; spec.gdn_dv = gdn_dv; spec.gdn_dconv = gdn_dconv;
+    spec.eps = 1e-5f;
+    spec.rope_theta = 10000.0f;
+    spec.ple_fd = -1;
+    spec.ple_conv_k = 2;
+    spec.ple_ngram  = 2;
+    spec.tok_embd = mk_q8_0(bag, &rng, V, H, 0.25f); spec.tok_embd_type = GGML_T_Q8_0;
+    spec.hc_head_norm = mk_ones(bag, (size_t)D, 1.0f);
+    spec.hc_head_down = mk_q8_0(bag, &rng, HC_LR, D, 0.08f); spec.t_hc_head_down = GGML_T_Q8_0;
+    spec.hc_head_up   = (const uint8_t *)mk_f32(bag, &rng, (size_t)D * HC_LR, 0.08f); spec.t_hc_head_up = GGML_T_F32;
+    spec.output_w     = mk_q8_0(bag, &rng, V, H, 0.15f); spec.output_type = GGML_T_Q8_0;
+
+    /* Native MTP projection + head norm */
+    spec.mtp_eh_proj      = mk_q8_0(bag, &rng, H, 2 * H, 0.1f); spec.t_mtp_eh_proj = GGML_T_Q8_0;
+    spec.mtp_enorm        = mk_ones(bag, (size_t)H, 1.0f);
+    spec.mtp_hnorm        = mk_ones(bag, (size_t)D, 1.0f);
+    spec.mtp_hc_head_norm = mk_ones(bag, (size_t)D, 1.0f);
+    spec.mtp_hc_head_down = mk_q8_0(bag, &rng, HC_LR, D, 0.08f); spec.t_mtp_hc_head_down = GGML_T_Q8_0;
+    spec.mtp_hc_head_up   = (const uint8_t *)mk_f32(bag, &rng, (size_t)D * HC_LR, 0.08f); spec.t_mtp_hc_head_up = GGML_T_F32;
+    spec.layers = layers;
+
+    TriPiV4Q4 *q4 = NULL;
+    CHECK(tripi_v4_q4_create_kv(rt, &spec, kv_type, &q4) == 0 && q4 != NULL, "tripi_v4_q4_create_kv");
+    return q4;
+}
+
+static TriPiV4GptOss *build_gptoss_model(TestBag *bag, TriPiRuntime *rt, uint64_t seed) {
+    uint64_t rng = seed;
+    const int nl = 3, H = 64, NH = 4, NKV = 2, HD = 16, NE = 4, TOPK = 2, FF = 64, V = 32, tmax = 64;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+    const size_t mx_rb_h  = tripi_ggml_row_bytes(GGML_T_MXFP4, H);
+    const size_t mx_rb_ff = tripi_ggml_row_bytes(GGML_T_MXFP4, FF);
+
+    TriPiV4GptOssLayer *layers = (TriPiV4GptOssLayer *)bag_calloc(bag, (size_t)nl * sizeof(*layers));
+    for (int l = 0; l < nl; l++) {
+        TriPiV4GptOssLayer *L = &layers[l];
+        L->attn_norm      = mk_ones(bag, (size_t)H, 1.0f);
+        L->post_attn_norm = mk_ones(bag, (size_t)H, 1.0f);
+        L->wq = mk_q8_0(bag, &rng, q_dim, H, 0.1f);  L->tq = GGML_T_Q8_0; L->bq = mk_f32(bag, &rng, (size_t)q_dim, 0.05f);
+        L->wk = mk_q8_0(bag, &rng, kv_dim, H, 0.1f); L->tk = GGML_T_Q8_0; L->bk = mk_f32(bag, &rng, (size_t)kv_dim, 0.05f);
+        L->wv = mk_q8_0(bag, &rng, kv_dim, H, 0.1f); L->tv = GGML_T_Q8_0; L->bv = mk_f32(bag, &rng, (size_t)kv_dim, 0.05f);
+        L->wo = mk_q8_0(bag, &rng, H, q_dim, 0.1f);  L->to = GGML_T_Q8_0; L->bo = mk_f32(bag, &rng, (size_t)H, 0.05f);
+        L->attn_sinks = mk_f32(bag, &rng, (size_t)NH, 0.5f);
+        L->router_w   = mk_f32(bag, &rng, (size_t)NE * H, 0.15f);
+        L->router_b   = mk_f32(bag, &rng, (size_t)NE, 0.05f);
+        L->is_swa     = (l == 1) ? 0 : 1;
+        L->tgate      = GGML_T_MXFP4;
+        L->tup        = GGML_T_MXFP4;
+        L->tdown      = GGML_T_MXFP4;
+        L->gate_stride = (size_t)FF * mx_rb_h;
+        L->up_stride   = (size_t)FF * mx_rb_h;
+        L->down_stride = (size_t)H  * mx_rb_ff;
+        L->wgate_exps = mk_mxfp4(bag, &rng, NE * FF, H);
+        L->wup_exps   = mk_mxfp4(bag, &rng, NE * FF, H);
+        L->wdown_exps = mk_mxfp4(bag, &rng, NE * H, FF);
+        L->bgate_exps = mk_f32(bag, &rng, (size_t)NE * FF, 0.05f);
+        L->bup_exps   = mk_f32(bag, &rng, (size_t)NE * FF, 0.05f);
+        L->bdown_exps = mk_f32(bag, &rng, (size_t)NE * H,  0.05f);
+    }
+
+    TriPiV4GptOssSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.nl = nl; spec.H = H; spec.NH = NH; spec.NKV = NKV; spec.HD = HD;
+    spec.NE = NE; spec.TOPK = TOPK; spec.FF = FF; spec.vocab = V; spec.tmax = tmax;
+    spec.swa_window = 4;
+    spec.eps = 1e-5f;
+    spec.rope_theta = 150000.0f;
+    spec.rope_factor = 2.0f;
+    spec.rope_orig_ctx = 32;
+    spec.yarn_beta_fast = 32.0f;
+    spec.yarn_beta_slow = 1.0f;
+    spec.yarn_attn_factor = 1.0f;
+    spec.yarn_log_mul = 0.1f;
+    spec.tok_embd = mk_q8_0(bag, &rng, V, H, 0.25f); spec.tok_embd_type = GGML_T_Q8_0;
+    spec.output_norm = mk_ones(bag, (size_t)H, 1.0f);
+    spec.output_w = mk_q8_0(bag, &rng, V, H, 0.15f); spec.output_type = GGML_T_Q8_0;
+    spec.tap_layers[0] = 0; spec.tap_layers[1] = 1; spec.tap_layers[2] = 2;
+    spec.layers = layers;
+
+    TriPiV4GptOss *go = NULL;
+    CHECK(tripi_v4_gptoss_create(rt, &spec, &go) == TRIPI_OK && go != NULL, "tripi_v4_gptoss_create");
+    return go;
+}
+
+static TriPiV4Eagle3 *build_eagle3_model(TestBag *bag, TriPiRuntime *rt, uint64_t seed) {
+    uint64_t rng = seed;
+    const int H = 64, H_in_enc = 3 * H, FF = 64, NH = 4, NKV = 2, HD = 16, V = 32, tmax = 64;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+
+    TriPiV4Eagle3Spec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.H = H; spec.H_in_enc = H_in_enc; spec.FF = FF;
+    spec.NH = NH; spec.NKV = NKV; spec.HD = HD; spec.vocab = V; spec.tmax = tmax;
+    spec.norm_before_fc = 1;
+    spec.norm_before_residual = 1;
+    spec.eps = 1e-5f;
+    spec.rope_theta = 150000.0f;
+    spec.rope_factor = 2.0f;
+    spec.rope_orig_ctx = 32;
+    spec.yarn_beta_fast = 32.0f;
+    spec.yarn_beta_slow = 1.0f;
+    spec.yarn_attn_factor = 1.0f;
+    spec.yarn_log_mul = 0.1f;
+    spec.tok_embd    = mk_q8_0(bag, &rng, V, H, 0.25f);       spec.tok_embd_type = GGML_T_Q8_0;
+    spec.enc_norm    = mk_ones(bag, (size_t)H_in_enc, 1.0f);
+    spec.fc_w        = mk_q8_0(bag, &rng, H, H_in_enc, 0.1f); spec.t_fc = GGML_T_Q8_0;
+    spec.attn_norm   = mk_ones(bag, (size_t)H, 1.0f);
+    spec.attn_norm_2 = mk_ones(bag, (size_t)H, 1.0f);
+    spec.wq = mk_q8_0(bag, &rng, q_dim,  2 * H, 0.1f); spec.tq = GGML_T_Q8_0;
+    spec.wk = mk_q8_0(bag, &rng, kv_dim, 2 * H, 0.1f); spec.tk = GGML_T_Q8_0;
+    spec.wv = mk_q8_0(bag, &rng, kv_dim, 2 * H, 0.1f); spec.tv = GGML_T_Q8_0;
+    spec.wo = mk_q8_0(bag, &rng, H, q_dim, 0.1f);      spec.to = GGML_T_Q8_0;
+    spec.ffn_norm    = mk_ones(bag, (size_t)H, 1.0f);
+    spec.wgate = mk_q8_0(bag, &rng, FF, H, 0.1f); spec.tgate = GGML_T_Q8_0;
+    spec.wup   = mk_q8_0(bag, &rng, FF, H, 0.1f); spec.tup   = GGML_T_Q8_0;
+    spec.wdown = mk_q8_0(bag, &rng, H, FF, 0.1f); spec.tdown = GGML_T_Q8_0;
+    spec.output_norm = mk_ones(bag, (size_t)H, 1.0f);
+    spec.output_w    = mk_q8_0(bag, &rng, V, H, 0.15f); spec.t_output = GGML_T_Q8_0;
+
+    TriPiV4Eagle3 *e3 = NULL;
+    CHECK(tripi_v4_eagle3_create(rt, &spec, &e3) == TRIPI_OK && e3 != NULL, "tripi_v4_eagle3_create");
+    return e3;
+}
+
+/* ============================================================================
+ * Suite 3: Dense GQA
+ * ============================================================================ */
+static void test_suite_3_dense_gqa(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Dense *d = build_dense_model(&bag, rt, 0x33330001ULL);
+
+    const int32_t toks[6] = { 1, 5, 9, 13, 17, 21 };
+    float h_pf[64], h_st[64], lg_pf[32], lg_st[32];
+
+    int32_t t_pf = tripi_v4_dense_prefill(d, toks, 6, 0, h_pf, 1);
+    CHECK(t_pf >= 0 && t_pf < 32, "dense prefill tok=%d", t_pf);
+    tripi_v4_dense_logits(d, h_pf, lg_pf);
+    CHECK(argmax_f32(lg_pf, 32) == t_pf, "dense prefill argmax match");
+
+    /* Token-by-token step replay must match prefill */
+    tripi_v4_dense_reset_kv(d);
+    int32_t t_st = -1;
+    for (int i = 0; i < 6; i++) {
+        float bv = 0.0f;
+        t_st = tripi_v4_dense_step(d, toks[i], i, h_st, 0, 32, &bv);
+    }
+    tripi_v4_dense_logits(d, h_st, lg_st);
+    CHECK(max_abs_diff(lg_pf, lg_st, 32u) < 5e-3f, "dense prefill vs step logits parity");
+    CHECK(t_st == t_pf, "dense prefill vs step token parity");
+
+    /* body_step + head_slice */
+    tripi_v4_dense_reset_kv(d);
+    CHECK(tripi_v4_dense_prefill(d, toks, 5, 0, NULL, 0) == -1, "dense prefill do_head=0");
+    float x_raw[64], h_nrm[64];
+    tripi_v4_dense_body_step(d, toks[5], 5, x_raw, h_nrm);
+    float hv = 0.0f; int32_t hid = -1;
+    tripi_v4_dense_head_slice(d, h_nrm, 0, 32, &hv, &hid);
+    CHECK(hid == t_pf && isfinite(hv), "dense body_step + head_slice parity");
+
+    /* LoRA attach + scale delta + scale=0 restoration */
+    uint64_t lrng = 0x33339999ULL;
+    TriPiLoraLayer ll[2];
+    memset(ll, 0, sizeof(ll));
+    for (int l = 0; l < 2; l++) {
+        TriPiLoraMatrix *mq = &ll[l].slot[TRIPI_LORA_Q];
+        mq->rank    = 4;
+        mq->in_dim  = 64;
+        mq->out_dim = 64;
+        mq->fmt     = 0; /* F32 */
+        mq->a       = (const uint8_t *)mk_f32(&bag, &lrng, 4u * 64u, 0.25f);
+        mq->b       = (const uint8_t *)mk_f32(&bag, &lrng, 64u * 4u, 0.25f);
+    }
+    TriPiLoraSpec lspec;
+    memset(&lspec, 0, sizeof(lspec));
+    lspec.nl               = 2;
+    lspec.active_slot_mask = (1u << TRIPI_LORA_Q);
+    lspec.layers           = ll;
+    CHECK(tripi_v4_dense_set_lora(d, &lspec) == 0, "dense set_lora");
+    tripi_v4_dense_reset_kv(d);
+    float h_lora[64], lg_lora[32];
+    (void)tripi_v4_dense_prefill(d, toks, 6, 0, h_lora, 1);
+    tripi_v4_dense_logits(d, h_lora, lg_lora);
+    CHECK(max_abs_diff(lg_pf, lg_lora, 32u) > 1e-4f, "dense LoRA changes logits");
+
+    CHECK(tripi_v4_dense_set_lora_scale(d, 0.0f) == 0, "dense lora scale=0");
+    tripi_v4_dense_reset_kv(d);
+    (void)tripi_v4_dense_prefill(d, toks, 6, 0, h_lora, 1);
+    tripi_v4_dense_logits(d, h_lora, lg_lora);
+    CHECK(max_abs_diff(lg_pf, lg_lora, 32u) < 1e-4f, "dense LoRA scale=0 restores baseline");
+
+    tripi_v4_dense_destroy(d);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 3: Dense GQA (TriPiV4Dense)\n");
+}
+
+/* ============================================================================
+ * Suite 4: Standard MoE + Shared Expert + Q8_0 KV + Ring KV + Continuous Batching
+ * ============================================================================ */
+static void test_suite_4_standard_moe_and_batching(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    /* Q8_0 KV (kv_type=1) + Ring KV (window=24, sinks=4) */
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x44440001ULL, MOE_KIND_STANDARD, 1, 24, 4, 3);
+    CHECK(tripi_v4_moe_get_kv_type(m) == 1, "moe kv_type == Q8_0");
+    CHECK(tripi_v4_moe_get_kv_bytes(m) > 0u, "moe kv_bytes > 0");
+
+    const int32_t toks[6] = { 2, 4, 6, 8, 10, 12 };
+    float h_pf[64], h_st[64], lg_pf[32], lg_st[32];
+
+    int32_t t_pf = tripi_v4_moe_prefill(m, toks, 6, 0, h_pf, 1);
+    CHECK(t_pf >= 0 && t_pf < 32, "moe prefill tok");
+    tripi_v4_moe_logits(m, h_pf, lg_pf);
+    CHECK(argmax_f32(lg_pf, 32) == t_pf, "moe prefill argmax");
+
+    tripi_v4_moe_reset_kv(m);
+    int32_t t_st = -1;
+    for (int i = 0; i < 6; i++) {
+        t_st = tripi_v4_moe_step(m, toks[i], i, h_st, 0, 32, NULL);
+    }
+    tripi_v4_moe_logits(m, h_st, lg_st);
+    CHECK(max_abs_diff(lg_pf, lg_st, 32u) < 2e-2f, "moe Q8_0 KV prefill vs step parity");
+    CHECK(t_st == t_pf, "moe Q8_0 KV tok parity");
+
+    /* Speculative verify_batch + snapshot/restore/commit */
+    tripi_v4_moe_snapshot_state(m);
+    const int32_t draft[3] = { t_pf, 3, 7 };
+    int32_t ver_ids[3] = { -1, -1, -1 };
+    float ver_h[3 * 64];
+    tripi_v4_moe_verify_batch(m, draft, 3, 6, ver_ids, ver_h);
+    for (int i = 0; i < 3; i++) CHECK(ver_ids[i] >= 0 && ver_ids[i] < 32, "moe verify id");
+    tripi_v4_moe_restore_state(m);
+    int32_t t_after_restore = tripi_v4_moe_step(m, t_pf, 6, h_st, 0, 32, NULL);
+    CHECK(t_after_restore == ver_ids[0], "moe restore matches verify[0]");
+
+    /* Head batch APIs */
+    int32_t hb_ids[3], tk_ids[3 * 4];
+    float   tk_lp[3 * 4], tk_lse[3];
+    uint16_t hb_f16[3 * 32];
+    tripi_v4_moe_head_batch_argmax(m, ver_h, 3, hb_ids);
+    tripi_v4_moe_head_batch_topk(m, ver_h, 3, 4, -1, tk_ids, tk_lp, tk_lse);
+    tripi_v4_moe_head_batch_logits_f16(m, ver_h, 3, hb_f16);
+    for (int i = 0; i < 3; i++) CHECK(hb_ids[i] == ver_ids[i] && tk_ids[i * 4] == ver_ids[i], "moe head batch match");
+
+    /* Continuous batching B=2 multi-slot + serialize/deserialize + snapshot/commit */
+    TriPiV4Moe *mb = build_moe_variant(&bag, rt, 0x44440002ULL, MOE_KIND_STANDARD, 0, 0, 0, 3);
+    CHECK(tripi_v4_moe_slot_ensure(mb, 0, 32, 1) == 0, "slot_ensure 0");
+    CHECK(tripi_v4_moe_slot_ensure(mb, 1, 32, 1) == 0, "slot_ensure 1");
+    CHECK(tripi_v4_moe_slot_reset(mb, 0) == 0 && tripi_v4_moe_slot_reset(mb, 1) == 0, "slot_reset");
+
+    const int32_t p0[4] = { 1, 2, 3, 4 };
+    const int32_t p1[3] = { 9, 10, 11 };
+    int32_t flat_pf[7] = { 1, 2, 3, 4, 9, 10, 11 };
+    int32_t sids[2] = { 0, 1 }, pos0s[2] = { 0, 0 }, lens[2] = { 4, 3 };
+    int32_t b_arg[7] = { -1, -1, -1, -1, -1, -1, -1 };
+    float   b_h[7 * 64];
+    CHECK(tripi_v4_moe_batch_forward(mb, 2, sids, pos0s, lens, flat_pf, 0, b_arg, b_h) == 0, "moe batch prefill");
+    CHECK(tripi_v4_moe_slot_get_pos(mb, 0) == 4 && tripi_v4_moe_slot_get_pos(mb, 1) == 3, "slot_get_pos");
+
+    /* Compare batch slot 0 (last tok idx 3) and slot 1 (last tok idx 6) against serial prefill */
+    tripi_v4_moe_reset_kv(mb);
+    int32_t ref0 = tripi_v4_moe_prefill(mb, p0, 4, 0, h_pf, 1);
+    tripi_v4_moe_reset_kv(mb);
+    int32_t ref1 = tripi_v4_moe_prefill(mb, p1, 3, 0, h_st, 1);
+    CHECK(b_arg[3] == ref0 && b_arg[6] == ref1, "moe B=2 batch vs serial parity (%d/%d vs %d/%d)",
+          b_arg[3], b_arg[6], ref0, ref1);
+
+    /* Slot serialize -> deserialize into slot 2 + copy + batch snapshot/commit */
+    CHECK(tripi_v4_moe_slot_ensure(mb, 2, 32, 1) == 0, "slot_ensure 2");
+    size_t ser_cap = tripi_v4_moe_slot_serialized_size(mb, 0);
+    CHECK(ser_cap > 0u, "slot_serialized_size");
+    uint8_t *blob = (uint8_t *)bag_calloc(&bag, ser_cap);
+    size_t ser_len = 0;
+    CHECK(tripi_v4_moe_slot_serialize(mb, 0, blob, ser_cap, &ser_len) == 0 && ser_len > 0u, "slot_serialize");
+    int out_pos = 0;
+    CHECK(tripi_v4_moe_slot_deserialize(mb, 2, blob, ser_len, &out_pos) == 0 && out_pos == 4, "slot_deserialize");
+
+    int32_t dec_sids[2] = { 0, 2 }, dec_pos[2] = { 4, 4 }, dec_lens[2] = { 1, 1 }, dec_ids[2] = { ref0, ref0 };
+    int32_t dec_arg[2] = { -1, -1 };
+    CHECK(tripi_v4_moe_batch_snapshot(mb, 2, dec_sids) == 0, "batch_snapshot");
+    CHECK(tripi_v4_moe_batch_forward(mb, 2, dec_sids, dec_pos, dec_lens, dec_ids, 0, dec_arg, b_h) == 0, "batch decode");
+    CHECK(dec_arg[0] == dec_arg[1], "deserialized slot 2 matches slot 0");
+    int32_t n_accs[2] = { 1, 1 }, m_vers[2] = { 1, 1 };
+    CHECK(tripi_v4_moe_batch_commit(mb, 2, dec_sids, dec_pos, n_accs, m_vers) == 0, "batch_commit");
+    tripi_v4_moe_slot_free_all(mb);
+
+    tripi_v4_moe_destroy(mb);
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 4: Standard MoE + Shared Expert + Q8_0/Ring KV + B=2 Continuous Batching\n");
+}
+
+/* ============================================================================
+ * Suites 5..10: MoE Architecture Variants (SmallThinker, LFM2/3, GDN+Hdmd,
+ *               LoopRes, Relay/Loop/Glimmer, ZAYA1.5)
+ * ============================================================================ */
+static void verify_moe_prefill_vs_step(TriPiV4Moe *m, const char *label, float tol) {
+    const int32_t toks[6] = { 3, 7, 11, 15, 19, 23 };
+    float h_pf[64], h_st[64], lg_pf[32], lg_st[32];
+    tripi_v4_moe_reset_kv(m);
+    int32_t t_pf = tripi_v4_moe_prefill(m, toks, 6, 0, h_pf, 1);
+    CHECK(t_pf >= 0 && t_pf < 32, "%s prefill tok=%d", label, t_pf);
+    tripi_v4_moe_logits(m, h_pf, lg_pf);
+
+    tripi_v4_moe_reset_kv(m);
+    int32_t t_st = -1;
+    for (int i = 0; i < 6; i++) {
+        t_st = tripi_v4_moe_step(m, toks[i], i, h_st, 0, 32, NULL);
+    }
+    tripi_v4_moe_logits(m, h_st, lg_st);
+    float diff = max_abs_diff(lg_pf, lg_st, 32u);
+    CHECK(diff < tol && t_st == t_pf, "%s prefill vs step diff=%g tok=(%d,%d)", label, diff, t_pf, t_st);
+}
+
+static void test_suite_5_preattn_relu_swa(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x55550001ULL, MOE_KIND_PREATTN_RELU_SWA, 0, 0, 0, 3);
+    tripi_v4_moe_reset_prof(m);
+    verify_moe_prefill_vs_step(m, "PreAttn-ReLU-SWA", 5e-3f);
+    TriPiV4MoeProf prof;
+    tripi_v4_moe_get_prof(m, &prof);
+    CHECK(prof.layers_exec > 0u && prof.tokens_exec > 0u, "prof counters populated");
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 5: Pre-Attn ReLU MoE + SWA (SmallThinker)\n");
+}
+
+static void test_suite_6_shortconv_lfm(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    for (int lc = 0; lc < 2; lc++) {
+        int l_cache = (lc == 0) ? 3 : 7;
+        TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x66660001ULL + (uint64_t)lc,
+                                          MOE_KIND_SHORTCONV_LFM3, 0, 0, 0, l_cache);
+        verify_moe_prefill_vs_step(m, (lc == 0) ? "ShortConv-3tap" : "ShortConv-7tap", 5e-3f);
+
+        /* Snapshot + verify_batch + rollback parity */
+        tripi_v4_moe_snapshot_state(m);
+        const int32_t dtoks[3] = { 4, 8, 12 };
+        int32_t gids[3] = { -1, -1, -1 };
+        tripi_v4_moe_verify_batch(m, dtoks, 3, 6, gids, NULL);
+        tripi_v4_moe_restore_state(m);
+        int32_t s0 = tripi_v4_moe_step(m, dtoks[0], 6, NULL, 0, 32, NULL);
+        CHECK(s0 == gids[0], "ShortConv l_cache=%d rollback parity", l_cache);
+        tripi_v4_moe_destroy(m);
+    }
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 6: ShortConv (3-tap & 7-tap) + LFM3 Gated Q + Sandwich Norms\n");
+}
+
+static void test_suite_7_gdn_hadamard_and_tree(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x77770001ULL;
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x77770001ULL, MOE_KIND_GDN_HDMD, 0, 0, 0, 3);
+
+    /* Enable Hadamard activation rotation + aux layer capture */
+    float *signs64 = (float *)bag_calloc(&bag, 64u * sizeof(float));
+    for (int i = 0; i < 64; i++) signs64[i] = (rng_next(&rng) & 1u) ? 1.0f : -1.0f;
+    const int32_t s_widths[1] = { 64 };
+    const float *s_ptrs[1] = { signs64 };
+    const uint32_t lmasks[2] = { TRIPI_V4_HDMD_WQ | TRIPI_V4_HDMD_GATE, TRIPI_V4_HDMD_WQ | TRIPI_V4_HDMD_UP };
+    tripi_v4_moe_set_hadamard(m, 32, 0, TRIPI_V4_HDMD_OUTPUT, lmasks, 2, 1, s_widths, s_ptrs);
+
+    const int32_t aux_ls[1] = { 1 };
+    tripi_v4_moe_set_aux_layers(m, aux_ls, 1);
+
+    verify_moe_prefill_vs_step(m, "GDN+Hadamard", 5e-3f);
+
+    float aux_out[64];
+    int got_aux = tripi_v4_moe_get_aux(m, aux_out, 1);
+    CHECK(got_aux == 1, "GDN get_aux=%d", got_aux);
+
+    /* Speculative partial accept + commit_spec_state vs exact step */
+    tripi_v4_moe_snapshot_state(m);
+    const int32_t draft[3] = { 2, 5, 8 };
+    int32_t vids[3] = { -1, -1, -1 };
+    tripi_v4_moe_verify_batch(m, draft, 3, 6, vids, NULL);
+    tripi_v4_moe_commit_spec_state(m, draft, 6, 2, 3);
+    int32_t after_commit = tripi_v4_moe_step(m, 14, 8, NULL, 0, 32, NULL);
+
+    /* Replay from scratch to pos 8 + token 14 */
+    const int32_t full[9] = { 3, 7, 11, 15, 19, 23, 2, 5, 14 };
+    tripi_v4_moe_reset_kv(m);
+    int32_t ref_tok = tripi_v4_moe_prefill(m, full, 9, 0, NULL, 1);
+    CHECK(after_commit == ref_tok, "GDN partial commit parity (%d vs %d)", after_commit, ref_tok);
+
+    /* SoloSpec tree mask + commit_spec_path */
+    tripi_v4_moe_reset_kv(m);
+    (void)tripi_v4_moe_prefill(m, full, 6, 0, NULL, 1);
+    tripi_v4_moe_snapshot_state(m);
+    const uint8_t tbm[9] = { 1, 0, 0,  1, 1, 0,  1, 0, 1 };
+    const int32_t tpos[3] = { 0, 1, 1 };
+    const int32_t tpar[3] = { -1, 0, 0 };
+    CHECK(tripi_v4_moe_set_solospec_mask(m, 2, 3, tbm, tpos, tpar) == 0, "set_solospec_mask");
+    const int32_t ttoks[3] = { 2, 5, 9 };
+    (void)tripi_v4_moe_prefill(m, ttoks, 3, 6, NULL, 0);
+    CHECK(tripi_v4_moe_set_solospec_mask(m, 0, 0, NULL, NULL, NULL) == 0, "clear solospec_mask");
+    const int32_t path[2] = { 0, 1 }; /* accepts nodes 0 (tok 2) and 1 (tok 5) */
+    tripi_v4_moe_commit_spec_path(m, path, 6, 2);
+    int32_t after_tree = tripi_v4_moe_step(m, 14, 8, NULL, 0, 32, NULL);
+    CHECK(after_tree == ref_tok, "GDN tree commit_spec_path parity (%d vs %d)", after_tree, ref_tok);
+
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 7: GDN + Hadamard + Aux + Spec Rollback + Tree Commit\n");
+}
+
+static void test_suite_8_loopres(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x88880001ULL;
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x88880001ULL, MOE_KIND_LOOPRES, 0, 0, 0, 3);
+
+    const int H = 64, R = 2, max_loops = 2, num_sb = 1, num_sites = 2, nh = 2, qrank = 8;
+    const int num_key_ids   = 1 + max_loops * num_sb;
+    const int num_rel_slots = 1 + max_loops * num_sb;
+    const int num_pass_slots = max_loops - 1;
+
+    TriPiV4LoopResSpec lrs;
+    memset(&lrs, 0, sizeof(lrs));
+    lrs.num_loops       = R;
+    lrs.max_loops       = max_loops;
+    lrs.loop_start      = 0;
+    lrs.loop_end        = 4; /* core_len = 4 (% 4 == 0) */
+    lrs.window          = 0;
+    lrs.include_prelude = 1;
+    lrs.query_rank      = qrank;
+    lrs.exit_attn       = 1;
+    lrs.num_heads       = nh;
+    lrs.granularity_loop = 0;
+    lrs.norm_key        = mk_ones(&bag, (size_t)H, 1.0f);
+    lrs.norm_query      = mk_ones(&bag, (size_t)H, 1.0f);
+    lrs.k_loop          = mk_f32(&bag, &rng, (size_t)num_key_ids * H, 0.1f);
+    lrs.w_pseudo        = mk_f32(&bag, &rng, (size_t)num_pass_slots * num_sites * H, 0.1f);
+    lrs.rel_bias        = mk_f32(&bag, &rng, (size_t)num_sites * nh * num_rel_slots, 0.1f);
+    lrs.a_q             = mk_f32(&bag, &rng, (size_t)num_sites * qrank * H, 0.1f);
+    lrs.b_q             = mk_f32(&bag, &rng, (size_t)num_sites * H * qrank, 0.1f);
+
+    CHECK(tripi_v4_moe_set_loopres(m, &lrs) == 0, "set_loopres");
+    TriPiV4LoopResInfo lri;
+    tripi_v4_moe_get_loopres_info(m, &lri);
+    CHECK(lri.active == 1 && lri.num_loops == 2 && lri.nl_mem == 8, "loopres info nl_mem=%d", lri.nl_mem);
+
+    verify_moe_prefill_vs_step(m, "LoopRes", 5e-3f);
+
+    /* Explicit store_bank + route call */
+    const int32_t toks[2] = { 1, 2 };
+    tripi_v4_moe_embed_batch(m, toks, 2);
+    CHECK(tripi_v4_moe_loopres_store_bank(m, 0, 2) == 0, "loopres store_bank 0");
+    CHECK(tripi_v4_moe_loopres_store_bank(m, 1, 2) == 0, "loopres store_bank 1");
+    CHECK(tripi_v4_moe_loopres_route(m, 2, 0, 2) == 0, "loopres route pass=2 site=0");
+
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 8: LoopRes Recurrent-Depth Routing (Sabi-Noema-1.5)\n");
+}
+
+static void test_suite_9_relay_loop_glimmer(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x99990001ULL, MOE_KIND_RELAY_GLIMMER, 0, 0, 0, 3);
+    CHECK(tripi_v4_moe_num_loops(m) == 2, "relay num_loops == 2");
+    CHECK(tripi_v4_moe_skip_loop_final_norm(m) == 0, "skip_loop_final_norm == 0");
+
+    verify_moe_prefill_vs_step(m, "Relay+Loop+Glimmer", 5e-3f);
+
+    /* Verify softcapping bounds logits within (-30, 30) */
+    float h_out[64], lg[32];
+    const int32_t toks[4] = { 1, 4, 7, 10 };
+    tripi_v4_moe_reset_kv(m);
+    (void)tripi_v4_moe_prefill(m, toks, 4, 0, h_out, 1);
+    tripi_v4_moe_logits(m, h_out, lg);
+    for (int i = 0; i < 32; i++) CHECK(isfinite(lg[i]) && fabsf(lg[i]) <= 30.001f, "glimmer softcap");
+
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 9: Relay + Inter-Loop + Glimmer (embd_rms_norm, softcap)\n");
+}
+
+static void test_suite_10_zaya15(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0xAAAA0001ULL, MOE_KIND_ZAYA15, 0, 0, 0, 3);
+
+    verify_moe_prefill_vs_step(m, "ZAYA1.5", 5e-3f);
+
+    /* Canvas speculative verify + zaya_commit_cca */
+    const int32_t pfx[4] = { 1, 3, 5, 7 };
+    tripi_v4_moe_reset_kv(m);
+    (void)tripi_v4_moe_prefill(m, pfx, 4, 0, NULL, 1);
+    tripi_v4_moe_snapshot_state(m);
+    const uint8_t bm[16] = {
+        1, 0, 0, 0,
+        1, 1, 0, 0,
+        1, 1, 1, 0,
+        1, 1, 1, 1
+    };
+    const int32_t pos_arr[4] = { 0, 1, 2, 3 };
+    const int32_t ctoks[4] = { 2, 4, 6, 8 };
+    CHECK(tripi_v4_moe_set_solospec_mask(m, 2, 4, bm, pos_arr, NULL) == 0, "zaya mask");
+    tripi_v4_moe_set_zaya_canvas(m, 2, 2, 1);
+    (void)tripi_v4_moe_prefill(m, ctoks, 4, 4, NULL, 0);
+    tripi_v4_moe_set_zaya_canvas(m, 0, 0, 0);
+    CHECK(tripi_v4_moe_set_solospec_mask(m, 0, 0, NULL, NULL, NULL) == 0, "zaya clear mask");
+    float h_all[4 * 64];
+    tripi_v4_moe_get_all_h_norm(m, 4, h_all);
+    for (int i = 0; i < 4 * 64; i++) CHECK(isfinite(h_all[i]), "zaya canvas h finite");
+    tripi_v4_moe_zaya_commit_cca(m, 2);
+    int32_t next_t = tripi_v4_moe_step(m, 9, 6, NULL, 0, 32, NULL);
+    CHECK(next_t >= 0 && next_t < 32, "zaya post-commit step tok=%d", next_t);
+
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 10: ZAYA1.5 (CCA + EDA Router + Residual Scaling + Canvas)\n");
+}
+
+/* ============================================================================
+ * Suite 11: Qwen4 (4-Stream HC + GDN + QSA + MoE + Native MTP + MHSP v1 + B=2)
+ * ============================================================================ */
+static void test_suite_11_qwen4_mtp_mhsp_batching(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4Q4 *q4 = build_qwen4_model(&bag, rt, 0xBBBB0001ULL, 1 /* Q8_0 KV */);
+    CHECK(tripi_v4_q4_get_kv_type(q4) == 1 && tripi_v4_q4_get_kv_bytes(q4) > 0u, "q4 Q8_0 KV");
+
+    const int32_t toks[6] = { 1, 4, 7, 10, 13, 16 };
+    float h_pf[64], h_st[64], lg_pf[32], lg_st[32];
+
+    int32_t t_pf = tripi_v4_q4_prefill(q4, toks, 6, 0, h_pf, 1);
+    CHECK(t_pf >= 0 && t_pf < 32, "q4 prefill tok=%d", t_pf);
+    tripi_v4_q4_logits(q4, h_pf, lg_pf);
+    CHECK(argmax_f32(lg_pf, 32) == t_pf, "q4 prefill argmax");
+
+    tripi_v4_q4_reset_kv(q4);
+    int32_t t_st = -1;
+    for (int i = 0; i < 6; i++) {
+        t_st = tripi_v4_q4_step(q4, toks[i], i, h_st, 0, 32, NULL);
+    }
+    tripi_v4_q4_logits(q4, h_st, lg_st);
+    CHECK(max_abs_diff(lg_pf, lg_st, 32u) < 2e-2f && t_st == t_pf, "q4 prefill vs step parity");
+
+    /* Native MTP (blk.nl) feed_batch + mtp_step_ex */
+    float h_nextn[4 * 64], h_mtp_next[4 * 64], h_mtp_fin[64];
+    tripi_v4_q4_get_h_nextn(q4, 0, h_nextn);
+    tripi_v4_q4_mtp_reset(q4);
+    float mtp_val = 0.0f, mtp_margin = 0.0f;
+    int32_t mtp_tok = tripi_v4_q4_mtp_step_ex(q4, t_pf, 5, h_nextn, h_mtp_next, h_mtp_fin,
+                                              0, 32, &mtp_val, &mtp_margin);
+    CHECK(mtp_tok >= 0 && mtp_tok < 32 && isfinite(mtp_val) && isfinite(mtp_margin),
+          "q4 mtp_step_ex tok=%d val=%g margin=%g", mtp_tok, mtp_val, mtp_margin);
+
+    /* Speculative verify_batch + snapshot + restore + partial commit */
+    tripi_v4_q4_snapshot_state(q4);
+    const int32_t draft[3] = { t_pf, mtp_tok, 5 };
+    int32_t vids[3] = { -1, -1, -1 };
+    tripi_v4_q4_verify_batch(q4, draft, 3, 6, vids, NULL);
+    tripi_v4_q4_restore_state(q4);
+    int32_t t_rest = tripi_v4_q4_step(q4, t_pf, 6, NULL, 0, 32, NULL);
+    CHECK(t_rest == vids[0], "q4 snapshot/restore parity (%d vs %d)", t_rest, vids[0]);
+
+    /* MHSP v1 serialize -> validate -> restore -> parity */
+    CHECK(tripi_v4_q4_slot_save(q4, 0, 7, h_nextn) == 0, "q4 slot_save 0");
+    size_t mhsp_sz = tripi_v4_q4_slot_mhsp_size(q4, 0);
+    CHECK(mhsp_sz > 0u, "q4 slot_mhsp_size=%zu", mhsp_sz);
+    uint8_t *mhsp_buf = (uint8_t *)bag_calloc(&bag, mhsp_sz);
+    uint8_t mfp[32], tfp[32], afp[32], psha[32], out_psha[32];
+    memset(mfp, 0xA1, 32); memset(tfp, 0xB2, 32); memset(afp, 0xC3, 32); memset(psha, 0xD4, 32);
+    size_t mhsp_written = 0;
+    CHECK(tripi_v4_q4_slot_mhsp_serialize(q4, 0, mfp, tfp, afp, psha, mhsp_buf, mhsp_sz, &mhsp_written) == 0
+          && mhsp_written > 0u, "q4 mhsp_serialize");
+    char err[128] = {0};
+    CHECK(tripi_v4_q4_mhsp_validate(q4, mhsp_buf, mhsp_written, mfp, tfp, afp, err, sizeof(err)) == 0,
+          "q4 mhsp_validate: %s", err);
+    /* Wrong model fingerprint must fail validation! */
+    uint8_t bad_mfp[32];
+    memcpy(bad_mfp, mfp, 32); bad_mfp[0] ^= 0xFFu;
+    CHECK(tripi_v4_q4_mhsp_validate(q4, mhsp_buf, mhsp_written, bad_mfp, tfp, afp, err, sizeof(err)) != 0,
+          "q4 mhsp_validate rejects bad mfp");
+
+    int restored_pos = 0;
+    CHECK(tripi_v4_q4_slot_mhsp_restore(q4, 1, mhsp_buf, mhsp_written, mfp, tfp, out_psha, &restored_pos) == 0
+          && restored_pos == 7 && memcmp(out_psha, psha, 32) == 0, "q4 mhsp_restore");
+    CHECK(tripi_v4_q4_slot_mhsp_restore_qsa_only(q4, 2, mhsp_buf, mhsp_written, mfp, tfp, out_psha, &restored_pos) == 0
+          && restored_pos == 7, "q4 mhsp_restore_qsa_only");
+
+    /* B=2 continuous batching + batch_mtp_step on slots 0 and 1 (which are identical from MHSP restore!) */
+    int32_t sids[2] = { 0, 1 }, pos0s[2] = { 7, 7 }, lens[2] = { 1, 1 }, fids[2] = { t_rest, t_rest };
+    int32_t barg[2] = { -1, -1 };
+    float   bh[2 * 64], bhn[2 * 4 * 64];
+    CHECK(tripi_v4_q4_batch_snapshot(q4, 2, sids) == 0, "q4 batch_snapshot");
+    CHECK(tripi_v4_q4_batch_forward(q4, 2, sids, pos0s, lens, fids, 0, barg, bh, bhn) == 0, "q4 batch_forward");
+    CHECK(barg[0] == barg[1] && barg[0] >= 0 && barg[0] < 32, "q4 MHSP-restored slot 1 == slot 0 (%d vs %d)",
+          barg[0], barg[1]);
+    int32_t n_accs[2] = { 1, 1 }, m_vers[2] = { 1, 1 };
+    CHECK(tripi_v4_q4_batch_commit(q4, 2, sids, pos0s, n_accs, m_vers) == 0, "q4 batch_commit");
+
+    float bmtp_next[2 * 4 * 64], bmtp_fin[2 * 64], bmtp_vals[2];
+    int32_t bmtp_ids[2] = { -1, -1 };
+    int32_t mpos[2] = { 7, 7 };
+    CHECK(tripi_v4_q4_batch_mtp_step(q4, 2, sids, mpos, barg, bhn, bmtp_next, bmtp_fin,
+                                     0, 32, bmtp_ids, bmtp_vals) == 0, "q4 batch_mtp_step");
+    CHECK(bmtp_ids[0] == bmtp_ids[1] && bmtp_ids[0] >= 0, "q4 batch_mtp_step parity");
+
+    tripi_v4_q4_slot_free_all(q4);
+    tripi_v4_q4_destroy(q4);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 11: Qwen4 (4-Stream HC + GDN + QSA + MTP + MHSP v1 + B=2 Batching)\n");
+}
+
+/* ============================================================================
+ * Suite 12: GPT-OSS (MXFP4 + SWA/Full + Sinks + YaRN) + Eagle3 Drafter
+ * ============================================================================ */
+static void test_suite_12_gptoss_and_eagle3(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+    TriPiV4GptOss *go = build_gptoss_model(&bag, rt, 0xCCCC0001ULL);
+    TriPiV4Eagle3 *e3 = build_eagle3_model(&bag, rt, 0xCCCC0002ULL);
+
+    const int32_t toks[6] = { 2, 5, 8, 11, 14, 17 };
+    float h_pf[64], h_st[64], lg_pf[32], lg_st[32];
+
+    int32_t t_pf = tripi_v4_gptoss_prefill(go, toks, 6, 0, h_pf, 1);
+    CHECK(t_pf >= 0 && t_pf < 32, "gptoss prefill tok=%d", t_pf);
+    tripi_v4_gptoss_logits(go, h_pf, lg_pf);
+    CHECK(argmax_f32(lg_pf, 32) == t_pf, "gptoss prefill argmax");
+
+    tripi_v4_gptoss_reset_kv(go);
+    int32_t t_st = -1;
+    for (int i = 0; i < 6; i++) {
+        t_st = tripi_v4_gptoss_step(go, toks[i], i, h_st, 0, 32, NULL);
+    }
+    tripi_v4_gptoss_logits(go, h_st, lg_st);
+    CHECK(max_abs_diff(lg_pf, lg_st, 32u) < 5e-3f && t_st == t_pf, "gptoss prefill vs step parity");
+
+    /* Eagle3 feature tap -> encode -> feed_batch -> step */
+    float feats_3h[3 * 64], g_enc[64], h_e3[64];
+    CHECK(tripi_v4_gptoss_get_eagle3_feats(go, 0, feats_3h) == 0, "gptoss get_eagle3_feats");
+    for (int i = 0; i < 3 * 64; i++) CHECK(isfinite(feats_3h[i]), "eagle3 feats finite");
+
+    tripi_v4_eagle3_reset_kv(e3);
+    tripi_v4_eagle3_encode(e3, feats_3h, 1, g_enc);
+    tripi_v4_eagle3_feed_batch(e3, &toks[5], g_enc, 1, 0);
+    float e3_val = 0.0f;
+    int32_t e3_t1 = tripi_v4_eagle3_step(e3, t_pf, 1, g_enc, h_e3, 0, 32, &e3_val);
+    CHECK(e3_t1 >= 0 && e3_t1 < 32 && isfinite(e3_val), "eagle3 step tok=%d val=%g", e3_t1, e3_val);
+
+    /* Verify deterministic Eagle3 replay after reset_kv */
+    tripi_v4_eagle3_reset_kv(e3);
+    tripi_v4_eagle3_feed_batch(e3, &toks[5], g_enc, 1, 0);
+    float h_e3_b[64];
+    int32_t e3_t2 = tripi_v4_eagle3_step(e3, t_pf, 1, g_enc, h_e3_b, 0, 32, NULL);
+    CHECK(e3_t2 == e3_t1 && max_abs_diff(h_e3, h_e3_b, 64u) < 1e-6f, "eagle3 deterministic replay");
+
+    /* GPT-OSS verify_batch */
+    const int32_t vtoks[3] = { t_pf, e3_t1, 4 };
+    int32_t vids[3] = { -1, -1, -1 };
+    tripi_v4_gptoss_verify_batch(go, vtoks, 3, 6, vids, NULL);
+    for (int i = 0; i < 3; i++) CHECK(vids[i] >= 0 && vids[i] < 32, "gptoss verify_batch id");
+
+    tripi_v4_eagle3_destroy(e3);
+    tripi_v4_gptoss_destroy(go);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 12: GPT-OSS (MXFP4 + SWA + Sinks + YaRN) + Eagle3 Drafter\n");
+}
+
+/* ============================================================================
+ * Suite 13: Concurrent Dual TriPiRuntime Multi-Family & Kernel Stress
+ *   (Zero races under TSan, zero leaks under ASan+UBSan+LSan!)
+ * ============================================================================ */
+typedef struct {
+    int               lane_id;
+    pthread_barrier_t *barrier;
+    TriPiRuntime      *rt;
+    TriPiV4Dense      *dense;
+    TriPiV4Moe        *moe;
+    TriPiV4Q4         *q4;
+    TriPiV4GptOss     *go;
+    const uint8_t     *w_q4g32;
+    const float       *x_mm;
+    const float       *q_attn;
+    const uint16_t    *k_attn;
+    const uint16_t    *v_attn;
+    int32_t            prompt[5];
+    /* Precomputed serial goldens */
+    float              ref_mm[4 * 32];
+    float              ref_attn[4 * 32];
+    float              ref_dense_lg[32];
+    float              ref_moe_lg[32];
+    float              ref_q4_lg[32];
+    float              ref_go_lg[32];
+    int32_t            ref_dense_tok;
+    int32_t            ref_moe_tok;
+    int32_t            ref_q4_tok;
+    int32_t            ref_go_tok;
+    int                iters;
+} DualLaneCtx;
+
+static void run_lane_once(DualLaneCtx *c, bool capture_golden) {
+    float mm_out[4 * 32];
+    float attn_out[4 * 32];
+    float h_d[64], lg_d[32], h_m[64], lg_m[32], h_q[64], lg_q[32], h_g[64], lg_g[32];
+
+    /* 1. Parallel quantized MatMul (Q4_g32) */
+    CHECK(tripi_v4_test_matmul(c->rt, c->w_q4g32, TRIPI_V4_FMT_Q4_G32, 32, 256, 4, c->x_mm, mm_out, 1) >= 0.0,
+          "dual lane %d matmul", c->lane_id);
+
+    /* 2. Parallel Flash-Decode Attention (M=1, pos0=280 -> triggers Flash-Decode split-K!) */
+    TriPiV4AttnParams ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.q_all     = c->q_attn;
+    ap.k_cache   = c->k_attn;
+    ap.v_cache   = c->v_attn;
+    ap.out_all   = attn_out;
+    ap.NH        = 4;
+    ap.NKV       = 2;
+    ap.HD        = 32;
+    ap.M         = 1;
+    ap.pos0      = 280;
+    ap.scale     = 1.0f / sqrtf(32.0f);
+    ap.kv_type   = TRIPI_KV_F16;
+    ap.v_kv_type = -1;
+    CHECK(tripi_v4_attn_run(c->rt, &ap) == 0, "dual lane %d Flash-Decode", c->lane_id);
+
+    /* 3. Dense GQA prefill + step + logits */
+    tripi_v4_dense_reset_kv(c->dense);
+    int32_t td0 = tripi_v4_dense_prefill(c->dense, c->prompt, 4, 0, NULL, 1);
+    int32_t td1 = tripi_v4_dense_step(c->dense, c->prompt[4], 4, h_d, 0, 32, NULL);
+    tripi_v4_dense_logits(c->dense, h_d, lg_d);
+    CHECK(td0 >= 0 && td1 >= 0, "dual dense");
+
+    /* 4. MoE prefill + step + logits */
+    tripi_v4_moe_reset_kv(c->moe);
+    int32_t tm0 = tripi_v4_moe_prefill(c->moe, c->prompt, 4, 0, NULL, 1);
+    int32_t tm1 = tripi_v4_moe_step(c->moe, c->prompt[4], 4, h_m, 0, 32, NULL);
+    tripi_v4_moe_logits(c->moe, h_m, lg_m);
+    CHECK(tm0 >= 0 && tm1 >= 0, "dual moe");
+
+    /* 5. Qwen4 prefill + step + logits */
+    tripi_v4_q4_reset_kv(c->q4);
+    int32_t tq0 = tripi_v4_q4_prefill(c->q4, c->prompt, 4, 0, NULL, 1);
+    int32_t tq1 = tripi_v4_q4_step(c->q4, c->prompt[4], 4, h_q, 0, 32, NULL);
+    tripi_v4_q4_logits(c->q4, h_q, lg_q);
+    CHECK(tq0 >= 0 && tq1 >= 0, "dual q4");
+
+    /* 6. GPT-OSS prefill + step + logits */
+    tripi_v4_gptoss_reset_kv(c->go);
+    int32_t tg0 = tripi_v4_gptoss_prefill(c->go, c->prompt, 4, 0, NULL, 1);
+    int32_t tg1 = tripi_v4_gptoss_step(c->go, c->prompt[4], 4, h_g, 0, 32, NULL);
+    tripi_v4_gptoss_logits(c->go, h_g, lg_g);
+    CHECK(tg0 >= 0 && tg1 >= 0, "dual gptoss");
+
+    if (capture_golden) {
+        memcpy(c->ref_mm, mm_out, sizeof(mm_out));
+        memcpy(c->ref_attn, attn_out, sizeof(attn_out));
+        memcpy(c->ref_dense_lg, lg_d, sizeof(lg_d)); c->ref_dense_tok = td1;
+        memcpy(c->ref_moe_lg,   lg_m, sizeof(lg_m)); c->ref_moe_tok   = tm1;
+        memcpy(c->ref_q4_lg,    lg_q, sizeof(lg_q)); c->ref_q4_tok    = tq1;
+        memcpy(c->ref_go_lg,    lg_g, sizeof(lg_g)); c->ref_go_tok    = tg1;
+    } else {
+        CHECK(max_abs_diff(mm_out, c->ref_mm, 4u * 32u) < 1e-5f, "lane %d concurrent mm parity", c->lane_id);
+        CHECK(max_abs_diff(attn_out, c->ref_attn, 4u * 32u) < 1e-5f, "lane %d concurrent FD parity", c->lane_id);
+        CHECK(td1 == c->ref_dense_tok && max_abs_diff(lg_d, c->ref_dense_lg, 32u) < 1e-4f,
+              "lane %d concurrent dense parity", c->lane_id);
+        CHECK(tm1 == c->ref_moe_tok && max_abs_diff(lg_m, c->ref_moe_lg, 32u) < 1e-4f,
+              "lane %d concurrent moe parity", c->lane_id);
+        CHECK(tq1 == c->ref_q4_tok && max_abs_diff(lg_q, c->ref_q4_lg, 32u) < 1e-4f,
+              "lane %d concurrent q4 parity", c->lane_id);
+        CHECK(tg1 == c->ref_go_tok && max_abs_diff(lg_g, c->ref_go_lg, 32u) < 1e-4f,
+              "lane %d concurrent gptoss parity", c->lane_id);
+    }
+}
+
+static void *dual_lane_thread(void *arg) {
+    DualLaneCtx *c = (DualLaneCtx *)arg;
+    pthread_barrier_wait(c->barrier);
+    for (int it = 0; it < c->iters; it++) {
+        run_lane_once(c, false);
+    }
+    return NULL;
+}
+
+static void test_suite_13_concurrent_dual_runtimes(void) {
+    TestBag bag = {0};
+    DualLaneCtx lanes[2];
+    memset(lanes, 0, sizeof(lanes));
+
+    pthread_barrier_t bar;
+    CHECK(pthread_barrier_init(&bar, NULL, 2) == 0, "barrier init");
+
+    for (int i = 0; i < 2; i++) {
+        uint64_t rng = 0xDDDD0000ULL + (uint64_t)(i + 1) * 0x10001ULL;
+        lanes[i].lane_id = i;
+        lanes[i].barrier = &bar;
+        lanes[i].iters   = 4;
+        lanes[i].rt      = mk_runtime(2u);
+        lanes[i].dense   = build_dense_model(&bag, lanes[i].rt, rng + 1u);
+        lanes[i].moe     = build_moe_variant(&bag, lanes[i].rt, rng + 2u, MOE_KIND_GDN_HDMD, 0, 0, 0, 3);
+        lanes[i].q4      = build_qwen4_model(&bag, lanes[i].rt, rng + 3u, 0);
+        lanes[i].go      = build_gptoss_model(&bag, lanes[i].rt, rng + 4u);
+
+        uint8_t *w_raw = mk_superblocks(&bag, &rng, GGML_T_Q4_K, 32, 256);
+        uint8_t *w_pk  = (uint8_t *)bag_calloc(&bag, (size_t)(32 / 4) * (size_t)(256 / 64) * 160u);
+        tripi_v4_pack_q4k_to_q4g32(w_raw, 32, 256, w_pk);
+        lanes[i].w_q4g32 = w_pk;
+        lanes[i].x_mm    = mk_f32(&bag, &rng, 4u * 256u, 0.4f);
+
+        lanes[i].q_attn = mk_f32(&bag, &rng, 4u * 32u, 0.4f);
+        uint16_t *ka = (uint16_t *)bag_calloc(&bag, 288u * 2u * 32u * sizeof(uint16_t));
+        uint16_t *va = (uint16_t *)bag_calloc(&bag, 288u * 2u * 32u * sizeof(uint16_t));
+        for (size_t j = 0; j < 288u * 2u * 32u; j++) {
+            ka[j] = f32_to_fp16(rng_f32(&rng, 0.4f));
+            va[j] = f32_to_fp16(rng_f32(&rng, 0.4f));
+        }
+        lanes[i].k_attn = ka;
+        lanes[i].v_attn = va;
+
+        for (int t = 0; t < 5; t++) lanes[i].prompt[t] = (int32_t)((i * 7 + t * 3 + 1) % 31);
+
+        /* Capture serial baseline goldens before spawning concurrent threads */
+        run_lane_once(&lanes[i], true);
+    }
+
+    pthread_t th[2];
+    CHECK(pthread_create(&th[0], NULL, dual_lane_thread, &lanes[0]) == 0, "spawn lane 0");
+    CHECK(pthread_create(&th[1], NULL, dual_lane_thread, &lanes[1]) == 0, "spawn lane 1");
+    CHECK(pthread_join(th[0], NULL) == 0, "join lane 0");
+    CHECK(pthread_join(th[1], NULL) == 0, "join lane 1");
+
+    pthread_barrier_destroy(&bar);
+    for (int i = 0; i < 2; i++) {
+        tripi_v4_gptoss_destroy(lanes[i].go);
+        tripi_v4_q4_destroy(lanes[i].q4);
+        tripi_v4_moe_destroy(lanes[i].moe);
+        tripi_v4_dense_destroy(lanes[i].dense);
+        tripi_runtime_destroy(lanes[i].rt);
+    }
+    bag_free(&bag);
+    printf("  [PASS] Suite 13: Concurrent Dual TriPiRuntime (MatMul + Flash-Decode + 4 Families x 4 iters)\n");
+}
+
+int main(void) {
+    printf("=== TriPi libtripi_v4 Comprehensive Families & Concurrency Suite ===\n");
+    test_suite_1_packers_linear_and_verify();
+    test_suite_2_attention_and_flash_decode();
+    test_suite_3_dense_gqa();
+    test_suite_4_standard_moe_and_batching();
+    test_suite_5_preattn_relu_swa();
+    test_suite_6_shortconv_lfm();
+    test_suite_7_gdn_hadamard_and_tree();
+    test_suite_8_loopres();
+    test_suite_9_relay_loop_glimmer();
+    test_suite_10_zaya15();
+    test_suite_11_qwen4_mtp_mhsp_batching();
+    test_suite_12_gptoss_and_eagle3();
+    test_suite_13_concurrent_dual_runtimes();
+    printf("test_v4_families_unit: ALL 13 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
+    return 0;
+}

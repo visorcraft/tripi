@@ -220,7 +220,7 @@ static int write_synth_gguf(const char *path, const SynthGgufSpec *sp) {
  * ============================================================================ */
 static void test_gguf_metadata_inspector(void) {
     char path[128];
-    snprintf(path, sizeof(path), "/tmp/tripi_v2_test_%d.gguf", (int)getpid());
+    snprintf(path, sizeof(path), "/tmp/tripi_v4_test_%d.gguf", (int)getpid());
     TriPiEmbedModelMeta meta;
 
     /* 1a. Valid Qwen3-Embedding GGUF */

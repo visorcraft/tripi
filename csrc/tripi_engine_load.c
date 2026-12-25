@@ -124,25 +124,25 @@ static void pack_tq1_0_to_pq2_0(const uint8_t *src, int N, int K, const int8_t *
 static size_t pack_mat_calc_bytes(int gtype, int N, int K, int32_t *out_fmt) {
     if (gtype == 34 && (K % 256) == 0) { *out_fmt = 142; return (size_t)N * (size_t)(K / 128) * 34u; }
     if ((N & 3) != 0 || (K & 63) != 0) return 0;
-    if (gtype == 11 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_Q3K_FAST;  return (size_t)(N / 4) * (size_t)(K / 256) * 464u; }
-    if (gtype == 29 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_IQ1M_FAST; return (size_t)(N / 4) * (size_t)(K / 256) * 304u; }
-    if (gtype == 12 && (K % 256) == 0) { *out_fmt = TRIPI_FMT_Q4_G32;    return (size_t)(N / 4) * (size_t)(K / 64) * 160u; }
+    if (gtype == 11 && (K % 256) == 0) { *out_fmt = TRIPI_V4_FMT_Q3K_FAST;  return (size_t)(N / 4) * (size_t)(K / 256) * 464u; }
+    if (gtype == 29 && (K % 256) == 0) { *out_fmt = TRIPI_V4_FMT_IQ1M_FAST; return (size_t)(N / 4) * (size_t)(K / 256) * 304u; }
+    if (gtype == 12 && (K % 256) == 0) { *out_fmt = TRIPI_V4_FMT_Q4_G32;    return (size_t)(N / 4) * (size_t)(K / 64) * 160u; }
     if ((gtype == 13 || gtype == 14 || gtype == 20 || gtype == 23) && (K % 256) == 0) {
-        *out_fmt = TRIPI_FMT_Q8_I8MM4; return (size_t)(N / 4) * (size_t)(K / 64) * 272u;
+        *out_fmt = TRIPI_V4_FMT_Q8_I8MM4; return (size_t)(N / 4) * (size_t)(K / 64) * 272u;
     }
-    if (gtype == 8) { *out_fmt = TRIPI_FMT_Q8_I8MM4; return (size_t)(N / 4) * (size_t)(K / 64) * 272u; }
+    if (gtype == 8) { *out_fmt = TRIPI_V4_FMT_Q8_I8MM4; return (size_t)(N / 4) * (size_t)(K / 64) * 272u; }
     return 0;
 }
 
 static void pack_one_slice(int gtype, const uint8_t *src, const int8_t *post_signs, int N, int K, uint8_t *dst) {
     if (gtype == 34)      pack_tq1_0_to_pq2_0(src, N, K, post_signs, dst);
-    else if (gtype == 11) tripi_v2_pack_q3k_to_q3kfast(src, N, K, dst);
-    else if (gtype == 29) tripi_v2_pack_iq1m_to_iq1mfast(src, N, K, dst);
-    else if (gtype == 12) tripi_v2_pack_q4k_to_q4g32(src, N, K, dst);
-    else if (gtype == 13) tripi_v2_pack_q5k_to_q8i8mm4(src, N, K, dst);
-    else if (gtype == 14) tripi_v2_pack_q6k_to_q8i8mm4(src, N, K, dst);
-    else if (gtype == 8)  tripi_v2_pack_q8_0_to_q8i8mm4(src, N, K, dst);
-    else                  tripi_v2_pack_ggml_to_q8i8mm4(src, gtype, N, K, dst);
+    else if (gtype == 11) tripi_v4_pack_q3k_to_q3kfast(src, N, K, dst);
+    else if (gtype == 29) tripi_v4_pack_iq1m_to_iq1mfast(src, N, K, dst);
+    else if (gtype == 12) tripi_v4_pack_q4k_to_q4g32(src, N, K, dst);
+    else if (gtype == 13) tripi_v4_pack_q5k_to_q8i8mm4(src, N, K, dst);
+    else if (gtype == 14) tripi_v4_pack_q6k_to_q8i8mm4(src, N, K, dst);
+    else if (gtype == 8)  tripi_v4_pack_q8_0_to_q8i8mm4(src, N, K, dst);
+    else                  tripi_v4_pack_ggml_to_q8i8mm4(src, gtype, N, K, dst);
 }
 
 static void pack_batch_add_ex(PackBatch *pb, int gtype, const uint8_t *src, const int8_t *post_signs,
@@ -310,36 +310,36 @@ static int pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
     return 0;
 }
 
-static uint8_t *pack_mat_v2(KeepList *kl, int32_t gtype, const uint8_t *ptr, int N, int K, int *out_fmt) {
+static uint8_t *pack_mat_v4(KeepList *kl, int32_t gtype, const uint8_t *ptr, int N, int K, int *out_fmt) {
     *out_fmt = 0;
     if (!ptr || (N % 4) != 0 || (K % 64) != 0) return NULL;
     if (gtype == 12 && (K % 256) == 0) {
         size_t sz = (size_t)(N / 4) * (size_t)(K / 64) * 160u;
         uint8_t *buf = (uint8_t *)tripi_eng_aligned64_alloc(sz);
         if (!buf) return NULL;
-        tripi_v2_pack_q4k_to_q4g32(ptr, N, K, buf);
+        tripi_v4_pack_q4k_to_q4g32(ptr, N, K, buf);
         if (load_keep_add(kl, buf) != 0) { free(buf); return NULL; }
-        *out_fmt = TRIPI_FMT_Q4_G32;
+        *out_fmt = TRIPI_V4_FMT_Q4_G32;
         return buf;
     }
     if ((gtype == 13 || gtype == 14 || gtype == 20 || gtype == 23) && (K % 256) == 0) {
         size_t sz = (size_t)(N / 4) * (size_t)(K / 64) * 272u;
         uint8_t *buf = (uint8_t *)tripi_eng_aligned64_alloc(sz);
         if (!buf) return NULL;
-        if (gtype == 13)      tripi_v2_pack_q5k_to_q8i8mm4(ptr, N, K, buf);
-        else if (gtype == 14) tripi_v2_pack_q6k_to_q8i8mm4(ptr, N, K, buf);
-        else                  tripi_v2_pack_ggml_to_q8i8mm4(ptr, gtype, N, K, buf);
+        if (gtype == 13)      tripi_v4_pack_q5k_to_q8i8mm4(ptr, N, K, buf);
+        else if (gtype == 14) tripi_v4_pack_q6k_to_q8i8mm4(ptr, N, K, buf);
+        else                  tripi_v4_pack_ggml_to_q8i8mm4(ptr, gtype, N, K, buf);
         if (load_keep_add(kl, buf) != 0) { free(buf); return NULL; }
-        *out_fmt = TRIPI_FMT_Q8_I8MM4;
+        *out_fmt = TRIPI_V4_FMT_Q8_I8MM4;
         return buf;
     }
     if (gtype == 8) {
         size_t sz = (size_t)(N / 4) * (size_t)(K / 64) * 272u;
         uint8_t *buf = (uint8_t *)tripi_eng_aligned64_alloc(sz);
         if (!buf) return NULL;
-        tripi_v2_pack_q8_0_to_q8i8mm4(ptr, N, K, buf);
+        tripi_v4_pack_q8_0_to_q8i8mm4(ptr, N, K, buf);
         if (load_keep_add(kl, buf) != 0) { free(buf); return NULL; }
-        *out_fmt = TRIPI_FMT_Q8_I8MM4;
+        *out_fmt = TRIPI_V4_FMT_Q8_I8MM4;
         return buf;
     }
     return NULL;
@@ -540,13 +540,13 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     int rope_type = (strcmp(arch, "ernie4_5") == 0 || strcmp(arch, "llama") == 0) ? 0 : 1;
     bool do_pack = (eng->cfg.pack_attn != 0);
 
-    TriPiDenseLayer *layers = (TriPiDenseLayer *)calloc((size_t)nl, sizeof(TriPiDenseLayer));
+    TriPiV4DenseLayer *layers = (TriPiV4DenseLayer *)calloc((size_t)nl, sizeof(TriPiV4DenseLayer));
     if (!layers) return -1;
     tripi_eng_keep_add(&eng->keep, layers);
 
     int q_dim = NH * HD, kv_dim = NKV * HD;
     for (int l = 0; l < nl; l++) {
-        TriPiDenseLayer *L = &layers[l];
+        TriPiV4DenseLayer *L = &layers[l];
         L->attn_norm = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.attn_norm.weight", l);
         L->ffn_norm  = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ffn_norm.weight", l);
         L->q_norm    = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.attn_q_norm.weight", l);
@@ -571,25 +571,25 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
 
         if (do_pack) {
             int fq = 0, fk = 0, fv = 0, fo = 0, fg = 0, fu = 0, fd = 0;
-            uint8_t *pq = pack_mat_v2(&eng->keep, tq->ggml_type, tq->ptr, q_dim, H, &fq);
-            uint8_t *pk = pack_mat_v2(&eng->keep, tk->ggml_type, tk->ptr, kv_dim, H, &fk);
-            uint8_t *pv = pack_mat_v2(&eng->keep, tv->ggml_type, tv->ptr, kv_dim, H, &fv);
-            uint8_t *po = pack_mat_v2(&eng->keep, to->ggml_type, to->ptr, H, q_dim, &fo);
-            uint8_t *pg = pack_mat_v2(&eng->keep, tg->ggml_type, tg->ptr, FF, H, &fg);
-            uint8_t *pu = pack_mat_v2(&eng->keep, tu->ggml_type, tu->ptr, FF, H, &fu);
-            uint8_t *pd = pack_mat_v2(&eng->keep, td->ggml_type, td->ptr, H, FF, &fd);
+            uint8_t *pq = pack_mat_v4(&eng->keep, tq->ggml_type, tq->ptr, q_dim, H, &fq);
+            uint8_t *pk = pack_mat_v4(&eng->keep, tk->ggml_type, tk->ptr, kv_dim, H, &fk);
+            uint8_t *pv = pack_mat_v4(&eng->keep, tv->ggml_type, tv->ptr, kv_dim, H, &fv);
+            uint8_t *po = pack_mat_v4(&eng->keep, to->ggml_type, to->ptr, H, q_dim, &fo);
+            uint8_t *pg = pack_mat_v4(&eng->keep, tg->ggml_type, tg->ptr, FF, H, &fg);
+            uint8_t *pu = pack_mat_v4(&eng->keep, tu->ggml_type, tu->ptr, FF, H, &fu);
+            uint8_t *pd = pack_mat_v4(&eng->keep, td->ggml_type, td->ptr, H, FF, &fd);
 
-            if (fq == TRIPI_FMT_Q4_G32 || fq == TRIPI_FMT_Q8_I8MM4) { L->wq = pq; L->tq = fq; }
-            if (fk == TRIPI_FMT_Q4_G32 || fk == TRIPI_FMT_Q8_I8MM4) { L->wk = pk; L->tk = fk; }
-            if (fv == TRIPI_FMT_Q4_G32 || fv == TRIPI_FMT_Q8_I8MM4) { L->wv = pv; L->tv = fv; }
-            if (fo == TRIPI_FMT_Q4_G32 || fo == TRIPI_FMT_Q8_I8MM4) { L->wo = po; L->to = fo; }
-            if (fg == TRIPI_FMT_Q4_G32 || fg == TRIPI_FMT_Q8_I8MM4) { L->wgate = pg; L->tgate = fg; }
-            if (fu == TRIPI_FMT_Q4_G32 || fu == TRIPI_FMT_Q8_I8MM4) { L->wup   = pu; L->tup   = fu; }
-            if (fd == TRIPI_FMT_Q4_G32 || fd == TRIPI_FMT_Q8_I8MM4) { L->wdown = pd; L->tdown = fd; }
+            if (fq == TRIPI_V4_FMT_Q4_G32 || fq == TRIPI_V4_FMT_Q8_I8MM4) { L->wq = pq; L->tq = fq; }
+            if (fk == TRIPI_V4_FMT_Q4_G32 || fk == TRIPI_V4_FMT_Q8_I8MM4) { L->wk = pk; L->tk = fk; }
+            if (fv == TRIPI_V4_FMT_Q4_G32 || fv == TRIPI_V4_FMT_Q8_I8MM4) { L->wv = pv; L->tv = fv; }
+            if (fo == TRIPI_V4_FMT_Q4_G32 || fo == TRIPI_V4_FMT_Q8_I8MM4) { L->wo = po; L->to = fo; }
+            if (fg == TRIPI_V4_FMT_Q4_G32 || fg == TRIPI_V4_FMT_Q8_I8MM4) { L->wgate = pg; L->tgate = fg; }
+            if (fu == TRIPI_V4_FMT_Q4_G32 || fu == TRIPI_V4_FMT_Q8_I8MM4) { L->wup   = pu; L->tup   = fu; }
+            if (fd == TRIPI_V4_FMT_Q4_G32 || fd == TRIPI_V4_FMT_Q8_I8MM4) { L->wdown = pd; L->tdown = fd; }
 
             /* Fused QKV prefill buffer when Q,K,V share identical packed format */
             if (pq && pk && pv && fq == fk && fk == fv && fq != 0) {
-                size_t bp4 = (fq == TRIPI_FMT_Q4_G32) ? 160u : 272u;
+                size_t bp4 = (fq == TRIPI_V4_FMT_Q4_G32) ? 160u : 272u;
                 size_t sq = (size_t)(q_dim / 4) * (size_t)(H / 64) * bp4;
                 size_t sk = (size_t)(kv_dim / 4) * (size_t)(H / 64) * bp4;
                 uint8_t *cat = (uint8_t *)tripi_eng_aligned64_alloc(sq + 2 * sk);
@@ -603,7 +603,7 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
                 }
             }
             if (pg && pu && fg == fu && fg != 0) {
-                size_t bp4 = (fg == TRIPI_FMT_Q4_G32) ? 160u : 272u;
+                size_t bp4 = (fg == TRIPI_V4_FMT_Q4_G32) ? 160u : 272u;
                 size_t sg = (size_t)(FF / 4) * (size_t)(H / 64) * bp4;
                 uint8_t *cat = (uint8_t *)tripi_eng_aligned64_alloc(2 * sg);
                 if (cat) {
@@ -625,7 +625,7 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     float *onorm = keep_f32_tensor(&eng->keep, g, "output_norm.weight");
     if (!emb || !out || !onorm) return -1;
 
-    TriPiDenseSpec *sp = &eng->dense_spec;
+    TriPiV4DenseSpec *sp = &eng->dense_spec;
     memset(sp, 0, sizeof(*sp));
     sp->nl = nl; sp->H = H; sp->NH = NH; sp->NKV = NKV; sp->HD = HD; sp->FF = FF;
     sp->vocab = V; sp->tmax = eng->cfg.tmax;
@@ -635,14 +635,7 @@ int tripi_eng_load_dense_gqa(TriPiEngine *eng) {
     sp->output_w = out->ptr; sp->output_type = out->ggml_type;
     sp->layers = layers;
 
-    if (!eng->v2_dense_ctx) {
-        eng->v2_dense_ctx = tripi_v2_dense_ctx_create();
-        if (!eng->v2_dense_ctx) return -1;
-    }
-    TriPiV2DenseCtx *prev_d = tripi_v2_dense_ctx_bind(eng->v2_dense_ctx);
-    int drc = tripi_v2_dense_init(sp);
-    tripi_v2_dense_ctx_bind(prev_d);
-    if (drc != 0) return -1;
+    if (tripi_v4_dense_create(eng->v4_rt, sp, &eng->v4_dense) != 0) return -1;
     eng->out_norm_ref = onorm;
     eng->eps = eps;
     eng->HC = 1;
@@ -678,20 +671,20 @@ static void init_moe_hadamard(TriPiEngine *eng, int nl) {
         for (uint64_t i = 0; i < kv_w->v.arr.count; i++) {
             const char *nm = kv_w->v.arr.data.strs[i].data;
             if (!nm) continue;
-            if (strcmp(nm, "output.weight") == 0) { gmask |= TRIPI_HDMD_OUTPUT; continue; }
+            if (strcmp(nm, "output.weight") == 0) { gmask |= TRIPI_V4_HDMD_OUTPUT; continue; }
             if (strncmp(nm, "blk.", 4) != 0) continue;
             char *dot = NULL;
             long li = strtol(nm + 4, &dot, 10);
             if (!dot || *dot != '.' || li < 0 || li >= nl) continue;
             const char *suf = dot + 1;
-            if (strcmp(suf, "attn_qkv_gate.weight") == 0) lmasks[li] |= (TRIPI_HDMD_WQ | TRIPI_HDMD_WK);
-            else if (strcmp(suf, "attn_q.weight") == 0 || strcmp(suf, "attn_qkv.weight") == 0) lmasks[li] |= TRIPI_HDMD_WQ;
-            else if (strcmp(suf, "attn_k.weight") == 0 || strcmp(suf, "attn_gate.weight") == 0) lmasks[li] |= TRIPI_HDMD_WK;
-            else if (strcmp(suf, "attn_v.weight") == 0) lmasks[li] |= TRIPI_HDMD_WV;
-            else if (strcmp(suf, "attn_output.weight") == 0 || strcmp(suf, "ssm_out.weight") == 0) lmasks[li] |= TRIPI_HDMD_WO;
-            else if (strcmp(suf, "ffn_gate.weight") == 0) lmasks[li] |= TRIPI_HDMD_GATE;
-            else if (strcmp(suf, "ffn_up.weight") == 0) lmasks[li] |= TRIPI_HDMD_UP;
-            else if (strcmp(suf, "ffn_down.weight") == 0) lmasks[li] |= TRIPI_HDMD_DOWN;
+            if (strcmp(suf, "attn_qkv_gate.weight") == 0) lmasks[li] |= (TRIPI_V4_HDMD_WQ | TRIPI_V4_HDMD_WK);
+            else if (strcmp(suf, "attn_q.weight") == 0 || strcmp(suf, "attn_qkv.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_WQ;
+            else if (strcmp(suf, "attn_k.weight") == 0 || strcmp(suf, "attn_gate.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_WK;
+            else if (strcmp(suf, "attn_v.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_WV;
+            else if (strcmp(suf, "attn_output.weight") == 0 || strcmp(suf, "ssm_out.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_WO;
+            else if (strcmp(suf, "ffn_gate.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_GATE;
+            else if (strcmp(suf, "ffn_up.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_UP;
+            else if (strcmp(suf, "ffn_down.weight") == 0) lmasks[li] |= TRIPI_V4_HDMD_DOWN;
         }
     }
     const TriPiGgufKv *kv_inv = tripi_gguf_find_kv(g, "prism.hadamard.inverse_weight_names");
@@ -700,8 +693,8 @@ static void init_moe_hadamard(TriPiEngine *eng, int nl) {
         for (uint64_t i = 0; i < kv_inv->v.arr.count; i++) {
             const char *nm = kv_inv->v.arr.data.strs[i].data;
             if (nm && strcmp(nm, "token_embd.weight") == 0) {
-                gmask |= TRIPI_HDMD_EMBD;
-                if (tied) gmask |= TRIPI_HDMD_OUTPUT;
+                gmask |= TRIPI_V4_HDMD_EMBD;
+                if (tied) gmask |= TRIPI_V4_HDMD_OUTPUT;
             }
         }
     }
@@ -729,8 +722,8 @@ static void init_moe_hadamard(TriPiEngine *eng, int nl) {
         }
     }
 
-    tripi_v2_moe_set_hadamard(bs, gdn_vg, gmask, lmasks, nl, n_sw, n_sw ? s_widths : NULL, n_sw ? s_ptrs : NULL);
-    eng->hdmd_output = (gmask & TRIPI_HDMD_OUTPUT) != 0;
+    tripi_v4_moe_set_hadamard(eng->v4_moe, bs, gdn_vg, gmask, lmasks, nl, n_sw, n_sw ? s_widths : NULL, n_sw ? s_ptrs : NULL);
+    eng->hdmd_output = (gmask & TRIPI_V4_HDMD_OUTPUT) != 0;
     free(lmasks);
 }
 
@@ -752,7 +745,7 @@ static void init_moe_mtp(TriPiEngine *eng, int nl) {
     const TriPiGgufTensor *wd = tripi_gguf_find_tensor_fmt(mg, "blk.%d.ffn_down.weight", nl);
     if (!wq || !wk || !wv || !wo || !wg || !wu || !wd) return;
 
-    TriPiMoeMtpSpec ms;
+    TriPiV4MoeMtpSpec ms;
     memset(&ms, 0, sizeof(ms));
     ms.enorm            = keep_f32_tensor_fmt(&eng->keep, mg, "blk.%d.nextn.enorm.weight", nl);
     ms.hnorm            = keep_f32_tensor_fmt(&eng->keep, mg, "blk.%d.nextn.hnorm.weight", nl);
@@ -777,7 +770,7 @@ static void init_moe_mtp(TriPiEngine *eng, int nl) {
     }
     ms.head_use_hdmd = eng->hdmd_output ? 1 : 0;
 
-    if (tripi_v2_moe_mtp_init(&ms) == 0) {
+    if (tripi_v4_moe_mtp_init(eng->v4_moe, &ms) == 0) {
         eng->info.has_mtp = true;
         eng->mtp_has_own_head = (ms.head_w_opt != NULL);
     }
@@ -897,7 +890,7 @@ static int init_moe_loopres(TriPiEngine *eng, int nl, int H) {
         }
     }
 
-    TriPiLoopResSpec lrs;
+    TriPiV4LoopResSpec lrs;
     memset(&lrs, 0, sizeof(lrs));
     lrs.num_loops        = (int32_t)num_loops;
     lrs.max_loops        = (int32_t)max_loops;
@@ -928,13 +921,13 @@ static int init_moe_loopres(TriPiEngine *eng, int nl, int H) {
         }
     }
 
-    if (tripi_v2_moe_set_loopres(&lrs) != 0) {
-        fprintf(stderr, "tripi_engine: error: tripi_v2_moe_set_loopres failed\n");
+    if (tripi_v4_moe_set_loopres(eng->v4_moe, &lrs) != 0) {
+        fprintf(stderr, "tripi_engine: error: tripi_v4_moe_set_loopres failed\n");
         return -1;
     }
 
-    TriPiLoopResInfo lri;
-    tripi_v2_moe_get_loopres_info(&lri);
+    TriPiV4LoopResInfo lri;
+    tripi_v4_moe_get_loopres_info(eng->v4_moe, &lri);
     eng->info.has_loopres          = true;
     eng->info.loopres_num_loops    = lri.num_loops;
     eng->info.loopres_loop_start   = lri.loop_start;
@@ -1077,7 +1070,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     bool pack_q3k        = (strcmp(arch, "smallthinker") == 0);
     bool do_stream       = (eng->cfg.stream_experts != 0 && NE > 0);
 
-    TriPiMoeLayer *layers = (TriPiMoeLayer *)calloc((size_t)nl, sizeof(TriPiMoeLayer));
+    TriPiV4MoeLayer *layers = (TriPiV4MoeLayer *)calloc((size_t)nl, sizeof(TriPiV4MoeLayer));
     if (!layers) { free(nkv_per); return -1; }
     tripi_eng_keep_add(&eng->keep, layers);
 
@@ -1150,7 +1143,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     MAYBE_ADD_TQ1_SLICE((T_PTR), (T_PTR) ? (T_PTR)->ptr : NULL, (T_PTR) ? (int)(T_PTR)->dims[1] : 0, (T_PTR) ? (int)(T_PTR)->dims[0] : 0, (DST_P), (DST_T))
 
     for (int l = 0; l < nl; l++) {
-        TriPiMoeLayer *L = &layers[l];
+        TriPiV4MoeLayer *L = &layers[l];
         L->attn_norm = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.attn_norm.weight", l);
         L->ffn_norm  = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ffn_norm.weight", l);
         if (L->ffn_norm) {
@@ -1444,7 +1437,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     if (!onorm) onorm = keep_f32_tensor(&eng->keep, g, "token_embd_norm.weight");
     if (!emb || !out || !onorm) return -1;
 
-    TriPiMoeSpec *sp = &eng->moe_spec;
+    TriPiV4MoeSpec *sp = &eng->moe_spec;
     memset(sp, 0, sizeof(*sp));
     sp->nl = nl; sp->H = H; sp->NH = NH; sp->NKV = NKV; sp->HD = HD;
     sp->NE = NE; sp->TOPK = TOPK; sp->FF = FF; sp->vocab = V; sp->tmax = eng->cfg.tmax;
@@ -1490,29 +1483,22 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
         size_t osz = (size_t)(out->dims[1] / 4) * (size_t)(out->dims[0] / 256) * 464u;
         uint8_t *ob = (uint8_t *)tripi_eng_aligned64_alloc(osz);
         if (ob) {
-            tripi_v2_pack_q3k_to_q3kfast(out->ptr, (int)out->dims[1], (int)out->dims[0], ob);
+            tripi_v4_pack_q3k_to_q3kfast(out->ptr, (int)out->dims[1], (int)out->dims[0], ob);
             tripi_eng_keep_add(&eng->keep, ob);
             sp->output_w = ob;
-            sp->output_type = TRIPI_FMT_Q3K_FAST;
+            sp->output_type = TRIPI_V4_FMT_Q3K_FAST;
         }
     }
     sp->layers = layers;
 
-    if (!eng->v2_moe_ctx) {
-        eng->v2_moe_ctx = tripi_v2_moe_ctx_create();
-        if (!eng->v2_moe_ctx) return -1;
-    }
-    TriPiV2MoeCtx *prev_m = tripi_v2_moe_ctx_bind(eng->v2_moe_ctx);
-    tripi_v2_moe_set_next_kv_config(eng->cfg.kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks);
-    if (tripi_v2_moe_init(sp) != 0) {
-        (void)tripi_v2_moe_ctx_bind(prev_m);
+    int kv_type = (eng->cfg.kv_type == 1) ? 1 : 0;
+    if (tripi_v4_moe_create_kv(eng->v4_rt, sp, kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks, &eng->v4_moe) != 0) {
         return -1;
     }
     eng->info.family = TRIPI_FAMILY_MOE;
 
     init_moe_hadamard(eng, nl);
     if (init_moe_loopres(eng, nl, H) != 0) {
-        (void)tripi_v2_moe_ctx_bind(prev_m);
         return -1;
     }
     if (eng->cfg.load_mtp && (has_builtin_mtp || (eng->cfg.mtp_gguf_path && eng->cfg.mtp_gguf_path[0]))) {
@@ -1521,10 +1507,9 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
 
     if (do_stream) {
         if (init_stream_store(eng, nl, NE, false) != 0) {
-            (void)tripi_v2_moe_ctx_bind(prev_m);
             return -1;
         }
-        tripi_v2_moe_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
+        tripi_v4_moe_set_stream_store(eng->v4_moe, eng->stream_store, eng->cfg.prefetch_mode, 1);
         tripi_gguf_fadvise_dontneed_all(g);
     }
 
@@ -1536,9 +1521,8 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     eng->info.HD = HD; eng->info.NE = NE; eng->info.TOPK = TOPK; eng->info.FF = FF;
     eng->info.vocab = V; eng->info.tmax = eng->cfg.tmax;
     eng->info.num_loops = num_loops;
-    eng->info.kv_type  = tripi_v2_moe_get_kv_type();
-    eng->info.kv_bytes = tripi_v2_moe_get_kv_bytes();
-    (void)tripi_v2_moe_ctx_bind(prev_m);
+    eng->info.kv_type  = tripi_v4_moe_get_kv_type(eng->v4_moe);
+    eng->info.kv_bytes = tripi_v4_moe_get_kv_bytes(eng->v4_moe);
     for (int l = 0; l < nl; l++) {
         if (layers[l].is_conv != 0) { eng->info.has_recurrent = true; break; }
     }
@@ -1650,19 +1634,19 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
     bool do_pack = (eng->cfg.pack_attn > 0);
     bool do_stream = (eng->cfg.stream_experts != 0);
     int n_all = nl + has_mtp;
-    TriPiQ4Layer *layers = (TriPiQ4Layer *)calloc((size_t)n_all, sizeof(TriPiQ4Layer));
+    TriPiV4Q4Layer *layers = (TriPiV4Q4Layer *)calloc((size_t)n_all, sizeof(TriPiV4Q4Layer));
     if (!layers) return -1;
     tripi_eng_keep_add(&eng->keep, layers);
 
     for (int l = 0; l < n_all; l++) {
-        TriPiQ4Layer *L = &layers[l];
+        TriPiV4Q4Layer *L = &layers[l];
         /* HC Attn */
         L->hc_attn_norm = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.hc_attn_norm.weight", l);
         const TriPiGgufTensor *adi = tripi_gguf_find_tensor_fmt(g, "blk.%d.hc_attn_down_inject.weight", l);
         if (adi) {
             L->hc_attn_di = adi->ptr; L->t_hc_attn_di = adi->ggml_type;
             if (do_pack && adi->ggml_type != 8)
-                L->hc_attn_di_pf = pack_mat_v2(&eng->keep, adi->ggml_type, adi->ptr, (int)adi->dims[1], (int)adi->dims[0], &L->t_hc_attn_di_pf);
+                L->hc_attn_di_pf = pack_mat_v4(&eng->keep, adi->ggml_type, adi->ptr, (int)adi->dims[1], (int)adi->dims[0], &L->t_hc_attn_di_pf);
         } else {
             const TriPiGgufTensor *ad = tripi_gguf_find_tensor_fmt(g, "blk.%d.hc_attn_down.weight", l);
             const TriPiGgufTensor *ai = tripi_gguf_find_tensor_fmt(g, "blk.%d.hc_attn_inject.weight", l);
@@ -1674,7 +1658,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         if (!au) return -1;
         L->hc_attn_up = au->ptr; L->t_hc_attn_up = au->ggml_type;
         if (do_pack && au->ggml_type != 8)
-            L->hc_attn_up_pf = pack_mat_v2(&eng->keep, au->ggml_type, au->ptr, (int)au->dims[1], (int)au->dims[0], &L->t_hc_attn_up_pf);
+            L->hc_attn_up_pf = pack_mat_v4(&eng->keep, au->ggml_type, au->ptr, (int)au->dims[1], (int)au->dims[0], &L->t_hc_attn_up_pf);
 
         /* HC FFN */
         L->hc_ffn_norm = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.hc_ffn_norm.weight", l);
@@ -1682,7 +1666,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         if (fdi) {
             L->hc_ffn_di = fdi->ptr; L->t_hc_ffn_di = fdi->ggml_type;
             if (do_pack && fdi->ggml_type != 8)
-                L->hc_ffn_di_pf = pack_mat_v2(&eng->keep, fdi->ggml_type, fdi->ptr, (int)fdi->dims[1], (int)fdi->dims[0], &L->t_hc_ffn_di_pf);
+                L->hc_ffn_di_pf = pack_mat_v4(&eng->keep, fdi->ggml_type, fdi->ptr, (int)fdi->dims[1], (int)fdi->dims[0], &L->t_hc_ffn_di_pf);
         } else {
             const TriPiGgufTensor *fd = tripi_gguf_find_tensor_fmt(g, "blk.%d.hc_ffn_down.weight", l);
             const TriPiGgufTensor *fi = tripi_gguf_find_tensor_fmt(g, "blk.%d.hc_ffn_inject.weight", l);
@@ -1694,7 +1678,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         if (!fu) return -1;
         L->hc_ffn_up = fu->ptr; L->t_hc_ffn_up = fu->ggml_type;
         if (do_pack && fu->ggml_type != 8)
-            L->hc_ffn_up_pf = pack_mat_v2(&eng->keep, fu->ggml_type, fu->ptr, (int)fu->dims[1], (int)fu->dims[0], &L->t_hc_ffn_up_pf);
+            L->hc_ffn_up_pf = pack_mat_v4(&eng->keep, fu->ggml_type, fu->ptr, (int)fu->dims[1], (int)fu->dims[0], &L->t_hc_ffn_up_pf);
 
         L->is_recr = (l < 128) ? rec_list[l] : 0;
         L->is_ple  = (l < 128) ? ple_mask[l] : 0;
@@ -1789,7 +1773,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
         L->wshexp_down = sd->ptr; L->tshexp_down = sd->ggml_type;
     }
 
-    TriPiQ4Spec *sp = &eng->q4_spec;
+    TriPiV4Q4Spec *sp = &eng->q4_spec;
     memset(sp, 0, sizeof(*sp));
     sp->nl = nl; sp->has_mtp = has_mtp;
     sp->H = H; sp->HC = HC; sp->HC_LR = HC_LR;
@@ -1847,20 +1831,13 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
     }
     sp->layers = layers;
 
-    if (!eng->v2_q4_ctx) {
-        eng->v2_q4_ctx = tripi_v2_q4_ctx_create();
-        if (!eng->v2_q4_ctx) return -1;
-    }
-    TriPiV2Q4Ctx *prev_q4 = tripi_v2_q4_ctx_bind(eng->v2_q4_ctx);
-    tripi_v2_q4_set_next_kv_config(eng->cfg.kv_type);
-    if (tripi_v2_q4_init(sp) != 0) {
-        (void)tripi_v2_q4_ctx_bind(prev_q4);
+    int kv_type = (eng->cfg.kv_type == 1) ? 1 : 0;
+    if (tripi_v4_q4_create_kv(eng->v4_rt, sp, kv_type, &eng->v4_q4) != 0) {
         return -1;
     }
 
     if (do_stream) {
         if (init_stream_store(eng, nl, NE, false) != 0) {
-            (void)tripi_v2_q4_ctx_bind(prev_q4);
             return -1;
         }
         int ple_rc = tripi_stream_ple_init(eng->stream_store, ple_t->fd, ple_t->file_off,
@@ -1900,7 +1877,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
                         pdec.prewarm_rows, bind_rc, pdec.reason[0] ? pdec.reason : "admitted");
             }
         }
-        tripi_v2_q4_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
+        tripi_v4_q4_set_stream_store(eng->v4_q4, eng->stream_store, eng->cfg.prefetch_mode, 1);
     } else if (eng->cfg.ple_cache_mib > 0) {
         TriPiPlePolicyInput pin;
         TriPiPlePolicyDecision pdec;
@@ -1932,7 +1909,7 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
                 int ple_rc = tripi_stream_ple_init(eng->ple_store, ple_t->fd, ple_t->file_off,
                                                    (uint32_t)ple_t->row_bytes, ple_t->dims[1], 0);
                 if (ple_rc == 0) {
-                    tripi_v2_q4_set_ple_store(eng->ple_store);
+                    tripi_v4_q4_set_ple_store(eng->v4_q4, eng->ple_store);
                     int bind_rc = tripi_stream_ple_bind_mmap(eng->ple_store, ple_t->ptr, ple_t->nbytes);
                     int pw_started = 0;
                     if (pdec.admit_prewarm && pdec.prewarm_rows > 0) {
@@ -1970,9 +1947,8 @@ int tripi_eng_load_qwen4(TriPiEngine *eng) {
     eng->info.HD = HD; eng->info.NE = NE; eng->info.TOPK = TOPK; eng->info.FF = FF;
     eng->info.vocab = V; eng->info.tmax = eng->cfg.tmax;
     eng->info.has_mtp  = (has_mtp != 0);
-    eng->info.kv_type  = tripi_v2_q4_get_kv_type();
-    eng->info.kv_bytes = tripi_v2_q4_get_kv_bytes();
-    (void)tripi_v2_q4_ctx_bind(prev_q4);
+    eng->info.kv_type  = tripi_v4_q4_get_kv_type(eng->v4_q4);
+    eng->info.kv_bytes = tripi_v4_q4_get_kv_bytes(eng->v4_q4);
     eng->info.has_recurrent = true;
 
     eng->model_nl = nl;
@@ -2022,12 +1998,12 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
     const uint8_t *tok_p = do_stream ? pin_raw_copy(&eng->keep, emb) : emb->ptr;
     const uint8_t *out_p = (out == emb) ? tok_p : (do_stream ? pin_raw_copy(&eng->keep, out) : out->ptr);
 
-    TriPiGptOssLayer *layers = (TriPiGptOssLayer *)calloc((size_t)nl, sizeof(TriPiGptOssLayer));
+    TriPiV4GptOssLayer *layers = (TriPiV4GptOssLayer *)calloc((size_t)nl, sizeof(TriPiV4GptOssLayer));
     if (!layers) return -1;
     tripi_eng_keep_add(&eng->keep, layers);
 
     for (int l = 0; l < nl; l++) {
-        TriPiGptOssLayer *L = &layers[l];
+        TriPiV4GptOssLayer *L = &layers[l];
         L->attn_norm      = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.attn_norm.weight", l);
         L->post_attn_norm = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.post_attention_norm.weight", l);
         const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_q.weight", l);
@@ -2079,7 +2055,7 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
         }
     }
 
-    TriPiGptOssSpec *sp = &eng->go_spec;
+    TriPiV4GptOssSpec *sp = &eng->go_spec;
     memset(sp, 0, sizeof(*sp));
     sp->nl = nl; sp->H = H; sp->NH = NH; sp->NKV = NKV; sp->HD = HD;
     sp->NE = NE; sp->TOPK = TOPK; sp->FF = FF; sp->vocab = V; sp->tmax = eng->cfg.tmax;
@@ -2096,20 +2072,14 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
     for (int i = 0; i < 3; i++) sp->tap_layers[i] = tap_layers[i];
     sp->layers = layers;
 
-    if (!eng->v2_gptoss_ctx) {
-        eng->v2_gptoss_ctx = tripi_v2_gptoss_ctx_create();
-        if (!eng->v2_gptoss_ctx) return -1;
-    }
-    TriPiV2GptOssCtx *prev_go = tripi_v2_gptoss_ctx_bind(eng->v2_gptoss_ctx);
-    if (tripi_v2_gptoss_init(sp) != 0) {
-        (void)tripi_v2_gptoss_ctx_bind(prev_go);
+    if (tripi_v4_gptoss_create(eng->v4_rt, sp, &eng->v4_gptoss) != 0) {
         return -1;
     }
 
     /* Load optional native Eagle3 drafter */
     if (eng->eagle3_gguf) {
         const TriPiGguf *eg = eng->eagle3_gguf;
-        TriPiEagle3Spec *es = &eng->e3_spec;
+        TriPiV4Eagle3Spec *es = &eng->e3_spec;
         memset(es, 0, sizeof(*es));
         es->H        = (int)tripi_gguf_get_i64(eg, "eagle3.embedding_length", H);
         es->H_in_enc = 3 * (int)tripi_gguf_get_i64(eg, "eagle3.target_hidden_size", es->H);
@@ -2158,19 +2128,17 @@ int tripi_eng_load_gptoss(TriPiEngine *eng) {
             const TriPiGgufTensor *eo = tripi_gguf_find_tensor(eg, "output.weight");
             es->output_w = eo ? pin_raw_copy(&eng->keep, eo) : out_p;
             es->t_output = eo ? eo->ggml_type : out->ggml_type;
-            if (tripi_v2_eagle3_init(es) == 0) eng->info.has_eagle3 = true;
+            if (tripi_v4_eagle3_create(eng->v4_rt, es, &eng->v4_eagle3) == 0) eng->info.has_eagle3 = true;
         }
     }
 
     if (do_stream) {
         if (init_stream_store(eng, nl, NE, true) != 0) {
-            (void)tripi_v2_gptoss_ctx_bind(prev_go);
             return -1;
         }
-        tripi_v2_gptoss_set_stream_store(eng->stream_store, eng->cfg.prefetch_mode, 1);
+        tripi_v4_gptoss_set_stream_store(eng->v4_gptoss, eng->stream_store, eng->cfg.prefetch_mode, 1);
         tripi_gguf_fadvise_dontneed_all(g);
     }
-    (void)tripi_v2_gptoss_ctx_bind(prev_go);
 
     eng->HC = 1;
     eng->eps = eps;

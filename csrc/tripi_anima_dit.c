@@ -19,7 +19,8 @@
 #include "tripi_math_neon.h"
 #include "tripi_png.h"
 #include "tripi_safetensors.h"
-#include "tripi_v2.h"
+#include "tripi_v4.h"
+#include "tripi_v4_families.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_paths.h"
 
@@ -68,7 +69,7 @@ static void *anima_alloc64(size_t nbytes) {
     return p;
 }
 
-static inline float bf16_to_f32(uint16_t b) {
+static inline __attribute__((unused)) float bf16_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
     float f;
     memcpy(&f, &u, sizeof(f));
@@ -482,7 +483,7 @@ static int anima_linear_from_st(const TriPiStTensor *t, int quant_mode, AnimaLin
     }
 
     if (quant_mode == TRIPI_ANIMA_QUANT_Q8) {
-        /* Quantize to GGML Q8_0 (34B/32) then pack via tripi_v2_pack_q8_0_to_q8i8mm4 */
+        /* Quantize to GGML Q8_0 (34B/32) then pack via tripi_v4_pack_q8_0_to_q8i8mm4 */
         float *wf = tripi_st_alloc_f32(t);
         if (!wf) return -1;
         int nb32 = K / 32;
@@ -517,7 +518,7 @@ static int anima_linear_from_st(const TriPiStTensor *t, int quant_mode, AnimaLin
         size_t packed_nb = (size_t)(N / 4) * (size_t)(K / 64) * 272u;
         uint8_t *packed = (uint8_t *)anima_alloc64(packed_nb);
         if (!packed) { free(q8_raw); return -1; }
-        tripi_v2_pack_q8_0_to_q8i8mm4(q8_raw, N, K, packed);
+        tripi_v4_pack_q8_0_to_q8i8mm4(q8_raw, N, K, packed);
         free(q8_raw);
         out->data = packed;
         out->nbytes = packed_nb;
@@ -617,9 +618,10 @@ typedef struct {
 } AnimaBlock;
 
 struct TriPiAnimaDit {
-    int        quant_mode;
-    AnimaPool *pool;
-    AnimaGpuAttn gpu_attn;
+    int            quant_mode;
+    AnimaPool     *pool;
+    TriPiRuntime  *v4_rt;
+    AnimaGpuAttn   gpu_attn;
     TriPiNpuAnima    *npu;
     TriPiNpuAnimaInfo npu_info;
     uint64_t   weight_bytes;
@@ -698,9 +700,9 @@ static void anima_run_linear(TriPiAnimaDit *dit, const AnimaLinear *lin, int M,
                              const float *x, float *y) {
     if (lin->N <= 0 || M <= 0) return;
     if (lin->fmt == TRIPI_ANIMA_QUANT_BF16) {
-        tripi_v2_bf16_linear((const uint16_t *)lin->data, lin->N, lin->K, M, x, y);
+        tripi_v4_bf16_linear(dit->v4_rt, (const uint16_t *)lin->data, lin->N, lin->K, M, x, y);
     } else if (lin->fmt == TRIPI_ANIMA_QUANT_Q8) {
-        tripi_v2_test_matmul(lin->data, TRIPI_FMT_Q8_I8MM4, lin->N, lin->K, M, x, y, 1);
+        tripi_v4_test_matmul(dit->v4_rt, lin->data, TRIPI_V4_FMT_Q8_I8MM4, lin->N, lin->K, M, x, y, 1);
     } else {
         anima_q4t_gemm(dit->pool, lin->data, lin->N, lin->K, M, x, y, lin->N,
                        dit->buf_xq, dit->buf_xs, dit->buf_xsum);
@@ -1470,14 +1472,23 @@ TriPiAnimaDit *tripi_anima_dit_open(
                 cur = (cur + cpu_sz[m] + 63ULL) & ~63ULL;
             }
             /* Keep all 8 Cortex-A720 big cores active (async NPU worker runs on an A520 efficiency core) */
-            if (tripi_v2_get_spawned_threads() <= 0) tripi_v2_init_pool(8, big_cpus);
-            else tripi_v2_set_active_threads(8);
         }
     }
 
-    /* Ensure libtripi_v2 thread pool is initialized for Q8/BF16 GEMMs */
-    if (tripi_v2_get_spawned_threads() <= 0) {
-        tripi_v2_init_pool(8, big_cpus);
+    /* Create owned libtripi_v4 runtime for Q8/BF16 GEMMs across all 8 Cortex-A720 big cores */
+    {
+        TriPiRuntimeConfig rcfg;
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.abi_version  = TRIPI_V4_ABI_VERSION;
+        rcfg.struct_size  = (uint32_t)sizeof(rcfg);
+        rcfg.worker_count = 8;
+        for (int i = 0; i < 8; i++) rcfg.cpu_ids[i] = big_cpus[i];
+        if (tripi_runtime_create(&rcfg, &dit->v4_rt) != TRIPI_OK) {
+            anima_set_err(err_buf, err_cap, "failed creating TriPiRuntime for Anima DiT");
+            tripi_st_close(st);
+            tripi_anima_dit_close(dit);
+            return NULL;
+        }
     }
 
     /* Load global embeddings & final layer (FP32) */
@@ -1581,6 +1592,10 @@ void tripi_anima_dit_close(TriPiAnimaDit *dit) {
         dit->gpu_attn.free_fn();
     }
     anima_pool_destroy(dit->pool);
+    if (dit->v4_rt) {
+        tripi_runtime_destroy(dit->v4_rt);
+        dit->v4_rt = NULL;
+    }
     free(dit->x_emb_w); free(dit->t_lin1_w); free(dit->t_lin2_w); free(dit->t_norm_w);
     free(dit->final_adaln_w1); free(dit->final_adaln_w2); free(dit->final_lin_w);
     for (int l = 0; l < ANIMA_NL; l++) {

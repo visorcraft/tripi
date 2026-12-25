@@ -1,7 +1,7 @@
 /*
  * tripi_lora_types.h - Model-Agnostic Runtime LoRA Descriptor Types (Pure C11).
  *
- * Zero-dependency public header shared across TriPi's LoRA loader, libtripi_v2
+ * Zero-dependency public header shared across TriPi's LoRA loader, libtripi_v4
  * (Dense GQA, MoE/GDN/ShortConv, Qwen4, gpt-oss), FLUNG-8B, and future backends.
  */
 #ifndef TRIPI_LORA_TYPES_H
