@@ -14,7 +14,7 @@
 #    lives exclusively under /var/lib/tripi owned by non-root user `tripi`.
 
 ARG BASE_IMAGE=debian:trixie-slim
-ARG TRIPI_VERSION=1.17.1
+ARG TRIPI_VERSION=1.18.0
 ARG TRIPI_PREFIX=/usr/local
 ARG TRIPI_LTO=1
 ARG TRIPI_WERROR=1
@@ -53,20 +53,14 @@ RUN set -eux; \
 WORKDIR /src
 
 COPY VERSION Makefile ./
+COPY mk/ ./mk/
 COPY csrc/ ./csrc/
 COPY shaders/ ./shaders/
 COPY recipes/ ./recipes/
 COPY packaging/ ./packaging/
-COPY tests/ ./tests/
 
 RUN set -eux; \
     make check-version; \
-    make -j"$(nproc)" \
-        USE_CCACHE=0 \
-        LTO="${TRIPI_LTO}" \
-        WERROR="${TRIPI_WERROR}" \
-        PREFIX="${TRIPI_PREFIX}" \
-        all; \
     make -j"$(nproc)" \
         USE_CCACHE=0 \
         LTO="${TRIPI_LTO}" \
@@ -76,7 +70,10 @@ RUN set -eux; \
         install; \
     test -x "/stage${TRIPI_PREFIX}/bin/tripi-server"; \
     test -x "/stage${TRIPI_PREFIX}/bin/tripi-cli"; \
+    test ! -e "/stage${TRIPI_PREFIX}/bin/tripi-test"; \
+    test ! -e "/stage${TRIPI_PREFIX}/bin/tripi-bench"; \
     test -f "/stage${TRIPI_PREFIX}/lib/libtripi_engine.so.1"; \
+    test -f "/stage${TRIPI_PREFIX}/include/tripi/tripi_recall.h"; \
     test -f "/stage${TRIPI_PREFIX}/share/tripi/shaders/valhall_head_reduce.spv"; \
     ldd "/stage${TRIPI_PREFIX}/bin/tripi-server"
 
@@ -165,6 +162,7 @@ COPY packaging/container-entrypoint.sh /usr/local/bin/container-entrypoint.sh
 
 RUN set -eux; \
     chmod 0755 /usr/local/bin/container-entrypoint.sh; \
+    printf '%s\n' "${TRIPI_PREFIX}/lib" > /etc/ld.so.conf.d/tripi.conf; \
     ldconfig; \
     groupadd --system --gid "${TRIPI_GID}" tripi; \
     useradd --system --uid "${TRIPI_UID}" --gid "${TRIPI_GID}" \
@@ -186,8 +184,9 @@ RUN set -eux; \
 # GPU-free enforcement until non-SIGKILL orchestrator stop is explicitly verified.
 ENV TRIPI_MODELS_DIR=/models \
     TRIPI_STATE_DIR=/var/lib/tripi \
-    TRIPI_SPV_DIR=/usr/local/share/tripi/shaders \
-    TRIPI_LIB_DIR=/usr/local/lib \
+    TRIPI_SPV_DIR="${TRIPI_PREFIX}/share/tripi/shaders" \
+    TRIPI_LIB_DIR="${TRIPI_PREFIX}/lib" \
+    PATH="${TRIPI_PREFIX}/bin:${PATH}" \
     TRIPI_HOST=0.0.0.0 \
     TRIPI_PORT=8000 \
     TRIPI_SHUTDOWN_GRACE_MS=30000 \

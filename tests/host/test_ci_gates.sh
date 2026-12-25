@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# tests/host/test_ci_gates.sh - Negative & safety self-tests for TriPi A1+A2 CI gates.
+# tests/host/test_ci_gates.sh - Negative & safety self-tests for TriPi CI gates.
 #
 # Proves that the portable CI gates FAIL on:
-#   1. Missing host test target in Makefile / missing Section-9 program
-#   2. Unintended symbol export (wildcard, *_for_test, tripi_eng_*, missing local: *;)
+#   1. Missing host test target in Makefile / mk/host_tests.mk or missing Section-9 program
+#   2. Unintended symbol export across ALL 8 csrc/exports/*.map files (wildcard in engine map,
+#      bare catch-all '*' in any map, *_for_test, tripi_eng_*, missing local: *;, missing map file)
 #   3. Compiler error & -Werror diagnostic under scripts/ci_crosscheck.sh, plus Makefile
 #      WERROR=1 immediate-expansion wiring into CFLAGS, SAN_FLAGS, PROV_CFLAGS, and stamps
 #   4. Empty board test filter selection in csrc/tripi_test.c (--filter nonexistent)
@@ -12,6 +13,10 @@
 #      stop remaining dependent tests in csrc/tripi_test.c)
 #   6. Static audit confirming zero SIGKILL / kill -9 against server/GPU processes in tests/ & scripts/
 #   7. VERSION synchronization and TRIPI_MODELS_DIR=/nonexistent locality to anima_dit_unit
+#   8. --require-shaders (glslc + glslangValidator fallback, missing compiler hard-fail, broken shader fail)
+#   9. --cross-link (AArch64 DSO & binary cross-link, unresolved symbol fail, empty export map fail)
+#  10. --check-reachability (production allowlist pass, empty allowlist fail, new dead .o fail,
+#      new phantom kCanonicalRoutes[] route fail, invalid allowlist phase tag fail)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -38,19 +43,27 @@ echo "=== TriPi CI Gate Negative & Safety Self-Tests ==="
 # 1. Manifest completeness (positive + negative: missing test target & Section-9 program)
 # ---------------------------------------------------------------------------
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-manifest-only >/dev/null 2>&1; then
-    pass "1a. Real Makefile + host manifest check passes"
+    pass "1a. Real Makefile (+ mk/*.mk) + host manifest check passes"
 else
-    fail "1a. Real Makefile + host manifest check unexpectedly failed"
+    fail "1a. Real Makefile (+ mk/*.mk) + host manifest check unexpectedly failed"
 fi
 
-awk '
-    /^test-mkkv-unit:/ { skip=1; next }
-    skip && /^\t/ { next }
-    skip { skip=0 }
-    { print }
-' "$ROOT/Makefile" > "$TMP/Makefile.missing_test"
+mkdir -p "$TMP/mk_missing_test"
+cp "$ROOT/Makefile" "$TMP/mk_missing_test/Makefile"
+if [[ -d "$ROOT/mk" ]]; then
+    cp -r "$ROOT/mk" "$TMP/mk_missing_test/mk"
+fi
+for mf in "$TMP/mk_missing_test/Makefile" "$TMP/mk_missing_test/mk/"*.mk; do
+    [[ -f "$mf" ]] || continue
+    awk '
+        /^test-mkkv-unit:/ { skip=1; next }
+        skip && /^\t/ { next }
+        skip { skip=0 }
+        { print }
+    ' "$mf" > "${mf}.tmp" && mv "${mf}.tmp" "$mf"
+done
 
-if bash "$ROOT/scripts/ci_host_suites.sh" --check-manifest-only --makefile "$TMP/Makefile.missing_test" >"$TMP/neg1b.log" 2>&1; then
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-manifest-only --makefile "$TMP/mk_missing_test/Makefile" >"$TMP/neg1b.log" 2>&1; then
     fail "1b. Missing Make test target was NOT rejected"
 else
     if grep -q "test-mkkv-unit" "$TMP/neg1b.log"; then
@@ -72,40 +85,42 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Explicit export map contract (positive + negative: wildcard, for_test, tripi_eng_*, no local)
+# 2. Explicit 8-map export contract (positive + negative across engine & companion maps)
 # ---------------------------------------------------------------------------
-if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports >/dev/null 2>&1; then
-    pass "2a. Production csrc/exports/libtripi_engine.map passes export contract"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports >"$TMP/pos2a.log" 2>&1 \
+    && grep -q "8/8 export maps" "$TMP/pos2a.log"; then
+    pass "2a. Production 8/8 csrc/exports/*.map files pass export contract"
 else
-    fail "2a. Production csrc/exports/libtripi_engine.map failed export contract"
+    cat "$TMP/pos2a.log" >&2 || true
+    fail "2a. Production 8/8 csrc/exports/*.map files failed export contract"
 fi
 
 sed 's/tripi_abi_free;/tripi_*;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.wildcard"
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.wildcard" >"$TMP/neg2b.log" 2>&1; then
-    fail "2b. Wildcard in global: was NOT rejected"
+    fail "2b. Wildcard in global: of libtripi_engine.map was NOT rejected"
 else
-    pass "2b. Wildcard in global: rejected"
+    pass "2b. Wildcard in global: of libtripi_engine.map rejected"
 fi
 
 sed 's/tripi_abi_free;/tripi_abi_free;\n        tripi_leak_for_test;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.fortest"
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.fortest" >"$TMP/neg2c.log" 2>&1; then
-    fail "2c. *_for_test export was NOT rejected"
+    fail "2c. *_for_test export in libtripi_engine.map was NOT rejected"
 else
-    pass "2c. *_for_test export rejected"
+    pass "2c. *_for_test export in libtripi_engine.map rejected"
 fi
 
 sed 's/tripi_abi_free;/tripi_abi_free;\n        tripi_eng_internal_leak;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.eng"
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.eng" >"$TMP/neg2d.log" 2>&1; then
-    fail "2d. tripi_eng_* internal export was NOT rejected"
+    fail "2d. tripi_eng_* internal export in libtripi_engine.map was NOT rejected"
 else
-    pass "2d. tripi_eng_* internal export rejected"
+    pass "2d. tripi_eng_* internal export in libtripi_engine.map rejected"
 fi
 
 grep -v 'local:' "$ROOT/csrc/exports/libtripi_engine.map" | grep -v '\*;' > "$TMP/map.nolocal"
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.nolocal" >"$TMP/neg2e.log" 2>&1; then
-    fail "2e. Missing local: *; hiding rule was NOT rejected"
+    fail "2e. Missing local: *; hiding rule in libtripi_engine.map was NOT rejected"
 else
-    pass "2e. Missing local: *; hiding rule rejected"
+    pass "2e. Missing local: *; hiding rule in libtripi_engine.map rejected"
 fi
 
 cat "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.v11_leak"
@@ -119,6 +134,60 @@ if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/map.v11_leak" >"
     fail "2f. Unintended export in secondary version node (TRIPI_ENGINE_1.1) was NOT rejected"
 else
     pass "2f. Unintended export in secondary version node (TRIPI_ENGINE_1.1) rejected"
+fi
+
+# Non-engine map negative tests (all 8 csrc/exports/*.map audit)
+cat > "$TMP/libtripi_npu.nolocal.map" <<'EOF'
+{
+    global:
+        tripi_npu_*;
+};
+EOF
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_npu.nolocal.map" >"$TMP/neg2g.log" 2>&1; then
+    fail "2g. Missing local: *; in non-engine map (libtripi_npu.map) was NOT rejected"
+else
+    pass "2g. Missing local: *; in non-engine map rejected"
+fi
+
+sed 's/tripi_v4_abi_version;/tripi_v4_abi_version;\n        tripi_v4_probe_for_test;/' "$ROOT/csrc/exports/libtripi_v4.map" > "$TMP/libtripi_v4.fortest.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_v4.fortest.map" >"$TMP/neg2h.log" 2>&1; then
+    fail "2h. *_for_test export in non-engine map (libtripi_v4.map) was NOT rejected"
+else
+    pass "2h. *_for_test export in non-engine map rejected"
+fi
+
+sed 's/tripi_v2_\*;/tripi_v2_*;\n        tripi_eng_secret;/' "$ROOT/csrc/exports/libtripi_v2.map" > "$TMP/libtripi_v2.eng.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_v2.eng.map" >"$TMP/neg2i.log" 2>&1; then
+    fail "2i. tripi_eng_* leak in non-engine map (libtripi_v2.map) was NOT rejected"
+else
+    pass "2i. tripi_eng_* leak in non-engine map rejected"
+fi
+
+cat > "$TMP/libtripi_cix.catchall.map" <<'EOF'
+{
+    global:
+        *;
+    local:
+        *;
+};
+EOF
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_cix.catchall.map" >"$TMP/neg2j.log" 2>&1; then
+    fail "2j. Bare catch-all global: *; in non-engine map was NOT rejected"
+else
+    pass "2j. Bare catch-all global: *; in non-engine map rejected"
+fi
+
+mkdir -p "$TMP/exports_missing_one"
+cp "$ROOT/csrc/exports/"*.map "$TMP/exports_missing_one/"
+rm -f "$TMP/exports_missing_one/libtripi_vpu.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/exports_missing_one" >"$TMP/neg2k.log" 2>&1; then
+    fail "2k. Missing map file for Makefile LIB_NAMES entry was NOT rejected"
+else
+    if grep -q "libtripi_vpu.map" "$TMP/neg2k.log"; then
+        pass "2k. Missing map file for Makefile LIB_NAMES entry cleanly detected and rejected"
+    else
+        fail "2k. Failed but did not name missing libtripi_vpu.map"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -430,7 +499,6 @@ for pat in ("tests/*.c", "csrc/tripi_test.c"):
     for p in sorted(glob.glob(os.path.join(root, pat))):
         with open(p, "r", encoding="utf-8") as f:
             txt = f.read()
-        # Strip C comments and string literals so diagnostic messages mentioning "never SIGKILL" are ignored
         code = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
         code = re.sub(r"//.*", "", code)
         code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
@@ -452,7 +520,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 7. Version check & TRIPI_MODELS_DIR=/nonexistent locality
+# 7. Version check & TRIPI_MODELS_DIR=/nonexistent locality (Makefile + mk/*.mk)
 # ---------------------------------------------------------------------------
 if make --no-print-directory -C "$ROOT" check-version >/dev/null 2>&1; then
     pass "7a. make check-version passes"
@@ -460,11 +528,244 @@ else
     fail "7a. make check-version failed"
 fi
 
-if grep -n 'TRIPI_MODELS_DIR=/nonexistent' "$ROOT/Makefile" | awk 'END{exit (NR==1 ? 0 : 1)}' \
-    && grep -q 'TRIPI_MODELS_DIR=/nonexistent.*--filter anima_dit_unit' "$ROOT/Makefile"; then
-    pass "7b. TRIPI_MODELS_DIR=/nonexistent is scoped strictly to anima_dit_unit in Makefile"
+MK_FILES=("$ROOT/Makefile")
+if [[ -d "$ROOT/mk" ]]; then
+    for mf in "$ROOT/mk/"*.mk; do
+        [[ -f "$mf" ]] && MK_FILES+=("$mf")
+    done
+fi
+NONEXISTENT_HITS="$(grep -h 'TRIPI_MODELS_DIR=/nonexistent' "${MK_FILES[@]}" || true)"
+NONEXISTENT_CNT="$(printf '%s\n' "$NONEXISTENT_HITS" | sed '/^$/d' | wc -l)"
+if [[ "$NONEXISTENT_CNT" -eq 1 ]] && printf '%s\n' "$NONEXISTENT_HITS" | grep -q -- '--filter anima_dit_unit'; then
+    pass "7b. TRIPI_MODELS_DIR=/nonexistent is scoped strictly to anima_dit_unit across Makefile/mk/*.mk"
 else
-    fail "7b. TRIPI_MODELS_DIR=/nonexistent locality violated in Makefile"
+    fail "7b. TRIPI_MODELS_DIR=/nonexistent locality violated across Makefile/mk/*.mk (count=$NONEXISTENT_CNT)"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. --require-shaders gate (positive auto + glslangValidator fallback, negative missing compiler & bad shader)
+# ---------------------------------------------------------------------------
+if bash "$ROOT/scripts/ci_crosscheck.sh" --require-shaders --shaders-only >"$TMP/pos8a.log" 2>&1 \
+    && grep -q "33/33 Valhall SPIR-V shaders compiled" "$TMP/pos8a.log"; then
+    pass "8a. --require-shaders compiles all 33/33 Valhall SPIR-V shaders cleanly"
+else
+    cat "$TMP/pos8a.log" >&2 || true
+    fail "8a. --require-shaders failed to compile all 33/33 shaders"
+fi
+
+if command -v glslangValidator >/dev/null 2>&1; then
+    if bash "$ROOT/scripts/ci_crosscheck.sh" --require-shaders --shaders-only --shader-compiler glslangValidator >"$TMP/pos8b.log" 2>&1 \
+        && grep -q "33/33 Valhall SPIR-V shaders compiled via glslangValidator" "$TMP/pos8b.log"; then
+        pass "8b. --require-shaders --shader-compiler glslangValidator compiles all 33/33 shaders via fallback"
+    else
+        cat "$TMP/pos8b.log" >&2 || true
+        fail "8b. glslangValidator fallback failed on 33/33 shaders"
+    fi
+else
+    fail "8b. glslangValidator not installed to test fallback path"
+fi
+
+mkdir -p "$TMP/noshader_bin"
+for tool in bash python3 dirname env rm mkdir cat; do
+    tpath="$(command -v "$tool" 2>/dev/null || true)"
+    [[ -n "$tpath" ]] && ln -sf "$tpath" "$TMP/noshader_bin/$tool"
+done
+if PATH="$TMP/noshader_bin" "$TMP/noshader_bin/bash" "$ROOT/scripts/ci_crosscheck.sh" --require-shaders --shaders-only >"$TMP/neg8c.log" 2>&1; then
+    fail "8c. --require-shaders did NOT fail when neither glslc nor glslangValidator is in PATH"
+else
+    if grep -q "neither glslc nor glslangValidator found" "$TMP/neg8c.log"; then
+        pass "8c. --require-shaders fails hard when no shader compiler is available (never silent [UNAVAILABLE])"
+    else
+        cat "$TMP/neg8c.log" >&2 || true
+        fail "8c. --require-shaders failed without clear missing-compiler diagnostic"
+    fi
+fi
+
+mkdir -p "$TMP/bad_shaders"
+cat > "$TMP/bad_shaders/broken.comp" <<'EOF'
+#version 450
+void main() { THIS_IS_NOT_VALID_GLSL_SYNTAX( }
+EOF
+if bash "$ROOT/scripts/ci_crosscheck.sh" --require-shaders --shaders-only --shaders-dir "$TMP/bad_shaders" >"$TMP/neg8d.log" 2>&1; then
+    fail "8d. --require-shaders did NOT fail on broken GLSL shader"
+else
+    pass "8d. --require-shaders rejects broken GLSL shader"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. --cross-link gate (positive DSO/binary cross-link + negative unresolved symbol & empty export map)
+# ---------------------------------------------------------------------------
+mkdir -p "$TMP/xlink_objs"
+if bash "$ROOT/scripts/ci_crosscheck.sh" --cross-link-only --reuse-obj-dir "$TMP/xlink_objs" >"$TMP/pos9a.log" 2>&1 \
+    && grep -q "CrossLink:" "$TMP/pos9a.log" \
+    && grep -q "libtripi_engine.so.1" "$TMP/pos9a.log"; then
+    pass "9a. --cross-link verifies AArch64 DSOs, export scripts, and binary symbol resolution"
+else
+    cat "$TMP/pos9a.log" >&2 || true
+    fail "9a. --cross-link failed on production Makefile targets"
+fi
+
+mkdir -p "$TMP/bad_xlink"
+cat > "$TMP/bad_xlink/bad_sym.c" <<'EOF'
+extern void tripi_nonexistent_internal_sym_xyz(void);
+__attribute__((visibility("default"))) void tripi_bad_entry(void) {
+    tripi_nonexistent_internal_sym_xyz();
+}
+EOF
+cat > "$TMP/bad_xlink/libtripi_bad.map" <<'EOF'
+{
+    global:
+        tripi_bad_*;
+    local:
+        *;
+};
+EOF
+cat > "$TMP/bad_xlink/Makefile" <<EOF
+BUILD := build
+OBJ_PIC := \$(BUILD)/obj_pic
+SOVERSION := 1
+\$(OBJ_PIC)/bad_sym.o: $TMP/bad_xlink/bad_sym.c
+\$(BUILD)/libtripi_bad.so.\$(SOVERSION): \$(OBJ_PIC)/bad_sym.o $TMP/bad_xlink/libtripi_bad.map
+	\$(CC) -shared -Wl,--version-script=$TMP/bad_xlink/libtripi_bad.map \$(OBJ_PIC)/bad_sym.o -lm -o \$@
+EOF
+if bash "$ROOT/scripts/ci_crosscheck.sh" --cross-link-only --makefile "$TMP/bad_xlink/Makefile" >"$TMP/neg9b.log" 2>&1; then
+    fail "9b. --cross-link did NOT fail on unresolved intra-TriPi symbol"
+else
+    if grep -q "tripi_nonexistent_internal_sym_xyz" "$TMP/neg9b.log"; then
+        pass "9b. --cross-link catches unresolved symbol via -Wl,--no-undefined"
+    else
+        cat "$TMP/neg9b.log" >&2 || true
+        fail "9b. --cross-link failed without naming unresolved symbol"
+    fi
+fi
+
+mkdir -p "$TMP/bad_map_xlink"
+cat > "$TMP/bad_map_xlink/hidden_only.c" <<'EOF'
+__attribute__((visibility("default"))) void tripi_hidden_fn(void) {}
+EOF
+cat > "$TMP/bad_map_xlink/libtripi_hidden.map" <<'EOF'
+{
+    global:
+        tripi_nonexistent_prefix_*;
+    local:
+        *;
+};
+EOF
+cat > "$TMP/bad_map_xlink/Makefile" <<EOF
+BUILD := build
+OBJ_PIC := \$(BUILD)/obj_pic
+SOVERSION := 1
+\$(OBJ_PIC)/hidden_only.o: $TMP/bad_map_xlink/hidden_only.c
+\$(BUILD)/libtripi_hidden.so.\$(SOVERSION): \$(OBJ_PIC)/hidden_only.o $TMP/bad_map_xlink/libtripi_hidden.map
+	\$(CC) -shared -Wl,--version-script=$TMP/bad_map_xlink/libtripi_hidden.map \$(OBJ_PIC)/hidden_only.o -lm -o \$@
+EOF
+if bash "$ROOT/scripts/ci_crosscheck.sh" --cross-link-only --makefile "$TMP/bad_map_xlink/Makefile" >"$TMP/neg9c.log" 2>&1; then
+    fail "9c. --cross-link did NOT fail on DSO exporting 0 public symbols"
+else
+    if grep -q "exports 0 public dynamic symbols" "$TMP/neg9c.log"; then
+        pass "9c. --cross-link detects broken version script exporting 0 dynamic symbols"
+    else
+        cat "$TMP/neg9c.log" >&2 || true
+        fail "9c. --cross-link failed without zero-export diagnostic"
+    fi
+fi
+
+# 9d. Negative: version script referencing a missing exact symbol fails in ld.lld
+cat > "$TMP/bad_map_xlink/libtripi_missing_sym.map" <<'EOF'
+{
+    global:
+        tripi_symbol_that_does_not_exist;
+    local:
+        *;
+};
+EOF
+cat > "$TMP/bad_map_xlink/Makefile.missing_sym" <<EOF
+BUILD := build
+OBJ_PIC := \$(BUILD)/obj_pic
+SOVERSION := 1
+\$(OBJ_PIC)/hidden_only.o: $TMP/bad_map_xlink/hidden_only.c
+\$(BUILD)/libtripi_hidden.so.\$(SOVERSION): \$(OBJ_PIC)/hidden_only.o $TMP/bad_map_xlink/libtripi_missing_sym.map
+	\$(CC) -shared -Wl,--version-script=$TMP/bad_map_xlink/libtripi_missing_sym.map \$(OBJ_PIC)/hidden_only.o -lm -o \$@
+EOF
+if bash "$ROOT/scripts/ci_crosscheck.sh" --cross-link-only --makefile "$TMP/bad_map_xlink/Makefile.missing_sym" >"$TMP/neg9d.log" 2>&1; then
+    fail "9d. --cross-link did NOT fail on version script referencing missing symbol"
+else
+    pass "9d. --cross-link rejects version script referencing undefined exact symbol"
+fi
+
+# ---------------------------------------------------------------------------
+# 10. --check-reachability gate (positive + negative: empty allowlist, new dead .o,
+#     new phantom kCanonicalRoutes[] route, invalid allowlist phase tag)
+# ---------------------------------------------------------------------------
+if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" >"$TMP/pos10a.log" 2>&1 \
+    && grep -q "Reachable: PASS" "$TMP/pos10a.log"; then
+    pass "10a. --check-reachability passes with production scripts/ci_reachability_allowlist.json"
+else
+    cat "$TMP/pos10a.log" >&2 || true
+    fail "10a. --check-reachability failed on production repo"
+fi
+
+cat > "$TMP/empty_allowlist.json" <<'EOF'
+{
+  "schema": "tripi.ci.reachability_allowlist.v1",
+  "stranded_objects": {},
+  "phantom_routes": []
+}
+EOF
+if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
+    --reachability-allowlist "$TMP/empty_allowlist.json" >"$TMP/neg10b.log" 2>&1; then
+    fail "10b. --check-reachability did NOT fail with empty allowlist"
+else
+    if grep -q "links dead object" "$TMP/neg10b.log" && grep -q "phantom canonical route" "$TMP/neg10b.log"; then
+        pass "10b. --check-reachability rejects un-allowlisted dead objects and phantom routes"
+    else
+        cat "$TMP/neg10b.log" >&2 || true
+        fail "10b. Empty allowlist failed without naming both dead object and phantom route"
+    fi
+fi
+
+mkdir -p "$TMP/mk_dead_obj"
+cp "$ROOT/Makefile" "$TMP/mk_dead_obj/Makefile"
+if [[ -d "$ROOT/mk" ]]; then
+    cp -r "$ROOT/mk" "$TMP/mk_dead_obj/mk"
+fi
+sed -i 's|$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o|$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_spec_study.o|' "$TMP/mk_dead_obj/Makefile"
+if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
+    --makefile "$TMP/mk_dead_obj/Makefile" >"$TMP/neg10c.log" 2>&1; then
+    fail "10c. --check-reachability did NOT fail on newly added dead .o in tripi-cli"
+else
+    if grep -q "tripi-cli links dead object 'tripi_spec_study.o'" "$TMP/neg10c.log"; then
+        pass "10c. --check-reachability immediately catches newly linked dead .o in tripi-cli"
+    else
+        cat "$TMP/neg10c.log" >&2 || true
+        fail "10c. Failed without naming new dead object tripi_spec_study.o in tripi-cli"
+    fi
+fi
+
+sed 's|"/health",|"/health",\n    "/v1/phantom/ci_gate_probe",|' "$ROOT/csrc/tripi_metrics.c" > "$TMP/metrics_phantom.c"
+if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
+    --metrics-file "$TMP/metrics_phantom.c" >"$TMP/neg10d.log" 2>&1; then
+    fail "10d. --check-reachability did NOT fail on new phantom route in kCanonicalRoutes[]"
+else
+    if grep -q "/v1/phantom/ci_gate_probe" "$TMP/neg10d.log"; then
+        pass "10d. --check-reachability immediately catches new phantom route in kCanonicalRoutes[]"
+    else
+        cat "$TMP/neg10d.log" >&2 || true
+        fail "10d. Failed without naming new phantom route /v1/phantom/ci_gate_probe"
+    fi
+fi
+
+sed 's/"P4"/"PERMANENT"/' "$ROOT/scripts/ci_reachability_allowlist.json" > "$TMP/bad_phase_allowlist.json"
+if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
+    --reachability-allowlist "$TMP/bad_phase_allowlist.json" >"$TMP/neg10e.log" 2>&1; then
+    fail "10e. --check-reachability did NOT reject invalid phase tag in allowlist"
+else
+    if grep -q "invalid phase 'PERMANENT'" "$TMP/neg10e.log"; then
+        pass "10e. --check-reachability rejects invalid non-P4/P5 phase tags in allowlist"
+    else
+        cat "$TMP/neg10e.log" >&2 || true
+        fail "10e. Failed without naming invalid phase tag"
+    fi
 fi
 
 echo "=== CI Gate Self-Tests Summary: $PASS passed, $FAIL failed ==="

@@ -4143,7 +4143,11 @@ static __attribute__((noinline)) void tripi_pq2_0_usmmla_2rows_mp1(const uint8_t
 static __attribute__((noinline)) void tripi_pq2_0_usmmla_2rows_mp2(const uint8_t *w0, const uint8_t *w1, int nb, const int8_t *xq, const float *xd, const int32_t *xs, float o0[16], float o1[16]) { tripi_pq2_0_usmmla_2rows_T(w0, w1, nb, xq, xd, xs, o0, o1, 2); }
 static __attribute__((noinline)) void tripi_pq2_0_usmmla_2rows_mp3(const uint8_t *w0, const uint8_t *w1, int nb, const int8_t *xq, const float *xd, const int32_t *xs, float o0[16], float o1[16]) { tripi_pq2_0_usmmla_2rows_T(w0, w1, nb, xq, xd, xs, o0, o1, 3); }
 static __attribute__((noinline)) void tripi_pq2_0_usmmla_2rows_mp4(const uint8_t *w0, const uint8_t *w1, int nb, const int8_t *xq, const float *xd, const int32_t *xs, float o0[16], float o1[16]) { tripi_pq2_0_usmmla_2rows_T(w0, w1, nb, xq, xd, xs, o0, o1, 4); }
+#if defined(__GNUC__) && !defined(__clang__)
 static __attribute__((noinline, optimize("no-schedule-insns"))) void tripi_pq2_0_usmmla_2rows_mp8(const uint8_t *w0, const uint8_t *w1, int nb, const int8_t *xq, const float *xd, const int32_t *xs, float o0[16], float o1[16]) { tripi_pq2_0_usmmla_2rows_T(w0, w1, nb, xq, xd, xs, o0, o1, 8); }
+#else
+static __attribute__((noinline)) void tripi_pq2_0_usmmla_2rows_mp8(const uint8_t *w0, const uint8_t *w1, int nb, const int8_t *xq, const float *xd, const int32_t *xs, float o0[16], float o1[16]) { tripi_pq2_0_usmmla_2rows_T(w0, w1, nb, xq, xd, xs, o0, o1, 8); }
+#endif
 
 static inline void tripi_pq2_0_usmmla_2rows_m16(
     const uint8_t * restrict w0, const uint8_t * restrict w1, int nb, int mc,

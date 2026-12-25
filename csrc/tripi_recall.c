@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "tripi_affinity.h"
+#include "tripi_recall.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TRIPI_RECALL_API __attribute__((visibility("default")))
@@ -44,7 +45,6 @@
 #define MDB_SEARCH_METRIC_COSINE 0
 #define MDB_FUSION_RECIPROCAL_RANK 0
 
-typedef struct mongreldb_table  mongreldb_table_t;
 typedef struct mongreldb_query  mongreldb_query_t;
 typedef struct mongreldb_result mongreldb_result_t;
 
@@ -202,7 +202,7 @@ typedef size_t  (*fn_row_cell_count_t)(const mdb_row *);
 typedef int32_t (*fn_row_cell_t)(const mdb_row *, size_t, mdb_cell *);
 typedef void    (*fn_result_free_t)(mongreldb_result_t *);
 
-typedef struct {
+struct tripi_recall_ctx {
     void *dl;
     fn_sparse_encode_t   sparse_encode;
     fn_free_bytes_t      free_bytes;
@@ -231,7 +231,7 @@ typedef struct {
     /* R2: Immutable server-derived scope binding (empty for trusted repo partition) */
     char                 scope_key[65];
     bool                 is_scoped;
-} tripi_recall_ctx_t;
+};
 
 static bool recall_scope_key_valid(const char *k) {
     if (!k || !k[0]) return false;
@@ -1168,21 +1168,6 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
 
 /* ── Flat C Query Result + One-Shot Query Path ── */
 
-typedef struct {
-    size_t    count;
-    int64_t  *chunk_ids;
-    int64_t  *pos_starts;
-    int64_t  *pos_ends;
-    uint8_t  *text_buf;
-    uint64_t *text_offs;
-    uint64_t *text_lens;
-    uint32_t *tok_buf;
-    uint64_t *tok_offs;
-    uint64_t *tok_lens;
-    size_t    text_total_bytes;
-    size_t    tok_total_elems;
-} tripi_recall_result_t;
-
 TRIPI_RECALL_API void tripi_recall_result_free(tripi_recall_result_t *r) {
     if (!r) return;
     free(r->chunk_ids);
@@ -1766,7 +1751,7 @@ typedef struct {
     uint8_t  used;
 } tripi_term_slot_t;
 
-typedef struct {
+struct tripi_stats {
     tripi_term_slot_t *slots;
     size_t             cap;
     size_t             size;
@@ -1779,17 +1764,7 @@ typedef struct {
     uint64_t           distinct_terms;
     char               scope_key[65];
     bool               is_scoped;
-} tripi_stats_t;
-
-typedef struct {
-    size_t    count;
-    uint64_t  total_terms;
-    uint64_t  distinct_terms;
-    char     *text_buf;
-    uint64_t *text_offs;
-    uint64_t *text_lens;
-    uint64_t *freqs;
-} tripi_term_result_t;
+};
 
 static inline uint32_t stats_fnv1a_32(const uint8_t *s, size_t n) {
     uint32_t h = 2166136261u;
@@ -2136,6 +2111,6 @@ TRIPI_RECALL_API tripi_term_result_t *tripi_stats_top_terms(
     return out;
 }
 
-uint32_t tripi_recall_abi_version(void) {
-    return 0x00010000u;
+TRIPI_RECALL_API uint32_t tripi_recall_abi_version(void) {
+    return TRIPI_RECALL_ABI_VERSION;
 }

@@ -16,15 +16,17 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **90-entry portable host verification manifest** (`76` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **95-entry portable host verification manifest** (`81` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), plus CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 90 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 95 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
 make test-ci-gates
 
 # Equivalent explicit commands:
-make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
+make test-cascade-hybrid-unit test-qwen4-hybrid-unit test-hybridstate-route-unit \
+     test-cascade-server-renderer test-r8-unit test-wire-models \
+     test-stream-policy-unit test-spec-econ-unit \
      test-placement-unit test-ollama-unit test-registry-unit test-abi-smoke \
      test-abi-compat test-multi-instance test-npu-core-unit test-tnpu-small-m \
      test-sched-unit test-spec-moe-mask-unit test-kv-hadamard-unit test-kv-compact-unit \
@@ -46,7 +48,8 @@ make test-r8-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
      test-kv-batch-unit test-ollama-hub-unit test-kv-page-unit \
      test-rerank-migrate-unit test-artifacts-fetch-unit test-fanout-unit \
      test-image-edits-unit test-pdf-webui-unit test-deploy-validation-unit \
-     test-perf-spec-train-unit test-distributed-unit test-audio-video-unit
+     test-perf-spec-train-unit test-distributed-unit test-audio-video-unit \
+     test-server-e2e-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run

@@ -97,7 +97,7 @@ _tripi_register_imported_lib(npu    tripi_npu.h)
 _tripi_register_imported_lib(cix    tripi_cix.h)
 _tripi_register_imported_lib(vision tripi_vision.h)
 _tripi_register_imported_lib(vpu    tripi_vpu.h)
-_tripi_register_imported_lib(recall tripi_version.h)
+_tripi_register_imported_lib(recall tripi_recall.h)
 
 # Declare transitive shared-library dependencies for TriPi::engine when present
 # so linkers can resolve DT_NEEDED sibling libraries in non-system staged prefixes.

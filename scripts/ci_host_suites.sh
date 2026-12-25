@@ -2,20 +2,24 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 80 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
+#   - 81 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
-#   - 10 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe, Gemma-4 spec prefill probe, MKKV vs text probe, embed eval probe, D8 deploy validation, T2 bottleneck probe, X5 replica router economics)
+#   - 10 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe,
+#     Gemma-4 spec prefill probe, MKKV vs text probe, embed eval probe, D8 deploy validation,
+#     T2 bottleneck probe, X5 replica router economics)
 #
 # Also records host/toolchain/device provenance, verifies VERSION sync and explicit export map
-# hygiene, audits TRIPI_MODELS_DIR=/nonexistent locality (anima_dit_unit only), and inventories
-# live tripi-test registrations from csrc/tripi_test.c without fabricating board results.
+# hygiene across ALL csrc/exports/*.map files, audits TRIPI_MODELS_DIR=/nonexistent locality
+# (anima_dit_unit only across Makefile + mk/*.mk), and inventories live tripi-test registrations
+# from csrc/tripi_test.c without fabricating board results.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MAKEFILE_PATH="${ROOT}/Makefile"
 SECTION9_SCRIPT="${ROOT}/tests/host/run_section9_models.sh"
-EXPORT_MAP="${ROOT}/csrc/exports/libtripi_engine.map"
+EXPORTS_DIR="${ROOT}/csrc/exports"
+EXPORT_MAP=""
 JSON_OUT=""
 FILTER=""
 CHECK_MANIFEST_ONLY=0
@@ -28,11 +32,12 @@ usage() {
 Usage: scripts/ci_host_suites.sh [options]
   --json FILE             Write machine-readable JSON report to FILE
   --filter SUBSTR         Run only manifest entries whose ID contains SUBSTR (must match >= 1)
-  --check-manifest-only   Validate manifest, Makefile sync, export map, and inventory only
-  --check-exports [MAP]   Validate explicit libtripi_engine export map contract and exit
-  --makefile PATH         Override Makefile path (for manifest/gate testing)
+  --check-manifest-only   Validate manifest, Makefile (+ mk/*.mk) sync, all export maps, and inventory only
+  --check-exports [PATH]  Validate export map contract (all csrc/exports/*.map by default, or single map/dir PATH)
+  --exports-dir DIR       Override csrc/exports directory (for export-gate testing)
+  --makefile PATH         Override Makefile path (for manifest/gate testing; resolves include mk/*.mk relative to it)
   --section9-script PATH  Override run_section9_models.sh path (for manifest/gate testing)
-  --export-map PATH       Override libtripi_engine.map path (for export-gate testing)
+  --export-map PATH       Override single export map path (for export-gate testing)
   --require-uring         Treat missing <liburing.h> skip in test-stream-policy-unit as failure
   -h, --help              Show this help
 EOF
@@ -46,12 +51,18 @@ while [[ $# -gt 0 ]]; do
         --check-exports)
             CHECK_EXPORTS_ONLY=1
             if [[ $# -ge 2 && "${2}" != -* ]]; then
-                EXPORT_MAP="$2"
+                if [[ -d "${2}" ]]; then
+                    EXPORTS_DIR="$2"
+                    EXPORT_MAP=""
+                else
+                    EXPORT_MAP="$2"
+                fi
                 shift 2
             else
                 shift
             fi
             ;;
+        --exports-dir)         EXPORTS_DIR="$2"; shift 2 ;;
         --makefile)            MAKEFILE_PATH="$2"; shift 2 ;;
         --section9-script)     SECTION9_SCRIPT="$2"; shift 2 ;;
         --export-map)          EXPORT_MAP="$2"; shift 2 ;;
@@ -61,7 +72,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-export ROOT MAKEFILE_PATH SECTION9_SCRIPT EXPORT_MAP JSON_OUT FILTER
+export ROOT MAKEFILE_PATH SECTION9_SCRIPT EXPORTS_DIR EXPORT_MAP JSON_OUT FILTER
 export CHECK_MANIFEST_ONLY CHECK_EXPORTS_ONLY REQUIRE_URING CC_BIN
 
 python3 - <<'PYEOF'
@@ -78,6 +89,7 @@ import time
 ROOT = os.environ["ROOT"]
 MAKEFILE_PATH = os.environ["MAKEFILE_PATH"]
 SECTION9_SCRIPT = os.environ["SECTION9_SCRIPT"]
+EXPORTS_DIR = os.environ["EXPORTS_DIR"]
 EXPORT_MAP = os.environ["EXPORT_MAP"]
 JSON_OUT = os.environ["JSON_OUT"]
 FILTER = os.environ["FILTER"]
@@ -86,10 +98,10 @@ CHECK_EXPORTS_ONLY = os.environ["CHECK_EXPORTS_ONLY"] == "1"
 REQUIRE_URING = os.environ["REQUIRE_URING"] == "1"
 CC_BIN = os.environ["CC_BIN"]
 
-# Meta/self-test targets in Makefile that are intentionally outside the 21 baseline host targets
+# Meta/self-test targets in Makefile / mk/host_tests.mk intentionally outside MAKE_MANIFEST
 META_TEST_TARGETS = {"test-ci-gates"}
 
-# Authoritative Make targets from AGENTS.md with documented sanitizer coverage
+# Authoritative Make targets from AGENTS.md with documented sanitizer coverage.
 MAKE_MANIFEST = [
     ("test-cascade-hybrid-unit",        "ASan+UBSan+LSan"),
     ("test-qwen4-hybrid-unit",          "ASan+UBSan+LSan"),
@@ -171,6 +183,7 @@ MAKE_MANIFEST = [
     ("test-perf-spec-train-unit",      "ASan+UBSan+LSan, TSan"),
     ("test-distributed-unit",          "ASan+UBSan+LSan, TSan, Python3"),
     ("test-audio-video-unit",          "ASan+UBSan+LSan, TSan"),
+    ("test-server-e2e-unit",           "ASan+UBSan+LSan, TSan (50 real TUs, loopback HTTP+TLS)"),
 ]
 
 # Authoritative 3 Section 9 model programs from tests/host/run_section9_models.sh (reported separately)
@@ -247,36 +260,46 @@ def cmd_out(cmd, cwd=ROOT):
     return "unavailable"
 
 
-def check_export_map(map_path):
-    errors = []
-    if not os.path.isfile(map_path):
-        return [f"export map not found: {map_path}"]
-    with open(map_path, "r", encoding="utf-8") as f:
-        raw = f.read()
-    # Strip C comments cleanly
-    stripped = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
-    glob_matches = list(re.finditer(r"\bglobal\s*:(.*?)(?:\blocal\s*:|\})", stripped, flags=re.S))
-    if not glob_matches:
-        errors.append(f"{map_path}: missing 'global:' section")
-    else:
-        for m_glob in glob_matches:
-            glob_body = m_glob.group(1)
-            if "*" in glob_body or "?" in glob_body:
-                errors.append(f"{map_path}: wildcard forbidden in global: section of libtripi_engine.map")
-            syms = [s.strip() for s in re.findall(r"([A-Za-z0-9_*?]+)\s*;", glob_body)]
-            for sym in syms:
-                if "for_test" in sym:
-                    errors.append(f"{map_path}: forbidden test hook exported: {sym}")
-                if sym.startswith("tripi_eng_"):
-                    errors.append(f"{map_path}: forbidden internal symbol exported: {sym}")
-                if sym.startswith("tripi_server_") or sym.startswith("tripi_sched_"):
-                    errors.append(f"{map_path}: forbidden server/scheduler internal exported: {sym}")
-    m_loc = re.search(r"\blocal\s*:\s*\*\s*;", stripped)
-    if not m_loc:
-        errors.append(f"{map_path}: missing explicit 'local: *;' default hiding rule")
+def load_makefile_tree(makefile_path):
+    """Load Makefile plus any included static mk/*.mk files relative to makefile_path's directory."""
+    visited = set()
+    chunks = []
+    loaded = []
 
-    # Check public headers for leaked test hooks
-    for rel in ("csrc/tripi_engine_abi.h", "csrc/tripi_v2.h"):
+    def _load(path):
+        ap = os.path.abspath(path)
+        if ap in visited:
+            return
+        visited.add(ap)
+        with open(ap, "r", encoding="utf-8") as f:
+            txt = f.read()
+        loaded.append(ap)
+        chunks.append(txt)
+        base_dir = os.path.dirname(ap)
+        for m in re.finditer(r"^\s*-?include\s+(.+)$", txt, re.M):
+            rhs = m.group(1).split("#", 1)[0].strip()
+            if "$(" in rhs or "${" in rhs:
+                continue
+            for tok in rhs.split():
+                inc_p = tok if os.path.isabs(tok) else os.path.join(base_dir, tok)
+                if os.path.isfile(inc_p):
+                    _load(inc_p)
+
+    _load(makefile_path)
+    return "\n".join(chunks), loaded
+
+
+def check_public_headers_for_test_hooks(makefile_text=None):
+    errors = []
+    hdrs = ["csrc/tripi_engine_abi.h", "csrc/tripi_v2.h"]
+    if makefile_text:
+        joined = re.sub(r"\\\n[ \t]*", " ", makefile_text)
+        m_pub = re.search(r"^PUB_HDRS\s*:=\s*(.*)$", joined, re.M)
+        if m_pub:
+            for tok in m_pub.group(1).split():
+                if tok.endswith(".h") and tok not in hdrs:
+                    hdrs.append(tok)
+    for rel in hdrs:
         hp = os.path.join(ROOT, rel)
         if os.path.isfile(hp):
             with open(hp, "r", encoding="utf-8") as hf:
@@ -285,14 +308,109 @@ def check_export_map(map_path):
     return errors
 
 
+def check_single_export_map(map_path, strict_no_wildcards=None):
+    errors = []
+    if not os.path.isfile(map_path):
+        return [f"export map not found: {map_path}"]
+    with open(map_path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    # Strip C comments cleanly
+    stripped = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
+    if stripped.count("{") == 0 or stripped.count("{") != stripped.count("}"):
+        errors.append(f"{map_path}: unbalanced or missing braces in linker version script")
+
+    if strict_no_wildcards is None:
+        strict_no_wildcards = (
+            os.path.basename(map_path) == "libtripi_engine.map"
+            or "TRIPI_ENGINE_" in stripped
+        )
+
+    glob_matches = list(re.finditer(r"\bglobal\s*:(.*?)(?:\blocal\s*:|\})", stripped, flags=re.S))
+    if not glob_matches:
+        errors.append(f"{map_path}: missing 'global:' section")
+    else:
+        total_syms = 0
+        for m_glob in glob_matches:
+            glob_body = m_glob.group(1)
+            if strict_no_wildcards and ("*" in glob_body or "?" in glob_body):
+                errors.append(f"{map_path}: wildcard forbidden in global: section of libtripi_engine.map")
+            syms = [s.strip() for s in re.findall(r"([A-Za-z0-9_*?]+)\s*;", glob_body)]
+            total_syms += len(syms)
+            for sym in syms:
+                if not strict_no_wildcards and ("*" in sym or "?" in sym):
+                    # Non-engine maps may use prefixed TriPi namespace wildcards (e.g. tripi_npu_*),
+                    # never bare catch-all '*' / '?' or unprefixed wildcards.
+                    if sym in ("*", "?") or not sym.startswith("tripi_"):
+                        errors.append(f"{map_path}: unsafe unprefixed wildcard in global: section: {sym}")
+                if "for_test" in sym:
+                    errors.append(f"{map_path}: forbidden test hook exported: {sym}")
+                if sym.startswith("tripi_eng_"):
+                    errors.append(f"{map_path}: forbidden internal symbol exported: {sym}")
+                if sym.startswith("tripi_server_") or sym.startswith("tripi_sched_"):
+                    errors.append(f"{map_path}: forbidden server/scheduler internal exported: {sym}")
+        if total_syms == 0:
+            errors.append(f"{map_path}: empty 'global:' section")
+
+    m_loc = re.search(r"\blocal\s*:\s*\*\s*;", stripped)
+    if not m_loc:
+        errors.append(f"{map_path}: missing explicit 'local: *;' default hiding rule")
+    return errors
+
+
+def check_all_export_maps(exports_dir, makefile_text=None):
+    errors = []
+    if not os.path.isdir(exports_dir):
+        return [f"exports directory not found: {exports_dir}"], []
+
+    disk_maps = sorted(
+        os.path.join(exports_dir, name)
+        for name in os.listdir(exports_dir)
+        if name.endswith(".map")
+    )
+    if not disk_maps:
+        return [f"no *.map files found in {exports_dir}"], []
+
+    # Verify every library in Makefile LIB_NAMES has a matching map file
+    if makefile_text:
+        joined = re.sub(r"\\\n[ \t]*", " ", makefile_text)
+        m_libs = re.search(r"^LIB_NAMES\s*:=\s*(.*)$", joined, re.M)
+        if m_libs:
+            expected_names = [tok.strip() for tok in m_libs.group(1).split() if tok.strip()]
+            disk_basenames = {os.path.basename(p) for p in disk_maps}
+            for lib in expected_names:
+                exp_map = f"libtripi_{lib}.map"
+                if exp_map not in disk_basenames:
+                    errors.append(f"{exports_dir}: missing export map {exp_map} required by Makefile LIB_NAMES")
+
+    for mp in disk_maps:
+        errors.extend(check_single_export_map(mp))
+
+    errors.extend(check_public_headers_for_test_hooks(makefile_text))
+    return errors, disk_maps
+
+
 if CHECK_EXPORTS_ONLY:
-    errs = check_export_map(EXPORT_MAP)
-    if errs:
-        for e in errs:
-            sys.stderr.write(f"[FAIL] export-check: {e}\n")
-        sys.exit(1)
-    print(f"[PASS] export-check: {EXPORT_MAP} is explicit, hides local symbols, and leaks no test/internal hooks")
-    sys.exit(0)
+    mk_txt_for_exp = None
+    if os.path.isfile(MAKEFILE_PATH):
+        mk_txt_for_exp, _ = load_makefile_tree(MAKEFILE_PATH)
+    if EXPORT_MAP:
+        errs = check_single_export_map(EXPORT_MAP)
+        errs.extend(check_public_headers_for_test_hooks(mk_txt_for_exp))
+        if errs:
+            for e in errs:
+                sys.stderr.write(f"[FAIL] export-check: {e}\n")
+            sys.exit(1)
+        print(f"[PASS] export-check: {EXPORT_MAP} satisfies export contract, hides local symbols, and leaks no test/internal hooks")
+        sys.exit(0)
+    else:
+        errs, checked_maps = check_all_export_maps(EXPORTS_DIR, mk_txt_for_exp)
+        if errs:
+            for e in errs:
+                sys.stderr.write(f"[FAIL] export-check: {e}\n")
+            sys.exit(1)
+        names = ", ".join(os.path.basename(p) for p in checked_maps)
+        print(f"[PASS] export-check: all {len(checked_maps)}/{len(checked_maps)} export maps in {EXPORTS_DIR} ({names}) hide local symbols and leak no test/internal hooks")
+        sys.exit(0)
 
 
 def check_version_sync():
@@ -380,9 +498,9 @@ def check_manifest_integrity(makefile_text):
     missing_in_mk = sorted(manifest_targets - mk_targets)
     unlisted_in_manifest = sorted((mk_targets - META_TEST_TARGETS) - manifest_targets)
     if missing_in_mk:
-        errors.append(f"manifest Make target(s) missing from {MAKEFILE_PATH}: {missing_in_mk}")
+        errors.append(f"manifest Make target(s) missing from {MAKEFILE_PATH} (and included mk/*.mk): {missing_in_mk}")
     if unlisted_in_manifest:
-        errors.append(f"Makefile test-* target(s) missing from ci_host_suites.sh manifest: {unlisted_in_manifest}")
+        errors.append(f"Makefile/mk test-* target(s) missing from ci_host_suites.sh manifest: {unlisted_in_manifest}")
 
     # Check Section 9 script matches the 3 separately reported programs
     if not os.path.isfile(SECTION9_SCRIPT):
@@ -405,12 +523,19 @@ def check_manifest_integrity(makefile_text):
         if not os.path.isfile(script_path):
             errors.append(f"{name}: missing script {cmd[1]}")
 
-    # Export map check
-    errors.extend(check_export_map(EXPORT_MAP))
-    return errors
+    # Export map audit (single map if --export-map was explicitly overridden, else all maps in EXPORTS_DIR)
+    if EXPORT_MAP:
+        errors.extend(check_single_export_map(EXPORT_MAP))
+        errors.extend(check_public_headers_for_test_hooks(makefile_text))
+        n_maps = 1
+    else:
+        exp_errs, checked_maps = check_all_export_maps(EXPORTS_DIR, makefile_text)
+        errors.extend(exp_errs)
+        n_maps = len(checked_maps)
+    return errors, n_maps
 
 
-def collect_provenance(makefile_text):
+def collect_provenance(makefile_text, loaded_makefiles):
     git_head = cmd_out(["git", "rev-parse", "HEAD"])
     git_short = cmd_out(["git", "rev-parse", "--short", "HEAD"])
     git_branch = cmd_out(["git", "rev-parse", "--abbrev-ref", "HEAD"])
@@ -424,6 +549,7 @@ def collect_provenance(makefile_text):
     return {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "worktree": ROOT,
+        "makefiles_loaded": [os.path.relpath(p, ROOT) if p.startswith(ROOT) else p for p in loaded_makefiles],
         "git_head": git_head,
         "git_short": git_short,
         "git_branch": git_branch,
@@ -434,6 +560,7 @@ def collect_provenance(makefile_text):
         "clang": cmd_out(["clang", "--version"]).splitlines()[0] if shutil.which("clang") else "unavailable",
         "zig": cmd_out(["zig", "version"]) if shutil.which("zig") else "unavailable",
         "glslc": cmd_out(["glslc", "--version"]).splitlines()[0] if shutil.which("glslc") else "unavailable",
+        "glslangValidator": cmd_out(["glslangValidator", "--version"]).splitlines()[0] if shutil.which("glslangValidator") else "unavailable",
         "python3": platform.python_version(),
         "devices": {
             "dev_aipu": os.path.exists("/dev/aipu"),
@@ -485,20 +612,19 @@ def detect_skips(entry_id, output, has_uring_hdr):
     return unexpected, expected
 
 
-with open(MAKEFILE_PATH, "r", encoding="utf-8") as mf:
-    makefile_text = mf.read()
+makefile_text, loaded_makefiles = load_makefile_tree(MAKEFILE_PATH)
 
-prov = collect_provenance(makefile_text)
+prov = collect_provenance(makefile_text, loaded_makefiles)
 ver = check_version_sync()
 inv = audit_tripi_test_inventory(makefile_text)
-manifest_errors = check_manifest_integrity(makefile_text)
+manifest_errors, audited_maps_count = check_manifest_integrity(makefile_text)
 
 print("=== TriPi Portable Host Verification Manifest ===")
 print(f"Revision : {prov['git_short']} ({prov['git_head']}) branch={prov['git_branch']} dirty={prov['git_dirty']}")
-print(f"Worktree : {prov['worktree']}")
+print(f"Worktree : {prov['worktree']} (makefiles: {', '.join(prov['makefiles_loaded'])})")
 print(f"Version  : VERSION={ver['version_file']} header={ver['header_str']} ({'OK' if ver['ok'] else 'MISMATCH'})")
 print(f"Host     : {prov['host_os']} ({prov['cpus']} CPUs)")
-print(f"Toolchain: CC={prov['cc']} | zig={prov['zig']} | glslc={prov['glslc']} | python3={prov['python3']}")
+print(f"Toolchain: CC={prov['cc']} | zig={prov['zig']} | glslc={prov['glslc']} | glslangValidator={prov['glslangValidator']} | python3={prov['python3']}")
 print(
     f"Devices  : /dev/aipu={prov['devices']['dev_aipu']} renderD128={prov['devices']['dev_dri_renderD128']} "
     f"/dev/video0={prov['devices']['dev_video0']} liburing.h={prov['devices']['liburing_header']} "
@@ -519,7 +645,7 @@ print("NOTE     : Live tripi-test registrations are inventory only and do NOT es
 if not ver["ok"]:
     manifest_errors.append(f"VERSION mismatch: file={ver['version_file']} hdr={ver['header_str']} num={ver['header_num']}")
 if not inv["anima_nonexistent_local_only"]:
-    manifest_errors.append("TRIPI_MODELS_DIR=/nonexistent is not scoped strictly to anima_dit_unit in Makefile")
+    manifest_errors.append("TRIPI_MODELS_DIR=/nonexistent is not scoped strictly to anima_dit_unit in Makefile/mk/*.mk")
 if os.environ.get("TRIPI_MODELS_DIR") == "/nonexistent":
     manifest_errors.append("TRIPI_MODELS_DIR=/nonexistent must NOT be set globally for host suites")
 
@@ -532,7 +658,8 @@ if manifest_errors:
 total_manifest = len(MAKE_MANIFEST) + len(SECTION9_MANIFEST) + len(STANDALONE_MANIFEST) + len(DRY_RUN_MANIFEST)
 print(
     f"Manifest : OK ({len(MAKE_MANIFEST)} Make targets + {len(SECTION9_MANIFEST)} Section-9 programs + "
-    f"{len(STANDALONE_MANIFEST)} standalone + {len(DRY_RUN_MANIFEST)} dry runs = {total_manifest} entries; export map clean)"
+    f"{len(STANDALONE_MANIFEST)} standalone + {len(DRY_RUN_MANIFEST)} dry runs = {total_manifest} entries; "
+    f"{audited_maps_count} export map(s) clean)"
 )
 
 if CHECK_MANIFEST_ONLY:

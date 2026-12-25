@@ -2,6 +2,26 @@
 
 All notable changes to TriPi are documented in this file.
 
+## v1.18.0
+
+### Added
+- **Phase 0 CI Hardening, Build Modularization, and Host Loopback Server E2E Harness:**
+  - **Enforced AArch64 Cross-Link, Shader, Reachability & 8-Map Export Gates (`.github/workflows/ci.yml`, `scripts/ci_crosscheck.sh`, `scripts/ci_host_suites.sh`, `scripts/ci_reachability_allowlist.json`, `tests/host/test_ci_gates.sh`):**
+    - Upgraded `scripts/ci_crosscheck.sh` with `--require-shaders` (compiling all `33/33` Valhall SPIR-V shaders via `glslc` or `glslangValidator -V --target-env vulkan1.3`), `--cross-link` (linking AArch64 DSOs with `-Wl,--no-undefined` & `--version-script` and cross-linking binaries against them), and `--check-reachability` (ELF symbol-graph reachability from `main()` across `tripi-server`/`tripi-cli`/`tripi-bench`/`tripi-index` plus `kCanonicalRoutes[]` audit against active `tripi_http_router_add*` registrations with phase-tagged allowlist `scripts/ci_reachability_allowlist.json`).
+    - Extended `scripts/ci_host_suites.sh --check-exports` to audit all `8` `csrc/exports/*.map` files against `Makefile`'s `LIB_NAMES`, added recursive `Makefile` + `mk/*.mk` manifest loading, removed redundant `fuzz-corpus-replay` CI job, and enabled `WERROR` + full cross-link/reachability/shader checks in PR CI.
+  - **Modular Makefile, Parallel-Safe Host Tests, Sanitize Parity & Packaging Hygiene (`Makefile`, `mk/host_tests.mk`, `mk/sanitize.mk`, `csrc/tripi_recall.{h,c}`, `packaging/TriPiConfig.cmake.in`, `packaging/Dockerfile.arm64`):**
+    - Modularized `Makefile` into root `Makefile` + `mk/host_tests.mk` + `mk/sanitize.mk`; isolated all host test builds into per-target `mktemp -d` directories under `build/host-tests/` with `EXIT` cleanup traps and replaced literal `cc` invocations with `$(CC)`.
+    - Restored release vs sanitize parity (`-DTRIPI_QUANT_USE_COMMON` in `$(SAN_PIC)/%.o` and stamps, linking `tripi_quant_common.o` into `libtripi_vision.so`), added dedicated `tripi-abi-test` / `tripi-abi-test-san` binaries linked strictly against `-ltripi_engine`, and split `BINS` vs `TOOL_BINS` (`install-tools` / `uninstall` symmetry).
+    - Added self-contained public `csrc/tripi_recall.h`, exported `tripi_recall_abi_version()` with `TRIPI_RECALL_API` visibility, probed `tripi_recall.h` in `TriPiConfig.cmake.in`, and parameterized `packaging/Dockerfile.arm64` from `ARG TRIPI_PREFIX`.
+  - **Reusable `tripi_server_app` Library & Real Loopback HTTP/TLS E2E Harness (`csrc/tripi_server_app.{h,c}`, `csrc/tripi_server.c`, `tests/host/test_server_e2e_unit.c`, `tests/host/run_server_e2e_unit.sh`):**
+    - Extracted `TriPiServerApp` library API and server implementation into `csrc/tripi_server_app.{h,c}` with a thin `csrc/tripi_server.c` CLI entrypoint.
+    - Added `test-server-e2e-unit` unconditionally to the **95-entry** portable host verification manifest (`81` Make targets + `3` Section-9 + `1` standalone + `10` dry runs), exercising 50 real TUs over loopback HTTP and native OpenSSL TLS under both ASan+UBSan+LSan and TSan.
+
+### Fixed
+- Guarded `optimize("no-schedule-insns")` in `csrc/tripi_quant.inc` with `#if defined(__GNUC__) && !defined(__clang__)` and added an empty statement after `vis_gemm_fallback:` in `csrc/tripi_vision.c` for clean Clang/`zig cc` `-Werror` cross-compilation.
+
+---
+
 ## v1.17.1
 
 ### Fixed

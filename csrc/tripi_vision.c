@@ -1397,7 +1397,7 @@ static void vis_gemm_task(int tid, int nt, void *p) {
         free(f16_heap);
         return;
     }
-vis_gemm_fallback:
+vis_gemm_fallback: ;
 #endif
 
     float wtmp_stack[8192];

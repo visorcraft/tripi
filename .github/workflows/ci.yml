@@ -63,10 +63,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install portable build & liburing headers
+      - name: Install portable build, liburing & OpenSSL headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential liburing-dev python3
+          sudo apt-get install -y --no-install-recommends build-essential liburing-dev libssl-dev python3
 
       - name: Run full portable host verification manifest
         run: bash scripts/ci_host_suites.sh --require-uring --json /tmp/ci_host_report.json
@@ -78,22 +78,6 @@ jobs:
           name: host-manifest-report-x86_64
           path: /tmp/ci_host_report.json
           if-no-files-found: ignore
-
-  fuzz-corpus-replay:
-    name: Portable Parser Fuzz Corpus Replay (A5 Hook)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Replay parser fuzz corpora when A5 lands
-        run: |
-          if [ -f tests/fuzz/run_fuzz_corpus.sh ]; then
-            bash tests/fuzz/run_fuzz_corpus.sh
-          else
-            echo "PENDING (A5): tests/fuzz/run_fuzz_corpus.sh not yet present in tree; skipping without fabricating a fuzz pass."
-          fi
 
   aarch64-crosscheck:
     name: AArch64 Cortex-A720 Cross-Check & Gate Self-Tests
@@ -126,8 +110,8 @@ jobs:
           tar -xf "$TARBALL" -C "$HOME/.local/zig" --strip-components=1
           echo "$HOME/.local/zig" >> "$GITHUB_PATH"
 
-      - name: Run full AArch64 cross-compilation check (all Makefile TUs + Vulkan + liburing)
-        run: bash scripts/ci_crosscheck.sh --require-vulkan --require-uring --json /tmp/ci_crosscheck_report.json
+      - name: Run full AArch64 cross-check, cross-link, SPIR-V shader & reachability gate
+        run: bash scripts/ci_crosscheck.sh --werror --require-vulkan --require-uring --require-shaders --cross-link --check-reachability --json /tmp/ci_crosscheck_report.json
 
       - name: Run CI gate negative & safety self-tests
         run: bash tests/host/test_ci_gates.sh
