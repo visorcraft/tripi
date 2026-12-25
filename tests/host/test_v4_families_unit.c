@@ -478,6 +478,56 @@ static void test_suite_1_packers_linear_and_verify(void) {
                   temps, top_ks, top_ps, rng16, acc16, bonus16) == 0, "verify f16");
         CHECK(acc16[0] == 2 && bonus16[0] == 12, "greedy verify f16 acc=%d bonus=%d", acc16[0], bonus16[0]);
         CHECK(acc16[1] >= 0 && acc16[1] <= 2 && bonus16[1] >= 0 && bonus16[1] < V, "stochastic verify f16");
+
+        /* Small-batch stack fast-path (rt=NULL, B=1, total_rows=4 <= 64) + exact boundary (B=16, total_rows=64)
+         * + dynamic heap fallback (B=17, total_rows=68 > 64) */
+        {
+            float sm_lg[4 * 32];
+            for (int i = 0; i < 4 * 32; i++) sm_lg[i] = (float)(i % 17) * 0.1f;
+            sm_lg[0 * 32 + 5] = 20.0f;
+            sm_lg[1 * 32 + 6] = 20.0f;
+            sm_lg[2 * 32 + 7] = 20.0f;
+            sm_lg[3 * 32 + 11] = 20.0f;
+            int32_t kd1[1] = { 3 }, dt1[3] = { 5, 6, 7 }, tk1[1] = { 16 }, acc1[1] = {0}, bon1[1] = {0};
+            float tp1[1] = { 0.0f }, pp1[1] = { 0.9f };
+            uint64_t rn1[1] = { 77ULL };
+            CHECK(tripi_v4_verify_stochastic_batch_f32(
+                      NULL, 1, 32, 4, 3, 0, sm_lg, kd1, dt1, NULL, NULL,
+                      tp1, tk1, pp1, rn1, acc1, bon1) == 0, "small-batch verify f32 (rt=NULL)");
+            CHECK(acc1[0] == 3 && bon1[0] == 11, "small-batch greedy f32 acc=%d bonus=%d", acc1[0], bon1[0]);
+
+            const int B_cases[2] = { 16, 17 };
+            for (int ci = 0; ci < 2; ci++) {
+                const int Bc = B_cases[ci];
+                float *blg = (float *)bag_calloc(&bag, (size_t)Bc * 4u * 32u * sizeof(float));
+                int32_t kd_b[17], dt_b[17 * 3], tk_b[17], acc_b[17], bon_b[17];
+                float tp_b[17], pp_b[17];
+                uint64_t rn_b[17];
+                for (int b = 0; b < Bc; b++) {
+                    kd_b[b] = 3;
+                    tk_b[b] = 8;
+                    tp_b[b] = 0.0f;
+                    pp_b[b] = 1.0f;
+                    rn_b[b] = (uint64_t)(100 + b);
+                    int32_t t0 = (b + 1) % 32, t1 = (b + 2) % 32, t2 = (b + 3) % 32, tb = (b + 4) % 32;
+                    dt_b[b * 3 + 0] = t0;
+                    dt_b[b * 3 + 1] = t1;
+                    dt_b[b * 3 + 2] = (t2 + 1) % 32; /* force reject at j=2 */
+                    blg[(b * 4 + 0) * 32 + t0] = 15.0f;
+                    blg[(b * 4 + 1) * 32 + t1] = 15.0f;
+                    blg[(b * 4 + 2) * 32 + t2] = 15.0f;
+                    blg[(b * 4 + 3) * 32 + tb] = 15.0f;
+                }
+                CHECK(tripi_v4_verify_stochastic_batch_f32(
+                          rt, Bc, 32, 4, 3, 0, blg, kd_b, dt_b, NULL, NULL,
+                          tp_b, tk_b, pp_b, rn_b, acc_b, bon_b) == 0,
+                      "verify batch B=%d", Bc);
+                for (int b = 0; b < Bc; b++) {
+                    CHECK(acc_b[b] == 2 && bon_b[b] == ((b + 3) % 32),
+                          "verify batch B=%d b=%d acc=%d bon=%d", Bc, b, acc_b[b], bon_b[b]);
+                }
+            }
+        }
     }
 
     tripi_runtime_destroy(rt);
@@ -1196,6 +1246,43 @@ static void test_suite_3_dense_gqa(void) {
     (void)tripi_v4_dense_prefill(d, toks, 6, 0, h_lora, 1);
     tripi_v4_dense_logits(d, h_lora, lg_lora);
     CHECK(max_abs_diff(lg_pf, lg_lora, 32u) < 1e-4f, "dense LoRA scale=0 restores baseline");
+
+    /* Head-only fixture (tok_embd == NULL, matching test_quant.c): create + head_slice/logits succeed;
+     * token-ID prefill/step return -1 cleanly without NULL dereference. */
+    {
+        uint64_t hrng = 0x3333CAFEULL;
+        TriPiV4DenseLayer dummy_layer;
+        memset(&dummy_layer, 0, sizeof(dummy_layer));
+        TriPiV4DenseSpec ho_spec;
+        memset(&ho_spec, 0, sizeof(ho_spec));
+        ho_spec.nl = 1; ho_spec.H = 64; ho_spec.NH = 4; ho_spec.NKV = 2; ho_spec.HD = 16;
+        ho_spec.FF = 64; ho_spec.vocab = 32; ho_spec.tmax = 16;
+        ho_spec.eps = 1e-5f; ho_spec.rope_theta = 10000.0f;
+        ho_spec.tok_embd = NULL;
+        ho_spec.tok_embd_type = 0;
+        ho_spec.out_norm = mk_ones(&bag, 64u, 1.0f);
+        ho_spec.output_w = mk_q8_0(&bag, &hrng, 32, 64, 0.15f);
+        ho_spec.output_type = GGML_T_Q8_0;
+        ho_spec.layers = &dummy_layer;
+
+        TriPiV4Dense *d_ho = NULL;
+        CHECK(tripi_v4_dense_create(rt, &ho_spec, &d_ho) == 0 && d_ho != NULL,
+              "dense create with tok_embd == NULL");
+        float lg_ho[32];
+        tripi_v4_dense_logits(d_ho, h_pf, lg_ho);
+        float hv_ho = -1e30f;
+        int32_t hid_ho = -1;
+        tripi_v4_dense_head_slice(d_ho, h_pf, 0, 32, &hv_ho, &hid_ho);
+        CHECK(hid_ho == argmax_f32(lg_ho, 32) && isfinite(hv_ho), "head-only dense logits/head_slice parity");
+        CHECK(tripi_v4_dense_step(d_ho, 0, 0, NULL, 0, 32, NULL) == -1,
+              "dense step returns -1 when tok_embd == NULL");
+        CHECK(tripi_v4_dense_prefill(d_ho, toks, 1, 0, NULL, 1) == -1,
+              "dense prefill returns -1 when tok_embd == NULL");
+        CHECK(tripi_v4_dense_prefill_embeds(d_ho, toks, NULL, 1, 0, NULL, 1) == -1,
+              "dense prefill_embeds(NULL embeds) returns -1 when tok_embd == NULL");
+        tripi_v4_dense_body_step(d_ho, 0, 0, NULL, NULL);
+        tripi_v4_dense_destroy(d_ho);
+    }
 
     tripi_v4_dense_destroy(d);
     tripi_runtime_destroy(rt);

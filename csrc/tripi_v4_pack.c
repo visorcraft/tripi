@@ -21,6 +21,7 @@
 #include "tripi_v4_kernels.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -1719,22 +1720,40 @@ static int v4_verify_stochastic_batch_impl(
         return -1;
     }
     if ((draft_q_ids_opt != NULL) != (draft_q_probs_opt != NULL)) return -2;
+    if (B > INT_MAX - 1) return -5;
     int total_rows = 0;
     for (int b = 0; b < B; b++) {
         if (k_draft[b] < 0 || k_draft[b] > K_max || k_draft[b] >= K_stride) return -3;
         if (top_ks[b] < 0 || top_ks[b] > TRIPI_V4_STOCH_MAX_SUP) return -4;
+        if (k_draft[b] > INT_MAX - 1 - total_rows) return -5;
         total_rows += (k_draft[b] + 1);
     }
-    int32_t *row_req = (int32_t *)malloc((size_t)total_rows * sizeof(int32_t));
-    int32_t *row_pos = (int32_t *)malloc((size_t)total_rows * sizeof(int32_t));
-    int32_t *req_off = (int32_t *)malloc((size_t)(B + 1) * sizeof(int32_t));
-    TriPiV4StochRowSup *sups = (TriPiV4StochRowSup *)malloc((size_t)total_rows * sizeof(TriPiV4StochRowSup));
-    if (!row_req || !row_pos || !req_off || !sups) {
-        free(row_req);
-        free(row_pos);
-        free(req_off);
-        free(sups);
-        return -5;
+    int32_t row_req_s[64], row_pos_s[64], req_off_s[17];
+    TriPiV4StochRowSup sups_s[64];
+    const int use_heap = (total_rows > 64 || B > 16);
+    int32_t *row_req = row_req_s;
+    int32_t *row_pos = row_pos_s;
+    int32_t *req_off = req_off_s;
+    TriPiV4StochRowSup *sups = sups_s;
+    if (use_heap) {
+        const size_t n_rows = (size_t)total_rows;
+        const size_t n_off  = (size_t)B + 1u;
+        if (n_rows > SIZE_MAX / sizeof(TriPiV4StochRowSup) ||
+            n_rows > SIZE_MAX / sizeof(int32_t) ||
+            n_off  > SIZE_MAX / sizeof(int32_t)) {
+            return -5;
+        }
+        row_req = (int32_t *)malloc(n_rows * sizeof(int32_t));
+        row_pos = (int32_t *)malloc(n_rows * sizeof(int32_t));
+        req_off = (int32_t *)malloc(n_off  * sizeof(int32_t));
+        sups    = (TriPiV4StochRowSup *)malloc(n_rows * sizeof(TriPiV4StochRowSup));
+        if (!row_req || !row_pos || !req_off || !sups) {
+            free(row_req);
+            free(row_pos);
+            free(req_off);
+            free(sups);
+            return -5;
+        }
     }
     int cur = 0;
     for (int b = 0; b < B; b++) {
@@ -1851,10 +1870,12 @@ static int v4_verify_stochastic_batch_impl(
         out_bonus_tok[b]  = bonus;
     }
 
-    free(row_req);
-    free(row_pos);
-    free(req_off);
-    free(sups);
+    if (use_heap) {
+        free(row_req);
+        free(row_pos);
+        free(req_off);
+        free(sups);
+    }
     return 0;
 }
 

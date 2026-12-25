@@ -577,14 +577,6 @@ static TriPiVisionCtx *g_default_vis_ctx = NULL;
 static pthread_mutex_t g_default_vis_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local TriPiVisionCtx *g_tls_vis_ctx = NULL;
 
-static void vis_pin_cpu(int cpu) {
-    if (cpu < 0) return;
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    CPU_SET(cpu, &cs);
-    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
-}
-
 static inline void vis_split_range(const TriPiVisionCtx *vctx, int tid, int nt,
                                    int total, int align, int *lo, int *hi) {
     if (!vctx || !vctx->ex || nt <= 1) {
@@ -619,7 +611,6 @@ static void vis_ctx_ensure_executor(TriPiVisionCtx *vctx, int nt) {
     vctx->ex = tripi_executor_create(&cfg);
     if (vctx->ex) {
         tripi_executor_make_adapter(vctx->ex, &vctx->adapter);
-        vis_pin_cpu(vctx->cpu_ids[0]);
         vctx->inited = 1;
     } else {
         vctx->nt = 1;

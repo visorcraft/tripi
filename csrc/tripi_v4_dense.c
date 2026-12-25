@@ -87,7 +87,7 @@ static void v4_dense_free_inner(TriPiV4Dense *d) {
 
 int tripi_v4_dense_create(TriPiRuntime *rt, const TriPiV4DenseSpec *spec, TriPiV4Dense **out) {
     if (out) *out = NULL;
-    if (!rt || !spec || !out || !spec->layers || !spec->tok_embd || !spec->out_norm || !spec->output_w) {
+    if (!rt || !spec || !out || !spec->layers || !spec->out_norm || !spec->output_w) {
         return -1;
     }
     if (spec->nl <= 0 || spec->H <= 0 || spec->H > TRIPI_V4_MAX_K || (spec->H & 3) != 0) return -1;
@@ -95,7 +95,7 @@ int tripi_v4_dense_create(TriPiRuntime *rt, const TriPiV4DenseSpec *spec, TriPiV
     if (spec->HD <= 0 || (spec->HD & 7) != 0 || spec->NH > TRIPI_V4_MAX_K / spec->HD) return -1;
     if (spec->FF <= 0 || spec->FF > TRIPI_V4_MAX_K || spec->tmax <= 0 || spec->vocab <= 0) return -1;
     if (spec->rope_type != 0 && spec->rope_type != 1) return -1;
-    if (!tripi_ggml_row_type_supported(spec->tok_embd_type, spec->H)) return -1;
+    if (spec->tok_embd && !tripi_ggml_row_type_supported(spec->tok_embd_type, spec->H)) return -1;
 
     TriPiV4Dense *d = (TriPiV4Dense *)calloc(1u, sizeof(TriPiV4Dense));
     if (!d) return -2;
@@ -296,12 +296,13 @@ static void v4_dense_forward_chunk_ex(
     TriPiV4ActBuf *abuf = d->abuf;
     const int H = s->H, NH = s->NH, NKV = s->NKV, HD = s->HD, FF = s->FF;
     const int q_dim = NH * HD, kv_dim = NKV * HD, qkv_dim = q_dim + 2 * kv_dim;
-    const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
     const int allow_pf = (n > 1 || !d->m1_native);
 
     if (embeds_opt) {
         memcpy(d->x_buf, embeds_opt, (size_t)n * (size_t)H * sizeof(float));
     } else {
+        if (!s->tok_embd || !ids) return;
+        const size_t emb_rb = tripi_ggml_row_bytes(s->tok_embd_type, H);
         for (int t = 0; t < n; t++) {
             int32_t tok = ids[t];
             if (tok < 0 || tok >= s->vocab) tok = 0;
@@ -406,6 +407,7 @@ int32_t tripi_v4_dense_prefill_embeds(
     int n, int pos0, float *out_h_opt, int do_head
 ) {
     if (!d || (!ids && !embeds) || n <= 0 || pos0 < 0 || pos0 > d->spec.tmax - n) return -1;
+    if (!embeds && !d->spec.tok_embd) return -1;
     const TriPiV4DenseSpec *s = &d->spec;
     int done = 0;
     int last_n = 0;
@@ -438,7 +440,7 @@ int32_t tripi_v4_dense_step(
     TriPiV4Dense *d, int32_t tok, int pos, float *out_h_opt,
     int head_r0, int head_r1, float *out_best_val
 ) {
-    if (!d || tok < 0 || tok >= d->spec.vocab || pos < 0 || pos >= d->spec.tmax) return -1;
+    if (!d || !d->spec.tok_embd || tok < 0 || tok >= d->spec.vocab || pos < 0 || pos >= d->spec.tmax) return -1;
     const TriPiV4DenseSpec *s = &d->spec;
     v4_dense_forward_chunk_ex(d, &tok, NULL, 1, pos);
     float *h_last = d->h_last_buf;
@@ -452,7 +454,7 @@ int32_t tripi_v4_dense_step(
 void tripi_v4_dense_body_step(
     TriPiV4Dense *d, int32_t tok, int pos, float *out_x_raw, float *out_h_norm
 ) {
-    if (!d || tok < 0 || tok >= d->spec.vocab || pos < 0 || pos >= d->spec.tmax) return;
+    if (!d || !d->spec.tok_embd || tok < 0 || tok >= d->spec.vocab || pos < 0 || pos >= d->spec.tmax) return;
     const TriPiV4DenseSpec *s = &d->spec;
     v4_dense_forward_chunk_ex(d, &tok, NULL, 1, pos);
     if (out_x_raw) memcpy(out_x_raw, d->x_buf, (size_t)s->H * sizeof(float));
