@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-tools/grpc_gateway/gateway.py - Optional zero-core-dependency gRPC gateway adapter
-                                for TriPi (Wave 6 Task H6).
+tools/grpc_gateway/gateway.py - Real Python grpcio HTTP/2 + Protobuf gateway
+                                adapter for TriPi (Phase 5A / Wave 6 H6).
 
 Bridges versioned tripi.inference.v1.TriPiInferenceService RPCs
 (Generate, GenerateStream, Embed, Health, Ready) to tripi-server HTTP/1.1
@@ -9,41 +9,68 @@ endpoints over plaintext HTTP or HTTPS without adding any mandatory gRPC or
 OpenSSL dependency to the core C11 TriPi engine.
 
 Key guarantees:
+  - Real grpc.server(ThreadPoolExecutor) HTTP/2 + Protobuf transport implementing
+    TriPiInferenceServiceServicer with optional TLS and mTLS server credentials.
+  - True token-by-token server streaming (GenerateStream) yielding live chunks
+    directly from upstream SSE, wiring context.add_callback client cancellation
+    and grpc-timeout deadlines immediately to upstream HTTP socket close.
   - Auth header propagation (Authorization / x-api-key, x-tenant-id, x-request-id)
-    with strict CRLF injection & conflicting-credential rejection.
-  - Monotonic gRPC deadline parsing (grpc-timeout H/M/S/m/u/n) and forwarding
-    into socket timeouts + tripi_queue_timeout_ms, yielding DEADLINE_EXCEEDED (4).
-  - Immediate client cancellation propagation: closes the upstream HTTP socket
-    so tripi-server cancels the active inference slot cleanly -> CANCELLED (1).
-  - Bounded in-flight backpressure (--max-inflight -> RESOURCE_EXHAUSTED (8))
-    and canonical HTTP-to-gRPC status code translation.
-  - Native gRPC length-prefixed frame codec (1-byte compression flag + 4-byte
-    big-endian length) for interoperability testing alongside JSON/HTTP bridge.
-  - Built-in --dry-run config validation and --self-test loopback test suite
-    using Python stdlib only.
+    with strict CRLF injection, duplicate, and conflicting-credential rejection.
+  - Monotonic gRPC deadline parsing (grpc-timeout H/M/S/m/u/n and gRPC context
+    time_remaining()) forwarded into socket timeouts + tripi_queue_timeout_ms,
+    yielding DEADLINE_EXCEEDED (4).
+  - Bounded in-flight backpressure (--max-inflight -> RESOURCE_EXHAUSTED (8) +
+    retry-after trailing metadata), while Health/Ready probes bypass saturation.
+  - Built-in --check-proto-sync CI verifier, --dry-run config validation, and
+    backwards-compatible --self-test (works on stdlib-only host python3 and
+    automatically exercises real grpc.insecure_channel when grpcio is installed).
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent import futures
 import http.client
 import http.server
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import struct
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
+
+# Ensure generated sibling stubs (tripi_inference_pb2*.py) resolve cleanly regardless
+# of whether gateway.py is executed directly or imported as a module.
+_GATEWAY_DIR = os.path.dirname(os.path.abspath(__file__))
+if _GATEWAY_DIR not in sys.path:
+    sys.path.insert(0, _GATEWAY_DIR)
+
+try:
+    import grpc  # type: ignore[import-not-found]
+    import tripi_inference_pb2 as _pb2  # type: ignore[import-not-found]
+    import tripi_inference_pb2_grpc as _pb2_grpc  # type: ignore[import-not-found]
+    GRPC_AVAILABLE = True
+    _GRPC_IMPORT_ERROR: Optional[str] = None
+except Exception as _exc:  # pragma: no cover - stdlib-only host fallback
+    grpc = None  # type: ignore[assignment]
+    _pb2 = None  # type: ignore[assignment]
+    _pb2_grpc = None  # type: ignore[assignment]
+    GRPC_AVAILABLE = False
+    _GRPC_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
 
 
 SERVICE_FULL_NAME = "tripi.inference.v1.TriPiInferenceService"
 PROTO_FILENAME = "tripi_inference.proto"
+PB2_FILENAME = "tripi_inference_pb2.py"
+PB2_GRPC_FILENAME = "tripi_inference_pb2_grpc.py"
 
 # Canonical gRPC status codes (https://grpc.io/docs/guides/status-codes/)
 GRPC_OK = 0
@@ -81,6 +108,8 @@ GRPC_TIMEOUT_RE = re.compile(r"^([0-9]{1,8})([HMSmun])$")
 
 MAX_GRPC_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB bounded frame cap
 
+MetadataInput = Union[Dict[str, str], Sequence[Tuple[str, Any]]]
+
 
 class GatewayError(Exception):
     """Typed gRPC error carrying canonical status code, message, and optional retry_after."""
@@ -94,6 +123,81 @@ class GatewayError(Exception):
     @property
     def code_name(self) -> str:
         return GRPC_STATUS_NAMES.get(self.code, "UNKNOWN")
+
+
+def grpc_code_to_status(code: int) -> Any:
+    """Map integer canonical gRPC code to grpc.StatusCode."""
+    if not GRPC_AVAILABLE:
+        return code
+    mapping = {
+        GRPC_OK: grpc.StatusCode.OK,
+        GRPC_CANCELLED: grpc.StatusCode.CANCELLED,
+        GRPC_UNKNOWN: grpc.StatusCode.UNKNOWN,
+        GRPC_INVALID_ARGUMENT: grpc.StatusCode.INVALID_ARGUMENT,
+        GRPC_DEADLINE_EXCEEDED: grpc.StatusCode.DEADLINE_EXCEEDED,
+        GRPC_NOT_FOUND: grpc.StatusCode.NOT_FOUND,
+        GRPC_PERMISSION_DENIED: grpc.StatusCode.PERMISSION_DENIED,
+        GRPC_RESOURCE_EXHAUSTED: grpc.StatusCode.RESOURCE_EXHAUSTED,
+        GRPC_ABORTED: grpc.StatusCode.ABORTED,
+        GRPC_UNIMPLEMENTED: grpc.StatusCode.UNIMPLEMENTED,
+        GRPC_INTERNAL: grpc.StatusCode.INTERNAL,
+        GRPC_UNAVAILABLE: grpc.StatusCode.UNAVAILABLE,
+        GRPC_UNAUTHENTICATED: grpc.StatusCode.UNAUTHENTICATED,
+    }
+    return mapping.get(code, grpc.StatusCode.UNKNOWN)
+
+
+class RpcCancelToken:
+    """
+    Thread-safe cancellation token compatible with threading.Event (is_set/set)
+    that ALSO immediately shuts down an attached upstream HTTPConnection socket
+    when cancelled (zero polling delay when wired to grpc.ServicerContext.add_callback).
+    """
+
+    def __init__(self) -> None:
+        self._ev = threading.Event()
+        self._lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPConnection] = None
+
+    def is_set(self) -> bool:
+        return self._ev.is_set()
+
+    def set(self) -> None:
+        self.cancel()
+
+    def attach(self, conn: Optional[http.client.HTTPConnection]) -> None:
+        should_abort = False
+        with self._lock:
+            self._conn = conn
+            should_abort = self._ev.is_set() and conn is not None
+        if should_abort:
+            self._abort_conn(conn)
+
+    def cancel(self) -> None:
+        self._ev.set()
+        with self._lock:
+            conn = self._conn
+        if conn is not None:
+            self._abort_conn(conn)
+
+    @staticmethod
+    def _abort_conn(conn: Optional[http.client.HTTPConnection]) -> None:
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def http_status_to_grpc(status: int) -> int:
@@ -197,15 +301,36 @@ def sanitize_header_value(name: str, val: str, max_len: int = 512) -> str:
     return v
 
 
-def extract_upstream_headers(metadata: Dict[str, str],
-                             body_request_id: str = "") -> Dict[str, str]:
+def _iter_metadata_pairs(metadata: Optional[MetadataInput]) -> Iterable[Tuple[str, Any]]:
+    if metadata is None:
+        return ()
+    if isinstance(metadata, dict):
+        return metadata.items()
+    return metadata
+
+
+def extract_upstream_headers(
+    metadata: Optional[MetadataInput],
+    body_request_id: str = "",
+) -> Dict[str, str]:
     """Validate and forward auth, tenant, and correlation metadata safely."""
     norm: Dict[str, str] = {}
-    for k, v in metadata.items():
+    for k, v in _iter_metadata_pairs(metadata):
         if v is None:
             continue
-        lk = k.lower().strip()
-        sv = sanitize_header_value(lk, str(v))
+        lk = str(k).lower().strip()
+        if lk.endswith("-bin"):
+            continue
+        if isinstance(v, bytes):
+            try:
+                v_str = v.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise GatewayError(
+                    GRPC_INVALID_ARGUMENT, f"non-UTF8 metadata value for '{lk}'"
+                ) from exc
+        else:
+            v_str = str(v)
+        sv = sanitize_header_value(lk, v_str)
         if lk in norm and norm[lk] != sv:
             raise GatewayError(GRPC_INVALID_ARGUMENT, f"conflicting duplicate metadata '{lk}'")
         norm[lk] = sv
@@ -266,9 +391,19 @@ class GatewayConfig:
     listen_host: str = "127.0.0.1"
     listen_port: int = 50051
     max_inflight: int = 64
+    max_workers: int = 32
     default_timeout_s: float = 30.0
     ca_file: Optional[str] = None
     insecure_skip_verify: bool = False
+    server_cert_file: Optional[str] = None
+    server_key_file: Optional[str] = None
+    client_ca_file: Optional[str] = None
+    require_client_cert: bool = False
+    max_message_bytes: int = MAX_GRPC_FRAME_BYTES
+
+    @property
+    def tls_enabled(self) -> bool:
+        return bool(self.server_cert_file or self.server_key_file)
 
     def validate(self) -> Tuple[str, str, int]:
         parsed = urllib.parse.urlparse(self.upstream_url)
@@ -279,10 +414,22 @@ class GatewayConfig:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         if self.max_inflight < 1 or self.max_inflight > 4096:
             raise ValueError("max_inflight must be in [1, 4096]")
+        if self.max_workers < 1 or self.max_workers > 512:
+            raise ValueError("max_workers must be in [1, 512]")
         if self.default_timeout_s <= 0.0 or self.default_timeout_s > 600.0:
             raise ValueError("default_timeout_s must be in (0, 600]")
         if self.ca_file and not os.path.isfile(self.ca_file):
             raise ValueError(f"CA bundle file does not exist: {self.ca_file}")
+        if bool(self.server_cert_file) != bool(self.server_key_file):
+            raise ValueError("both --server-cert and --server-key must be specified together")
+        if self.server_cert_file and not os.path.isfile(self.server_cert_file):
+            raise ValueError(f"server cert file does not exist: {self.server_cert_file}")
+        if self.server_key_file and not os.path.isfile(self.server_key_file):
+            raise ValueError(f"server key file does not exist: {self.server_key_file}")
+        if self.client_ca_file and not os.path.isfile(self.client_ca_file):
+            raise ValueError(f"client CA file does not exist: {self.client_ca_file}")
+        if self.require_client_cert and not (self.tls_enabled and self.client_ca_file):
+            raise ValueError("--require-client-cert requires --server-cert, --server-key, and --client-ca")
         return parsed.scheme, parsed.hostname, port
 
 
@@ -311,12 +458,17 @@ class TriPiGrpcGateway:
             )
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout_s)
 
-    def _effective_deadline(self, metadata: Dict[str, str],
-                            timeout_override_s: Optional[float] = None) -> float:
+    def _effective_deadline(
+        self,
+        metadata: Optional[MetadataInput],
+        timeout_override_s: Optional[float] = None,
+    ) -> float:
         meta_timeout = None
-        for k, v in metadata.items():
-            if k.lower() == "grpc-timeout":
-                meta_timeout = parse_grpc_timeout(v)
+        for k, v in _iter_metadata_pairs(metadata):
+            if str(k).lower().strip() == "grpc-timeout" and v is not None:
+                meta_timeout = parse_grpc_timeout(
+                    v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                )
                 break
         eff = self.cfg.default_timeout_s
         if meta_timeout is not None:
@@ -341,12 +493,12 @@ class TriPiGrpcGateway:
         method: str,
         path: str,
         body_obj: Optional[Dict[str, Any]],
-        metadata: Dict[str, str],
-        cancel_event: Optional[threading.Event] = None,
+        metadata: Optional[MetadataInput],
+        cancel_event: Optional[Union[threading.Event, RpcCancelToken]] = None,
         is_probe: bool = False,
         timeout_override_s: Optional[float] = None,
     ) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
-        if cancel_event and cancel_event.is_set():
+        if cancel_event is not None and cancel_event.is_set():
             raise GatewayError(GRPC_CANCELLED, "RPC cancelled before dispatch")
 
         req_id_hint = ""
@@ -373,26 +525,20 @@ class TriPiGrpcGateway:
         acquired = self._acquire_slot(is_probe)
         conn: Optional[http.client.HTTPConnection] = None
         watcher_stop = threading.Event()
+        use_token = isinstance(cancel_event, RpcCancelToken)
 
         def _cancel_watcher() -> None:
-            while not watcher_stop.wait(0.01):
-                if cancel_event and cancel_event.is_set():
-                    c = conn
-                    if c is not None and c.sock is not None:
-                        try:
-                            c.sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        try:
-                            c.close()
-                        except OSError:
-                            pass
+            while not watcher_stop.wait(0.005):
+                if cancel_event is not None and cancel_event.is_set():
+                    RpcCancelToken._abort_conn(conn)
                     return
 
         watcher: Optional[threading.Thread] = None
         try:
             conn = self._open_conn(rem)
-            if cancel_event is not None:
+            if use_token:
+                cancel_event.attach(conn)  # type: ignore[union-attr]
+            elif cancel_event is not None:
                 watcher = threading.Thread(target=_cancel_watcher, daemon=True)
                 watcher.start()
             conn.request(method, path, body=payload_bytes, headers=headers)
@@ -401,17 +547,23 @@ class TriPiGrpcGateway:
             resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
             status = resp.status
         except (socket.timeout, TimeoutError) as exc:
-            if cancel_event and cancel_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
                 raise GatewayError(GRPC_CANCELLED, "RPC cancelled by client") from exc
             raise GatewayError(GRPC_DEADLINE_EXCEEDED, "upstream request timed out") from exc
         except OSError as exc:
-            if cancel_event and cancel_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
                 raise GatewayError(GRPC_CANCELLED, "RPC cancelled by client") from exc
             raise GatewayError(GRPC_UNAVAILABLE, f"upstream transport error: {exc}") from exc
+        except http.client.HTTPException as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayError(GRPC_CANCELLED, "RPC cancelled by client") from exc
+            raise GatewayError(GRPC_UNAVAILABLE, f"upstream HTTP error: {exc}") from exc
         finally:
             watcher_stop.set()
             if watcher is not None:
                 watcher.join(timeout=0.5)
+            if use_token:
+                cancel_event.attach(None)  # type: ignore[union-attr]
             if conn is not None:
                 try:
                     conn.close()
@@ -420,7 +572,7 @@ class TriPiGrpcGateway:
             if acquired:
                 self._sem.release()
 
-        if cancel_event and cancel_event.is_set():
+        if cancel_event is not None and cancel_event.is_set():
             raise GatewayError(GRPC_CANCELLED, "RPC cancelled by client")
 
         try:
@@ -442,16 +594,42 @@ class TriPiGrpcGateway:
 
         return status, resp_hdrs, parsed if isinstance(parsed, dict) else {}
 
-    def health(self, metadata: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        _, _, data = self._request_json("GET", "/health", None, metadata or {}, is_probe=True)
+    def health(
+        self,
+        metadata: Optional[MetadataInput] = None,
+        cancel_event: Optional[Union[threading.Event, RpcCancelToken]] = None,
+        timeout_override_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        _, _, data = self._request_json(
+            "GET",
+            "/health",
+            None,
+            metadata or {},
+            cancel_event=cancel_event,
+            is_probe=True,
+            timeout_override_s=timeout_override_s,
+        )
         return {
             "status": str(data.get("status", "ok")),
             "version": str(data.get("version", "")),
             "state": str(data.get("state", "READY")),
         }
 
-    def ready(self, metadata: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
-        _, _, data = self._request_json("GET", "/ready", None, metadata or {}, is_probe=True)
+    def ready(
+        self,
+        metadata: Optional[MetadataInput] = None,
+        cancel_event: Optional[Union[threading.Event, RpcCancelToken]] = None,
+        timeout_override_s: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        _, _, data = self._request_json(
+            "GET",
+            "/ready",
+            None,
+            metadata or {},
+            cancel_event=cancel_event,
+            is_probe=True,
+            timeout_override_s=timeout_override_s,
+        )
         return {
             "ready": bool(data.get("ready", True)),
             "state": str(data.get("state", "READY")),
@@ -499,8 +677,9 @@ class TriPiGrpcGateway:
     def generate(
         self,
         req: Dict[str, Any],
-        metadata: Optional[Dict[str, str]] = None,
-        cancel_event: Optional[threading.Event] = None,
+        metadata: Optional[MetadataInput] = None,
+        cancel_event: Optional[Union[threading.Event, RpcCancelToken]] = None,
+        timeout_override_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         payload = self._build_chat_payload(req, stream=False)
         _, hdrs, data = self._request_json(
@@ -509,6 +688,7 @@ class TriPiGrpcGateway:
             payload,
             metadata or {},
             cancel_event=cancel_event,
+            timeout_override_s=timeout_override_s,
         )
         choices = data.get("choices") or [{}]
         c0 = choices[0] if choices else {}
@@ -527,11 +707,12 @@ class TriPiGrpcGateway:
     def generate_stream(
         self,
         req: Dict[str, Any],
-        metadata: Optional[Dict[str, str]] = None,
-        cancel_event: Optional[threading.Event] = None,
+        metadata: Optional[MetadataInput] = None,
+        cancel_event: Optional[Union[threading.Event, RpcCancelToken]] = None,
+        timeout_override_s: Optional[float] = None,
     ) -> Iterator[Dict[str, Any]]:
-        meta = metadata or {}
-        if cancel_event and cancel_event.is_set():
+        meta = metadata if metadata is not None else {}
+        if cancel_event is not None and cancel_event.is_set():
             raise GatewayError(GRPC_CANCELLED, "stream cancelled before start")
 
         payload = self._build_chat_payload(req, stream=True)
@@ -540,7 +721,7 @@ class TriPiGrpcGateway:
         headers["Accept"] = "text/event-stream"
         headers["Connection"] = "close"
 
-        deadline = self._effective_deadline(meta)
+        deadline = self._effective_deadline(meta, timeout_override_s=timeout_override_s)
         rem = deadline - time.monotonic()
         if rem <= 0.0:
             raise GatewayError(GRPC_DEADLINE_EXCEEDED, "deadline exceeded prior to stream start")
@@ -554,26 +735,20 @@ class TriPiGrpcGateway:
         acquired = self._acquire_slot(is_probe=False)
         conn: Optional[http.client.HTTPConnection] = None
         watcher_stop = threading.Event()
+        use_token = isinstance(cancel_event, RpcCancelToken)
 
         def _cancel_watcher() -> None:
-            while not watcher_stop.wait(0.01):
-                if cancel_event and cancel_event.is_set():
-                    c = conn
-                    if c is not None and c.sock is not None:
-                        try:
-                            c.sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        try:
-                            c.close()
-                        except OSError:
-                            pass
+            while not watcher_stop.wait(0.005):
+                if cancel_event is not None and cancel_event.is_set():
+                    RpcCancelToken._abort_conn(conn)
                     return
 
         watcher: Optional[threading.Thread] = None
         try:
             conn = self._open_conn(rem)
-            if cancel_event is not None:
+            if use_token:
+                cancel_event.attach(conn)  # type: ignore[union-attr]
+            elif cancel_event is not None:
                 watcher = threading.Thread(target=_cancel_watcher, daemon=True)
                 watcher.start()
             conn.request("POST", "/v1/chat/completions", body=body_bytes, headers=headers)
@@ -582,9 +757,21 @@ class TriPiGrpcGateway:
             if resp.status != 200:
                 raw = resp.read()
                 retry_s = parse_retry_after(resp_hdrs.get("retry-after"))
+                err_msg = ""
+                try:
+                    ep = json.loads(raw.decode("utf-8")) if raw else {}
+                    if isinstance(ep, dict):
+                        if isinstance(ep.get("error"), dict):
+                            err_msg = str(ep["error"].get("message", ""))
+                        elif isinstance(ep.get("error"), str):
+                            err_msg = ep["error"]
+                except Exception:
+                    err_msg = ""
+                if not err_msg:
+                    err_msg = raw.decode("utf-8", errors="replace") or f"HTTP {resp.status}"
                 raise GatewayError(
                     http_status_to_grpc(resp.status),
-                    raw.decode("utf-8", errors="replace") or f"HTTP {resp.status}",
+                    err_msg,
                     retry_after_s=retry_s,
                 )
 
@@ -592,7 +779,7 @@ class TriPiGrpcGateway:
             seq = 0
             current_event = ""
             while True:
-                if cancel_event and cancel_event.is_set():
+                if cancel_event is not None and cancel_event.is_set():
                     raise GatewayError(GRPC_CANCELLED, "stream cancelled by client")
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
@@ -600,7 +787,11 @@ class TriPiGrpcGateway:
                 if conn.sock is not None:
                     conn.sock.settimeout(rem)
                 raw_line = resp.readline()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise GatewayError(GRPC_CANCELLED, "stream cancelled by client")
                 if not raw_line:
+                    if time.monotonic() >= deadline:
+                        raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -654,17 +845,19 @@ class TriPiGrpcGateway:
         except GatewayError:
             raise
         except (socket.timeout, TimeoutError) as exc:
-            if cancel_event and cancel_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
                 raise GatewayError(GRPC_CANCELLED, "stream cancelled by client") from exc
             raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded") from exc
-        except OSError as exc:
-            if cancel_event and cancel_event.is_set():
+        except (OSError, http.client.HTTPException) as exc:
+            if cancel_event is not None and cancel_event.is_set():
                 raise GatewayError(GRPC_CANCELLED, "stream cancelled by client") from exc
             raise GatewayError(GRPC_UNAVAILABLE, f"upstream stream broken: {exc}") from exc
         finally:
             watcher_stop.set()
             if watcher is not None:
                 watcher.join(timeout=0.5)
+            if use_token:
+                cancel_event.attach(None)  # type: ignore[union-attr]
             if conn is not None:
                 try:
                     conn.close()
@@ -676,8 +869,9 @@ class TriPiGrpcGateway:
     def embed(
         self,
         req: Dict[str, Any],
-        metadata: Optional[Dict[str, str]] = None,
-        cancel_event: Optional[threading.Event] = None,
+        metadata: Optional[MetadataInput] = None,
+        cancel_event: Optional[Union[threading.Event, RpcCancelToken]] = None,
+        timeout_override_s: Optional[float] = None,
     ) -> Dict[str, Any]:
         inputs = req.get("inputs")
         if not isinstance(inputs, list) or not inputs:
@@ -699,6 +893,7 @@ class TriPiGrpcGateway:
             payload,
             metadata or {},
             cancel_event=cancel_event,
+            timeout_override_s=timeout_override_s,
         )
         vectors = []
         for item in data.get("data") or []:
@@ -716,8 +911,428 @@ class TriPiGrpcGateway:
         }
 
 
+# ============================================================================
+# Real grpcio HTTP/2 + Protobuf Servicer & Server Factory
+# ============================================================================
+
+def _dict_to_pb_usage(usage: Optional[Dict[str, Any]]) -> Any:
+    if not usage:
+        return None
+    cached = usage.get("cached_prompt_tokens")
+    if cached is None and isinstance(usage.get("prompt_tokens_details"), dict):
+        cached = usage["prompt_tokens_details"].get("cached_tokens", 0)
+    return _pb2.UsageStats(
+        prompt_tokens=max(0, int(usage.get("prompt_tokens") or 0)),
+        completion_tokens=max(0, int(usage.get("completion_tokens") or 0)),
+        total_tokens=max(0, int(usage.get("total_tokens") or 0)),
+        cached_prompt_tokens=max(0, int(cached or 0)),
+    )
+
+
+def _dict_to_pb_tool_calls(tool_calls: Optional[Sequence[Dict[str, Any]]]) -> List[Any]:
+    out: List[Any] = []
+    for tc in tool_calls or ():
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        name = str(tc.get("name") or fn.get("name") or "")
+        args = tc.get("arguments_json")
+        if args is None:
+            args = fn.get("arguments", "")
+        if not isinstance(args, str):
+            args = json.dumps(args, separators=(",", ":"))
+        out.append(
+            _pb2.ToolCall(
+                id=str(tc.get("id") or ""),
+                name=name,
+                arguments_json=args,
+            )
+        )
+    return out
+
+
+def _pb_generate_req_to_dict(request: Any) -> Dict[str, Any]:
+    msgs: List[Dict[str, Any]] = []
+    for m in request.messages:
+        entry: Dict[str, Any] = {"role": m.role, "content": m.content}
+        if m.name:
+            entry["name"] = m.name
+        if m.tool_call_id:
+            entry["tool_call_id"] = m.tool_call_id
+        msgs.append(entry)
+
+    out: Dict[str, Any] = {"messages": msgs}
+    if request.model:
+        out["model"] = request.model
+    if request.request_id:
+        out["request_id"] = request.request_id
+
+    if request.HasField("sampling"):
+        s = request.sampling
+        samp: Dict[str, Any] = {}
+        if s.max_tokens > 0:
+            samp["max_tokens"] = int(s.max_tokens)
+        if s.temperature > 0.0:
+            samp["temperature"] = float(s.temperature)
+        if s.top_p > 0.0:
+            samp["top_p"] = float(s.top_p)
+        if s.top_k > 0:
+            samp["top_k"] = int(s.top_k)
+        if s.min_p > 0.0:
+            samp["min_p"] = float(s.min_p)
+        if s.presence_penalty != 0.0:
+            samp["presence_penalty"] = float(s.presence_penalty)
+        if s.frequency_penalty != 0.0:
+            samp["frequency_penalty"] = float(s.frequency_penalty)
+        if s.has_seed:
+            samp["has_seed"] = True
+            samp["seed"] = int(s.seed)
+        if len(s.stop) > 0:
+            samp["stop"] = list(s.stop)
+        if samp:
+            out["sampling"] = samp
+
+    if request.HasField("scheduling"):
+        sc = request.scheduling
+        sched: Dict[str, Any] = {}
+        if sc.priority:
+            sched["priority"] = sc.priority
+        if sc.queue_timeout_ms > 0:
+            sched["queue_timeout_ms"] = int(sc.queue_timeout_ms)
+        if sc.conversation_id:
+            sched["conversation_id"] = sc.conversation_id
+        if sched:
+            out["scheduling"] = sched
+
+    return out
+
+
+if GRPC_AVAILABLE:
+    class TriPiInferenceServiceServicer(_pb2_grpc.TriPiInferenceServiceServicer):
+        """Real grpcio HTTP/2 + Protobuf servicer backed by TriPiGrpcGateway."""
+
+        def __init__(self, gw: TriPiGrpcGateway) -> None:
+            self.gw = gw
+
+        def _extract_call_controls(
+            self, context: Any
+        ) -> Tuple[List[Tuple[str, Any]], RpcCancelToken, Optional[float]]:
+            raw_meta = list(context.invocation_metadata() or ())
+            token = RpcCancelToken()
+            if not context.is_active():
+                token.cancel()
+            context.add_callback(token.cancel)
+
+            rem = context.time_remaining()
+            timeout_override: Optional[float] = None
+            if rem is not None:
+                try:
+                    rem_f = float(rem)
+                except (TypeError, ValueError):
+                    rem_f = self.gw.cfg.default_timeout_s
+                if rem_f <= 0.0:
+                    context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "RPC deadline exceeded")
+                # Cap only when client specified a finite deadline tighter than huge sentinel.
+                if rem_f < 1e7:
+                    timeout_override = rem_f
+            return raw_meta, token, timeout_override
+
+        def _abort_gateway_error(self, context: Any, ge: GatewayError) -> None:
+            if ge.retry_after_s > 0:
+                context.set_trailing_metadata((("retry-after", str(ge.retry_after_s)),))
+            context.abort(grpc_code_to_status(ge.code), ge.message)
+
+        def Health(self, request: Any, context: Any) -> Any:
+            meta, token, timeout_s = self._extract_call_controls(context)
+            try:
+                res = self.gw.health(metadata=meta, cancel_event=token, timeout_override_s=timeout_s)
+            except GatewayError as ge:
+                self._abort_gateway_error(context, ge)
+                raise  # unreachable: context.abort raises grpc.RpcError
+            return _pb2.HealthResponse(
+                status=res["status"],
+                version=res["version"],
+                state=res["state"],
+            )
+
+        def Ready(self, request: Any, context: Any) -> Any:
+            meta, token, timeout_s = self._extract_call_controls(context)
+            try:
+                res = self.gw.ready(metadata=meta, cancel_event=token, timeout_override_s=timeout_s)
+            except GatewayError as ge:
+                self._abort_gateway_error(context, ge)
+                raise
+            return _pb2.ReadyResponse(
+                ready=res["ready"],
+                state=res["state"],
+                loaded_models=max(0, int(res["loaded_models"])),
+                configured_models=max(0, int(res["configured_models"])),
+                detail=res["detail"],
+            )
+
+        def Generate(self, request: Any, context: Any) -> Any:
+            meta, token, timeout_s = self._extract_call_controls(context)
+            req_dict = _pb_generate_req_to_dict(request)
+            try:
+                res = self.gw.generate(
+                    req_dict, metadata=meta, cancel_event=token, timeout_override_s=timeout_s
+                )
+            except GatewayError as ge:
+                self._abort_gateway_error(context, ge)
+                raise
+            if res.get("request_id"):
+                context.send_initial_metadata((("x-request-id", res["request_id"]),))
+            kwargs: Dict[str, Any] = {
+                "id": res["id"],
+                "model": res["model"],
+                "request_id": res["request_id"],
+                "content": res["content"],
+                "reasoning_content": res["reasoning_content"],
+                "tool_calls": _dict_to_pb_tool_calls(res.get("tool_calls")),
+                "finish_reason": res["finish_reason"],
+            }
+            usage_pb = _dict_to_pb_usage(res.get("usage"))
+            if usage_pb is not None:
+                kwargs["usage"] = usage_pb
+            return _pb2.GenerateResponse(**kwargs)
+
+        def GenerateStream(self, request: Any, context: Any) -> Iterator[Any]:
+            meta, token, timeout_s = self._extract_call_controls(context)
+            req_dict = _pb_generate_req_to_dict(request)
+            sent_initial_meta = False
+            try:
+                for ch in self.gw.generate_stream(
+                    req_dict, metadata=meta, cancel_event=token, timeout_override_s=timeout_s
+                ):
+                    if not context.is_active():
+                        token.cancel()
+                        return
+                    if not sent_initial_meta and ch.get("request_id"):
+                        context.send_initial_metadata((("x-request-id", ch["request_id"]),))
+                        sent_initial_meta = True
+                    kwargs: Dict[str, Any] = {
+                        "id": ch["id"],
+                        "model": ch["model"],
+                        "request_id": ch["request_id"],
+                        "sequence": max(0, int(ch["sequence"])),
+                        "delta_content": ch["delta_content"],
+                        "delta_reasoning": ch["delta_reasoning"],
+                        "delta_tool_calls": _dict_to_pb_tool_calls(ch.get("delta_tool_calls")),
+                        "finish_reason": ch["finish_reason"],
+                        "is_final": bool(ch["is_final"]),
+                    }
+                    usage_pb = _dict_to_pb_usage(ch.get("usage"))
+                    if usage_pb is not None:
+                        kwargs["usage"] = usage_pb
+                    yield _pb2.GenerateStreamChunk(**kwargs)
+            except GatewayError as ge:
+                if not context.is_active() and ge.code == GRPC_CANCELLED:
+                    return
+                self._abort_gateway_error(context, ge)
+
+        def Embed(self, request: Any, context: Any) -> Any:
+            meta, token, timeout_s = self._extract_call_controls(context)
+            req_dict: Dict[str, Any] = {
+                "model": request.model,
+                "inputs": list(request.inputs),
+                "encoding_format": request.encoding_format or "float",
+                "dimensions": int(request.dimensions),
+                "request_id": request.request_id,
+            }
+            try:
+                res = self.gw.embed(
+                    req_dict, metadata=meta, cancel_event=token, timeout_override_s=timeout_s
+                )
+            except GatewayError as ge:
+                self._abort_gateway_error(context, ge)
+                raise
+            if res.get("request_id"):
+                context.send_initial_metadata((("x-request-id", res["request_id"]),))
+            vecs = []
+            for item in res.get("data") or ():
+                if "base64_values" in item:
+                    vecs.append(
+                        _pb2.EmbeddingVector(
+                            index=max(0, int(item.get("index", 0))),
+                            base64_values=str(item["base64_values"]),
+                        )
+                    )
+                else:
+                    vecs.append(
+                        _pb2.EmbeddingVector(
+                            index=max(0, int(item.get("index", 0))),
+                            values=[float(x) for x in (item.get("values") or ())],
+                        )
+                    )
+            kwargs: Dict[str, Any] = {
+                "model": res["model"],
+                "role": res["role"],
+                "request_id": res["request_id"],
+                "data": vecs,
+            }
+            usage_pb = _dict_to_pb_usage(res.get("usage"))
+            if usage_pb is not None:
+                kwargs["usage"] = usage_pb
+            return _pb2.EmbedResponse(**kwargs)
+
+
+def create_grpc_server(gw: TriPiGrpcGateway) -> Tuple[Any, int]:
+    """
+    Create and bind a real grpc.server(ThreadPoolExecutor) for TriPiInferenceService.
+    Supports plaintext insecure ports as well as TLS and mTLS server credentials.
+    Returns (server, bound_port).
+    """
+    if not GRPC_AVAILABLE:
+        raise RuntimeError(
+            "grpcio / generated protobuf stubs unavailable "
+            f"({_GRPC_IMPORT_ERROR}); install via tools/grpc_gateway/pyproject.toml"
+        )
+    cfg = gw.cfg
+    options = [
+        ("grpc.max_send_message_length", cfg.max_message_bytes),
+        ("grpc.max_receive_message_length", cfg.max_message_bytes),
+        ("grpc.so_reuseport", 0),
+    ]
+    pool = futures.ThreadPoolExecutor(
+        max_workers=cfg.max_workers, thread_name_prefix="tripi-grpc"
+    )
+    server = grpc.server(pool, options=options)
+    _pb2_grpc.add_TriPiInferenceServiceServicer_to_server(
+        TriPiInferenceServiceServicer(gw), server
+    )
+
+    bind_host = cfg.listen_host
+    if ":" in bind_host and not bind_host.startswith("["):
+        bind_host = f"[{bind_host}]"
+    bind_addr = f"{bind_host}:{cfg.listen_port}"
+
+    if cfg.tls_enabled:
+        assert cfg.server_cert_file and cfg.server_key_file
+        with open(cfg.server_cert_file, "rb") as cf:
+            cert_bytes = cf.read()
+        with open(cfg.server_key_file, "rb") as kf:
+            key_bytes = kf.read()
+        ca_bytes: Optional[bytes] = None
+        if cfg.client_ca_file:
+            with open(cfg.client_ca_file, "rb") as af:
+                ca_bytes = af.read()
+        creds = grpc.ssl_server_credentials(
+            [(key_bytes, cert_bytes)],
+            root_certificates=ca_bytes,
+            require_client_auth=cfg.require_client_cert,
+        )
+        bound_port = server.add_secure_port(bind_addr, creds)
+    else:
+        bound_port = server.add_insecure_port(bind_addr)
+
+    if bound_port <= 0:
+        raise RuntimeError(f"failed to bind gRPC server on {bind_addr}")
+    return server, bound_port
+
+
+# ============================================================================
+# Protobuf Stub Sync Verification (--check-proto-sync)
+# ============================================================================
+
+def _normalize_generated_stub(text: str) -> str:
+    """
+    Strip purely version-stamp comment/guard lines so minor grpcio-tools/protobuf
+    version bumps do not cause false positives while ANY schema, descriptor,
+    message, field, or RPC drift is strictly caught.
+    """
+    out: List[str] = []
+    in_validate_call = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("# Protobuf Python Version:"):
+            continue
+        if s.startswith("GRPC_GENERATED_VERSION ="):
+            out.append("GRPC_GENERATED_VERSION = <normalized>")
+            continue
+        if "_runtime_version.ValidateProtobufRuntimeVersion(" in s:
+            in_validate_call = True
+            out.append("_runtime_version.ValidateProtobufRuntimeVersion(<normalized>)")
+            if ")" in s.split("(", 1)[1]:
+                in_validate_call = False
+            continue
+        if in_validate_call:
+            if ")" in s:
+                in_validate_call = False
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def check_proto_sync(gateway_dir: Optional[str] = None) -> int:
+    """
+    Re-generate tripi_inference_pb2.py and tripi_inference_pb2_grpc.py into a
+    temporary directory using grpc_tools.protoc and verify they match the
+    committed stubs in tools/grpc_gateway/.
+    """
+    gdir = gateway_dir or _GATEWAY_DIR
+    proto_path = os.path.join(gdir, PROTO_FILENAME)
+    pb2_path = os.path.join(gdir, PB2_FILENAME)
+    grpc_path = os.path.join(gdir, PB2_GRPC_FILENAME)
+
+    for path in (proto_path, pb2_path, grpc_path):
+        if not os.path.isfile(path):
+            print(f"error: missing required file: {path}", file=sys.stderr)
+            return 1
+
+    try:
+        from grpc_tools import protoc  # type: ignore[import-not-found]
+    except ImportError as exc:
+        print(
+            f"error: grpcio-tools is required for --check-proto-sync ({exc}). "
+            "Install via tools/grpc_gateway/pyproject.toml.",
+            file=sys.stderr,
+        )
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="tripi_proto_sync_") as tmpdir:
+        rc = protoc.main(
+            [
+                "grpc_tools.protoc",
+                f"-I{gdir}",
+                f"--python_out={tmpdir}",
+                f"--grpc_python_out={tmpdir}",
+                proto_path,
+            ]
+        )
+        if rc != 0:
+            print(f"error: grpc_tools.protoc exited with code {rc}", file=sys.stderr)
+            return 1
+
+        exact_all = True
+        for fname in (PB2_FILENAME, PB2_GRPC_FILENAME):
+            committed_path = os.path.join(gdir, fname)
+            fresh_path = os.path.join(tmpdir, fname)
+            with open(committed_path, "r", encoding="utf-8") as f1:
+                committed_txt = f1.read()
+            with open(fresh_path, "r", encoding="utf-8") as f2:
+                fresh_txt = f2.read()
+            if committed_txt == fresh_txt:
+                continue
+            exact_all = False
+            if _normalize_generated_stub(committed_txt) != _normalize_generated_stub(fresh_txt):
+                print(
+                    f"error: {fname} is out of sync with {PROTO_FILENAME}! "
+                    "Regenerate with grpc_tools.protoc.",
+                    file=sys.stderr,
+                )
+                return 1
+
+    mode = "exact" if exact_all else "normalized-descriptor"
+    print(f"grpc_gateway --check-proto-sync: PASS ({mode} match with {PROTO_FILENAME})")
+    return 0
+
+
+# ============================================================================
+# Optional Legacy HTTP/1.1 JSON Bridge Handler (Backwards-Compat / Self-Test)
+# ============================================================================
+
 def make_bridge_http_handler(gw: TriPiGrpcGateway):
-    """Create a stdlib HTTP/1.1 gRPC-JSON bridge handler for --serve mode."""
+    """Create a stdlib HTTP/1.1 gRPC-JSON bridge handler (opt-in --http-bridge / self-test)."""
 
     class BridgeHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -779,7 +1394,7 @@ def make_bridge_http_handler(gw: TriPiGrpcGateway):
                 self._send_grpc_json(400, GRPC_INVALID_ARGUMENT, {"error": "invalid JSON payload"})
                 return
 
-            meta = {k.lower(): v for k, v in self.headers.items()}
+            meta = list(self.headers.items())
             try:
                 if method_name == "Health":
                     self._send_grpc_json(200, GRPC_OK, gw.health(meta))
@@ -820,9 +1435,11 @@ def make_bridge_http_handler(gw: TriPiGrpcGateway):
 
 
 def run_self_test() -> int:
-    """Comprehensive stdlib-only loopback self-test verifying all H6 gateway invariants."""
-    proto_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), PROTO_FILENAME)
+    """Loopback self-test verifying gateway invariants (runs on stdlib-only and with grpcio)."""
+    proto_path = os.path.join(_GATEWAY_DIR, PROTO_FILENAME)
     assert os.path.isfile(proto_path), f"missing schema file: {proto_path}"
+    for stub in (PB2_FILENAME, PB2_GRPC_FILENAME):
+        assert os.path.isfile(os.path.join(_GATEWAY_DIR, stub)), f"missing generated stub: {stub}"
     with open(proto_path, "r", encoding="utf-8") as pf:
         proto_text = pf.read()
     for rpc in ("Generate(", "GenerateStream(", "Embed(", "Health(", "Ready("):
@@ -860,6 +1477,12 @@ def run_self_test() -> int:
         raise AssertionError("conflicting credentials accepted")
     except GatewayError as ge:
         assert ge.code == GRPC_UNAUTHENTICATED
+
+    try:
+        extract_upstream_headers([("x-tenant-id", "t1"), ("x-tenant-id", "t2")])
+        raise AssertionError("conflicting duplicate metadata accepted")
+    except GatewayError as ge:
+        assert ge.code == GRPC_INVALID_ARGUMENT
 
     # 3. Spin up an in-process mock tripi-server HTTP/1.1 loopback backend
     state = {
@@ -1041,6 +1664,8 @@ def run_self_test() -> int:
         gw = TriPiGrpcGateway(
             GatewayConfig(
                 upstream_url=f"http://127.0.0.1:{port}",
+                listen_host="127.0.0.1",
+                listen_port=0,
                 max_inflight=1,
                 default_timeout_s=5.0,
             )
@@ -1119,7 +1744,7 @@ def run_self_test() -> int:
             assert ge.code == GRPC_DEADLINE_EXCEEDED
 
         # 3f. Client cancellation aborts upstream SSE cleanly
-        cancel_ev = threading.Event()
+        cancel_ev = RpcCancelToken()
         got_chunks: List[str] = []
         cancelled_code = GRPC_OK
         try:
@@ -1129,7 +1754,7 @@ def run_self_test() -> int:
                 cancel_event=cancel_ev,
             ):
                 got_chunks.append(ch["delta_content"])
-                cancel_ev.set()
+                cancel_ev.cancel()
         except GatewayError as ge:
             cancelled_code = ge.code
         assert got_chunks == ["part1"]
@@ -1162,7 +1787,7 @@ def run_self_test() -> int:
         ht.join(timeout=2.0)
         assert holder_res["resp"]["content"] == "done"
 
-        # 3h. Post-header SSE error events (timeout_error -> DEADLINE_EXCEEDED, server_error -> INTERNAL)
+        # 3h. Post-header SSE error events
         try:
             list(
                 gw.generate_stream(
@@ -1206,7 +1831,45 @@ def run_self_test() -> int:
         except GatewayError as ge:
             assert ge.code == GRPC_RESOURCE_EXHAUSTED and ge.retry_after_s == 0
 
-        # 3j. BridgeHandler malformed Content-Length -> HTTP 400 + INVALID_ARGUMENT (no ValueError crash)
+        # 3j. Optional real grpcio HTTP/2 loopback smoke check when grpcio is installed
+        grpc_mode = "stdlib-only"
+        if GRPC_AVAILABLE:
+            g_server, g_port = create_grpc_server(gw)
+            g_server.start()
+            try:
+                with grpc.insecure_channel(f"127.0.0.1:{g_port}") as ch:
+                    stub = _pb2_grpc.TriPiInferenceServiceStub(ch)
+                    hr = stub.Health(_pb2.HealthRequest(), timeout=3.0)
+                    assert hr.status == "ok" and hr.state == "READY"
+                    gr = stub.Generate(
+                        _pb2.GenerateRequest(
+                            model="qwen4",
+                            messages=[_pb2.ChatMessage(role="user", content="http2-ping")],
+                        ),
+                        metadata=(
+                            ("authorization", "Bearer test-secret"),
+                            ("x-request-id", "req-h2-self"),
+                        ),
+                        timeout=3.0,
+                    )
+                    assert gr.content == "echo:http2-ping" and gr.request_id == "req-h2-self"
+                    s_chunks = list(
+                        stub.GenerateStream(
+                            _pb2.GenerateRequest(
+                                model="qwen4",
+                                messages=[_pb2.ChatMessage(role="user", content="h2-stream")],
+                            ),
+                            metadata=(("authorization", "Bearer test-secret"),),
+                            timeout=3.0,
+                        )
+                    )
+                    assert "".join(c.delta_content for c in s_chunks) == "Hello TriPi"
+                    assert s_chunks[-1].is_final is True
+                grpc_mode = f"grpcio-{grpc.__version__}"
+            finally:
+                g_server.stop(grace=1.0).wait()
+
+        # 3k. BridgeHandler malformed Content-Length -> HTTP 400 + INVALID_ARGUMENT
         bsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_bridge_http_handler(gw))
         bport = bsrv.server_address[1]
         bt = threading.Thread(target=bsrv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -1231,7 +1894,10 @@ def run_self_test() -> int:
             bsrv.shutdown()
             bsrv.server_close()
 
-        print("grpc_gateway --self-test: ALL PASS (schema, codec, auth, stream, sse-errors, embed, deadline, cancel, backpressure, retry-after, bridge)")
+        print(
+            f"grpc_gateway --self-test: ALL PASS "
+            f"(mode={grpc_mode}, schema, codec, auth, stream, sse-errors, embed, deadline, cancel, backpressure, retry-after, bridge)"
+        )
         return 0
     finally:
         srv.shutdown()
@@ -1239,16 +1905,29 @@ def run_self_test() -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="TriPi optional gRPC gateway adapter (H6)")
+    ap = argparse.ArgumentParser(
+        description="TriPi Python grpcio HTTP/2 + Protobuf gateway adapter (Phase 5A / H6)"
+    )
     ap.add_argument("--upstream", default="http://127.0.0.1:8080", help="Upstream tripi-server URL")
     ap.add_argument("--listen-host", default="127.0.0.1", help="Gateway listen address")
     ap.add_argument("--listen-port", type=int, default=50051, help="Gateway listen port")
     ap.add_argument("--max-inflight", type=int, default=64, help="Max concurrent inference RPCs")
+    ap.add_argument("--max-workers", type=int, default=32, help="gRPC ThreadPoolExecutor worker count")
     ap.add_argument("--default-timeout-s", type=float, default=30.0, help="Default RPC timeout (s)")
     ap.add_argument("--ca-file", default=None, help="CA bundle for HTTPS upstream verification")
+    ap.add_argument("--insecure-skip-verify", action="store_true", help="Skip HTTPS upstream cert verification")
+    ap.add_argument("--server-cert", default=None, help="PEM certificate for gRPC TLS/mTLS listener")
+    ap.add_argument("--server-key", default=None, help="PEM private key for gRPC TLS/mTLS listener")
+    ap.add_argument("--client-ca", default=None, help="PEM client CA bundle for gRPC mTLS")
+    ap.add_argument("--require-client-cert", action="store_true", help="Require verified client cert (mTLS)")
+    ap.add_argument("--http-bridge", action="store_true", help="Serve legacy HTTP/1.1 JSON bridge instead of HTTP/2 gRPC")
+    ap.add_argument("--check-proto-sync", action="store_true", help="Verify generated pb2 stubs match tripi_inference.proto")
     ap.add_argument("--dry-run", action="store_true", help="Validate config/schema and exit")
     ap.add_argument("--self-test", action="store_true", help="Run loopback self-test suite and exit")
     args = ap.parse_args(argv)
+
+    if args.check_proto_sync:
+        return check_proto_sync()
 
     if args.self_test:
         return run_self_test()
@@ -1258,11 +1937,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         listen_host=args.listen_host,
         listen_port=args.listen_port,
         max_inflight=args.max_inflight,
+        max_workers=args.max_workers,
         default_timeout_s=args.default_timeout_s,
         ca_file=args.ca_file,
+        insecure_skip_verify=args.insecure_skip_verify,
+        server_cert_file=args.server_cert,
+        server_key_file=args.server_key,
+        client_ca_file=args.client_ca,
+        require_client_cert=args.require_client_cert,
     )
     scheme, host, port = cfg.validate()
-    proto_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), PROTO_FILENAME)
+    proto_path = os.path.join(_GATEWAY_DIR, PROTO_FILENAME)
     if not os.path.isfile(proto_path):
         print(f"error: schema missing at {proto_path}", file=sys.stderr)
         return 1
@@ -1272,11 +1957,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             json.dumps(
                 {
                     "mode": "dry-run",
+                    "transport": "http-bridge" if args.http_bridge else "grpc-http2",
+                    "grpcio_available": GRPC_AVAILABLE,
                     "service": SERVICE_FULL_NAME,
                     "schema": proto_path,
                     "upstream": f"{scheme}://{host}:{port}",
                     "listen": f"{cfg.listen_host}:{cfg.listen_port}",
+                    "tls": cfg.tls_enabled,
+                    "mtls": cfg.require_client_cert,
                     "max_inflight": cfg.max_inflight,
+                    "max_workers": cfg.max_workers,
                     "default_timeout_s": cfg.default_timeout_s,
                 },
                 indent=2,
@@ -1285,19 +1975,53 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     gw = TriPiGrpcGateway(cfg)
-    handler = make_bridge_http_handler(gw)
-    srv = http.server.ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), handler)
+
+    if args.http_bridge:
+        handler = make_bridge_http_handler(gw)
+        srv = http.server.ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), handler)
+        print(
+            f"tripi grpc_gateway (http-bridge) listening on {cfg.listen_host}:{cfg.listen_port} -> {cfg.upstream_url}",
+            flush=True,
+        )
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        return 0
+
+    if not GRPC_AVAILABLE:
+        print(
+            f"error: real HTTP/2 gRPC server requires grpcio + protobuf ({_GRPC_IMPORT_ERROR}).\n"
+            "Install prebuilt wheels via tools/grpc_gateway/pyproject.toml:\n"
+            "  uv venv --python 3.12 /tmp/tripi_grpc_venv && "
+            "uv pip install --python /tmp/tripi_grpc_venv/bin/python --only-binary=:all: ./tools/grpc_gateway",
+            file=sys.stderr,
+        )
+        return 2
+
+    g_server, bound_port = create_grpc_server(gw)
+    stop_event = threading.Event()
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    g_server.start()
+    proto_label = "gRPC/HTTP2+mTLS" if cfg.require_client_cert else ("gRPC/HTTP2+TLS" if cfg.tls_enabled else "gRPC/HTTP2")
     print(
-        f"tripi grpc_gateway listening on {cfg.listen_host}:{cfg.listen_port} -> {cfg.upstream_url}",
+        f"tripi grpc_gateway ({proto_label}) listening on {cfg.listen_host}:{bound_port} -> {cfg.upstream_url}",
         flush=True,
     )
     try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        while not stop_event.wait(0.2):
+            pass
     finally:
-        srv.shutdown()
-        srv.server_close()
+        g_server.stop(grace=5.0).wait()
     return 0
 
 

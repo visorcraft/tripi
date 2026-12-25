@@ -27,6 +27,7 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
 import bisect
 import hashlib
 import hmac
@@ -42,6 +43,7 @@ import signal
 import socket
 import socketserver
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -63,6 +65,7 @@ SENSITIVE_HEADER_NAMES: Set[str] = {
     "cookie",
     "set-cookie",
     "x-tripi-peer-secret",
+    "x-tripi-ckpt-secret",
 }
 
 HOP_BY_HOP_HEADERS: Set[str] = {
@@ -692,6 +695,428 @@ class RouterConfig:
     request_timeout_s: float = 60.0
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     initial_probe: bool = True
+    # Phase 5B (X5): Opt-in live cross-replica HTTP checkpoint migration
+    enable_ckpt_transfer: bool = False
+    ckpt_peer_secret: Optional[str] = None
+    ckpt_peer_id: str = "tripi-router"
+    ckpt_link_bandwidth_mbps: float = 280.0
+    ckpt_rtt_handshake_ms: float = 0.9
+    ckpt_serdes_ms: float = 15.0
+    ckpt_target_prefill_tps: float = 45.97
+    ckpt_bytes_per_token: float = 52224.0
+    ckpt_fixed_state_bytes: int = 0
+    ckpt_transfer_win_margin: float = DEFAULT_TRANSFER_MARGIN
+    ckpt_transfer_timeout_s: float = 10.0
+    ckpt_encoding: str = "json"  # "json" | "binary"
+    ckpt_state_complete: bool = True
+    ckpt_kv_layout_compatible: bool = True
+
+    def __post_init__(self) -> None:
+        if self.ckpt_encoding not in ("json", "binary"):
+            raise ValueError(f"ckpt_encoding must be 'json' or 'binary', got {self.ckpt_encoding!r}")
+        if self.enable_ckpt_transfer:
+            if not self.ckpt_peer_secret or len(self.ckpt_peer_secret.encode("utf-8")) < 16:
+                raise ValueError("enable_ckpt_transfer requires ckpt_peer_secret >= 16 bytes")
+            if not SAFE_ID_RE.match(self.ckpt_peer_id):
+                raise ValueError(f"invalid ckpt_peer_id: {self.ckpt_peer_id!r}")
+            if self.ckpt_transfer_timeout_s <= 0.0:
+                raise ValueError("ckpt_transfer_timeout_s must be > 0")
+
+
+# ============================================================================
+# Live Cross-Replica Checkpoint Transfer (Phase 5B / X5)
+# ============================================================================
+
+CKPT_EXPORT_PATH = "/v1/internal/checkpoints/export"
+CKPT_IMPORT_PATH = "/v1/internal/checkpoints/import"
+CKPT_MAGIC = b"TCXT0001"
+
+
+def sign_ckpt_export_request(
+    peer_secret: bytes,
+    requester_peer_id: str,
+    model: str,
+    tenant_id: str,
+    prefix_digest: str,
+    handle: str,
+    timestamp_ms: int,
+) -> str:
+    """
+    Compute canonical HMAC-SHA256 matching tripi_ckpt_transfer_sign_export_req()
+    in csrc/tripi_ckpt_transfer.c bit-for-bit.
+    """
+    msg = (
+        f"tripi.ckpt.export_req.v1|{requester_peer_id}|{model}|"
+        f"{tenant_id}|{prefix_digest}|{handle}|{timestamp_ms}"
+    ).encode("utf-8")
+    return hmac.new(peer_secret, msg, hashlib.sha256).hexdigest()
+
+
+def sign_ckpt_transfer_header_hmac(
+    peer_secret: bytes,
+    source_peer_id: str,
+    dest_peer_id: str,
+    manifest_hmac: str,
+    payload_sha256: str,
+    timestamp_ms: int,
+) -> str:
+    """Compute canonical router->destination transfer HMAC header tag."""
+    msg = (
+        f"tripi.ckpt.xfer_hdr.v1|{source_peer_id}|{dest_peer_id}|"
+        f"{manifest_hmac}|{payload_sha256}|{timestamp_ms}"
+    ).encode("utf-8")
+    return hmac.new(peer_secret, msg, hashlib.sha256).hexdigest()
+
+
+@dataclass
+class CheckpointMigrationOutcome:
+    status: str  # "transferred" | "skipped_economics" | "fallback_recompute" | "not_needed"
+    source_replica_id: str = ""
+    dest_replica_id: str = ""
+    state_format: str = ""
+    payload_bytes: int = 0
+    generation: int = 0
+    elapsed_ms: float = 0.0
+    decision: str = ""
+    reason: str = ""
+
+
+class CheckpointMigrator:
+    """
+    Executes live cross-replica HTTP checkpoint migration:
+      1. Evaluates evaluate_transfer_economics() for the candidate prefix.
+      2. If decision == "TRANSFER":
+         a) POST /v1/internal/checkpoints/export on source_replica (with HMAC headers + body HMAC)
+         b) Verifies TCXT0001 manifest + payload SHA-256 integrity
+         c) POST /v1/internal/checkpoints/import on dest_replica (with HMAC headers + payload)
+      3. On any export/import/validation/timeout error, fails safe to fallback_recompute
+         so the user's inference request completes transparently on dest_replica.
+    """
+
+    def __init__(self, cfg: RouterConfig, logger: logging.Logger) -> None:
+        self._cfg = cfg
+        self._log = logger
+        self._secret_bytes: bytes = (
+            cfg.ckpt_peer_secret.encode("utf-8") if cfg.ckpt_peer_secret else b""
+        )
+
+    def _profile_for_model(self, model: Optional[str]) -> Tuple[float, int, float, bool, bool]:
+        bpt = self._cfg.ckpt_bytes_per_token
+        fixed_bytes = self._cfg.ckpt_fixed_state_bytes
+        prefill_tps = self._cfg.ckpt_target_prefill_tps
+        state_complete = self._cfg.ckpt_state_complete
+        kv_compat = self._cfg.ckpt_kv_layout_compatible
+        if model:
+            for prof in DOCUMENTED_CIX_P1_PROFILES:
+                if prof["profile_id"] == model:
+                    return (
+                        float(prof["bytes_per_token"]),
+                        int(prof["fixed_state_bytes"]),
+                        float(prof["prefill_tps"]),
+                        bool(prof["state_complete"]),
+                        bool(prof["kv_layout_compatible"]),
+                    )
+        return bpt, fixed_bytes, prefill_tps, state_complete, kv_compat
+
+    def evaluate_for_request(
+        self,
+        model: Optional[str],
+        prefix_tokens: int,
+        kv_bytes: int = 0,
+        replica_has_warm_prefix: bool = False,
+    ) -> EconomicsResult:
+        bpt, fixed_bytes, prefill_tps, state_complete, kv_compat = self._profile_for_model(model)
+        return evaluate_transfer_economics(
+            EconomicsInput(
+                prefix_tokens=max(1, int(prefix_tokens)),
+                kv_bytes=max(0, int(kv_bytes)),
+                bytes_per_token=bpt,
+                fixed_state_bytes=fixed_bytes,
+                link_bandwidth_mbps=self._cfg.ckpt_link_bandwidth_mbps,
+                rtt_handshake_ms=self._cfg.ckpt_rtt_handshake_ms,
+                serdes_ms=self._cfg.ckpt_serdes_ms,
+                target_prefill_tps=prefill_tps,
+                transfer_win_margin=self._cfg.ckpt_transfer_win_margin,
+                state_complete=state_complete,
+                kv_layout_compatible=kv_compat,
+                replica_has_warm_prefix=replica_has_warm_prefix,
+            )
+        )
+
+    def _http_post_raw(
+        self,
+        replica: ReplicaConfig,
+        path: str,
+        body: bytes,
+        headers: Dict[str, str],
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        conn: Optional[http.client.HTTPConnection] = None
+        try:
+            timeout_s = self._cfg.ckpt_transfer_timeout_s
+            if replica.scheme == "https":
+                conn = http.client.HTTPSConnection(replica.host, replica.port, timeout=timeout_s)
+            else:
+                conn = http.client.HTTPConnection(replica.host, replica.port, timeout=timeout_s)
+            full_path = replica.base_path + path
+            req_hdrs = dict(headers)
+            req_hdrs["Content-Length"] = str(len(body))
+            req_hdrs["Connection"] = "close"
+            conn.request("POST", full_path, body=body, headers=req_hdrs)
+            resp = conn.getresponse()
+            raw = resp.read(self._cfg.max_body_bytes + 65536)
+            resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp_hdrs, raw
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _parse_and_validate_export(
+        raw_body: bytes,
+    ) -> Tuple[Dict[str, Any], bytes, bool]:
+        """
+        Validate exported TCXT0001 response (either JSON envelope or binary frame).
+        Returns (manifest_dict, raw_payload_bytes, is_binary_frame).
+        """
+        if len(raw_body) >= 20 and raw_body[:8] == CKPT_MAGIC:
+            mlen = struct.unpack("<I", raw_body[8:12])[0]
+            plen = struct.unpack("<Q", raw_body[12:20])[0]
+            if mlen == 0 or plen == 0 or 20 + mlen + plen != len(raw_body):
+                raise ValueError("malformed binary TCXT0001 frame lengths")
+            manifest = json.loads(raw_body[20 : 20 + mlen].decode("utf-8"))
+            payload = raw_body[20 + mlen :]
+            is_bin = True
+        else:
+            obj = json.loads(raw_body.decode("utf-8"))
+            if not isinstance(obj, dict) or not isinstance(obj.get("manifest"), dict):
+                raise ValueError("export JSON missing manifest object")
+            manifest = obj["manifest"]
+            b64 = obj.get("payload_b64")
+            if not isinstance(b64, str) or not b64:
+                raise ValueError("export JSON missing payload_b64")
+            payload = base64.b64decode(b64.encode("ascii"), validate=True)
+            is_bin = False
+
+        if manifest.get("magic") != "TCXT0001" or manifest.get("format_version") != 1:
+            raise ValueError("unsupported checkpoint manifest magic/version")
+        if manifest.get("state_complete") is not True:
+            raise ValueError("exported checkpoint state_complete is not true")
+        exp_sha = str(manifest.get("payload_sha256") or "")
+        if not HEX64_RE.match(exp_sha):
+            raise ValueError("malformed manifest payload_sha256")
+        if not hmac.compare_digest(sha256_hex(payload), exp_sha):
+            raise ValueError("exported payload SHA-256 mismatch")
+        if not HEX64_RE.match(str(manifest.get("hmac_sha256") or "")):
+            raise ValueError("missing or malformed manifest hmac_sha256")
+        return manifest, payload, is_bin
+
+    def migrate_checkpoint(
+        self,
+        source: ReplicaConfig,
+        dest: ReplicaConfig,
+        model: Optional[str],
+        tenant: str,
+        prefix_digest: str,
+        prefix_tokens: int,
+        req_id: str,
+        auth_headers: Optional[Dict[str, str]] = None,
+        kv_bytes: int = 0,
+        handle: str = "",
+    ) -> CheckpointMigrationOutcome:
+        if not self._cfg.enable_ckpt_transfer or not self._secret_bytes:
+            return CheckpointMigrationOutcome(status="not_needed", reason="disabled")
+        if source.replica_id == dest.replica_id:
+            return CheckpointMigrationOutcome(status="not_needed", reason="same_replica")
+
+        econ = self.evaluate_for_request(
+            model=model,
+            prefix_tokens=prefix_tokens,
+            kv_bytes=kv_bytes,
+            replica_has_warm_prefix=False,
+        )
+        if econ.decision != "TRANSFER":
+            return CheckpointMigrationOutcome(
+                status="skipped_economics",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                decision=econ.decision,
+                reason=econ.reason,
+            )
+
+        t0 = time.monotonic()
+        ts_ms = int(time.time() * 1000)
+        model_s = model or ""
+        export_hmac = sign_ckpt_export_request(
+            self._secret_bytes,
+            self._cfg.ckpt_peer_id,
+            model_s,
+            tenant,
+            prefix_digest,
+            handle,
+            ts_ms,
+        )
+        export_req_obj: Dict[str, Any] = {
+            "model": model_s,
+            "tenant_id": tenant,
+            "prefix_digest": prefix_digest,
+            "requester_peer_id": self._cfg.ckpt_peer_id,
+            "encoding": self._cfg.ckpt_encoding,
+            "timestamp_ms": ts_ms,
+            "request_hmac": export_hmac,
+        }
+        if handle:
+            export_req_obj["handle"] = handle
+        export_req_bytes = json.dumps(export_req_obj, separators=(",", ":")).encode("utf-8")
+
+        base_hdrs: Dict[str, str] = {
+            "X-Request-ID": req_id,
+            "X-Tenant-ID": tenant,
+            "X-TriPi-Ckpt-Peer": self._cfg.ckpt_peer_id,
+            "X-TriPi-Ckpt-Timestamp": str(ts_ms),
+        }
+        if auth_headers:
+            for k, v in auth_headers.items():
+                if k.lower() in ("authorization", "x-api-key"):
+                    base_hdrs[k] = v
+
+        export_hdrs = dict(base_hdrs)
+        export_hdrs["Content-Type"] = "application/json"
+        export_hdrs["X-TriPi-Ckpt-HMAC"] = export_hmac
+
+        # Step 1: POST /v1/internal/checkpoints/export on source replica
+        try:
+            exp_status, _exp_rh, exp_raw = self._http_post_raw(
+                source, CKPT_EXPORT_PATH, export_req_bytes, export_hdrs
+            )
+        except Exception as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=export src=%s dst=%s err=%s",
+                req_id, source.replica_id, dest.replica_id, type(exc).__name__,
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason=f"export_transport_{type(exc).__name__}",
+            )
+
+        if exp_status != 200:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=export src=%s dst=%s http_status=%d",
+                req_id, source.replica_id, dest.replica_id, exp_status,
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason=f"export_http_{exp_status}",
+            )
+
+        # Step 2: Validate TCXT0001 manifest + payload digest before touching destination
+        try:
+            manifest, payload_bytes, is_bin = self._parse_and_validate_export(exp_raw)
+        except Exception as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=validate src=%s dst=%s err=%s",
+                req_id, source.replica_id, dest.replica_id, str(exc)[:120],
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason="export_invalid_payload",
+            )
+
+        state_fmt = str(manifest.get("state_format") or "raw_kv_v1")
+        generation = int(manifest.get("generation") or 0)
+        manifest_hmac = str(manifest["hmac_sha256"])
+        payload_sha = str(manifest["payload_sha256"])
+        xfer_hdr_hmac = sign_ckpt_transfer_header_hmac(
+            self._secret_bytes,
+            source.replica_id,
+            dest.replica_id,
+            manifest_hmac,
+            payload_sha,
+            ts_ms,
+        )
+
+        # Step 3: POST /v1/internal/checkpoints/import on destination replica
+        import_hdrs = dict(base_hdrs)
+        import_hdrs["Content-Type"] = "application/octet-stream" if is_bin else "application/json"
+        import_hdrs["X-TriPi-Ckpt-Magic"] = "TCXT0001"
+        import_hdrs["X-TriPi-Ckpt-Source-Peer"] = source.replica_id
+        import_hdrs["X-TriPi-Ckpt-Format"] = state_fmt
+        import_hdrs["X-TriPi-Ckpt-Generation"] = str(generation)
+        import_hdrs["X-TriPi-Ckpt-HMAC"] = manifest_hmac
+        import_hdrs["X-TriPi-Ckpt-Transfer-HMAC"] = xfer_hdr_hmac
+
+        try:
+            imp_status, _imp_rh, _imp_raw = self._http_post_raw(
+                dest, CKPT_IMPORT_PATH, exp_raw, import_hdrs
+            )
+        except Exception as exc:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=import src=%s dst=%s err=%s",
+                req_id, source.replica_id, dest.replica_id, type(exc).__name__,
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                state_format=state_fmt,
+                payload_bytes=len(payload_bytes),
+                generation=generation,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason=f"import_transport_{type(exc).__name__}",
+            )
+
+        elapsed = (time.monotonic() - t0) * 1000.0
+        if imp_status != 200:
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=import src=%s dst=%s http_status=%d",
+                req_id, source.replica_id, dest.replica_id, imp_status,
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                state_format=state_fmt,
+                payload_bytes=len(payload_bytes),
+                generation=generation,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason=f"import_http_{imp_status}",
+            )
+
+        self._log.info(
+            "req_id=%s ckpt_migration=transferred src=%s dst=%s fmt=%s gen=%d bytes=%d elapsed_ms=%.2f",
+            req_id, source.replica_id, dest.replica_id, state_fmt, generation, len(payload_bytes), elapsed,
+        )
+        return CheckpointMigrationOutcome(
+            status="transferred",
+            source_replica_id=source.replica_id,
+            dest_replica_id=dest.replica_id,
+            state_format=state_fmt,
+            payload_bytes=len(payload_bytes),
+            generation=generation,
+            elapsed_ms=elapsed,
+            decision=econ.decision,
+            reason=econ.reason,
+        )
 
 
 class ReplicaPool:
@@ -726,6 +1151,16 @@ class ReplicaPool:
         self.client_disconnects: int = 0
         self.auth_rejects: int = 0
         self.capacity_rejects: int = 0
+
+        # Phase 5B (X5): Warm prefix locality map & live checkpoint migration metrics
+        self._warm_prefixes: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._warm_max_entries: int = 4096
+        self.ckpt_transfers_attempted: int = 0
+        self.ckpt_transfers_succeeded: int = 0
+        self.ckpt_transfers_failed: int = 0
+        self.ckpt_transfers_skipped_economics: int = 0
+        self.ckpt_transfer_bytes: int = 0
+        self.ckpt_transfer_total_ms: float = 0.0
 
     def start_prober(self) -> None:
         if self._cfg.initial_probe:
@@ -955,6 +1390,97 @@ class ReplicaPool:
         with self._lock:
             self.auth_rejects += 1
 
+    def record_warm_prefix(
+        self,
+        model: Optional[str],
+        tenant: str,
+        prefix_digest: str,
+        replica_id: str,
+        prefix_tokens: int = 0,
+        kv_bytes: int = 0,
+        handle: str = "",
+    ) -> None:
+        key = (model or "*", tenant, prefix_digest)
+        with self._lock:
+            rec = self._warm_prefixes.get(key)
+            if rec is None:
+                if len(self._warm_prefixes) >= self._warm_max_entries:
+                    # Evict oldest inserted entry
+                    oldest_key = next(iter(self._warm_prefixes))
+                    del self._warm_prefixes[oldest_key]
+                rec = {
+                    "replicas": set(),
+                    "prefix_tokens": max(0, int(prefix_tokens)),
+                    "kv_bytes": max(0, int(kv_bytes)),
+                    "handle": handle,
+                }
+                self._warm_prefixes[key] = rec
+            rec["replicas"].add(replica_id)
+            if prefix_tokens > 0:
+                rec["prefix_tokens"] = int(prefix_tokens)
+            if kv_bytes > 0:
+                rec["kv_bytes"] = int(kv_bytes)
+            if handle:
+                rec["handle"] = handle
+
+    def lookup_warm_source(
+        self,
+        model: Optional[str],
+        tenant: str,
+        prefix_digest: str,
+        dest_replica_id: str,
+        explicit_source_id: Optional[str] = None,
+    ) -> Optional[Tuple[ReplicaConfig, int, int, str]]:
+        """
+        If `dest_replica_id` does not yet hold the prefix warm, return a healthy
+        source replica that DOES hold it warm (or matches `explicit_source_id`),
+        along with (prefix_tokens, kv_bytes, handle).
+        """
+        key = (model or "*", tenant, prefix_digest)
+        with self._lock:
+            rec = self._warm_prefixes.get(key)
+            if explicit_source_id and explicit_source_id != dest_replica_id:
+                st = self._replicas.get(explicit_source_id)
+                if st is not None and st.healthy and st.circuit_state != "OPEN":
+                    if rec is not None and dest_replica_id in rec["replicas"]:
+                        return None
+                    return (
+                        st.config,
+                        int(rec["prefix_tokens"]) if rec else 0,
+                        int(rec["kv_bytes"]) if rec else 0,
+                        str(rec["handle"]) if rec else "",
+                    )
+            if rec is None:
+                return None
+            if dest_replica_id in rec["replicas"]:
+                return None
+            for rid in rec["replicas"]:
+                if rid == dest_replica_id:
+                    continue
+                st = self._replicas.get(rid)
+                if st is not None and st.healthy and st.circuit_state != "OPEN":
+                    return (
+                        st.config,
+                        int(rec["prefix_tokens"]),
+                        int(rec["kv_bytes"]),
+                        str(rec["handle"]),
+                    )
+            return None
+
+    def record_ckpt_migration(self, outcome: CheckpointMigrationOutcome) -> None:
+        with self._lock:
+            if outcome.status == "transferred":
+                self.ckpt_transfers_attempted += 1
+                self.ckpt_transfers_succeeded += 1
+                self.ckpt_transfer_bytes += outcome.payload_bytes
+                self.ckpt_transfer_total_ms += outcome.elapsed_ms
+            elif outcome.status == "fallback_recompute":
+                self.ckpt_transfers_attempted += 1
+                self.ckpt_transfers_failed += 1
+                self.ckpt_transfer_total_ms += outcome.elapsed_ms
+            elif outcome.status == "skipped_economics":
+                self.ckpt_transfers_skipped_economics += 1
+
     def release(self, replica_id: str) -> None:
         with self._lock:
             st = self._replicas.get(replica_id)
@@ -999,6 +1525,13 @@ class ReplicaPool:
                 "client_disconnects": self.client_disconnects,
                 "auth_rejects": self.auth_rejects,
                 "capacity_rejects": self.capacity_rejects,
+                "ckpt_transfer_enabled": self._cfg.enable_ckpt_transfer,
+                "ckpt_transfers_attempted": self.ckpt_transfers_attempted,
+                "ckpt_transfers_succeeded": self.ckpt_transfers_succeeded,
+                "ckpt_transfers_failed": self.ckpt_transfers_failed,
+                "ckpt_transfers_skipped_economics": self.ckpt_transfers_skipped_economics,
+                "ckpt_transfer_bytes": self.ckpt_transfer_bytes,
+                "ckpt_transfer_total_ms": round(self.ckpt_transfer_total_ms, 2),
                 "replicas": reps,
             }
 
@@ -1091,6 +1624,41 @@ def extract_routing_context(
         prefix_digest = sha256_hex(parsed_url.path.encode("utf-8"))[:32]
 
     return model, tenant, prefix_digest
+
+
+def estimate_prefix_tokens(
+    headers: http.client.HTTPMessage,
+    body_bytes: bytes,
+    warm_tokens: int = 0,
+) -> int:
+    """Estimate prefix token count from explicit header, warm tracker, or request body."""
+    raw_hdr = (headers.get("X-TriPi-Prefix-Tokens") or "").strip()
+    if raw_hdr and re.fullmatch(r"[0-9]{1,8}", raw_hdr):
+        val = int(raw_hdr)
+        if val > 0:
+            return val
+    if warm_tokens > 0:
+        return warm_tokens
+    if body_bytes:
+        try:
+            obj = json.loads(body_bytes.decode("utf-8"))
+            if isinstance(obj, dict):
+                chars = 0
+                if isinstance(obj.get("system"), str):
+                    chars += len(obj["system"])
+                msgs = obj.get("messages")
+                if isinstance(msgs, list):
+                    for m in msgs:
+                        if isinstance(m, dict):
+                            c = m.get("content", "")
+                            chars += len(c) if isinstance(c, str) else len(json.dumps(c))
+                elif isinstance(obj.get("prompt"), str):
+                    chars += len(obj["prompt"])
+                if chars > 0:
+                    return max(1, chars // 4)
+        except Exception:
+            pass
+    return 0
 
 
 # ============================================================================
@@ -1211,6 +1779,7 @@ class ReplicaRouterServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.router_cfg = cfg
         self.replica_pool = pool
         self.logger = logger
+        self.ckpt_migrator = CheckpointMigrator(cfg, logger)
         super().__init__(server_address, ReplicaRouterHandler)
 
 
@@ -1493,6 +2062,10 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
         max_attempts = 1 + max(0, cfg.max_retries)
         last_err_status = 503
         last_err_msg = "no healthy ready replica available"
+        explicit_ckpt_src = (self.headers.get("X-TriPi-Ckpt-Source-Replica") or "").strip() or None
+        explicit_ckpt_handle = (self.headers.get("X-TriPi-Ckpt-Handle") or "").strip()
+        req_est_tokens = estimate_prefix_tokens(self.headers, body)
+        ckpt_outcome: Optional[CheckpointMigrationOutcome] = None
 
         try:
             for attempt in range(max_attempts):
@@ -1508,6 +2081,52 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                     last_err_status = sel_status
                     last_err_msg = sel_err
                     break
+
+                # Phase 5B (X5): Live cross-replica checkpoint migration before forwarding
+                # when opt-in enabled and another healthy replica holds this prefix warm.
+                req_fwd_headers = dict(fwd_headers)
+                if (
+                    cfg.enable_ckpt_transfer
+                    and self.command == "POST"
+                    and not clean_path.startswith("/v1/internal/checkpoints/")
+                ):
+                    warm_info = pool.lookup_warm_source(
+                        model,
+                        tenant,
+                        prefix_digest,
+                        replica.replica_id,
+                        explicit_source_id=explicit_ckpt_src,
+                    )
+                    if warm_info is not None:
+                        src_rep, warm_toks, warm_kv_bytes, warm_handle = warm_info
+                        eff_tokens = req_est_tokens if req_est_tokens > 0 else warm_toks
+                        if eff_tokens > 0:
+                            ckpt_outcome = srv.ckpt_migrator.migrate_checkpoint(
+                                source=src_rep,
+                                dest=replica,
+                                model=model,
+                                tenant=tenant,
+                                prefix_digest=prefix_digest,
+                                prefix_tokens=eff_tokens,
+                                req_id=req_id,
+                                auth_headers=fwd_headers,
+                                kv_bytes=warm_kv_bytes,
+                                handle=explicit_ckpt_handle or warm_handle,
+                            )
+                            pool.record_ckpt_migration(ckpt_outcome)
+                            if ckpt_outcome.status == "transferred":
+                                pool.record_warm_prefix(
+                                    model,
+                                    tenant,
+                                    prefix_digest,
+                                    replica.replica_id,
+                                    prefix_tokens=eff_tokens,
+                                    kv_bytes=ckpt_outcome.payload_bytes,
+                                    handle=explicit_ckpt_handle or warm_handle,
+                                )
+                                req_fwd_headers["X-TriPi-Ckpt-Migrated"] = "1"
+                                req_fwd_headers["X-TriPi-Ckpt-Source-Peer"] = src_rep.replica_id
+                                req_fwd_headers["X-TriPi-Ckpt-Format"] = ckpt_outcome.state_format
 
                 conn: Optional[http.client.HTTPConnection] = None
                 resp: Optional[http.client.HTTPResponse] = None
@@ -1528,7 +2147,7 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
 
                     target_path = replica.base_path + self.path
                     conn.putrequest(self.command, target_path, skip_accept_encoding=True)
-                    for hk, hv in fwd_headers.items():
+                    for hk, hv in req_fwd_headers.items():
                         conn.putheader(hk, hv)
                     conn.endheaders(message_body=body if body else None)
 
@@ -1559,6 +2178,20 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                         continue
 
                     pool.record_request_success(replica.replica_id)
+                    if (
+                        cfg.enable_ckpt_transfer
+                        and resp.status == 200
+                        and self.command == "POST"
+                        and not clean_path.startswith("/v1/internal/checkpoints/")
+                    ):
+                        pool.record_warm_prefix(
+                            model,
+                            tenant,
+                            prefix_digest,
+                            replica.replica_id,
+                            prefix_tokens=req_est_tokens,
+                            handle=explicit_ckpt_handle,
+                        )
 
                     # Prepare response headers; mark first_byte_sent BEFORE touching client socket!
                     upstream_cl_hdr = resp.getheader("Content-Length")
@@ -1597,6 +2230,22 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                             self.send_header(rk, rv)
                         self.send_header("X-Request-ID", req_id)
                         self.send_header("X-TriPi-Replica-ID", replica.replica_id)
+                        if ckpt_outcome is not None and ckpt_outcome.status != "not_needed":
+                            if ckpt_outcome.status == "transferred":
+                                mig_hdr = (
+                                    f"transferred;src={ckpt_outcome.source_replica_id};"
+                                    f"dst={ckpt_outcome.dest_replica_id};"
+                                    f"fmt={ckpt_outcome.state_format};"
+                                    f"bytes={ckpt_outcome.payload_bytes}"
+                                )
+                            elif ckpt_outcome.status == "skipped_economics":
+                                mig_hdr = (
+                                    f"skipped;decision={ckpt_outcome.decision};"
+                                    f"reason={ckpt_outcome.reason}"
+                                )
+                            else:
+                                mig_hdr = f"fallback-recompute;reason={ckpt_outcome.reason}"
+                            self.send_header("X-TriPi-Ckpt-Migration", mig_hdr)
                         if use_chunked_out:
                             self.send_header("Transfer-Encoding", "chunked")
                         elif expected_cl is not None:
@@ -1775,6 +2424,10 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
             "probe_interval_s", "probe_timeout_s", "max_backoff_s",
             "circuit_failure_threshold", "circuit_open_s", "max_retries",
             "connect_timeout_s", "request_timeout_s", "max_body_bytes",
+            "enable_ckpt_transfer", "ckpt_peer_secret", "ckpt_peer_id",
+            "ckpt_link_bandwidth_mbps", "ckpt_rtt_handshake_ms", "ckpt_serdes_ms",
+            "ckpt_target_prefill_tps", "ckpt_bytes_per_token", "ckpt_fixed_state_bytes",
+            "ckpt_transfer_win_margin", "ckpt_transfer_timeout_s", "ckpt_encoding",
         }
         unknown = set(raw.keys()) - allowed_keys
         if unknown:
@@ -1831,6 +2484,13 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
 
     upstream_key = pick(args.upstream_api_key, "upstream_api_key", "TRIPI_ROUTER_UPSTREAM_API_KEY", None, str)
 
+    def _to_bool(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+    cli_enable_ckpt = True if getattr(args, "enable_ckpt_transfer", False) else None
+
     return RouterConfig(
         host=pick(args.host, "host", "TRIPI_ROUTER_HOST", "127.0.0.1", str),
         port=pick(args.port, "port", "TRIPI_ROUTER_PORT", 8080, int),
@@ -1846,6 +2506,18 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
         connect_timeout_s=pick(args.connect_timeout, "connect_timeout_s", "TRIPI_ROUTER_CONNECT_TIMEOUT", 2.0, float),
         request_timeout_s=pick(args.request_timeout, "request_timeout_s", "TRIPI_ROUTER_REQUEST_TIMEOUT", 60.0, float),
         max_body_bytes=pick(args.max_body_bytes, "max_body_bytes", "TRIPI_ROUTER_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES, int),
+        enable_ckpt_transfer=pick(cli_enable_ckpt, "enable_ckpt_transfer", "TRIPI_ROUTER_ENABLE_CKPT_TRANSFER", False, _to_bool),
+        ckpt_peer_secret=pick(getattr(args, "ckpt_peer_secret", None), "ckpt_peer_secret", "TRIPI_ROUTER_CKPT_PEER_SECRET", None, str),
+        ckpt_peer_id=pick(getattr(args, "ckpt_peer_id", None), "ckpt_peer_id", "TRIPI_ROUTER_CKPT_PEER_ID", "tripi-router", str),
+        ckpt_link_bandwidth_mbps=pick(getattr(args, "ckpt_link_bandwidth_mbps", None), "ckpt_link_bandwidth_mbps", "TRIPI_ROUTER_CKPT_LINK_MBPS", 280.0, float),
+        ckpt_rtt_handshake_ms=pick(getattr(args, "ckpt_rtt_handshake_ms", None), "ckpt_rtt_handshake_ms", "TRIPI_ROUTER_CKPT_RTT_MS", 0.9, float),
+        ckpt_serdes_ms=pick(getattr(args, "ckpt_serdes_ms", None), "ckpt_serdes_ms", "TRIPI_ROUTER_CKPT_SERDES_MS", 15.0, float),
+        ckpt_target_prefill_tps=pick(getattr(args, "ckpt_target_prefill_tps", None), "ckpt_target_prefill_tps", "TRIPI_ROUTER_CKPT_PREFILL_TPS", 45.97, float),
+        ckpt_bytes_per_token=pick(getattr(args, "ckpt_bytes_per_token", None), "ckpt_bytes_per_token", "TRIPI_ROUTER_CKPT_BYTES_PER_TOK", 52224.0, float),
+        ckpt_fixed_state_bytes=pick(getattr(args, "ckpt_fixed_state_bytes", None), "ckpt_fixed_state_bytes", "TRIPI_ROUTER_CKPT_FIXED_BYTES", 0, int),
+        ckpt_transfer_win_margin=pick(getattr(args, "ckpt_transfer_margin", None), "ckpt_transfer_win_margin", "TRIPI_ROUTER_CKPT_MARGIN", DEFAULT_TRANSFER_MARGIN, float),
+        ckpt_transfer_timeout_s=pick(getattr(args, "ckpt_transfer_timeout", None), "ckpt_transfer_timeout_s", "TRIPI_ROUTER_CKPT_TIMEOUT_S", 10.0, float),
+        ckpt_encoding=pick(getattr(args, "ckpt_encoding", None), "ckpt_encoding", "TRIPI_ROUTER_CKPT_ENCODING", "json", str),
     )
 
 
@@ -1874,6 +2546,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--connect-timeout", type=float, default=None, help="Upstream connect timeout seconds")
     p.add_argument("--request-timeout", type=float, default=None, help="Upstream response timeout seconds")
     p.add_argument("--max-body-bytes", type=int, default=None, help="Max request body bytes")
+    p.add_argument(
+        "--enable-ckpt-transfer",
+        action="store_true",
+        help="Opt-in live cross-replica HTTP checkpoint migration when eval_economics() == TRANSFER",
+    )
+    p.add_argument("--ckpt-peer-secret", default=None, help="Shared >=16B HMAC secret for checkpoint transfer")
+    p.add_argument("--ckpt-peer-id", default=None, help="Router peer ID for checkpoint export/import auth")
+    p.add_argument("--ckpt-link-bandwidth-mbps", type=float, default=None, help="Effective inter-replica link MB/s")
+    p.add_argument("--ckpt-rtt-handshake-ms", type=float, default=None, help="Inter-replica RTT+handshake ms")
+    p.add_argument("--ckpt-serdes-ms", type=float, default=None, help="Checkpoint serdes overhead ms")
+    p.add_argument("--ckpt-target-prefill-tps", type=float, default=None, help="Destination prefill tok/s")
+    p.add_argument("--ckpt-bytes-per-token", type=float, default=None, help="Marginal KV bytes/token")
+    p.add_argument("--ckpt-fixed-state-bytes", type=int, default=None, help="Fixed recurrent state bytes")
+    p.add_argument("--ckpt-transfer-margin", type=float, default=None, help="Required speedup margin [0, 0.95)")
+    p.add_argument("--ckpt-transfer-timeout", type=float, default=None, help="Checkpoint HTTP transfer timeout (s)")
+    p.add_argument("--ckpt-encoding", choices=["json", "binary"], default=None, help="Checkpoint wire framing")
     p.add_argument(
         "--probe-economics",
         action="store_true",

@@ -819,6 +819,413 @@ static void test_concurrent_verify_and_gen_guard(void) {
     tripi_ckpt_gen_guard_destroy(guard);
 }
 
+/* ---- Helpers to construct valid wire blobs for MKKV v2, CHSP v1, MHSP v1 ---- */
+
+static void wr_u16_le_t(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void wr_u32_le_t(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/* Build a valid Gemma-4 MKKV v2 page for scope_id=3 (donor_23_only: layer 23, global hd=512, int8_g32). */
+static uint8_t *build_valid_mkkv_v2_blob(uint32_t n_tokens, size_t *out_len) {
+    const uint16_t n_kv_heads = 2u;
+    const uint16_t head_dim = 512u; /* layer 23 is global */
+    const size_t elems = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)head_dim;
+    const size_t data_len = elems;             /* int8_g32 */
+    const size_t scale_len = (elems / 32u) * 2u;
+    const size_t total = 20u + 24u + data_len * 2u + scale_len * 2u;
+
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return NULL;
+    memcpy(buf + 0u, "MKKV", 4u);
+    wr_u16_le_t(buf + 4u, 2u);          /* version = 2 */
+    buf[6u] = 3u;                       /* scope_id = DONOR_23_ONLY */
+    buf[7u] = 0xFFu;                    /* mixed v2 marker */
+    wr_u16_le_t(buf + 8u, 0u);          /* v2 header group_size = 0 */
+    wr_u16_le_t(buf + 10u, n_kv_heads);
+    wr_u32_le_t(buf + 12u, n_tokens);
+    wr_u16_le_t(buf + 16u, 1u);         /* n_layers = 1 (layer 23) */
+    wr_u16_le_t(buf + 18u, 0u);         /* flags = 0 */
+
+    uint8_t *d = buf + 20u;
+    wr_u16_le_t(d + 0u, 23u);           /* layer_id = 23 */
+    wr_u16_le_t(d + 2u, head_dim);
+    d[4u] = 2u;                         /* v2 quant_id = 2 (int8_g32) */
+    d[5u] = 32u;                        /* group_size = 32 */
+    d[6u] = 0u;
+    d[7u] = 0u;
+    wr_u32_le_t(d + 8u,  (uint32_t)data_len);
+    wr_u32_le_t(d + 12u, (uint32_t)data_len);
+    wr_u32_le_t(d + 16u, (uint32_t)scale_len);
+    wr_u32_le_t(d + 20u, (uint32_t)scale_len);
+
+    for (size_t i = 44u; i < total; i++) {
+        buf[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+    }
+    *out_len = total;
+    return buf;
+}
+
+/* Build a valid Cascade 3 CHSP v1 or Qwen4 MHSP v1 wire page with real SHA-256 fingerprints. */
+static uint8_t *build_valid_hybrid_page(
+    bool is_mhsp,
+    uint32_t n_pos,
+    uint32_t tmax,
+    const uint8_t model_fp[32],
+    const uint8_t tok_fp[32],
+    const uint8_t adapter_fp[32],
+    const uint8_t prefix_fp[32],
+    size_t payload_bytes,
+    size_t *out_len
+) {
+    uint32_t header_bytes = is_mhsp ? 228u : (152u + 58u + 4u + 4u);
+    size_t total = (size_t)header_bytes + payload_bytes;
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return NULL;
+
+    memcpy(buf + 0u, is_mhsp ? "MHSP" : "CHSP", 4u);
+    wr_u16_le_t(buf + 4u, 1u);           /* version = 1 */
+    wr_u16_le_t(buf + 6u, 0u);           /* flags = 0 (enable_thinking = 0) */
+    wr_u32_le_t(buf + 8u, header_bytes);
+    wr_u32_le_t(buf + 12u, (uint32_t)payload_bytes);
+    wr_u32_le_t(buf + 16u, n_pos);
+    wr_u32_le_t(buf + 20u, tmax);
+    memcpy(buf + 24u,  model_fp,   32u);
+    memcpy(buf + 56u,  tok_fp,     32u);
+    memcpy(buf + 88u,  adapter_fp, 32u);
+    memcpy(buf + 120u, prefix_fp,  32u);
+
+    if (is_mhsp) {
+        uint8_t *fh = buf + 152u;
+        wr_u32_le_t(fh + 0u, 256u);  /* hidden */
+        wr_u32_le_t(fh + 4u, 4u);    /* n_layers */
+        fh[72u] = 1u;                /* kv_type = Q8_0 */
+        fh[73u] = 1u;                /* has_mtp = 1 */
+        fh[74u] = 0u;                /* enable_thinking = 0 */
+        fh[75u] = 0u;                /* reserved = 0 */
+    } else {
+        uint8_t *fh = buf + 152u;
+        wr_u32_le_t(fh + 0u, 256u);  /* hidden */
+        fh[52u] = 0u;                /* kv_type = F16 */
+        fh[53u] = 1u;                /* last_hidden_valid = 1 */
+        wr_u16_le_t(fh + 54u, 4u);   /* position_contract_len */
+        wr_u16_le_t(fh + 56u, 4u);   /* layer_pattern_len */
+        memcpy(fh + 58u, "pos1", 4u);
+        memcpy(fh + 62u, "ME*E", 4u);
+    }
+
+    for (size_t i = header_bytes; i < total; i++) {
+        buf[i] = (uint8_t)((i * 53u + 11u) & 0xFFu);
+    }
+    *out_len = total;
+    return buf;
+}
+
+/* ---- 10. Live Format 1: TriPi v4 TriPiSnapshot (TV4S v1 Dense/MoE KV + GDN + last_hidden) ---- */
+
+static void test_v4_snapshot_tv4s_roundtrip_and_rejections(void) {
+    uint8_t k0[128], v0[128], conv1[64], gdn1[256];
+    float last_h[16];
+    for (size_t i = 0u; i < sizeof(k0); i++)    k0[i]    = (uint8_t)(i ^ 0x5Au);
+    for (size_t i = 0u; i < sizeof(v0); i++)    v0[i]    = (uint8_t)(i + 17u);
+    for (size_t i = 0u; i < sizeof(conv1); i++) conv1[i] = (uint8_t)(i * 3u);
+    for (size_t i = 0u; i < sizeof(gdn1); i++)  gdn1[i]  = (uint8_t)(i * 7u + 1u);
+    for (size_t i = 0u; i < 16u; i++)           last_h[i] = (float)i * 0.25f - 1.5f;
+
+    TriPiCkptV4LayerView layers[2];
+    memset(layers, 0, sizeof(layers));
+    layers[0].k_data = k0;       layers[0].k_bytes = sizeof(k0);
+    layers[0].v_data = v0;       layers[0].v_bytes = sizeof(v0);
+    layers[1].conv_state = conv1; layers[1].conv_bytes = sizeof(conv1);
+    layers[1].gdn_state  = gdn1;  layers[1].gdn_bytes  = sizeof(gdn1);
+
+    TriPiCkptV4SnapshotView src;
+    memset(&src, 0, sizeof(src));
+    src.position = 16u;
+    src.n_layers = 2u;
+    src.hidden = 16u;
+    src.k_fmt = TRIPI_KV_Q8_0;
+    src.v_fmt = TRIPI_KV_Q8_0;
+    src.rng_state = 0x123456789ABCDEF0ULL;
+    src.last_hidden = last_h;
+    src.last_hidden_bytes = sizeof(last_h);
+    src.layers = layers;
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0u;
+    TriPiCkptV4SnapshotSummary enc_sum;
+    char err[256];
+    CHECK(tripi_ckpt_v4_snapshot_encode(&src, &blob, &blob_len, &enc_sum, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    CHECK(blob != NULL && blob_len == enc_sum.total_bytes);
+    CHECK(tripi_ckpt_transfer_detect_payload_format(blob, blob_len) == TRIPI_CKPT_FMT_V4_SNAPSHOT);
+
+    /* Zero-copy parse back & verify bit-exact layer buffers + last_hidden */
+    TriPiCkptV4SnapshotSummary dec_sum;
+    TriPiCkptV4LayerView dec_layers[2];
+    const float *dec_lh = NULL;
+    CHECK(tripi_ckpt_v4_snapshot_parse(blob, blob_len, &dec_sum, dec_layers, 2u, &dec_lh, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    CHECK(dec_sum.position == 16u && dec_sum.n_layers == 2u && dec_sum.hidden == 16u);
+    CHECK(dec_sum.rng_state == src.rng_state);
+    CHECK(dec_sum.recurrent_bytes == sizeof(conv1) + sizeof(gdn1));
+    CHECK(dec_lh != NULL && memcmp(dec_lh, last_h, sizeof(last_h)) == 0);
+    CHECK(dec_layers[0].k_bytes == sizeof(k0) && memcmp(dec_layers[0].k_data, k0, sizeof(k0)) == 0);
+    CHECK(dec_layers[0].v_bytes == sizeof(v0) && memcmp(dec_layers[0].v_data, v0, sizeof(v0)) == 0);
+    CHECK(dec_layers[1].conv_bytes == sizeof(conv1) && memcmp(dec_layers[1].conv_state, conv1, sizeof(conv1)) == 0);
+    CHECK(dec_layers[1].gdn_bytes == sizeof(gdn1) && memcmp(dec_layers[1].gdn_state, gdn1, sizeof(gdn1)) == 0);
+
+    /* Seal into TCXT0001 manifest, sign, JSON round-trip, and verify */
+    TriPiKvAllocConfig alloc;
+    TriPiKvSlotProfile prof;
+    make_test_kv_cfg(&alloc, &prof);
+    alloc.recurrent_state_bytes = sizeof(conv1) + sizeof(gdn1);
+
+    int32_t tokens[16];
+    for (uint32_t i = 0u; i < 16u; i++) tokens[i] = (int32_t)(500u + i);
+
+    TriPiCkptTransferManifest m;
+    tripi_ckpt_transfer_manifest_init(&m);
+    tripi_sha256_bytes_hex("model:v4-qwen35-hybrid", 22u, m.model_sha256);
+    tripi_sha256_bytes_hex("tok:v4-bpe", 10u, m.tokenizer_sha256);
+    CHECK(tripi_ckpt_transfer_bind_kv_profile(&m, &alloc, &prof, 16u) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_transfer_hash_tokens(tokens, 16u, m.prefix_tokens_sha256) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_transfer_seal_v4_snapshot(&m, blob, blob_len, NULL, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    CHECK(m.state_format == TRIPI_CKPT_FMT_V4_SNAPSHOT);
+    CHECK((m.flags & TRIPI_CKPT_FLAG_HAS_AUX_STATE) != 0u);
+    CHECK((m.flags & TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE) != 0u);
+    snprintf(m.tenant_id, sizeof(m.tenant_id), "tenant-v4");
+    snprintf(m.source_peer_id, sizeof(m.source_peer_id), "board-v4-a");
+    m.created_unix_ms = 1766400000000ULL;
+    m.generation = 1ULL;
+    m.page_id = 1001ULL;
+    CHECK(tripi_ckpt_transfer_sign(&m, k_peer_secret, sizeof(k_peer_secret), err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+
+    char json_buf[8192];
+    size_t json_len = 0u;
+    CHECK(tripi_ckpt_transfer_to_json(&m, json_buf, sizeof(json_buf), &json_len, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    CHECK(strstr(json_buf, "\"state_format\":\"v4_snapshot\"") != NULL);
+
+    TriPiCkptTransferManifest dec;
+    CHECK(tripi_ckpt_transfer_from_json(json_buf, json_len, &dec, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    CHECK(dec.state_format == TRIPI_CKPT_FMT_V4_SNAPSHOT);
+
+    TriPiCkptTransferExpect exp;
+    memset(&exp, 0, sizeof(exp));
+    exp.expected_model_sha256 = m.model_sha256;
+    exp.expected_tokenizer_sha256 = m.tokenizer_sha256;
+    exp.dst_alloc = &alloc;
+    exp.dst_profile = &prof;
+    exp.expected_prefix_tokens = tokens;
+    exp.expected_n_tokens = 16u;
+    exp.check_state_format = true;
+    exp.expected_state_format = TRIPI_CKPT_FMT_V4_SNAPSHOT;
+    CHECK(tripi_ckpt_transfer_verify(&dec, k_peer_secret, sizeof(k_peer_secret),
+                                     &exp, blob, blob_len, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+
+    /* Negative: expected format mismatch -> FORMAT_MISMATCH */
+    exp.expected_state_format = TRIPI_CKPT_FMT_MKKV_V2;
+    CHECK(tripi_ckpt_transfer_verify(&dec, k_peer_secret, sizeof(k_peer_secret),
+                                     &exp, blob, blob_len, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH);
+
+    /* Negative: tampered state_format after signing -> AUTH_FAILED (bound into HMAC) */
+    TriPiCkptTransferManifest tam = dec;
+    tam.state_format = TRIPI_CKPT_FMT_RAW_KV_V1;
+    CHECK(tripi_ckpt_transfer_verify(&tam, k_peer_secret, sizeof(k_peer_secret),
+                                     NULL, blob, blob_len, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_ERR_AUTH_FAILED);
+
+    /* Negative: truncated TV4S blob -> PAYLOAD_INVALID */
+    CHECK(tripi_ckpt_v4_snapshot_parse(blob, blob_len - 1u, &dec_sum, NULL, 0u, NULL, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+
+    free(blob);
+}
+
+/* ---- 11. Live Format 2: Gemma-4 MKKV v2 Pages ---- */
+
+static void test_mkkv_v2_manifest_seal_verify_and_rejections(void) {
+    size_t mkkv_len = 0u;
+    uint8_t *mkkv = build_valid_mkkv_v2_blob(8u, &mkkv_len);
+    CHECK(mkkv != NULL);
+    CHECK(tripi_ckpt_transfer_detect_payload_format(mkkv, mkkv_len) == TRIPI_CKPT_FMT_MKKV_V2);
+
+    TriPiCkptMkkvV2Info info;
+    char err[256];
+    CHECK(tripi_ckpt_mkkv_v2_inspect(mkkv, mkkv_len, &info, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+    CHECK(info.version == 2u && info.scope_id == 3u && info.n_tokens == 8u && info.n_layers == 1u);
+    CHECK(info.has_local == false && (info.layer_mask & (1ULL << 23)) != 0ULL);
+
+    TriPiKvAllocConfig alloc;
+    TriPiKvSlotProfile prof;
+    make_test_kv_cfg(&alloc, &prof);
+    snprintf(alloc.model_id, sizeof(alloc.model_id), "gemma4-e4b");
+    alloc.n_layers = 42u;
+    alloc.kv_heads = 2u;
+    alloc.head_dim = 512u;
+    alloc.recurrent_state_bytes = 0u;
+
+    int32_t tokens[8] = { 2, 101, 202, 303, 404, 505, 606, 707 };
+    TriPiCkptTransferManifest m;
+    tripi_ckpt_transfer_manifest_init(&m);
+    tripi_sha256_bytes_hex("model:gemma4-e4b", 16u, m.model_sha256);
+    tripi_sha256_bytes_hex("tok:gemma4-spm", 14u, m.tokenizer_sha256);
+    CHECK(tripi_ckpt_transfer_bind_kv_profile(&m, &alloc, &prof, 8u) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_transfer_hash_tokens(tokens, 8u, m.prefix_tokens_sha256) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_transfer_seal_mkkv_v2(&m, mkkv, mkkv_len, NULL, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    snprintf(m.tenant_id, sizeof(m.tenant_id), "tenant-g4");
+    snprintf(m.source_peer_id, sizeof(m.source_peer_id), "board-g4-01");
+    m.created_unix_ms = 1766400001000ULL;
+    m.generation = 2ULL;
+    m.page_id = 2002ULL;
+    CHECK(tripi_ckpt_transfer_sign(&m, k_peer_secret, sizeof(k_peer_secret), err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+
+    char json_buf[8192];
+    size_t jlen = 0u;
+    CHECK(tripi_ckpt_transfer_to_json(&m, json_buf, sizeof(json_buf), &jlen, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+    CHECK(strstr(json_buf, "\"state_format\":\"mkkv_v2\"") != NULL);
+
+    TriPiCkptTransferManifest dec;
+    CHECK(tripi_ckpt_transfer_from_json(json_buf, jlen, &dec, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+    TriPiCkptTransferExpect exp;
+    memset(&exp, 0, sizeof(exp));
+    exp.dst_alloc = &alloc;
+    exp.dst_profile = &prof;
+    exp.expected_prefix_tokens = tokens;
+    exp.expected_n_tokens = 8u;
+    exp.check_state_format = true;
+    exp.expected_state_format = TRIPI_CKPT_FMT_MKKV_V2;
+    CHECK(tripi_ckpt_transfer_verify(&dec, k_peer_secret, sizeof(k_peer_secret),
+                                     &exp, mkkv, mkkv_len, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_OK);
+
+    /* Negative: corrupt reserved byte in MKKV v2 descriptor rejected */
+    mkkv[20u + 6u] = 0x01u;
+    CHECK(tripi_ckpt_mkkv_v2_inspect(mkkv, mkkv_len, &info, err, sizeof(err)) ==
+          TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+
+    free(mkkv);
+}
+
+/* ---- 12. Live Format 3: Cascade 3 CHSP v1 & Qwen4 MHSP v1 Hybrid Pages ---- */
+
+static void sha256_raw_t(const void *data, size_t len, uint8_t out[TRIPI_SHA256_BYTES]) {
+    TriPiSha256 ctx;
+    tripi_sha256_init(&ctx);
+    if (len > 0u) tripi_sha256_update(&ctx, data, len);
+    tripi_sha256_final(&ctx, out);
+}
+
+static void test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection(void) {
+    uint8_t model_fp[32], tok_fp[32], zero_adp[32], pfx_fp[32];
+    sha256_raw_t("model:hybrid-v1", 15u, model_fp);
+    sha256_raw_t("tok:hybrid-v1", 13u, tok_fp);
+    memset(zero_adp, 0, sizeof(zero_adp));
+    sha256_raw_t("prefix:hybrid-12", 16u, pfx_fp);
+
+    for (int kind = 0; kind < 2; kind++) {
+        bool is_mhsp = (kind == 1);
+        size_t page_len = 0u;
+        uint8_t *page = build_valid_hybrid_page(is_mhsp, 12u, 4096u,
+                                                model_fp, tok_fp, zero_adp, pfx_fp,
+                                                1024u, &page_len);
+        CHECK(page != NULL);
+        TriPiCkptStateFormat exp_fmt = is_mhsp ? TRIPI_CKPT_FMT_HYBRID_MHSP_V1
+                                               : TRIPI_CKPT_FMT_HYBRID_CHSP_V1;
+        CHECK(tripi_ckpt_transfer_detect_payload_format(page, page_len) == exp_fmt);
+
+        TriPiKvAllocConfig alloc;
+        TriPiKvSlotProfile prof;
+        make_test_kv_cfg(&alloc, &prof);
+        alloc.recurrent_state_bytes = 512u; /* hybrid payload (1024) >= 512 */
+
+        char err[256];
+        TriPiCkptTransferManifest m;
+        tripi_ckpt_transfer_manifest_init(&m);
+        CHECK(tripi_ckpt_transfer_bind_kv_profile(&m, &alloc, &prof, 12u) == TRIPI_CKPT_XFER_OK);
+        TriPiCkptHybridPageInfo hinfo;
+        CHECK(tripi_ckpt_transfer_seal_hybrid_page(&m, page, page_len, &hinfo, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+        CHECK(m.state_format == exp_fmt);
+        CHECK(strcmp(hinfo.magic, is_mhsp ? "MHSP" : "CHSP") == 0);
+        CHECK(strcmp(m.model_sha256, hinfo.model_sha256) == 0);
+        CHECK(strcmp(m.tokenizer_sha256, hinfo.tokenizer_sha256) == 0);
+        CHECK(strcmp(m.prefix_tokens_sha256, hinfo.prefix_tokens_sha256) == 0);
+
+        snprintf(m.tenant_id, sizeof(m.tenant_id), "tenant-hybrid");
+        snprintf(m.source_peer_id, sizeof(m.source_peer_id), "board-hyb-1");
+        m.created_unix_ms = 1766400002000ULL;
+        m.generation = (uint64_t)(kind + 1);
+        m.page_id = (uint64_t)(3000 + kind);
+        CHECK(tripi_ckpt_transfer_sign(&m, k_peer_secret, sizeof(k_peer_secret), err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+
+        char json_buf[8192];
+        size_t jlen = 0u;
+        CHECK(tripi_ckpt_transfer_to_json(&m, json_buf, sizeof(json_buf), &jlen, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+        TriPiCkptTransferManifest dec;
+        CHECK(tripi_ckpt_transfer_from_json(json_buf, jlen, &dec, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+
+        TriPiCkptTransferExpect exp;
+        memset(&exp, 0, sizeof(exp));
+        exp.dst_alloc = &alloc;
+        exp.dst_profile = &prof;
+        exp.expected_model_sha256 = hinfo.model_sha256;
+        exp.expected_tokenizer_sha256 = hinfo.tokenizer_sha256;
+        exp.expected_prefix_tokens_sha256 = hinfo.prefix_tokens_sha256;
+        exp.expected_n_tokens = 12u;
+        exp.check_state_format = true;
+        exp.expected_state_format = exp_fmt;
+        CHECK(tripi_ckpt_transfer_verify(&dec, k_peer_secret, sizeof(k_peer_secret),
+                                         &exp, page, page_len, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+
+        /* Cross-family rejection: validate CHSP bytes as MHSP (or vice versa) -> FORMAT_MISMATCH */
+        TriPiCkptStateFormat wrong_fmt = is_mhsp ? TRIPI_CKPT_FMT_HYBRID_CHSP_V1
+                                                 : TRIPI_CKPT_FMT_HYBRID_MHSP_V1;
+        CHECK(tripi_ckpt_transfer_validate_payload(wrong_fmt, NULL, page, page_len, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH);
+
+        /* Enable-thinking non-zero flag in envelope rejected fail-closed */
+        page[6u] = 1u;
+        CHECK(tripi_ckpt_hybrid_page_inspect(page, page_len, &hinfo, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+
+        free(page);
+    }
+
+    /* Export request canonical HMAC helper check */
+    char h1[TRIPI_SHA256_HEX], h2[TRIPI_SHA256_HEX], h3[TRIPI_SHA256_HEX];
+    CHECK(tripi_ckpt_transfer_sign_export_req(k_peer_secret, sizeof(k_peer_secret),
+                                              "router-1", "qwen4", "tenant-a",
+                                              "pfx-abc", "h-1", 1766400000000ULL, h1) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_transfer_sign_export_req(k_peer_secret, sizeof(k_peer_secret),
+                                              "router-1", "qwen4", "tenant-a",
+                                              "pfx-abc", "h-1", 1766400000000ULL, h2) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_transfer_sign_export_req(k_wrong_secret, sizeof(k_wrong_secret),
+                                              "router-1", "qwen4", "tenant-a",
+                                              "pfx-abc", "h-1", 1766400000000ULL, h3) == TRIPI_CKPT_XFER_OK);
+    CHECK(strcmp(h1, h2) == 0 && strcmp(h1, h3) != 0);
+}
+
 int main(void) {
     printf("=== TriPi X5 Distributed Checkpoint Transfer Unit Suite ===\n");
     RUN_TEST(test_hmac_sha256_rfc4231);
@@ -830,6 +1237,9 @@ int main(void) {
     RUN_TEST(test_strict_json_rejections);
     RUN_TEST(test_transfer_economics_math);
     RUN_TEST(test_concurrent_verify_and_gen_guard);
+    RUN_TEST(test_v4_snapshot_tv4s_roundtrip_and_rejections);
+    RUN_TEST(test_mkkv_v2_manifest_seal_verify_and_rejections);
+    RUN_TEST(test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection);
 
     printf("Result: %d/%d tests passed (%d failed)\n",
            g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

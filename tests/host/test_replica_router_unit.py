@@ -19,6 +19,9 @@ replica router on ephemeral ports and verifies:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -28,6 +31,7 @@ import select
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -85,6 +89,21 @@ class MockReplicaControl:
         self.last_headers: Dict[str, str] = {}
         self.last_raw_headers: List[Tuple[str, str]] = []
         self.last_body: bytes = b""
+
+        # Phase 5B (X5): Live checkpoint export/import simulation controls
+        self.ckpt_secret: bytes = b""
+        self.ckpt_export_status: int = 200
+        self.ckpt_import_status: int = 200
+        self.ckpt_corrupt_export_payload: bool = False
+        self.ckpt_state_format: str = "v4_snapshot"
+        self.ckpt_payload_bytes: bytes = b"TV4S" + b"\x01\x00\x00\x00" + (b"\xAB" * 512)
+        self.ckpt_export_gen: int = 0
+        self.ckpt_export_count: int = 0
+        self.ckpt_import_count: int = 0
+        self.ckpt_last_export_headers: Dict[str, str] = {}
+        self.ckpt_last_import_headers: Dict[str, str] = {}
+        self.ckpt_last_imported_payload: bytes = b""
+        self.ckpt_last_imported_manifest: Dict[str, Any] = {}
 
     def reset_modes(self) -> None:
         with self.lock:
@@ -177,6 +196,14 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
 
         cl = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(cl) if cl > 0 else b""
+
+        # Phase 5B (X5): Internal cross-replica checkpoint export/import endpoints
+        if self.path == rr.CKPT_EXPORT_PATH:
+            self._handle_ckpt_export(ctrl, body)
+            return
+        if self.path == rr.CKPT_IMPORT_PATH:
+            self._handle_ckpt_import(ctrl, body)
+            return
 
         with ctrl.lock:
             ctrl.request_count += 1
@@ -308,6 +335,171 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.flush()
         self.close_connection = True
 
+    def _handle_ckpt_export(self, ctrl: MockReplicaControl, body: bytes) -> None:
+        hdrs = {k.lower(): v for k, v in self.headers.items()}
+        req_obj = json.loads(body.decode("utf-8")) if body else {}
+        with ctrl.lock:
+            ctrl.ckpt_export_count += 1
+            ctrl.ckpt_last_export_headers = hdrs
+            secret = ctrl.ckpt_secret
+            status = ctrl.ckpt_export_status
+            corrupt = ctrl.ckpt_corrupt_export_payload
+            sfmt = ctrl.ckpt_state_format
+            payload = ctrl.ckpt_payload_bytes
+            ctrl.ckpt_export_gen += 1
+            gen = ctrl.ckpt_export_gen
+
+        if secret:
+            exp_hmac = rr.sign_ckpt_export_request(
+                secret,
+                str(req_obj.get("requester_peer_id", "")),
+                str(req_obj.get("model", "")),
+                str(req_obj.get("tenant_id", "")),
+                str(req_obj.get("prefix_digest", "")),
+                str(req_obj.get("handle", "")),
+                int(req_obj.get("timestamp_ms", 0)),
+            )
+            presented_body = str(req_obj.get("request_hmac", ""))
+            presented_hdr = hdrs.get("x-tripi-ckpt-hmac", "")
+            if not (hmac.compare_digest(presented_body, exp_hmac) and hmac.compare_digest(presented_hdr, exp_hmac)):
+                err_b = json.dumps({"error": {"message": "export HMAC mismatch"}}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_b)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err_b)
+                self.close_connection = True
+                return
+
+        if status != 200:
+            err_b = json.dumps({"error": {"message": f"simulated export {status}"}}).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_b)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err_b)
+            self.close_connection = True
+            return
+
+        payload_sha = hashlib.sha256(payload).hexdigest()
+        send_payload = (payload[:-1] + bytes([payload[-1] ^ 0xFF])) if corrupt else payload
+        manifest_hmac = hmac.new(
+            secret or b"default-test-secret-0123456789ab",
+            f"TCXT0001|{ctrl.replica_id}|{sfmt}|{gen}|{payload_sha}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        manifest = {
+            "magic": "TCXT0001",
+            "format_version": 1,
+            "flags": 0,
+            "state_format": sfmt,
+            "state_complete": True,
+            "payload_sha256": payload_sha,
+            "tenant_id": str(req_obj.get("tenant_id", "")),
+            "source_peer_id": ctrl.replica_id,
+            "created_unix_ms": int(time.time() * 1000),
+            "generation": gen,
+            "page_id": 42,
+            "hmac_sha256": manifest_hmac,
+        }
+        want_bin = req_obj.get("encoding") == "binary"
+        if want_bin:
+            mbytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+            out_raw = b"TCXT0001" + struct.pack("<IQ", len(mbytes), len(send_payload)) + mbytes + send_payload
+            ctype = "application/octet-stream"
+        else:
+            out_obj = {
+                "manifest": manifest,
+                "payload_b64": base64.b64encode(send_payload).decode("ascii"),
+                "payload_bytes": len(send_payload),
+                "state_format": sfmt,
+            }
+            out_raw = json.dumps(out_obj, separators=(",", ":")).encode("utf-8")
+            ctype = "application/json"
+
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(out_raw)))
+        self.send_header("X-TriPi-Ckpt-Magic", "TCXT0001")
+        self.send_header("X-TriPi-Ckpt-Format", sfmt)
+        self.send_header("X-TriPi-Ckpt-HMAC", manifest_hmac)
+        self.send_header("X-TriPi-Ckpt-Generation", str(gen))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(out_raw)
+        self.wfile.flush()
+        self.close_connection = True
+
+    def _handle_ckpt_import(self, ctrl: MockReplicaControl, body: bytes) -> None:
+        hdrs = {k.lower(): v for k, v in self.headers.items()}
+        with ctrl.lock:
+            ctrl.ckpt_import_count += 1
+            ctrl.ckpt_last_import_headers = hdrs
+            secret = ctrl.ckpt_secret
+            status = ctrl.ckpt_import_status
+
+        if status != 200:
+            err_b = json.dumps({"error": {"message": f"simulated import {status}"}}).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_b)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err_b)
+            self.close_connection = True
+            return
+
+        if len(body) >= 20 and body[:8] == b"TCXT0001":
+            mlen, plen = struct.unpack("<IQ", body[8:20])
+            manifest = json.loads(body[20 : 20 + mlen].decode("utf-8"))
+            payload = body[20 + mlen : 20 + mlen + plen]
+        else:
+            obj = json.loads(body.decode("utf-8"))
+            manifest = obj["manifest"]
+            payload = base64.b64decode(obj["payload_b64"].encode("ascii"), validate=True)
+
+        if secret:
+            exp_hdr_hmac = rr.sign_ckpt_transfer_header_hmac(
+                secret,
+                hdrs.get("x-tripi-ckpt-source-peer", ""),
+                ctrl.replica_id,
+                str(manifest.get("hmac_sha256", "")),
+                str(manifest.get("payload_sha256", "")),
+                int(hdrs.get("x-tripi-ckpt-timestamp", "0")),
+            )
+            if not hmac.compare_digest(hdrs.get("x-tripi-ckpt-transfer-hmac", ""), exp_hdr_hmac):
+                err_b = json.dumps({"error": {"message": "import transfer HMAC mismatch"}}).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_b)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err_b)
+                self.close_connection = True
+                return
+
+        with ctrl.lock:
+            ctrl.ckpt_last_imported_manifest = manifest
+            ctrl.ckpt_last_imported_payload = payload
+
+        resp_b = json.dumps({
+            "status": "imported",
+            "state_format": manifest.get("state_format", ""),
+            "generation": manifest.get("generation", 0),
+            "payload_bytes": len(payload),
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(resp_b)))
+        self.send_header("X-TriPi-Ckpt-Status", "imported")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(resp_b)
+        self.wfile.flush()
+        self.close_connection = True
+
     def do_GET(self) -> None:
         self._handle()
 
@@ -328,9 +520,15 @@ class RouterHarness:
         max_retries: int = 2,
         models_1: Optional[Set[str]] = None,
         models_2: Optional[Set[str]] = None,
+        enable_ckpt_transfer: bool = False,
+        ckpt_peer_secret: Optional[str] = None,
+        ckpt_encoding: str = "json",
     ) -> None:
         self.ctrl1 = MockReplicaControl("replica-1")
         self.ctrl2 = MockReplicaControl("replica-2")
+        if ckpt_peer_secret:
+            self.ctrl1.ckpt_secret = ckpt_peer_secret.encode("utf-8")
+            self.ctrl2.ckpt_secret = ckpt_peer_secret.encode("utf-8")
         self.rep1 = MockReplicaServer(self.ctrl1)
         self.rep2 = MockReplicaServer(self.ctrl2)
 
@@ -370,6 +568,9 @@ class RouterHarness:
             connect_timeout_s=1.0,
             request_timeout_s=5.0,
             initial_probe=True,
+            enable_ckpt_transfer=enable_ckpt_transfer,
+            ckpt_peer_secret=ckpt_peer_secret,
+            ckpt_encoding=ckpt_encoding,
         )
         self.pool = rr.ReplicaPool(self.cfg, self.logger)
         self.router_srv = rr.ReplicaRouterServer(("127.0.0.1", 0), self.cfg, self.pool, self.logger)
@@ -1218,6 +1419,210 @@ class TestReplicaRouter(unittest.TestCase):
                 hd_srv.shutdown()
                 hd_srv.server_close()
                 hd_thread.join(timeout=3.0)
+        finally:
+            h.stop()
+
+    def test_10_live_cross_replica_ckpt_migration_json_and_binary(self) -> None:
+        peer_secret = "x5-live-ckpt-peer-secret-key-9876543210"
+        api_key = "x5-client-bearer-token-abcdef"
+
+        for encoding, sfmt, payload in (
+            ("json", "v4_snapshot", b"TV4S" + b"\x01\x00\x00\x00" + b"\x5A" * 640),
+            ("binary", "hybrid_mhsp_v1", b"MHSP" + b"\x01\x00\x00\x00" + b"\xA5" * 768),
+        ):
+            h = RouterHarness(
+                api_key=api_key,
+                max_inflight=1,
+                enable_ckpt_transfer=True,
+                ckpt_peer_secret=peer_secret,
+                ckpt_encoding=encoding,
+            )
+            h.ctrl1.ckpt_state_format = sfmt
+            h.ctrl1.ckpt_payload_bytes = payload
+            h.start()
+            try:
+                auth_h = {"Authorization": f"Bearer {api_key}"}
+                pfx_r1 = find_prefix_targeting_replica(h, "replica-1", auth_headers=auth_h)
+
+                # Turn 1: warm long prefix (2048 tokens) on replica-1
+                st1, rh1, _ = h.request_json(
+                    "POST",
+                    "/v1/chat/completions",
+                    payload={"model": "model-shared", "messages": [{"role": "user", "content": "long-doc"}]},
+                    headers={
+                        **auth_h,
+                        "X-Tenant-ID": "tenant-probe",
+                        "X-TriPi-Prefix-Digest": pfx_r1,
+                        "X-TriPi-Prefix-Tokens": "2048",
+                    },
+                )
+                self.assertEqual(st1, 200)
+                self.assertEqual(rh1["x-tripi-replica-id"], "replica-1")
+                self.assertEqual(h.ctrl1.ckpt_export_count, 0)
+                self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+
+                # Saturate replica-1 (max_inflight=1) so Turn 2 spills to replica-2!
+                gate = threading.Event()
+                entered = threading.Event()
+                with h.ctrl1.lock:
+                    h.ctrl1.block_gate = gate
+                    h.ctrl1.entered_gate_events = [entered]
+
+                blocker_rc: List[int] = []
+
+                def _hold_r1() -> None:
+                    s, _, _ = h.request_json(
+                        "POST", "/v1/chat/completions", payload={"model": "model-a"}, headers=auth_h
+                    )
+                    blocker_rc.append(s)
+
+                bt = threading.Thread(target=_hold_r1)
+                bt.start()
+                self.assertTrue(entered.wait(timeout=3.0), "blocker did not enter replica-1")
+
+                try:
+                    # Turn 2: spills to replica-2 -> eval_economics() == TRANSFER ->
+                    # live HTTP POST /export on replica-1 -> POST /import on replica-2 with HMAC!
+                    st2, rh2, _ = h.request_json(
+                        "POST",
+                        "/v1/chat/completions",
+                        payload={"model": "model-shared", "messages": [{"role": "user", "content": "follow-up"}]},
+                        headers={
+                            **auth_h,
+                            "X-Tenant-ID": "tenant-probe",
+                            "X-TriPi-Prefix-Digest": pfx_r1,
+                            "X-TriPi-Prefix-Tokens": "2048",
+                        },
+                    )
+                    self.assertEqual(st2, 200)
+                    self.assertEqual(rh2["x-tripi-replica-id"], "replica-2")
+                    self.assertIn("transferred;src=replica-1;dst=replica-2", rh2.get("x-tripi-ckpt-migration", ""))
+                    self.assertIn(f"fmt={sfmt}", rh2.get("x-tripi-ckpt-migration", ""))
+
+                    # Verify live export + import occurred with verified HMAC & exact payload bytes
+                    self.assertEqual(h.ctrl1.ckpt_export_count, 1)
+                    self.assertEqual(h.ctrl2.ckpt_import_count, 1)
+                    self.assertEqual(h.ctrl2.ckpt_last_imported_payload, payload)
+                    self.assertEqual(h.ctrl2.ckpt_last_imported_manifest["state_format"], sfmt)
+                    self.assertIn("x-tripi-ckpt-hmac", h.ctrl1.ckpt_last_export_headers)
+                    self.assertIn("x-tripi-ckpt-hmac", h.ctrl2.ckpt_last_import_headers)
+                    self.assertIn("x-tripi-ckpt-transfer-hmac", h.ctrl2.ckpt_last_import_headers)
+                    self.assertEqual(h.ctrl2.last_headers.get("x-tripi-ckpt-migrated"), "1")
+                finally:
+                    gate.set()
+                    bt.join(timeout=3.0)
+                    with h.ctrl1.lock:
+                        h.ctrl1.block_gate = None
+                self.assertEqual(blocker_rc, [200])
+
+                # Check /router/status metrics & zero secret leaks!
+                st_s, _, status_body = h.request_json("GET", "/router/status", headers=auth_h)
+                self.assertEqual(st_s, 200)
+                self.assertTrue(status_body["ckpt_transfer_enabled"])
+                self.assertEqual(status_body["ckpt_transfers_attempted"], 1)
+                self.assertEqual(status_body["ckpt_transfers_succeeded"], 1)
+                self.assertEqual(status_body["ckpt_transfers_failed"], 0)
+                self.assertEqual(status_body["ckpt_transfer_bytes"], len(payload))
+                self.assertNotIn(peer_secret, json.dumps(status_body))
+                self.assertNotIn(peer_secret, h.log_handler.all_text())
+            finally:
+                h.stop()
+
+    def test_11_ckpt_migration_economics_skip_and_fallback_resilience(self) -> None:
+        peer_secret = "x5-fallback-peer-secret-0123456789abcdef"
+        h = RouterHarness(
+            max_inflight=1,
+            enable_ckpt_transfer=True,
+            ckpt_peer_secret=peer_secret,
+        )
+        # At 200 tok/s prefill & 280 MB/s link (15.9ms fixed rtt+serdes):
+        #   N=1    -> recompute 5.0 ms < transfer 16.1 ms  -> RECOMPUTE_LOCAL
+        #   N=2048 -> recompute 10240 ms >> transfer 398 ms -> TRANSFER
+        h.cfg.ckpt_target_prefill_tps = 200.0
+        h.start()
+        try:
+            # 11a. Short prefix below break-even (prefix_tokens=1 -> RECOMPUTE_LOCAL) ->
+            # ZERO export/import HTTP calls made!
+            pfx_short = "pfx-short-cold"
+            st_skip, rh_skip, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b"},
+                headers={
+                    "X-Tenant-ID": "tenant-probe",
+                    "X-TriPi-Prefix-Digest": pfx_short,
+                    "X-TriPi-Prefix-Tokens": "1",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                },
+            )
+            self.assertEqual(st_skip, 200)
+            self.assertEqual(rh_skip["x-tripi-replica-id"], "replica-2")
+            self.assertIn("skipped;decision=RECOMPUTE_LOCAL", rh_skip.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.ctrl1.ckpt_export_count, 0)
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+            self.assertEqual(h.pool.ckpt_transfers_skipped_economics, 1)
+
+            # 11b. Source export returns 404 -> transparent fallback to local recompute (200 OK)
+            with h.ctrl1.lock:
+                h.ctrl1.ckpt_export_status = 404
+            st_fb1, rh_fb1, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b"},
+                headers={
+                    "X-Tenant-ID": "tenant-probe",
+                    "X-TriPi-Prefix-Digest": pfx_short + "-fb1",
+                    "X-TriPi-Prefix-Tokens": "2048",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                },
+            )
+            self.assertEqual(st_fb1, 200)
+            self.assertIn("fallback-recompute;reason=export_http_404", rh_fb1.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+
+            # 11c. Source returns tampered payload digest -> rejected BEFORE touching destination!
+            with h.ctrl1.lock:
+                h.ctrl1.ckpt_export_status = 200
+                h.ctrl1.ckpt_corrupt_export_payload = True
+            st_fb2, rh_fb2, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b"},
+                headers={
+                    "X-Tenant-ID": "tenant-probe",
+                    "X-TriPi-Prefix-Digest": pfx_short + "-fb2",
+                    "X-TriPi-Prefix-Tokens": "2048",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                },
+            )
+            self.assertEqual(st_fb2, 200)
+            self.assertIn("fallback-recompute;reason=export_invalid_payload", rh_fb2.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+
+            # 11d. Destination import rejects with 409 Conflict -> fallback still returns 200 OK!
+            with h.ctrl1.lock:
+                h.ctrl1.ckpt_corrupt_export_payload = False
+            with h.ctrl2.lock:
+                h.ctrl2.ckpt_import_status = 409
+            st_fb3, rh_fb3, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b"},
+                headers={
+                    "X-Tenant-ID": "tenant-probe",
+                    "X-TriPi-Prefix-Digest": pfx_short + "-fb3",
+                    "X-TriPi-Prefix-Tokens": "2048",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                },
+            )
+            self.assertEqual(st_fb3, 200)
+            self.assertIn("fallback-recompute;reason=import_http_409", rh_fb3.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.pool.ckpt_transfers_failed, 3)
+
+            # 11e. Weak secret (<16 bytes) with enable_ckpt_transfer=True fails closed!
+            with self.assertRaises(ValueError):
+                rr.RouterConfig(enable_ckpt_transfer=True, ckpt_peer_secret="too-short")
+            self.assertNotIn(peer_secret, h.log_handler.all_text())
         finally:
             h.stop()
 

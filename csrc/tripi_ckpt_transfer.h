@@ -92,7 +92,112 @@ typedef enum {
     TRIPI_CKPT_XFER_ERR_OOM                    = -16,
     TRIPI_CKPT_XFER_ERR_UNKNOWN_FLAGS          = -17,
     TRIPI_CKPT_XFER_ERR_PEER_UNTRUSTED         = -18,
+    TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH        = -19,
+    TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID        = -20,
 } TriPiCkptTransferStatus;
+
+/* Supported transferable live checkpoint state formats (Phase 5B / X5). */
+typedef enum {
+    TRIPI_CKPT_FMT_RAW_KV_V1       = 0, /* Generic raw KV + optional aux + optional recurrent blob */
+    TRIPI_CKPT_FMT_V4_SNAPSHOT     = 1, /* Portable TriPi v4 TriPiSnapshot wire format ("TV4S" v1) */
+    TRIPI_CKPT_FMT_MKKV_V2         = 2, /* Gemma-4 MongrelKV compressed page ("MKKV" v2) */
+    TRIPI_CKPT_FMT_HYBRID_CHSP_V1  = 3, /* Cascade 3 Nemotron-H hybrid-state page ("CHSP" v1) */
+    TRIPI_CKPT_FMT_HYBRID_MHSP_V1  = 4, /* Qwen4 hybrid-state page ("MHSP" v1) */
+} TriPiCkptStateFormat;
+
+/* Portable wire framing constants for TriPi v4 TriPiSnapshot ("TV4S" v1). */
+#define TRIPI_CKPT_V4_SNAP_MAGIC            "TV4S"
+#define TRIPI_CKPT_V4_SNAP_MAGIC_LEN        4u
+#define TRIPI_CKPT_V4_SNAP_VERSION          1u
+#define TRIPI_CKPT_V4_SNAP_HEADER_BYTES     48u
+#define TRIPI_CKPT_V4_SNAP_LAYER_DESC_BYTES 32u
+#define TRIPI_CKPT_V4_SNAP_MAX_LAYERS       512u
+#define TRIPI_CKPT_V4_SNAP_MAX_HIDDEN       65536u
+#define TRIPI_CKPT_V4_SNAP_MAX_BLOB_BYTES   (256u * 1024u * 1024u)
+
+enum {
+    TRIPI_CKPT_V4_SNAP_FLAG_NONE            = 0u,
+    TRIPI_CKPT_V4_SNAP_FLAG_HAS_RECURRENT   = (1u << 0),
+    TRIPI_CKPT_V4_SNAP_FLAG_HAS_LAST_HIDDEN = (1u << 1),
+    TRIPI_CKPT_V4_SNAP_FLAG_ALLOWED_MASK    = (TRIPI_CKPT_V4_SNAP_FLAG_HAS_RECURRENT |
+                                               TRIPI_CKPT_V4_SNAP_FLAG_HAS_LAST_HIDDEN),
+};
+
+/* Zero-copy per-layer host view of a TriPi v4 TriPiSnapshot (never carries device pointers). */
+typedef struct {
+    const void *k_data;
+    size_t      k_bytes;
+    const void *v_data;
+    size_t      v_bytes;
+    const void *conv_state;
+    size_t      conv_bytes;
+    const void *gdn_state;
+    size_t      gdn_bytes;
+} TriPiCkptV4LayerView;
+
+/* Host-side input descriptor for serializing a TriPi v4 TriPiSnapshot to "TV4S" v1 wire bytes. */
+typedef struct {
+    uint32_t                    position;
+    uint32_t                    n_layers;
+    uint32_t                    hidden;
+    TriPiKvFormat               k_fmt;
+    TriPiKvFormat               v_fmt;
+    uint64_t                    rng_state;
+    const float                *last_hidden;       /* [hidden] optional when last_hidden_bytes == 0 */
+    size_t                      last_hidden_bytes; /* 0 or hidden * sizeof(float) */
+    const TriPiCkptV4LayerView *layers;            /* [n_layers] */
+} TriPiCkptV4SnapshotView;
+
+/* Byte-derived summary parsed from a validated "TV4S" v1 wire blob. */
+typedef struct {
+    uint32_t      version;
+    uint32_t      flags;
+    uint32_t      position;
+    uint32_t      n_layers;
+    uint32_t      hidden;
+    TriPiKvFormat k_fmt;
+    TriPiKvFormat v_fmt;
+    uint64_t      rng_state;
+    size_t        header_and_kv_bytes; /* header + layer table + all K/V layer payloads */
+    size_t        last_hidden_bytes;   /* aux_state_bytes */
+    size_t        recurrent_bytes;     /* sum(conv_bytes + gdn_bytes) across all layers */
+    size_t        total_bytes;
+    size_t        last_hidden_offset;
+    size_t        kv_offset;
+    size_t        recurrent_offset;
+} TriPiCkptV4SnapshotSummary;
+
+/* Byte-derived summary parsed from a validated Gemma-4 "MKKV" v2 wire page. */
+typedef struct {
+    uint16_t version;
+    uint8_t  scope_id;
+    uint16_t n_kv_heads;
+    uint32_t n_tokens;
+    uint16_t n_layers;
+    uint8_t  quant_mask;
+    bool     has_local;
+    uint64_t layer_mask;
+    size_t   total_bytes;
+} TriPiCkptMkkvV2Info;
+
+/* Byte-derived summary parsed from a validated Cascade "CHSP" v1 or Qwen4 "MHSP" v1 page. */
+typedef struct {
+    TriPiCkptStateFormat state_format; /* TRIPI_CKPT_FMT_HYBRID_CHSP_V1 or _MHSP_V1 */
+    char                 magic[5];     /* "CHSP" or "MHSP" */
+    uint16_t             version;
+    uint16_t             flags;
+    uint32_t             header_bytes;
+    uint32_t             payload_bytes;
+    uint32_t             n_pos;
+    uint32_t             tmax;
+    uint8_t              kv_type;      /* 0 = F16, 1 = Q8_0 */
+    char                 model_sha256[TRIPI_SHA256_HEX];
+    char                 tokenizer_sha256[TRIPI_SHA256_HEX];
+    char                 adapter_sha256[TRIPI_SHA256_HEX];
+    char                 prefix_tokens_sha256[TRIPI_SHA256_HEX];
+    bool                 adapter_nonzero;
+    size_t               total_bytes;
+} TriPiCkptHybridPageInfo;
 
 /* Cross-board transfer-vs-recompute recommendation. */
 typedef enum {
@@ -112,6 +217,7 @@ typedef struct {
     char                   magic[TRIPI_CKPT_XFER_MAGIC_LEN + 1u];
     uint32_t               format_version;
     uint32_t               flags;
+    TriPiCkptStateFormat   state_format;
     bool                   state_complete;
 
     /* Exact model, tokenizer, and adapter composition identities (64 lowercase hex). */
@@ -172,6 +278,9 @@ typedef struct {
     uint64_t                  now_unix_ms;                    /* Current clock in ms (used if max_age_ms or max_future_skew_ms > 0) */
     uint64_t                  max_age_ms;                     /* Reject if now_unix_ms - created_unix_ms > max_age_ms */
     uint64_t                  max_future_skew_ms;             /* Reject if created_unix_ms - now_unix_ms > max_future_skew_ms */
+
+    bool                      check_state_format;             /* If true, enforce manifest.state_format == expected_state_format */
+    TriPiCkptStateFormat      expected_state_format;
 } TriPiCkptTransferExpect;
 
 /* Inputs to transfer-vs-recompute economics evaluation. */
@@ -217,6 +326,8 @@ typedef struct TriPiCkptGenerationGuard TriPiCkptGenerationGuard;
 
 const char *tripi_ckpt_transfer_status_str(TriPiCkptTransferStatus status);
 const char *tripi_ckpt_transfer_decision_str(TriPiCkptTransferDecision decision);
+const char *tripi_ckpt_state_format_name(TriPiCkptStateFormat fmt);
+int         tripi_ckpt_state_format_parse(const char *name, TriPiCkptStateFormat *out_fmt);
 
 /* ---- Cryptographic Primitives (RFC 2104 HMAC-SHA256 & Constant-Time Compare) ---- */
 
@@ -261,6 +372,109 @@ int tripi_ckpt_transfer_bind_kv_profile(
     const TriPiKvAllocConfig *alloc,
     const TriPiKvSlotProfile *prof,
     uint32_t n_tokens
+);
+
+/* ---- Live State Format Codecs & Validators (v4 Snapshot, MKKV v2, CHSP/MHSP v1) ---- */
+
+/* Auto-detect wire payload format by magic prefix (returns RAW_KV_V1 if none match). */
+TriPiCkptStateFormat tripi_ckpt_transfer_detect_payload_format(
+    const void *payload,
+    size_t payload_len
+);
+
+/* Encode a host TriPi v4 TriPiSnapshot view into a portable little-endian "TV4S" v1 blob.
+ * Caller owns *out_blob and releases it with free(). */
+int tripi_ckpt_v4_snapshot_encode(
+    const TriPiCkptV4SnapshotView *src,
+    uint8_t **out_blob,
+    size_t *out_len,
+    TriPiCkptV4SnapshotSummary *out_summary,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Strictly parse and bounds-check a "TV4S" v1 wire blob without copying layer buffers.
+ * Populates optional zero-copy layer views and last_hidden pointer into `blob`. */
+int tripi_ckpt_v4_snapshot_parse(
+    const uint8_t *blob,
+    size_t len,
+    TriPiCkptV4SnapshotSummary *out_summary,
+    TriPiCkptV4LayerView *out_layers_opt,
+    uint32_t max_layers,
+    const float **out_last_hidden_opt,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Strictly validate a Gemma-4 MKKV v2 wire page (header, scope, descriptors, exact size). */
+int tripi_ckpt_mkkv_v2_inspect(
+    const uint8_t *blob,
+    size_t len,
+    TriPiCkptMkkvV2Info *out_info,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Strictly validate a Cascade 3 CHSP v1 or Qwen4 MHSP v1 hybrid-state wire page. */
+int tripi_ckpt_hybrid_page_inspect(
+    const uint8_t *blob,
+    size_t len,
+    TriPiCkptHybridPageInfo *out_info,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Seal a validated live payload into a TCXT0001 manifest (populates state_format,
+ * payload_sha256, section byte counts/digests, flags, and state_complete = true). */
+int tripi_ckpt_transfer_seal_v4_snapshot(
+    TriPiCkptTransferManifest *m,
+    const uint8_t *tv4s_blob,
+    size_t tv4s_len,
+    TriPiCkptV4SnapshotSummary *out_summary_opt,
+    char *err_buf,
+    size_t err_cap
+);
+
+int tripi_ckpt_transfer_seal_mkkv_v2(
+    TriPiCkptTransferManifest *m,
+    const uint8_t *mkkv_blob,
+    size_t mkkv_len,
+    TriPiCkptMkkvV2Info *out_info_opt,
+    char *err_buf,
+    size_t err_cap
+);
+
+int tripi_ckpt_transfer_seal_hybrid_page(
+    TriPiCkptTransferManifest *m,
+    const uint8_t *page_blob,
+    size_t page_len,
+    TriPiCkptHybridPageInfo *out_info_opt,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Validate payload wire format & cross-check against manifest fields (also invoked
+ * automatically by tripi_ckpt_transfer_verify() when payload_data != NULL). */
+int tripi_ckpt_transfer_validate_payload(
+    TriPiCkptStateFormat fmt,
+    const TriPiCkptTransferManifest *m_opt,
+    const void *payload_data,
+    size_t payload_len,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Canonical HMAC-SHA256 authentication tag for POST /v1/internal/checkpoints/export requests. */
+int tripi_ckpt_transfer_sign_export_req(
+    const uint8_t *peer_secret,
+    size_t secret_len,
+    const char *requester_peer_id,
+    const char *model,
+    const char *tenant_id,
+    const char *prefix_digest,
+    const char *handle,
+    uint64_t timestamp_ms,
+    char out_hmac_hex[TRIPI_SHA256_HEX]
 );
 
 /* ---- Peer Signing, Verification & Strict JSON Serialization ---- */

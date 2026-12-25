@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripi-grpc-gateway"
+version = "1.0.0"
+description = "Optional Python grpcio HTTP/2 + Protobuf gateway adapter for TriPi (tripi.inference.v1.TriPiInferenceService)"
+readme = "README.md"
+# Python 3.12 and 3.13 have prebuilt manylinux_aarch64 binary wheels for
+# grpcio, grpcio-tools, and protobuf on CIX P1 (Sky1 / CD8180) ARM64 hosts,
+# enabling zero-C++-compilation installs via:
+#   uv venv --python 3.12 /path/to/tripi_grpc_venv
+#   uv pip install --python /path/to/tripi_grpc_venv/bin/python --only-binary=:all: ./tools/grpc_gateway
+# Verified on CIX P1 ARM64 with Python 3.12.12 + grpcio==1.86.1 + protobuf==7.37.1.
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "grpcio>=1.86.0",
+    "grpcio-tools>=1.86.0",
+    "protobuf>=7.35.1",
+]
+
+[project.scripts]
+tripi-grpc-gateway = "gateway:main"
+
+[tool.setuptools]
+py-modules = [
+    "gateway",
+    "tripi_inference_pb2",
+    "tripi_inference_pb2_grpc",
+]

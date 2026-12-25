@@ -68,6 +68,62 @@ static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
     return true;
 }
 
+static bool checked_add_sz(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return false;
+    *out = a + b;
+    return true;
+}
+
+static bool checked_mul_sz(size_t a, size_t b, size_t *out) {
+    if (a != 0u && b > SIZE_MAX / a) return false;
+    *out = a * b;
+    return true;
+}
+
+static uint16_t rd_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_u64_le(const uint8_t *p) {
+    uint64_t v = 0u;
+    for (int i = 0; i < 8; i++) {
+        v |= ((uint64_t)p[i]) << (i * 8);
+    }
+    return v;
+}
+
+static void wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void wr_u64_le(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+static bool is_valid_state_format(TriPiCkptStateFormat fmt) {
+    return fmt == TRIPI_CKPT_FMT_RAW_KV_V1 ||
+           fmt == TRIPI_CKPT_FMT_V4_SNAPSHOT ||
+           fmt == TRIPI_CKPT_FMT_MKKV_V2 ||
+           fmt == TRIPI_CKPT_FMT_HYBRID_CHSP_V1 ||
+           fmt == TRIPI_CKPT_FMT_HYBRID_MHSP_V1;
+}
+
+static bool is_valid_kv_format_enum(uint32_t fmt) {
+    return fmt <= (uint32_t)TRIPI_KV_K8V4_HAD;
+}
+
 static void sha256_feed_u8(TriPiSha256 *ctx, uint8_t v) {
     tripi_sha256_update(ctx, &v, 1u);
 }
@@ -123,6 +179,8 @@ const char *tripi_ckpt_transfer_status_str(TriPiCkptTransferStatus status) {
         case TRIPI_CKPT_XFER_ERR_OOM:                    return "out_of_memory";
         case TRIPI_CKPT_XFER_ERR_UNKNOWN_FLAGS:          return "unknown_flags";
         case TRIPI_CKPT_XFER_ERR_PEER_UNTRUSTED:         return "peer_untrusted";
+        case TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH:        return "state_format_mismatch";
+        case TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID:        return "payload_wire_invalid";
         default:                                         return "unknown_error";
     }
 }
@@ -134,6 +192,27 @@ const char *tripi_ckpt_transfer_decision_str(TriPiCkptTransferDecision decision)
         case TRIPI_CKPT_DECISION_INDEPENDENT_REPLICA: return "INDEPENDENT_REPLICA";
         default:                                      return "UNKNOWN";
     }
+}
+
+const char *tripi_ckpt_state_format_name(TriPiCkptStateFormat fmt) {
+    switch (fmt) {
+        case TRIPI_CKPT_FMT_RAW_KV_V1:      return "raw_kv_v1";
+        case TRIPI_CKPT_FMT_V4_SNAPSHOT:    return "v4_snapshot";
+        case TRIPI_CKPT_FMT_MKKV_V2:        return "mkkv_v2";
+        case TRIPI_CKPT_FMT_HYBRID_CHSP_V1: return "hybrid_chsp_v1";
+        case TRIPI_CKPT_FMT_HYBRID_MHSP_V1: return "hybrid_mhsp_v1";
+        default:                            return "unknown";
+    }
+}
+
+int tripi_ckpt_state_format_parse(const char *name, TriPiCkptStateFormat *out_fmt) {
+    if (!name || !out_fmt) return TRIPI_CKPT_XFER_ERR_INVALID;
+    if (strcmp(name, "raw_kv_v1") == 0)      { *out_fmt = TRIPI_CKPT_FMT_RAW_KV_V1;      return TRIPI_CKPT_XFER_OK; }
+    if (strcmp(name, "v4_snapshot") == 0)    { *out_fmt = TRIPI_CKPT_FMT_V4_SNAPSHOT;    return TRIPI_CKPT_XFER_OK; }
+    if (strcmp(name, "mkkv_v2") == 0)        { *out_fmt = TRIPI_CKPT_FMT_MKKV_V2;        return TRIPI_CKPT_XFER_OK; }
+    if (strcmp(name, "hybrid_chsp_v1") == 0) { *out_fmt = TRIPI_CKPT_FMT_HYBRID_CHSP_V1; return TRIPI_CKPT_XFER_OK; }
+    if (strcmp(name, "hybrid_mhsp_v1") == 0) { *out_fmt = TRIPI_CKPT_FMT_HYBRID_MHSP_V1; return TRIPI_CKPT_XFER_OK; }
+    return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
 }
 
 /* ---- RFC 2104 HMAC-SHA256 & Constant-Time Equality ---- */
@@ -304,6 +383,7 @@ void tripi_ckpt_transfer_manifest_init(TriPiCkptTransferManifest *m) {
     memcpy(m->magic, TRIPI_CKPT_XFER_MAGIC, TRIPI_CKPT_XFER_MAGIC_LEN + 1u);
     m->format_version = TRIPI_CKPT_XFER_VERSION;
     m->flags = TRIPI_CKPT_FLAG_NONE;
+    m->state_format = TRIPI_CKPT_FMT_RAW_KV_V1;
     m->state_complete = false; /* Fail-closed default until explicitly sealed complete */
     (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, m->adapter_sha256);
     tripi_ckpt_transfer_empty_state_digest(m->aux_state_sha256);
@@ -325,6 +405,943 @@ int tripi_ckpt_transfer_bind_kv_profile(
     }
     m->n_tokens = n_tokens;
     return TRIPI_CKPT_XFER_OK;
+}
+
+/* ============================================================================
+ * Live State Format Codecs & Validators (v4 Snapshot TV4S, MKKV v2, CHSP/MHSP)
+ * ============================================================================ */
+
+TriPiCkptStateFormat tripi_ckpt_transfer_detect_payload_format(
+    const void *payload,
+    size_t payload_len
+) {
+    if (!payload || payload_len < 4u) return TRIPI_CKPT_FMT_RAW_KV_V1;
+    const uint8_t *b = (const uint8_t *)payload;
+    if (memcmp(b, TRIPI_CKPT_V4_SNAP_MAGIC, 4u) == 0) return TRIPI_CKPT_FMT_V4_SNAPSHOT;
+    if (memcmp(b, "MKKV", 4u) == 0)                   return TRIPI_CKPT_FMT_MKKV_V2;
+    if (memcmp(b, "CHSP", 4u) == 0)                   return TRIPI_CKPT_FMT_HYBRID_CHSP_V1;
+    if (memcmp(b, "MHSP", 4u) == 0)                   return TRIPI_CKPT_FMT_HYBRID_MHSP_V1;
+    return TRIPI_CKPT_FMT_RAW_KV_V1;
+}
+
+int tripi_ckpt_v4_snapshot_encode(
+    const TriPiCkptV4SnapshotView *src,
+    uint8_t **out_blob,
+    size_t *out_len,
+    TriPiCkptV4SnapshotSummary *out_summary,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_blob) *out_blob = NULL;
+    if (out_len) *out_len = 0u;
+    if (out_summary) memset(out_summary, 0, sizeof(*out_summary));
+
+    if (!src || !out_blob || !out_len) {
+        set_err(err_buf, err_cap, "TV4S encode: NULL argument");
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    if (src->position == 0u ||
+        src->n_layers == 0u || src->n_layers > TRIPI_CKPT_V4_SNAP_MAX_LAYERS ||
+        src->hidden > TRIPI_CKPT_V4_SNAP_MAX_HIDDEN ||
+        !is_valid_kv_format_enum((uint32_t)src->k_fmt) ||
+        !is_valid_kv_format_enum((uint32_t)src->v_fmt) ||
+        !src->layers) {
+        set_err(err_buf, err_cap, "TV4S encode: invalid snapshot geometry or NULL layers");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    if (src->last_hidden_bytes > 0u) {
+        size_t exp_lh = 0u;
+        if (src->hidden == 0u || !checked_mul_sz((size_t)src->hidden, sizeof(float), &exp_lh) ||
+            src->last_hidden_bytes != exp_lh || !src->last_hidden) {
+            set_err(err_buf, err_cap, "TV4S encode: invalid last_hidden buffer/size");
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    }
+
+    size_t layer_table_bytes = 0u;
+    if (!checked_mul_sz((size_t)src->n_layers, TRIPI_CKPT_V4_SNAP_LAYER_DESC_BYTES, &layer_table_bytes)) {
+        set_err(err_buf, err_cap, "TV4S encode: layer table size overflow");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    size_t kv_bytes_total = 0u;
+    size_t rec_bytes_total = 0u;
+    for (uint32_t l = 0u; l < src->n_layers; l++) {
+        const TriPiCkptV4LayerView *lv = &src->layers[l];
+        if ((lv->k_bytes > 0u && !lv->k_data) ||
+            (lv->v_bytes > 0u && !lv->v_data) ||
+            (lv->conv_bytes > 0u && !lv->conv_state) ||
+            (lv->gdn_bytes > 0u && !lv->gdn_state)) {
+            set_err(err_buf, err_cap, "TV4S encode: layer %u has NULL data with nonzero bytes", l);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        if (!checked_add_sz(kv_bytes_total, lv->k_bytes, &kv_bytes_total) ||
+            !checked_add_sz(kv_bytes_total, lv->v_bytes, &kv_bytes_total) ||
+            !checked_add_sz(rec_bytes_total, lv->conv_bytes, &rec_bytes_total) ||
+            !checked_add_sz(rec_bytes_total, lv->gdn_bytes, &rec_bytes_total)) {
+            set_err(err_buf, err_cap, "TV4S encode: layer byte count overflow");
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    }
+
+    size_t header_and_table = 0u;
+    size_t kv_offset = 0u;
+    size_t rec_offset = 0u;
+    size_t total = 0u;
+    if (!checked_add_sz(TRIPI_CKPT_V4_SNAP_HEADER_BYTES, layer_table_bytes, &header_and_table) ||
+        !checked_add_sz(header_and_table, src->last_hidden_bytes, &kv_offset) ||
+        !checked_add_sz(kv_offset, kv_bytes_total, &rec_offset) ||
+        !checked_add_sz(rec_offset, rec_bytes_total, &total) ||
+        total > TRIPI_CKPT_V4_SNAP_MAX_BLOB_BYTES) {
+        set_err(err_buf, err_cap, "TV4S encode: total blob size overflow or exceeds 256 MiB ceiling");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) {
+        set_err(err_buf, err_cap, "TV4S encode: out of memory allocating %zu bytes", total);
+        return TRIPI_CKPT_XFER_ERR_OOM;
+    }
+
+    uint32_t snap_flags = TRIPI_CKPT_V4_SNAP_FLAG_NONE;
+    if (rec_bytes_total > 0u)        snap_flags |= TRIPI_CKPT_V4_SNAP_FLAG_HAS_RECURRENT;
+    if (src->last_hidden_bytes > 0u) snap_flags |= TRIPI_CKPT_V4_SNAP_FLAG_HAS_LAST_HIDDEN;
+
+    memcpy(buf + 0u, TRIPI_CKPT_V4_SNAP_MAGIC, TRIPI_CKPT_V4_SNAP_MAGIC_LEN);
+    wr_u32_le(buf + 4u,  TRIPI_CKPT_V4_SNAP_VERSION);
+    wr_u32_le(buf + 8u,  snap_flags);
+    wr_u32_le(buf + 12u, src->position);
+    wr_u32_le(buf + 16u, src->n_layers);
+    wr_u32_le(buf + 20u, src->hidden);
+    wr_u32_le(buf + 24u, (uint32_t)src->k_fmt);
+    wr_u32_le(buf + 28u, (uint32_t)src->v_fmt);
+    wr_u64_le(buf + 32u, src->rng_state);
+    wr_u64_le(buf + 40u, (uint64_t)src->last_hidden_bytes);
+
+    size_t pos = TRIPI_CKPT_V4_SNAP_HEADER_BYTES;
+    for (uint32_t l = 0u; l < src->n_layers; l++) {
+        const TriPiCkptV4LayerView *lv = &src->layers[l];
+        wr_u64_le(buf + pos + 0u,  (uint64_t)lv->k_bytes);
+        wr_u64_le(buf + pos + 8u,  (uint64_t)lv->v_bytes);
+        wr_u64_le(buf + pos + 16u, (uint64_t)lv->conv_bytes);
+        wr_u64_le(buf + pos + 24u, (uint64_t)lv->gdn_bytes);
+        pos += TRIPI_CKPT_V4_SNAP_LAYER_DESC_BYTES;
+    }
+
+    if (src->last_hidden_bytes > 0u) {
+        memcpy(buf + pos, src->last_hidden, src->last_hidden_bytes);
+        pos += src->last_hidden_bytes;
+    }
+    for (uint32_t l = 0u; l < src->n_layers; l++) {
+        const TriPiCkptV4LayerView *lv = &src->layers[l];
+        if (lv->k_bytes > 0u) {
+            memcpy(buf + pos, lv->k_data, lv->k_bytes);
+            pos += lv->k_bytes;
+        }
+        if (lv->v_bytes > 0u) {
+            memcpy(buf + pos, lv->v_data, lv->v_bytes);
+            pos += lv->v_bytes;
+        }
+    }
+    for (uint32_t l = 0u; l < src->n_layers; l++) {
+        const TriPiCkptV4LayerView *lv = &src->layers[l];
+        if (lv->conv_bytes > 0u) {
+            memcpy(buf + pos, lv->conv_state, lv->conv_bytes);
+            pos += lv->conv_bytes;
+        }
+        if (lv->gdn_bytes > 0u) {
+            memcpy(buf + pos, lv->gdn_state, lv->gdn_bytes);
+            pos += lv->gdn_bytes;
+        }
+    }
+
+    if (out_summary) {
+        out_summary->version            = TRIPI_CKPT_V4_SNAP_VERSION;
+        out_summary->flags              = snap_flags;
+        out_summary->position           = src->position;
+        out_summary->n_layers           = src->n_layers;
+        out_summary->hidden             = src->hidden;
+        out_summary->k_fmt              = src->k_fmt;
+        out_summary->v_fmt              = src->v_fmt;
+        out_summary->rng_state          = src->rng_state;
+        out_summary->header_and_kv_bytes = header_and_table + kv_bytes_total;
+        out_summary->last_hidden_bytes  = src->last_hidden_bytes;
+        out_summary->recurrent_bytes    = rec_bytes_total;
+        out_summary->total_bytes        = total;
+        out_summary->last_hidden_offset = header_and_table;
+        out_summary->kv_offset          = kv_offset;
+        out_summary->recurrent_offset   = rec_offset;
+    }
+
+    *out_blob = buf;
+    *out_len = total;
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_v4_snapshot_parse(
+    const uint8_t *blob,
+    size_t len,
+    TriPiCkptV4SnapshotSummary *out_summary,
+    TriPiCkptV4LayerView *out_layers_opt,
+    uint32_t max_layers,
+    const float **out_last_hidden_opt,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_summary) memset(out_summary, 0, sizeof(*out_summary));
+    if (out_last_hidden_opt) *out_last_hidden_opt = NULL;
+
+    if (!blob || len < TRIPI_CKPT_V4_SNAP_HEADER_BYTES) {
+        set_err(err_buf, err_cap, "TV4S parse: buffer NULL or shorter than 48-byte header");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (len > TRIPI_CKPT_V4_SNAP_MAX_BLOB_BYTES) {
+        set_err(err_buf, err_cap, "TV4S parse: blob exceeds 256 MiB ceiling");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (memcmp(blob, TRIPI_CKPT_V4_SNAP_MAGIC, TRIPI_CKPT_V4_SNAP_MAGIC_LEN) != 0) {
+        set_err(err_buf, err_cap, "TV4S parse: magic mismatch (expected TV4S)");
+        return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
+    }
+
+    uint32_t version  = rd_u32_le(blob + 4u);
+    uint32_t flags    = rd_u32_le(blob + 8u);
+    uint32_t position = rd_u32_le(blob + 12u);
+    uint32_t n_layers = rd_u32_le(blob + 16u);
+    uint32_t hidden   = rd_u32_le(blob + 20u);
+    uint32_t k_fmt    = rd_u32_le(blob + 24u);
+    uint32_t v_fmt    = rd_u32_le(blob + 28u);
+    uint64_t rng      = rd_u64_le(blob + 32u);
+    uint64_t lh_u64   = rd_u64_le(blob + 40u);
+
+    if (version != TRIPI_CKPT_V4_SNAP_VERSION) {
+        set_err(err_buf, err_cap, "TV4S parse: unsupported version %u", version);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if ((flags & ~TRIPI_CKPT_V4_SNAP_FLAG_ALLOWED_MASK) != 0u) {
+        set_err(err_buf, err_cap, "TV4S parse: unknown flags 0x%08x", flags);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (position == 0u || n_layers == 0u || n_layers > TRIPI_CKPT_V4_SNAP_MAX_LAYERS ||
+        hidden > TRIPI_CKPT_V4_SNAP_MAX_HIDDEN ||
+        !is_valid_kv_format_enum(k_fmt) || !is_valid_kv_format_enum(v_fmt)) {
+        set_err(err_buf, err_cap, "TV4S parse: invalid header geometry");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (lh_u64 > (uint64_t)len) {
+        set_err(err_buf, err_cap, "TV4S parse: last_hidden_bytes exceeds blob length");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    size_t lh_bytes = (size_t)lh_u64;
+    if ((flags & TRIPI_CKPT_V4_SNAP_FLAG_HAS_LAST_HIDDEN) != 0u) {
+        size_t exp_lh = 0u;
+        if (hidden == 0u || !checked_mul_sz((size_t)hidden, sizeof(float), &exp_lh) ||
+            lh_bytes != exp_lh) {
+            set_err(err_buf, err_cap, "TV4S parse: HAS_LAST_HIDDEN mismatch with hidden*4");
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    } else if (lh_bytes != 0u) {
+        set_err(err_buf, err_cap, "TV4S parse: last_hidden_bytes > 0 without HAS_LAST_HIDDEN flag");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    size_t table_bytes = 0u;
+    size_t header_and_table = 0u;
+    if (!checked_mul_sz((size_t)n_layers, TRIPI_CKPT_V4_SNAP_LAYER_DESC_BYTES, &table_bytes) ||
+        !checked_add_sz(TRIPI_CKPT_V4_SNAP_HEADER_BYTES, table_bytes, &header_and_table) ||
+        header_and_table > len) {
+        set_err(err_buf, err_cap, "TV4S parse: truncated layer table");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    size_t kv_bytes_total = 0u;
+    size_t rec_bytes_total = 0u;
+    for (uint32_t l = 0u; l < n_layers; l++) {
+        const uint8_t *d = blob + TRIPI_CKPT_V4_SNAP_HEADER_BYTES +
+                           (size_t)l * TRIPI_CKPT_V4_SNAP_LAYER_DESC_BYTES;
+        uint64_t kb = rd_u64_le(d + 0u);
+        uint64_t vb = rd_u64_le(d + 8u);
+        uint64_t cb = rd_u64_le(d + 16u);
+        uint64_t gb = rd_u64_le(d + 24u);
+        if (kb > (uint64_t)len || vb > (uint64_t)len ||
+            cb > (uint64_t)len || gb > (uint64_t)len) {
+            set_err(err_buf, err_cap, "TV4S parse: layer %u section size exceeds blob", l);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        if (!checked_add_sz(kv_bytes_total, (size_t)kb, &kv_bytes_total) ||
+            !checked_add_sz(kv_bytes_total, (size_t)vb, &kv_bytes_total) ||
+            !checked_add_sz(rec_bytes_total, (size_t)cb, &rec_bytes_total) ||
+            !checked_add_sz(rec_bytes_total, (size_t)gb, &rec_bytes_total)) {
+            set_err(err_buf, err_cap, "TV4S parse: section size sum overflow");
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    }
+
+    if (((flags & TRIPI_CKPT_V4_SNAP_FLAG_HAS_RECURRENT) != 0u) != (rec_bytes_total > 0u)) {
+        set_err(err_buf, err_cap, "TV4S parse: HAS_RECURRENT flag inconsistent with layer recurrent bytes");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    size_t kv_offset = 0u;
+    size_t rec_offset = 0u;
+    size_t total = 0u;
+    if (!checked_add_sz(header_and_table, lh_bytes, &kv_offset) ||
+        !checked_add_sz(kv_offset, kv_bytes_total, &rec_offset) ||
+        !checked_add_sz(rec_offset, rec_bytes_total, &total) ||
+        total != len) {
+        set_err(err_buf, err_cap, "TV4S parse: expected %zu bytes, got %zu", total, len);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    if (out_layers_opt) {
+        if (max_layers < n_layers) {
+            set_err(err_buf, err_cap, "TV4S parse: out_layers capacity %u < n_layers %u",
+                    max_layers, n_layers);
+            return TRIPI_CKPT_XFER_ERR_BUFFER_TOO_SMALL;
+        }
+        size_t kv_p = kv_offset;
+        size_t rec_p = rec_offset;
+        for (uint32_t l = 0u; l < n_layers; l++) {
+            const uint8_t *d = blob + TRIPI_CKPT_V4_SNAP_HEADER_BYTES +
+                               (size_t)l * TRIPI_CKPT_V4_SNAP_LAYER_DESC_BYTES;
+            size_t kb = (size_t)rd_u64_le(d + 0u);
+            size_t vb = (size_t)rd_u64_le(d + 8u);
+            size_t cb = (size_t)rd_u64_le(d + 16u);
+            size_t gb = (size_t)rd_u64_le(d + 24u);
+            out_layers_opt[l].k_data     = (kb > 0u) ? (const void *)(blob + kv_p) : NULL;
+            out_layers_opt[l].k_bytes    = kb;
+            kv_p += kb;
+            out_layers_opt[l].v_data     = (vb > 0u) ? (const void *)(blob + kv_p) : NULL;
+            out_layers_opt[l].v_bytes    = vb;
+            kv_p += vb;
+            out_layers_opt[l].conv_state = (cb > 0u) ? (const void *)(blob + rec_p) : NULL;
+            out_layers_opt[l].conv_bytes = cb;
+            rec_p += cb;
+            out_layers_opt[l].gdn_state  = (gb > 0u) ? (const void *)(blob + rec_p) : NULL;
+            out_layers_opt[l].gdn_bytes  = gb;
+            rec_p += gb;
+        }
+    }
+
+    if (out_last_hidden_opt && lh_bytes > 0u) {
+        *out_last_hidden_opt = (const float *)(const void *)(blob + header_and_table);
+    }
+
+    if (out_summary) {
+        out_summary->version             = version;
+        out_summary->flags               = flags;
+        out_summary->position            = position;
+        out_summary->n_layers            = n_layers;
+        out_summary->hidden              = hidden;
+        out_summary->k_fmt               = (TriPiKvFormat)k_fmt;
+        out_summary->v_fmt               = (TriPiKvFormat)v_fmt;
+        out_summary->rng_state           = rng;
+        out_summary->header_and_kv_bytes = header_and_table + kv_bytes_total;
+        out_summary->last_hidden_bytes   = lh_bytes;
+        out_summary->recurrent_bytes     = rec_bytes_total;
+        out_summary->total_bytes         = total;
+        out_summary->last_hidden_offset  = header_and_table;
+        out_summary->kv_offset           = kv_offset;
+        out_summary->recurrent_offset    = rec_offset;
+    }
+
+    return TRIPI_CKPT_XFER_OK;
+}
+
+/* Self-contained MKKV v2 wire scope tables matching csrc/tripi_mkkv.c bit-for-bit. */
+static bool mkkv_is_global_layer(uint16_t layer_id) {
+    return layer_id == 5u || layer_id == 11u || layer_id == 17u ||
+           layer_id == 23u || layer_id == 29u || layer_id == 35u || layer_id == 41u;
+}
+
+static int mkkv_scope_layers(uint8_t scope_id, const uint16_t **out_ids, size_t *out_n) {
+    static const uint16_t s0[] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 };
+    static const uint16_t s1[] = { 17,18,19,20,21,22,23 };
+    static const uint16_t s2[] = { 22,23 };
+    static const uint16_t s3[] = { 23 };
+    static const uint16_t s4[] = { 5,11,17,23 };
+    static const uint16_t s5[] = { 5,11,17,22,23 };
+    static const uint16_t s6[] = { 5,11,17,18,19,20,21,22,23 };
+    static const uint16_t s7[] = { 11,12,13,14,15,16,17,18,19,20,21,22,23 };
+    switch (scope_id) {
+        case 0u: *out_ids = s0; *out_n = sizeof(s0) / sizeof(s0[0]); return 0;
+        case 1u: *out_ids = s1; *out_n = sizeof(s1) / sizeof(s1[0]); return 0;
+        case 2u: *out_ids = s2; *out_n = sizeof(s2) / sizeof(s2[0]); return 0;
+        case 3u: *out_ids = s3; *out_n = sizeof(s3) / sizeof(s3[0]); return 0;
+        case 4u: *out_ids = s4; *out_n = sizeof(s4) / sizeof(s4[0]); return 0;
+        case 5u: *out_ids = s5; *out_n = sizeof(s5) / sizeof(s5[0]); return 0;
+        case 6u: *out_ids = s6; *out_n = sizeof(s6) / sizeof(s6[0]); return 0;
+        case 7u: *out_ids = s7; *out_n = sizeof(s7) / sizeof(s7[0]); return 0;
+        default: return -1;
+    }
+}
+
+int tripi_ckpt_mkkv_v2_inspect(
+    const uint8_t *blob,
+    size_t len,
+    TriPiCkptMkkvV2Info *out_info,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+
+    if (!blob || len < 20u) {
+        set_err(err_buf, err_cap, "MKKV v2 inspect: buffer NULL or shorter than 20-byte header");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (len > (256u * 1024u * 1024u)) {
+        set_err(err_buf, err_cap, "MKKV v2 inspect: blob exceeds 256 MiB ceiling");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (memcmp(blob, "MKKV", 4u) != 0) {
+        set_err(err_buf, err_cap, "MKKV v2 inspect: magic mismatch (expected MKKV)");
+        return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
+    }
+
+    uint16_t version    = rd_u16_le(blob + 4u);
+    uint8_t  scope_id   = blob[6u];
+    uint8_t  quant_byte = blob[7u];
+    uint16_t group_size = rd_u16_le(blob + 8u);
+    uint16_t n_kv_heads = rd_u16_le(blob + 10u);
+    uint32_t n_tokens   = rd_u32_le(blob + 12u);
+    uint16_t n_layers   = rd_u16_le(blob + 16u);
+    uint16_t flags      = rd_u16_le(blob + 18u);
+
+    if (version != 2u || quant_byte != 0xFFu || group_size != 0u || flags != 0u) {
+        set_err(err_buf, err_cap,
+                "MKKV v2 inspect: invalid v2 header (ver=%u quant=0x%02x gs=%u flags=0x%04x)",
+                (unsigned)version, (unsigned)quant_byte, (unsigned)group_size, (unsigned)flags);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (n_tokens == 0u || n_kv_heads != 2u) {
+        set_err(err_buf, err_cap, "MKKV v2 inspect: invalid n_tokens=%u or n_kv_heads=%u",
+                n_tokens, (unsigned)n_kv_heads);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    const uint16_t *exp_ids = NULL;
+    size_t exp_n_layers = 0u;
+    if (mkkv_scope_layers(scope_id, &exp_ids, &exp_n_layers) != 0 || (size_t)n_layers != exp_n_layers) {
+        set_err(err_buf, err_cap, "MKKV v2 inspect: invalid scope_id %u or layer count %u",
+                (unsigned)scope_id, (unsigned)n_layers);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    size_t pos = 20u;
+    uint8_t qmask = 0u;
+    uint64_t lmask = 0u;
+    bool has_local = false;
+
+    for (size_t i = 0u; i < exp_n_layers; i++) {
+        size_t desc_end = 0u;
+        if (!checked_add_sz(pos, 24u, &desc_end) || desc_end > len) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: truncated layer[%zu] descriptor", i);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        const uint8_t *d = blob + pos;
+        uint16_t layer_id = rd_u16_le(d + 0u);
+        uint16_t head_dim = rd_u16_le(d + 2u);
+        uint8_t  q_id     = d[4u]; /* 1=bf16, 2=int8_g32, 3=int4_g32 */
+        uint8_t  l_gs     = d[5u];
+        if (layer_id != exp_ids[i]) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: layer[%zu] id %u != expected %u",
+                    i, (unsigned)layer_id, (unsigned)exp_ids[i]);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        bool is_global = mkkv_is_global_layer(layer_id);
+        uint16_t exp_hd = is_global ? 512u : 256u;
+        if (head_dim != exp_hd || d[6u] != 0u || d[7u] != 0u) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u invalid head_dim or reserved bytes",
+                    (unsigned)layer_id);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        if (!is_global) has_local = true;
+        if (layer_id < 64u) lmask |= (1ULL << layer_id);
+
+        uint8_t exp_gs = 0u;
+        size_t elems = 0u, t = 0u;
+        if (!checked_mul_sz((size_t)n_tokens, (size_t)n_kv_heads, &t) ||
+            !checked_mul_sz(t, (size_t)head_dim, &elems)) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: element count overflow");
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        size_t exp_data_len = 0u, exp_scale_len = 0u;
+        if (q_id == 1u) {
+            exp_gs = 0u;
+            qmask |= (1u << 0);
+            if (!checked_mul_sz(elems, 2u, &exp_data_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            exp_scale_len = 0u;
+        } else if (q_id == 2u) {
+            exp_gs = 32u;
+            qmask |= (1u << 1);
+            exp_data_len = elems;
+            if (!checked_mul_sz(elems / 32u, 2u, &exp_scale_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        } else if (q_id == 3u) {
+            exp_gs = 32u;
+            qmask |= (1u << 2);
+            exp_data_len = elems / 2u;
+            if (!checked_mul_sz(elems / 32u, 2u, &exp_scale_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        } else {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: invalid layer quant_id %u", (unsigned)q_id);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        if (l_gs != exp_gs) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u group_size %u != %u",
+                    (unsigned)layer_id, (unsigned)l_gs, (unsigned)exp_gs);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+
+        size_t k_len  = (size_t)rd_u32_le(d + 8u);
+        size_t v_len  = (size_t)rd_u32_le(d + 12u);
+        size_t ks_len = (size_t)rd_u32_le(d + 16u);
+        size_t vs_len = (size_t)rd_u32_le(d + 20u);
+        if (k_len != exp_data_len || v_len != exp_data_len ||
+            ks_len != exp_scale_len || vs_len != exp_scale_len) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u payload/scale byte length mismatch",
+                    (unsigned)layer_id);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+
+        pos = desc_end;
+        size_t next_pos = 0u;
+        if (!checked_add_sz(pos, k_len, &next_pos) ||
+            !checked_add_sz(next_pos, v_len, &next_pos) ||
+            !checked_add_sz(next_pos, ks_len, &next_pos) ||
+            !checked_add_sz(next_pos, vs_len, &next_pos) ||
+            next_pos > len) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: truncated layer %u tensor bytes",
+                    (unsigned)layer_id);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        pos = next_pos;
+    }
+
+    if (pos != len) {
+        set_err(err_buf, err_cap, "MKKV v2 inspect: trailing bytes (%zu != %zu)", pos, len);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    if (out_info) {
+        out_info->version     = version;
+        out_info->scope_id    = scope_id;
+        out_info->n_kv_heads  = n_kv_heads;
+        out_info->n_tokens    = n_tokens;
+        out_info->n_layers    = n_layers;
+        out_info->quant_mask  = qmask;
+        out_info->has_local   = has_local;
+        out_info->layer_mask  = lmask;
+        out_info->total_bytes = len;
+    }
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_hybrid_page_inspect(
+    const uint8_t *blob,
+    size_t len,
+    TriPiCkptHybridPageInfo *out_info,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+
+    if (!blob || len < 152u) {
+        set_err(err_buf, err_cap, "hybrid page inspect: buffer NULL or shorter than 152-byte envelope");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (len > (256u * 1024u * 1024u)) {
+        set_err(err_buf, err_cap, "hybrid page inspect: page exceeds 256 MiB transport ceiling");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    TriPiCkptStateFormat fmt;
+    if (memcmp(blob, "CHSP", 4u) == 0) {
+        fmt = TRIPI_CKPT_FMT_HYBRID_CHSP_V1;
+    } else if (memcmp(blob, "MHSP", 4u) == 0) {
+        fmt = TRIPI_CKPT_FMT_HYBRID_MHSP_V1;
+    } else {
+        set_err(err_buf, err_cap, "hybrid page inspect: unknown magic (expected CHSP or MHSP)");
+        return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
+    }
+
+    uint16_t version       = rd_u16_le(blob + 4u);
+    uint16_t flags         = rd_u16_le(blob + 6u);
+    uint32_t header_bytes  = rd_u32_le(blob + 8u);
+    uint32_t payload_bytes = rd_u32_le(blob + 12u);
+    uint32_t n_pos         = rd_u32_le(blob + 16u);
+    uint32_t tmax          = rd_u32_le(blob + 20u);
+
+    if (version != 1u) {
+        set_err(err_buf, err_cap, "hybrid page inspect: unsupported version %u", (unsigned)version);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (flags != 0u) {
+        set_err(err_buf, err_cap, "hybrid page inspect: non-zero flags 0x%04x rejected", (unsigned)flags);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (header_bytes < 152u || payload_bytes == 0u || n_pos == 0u || tmax == 0u || n_pos > tmax) {
+        set_err(err_buf, err_cap, "hybrid page inspect: invalid header/payload/position bounds");
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    size_t total = 0u;
+    if (!checked_add_sz((size_t)header_bytes, (size_t)payload_bytes, &total) || total != len) {
+        set_err(err_buf, err_cap, "hybrid page inspect: header(%u)+payload(%u) != len(%zu)",
+                header_bytes, payload_bytes, len);
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+
+    uint8_t kv_type = 0u;
+    if (fmt == TRIPI_CKPT_FMT_HYBRID_CHSP_V1) {
+        /* CHSP family header: 13*u32 (52B) + kv_type u8 + last_hidden_valid u8 + pc_len u16 + lp_len u16 = 58B */
+        if (header_bytes < 152u + 58u) {
+            set_err(err_buf, err_cap, "CHSP inspect: header_bytes %u < 210", header_bytes);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        const uint8_t *fh = blob + 152u;
+        kv_type = fh[52u];
+        uint8_t lh_valid = fh[53u];
+        uint16_t pc_len = rd_u16_le(fh + 54u);
+        uint16_t lp_len = rd_u16_le(fh + 56u);
+        if (kv_type > 1u || lh_valid > 1u) {
+            set_err(err_buf, err_cap, "CHSP inspect: invalid kv_type=%u or last_hidden_valid=%u",
+                    (unsigned)kv_type, (unsigned)lh_valid);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        if ((size_t)header_bytes != 152u + 58u + (size_t)pc_len + (size_t)lp_len) {
+            set_err(err_buf, err_cap, "CHSP inspect: header_bytes mismatch with contract/pattern lengths");
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    } else {
+        /* MHSP family header: 18*u32 (72B) + kv_type u8 + has_mtp u8 + enable_thinking u8 + reserved u8 = 76B -> 228B */
+        if (header_bytes != 228u) {
+            set_err(err_buf, err_cap, "MHSP inspect: header_bytes %u != 228", header_bytes);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        const uint8_t *fh = blob + 152u;
+        kv_type = fh[72u];
+        uint8_t has_mtp = fh[73u];
+        uint8_t en_think = fh[74u];
+        uint8_t reserved = fh[75u];
+        if (kv_type > 1u || has_mtp > 1u || en_think != 0u || reserved != 0u) {
+            set_err(err_buf, err_cap, "MHSP inspect: invalid family flags (kv=%u mtp=%u think=%u rsv=%u)",
+                    (unsigned)kv_type, (unsigned)has_mtp, (unsigned)en_think, (unsigned)reserved);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    }
+
+    if (out_info) {
+        out_info->state_format  = fmt;
+        memcpy(out_info->magic, blob, 4u);
+        out_info->magic[4u]     = '\0';
+        out_info->version       = version;
+        out_info->flags         = flags;
+        out_info->header_bytes  = header_bytes;
+        out_info->payload_bytes = payload_bytes;
+        out_info->n_pos         = n_pos;
+        out_info->tmax          = tmax;
+        out_info->kv_type       = kv_type;
+        tripi_sha256_hex(blob + 24u,  out_info->model_sha256);
+        tripi_sha256_hex(blob + 56u,  out_info->tokenizer_sha256);
+        tripi_sha256_hex(blob + 88u,  out_info->adapter_sha256);
+        tripi_sha256_hex(blob + 120u, out_info->prefix_tokens_sha256);
+        uint8_t acc = 0u;
+        for (size_t i = 0u; i < TRIPI_SHA256_BYTES; i++) acc |= blob[88u + i];
+        out_info->adapter_nonzero = (acc != 0u);
+        out_info->total_bytes   = len;
+    }
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_transfer_seal_v4_snapshot(
+    TriPiCkptTransferManifest *m,
+    const uint8_t *tv4s_blob,
+    size_t tv4s_len,
+    TriPiCkptV4SnapshotSummary *out_summary_opt,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!m || !tv4s_blob || tv4s_len == 0u) {
+        set_err(err_buf, err_cap, "seal_v4_snapshot: invalid argument");
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    TriPiCkptV4SnapshotSummary sum;
+    int rc = tripi_ckpt_v4_snapshot_parse(tv4s_blob, tv4s_len, &sum, NULL, 0u, NULL, err_buf, err_cap);
+    if (rc != TRIPI_CKPT_XFER_OK) return rc;
+
+    if (m->n_tokens > 0u && m->n_tokens != sum.position) {
+        set_err(err_buf, err_cap, "seal_v4_snapshot: manifest n_tokens=%u != TV4S position=%u",
+                m->n_tokens, sum.position);
+        return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+    }
+    m->state_format = TRIPI_CKPT_FMT_V4_SNAPSHOT;
+    m->n_tokens = sum.position;
+    m->kv_payload_bytes = (uint64_t)sum.header_and_kv_bytes;
+    m->aux_state_bytes = (uint64_t)sum.last_hidden_bytes;
+    m->recurrent_state_bytes = (uint64_t)sum.recurrent_bytes;
+
+    if (sum.last_hidden_bytes > 0u) {
+        m->flags |= TRIPI_CKPT_FLAG_HAS_AUX_STATE;
+        tripi_sha256_bytes_hex(tv4s_blob + sum.last_hidden_offset, sum.last_hidden_bytes, m->aux_state_sha256);
+    } else {
+        m->flags &= ~TRIPI_CKPT_FLAG_HAS_AUX_STATE;
+        tripi_ckpt_transfer_empty_state_digest(m->aux_state_sha256);
+    }
+
+    if (sum.recurrent_bytes > 0u) {
+        m->flags |= TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE;
+        tripi_sha256_bytes_hex(tv4s_blob + sum.recurrent_offset, sum.recurrent_bytes, m->recurrent_state_sha256);
+    } else {
+        m->flags &= ~TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE;
+        tripi_ckpt_transfer_empty_state_digest(m->recurrent_state_sha256);
+    }
+
+    tripi_sha256_bytes_hex(tv4s_blob, tv4s_len, m->payload_sha256);
+    m->state_complete = true;
+    if (out_summary_opt) *out_summary_opt = sum;
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_transfer_seal_mkkv_v2(
+    TriPiCkptTransferManifest *m,
+    const uint8_t *mkkv_blob,
+    size_t mkkv_len,
+    TriPiCkptMkkvV2Info *out_info_opt,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!m || !mkkv_blob || mkkv_len == 0u) {
+        set_err(err_buf, err_cap, "seal_mkkv_v2: invalid argument");
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    TriPiCkptMkkvV2Info info;
+    int rc = tripi_ckpt_mkkv_v2_inspect(mkkv_blob, mkkv_len, &info, err_buf, err_cap);
+    if (rc != TRIPI_CKPT_XFER_OK) return rc;
+
+    if (m->n_tokens > 0u && m->n_tokens != info.n_tokens) {
+        set_err(err_buf, err_cap, "seal_mkkv_v2: manifest n_tokens=%u != MKKV v2 n_tokens=%u",
+                m->n_tokens, info.n_tokens);
+        return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+    }
+
+    m->state_format = TRIPI_CKPT_FMT_MKKV_V2;
+    m->n_tokens = info.n_tokens;
+    m->kv_payload_bytes = (uint64_t)mkkv_len;
+    m->aux_state_bytes = 0u;
+    m->recurrent_state_bytes = 0u;
+    m->flags &= ~(TRIPI_CKPT_FLAG_HAS_AUX_STATE | TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE);
+    tripi_ckpt_transfer_empty_state_digest(m->aux_state_sha256);
+    tripi_ckpt_transfer_empty_state_digest(m->recurrent_state_sha256);
+    tripi_sha256_bytes_hex(mkkv_blob, mkkv_len, m->payload_sha256);
+    m->state_complete = true;
+    if (out_info_opt) *out_info_opt = info;
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_transfer_seal_hybrid_page(
+    TriPiCkptTransferManifest *m,
+    const uint8_t *page_blob,
+    size_t page_len,
+    TriPiCkptHybridPageInfo *out_info_opt,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!m || !page_blob || page_len == 0u) {
+        set_err(err_buf, err_cap, "seal_hybrid_page: invalid argument");
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    TriPiCkptHybridPageInfo info;
+    int rc = tripi_ckpt_hybrid_page_inspect(page_blob, page_len, &info, err_buf, err_cap);
+    if (rc != TRIPI_CKPT_XFER_OK) return rc;
+
+    if (m->n_tokens > 0u && m->n_tokens != info.n_pos) {
+        set_err(err_buf, err_cap, "seal_hybrid_page: manifest n_tokens=%u != %s n_pos=%u",
+                m->n_tokens, info.magic, info.n_pos);
+        return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+    }
+
+    m->state_format = info.state_format;
+    m->n_tokens = info.n_pos;
+    memcpy(m->model_sha256, info.model_sha256, TRIPI_SHA256_HEX);
+    memcpy(m->tokenizer_sha256, info.tokenizer_sha256, TRIPI_SHA256_HEX);
+    memcpy(m->prefix_tokens_sha256, info.prefix_tokens_sha256, TRIPI_SHA256_HEX);
+    if (info.adapter_nonzero) {
+        memcpy(m->adapter_sha256, info.adapter_sha256, TRIPI_SHA256_HEX);
+        m->flags |= TRIPI_CKPT_FLAG_HAS_ADAPTERS;
+    }
+
+    m->kv_payload_bytes = (uint64_t)info.header_bytes;
+    m->aux_state_bytes = 0u;
+    m->recurrent_state_bytes = (uint64_t)info.payload_bytes;
+    m->flags &= ~TRIPI_CKPT_FLAG_HAS_AUX_STATE;
+    m->flags |= TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE;
+    tripi_ckpt_transfer_empty_state_digest(m->aux_state_sha256);
+    tripi_sha256_bytes_hex(page_blob + info.header_bytes, info.payload_bytes, m->recurrent_state_sha256);
+    tripi_sha256_bytes_hex(page_blob, page_len, m->payload_sha256);
+    m->state_complete = true;
+    if (out_info_opt) *out_info_opt = info;
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_transfer_validate_payload(
+    TriPiCkptStateFormat fmt,
+    const TriPiCkptTransferManifest *m_opt,
+    const void *payload_data,
+    size_t payload_len,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!payload_data || payload_len == 0u || !is_valid_state_format(fmt)) {
+        set_err(err_buf, err_cap, "validate_payload: invalid argument or state_format");
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    const uint8_t *bytes = (const uint8_t *)payload_data;
+
+    if (fmt == TRIPI_CKPT_FMT_RAW_KV_V1) {
+        return TRIPI_CKPT_XFER_OK;
+    }
+
+    if (fmt == TRIPI_CKPT_FMT_V4_SNAPSHOT) {
+        TriPiCkptV4SnapshotSummary sum;
+        int rc = tripi_ckpt_v4_snapshot_parse(bytes, payload_len, &sum, NULL, 0u, NULL, err_buf, err_cap);
+        if (rc != TRIPI_CKPT_XFER_OK) return rc;
+        if (m_opt) {
+            if (sum.position != m_opt->n_tokens) {
+                set_err(err_buf, err_cap, "TV4S position %u != manifest n_tokens %u",
+                        sum.position, m_opt->n_tokens);
+                return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+            }
+            if ((uint64_t)sum.header_and_kv_bytes != m_opt->kv_payload_bytes ||
+                (uint64_t)sum.last_hidden_bytes != m_opt->aux_state_bytes ||
+                (uint64_t)sum.recurrent_bytes != m_opt->recurrent_state_bytes) {
+                set_err(err_buf, err_cap, "TV4S section byte counts do not match manifest");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if (sum.last_hidden_bytes > 0u) {
+                char aux_hex[TRIPI_SHA256_HEX];
+                tripi_sha256_bytes_hex(bytes + sum.last_hidden_offset, sum.last_hidden_bytes, aux_hex);
+                if (!tripi_ckpt_ct_eq(aux_hex, m_opt->aux_state_sha256, 64u)) {
+                    set_err(err_buf, err_cap, "TV4S last_hidden SHA-256 mismatch vs manifest aux_state_sha256");
+                    return TRIPI_CKPT_XFER_ERR_AUX_RECURRENT_MISMATCH;
+                }
+            }
+            if (sum.recurrent_bytes > 0u) {
+                char rec_hex[TRIPI_SHA256_HEX];
+                tripi_sha256_bytes_hex(bytes + sum.recurrent_offset, sum.recurrent_bytes, rec_hex);
+                if (!tripi_ckpt_ct_eq(rec_hex, m_opt->recurrent_state_sha256, 64u)) {
+                    set_err(err_buf, err_cap, "TV4S recurrent SHA-256 mismatch vs manifest recurrent_state_sha256");
+                    return TRIPI_CKPT_XFER_ERR_AUX_RECURRENT_MISMATCH;
+                }
+            }
+        }
+        return TRIPI_CKPT_XFER_OK;
+    }
+
+    if (fmt == TRIPI_CKPT_FMT_MKKV_V2) {
+        TriPiCkptMkkvV2Info info;
+        int rc = tripi_ckpt_mkkv_v2_inspect(bytes, payload_len, &info, err_buf, err_cap);
+        if (rc != TRIPI_CKPT_XFER_OK) return rc;
+        if (m_opt) {
+            if (info.n_tokens != m_opt->n_tokens) {
+                set_err(err_buf, err_cap, "MKKV v2 n_tokens %u != manifest n_tokens %u",
+                        info.n_tokens, m_opt->n_tokens);
+                return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+            }
+            if ((uint64_t)payload_len != m_opt->kv_payload_bytes ||
+                m_opt->aux_state_bytes != 0u || m_opt->recurrent_state_bytes != 0u) {
+                set_err(err_buf, err_cap, "MKKV v2 byte accounting mismatch with manifest");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+        }
+        return TRIPI_CKPT_XFER_OK;
+    }
+
+    /* HYBRID_CHSP_V1 / HYBRID_MHSP_V1 */
+    TriPiCkptHybridPageInfo hinfo;
+    int rc = tripi_ckpt_hybrid_page_inspect(bytes, payload_len, &hinfo, err_buf, err_cap);
+    if (rc != TRIPI_CKPT_XFER_OK) return rc;
+    if (hinfo.state_format != fmt) {
+        set_err(err_buf, err_cap, "hybrid payload magic '%s' does not match manifest state_format '%s'",
+                hinfo.magic, tripi_ckpt_state_format_name(fmt));
+        return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
+    }
+    if (m_opt) {
+        if (hinfo.n_pos != m_opt->n_tokens) {
+            set_err(err_buf, err_cap, "%s n_pos %u != manifest n_tokens %u",
+                    hinfo.magic, hinfo.n_pos, m_opt->n_tokens);
+            return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+        }
+        if ((uint64_t)hinfo.header_bytes != m_opt->kv_payload_bytes ||
+            m_opt->aux_state_bytes != 0u ||
+            (uint64_t)hinfo.payload_bytes != m_opt->recurrent_state_bytes) {
+            set_err(err_buf, err_cap, "%s header/payload byte sizes do not match manifest", hinfo.magic);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        if (!tripi_ckpt_ct_eq(hinfo.model_sha256, m_opt->model_sha256, 64u)) {
+            set_err(err_buf, err_cap, "%s embedded model_fingerprint != manifest model_sha256", hinfo.magic);
+            return TRIPI_CKPT_XFER_ERR_MODEL_MISMATCH;
+        }
+        if (!tripi_ckpt_ct_eq(hinfo.tokenizer_sha256, m_opt->tokenizer_sha256, 64u)) {
+            set_err(err_buf, err_cap, "%s embedded tokenizer_fingerprint != manifest tokenizer_sha256", hinfo.magic);
+            return TRIPI_CKPT_XFER_ERR_TOKENIZER_MISMATCH;
+        }
+        if (!tripi_ckpt_ct_eq(hinfo.prefix_tokens_sha256, m_opt->prefix_tokens_sha256, 64u)) {
+            set_err(err_buf, err_cap, "%s embedded prefix_token_sha256 != manifest prefix_tokens_sha256", hinfo.magic);
+            return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
+        }
+        if (hinfo.adapter_nonzero && !tripi_ckpt_ct_eq(hinfo.adapter_sha256, m_opt->adapter_sha256, 64u)) {
+            set_err(err_buf, err_cap, "%s embedded adapter_fingerprint != manifest adapter_sha256", hinfo.magic);
+            return TRIPI_CKPT_XFER_ERR_ADAPTER_MISMATCH;
+        }
+        char rec_hex[TRIPI_SHA256_HEX];
+        tripi_sha256_bytes_hex(bytes + hinfo.header_bytes, hinfo.payload_bytes, rec_hex);
+        if (!tripi_ckpt_ct_eq(rec_hex, m_opt->recurrent_state_sha256, 64u)) {
+            set_err(err_buf, err_cap, "%s payload SHA-256 != manifest recurrent_state_sha256", hinfo.magic);
+            return TRIPI_CKPT_XFER_ERR_AUX_RECURRENT_MISMATCH;
+        }
+    }
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_transfer_sign_export_req(
+    const uint8_t *peer_secret,
+    size_t secret_len,
+    const char *requester_peer_id,
+    const char *model,
+    const char *tenant_id,
+    const char *prefix_digest,
+    const char *handle,
+    uint64_t timestamp_ms,
+    char out_hmac_hex[TRIPI_SHA256_HEX]
+) {
+    if (!peer_secret || secret_len < TRIPI_CKPT_XFER_MIN_SECRET_BYTES || !out_hmac_hex) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    const char *pid = requester_peer_id ? requester_peer_id : "";
+    const char *mod = model ? model : "";
+    const char *tid = tenant_id ? tenant_id : "";
+    const char *pfx = prefix_digest ? prefix_digest : "";
+    const char *hdl = handle ? handle : "";
+
+    char msg[1024];
+    int n = snprintf(msg, sizeof(msg),
+                     "tripi.ckpt.export_req.v1|%s|%s|%s|%s|%s|%llu",
+                     pid, mod, tid, pfx, hdl, (unsigned long long)timestamp_ms);
+    if (n <= 0 || (size_t)n >= sizeof(msg)) {
+        out_hmac_hex[0] = '\0';
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    return tripi_ckpt_hmac_sha256_hex(peer_secret, secret_len, msg, (size_t)n, out_hmac_hex);
 }
 
 /* ---- Manifest Structural Validation & Canonical MAC Digest ---- */
@@ -357,11 +1374,15 @@ static int validate_manifest_structure(
         return TRIPI_CKPT_XFER_ERR_DEVICE_PTR_FORBIDDEN;
     }
 
-    /* 3. Reject unknown flag bits fail-closed */
+    /* 3. Reject unknown flag bits and invalid state_format fail-closed */
     if ((m->flags & ~TRIPI_CKPT_FLAG_ALLOWED_MASK) != 0u) {
         set_err(err_buf, err_cap, "unrecognized manifest flags 0x%08x",
                 m->flags & ~TRIPI_CKPT_FLAG_ALLOWED_MASK);
         return TRIPI_CKPT_XFER_ERR_UNKNOWN_FLAGS;
+    }
+    if (!is_valid_state_format(m->state_format)) {
+        set_err(err_buf, err_cap, "unsupported manifest state_format %d", (int)m->state_format);
+        return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
     }
 
     /* 4. Fail-closed whenever state is incomplete */
@@ -467,6 +1488,7 @@ static int compute_manifest_hmac_hex(
     tripi_sha256_update(&h, m->magic, TRIPI_CKPT_XFER_MAGIC_LEN);
     sha256_feed_u32_le(&h, m->format_version);
     sha256_feed_u32_le(&h, m->flags);
+    sha256_feed_u32_le(&h, (uint32_t)m->state_format);
     sha256_feed_u8(&h, m->state_complete ? 1u : 0u);
 
     tripi_sha256_update(&h, m->model_sha256, 64u);
@@ -573,7 +1595,7 @@ int tripi_ckpt_transfer_verify(
         return TRIPI_CKPT_XFER_ERR_AUTH_FAILED;
     }
 
-    /* 3. Optional full payload byte-length and SHA-256 verification */
+    /* 3. Optional full payload byte-length, SHA-256, and live wire-format verification */
     if (payload_data || payload_len > 0u) {
         if (!payload_data) {
             set_err(err_buf, err_cap, "NULL payload_data with nonzero payload_len");
@@ -591,10 +1613,23 @@ int tripi_ckpt_transfer_verify(
             set_err(err_buf, err_cap, "payload SHA-256 mismatch");
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_HASH_MISMATCH;
         }
+        rc = tripi_ckpt_transfer_validate_payload(m->state_format, m, payload_data, payload_len,
+                                                  err_buf, err_cap);
+        if (rc != TRIPI_CKPT_XFER_OK) {
+            return rc;
+        }
     }
 
     if (!expect) {
         return TRIPI_CKPT_XFER_OK;
+    }
+
+    /* 3b. Expected live state format check */
+    if (expect->check_state_format && m->state_format != expect->expected_state_format) {
+        set_err(err_buf, err_cap, "state_format '%s' != expected '%s'",
+                tripi_ckpt_state_format_name(m->state_format),
+                tripi_ckpt_state_format_name(expect->expected_state_format));
+        return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
     }
 
     /* 4. Peer provenance check */
@@ -686,8 +1721,13 @@ int tripi_ckpt_transfer_verify(
         }
         /* Fail-closed if target architecture requires recurrent state absent from checkpoint */
         if (expect->dst_alloc->recurrent_state_bytes > 0u) {
-            if ((m->flags & TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE) == 0u ||
-                m->recurrent_state_bytes != (uint64_t)expect->dst_alloc->recurrent_state_bytes) {
+            bool is_hybrid_page = (m->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1 ||
+                                   m->state_format == TRIPI_CKPT_FMT_HYBRID_MHSP_V1);
+            bool rec_ok = ((m->flags & TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE) != 0u) &&
+                          (is_hybrid_page
+                               ? (m->recurrent_state_bytes >= (uint64_t)expect->dst_alloc->recurrent_state_bytes)
+                               : (m->recurrent_state_bytes == (uint64_t)expect->dst_alloc->recurrent_state_bytes));
+            if (!rec_ok) {
                 set_err(err_buf, err_cap,
                         "destination requires %zu recurrent_state_bytes; checkpoint has %llu (incomplete)",
                         expect->dst_alloc->recurrent_state_bytes,
@@ -784,6 +1824,8 @@ int tripi_ckpt_transfer_to_json(
     tripi_jb_cstr(&jb, m->magic);
     tripi_jb_printf(&jb, ",\"format_version\":%u", m->format_version);
     tripi_jb_printf(&jb, ",\"flags\":%u", m->flags);
+    tripi_jb_puts(&jb, ",\"state_format\":");
+    tripi_jb_cstr(&jb, tripi_ckpt_state_format_name(m->state_format));
     tripi_jb_printf(&jb, ",\"state_complete\":%s", m->state_complete ? "true" : "false");
     tripi_jb_puts(&jb, ",\"model_sha256\":");
     tripi_jb_cstr(&jb, m->model_sha256);
@@ -928,7 +1970,7 @@ int tripi_ckpt_transfer_from_json(
     }
 
     static const char *const k_root_keys[] = {
-        "magic", "format_version", "flags", "state_complete",
+        "magic", "format_version", "flags", "state_format", "state_complete",
         "model_sha256", "tokenizer_sha256", "adapter_sha256",
         "kv_layout", "n_tokens", "prefix_tokens_sha256",
         "aux_state_sha256", "recurrent_state_sha256",
@@ -972,6 +2014,17 @@ int tripi_ckpt_transfer_from_json(
         tripi_json_free(root);
         set_err(err_buf, err_cap, "forbidden device pointer flag in manifest JSON");
         return TRIPI_CKPT_XFER_ERR_DEVICE_PTR_FORBIDDEN;
+    }
+
+    out_m->state_format = TRIPI_CKPT_FMT_RAW_KV_V1;
+    if (tripi_json_get(root, "state_format") != NULL) {
+        char sf_str[32];
+        if (!json_req_str(root, "state_format", sf_str, sizeof(sf_str)) ||
+            tripi_ckpt_state_format_parse(sf_str, &out_m->state_format) != TRIPI_CKPT_XFER_OK) {
+            tripi_json_free(root);
+            set_err(err_buf, err_cap, "invalid or unsupported state_format in manifest JSON");
+            return TRIPI_CKPT_XFER_ERR_FORMAT_MISMATCH;
+        }
     }
 
     if (!json_req_bool(root, "state_complete", &out_m->state_complete)) {
