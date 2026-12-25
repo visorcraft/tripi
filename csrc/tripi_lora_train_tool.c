@@ -1,8 +1,14 @@
 /*
- * tripi_lora_train_tool.c - Standalone Offline Frozen-Backbone LoRA Trainer CLI (X6).
+ * tripi_lora_train_tool.c - Standalone Offline Frozen-Backbone LoRA Trainer CLI (X6 / Phase 5D).
  *
- * Wraps tripi_lora_train_budget(), offline AdamW training loop, held-out validation
- * loss reporting, finite-difference gradient self-check, and atomic SafeTensors export.
+ * Modes:
+ *   1. Real GGUF + JSONL Full-Model Mode (`--model <gguf> --dataset <train.jsonl> ...`):
+ *      Offline frozen-backbone LoRA fine-tuning for Dense GQA (Llama, Qwen2/3, ERNIE-4.5) and
+ *      Hybrid GDN+GQA (Qwen3.5 / SmolSwarm-9B / EcoSlop-9B) with chunked BPTT, optional
+ *      `--val-dataset`, `--gradcheck`, and atomic PEFT SafeTensors + adapter_config.json export.
+ *   2. Self-Check / Synthetic Single-Projection Mode (`--self-check` or when `--model` is omitted):
+ *      Retains existing X6 resource budgeting, synthetic teacher convergence, finite-difference
+ *      gradcheck, and SafeTensors export self-test.
  */
 #define _GNU_SOURCE
 
@@ -19,30 +25,49 @@
 static void print_usage(FILE *f) {
     fprintf(f,
         "Usage: tripi-lora-train [options]\n"
+        "\n"
+        "Full-Model Frozen-Backbone GGUF Mode:\n"
+        "  --model PATH           Frozen base GGUF model (Dense GQA or Qwen3.5 Hybrid GDN)\n"
+        "  --dataset PATH         Training JSONL ({\"text\"}, {\"messages\"}, or {\"prompt\",\"completion\"})\n"
+        "  --val-dataset PATH     Optional validation JSONL for held-out NLL & perplexity\n"
+        "  --target-modules CSV   LoRA target modules (default: q_proj,k_proj,v_proj,o_proj;\n"
+        "                         also supports gate_proj,up_proj,down_proj,in_proj_qkv,in_proj_z,\n"
+        "                         in_proj_a,in_proj_b,out_proj,all)\n"
+        "  --layers RANGE|all     Layer range to adapt: 'all', 'L', or 'L0-L1' (default: all)\n"
+        "  --rank R               LoRA rank r (default: 8 for --model, 4 for --self-check)\n"
+        "  --alpha A              LoRA alpha (default: 16.0 for --model, 8.0 for --self-check)\n"
+        "  --rslora               Use rsLoRA scaling alpha/sqrt(r)\n"
+        "  --seq-len L            Max sequence length in [2, 512] (default: 256)\n"
+        "  --gdn-chunk C          GDN BPTT state sub-checkpoint chunk size in [1, 64] (default: 32)\n"
+        "  --grad-accum G         Gradient accumulation sequences per step (default: 1)\n"
+        "  --epochs E             Training epochs (default: 1 when --steps not set)\n"
+        "  --steps S              Max optimizer steps (0 = run full --epochs)\n"
+        "  --threads T            TriPiExecutor worker threads (default: 4)\n"
+        "  --lr RATE              Peak learning rate\n"
+        "  --min-lr RATE          Floor learning rate\n"
+        "  --warmup W             Linear warmup steps\n"
+        "  --weight-decay WD      AdamW decoupled weight decay\n"
+        "  --grad-clip NORM       Global L2 gradient clip norm (default: 1.0)\n"
+        "  --schedule MODE        LR schedule: constant|linear|cosine (default: cosine)\n"
+        "  --assistant-only       Supervise only assistant/completion tokens (default: on)\n"
+        "  --no-assistant-only    Supervise all tokens in prompt/messages\n"
+        "  --max-ram-mb MB        Hard RAM ceiling in MiB (default: 24576 for --model, 512 self-check)\n"
+        "  --max-ram-bytes B      Hard RAM ceiling in exact bytes (overrides --max-ram-mb)\n"
+        "  --seed U64             Deterministic RNG seed\n"
+        "  --budget-only          Inspect model & validate RAM budget without training\n"
+        "  --gradcheck            Run central finite-difference gradient check\n"
+        "  --out PATH             Atomically write PEFT SafeTensors adapter to PATH\n"
+        "  --write-config         Also atomically write sibling adapter_config.json\n"
+        "\n"
+        "Synthetic Single-Projection Self-Check Mode (--self-check or no --model):\n"
+        "  --self-check           Run synthetic frozen-backbone self-check + gradcheck\n"
         "  --in-dim K             Input dimension K (default: 16)\n"
         "  --out-dim N            Output dimension N (default: 16)\n"
-        "  --rank R               LoRA rank r (default: 4)\n"
-        "  --alpha A              LoRA alpha (default: 8.0)\n"
-        "  --rslora               Use rsLoRA scaling alpha/sqrt(r)\n"
         "  --layer L              Target layer index (default: 0)\n"
-        "  --slot NAME            Target slot (default: q; e.g. q,k,v,o,ffn_gate,ffn_up,ffn_down)\n"
+        "  --slot NAME            Target slot (default: q)\n"
         "  --loss mse|ce          Loss function: mse or cross-entropy (default: mse)\n"
-        "  --schedule MODE        LR schedule: constant|linear|cosine (default: cosine)\n"
-        "  --steps S              Optimizer steps (default: 80)\n"
         "  --batch B              Micro-batch size (default: 8)\n"
         "  --val-samples V        Held-out validation sample count (default: 16)\n"
-        "  --lr RATE              Peak learning rate (default: 0.03)\n"
-        "  --min-lr RATE          Floor learning rate (default: 0.001)\n"
-        "  --warmup W             Linear warmup steps (default: 5)\n"
-        "  --weight-decay WD      AdamW decoupled weight decay (default: 0.001)\n"
-        "  --grad-clip NORM       Global L2 gradient clip norm (default: 1.0)\n"
-        "  --max-ram-mb MB        Hard RAM ceiling in MiB (default: 512)\n"
-        "  --max-ram-bytes B      Hard RAM ceiling in exact bytes (overrides --max-ram-mb)\n"
-        "  --seed U64             Deterministic RNG seed (default: 1337)\n"
-        "  --budget-only          Estimate & validate resource budget only (no allocation/training)\n"
-        "  --gradcheck            Run central finite-difference gradient self-check\n"
-        "  --out PATH             Atomically write trained SafeTensors adapter to PATH\n"
-        "  --write-config         Also atomically write sibling adapter_config.json\n"
         "  -h, --help             Show this help\n");
 }
 
@@ -88,6 +113,22 @@ static float rand_sym(uint64_t *st, float amp) {
     double u = ((double)r * (1.0 / 9007199254740992.0)) * 2.0 - 1.0;
     return (float)(u * (double)amp);
 }
+
+static void print_json_escaped(const char *s) {
+    putchar('"');
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { putchar('\\'); putchar((char)c); }
+        else if (c == '\n') fputs("\\n", stdout);
+        else if (c < 0x20u) printf("\\u%04x", (unsigned)c);
+        else putchar((char)c);
+    }
+    putchar('"');
+}
+
+/* ============================================================================
+ * Synthetic Single-Projection Self-Check Mode
+ * ============================================================================ */
 
 static void synth_forward_teacher(const float *w_frozen, const float *a_true, const float *b_true,
                                   const float *x, int32_t n_samples, int32_t K, int32_t N, int32_t r,
@@ -150,90 +191,13 @@ static int eval_dataset_loss(TriPiLoraTrainer *tr, const float *x, const float *
     return 0;
 }
 
-static void print_json_escaped(const char *s) {
-    putchar('"');
-    for (; s && *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') { putchar('\\'); putchar((char)c); }
-        else if (c == '\n') fputs("\\n", stdout);
-        else if (c < 0x20u) printf("\\u%04x", (unsigned)c);
-        else putchar((char)c);
-    }
-    putchar('"');
-}
-
-int main(int argc, char **argv) {
-    TriPiLoraTrainConfig cfg;
-    tripi_lora_train_config_default(&cfg);
-    cfg.lr = 0.03f;
-    cfg.min_lr = 0.001f;
-    cfg.weight_decay = 0.001f;
-    cfg.total_steps = 80;
-    cfg.seed = 1337ULL;
-
-    int32_t val_samples = 16;
-    bool budget_only = false;
-    bool do_gradcheck = false;
-    bool write_cfg = false;
-    const char *out_path = NULL;
-
-    for (int i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
-            print_usage(stdout);
-            return 0;
-        } else if (strcmp(a, "--rslora") == 0) {
-            cfg.use_rslora = true;
-        } else if (strcmp(a, "--budget-only") == 0) {
-            budget_only = true;
-        } else if (strcmp(a, "--gradcheck") == 0) {
-            do_gradcheck = true;
-        } else if (strcmp(a, "--write-config") == 0) {
-            write_cfg = true;
-        } else if (i + 1 < argc) {
-            const char *v = argv[++i];
-            int32_t iv = 0;
-            uint64_t uv = 0;
-            float fv = 0.0f;
-            if (strcmp(a, "--in-dim") == 0 && parse_i32_strict(v, &iv)) cfg.in_dim = iv;
-            else if (strcmp(a, "--out-dim") == 0 && parse_i32_strict(v, &iv)) cfg.out_dim = iv;
-            else if (strcmp(a, "--rank") == 0 && parse_i32_strict(v, &iv)) cfg.rank = iv;
-            else if (strcmp(a, "--alpha") == 0 && parse_f32_strict(v, &fv)) cfg.alpha = fv;
-            else if (strcmp(a, "--layer") == 0 && parse_i32_strict(v, &iv)) cfg.layer_idx = iv;
-            else if (strcmp(a, "--slot") == 0 && tripi_lora_train_slot_from_name(v, &cfg.slot)) {}
-            else if (strcmp(a, "--loss") == 0) {
-                if (strcmp(v, "mse") == 0) cfg.loss_kind = TRIPI_LORA_LOSS_MSE;
-                else if (strcmp(v, "ce") == 0 || strcmp(v, "cross_entropy") == 0) cfg.loss_kind = TRIPI_LORA_LOSS_CROSS_ENTROPY;
-                else { fprintf(stderr, "invalid --loss '%s'\n", v); return 2; }
-            } else if (strcmp(a, "--schedule") == 0) {
-                if (strcmp(v, "constant") == 0) cfg.lr_schedule = TRIPI_LORA_LR_CONSTANT;
-                else if (strcmp(v, "linear") == 0) cfg.lr_schedule = TRIPI_LORA_LR_LINEAR;
-                else if (strcmp(v, "cosine") == 0) cfg.lr_schedule = TRIPI_LORA_LR_COSINE;
-                else { fprintf(stderr, "invalid --schedule '%s'\n", v); return 2; }
-            } else if (strcmp(a, "--steps") == 0 && parse_u64_strict(v, &uv) && uv <= UINT32_MAX) cfg.total_steps = (uint32_t)uv;
-            else if (strcmp(a, "--batch") == 0 && parse_i32_strict(v, &iv)) cfg.batch_size = iv;
-            else if (strcmp(a, "--val-samples") == 0 && parse_i32_strict(v, &iv) && iv > 0) val_samples = iv;
-            else if (strcmp(a, "--lr") == 0 && parse_f32_strict(v, &fv)) cfg.lr = fv;
-            else if (strcmp(a, "--min-lr") == 0 && parse_f32_strict(v, &fv)) cfg.min_lr = fv;
-            else if (strcmp(a, "--warmup") == 0 && parse_u64_strict(v, &uv) && uv <= UINT32_MAX) cfg.warmup_steps = (uint32_t)uv;
-            else if (strcmp(a, "--weight-decay") == 0 && parse_f32_strict(v, &fv)) cfg.weight_decay = fv;
-            else if (strcmp(a, "--grad-clip") == 0 && parse_f32_strict(v, &fv)) cfg.grad_clip_norm = fv;
-            else if (strcmp(a, "--max-ram-mb") == 0 && parse_u64_strict(v, &uv)) cfg.max_ram_bytes = uv * 1024ULL * 1024ULL;
-            else if (strcmp(a, "--max-ram-bytes") == 0 && parse_u64_strict(v, &uv)) cfg.max_ram_bytes = uv;
-            else if (strcmp(a, "--seed") == 0 && parse_u64_strict(v, &uv)) cfg.seed = uv;
-            else if (strcmp(a, "--out") == 0) out_path = v;
-            else {
-                fprintf(stderr, "invalid option or value: %s %s\n", a, v);
-                print_usage(stderr);
-                return 2;
-            }
-        } else {
-            fprintf(stderr, "unknown or incomplete option: %s\n", a);
-            print_usage(stderr);
-            return 2;
-        }
-    }
-
+static int run_synthetic_mode(const TriPiLoraTrainConfig *cfg_in,
+                              int32_t val_samples,
+                              bool budget_only,
+                              bool do_gradcheck,
+                              bool write_cfg,
+                              const char *out_path) {
+    TriPiLoraTrainConfig cfg = *cfg_in;
     char err[256] = {0};
     TriPiLoraTrainBudget bud;
     int brc = tripi_lora_train_budget(&cfg, &bud, err, sizeof(err));
@@ -372,6 +336,7 @@ int main(int argc, char **argv) {
 
     printf("{\n"
            "  \"status\": \"ok\",\n"
+           "  \"mode\": \"self_check\",\n"
            "  \"layer_idx\": %d,\n"
            "  \"slot\": \"%s\",\n"
            "  \"in_dim\": %d,\n"
@@ -420,4 +385,316 @@ cleanup:
     free(y_batch);
     free(dy_batch);
     return exit_rc;
+}
+
+/* ============================================================================
+ * Real Full-Model Frozen-Backbone GGUF Mode
+ * ============================================================================ */
+
+static int run_model_mode(const TriPiLoraModelConfig *mcfg,
+                          const char *dataset_path,
+                          const char *val_dataset_path,
+                          int32_t epochs,
+                          uint32_t max_steps,
+                          bool budget_only,
+                          bool do_gradcheck,
+                          bool write_cfg,
+                          const char *out_path) {
+    char err[512] = {0};
+    TriPiLoraModelTrainer *mt = tripi_lora_model_create(mcfg, err, sizeof(err));
+    if (!mt) {
+        fprintf(stderr, "tripi-lora-train: %s\n", err);
+        return 2;
+    }
+    const TriPiLoraModelInfo *info = tripi_lora_model_info(mt);
+
+    if (budget_only) {
+        printf("{\n"
+               "  \"status\": \"ok\",\n"
+               "  \"mode\": \"budget_only\",\n"
+               "  \"arch\": \"%s\",\n"
+               "  \"family\": \"%s\",\n"
+               "  \"nl\": %d,\n"
+               "  \"n_gdn_layers\": %d,\n"
+               "  \"n_attn_layers\": %d,\n"
+               "  \"H\": %d,\n"
+               "  \"vocab\": %d,\n"
+               "  \"num_lora_pairs\": %d,\n"
+               "  \"trainable_params\": %llu,\n"
+               "  \"mmap_weight_bytes\": %llu,\n"
+               "  \"working_ram_bytes\": %llu,\n"
+               "  \"total_rss_est_bytes\": %llu\n"
+               "}\n",
+               info->arch,
+               (info->family == TRIPI_LORA_MODEL_HYBRID_GDN) ? "hybrid_gdn" : "dense_gqa",
+               info->nl, info->n_gdn_layers, info->n_attn_layers,
+               info->H, info->vocab, info->num_lora_pairs,
+               (unsigned long long)info->trainable_params,
+               (unsigned long long)info->mmap_weight_bytes,
+               (unsigned long long)info->working_ram_bytes,
+               (unsigned long long)info->total_rss_est_bytes);
+        tripi_lora_model_destroy(mt);
+        return 0;
+    }
+
+    if (!dataset_path || !dataset_path[0]) {
+        fprintf(stderr, "tripi-lora-train: --dataset <train.jsonl> is required with --model\n");
+        tripi_lora_model_destroy(mt);
+        return 2;
+    }
+
+    TriPiLoraDataset train_ds, val_ds;
+    memset(&train_ds, 0, sizeof(train_ds));
+    memset(&val_ds, 0, sizeof(val_ds));
+    int exit_rc = 1;
+
+    if (tripi_lora_dataset_load_jsonl(mt, dataset_path, mcfg->seq_len,
+                                      mcfg->assistant_only_loss, &train_ds, err, sizeof(err)) != 0) {
+        fprintf(stderr, "tripi-lora-train: %s\n", err);
+        goto cleanup;
+    }
+    if (val_dataset_path && val_dataset_path[0]) {
+        if (tripi_lora_dataset_load_jsonl(mt, val_dataset_path, mcfg->seq_len,
+                                          mcfg->assistant_only_loss, &val_ds, err, sizeof(err)) != 0) {
+            fprintf(stderr, "tripi-lora-train: %s\n", err);
+            goto cleanup;
+        }
+    }
+
+    TriPiLoraTrainRunSummary sum;
+    memset(&sum, 0, sizeof(sum));
+    if (tripi_lora_model_train(mt, &train_ds,
+                               (val_ds.n_samples > 0) ? &val_ds : NULL,
+                               epochs, max_steps, &sum, err, sizeof(err)) != 0) {
+        fprintf(stderr, "tripi-lora-train: %s\n", err);
+        goto cleanup;
+    }
+
+    TriPiLoraModelGradCheckResult gc;
+    memset(&gc, 0, sizeof(gc));
+    if (do_gradcheck) {
+        const TriPiLoraSample *s0 = (val_ds.n_samples > 0) ? &val_ds.samples[0] : &train_ds.samples[0];
+        if (tripi_lora_model_gradcheck(mt, s0->tokens, s0->loss_mask, s0->n_tokens,
+                                       1e-6, 1e-3, 16, &gc, err, sizeof(err)) != 0 || !gc.passed) {
+            fprintf(stderr, "tripi-lora-train: gradcheck failed (max_rel=%.3e): %s\n",
+                    gc.max_rel_err, err);
+            goto cleanup;
+        }
+    }
+
+    if (out_path && out_path[0]) {
+        if (tripi_lora_model_save_atomic(mt, out_path, write_cfg, err, sizeof(err)) != 0) {
+            fprintf(stderr, "tripi-lora-train: %s\n", err);
+            goto cleanup;
+        }
+    }
+
+    printf("{\n"
+           "  \"status\": \"ok\",\n"
+           "  \"mode\": \"model_train\",\n"
+           "  \"arch\": \"%s\",\n"
+           "  \"family\": \"%s\",\n"
+           "  \"nl\": %d,\n"
+           "  \"n_gdn_layers\": %d,\n"
+           "  \"n_attn_layers\": %d,\n"
+           "  \"num_lora_pairs\": %d,\n"
+           "  \"trainable_params\": %llu,\n"
+           "  \"rank\": %d,\n"
+           "  \"alpha\": %.6f,\n"
+           "  \"seq_len\": %d,\n"
+           "  \"gdn_chunk_size\": %d,\n"
+           "  \"train_samples\": %d,\n"
+           "  \"val_samples\": %d,\n"
+           "  \"epochs_run\": %d,\n"
+           "  \"steps_run\": %u,\n"
+           "  \"init_train_loss\": %.8f,\n"
+           "  \"init_train_ppl\": %.6f,\n"
+           "  \"final_train_loss\": %.8f,\n"
+           "  \"final_train_ppl\": %.6f,\n"
+           "  \"has_val\": %s,\n"
+           "  \"init_val_loss\": %.8f,\n"
+           "  \"init_val_ppl\": %.6f,\n"
+           "  \"final_val_loss\": %.8f,\n"
+           "  \"final_val_ppl\": %.6f,\n"
+           "  \"last_lr\": %.8f,\n"
+           "  \"last_grad_norm\": %.8f,\n"
+           "  \"working_ram_bytes\": %llu,\n"
+           "  \"total_rss_est_bytes\": %llu,\n"
+           "  \"gradcheck_ran\": %s,\n"
+           "  \"gradcheck_max_rel_err\": %.3e,\n"
+           "  \"out_path\": ",
+           info->arch,
+           (info->family == TRIPI_LORA_MODEL_HYBRID_GDN) ? "hybrid_gdn" : "dense_gqa",
+           info->nl, info->n_gdn_layers, info->n_attn_layers,
+           info->num_lora_pairs, (unsigned long long)info->trainable_params,
+           mcfg->rank, (double)mcfg->alpha, mcfg->seq_len, info->gdn_chunk_size,
+           train_ds.n_samples, val_ds.n_samples,
+           sum.epochs_run, sum.steps_run,
+           sum.init_train_loss, sum.init_train_ppl,
+           sum.final_train_loss, sum.final_train_ppl,
+           sum.has_val ? "true" : "false",
+           sum.init_val_loss, sum.init_val_ppl,
+           sum.final_val_loss, sum.final_val_ppl,
+           (double)sum.last_lr, sum.last_grad_norm,
+           (unsigned long long)info->working_ram_bytes,
+           (unsigned long long)info->total_rss_est_bytes,
+           do_gradcheck ? "true" : "false",
+           gc.max_rel_err);
+    if (out_path) print_json_escaped(out_path);
+    else fputs("null", stdout);
+    printf("\n}\n");
+    exit_rc = 0;
+
+cleanup:
+    tripi_lora_dataset_free(&train_ds);
+    tripi_lora_dataset_free(&val_ds);
+    tripi_lora_model_destroy(mt);
+    return exit_rc;
+}
+
+int main(int argc, char **argv) {
+    TriPiLoraTrainConfig scfg;
+    tripi_lora_train_config_default(&scfg);
+    scfg.lr = 0.03f;
+    scfg.min_lr = 0.001f;
+    scfg.weight_decay = 0.001f;
+    scfg.total_steps = 80;
+    scfg.seed = 1337ULL;
+
+    TriPiLoraModelConfig mcfg;
+    tripi_lora_model_config_default(&mcfg);
+
+    const char *model_path = NULL;
+    const char *dataset_path = NULL;
+    const char *val_dataset_path = NULL;
+    const char *out_path = NULL;
+    int32_t val_samples = 16;
+    int32_t epochs = 0;
+    uint32_t max_steps_model = 0;
+    bool self_check = false;
+    bool budget_only = false;
+    bool do_gradcheck = false;
+    bool write_cfg = false;
+
+    bool set_rank = false, set_alpha = false, set_lr = false, set_min_lr = false;
+    bool set_wd = false, set_warmup = false, set_max_ram = false, set_seed = false;
+    int32_t cli_rank = 0;
+    float cli_alpha = 0.0f, cli_lr = 0.0f, cli_min_lr = 0.0f, cli_wd = 0.0f;
+    uint32_t cli_warmup = 0;
+    uint64_t cli_max_ram = 0, cli_seed = 0;
+
+    char err[256] = {0};
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            print_usage(stdout);
+            return 0;
+        } else if (strcmp(a, "--self-check") == 0) {
+            self_check = true;
+            do_gradcheck = true;
+        } else if (strcmp(a, "--rslora") == 0) {
+            scfg.use_rslora = true;
+            mcfg.use_rslora = true;
+        } else if (strcmp(a, "--budget-only") == 0) {
+            budget_only = true;
+        } else if (strcmp(a, "--gradcheck") == 0) {
+            do_gradcheck = true;
+        } else if (strcmp(a, "--write-config") == 0) {
+            write_cfg = true;
+        } else if (strcmp(a, "--assistant-only") == 0) {
+            mcfg.assistant_only_loss = true;
+        } else if (strcmp(a, "--no-assistant-only") == 0) {
+            mcfg.assistant_only_loss = false;
+        } else if (i + 1 < argc) {
+            const char *v = argv[++i];
+            int32_t iv = 0;
+            uint64_t uv = 0;
+            float fv = 0.0f;
+            if (strcmp(a, "--model") == 0) { model_path = v; mcfg.model_path = v; }
+            else if (strcmp(a, "--dataset") == 0) { dataset_path = v; }
+            else if (strcmp(a, "--val-dataset") == 0) { val_dataset_path = v; }
+            else if (strcmp(a, "--target-modules") == 0) {
+                if (tripi_lora_parse_target_modules(v, &mcfg.target_slot_mask, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "%s\n", err);
+                    return 2;
+                }
+            } else if (strcmp(a, "--layers") == 0) {
+                if (tripi_lora_parse_layer_range(v, &mcfg.layer_start, &mcfg.layer_end, err, sizeof(err)) != 0) {
+                    fprintf(stderr, "%s\n", err);
+                    return 2;
+                }
+            } else if (strcmp(a, "--in-dim") == 0 && parse_i32_strict(v, &iv)) scfg.in_dim = iv;
+            else if (strcmp(a, "--out-dim") == 0 && parse_i32_strict(v, &iv)) scfg.out_dim = iv;
+            else if (strcmp(a, "--rank") == 0 && parse_i32_strict(v, &iv)) { set_rank = true; cli_rank = iv; }
+            else if (strcmp(a, "--alpha") == 0 && parse_f32_strict(v, &fv)) { set_alpha = true; cli_alpha = fv; }
+            else if (strcmp(a, "--layer") == 0 && parse_i32_strict(v, &iv)) scfg.layer_idx = iv;
+            else if (strcmp(a, "--slot") == 0 && tripi_lora_train_slot_from_name(v, &scfg.slot)) {}
+            else if (strcmp(a, "--seq-len") == 0 && parse_i32_strict(v, &iv)) mcfg.seq_len = iv;
+            else if (strcmp(a, "--gdn-chunk") == 0 && parse_i32_strict(v, &iv)) mcfg.gdn_chunk_size = iv;
+            else if (strcmp(a, "--grad-accum") == 0 && parse_i32_strict(v, &iv)) mcfg.grad_accum_steps = iv;
+            else if (strcmp(a, "--epochs") == 0 && parse_i32_strict(v, &iv) && iv > 0) epochs = iv;
+            else if (strcmp(a, "--threads") == 0 && parse_i32_strict(v, &iv) && iv > 0) mcfg.n_threads = iv;
+            else if (strcmp(a, "--loss") == 0) {
+                if (strcmp(v, "mse") == 0) scfg.loss_kind = TRIPI_LORA_LOSS_MSE;
+                else if (strcmp(v, "ce") == 0 || strcmp(v, "cross_entropy") == 0) scfg.loss_kind = TRIPI_LORA_LOSS_CROSS_ENTROPY;
+                else { fprintf(stderr, "invalid --loss '%s'\n", v); return 2; }
+            } else if (strcmp(a, "--schedule") == 0) {
+                TriPiLoraLrSchedule ls = TRIPI_LORA_LR_COSINE;
+                if (strcmp(v, "constant") == 0) ls = TRIPI_LORA_LR_CONSTANT;
+                else if (strcmp(v, "linear") == 0) ls = TRIPI_LORA_LR_LINEAR;
+                else if (strcmp(v, "cosine") == 0) ls = TRIPI_LORA_LR_COSINE;
+                else { fprintf(stderr, "invalid --schedule '%s'\n", v); return 2; }
+                scfg.lr_schedule = ls;
+                mcfg.lr_schedule = ls;
+            } else if (strcmp(a, "--steps") == 0 && parse_u64_strict(v, &uv) && uv <= UINT32_MAX) {
+                scfg.total_steps = (uint32_t)uv;
+                max_steps_model  = (uint32_t)uv;
+            } else if (strcmp(a, "--batch") == 0 && parse_i32_strict(v, &iv)) scfg.batch_size = iv;
+            else if (strcmp(a, "--val-samples") == 0 && parse_i32_strict(v, &iv) && iv > 0) val_samples = iv;
+            else if (strcmp(a, "--lr") == 0 && parse_f32_strict(v, &fv)) { set_lr = true; cli_lr = fv; }
+            else if (strcmp(a, "--min-lr") == 0 && parse_f32_strict(v, &fv)) { set_min_lr = true; cli_min_lr = fv; }
+            else if (strcmp(a, "--warmup") == 0 && parse_u64_strict(v, &uv) && uv <= UINT32_MAX) { set_warmup = true; cli_warmup = (uint32_t)uv; }
+            else if (strcmp(a, "--weight-decay") == 0 && parse_f32_strict(v, &fv)) { set_wd = true; cli_wd = fv; }
+            else if (strcmp(a, "--grad-clip") == 0 && parse_f32_strict(v, &fv)) { scfg.grad_clip_norm = fv; mcfg.grad_clip_norm = fv; }
+            else if (strcmp(a, "--max-ram-mb") == 0 && parse_u64_strict(v, &uv)) { set_max_ram = true; cli_max_ram = uv * 1024ULL * 1024ULL; }
+            else if (strcmp(a, "--max-ram-bytes") == 0 && parse_u64_strict(v, &uv)) { set_max_ram = true; cli_max_ram = uv; }
+            else if (strcmp(a, "--seed") == 0 && parse_u64_strict(v, &uv)) { set_seed = true; cli_seed = uv; }
+            else if (strcmp(a, "--out") == 0) out_path = v;
+            else {
+                fprintf(stderr, "invalid option or value: %s %s\n", a, v);
+                print_usage(stderr);
+                return 2;
+            }
+        } else {
+            fprintf(stderr, "unknown or incomplete option: %s\n", a);
+            print_usage(stderr);
+            return 2;
+        }
+    }
+
+    if (model_path && !self_check) {
+        if (set_rank)    mcfg.rank = cli_rank;
+        if (set_alpha)   mcfg.alpha = cli_alpha;
+        if (set_lr)      mcfg.lr = cli_lr;
+        if (set_min_lr)  mcfg.min_lr = cli_min_lr;
+        else if (set_lr && mcfg.min_lr > mcfg.lr) mcfg.min_lr = mcfg.lr * 0.1f;
+        if (set_wd)      mcfg.weight_decay = cli_wd;
+        if (set_warmup)  mcfg.warmup_steps = cli_warmup;
+        if (set_max_ram) mcfg.max_ram_bytes = cli_max_ram;
+        if (set_seed)    mcfg.seed = cli_seed;
+        return run_model_mode(&mcfg, dataset_path, val_dataset_path,
+                              epochs, max_steps_model, budget_only,
+                              do_gradcheck, write_cfg, out_path);
+    }
+
+    if (set_rank)    scfg.rank = cli_rank;
+    if (set_alpha)   scfg.alpha = cli_alpha;
+    if (set_lr)      scfg.lr = cli_lr;
+    if (set_min_lr)  scfg.min_lr = cli_min_lr;
+    if (set_wd)      scfg.weight_decay = cli_wd;
+    if (set_warmup)  scfg.warmup_steps = cli_warmup;
+    if (set_max_ram) scfg.max_ram_bytes = cli_max_ram;
+    if (set_seed)    scfg.seed = cli_seed;
+    return run_synthetic_mode(&scfg, val_samples, budget_only, do_gradcheck, write_cfg, out_path);
 }

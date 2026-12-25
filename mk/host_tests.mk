@@ -275,7 +275,7 @@ test-deploy-validation-unit:
 	bash tests/host/test_deploy_validation_unit.sh
 
 test-perf-spec-train-unit:
-	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_perf_spec_train_unit.c csrc/tripi_lora_train.c csrc/tripi_spec_study.c csrc/tripi_spec_prefill.c csrc/tripi_lora.c csrc/tripi_safetensors.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c -lm -pthread,)
+	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_perf_spec_train_unit.c csrc/tripi_lora_train.c csrc/tripi_spec_study.c csrc/tripi_spec_prefill.c csrc/tripi_lora.c csrc/tripi_safetensors.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_json.c csrc/tripi_tokenizer.c csrc/tripi_executor.c -lm -pthread,)
 
 test-distributed-unit:
 	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_distributed_unit.c csrc/tripi_ckpt_transfer.c csrc/tripi_kv_profile.c csrc/tripi_hash.c csrc/tripi_json.c -lm -pthread,)

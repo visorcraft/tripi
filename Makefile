@@ -264,8 +264,8 @@ $(BUILD)/tripi-build-tnpu: $(OBJ)/tripi_build_tnpu.o $(OBJ)/tripi_v3_asm.o $(OBJ
 $(BUILD)/tripi-quantize: $(OBJ)/tripi_quantize_tool.o $(OBJ)/tripi_hf_convert.o $(OBJ)/tripi_safetensors.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_io.o | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_quantize_tool.o $(OBJ)/tripi_hf_convert.o $(OBJ)/tripi_safetensors.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_io.o -lm -o $@
 
-$(BUILD)/tripi-lora-train: $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_train.o | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_train.o -lm -pthread -o $@
+$(BUILD)/tripi-lora-train: $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_train.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_executor.o | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_train.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_executor.o -lm -pthread -o $@
 
 $(BUILD)/tripi-capture-mkkv: $(OBJ)/tripi_capture_mkkv_tool.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_capture_mkkv_tool.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
