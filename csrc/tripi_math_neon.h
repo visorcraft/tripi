@@ -25,29 +25,29 @@ extern "C" {
 #endif
 
 /* ============================================================================
- * 1. Fast Exponential (6th-degree Cephes minimax on [-ln2/2, ln2/2], < 2e-7 rel err)
+ * 1. Fast Exponential (degree-6 Taylor on [-ln2/2, ln2/2], ~2.13e-7 max rel err;
+ *    matches v2_fast_exp_f32x4 bit-for-bit on AArch64 NEON and scalar fallback)
  * ============================================================================ */
 
 #if TRIPI_MATH_HAS_NEON
 static inline float32x4_t tripi_fast_exp_f32x4(float32x4_t x) {
-    /* Clamp so n = round(x * log2(e)) lies strictly in [-127, 127], keeping
-     * emm = n + 127 in [0, 254] (exact 0.0 on deep underflow, finite normal on overflow). */
+    /* Clamp to [-88, 88] so fx = round(x * log2(e)) lies strictly in [-127, 127],
+     * keeping emm = fx + 127 in [0, 254] (exact 0.0 on deep underflow, finite on overflow). */
     x = vmaxq_f32(x, vdupq_n_f32(-88.0f));
-    x = vminq_f32(x, vdupq_n_f32( 88.37625f));
-    const float32x4_t ln2_inv = vdupq_n_f32(1.44269504088896341f);
-    const float32x4_t ln2_hi  = vdupq_n_f32(0.693359375f);
-    const float32x4_t ln2_lo  = vdupq_n_f32(-2.12194440e-4f);
-    float32x4_t n = vrndnq_f32(vmulq_f32(x, ln2_inv));
-    float32x4_t r = vfmsq_f32(vfmsq_f32(x, n, ln2_hi), n, ln2_lo);
-    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
-    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
-    int32x4_t emm = vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127));
+    x = vminq_f32(x, vdupq_n_f32( 88.0f));
+    const float32x4_t log2e  = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2_lo = vdupq_n_f32(-2.12194440e-4f);
+    float32x4_t fx = vrndaq_f32(vmulq_f32(x, log2e));
+    float32x4_t r  = vfmsq_f32(vfmsq_f32(x, fx, ln2_hi), fx, ln2_lo);
+    float32x4_t p = vdupq_n_f32(1.3888889e-3f);
+    p = vfmaq_f32(vdupq_n_f32(8.3333333e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1666667e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666667e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000000e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0000000e+0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0000000e+0f), p, r);
+    int32x4_t emm = vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127));
     float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(emm, 23));
     return vmulq_f32(p, pow2n);
 }
@@ -66,23 +66,22 @@ static inline float32x4_t tripi_silu_f32x4(float32x4_t x) {
 static inline float tripi_fast_exp_f32(float x) {
     if (isnan(x)) return x;
     if (x < -88.0f) x = -88.0f;
-    if (x >  88.37625f) x = 88.37625f;
-    const float ln2_inv = 1.44269504088896341f;
-    const float ln2_hi  = 0.693359375f;
-    const float ln2_lo  = -2.12194440e-4f;
-    float nf = floorf(x * ln2_inv + 0.5f);
-    int32_t ni = (int32_t)nf;
-    if (ni < -127) { ni = -127; nf = -127.0f; }
-    if (ni >  127) { ni =  127; nf =  127.0f; }
-    float r = (x - nf * ln2_hi) - nf * ln2_lo;
-    float p = 1.9875691500e-4f;
-    p = fmaf(p, r, 1.3981999507e-3f);
-    p = fmaf(p, r, 8.3334519073e-3f);
-    p = fmaf(p, r, 4.1665795894e-2f);
-    p = fmaf(p, r, 1.6666665459e-1f);
-    p = fmaf(p, r, 5.0000001201e-1f);
-    p = fmaf(p, r, 1.0f);
-    p = fmaf(p, r, 1.0f);
+    if (x >  88.0f) x =  88.0f;
+    const float log2e  = 1.4426950408889634f;
+    const float ln2_hi = 0.693359375f;
+    const float ln2_lo = -2.12194440e-4f;
+    float fx = roundf(x * log2e);
+    int32_t ni = (int32_t)fx;
+    if (ni < -127) { ni = -127; fx = -127.0f; }
+    if (ni >  127) { ni =  127; fx =  127.0f; }
+    float r = fmaf(-fx, ln2_lo, fmaf(-fx, ln2_hi, x));
+    float p = 1.3888889e-3f;
+    p = fmaf(p, r, 8.3333333e-3f);
+    p = fmaf(p, r, 4.1666667e-2f);
+    p = fmaf(p, r, 1.6666667e-1f);
+    p = fmaf(p, r, 5.0000000e-1f);
+    p = fmaf(p, r, 1.0000000e+0f);
+    p = fmaf(p, r, 1.0000000e+0f);
     uint32_t bits = (uint32_t)(ni + 127) << 23;
     float pow2n = 0.0f;
     memcpy(&pow2n, &bits, sizeof(pow2n));

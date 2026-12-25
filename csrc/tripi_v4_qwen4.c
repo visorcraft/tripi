@@ -4424,14 +4424,14 @@ int tripi_v4_q4_create_kv(TriPiRuntime *rt, const TriPiV4Q4Spec *spec, int kv_ty
         if (q4->layers[l].is_recr) {
             const size_t conv_bytes = (size_t)(spec->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float);
             const size_t gdn_bytes  = (size_t)NV * (size_t)DK * (size_t)DV * sizeof(float);
-            q4->conv_state[l]     = (float *)v4_aligned_alloc(conv_bytes);
-            q4->gdn_state[l]      = (float *)v4_aligned_alloc(gdn_bytes);
-            q4->conv_snap[l]      = (float *)v4_aligned_alloc(conv_bytes);
-            q4->gdn_snap[l]       = (float *)v4_aligned_alloc(gdn_bytes);
-            q4->spec_conv_in[l]   = (float *)v4_aligned_alloc((size_t)16 * (size_t)gdn_c * sizeof(float));
-            q4->spec_gdn_qkv[l]   = (float *)v4_aligned_alloc((size_t)16 * (size_t)gdn_c * sizeof(float));
-            q4->spec_gdn_alpha[l] = (float *)v4_aligned_alloc((size_t)16 * (size_t)NV    * sizeof(float));
-            q4->spec_gdn_beta[l]  = (float *)v4_aligned_alloc((size_t)16 * (size_t)NV    * sizeof(float));
+            q4->conv_state[l]     = (float *)v4_aligned_calloc(conv_bytes);
+            q4->gdn_state[l]      = (float *)v4_aligned_calloc(gdn_bytes);
+            q4->conv_snap[l]      = (float *)v4_aligned_calloc(conv_bytes);
+            q4->gdn_snap[l]       = (float *)v4_aligned_calloc(gdn_bytes);
+            q4->spec_conv_in[l]   = (float *)v4_aligned_calloc((size_t)16 * (size_t)gdn_c * sizeof(float));
+            q4->spec_gdn_qkv[l]   = (float *)v4_aligned_calloc((size_t)16 * (size_t)gdn_c * sizeof(float));
+            q4->spec_gdn_alpha[l] = (float *)v4_aligned_calloc((size_t)16 * (size_t)NV    * sizeof(float));
+            q4->spec_gdn_beta[l]  = (float *)v4_aligned_calloc((size_t)16 * (size_t)NV    * sizeof(float));
             if (!q4->conv_state[l] || !q4->gdn_state[l] || !q4->conv_snap[l] || !q4->gdn_snap[l] ||
                 !q4->spec_conv_in[l] || !q4->spec_gdn_qkv[l] || !q4->spec_gdn_alpha[l] || !q4->spec_gdn_beta[l]) {
                 goto fail;
@@ -4456,9 +4456,9 @@ int tripi_v4_q4_create_kv(TriPiRuntime *rt, const TriPiV4Q4Spec *spec, int kv_ty
     }
 
     const int ple_hist = (spec->ple_conv_k - 1) * spec->ple_ngram;
-    q4->ple_conv_state = (float   *)v4_aligned_alloc((size_t)ple_hist * (size_t)D * sizeof(float));
-    q4->ple_conv_snap  = (float   *)v4_aligned_alloc((size_t)ple_hist * (size_t)D * sizeof(float));
-    q4->spec_ple_norm  = (float   *)v4_aligned_alloc((size_t)16 * (size_t)D * sizeof(float));
+    q4->ple_conv_state = (float   *)v4_aligned_calloc((size_t)ple_hist * (size_t)D * sizeof(float));
+    q4->ple_conv_snap  = (float   *)v4_aligned_calloc((size_t)ple_hist * (size_t)D * sizeof(float));
+    q4->spec_ple_norm  = (float   *)v4_aligned_calloc((size_t)16 * (size_t)D * sizeof(float));
     q4->tok_hist       = (int32_t *)v4_aligned_alloc((size_t)tmax * sizeof(int32_t));
 
     const int half = spec->rope_dim / 2;
@@ -4695,15 +4695,22 @@ void tripi_v4_q4_reset_kv(TriPiV4Q4 *q4) {
     const TriPiV4Q4Spec *s = &q4->spec;
     const int n_all = s->nl + (s->has_mtp ? 1 : 0);
     const int gdn_c = 2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv;
+    const size_t gdn_sz  = (size_t)s->gdn_nv * (size_t)s->gdn_dk * (size_t)s->gdn_dv * sizeof(float);
+    const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float);
     for (int l = 0; l < n_all; l++) {
-        if (q4->conv_state[l]) memset(q4->conv_state[l], 0, (size_t)(s->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float));
-        if (q4->gdn_state[l])  memset(q4->gdn_state[l],  0, (size_t)s->gdn_nv * (size_t)s->gdn_dk * (size_t)s->gdn_dv * sizeof(float));
+        if (q4->conv_state[l]) memset(q4->conv_state[l], 0, conv_sz);
+        if (q4->gdn_state[l])  memset(q4->gdn_state[l],  0, gdn_sz);
+        if (q4->conv_snap[l])  memset(q4->conv_snap[l],  0, conv_sz);
+        if (q4->gdn_snap[l])   memset(q4->gdn_snap[l],   0, gdn_sz);
         if (q4->idx_k_raw[l] && s->idx_hd > 0) {
             memset(q4->idx_k_raw[l], 0, (size_t)Q4_IDX_RAW_RING * (size_t)s->idx_hd * sizeof(float));
         }
     }
     const int ple_hist = (s->ple_conv_k - 1) * s->ple_ngram;
-    memset(q4->ple_conv_state, 0, (size_t)ple_hist * (size_t)s->HC * (size_t)s->H * sizeof(float));
+    const size_t ple_sz = (size_t)ple_hist * (size_t)s->HC * (size_t)s->H * sizeof(float);
+    memset(q4->ple_conv_state, 0, ple_sz);
+    memset(q4->ple_conv_snap,  0, ple_sz);
+    memset(q4->spec_ple_norm,  0, (size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
     for (int i = 0; i < s->tmax; i++) q4->tok_hist[i] = -1;
 }
 
@@ -5733,31 +5740,28 @@ static int q4_slot_ensure_internal(TriPiV4Q4 *q4, int slot_id, int min_cap, int 
         sl->spec_gdn_qkv   = (float **)calloc((size_t)n_all, sizeof(float *));
         sl->spec_gdn_alpha = (float **)calloc((size_t)n_all, sizeof(float *));
         sl->spec_gdn_beta  = (float **)calloc((size_t)n_all, sizeof(float *));
-        sl->ple_conv_snap  = (float  *)v4_aligned_alloc(ple_sz);
-        sl->spec_ple_norm  = (float  *)v4_aligned_alloc((size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
-        sl->spec_h_nextn   = (float  *)v4_aligned_alloc((size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
+        sl->ple_conv_snap  = (float  *)v4_aligned_calloc(ple_sz);
+        sl->spec_ple_norm  = (float  *)v4_aligned_calloc((size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
+        sl->spec_h_nextn   = (float  *)v4_aligned_calloc((size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
         if (!sl->conv_snap || !sl->gdn_snap || !sl->spec_conv_in || !sl->spec_gdn_qkv ||
             !sl->spec_gdn_alpha || !sl->spec_gdn_beta || !sl->ple_conv_snap ||
             !sl->spec_ple_norm || !sl->spec_h_nextn) {
             q4_slot_free_spec(sl);
             return -5;
         }
-        memset(sl->ple_conv_snap, 0, ple_sz);
-        memset(sl->spec_h_nextn, 0, (size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
         for (int l = 0; l < n_all; l++) {
             if (q4->conv_state[l]) {
-                sl->conv_snap[l]      = (float *)v4_aligned_alloc(conv_sz);
-                sl->gdn_snap[l]       = (float *)v4_aligned_alloc(gdn_sz);
-                sl->spec_conv_in[l]   = (float *)v4_aligned_alloc((size_t)16 * (size_t)gdn_c * sizeof(float));
-                sl->spec_gdn_qkv[l]   = (float *)v4_aligned_alloc((size_t)16 * (size_t)gdn_c * sizeof(float));
-                sl->spec_gdn_alpha[l] = (float *)v4_aligned_alloc((size_t)16 * (size_t)s->gdn_nv * sizeof(float));
-                sl->spec_gdn_beta[l]  = (float *)v4_aligned_alloc((size_t)16 * (size_t)s->gdn_nv * sizeof(float));
+                sl->conv_snap[l]      = (float *)v4_aligned_calloc(conv_sz);
+                sl->gdn_snap[l]       = (float *)v4_aligned_calloc(gdn_sz);
+                sl->spec_conv_in[l]   = (float *)v4_aligned_calloc((size_t)16 * (size_t)gdn_c * sizeof(float));
+                sl->spec_gdn_qkv[l]   = (float *)v4_aligned_calloc((size_t)16 * (size_t)gdn_c * sizeof(float));
+                sl->spec_gdn_alpha[l] = (float *)v4_aligned_calloc((size_t)16 * (size_t)s->gdn_nv * sizeof(float));
+                sl->spec_gdn_beta[l]  = (float *)v4_aligned_calloc((size_t)16 * (size_t)s->gdn_nv * sizeof(float));
                 if (!sl->conv_snap[l] || !sl->gdn_snap[l] || !sl->spec_conv_in[l] ||
                     !sl->spec_gdn_qkv[l] || !sl->spec_gdn_alpha[l] || !sl->spec_gdn_beta[l]) {
                     q4_slot_free_spec(sl);
                     return -5;
                 }
-                memset(sl->gdn_snap[l], 0, gdn_sz);
             }
         }
         sl->has_spec = 1;
@@ -5783,11 +5787,20 @@ int tripi_v4_q4_slot_reset(TriPiV4Q4 *q4, int slot_id) {
     for (int l = 0; l < sl->n_all; l++) {
         if (sl->conv_state[l]) memset(sl->conv_state[l], 0, conv_sz);
         if (sl->gdn_state[l])  memset(sl->gdn_state[l],  0, gdn_sz);
+        if (sl->has_spec) {
+            if (sl->conv_snap && sl->conv_snap[l]) memset(sl->conv_snap[l], 0, conv_sz);
+            if (sl->gdn_snap  && sl->gdn_snap[l])  memset(sl->gdn_snap[l],  0, gdn_sz);
+        }
         if (sl->idx_k_raw[l] && s->idx_hd > 0) {
             memset(sl->idx_k_raw[l], 0, (size_t)Q4_IDX_RAW_RING * (size_t)s->idx_hd * sizeof(float));
         }
     }
     memset(sl->ple_conv_state, 0, ple_sz);
+    if (sl->has_spec) {
+        if (sl->ple_conv_snap) memset(sl->ple_conv_snap, 0, ple_sz);
+        if (sl->spec_ple_norm) memset(sl->spec_ple_norm, 0, (size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
+        if (sl->spec_h_nextn)  memset(sl->spec_h_nextn,  0, (size_t)16 * (size_t)s->HC * (size_t)s->H * sizeof(float));
+    }
     memset(sl->last_h_nextn, 0, (size_t)s->HC * (size_t)s->H * sizeof(float));
     for (int i = 0; i < sl->kv_cap; i++) sl->tok_hist[i] = -1;
     sl->n_pos            = 0;
@@ -6772,8 +6785,12 @@ int tripi_v4_q4_batch_snapshot(TriPiV4Q4 *q4, int B, const int32_t *slot_ids) {
     const int init_cap = (s->tmax < 512) ? s->tmax : 512;
     for (int b = 0; b < B; b++) {
         int sid = slot_ids[b];
-        if (q4_slot_ensure_internal(q4, sid, init_cap, 1) != 0) return -2;
-        Q4StateSlot *sl = &q4->slots[sid];
+        int req_cap = (q4->slots[sid].kv_cap > 0 && q4->slots[sid].kv_cap <= s->tmax)
+                    ? q4->slots[sid].kv_cap : init_cap;
+        if (q4_slot_ensure_internal(q4, sid, req_cap, 1) != 0) return -2;
+    }
+    for (int b = 0; b < B; b++) {
+        Q4StateSlot *sl = &q4->slots[slot_ids[b]];
         for (int l = 0; l < s->nl; l++) {
             if (sl->conv_state[l] && sl->conv_snap[l]) memcpy(sl->conv_snap[l], sl->conv_state[l], conv_sz);
         }

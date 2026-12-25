@@ -209,7 +209,8 @@ static int v4_go_build_yarn_tables(
     return 0;
 }
 
-/* Norm (interleaved pairs 2*j, 2*j+1) RoPE in-place on [n_heads, HD] (used by Eagle3) */
+/* Norm (interleaved pairs 2*j, 2*j+1) RoPE in-place on [n_heads, HD] (used by Eagle3).
+ * Matches csrc/tripi_gptoss.inc:go_apply_norm_rope FMA contraction order bit-for-bit. */
 static inline void v4_go_apply_norm_rope(
     float * restrict vec, int n_heads, int HD, int pos,
     const float * restrict cos_tab, const float * restrict sin_tab
@@ -217,10 +218,21 @@ static inline void v4_go_apply_norm_rope(
     const int half = HD / 2;
     const float *cp = cos_tab + (size_t)pos * (size_t)half;
     const float *sp = sin_tab + (size_t)pos * (size_t)half;
-    tripi_rope_f32(vec, (size_t)n_heads, (size_t)HD, (size_t)HD, cp, sp, TRIPI_ROPE_INTERLEAVED);
+    for (int h = 0; h < n_heads; h++) {
+        float *vh = vec + (size_t)h * (size_t)HD;
+        for (int j = 0; j < half; j++) {
+            const float x0 = vh[2 * j];
+            const float x1 = vh[2 * j + 1];
+            const float c = cp[j];
+            const float s = sp[j];
+            vh[2 * j]     = x0 * c - x1 * s;
+            vh[2 * j + 1] = x0 * s + x1 * c;
+        }
+    }
 }
 
-/* NeoX (split-half j, j+half) RoPE in-place on [n_heads, HD] (used by GPT-OSS) */
+/* NeoX (split-half j, j+half) RoPE in-place on [n_heads, HD] (used by GPT-OSS).
+ * Matches csrc/tripi_gptoss.inc:go_apply_neox_rope FMA operand order bit-for-bit. */
 static inline void v4_go_apply_neox_rope(
     float * restrict vec, int n_heads, int HD, int pos,
     const float * restrict cos_tab, const float * restrict sin_tab
@@ -228,7 +240,28 @@ static inline void v4_go_apply_neox_rope(
     const int half = HD / 2;
     const float *cp = cos_tab + (size_t)pos * (size_t)half;
     const float *sp = sin_tab + (size_t)pos * (size_t)half;
-    tripi_rope_f32(vec, (size_t)n_heads, (size_t)HD, (size_t)HD, cp, sp, TRIPI_ROPE_NEOX);
+    for (int h = 0; h < n_heads; h++) {
+        float *vh = vec + (size_t)h * (size_t)HD;
+        int j = 0;
+#if defined(__aarch64__)
+        for (; j + 4 <= half; j += 4) {
+            float32x4_t x0 = vld1q_f32(vh + j);
+            float32x4_t x1 = vld1q_f32(vh + j + half);
+            float32x4_t cv = vld1q_f32(cp + j);
+            float32x4_t sv = vld1q_f32(sp + j);
+            vst1q_f32(vh + j,        vfmsq_f32(vmulq_f32(x0, cv), x1, sv));
+            vst1q_f32(vh + j + half, vfmaq_f32(vmulq_f32(x0, sv), x1, cv));
+        }
+#endif
+        for (; j < half; j++) {
+            const float x0 = vh[j];
+            const float x1 = vh[j + half];
+            const float c = cp[j];
+            const float s = sp[j];
+            vh[j]        = x0 * c - x1 * s;
+            vh[j + half] = x0 * s + x1 * c;
+        }
+    }
 }
 
 static inline void v4_go_add_bias_rows(float * restrict y, const float * restrict b, int M, int N) {
@@ -266,7 +299,7 @@ static inline void v4_go_swiglu_oai_vec(
         float u = up[i]   + (ub ? ub[i] : 0.0f);
         if (g > 7.0f) g = 7.0f;
         if (u > 7.0f) u = 7.0f; else if (u < -7.0f) u = -7.0f;
-        dst[i] = (g / (1.0f + tripi_fast_exp_f32(-1.702f * g))) * (u + 1.0f);
+        dst[i] = (g / (1.0f + expf(-1.702f * g))) * (u + 1.0f);
     }
 }
 
@@ -1712,7 +1745,8 @@ int32_t tripi_v4_eagle3_step(
         }
 #endif
         for (; i < FF; i++) {
-            e3->ff_gate[i] = tripi_silu_f32(e3->ff_gate[i]) * e3->ff_up[i];
+            float g = e3->ff_gate[i];
+            e3->ff_gate[i] = (g / (1.0f + expf(-g))) * e3->ff_up[i];
         }
     }
     v4_linear_batch(e3->rt, &e3->abuf, s->wdown, s->tdown, H, FF, 1, e3->ff_gate, e3->h_buf, H);

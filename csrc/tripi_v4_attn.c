@@ -27,7 +27,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TRIPI_V4_F22_TILE 64
+#define TRIPI_V4_F22_TILE TRIPI_V4_FD_TILE
+_Static_assert(TRIPI_V4_F22_TILE == TRIPI_V4_ATTN_TILE,
+               "M=1 GQA tile must match fast-path attention tile");
 
 /* ============================================================================
  * 1. Flash-Decode Split-K Merge Helper (Explicit Scratch)
@@ -854,7 +856,8 @@ int tripi_v4_attn_exec(
     if (k_hb == 0u || v_hb == 0u) return -1;
     if ((k_fmt == TRIPI_KV_Q8_0 || v_fmt == TRIPI_KV_Q8_0) && (params->HD % 32) != 0) return -1;
 
-    const int nt = rt ? tripi_runtime_get_active_threads(rt) : 1;
+    const int nt_raw = rt ? tripi_runtime_get_active_threads(rt) : 1;
+    const int nt = (nt_raw > 0) ? nt_raw : 1;
     const int gqa = params->NH / params->NKV;
 
     /* Fast path: homogeneous FP16 or Q8_0 KV */
@@ -1237,7 +1240,8 @@ int tripi_v4_attn_exec_m1_paged(
     pc.G         = 1;
     pc.splits    = 1;
 
-    const int nt = rt ? tripi_runtime_get_active_threads(rt) : 1;
+    const int nt_raw = rt ? tripi_runtime_get_active_threads(rt) : 1;
+    const int nt = (nt_raw > 0) ? nt_raw : 1;
     const int gqa = ac->NH / ac->NKV;
     if (gqa >= 2 && ac->NH <= TRIPI_V4_FD_MAX_NH && ac->HD <= TRIPI_V4_FD_MAX_HD) {
         int G = 1, splits = 1;
