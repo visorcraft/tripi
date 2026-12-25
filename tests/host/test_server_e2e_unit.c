@@ -2805,6 +2805,8 @@ static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
     printf("  [PASS] Suite E p10b MongrelKV attention sculpting, live cite-lock, HTTP 400/404 matrix & speculative parity\n");
 }
 
+#include "test_server_e2e_p4b.h"
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -2836,6 +2838,12 @@ int main(int argc, char **argv) {
     run_phase1_security_e2e_suite(gguf_path);
     run_phase3a_multimodel_device_lease_e2e_suite(gguf_path);
     run_p10b_mkkv_attn_sculpt_e2e_suite(gguf_path);
+    run_p4b_default_off_gate_suite(gguf_path);
+    run_p4b_files_batches_webui_suite(workdir, gguf_path);
+    run_p4b_embed_rerank_migrate_kv_suite(workdir, gguf_path);
+    run_p4b_media_pdf_suite(workdir, gguf_path);
+    run_p4b_ollama_hub_suite(workdir, gguf_path);
+    run_p4b_scoped_recall_episodic_mcp_suite(workdir, gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

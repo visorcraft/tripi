@@ -33,6 +33,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <stdint.h>
 
 #include "tripi_bert_enc.h"
@@ -464,8 +465,24 @@ static inline int tripi_rerank_engine_eval_logits_adapter(
         if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid engine logits adapter args");
         return -1;
     }
+    TriPiEngineInfo einfo;
+    memset(&einfo, 0, sizeof(einfo));
+    tripi_engine_info(eng, &einfo);
+    if (einfo.H <= 0 || einfo.vocab <= 0 || einfo.vocab > vocab_size) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "engine geometry mismatch for rerank logits");
+        return -1;
+    }
+    float *h = (float *)malloc((size_t)einfo.H * sizeof(float));
+    if (!h) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM allocating rerank hidden state");
+        return -1;
+    }
     tripi_engine_reset(eng);
-    int rc = tripi_engine_prefill_ex(eng, token_ids, (int)n_tokens, 0, true, NULL, out_logits);
+    int rc = tripi_engine_prefill_ex(eng, token_ids, (int)n_tokens, 0, false, h, NULL);
+    if (rc == 0) {
+        rc = tripi_engine_logits(eng, h, out_logits);
+    }
+    free(h);
     if (rc != 0 && err_buf && err_cap > 0u) {
         snprintf(err_buf, err_cap, "engine prefill logits failed (rc=%d)", rc);
     }

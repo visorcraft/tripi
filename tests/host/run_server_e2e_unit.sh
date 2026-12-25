@@ -1,11 +1,11 @@
 #!/bin/bash
-# Host-native real loopback HTTP/HTTPS E2E verification for csrc/tripi_server_app.{h,c}.
-# Compiles the REAL server application + HTTP framing + lifecycle + admin + Ollama +
-# Responses + Response Store + Anthropic + Gemini + FIM + LoRA registry + TLS +
-# scheduler + fanout + prompt + gen_compat + Jinja + grammar + recall_plan +
-# recall_arbiter + episodic_archive + embed_static + prefix_index + MKKV cache/route +
-# hybrid cache + auth + metrics + model_manager + server_models + strict_cfg +
-# generate + tokenizer + GGUF parser under:
+# Host-native real loopback HTTP/HTTPS E2E verification for csrc/tripi_server_app.{h,c}
+# + Phase 4B modular server routes (Files/Batches/WebUI, Contextual/BERT Embeddings,
+# Rerank, Recall Migrate, Guarded Media Fetch, Bounded PDF, Ollama Hub, R2 Scoped Recall
+# & 40/60 Episodic Readback + live scripts/tripi_recall_mcp.py E2E, KV-Profile & Batch
+# Backends).
+#
+# Compiles and links the REAL server application and all active subsystems under:
 #   1. ASan + UBSan + LSan
 #   2. ThreadSanitizer (TSan)
 #
@@ -22,33 +22,49 @@ trap 'rm -rf "$W"' EXIT
 
 COMMON_FLAGS=(
     -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function
-    -fno-omit-frame-pointer -I"$REPO/csrc"
+    -fno-omit-frame-pointer -I"$REPO/csrc" -I"$HERE"
 )
 
 SRCS=(
     "$HERE/test_server_e2e_unit.c"
     "$REPO/csrc/tripi_server_app.c"
+    "$REPO/csrc/tripi_server_routes_files.c"
+    "$REPO/csrc/tripi_server_routes_embed_rerank.c"
+    "$REPO/csrc/tripi_server_routes_media_pdf.c"
     "$REPO/csrc/tripi_server_http.c"
     "$REPO/csrc/tripi_server_lifecycle.c"
     "$REPO/csrc/tripi_server_admin.c"
     "$REPO/csrc/tripi_ollama.c"
+    "$REPO/csrc/tripi_ollama_hub.c"
     "$REPO/csrc/tripi_responses.c"
     "$REPO/csrc/tripi_response_store.c"
     "$REPO/csrc/tripi_anthropic.c"
     "$REPO/csrc/tripi_gemini.c"
     "$REPO/csrc/tripi_fim_ctx.c"
     "$REPO/csrc/tripi_lora_registry.c"
+    "$REPO/csrc/tripi_upload.c"
+    "$REPO/csrc/tripi_artifacts.c"
+    "$REPO/csrc/tripi_media_fetch.c"
+    "$REPO/csrc/tripi_pdf.c"
     "$REPO/csrc/tripi_tls.c"
     "$REPO/csrc/tripi_scheduler.c"
     "$REPO/csrc/tripi_fanout.c"
+    "$REPO/csrc/tripi_kv_profile.c"
+    "$REPO/csrc/tripi_batch_backends.c"
+    "$REPO/csrc/tripi_stream_policy.c"
     "$REPO/csrc/tripi_prompt.c"
     "$REPO/csrc/tripi_gen_compat.c"
     "$REPO/csrc/tripi_jinja.c"
     "$REPO/csrc/tripi_grammar.c"
     "$REPO/csrc/tripi_recall_plan.c"
     "$REPO/csrc/tripi_recall_arbiter.c"
+    "$REPO/csrc/tripi_recall_migrate.c"
     "$REPO/csrc/tripi_episodic_archive.c"
     "$REPO/csrc/tripi_embed_static.c"
+    "$REPO/csrc/tripi_embed.c"
+    "$REPO/csrc/tripi_bert_enc.c"
+    "$REPO/csrc/tripi_embed_batch.c"
+    "$REPO/csrc/tripi_rerank.c"
     "$REPO/csrc/tripi_prefix_index.c"
     "$REPO/csrc/tripi_mkkv_cache.c"
     "$REPO/csrc/tripi_mkkv_route.c"
@@ -101,21 +117,30 @@ build_and_link() {
         "$cc" "$@" -c "$src" -o "$objdir/${base}.o"
     ' _ {} "$objdir" "$CC" "${COMMON_FLAGS[@]}" "$san_flag"
 
-    "$CC" "${COMMON_FLAGS[@]}" "$san_flag" "${objs[@]}" -ldl -lm -pthread -o "$bin"
+    # Build real libtripi_recall.so in objdir so tripi_backend_bind resolves it via TRIPI_LIB_DIR
+    # while "@self" resolves the in-process MongrelDB v0.70.4 test engine exported via -rdynamic.
+    "$CC" "${COMMON_FLAGS[@]}" "$san_flag" -shared -fPIC \
+        "$REPO/csrc/tripi_recall.c" -ldl -lm -pthread -o "$objdir/libtripi_recall.so"
+
+    "$CC" "${COMMON_FLAGS[@]}" "$san_flag" -rdynamic "${objs[@]}" -ldl -lm -pthread -o "$bin"
 }
 
-echo "== [server-e2e] Building ASan+UBSan+LSan binary ($CC, ${#SRCS[@]} real TUs) =="
+echo "== [server-e2e] Building ASan+UBSan+LSan binary ($CC, ${#SRCS[@]} real TUs + libtripi_recall.so) =="
 build_and_link asan "-fsanitize=address,undefined"
 mkdir -p "$W/run_asan"
-echo "== [server-e2e] Running ASan+UBSan+LSan real loopback HTTP/HTTPS E2E suite =="
+echo "== [server-e2e] Running ASan+UBSan+LSan real loopback HTTP/HTTPS + Phase 4B + MCP E2E suite =="
+TRIPI_LIB_DIR="$W/obj_asan" \
+TRIPI_E2E_REPO_ROOT="$REPO" \
 ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
     "$W/test_server_e2e_asan" "$W/run_asan"
 
-echo "== [server-e2e] Building ThreadSanitizer (TSan) binary ($CC, ${#SRCS[@]} real TUs) =="
+echo "== [server-e2e] Building ThreadSanitizer (TSan) binary ($CC, ${#SRCS[@]} real TUs + libtripi_recall.so) =="
 build_and_link tsan "-fsanitize=thread"
 mkdir -p "$W/run_tsan"
-echo "== [server-e2e] Running ThreadSanitizer (TSan) real loopback HTTP/HTTPS E2E suite =="
+echo "== [server-e2e] Running ThreadSanitizer (TSan) real loopback HTTP/HTTPS + Phase 4B + MCP E2E suite =="
+TRIPI_LIB_DIR="$W/obj_tsan" \
+TRIPI_E2E_REPO_ROOT="$REPO" \
 TSAN_OPTIONS="halt_on_error=1" \
     "$W/test_server_e2e_tsan" "$W/run_tsan"
 

@@ -798,7 +798,7 @@ else
     fi
 fi
 
-sed 's/"P4"/"PERMANENT"/' "$ROOT/scripts/ci_reachability_allowlist.json" > "$TMP/bad_phase_allowlist.json"
+sed -E 's/"P[45]"/"PERMANENT"/' "$ROOT/scripts/ci_reachability_allowlist.json" > "$TMP/bad_phase_allowlist.json"
 if bash "$ROOT/scripts/ci_crosscheck.sh" --reachability-only --reuse-obj-dir "$TMP/xlink_objs" \
     --reachability-allowlist "$TMP/bad_phase_allowlist.json" >"$TMP/neg10e.log" 2>&1; then
     fail "10e. --check-reachability did NOT reject invalid phase tag in allowlist"

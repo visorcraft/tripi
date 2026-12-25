@@ -1,43 +1,18 @@
 {
   "schema": "tripi.ci.reachability_allowlist.v1",
-  "description": "Explicit phase-tagged allowlist of currently stranded .o modules and kCanonicalRoutes[] phantom routes scheduled for wiring in Phases 4 and 5. Must be burned down to empty by Phase 5 Exit Gate.",
+  "description": "Explicit phase-tagged allowlist of currently stranded .o modules and kCanonicalRoutes[] phantom routes scheduled for wiring in Phase 5. Must be burned down to empty by Phase 5 Exit Gate.",
   "stranded_objects": {
     "tripi-server": [
-      { "object": "tripi_upload",         "phase": "P4", "reason": "Phase 4.1 (H7+D4): streaming uploads & /v1/files" },
-      { "object": "tripi_artifacts",      "phase": "P4", "reason": "Phase 4.1 (H7+D4): artifact store & /v1/batches" },
-      { "object": "tripi_embed",          "phase": "P4", "reason": "Phase 4.2 (V2): contextual LLM embeddings" },
-      { "object": "tripi_bert_enc",       "phase": "P4", "reason": "Phase 4.2 (V3): bidirectional BERT/XLM-R encoder" },
-      { "object": "tripi_embed_batch",    "phase": "P4", "reason": "Phase 4.2 (V4): batched embeddings dispatch" },
-      { "object": "tripi_rerank",         "phase": "P4", "reason": "Phase 4.2 (V5): /v1/rerank and /rerank" },
-      { "object": "tripi_recall_migrate", "phase": "P4", "reason": "Phase 4.2 (V7): /v1/admin/recall/migrate" },
-      { "object": "tripi_media_fetch",    "phase": "P4", "reason": "Phase 4.3 (D6): guarded --allow-remote-media fetch" },
-      { "object": "tripi_pdf",            "phase": "P4", "reason": "Phase 4.3 (D7): bounded --enable-pdf extraction" },
-      { "object": "tripi_ollama_hub",     "phase": "P4", "reason": "Phase 4.4 (S8): --enable-ollama-hub blobs & registry" },
-      { "object": "tripi_kv_profile",     "phase": "P4", "reason": "Phase 4.6: KV cache profiling telemetry" },
-      { "object": "tripi_batch_backends", "phase": "P4", "reason": "Phase 4.6: unified batch backend routing" },
       { "object": "tripi_ckpt_transfer",  "phase": "P5", "reason": "Phase 5B (X5): cross-replica checkpoint transfer" },
       { "object": "tripi_image_edit",     "phase": "P5", "reason": "Phase 5C (D5): /v1/images/edits & /v1/images/variations" },
       { "object": "tripi_audio",          "phase": "P5", "reason": "Phase 5E (X7): Whisper ASR & Kokoro-82M TTS" },
       { "object": "tripi_video_gen",      "phase": "P5", "reason": "Phase 5E (X8): Wan 2.1 1.3B T2V /v1/videos/generations" }
     ],
     "tripi-cli": [],
-    "tripi-bench": [
-      { "object": "tripi_spec_study",     "phase": "P4", "reason": "Phase 4.6: tripi-bench --spec-study" }
-    ],
-    "tripi-index": [
-      { "object": "tripi_recall_migrate", "phase": "P4", "reason": "Phase 4.2 (V7): tripi-index --migrate-vectors" }
-    ]
+    "tripi-bench": [],
+    "tripi-index": []
   },
   "phantom_routes": [
-    { "route": "/v1/files",             "phase": "P4", "reason": "Phase 4.1 (H7+D4): streaming file uploads" },
-    { "route": "/v1/batches",           "phase": "P4", "reason": "Phase 4.1 (H7+D4): batch job submission" },
-    { "route": "/rerank",               "phase": "P4", "reason": "Phase 4.2 (V5): legacy rerank endpoint" },
-    { "route": "/v1/rerank",            "phase": "P4", "reason": "Phase 4.2 (V5): OpenAI/Cohere-compatible rerank" },
-    { "route": "/api/create",           "phase": "P4", "reason": "Phase 4.4 (S8): Ollama hub model create" },
-    { "route": "/api/copy",             "phase": "P4", "reason": "Phase 4.4 (S8): Ollama hub model copy" },
-    { "route": "/api/delete",           "phase": "P4", "reason": "Phase 4.4 (S8): Ollama hub model delete" },
-    { "route": "/api/pull",             "phase": "P4", "reason": "Phase 4.4 (S8): Ollama hub model pull" },
-    { "route": "/api/push",             "phase": "P4", "reason": "Phase 4.4 (S8): Ollama hub model push" },
     { "route": "/v1/images/edits",      "phase": "P5", "reason": "Phase 5C (D5): Wan 2.1 + FLUX.2 image edits" },
     { "route": "/v1/images/variations", "phase": "P5", "reason": "Phase 5C (D5): Wan 2.1 + FLUX.2 image variations" }
   ]

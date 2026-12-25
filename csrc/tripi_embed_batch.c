@@ -664,12 +664,13 @@ static bool prepare_job_worker(TriPiEmbedBatchScheduler *sched, TriPiEmbedBatchJ
 
         for (size_t r = 0; r < raw_n; r++) {
             if (raw_ids[r] < 0 || raw_ids[r] >= sched->meta.vocab_size) {
+                int32_t bad_id = raw_ids[r];
                 free(tok_owned);
                 job->failed      = true;
                 job->fail_status = TRIPI_EMBED_ERR_INVALID_TOKEN_ID;
                 job->fail_detail = TRIPI_EMBED_CTX_ERR_INVALID_ARG;
                 eb_set_err(eb, ecap, "input[%zu] token_id[%zu]=%d out of range [0, %d)",
-                           i, r, raw_ids[r], sched->meta.vocab_size);
+                           i, r, bad_id, sched->meta.vocab_size);
                 job_free_prepared(job);
                 return false;
             }

@@ -19,9 +19,12 @@
 #include "tripi_episodic_archive.h"
 #include "tripi_fanout.h"
 #include "tripi_fim_ctx.h"
+#include "tripi_media_fetch.h"
 #include "tripi_metrics.h"
 #include "tripi_mkkv_route.h"
 #include "tripi_model_manager.h"
+#include "tripi_ollama_hub.h"
+#include "tripi_pdf.h"
 #include "tripi_recall_arbiter.h"
 #include "tripi_server_http.h"
 #include "tripi_server_lifecycle.h"
@@ -130,6 +133,43 @@ typedef struct TriPiServerAppConfig {
     bool                             install_signal_handlers;/* default false in library API */
     bool                             pin_workers;            /* default false in library API */
     int                              poll_interval_ms;       /* default 50 ms in library API */
+
+    /* Phase 4.1 (H7 + D4): Opt-in Artifacts & Batches (/v1/files, /v1/batches) */
+    const char                      *artifacts_dir;             /* NULL = disabled (503) */
+    uint64_t                         artifacts_max_file_bytes;  /* 0 -> default 64 MiB */
+    uint64_t                         artifacts_quota_bytes;     /* 0 -> default 2 GiB */
+    bool                             artifacts_cross_tenant_404;/* default false (403) */
+
+    /* Phase 4.3 (D6): Opt-in Guarded Remote Media Fetch (default OFF) */
+    bool                             allow_remote_media;        /* default false */
+    const char                      *remote_media_allowed_origins[TRIPI_MFETCH_MAX_ORIGINS];
+    size_t                           n_remote_media_allowed_origins;
+    const TriPiMediaFetchConfig     *media_fetch_cfg_override;  /* optional full config/hooks (host E2E) */
+
+    /* Phase 4.3 (D7): Opt-in Bounded PDF Extraction (default OFF) */
+    bool                             enable_pdf;                /* default false */
+    TriPiPdfConfig                   pdf_cfg;                   /* default via tripi_pdf_config_default() */
+
+    /* Phase 4.3: Opt-in Static WebUI (default OFF) */
+    bool                             enable_webui;              /* default false */
+    const char                      *webui_dir;                 /* NULL -> auto-resolve ./webui or DATADIR/webui */
+
+    /* Phase 4.4 (S8): Opt-in Ollama Hub (/api/blobs/{digest}, /api/{create,copy,delete,pull,push}) */
+    bool                             enable_ollama_hub;         /* default false */
+    const char                      *ollama_hub_dir;            /* required when enable_ollama_hub=true */
+    bool                             ollama_hub_allow_remote;   /* default false */
+    bool                             ollama_hub_allow_push;     /* default false */
+    const char                      *ollama_hub_allowed_hosts[TRIPI_HUB_MAX_ALLOWED_HOSTS];
+    size_t                           n_ollama_hub_allowed_hosts;
+    const TriPiHubRemoteConfig      *ollama_hub_remote_override;/* optional remote config/hooks (host E2E) */
+
+    /* Phase 4.5 (R2 + R3): Optional Recall Store Paths for Programmatic / E2E Server */
+    const char                      *recall_dir;                /* NULL = disabled */
+    const char                      *recall_index_dir;          /* NULL = none */
+    const char                      *recall_mongrel_lib_path;   /* NULL = auto; "@self" for host E2E */
+    bool                             recall_overwrite;          /* default false */
+    int                              recall_embed_dim;          /* default 0 */
+    const char                      *recall_embed_gguf;         /* NULL = none */
 } TriPiServerAppConfig;
 
 typedef struct TriPiServerApp TriPiServerApp;
