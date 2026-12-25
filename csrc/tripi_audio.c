@@ -1147,6 +1147,212 @@ TriPiAudioError tripi_audio_extract_log_mel(const float *samples,
     return TRIPI_AUDIO_OK;
 }
 
+/* Reflect index into [0, len - 1] matching PyTorch reflect padding. */
+static size_t reflect_index(int64_t idx, size_t len) {
+    if (len <= 1u) return 0u;
+    int64_t n = (int64_t)len;
+    while (idx < 0 || idx >= n) {
+        if (idx < 0) idx = -idx;
+        if (idx >= n) idx = 2 * n - 2 - idx;
+    }
+    return (size_t)idx;
+}
+
+TriPiAudioError tripi_audio_extract_whisper_log_mel(const float *samples,
+                                                    size_t n_samples,
+                                                    uint32_t n_mels,
+                                                    uint32_t target_frames,
+                                                    const TriPiAudioCancelToken *cancel,
+                                                    TriPiLogMelSpec *out_spec,
+                                                    char *err,
+                                                    size_t err_cap) {
+    if (!out_spec) {
+        set_err(err, err_cap, "out_spec is NULL");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    memset(out_spec, 0, sizeof(*out_spec));
+    if (tripi_audio_cancel_is_set(cancel)) {
+        set_err(err, err_cap, "whisper log-mel cancelled");
+        return TRIPI_AUDIO_ERR_CANCELLED;
+    }
+    if (n_mels != TRIPI_AUDIO_ASR_MEL_BINS_80 && n_mels != TRIPI_AUDIO_ASR_MEL_BINS_128) {
+        set_err(err, err_cap, "whisper n_mels must be 80 or 128 (got %u)", n_mels);
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    if (target_frames == 0u) target_frames = 3000u;
+    if (target_frames > 30000u) {
+        set_err(err, err_cap, "whisper target_frames %u exceeds safety ceiling", target_frames);
+        return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+    }
+
+    const size_t n_fft  = TRIPI_AUDIO_ASR_DEFAULT_N_FFT; /* 400 */
+    const size_t hop    = TRIPI_AUDIO_ASR_DEFAULT_HOP;   /* 160 */
+    const size_t pad    = n_fft / 2u;                    /* 200 */
+    const size_t n_bins = n_fft / 2u + 1u;               /* 201 */
+    const size_t n_frames_sz = (size_t)target_frames;
+    const size_t target_samples = n_frames_sz * hop;     /* 480000 for 3000 frames */
+    const size_t m_fft = next_power_of_two(2u * n_fft - 1u); /* 1024 */
+
+    size_t total_elems = 0;
+    size_t out_bytes   = 0;
+    if (!sz_mul((size_t)n_mels, n_frames_sz, &total_elems) ||
+        !sz_mul(total_elems, sizeof(float), &out_bytes) ||
+        out_bytes > TRIPI_AUDIO_ASR_DEFAULT_MAX_BYTES) {
+        set_err(err, err_cap, "whisper log-mel buffer exceeds ceiling");
+        return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+    }
+
+    float  *padded      = (float *)calloc(target_samples, sizeof(float));
+    float  *spec_data   = (float *)malloc(out_bytes);
+    double *hann        = (double *)malloc(n_fft * sizeof(double));
+    double *mel_fb      = (double *)calloc((size_t)n_mels * n_bins, sizeof(double));
+    size_t *mel_k_start = (size_t *)calloc((size_t)n_mels, sizeof(size_t));
+    size_t *mel_k_end   = (size_t *)calloc((size_t)n_mels, sizeof(size_t));
+    double *fft_re      = (double *)calloc(m_fft, sizeof(double));
+    double *fft_im      = (double *)calloc(m_fft, sizeof(double));
+    double *power       = (double *)malloc(n_bins * sizeof(double));
+    double *chirp_re    = (double *)calloc(n_fft, sizeof(double));
+    double *chirp_im    = (double *)calloc(n_fft, sizeof(double));
+    double *b_re        = (double *)calloc(m_fft, sizeof(double));
+    double *b_im        = (double *)calloc(m_fft, sizeof(double));
+
+    if (!padded || !spec_data || !hann || !mel_fb || !mel_k_start || !mel_k_end ||
+        !fft_re || !fft_im || !power || !chirp_re || !chirp_im || !b_re || !b_im) {
+        free(padded); free(spec_data); free(hann); free(mel_fb); free(mel_k_start);
+        free(mel_k_end); free(fft_re); free(fft_im); free(power);
+        free(chirp_re); free(chirp_im); free(b_re); free(b_im);
+        set_err(err, err_cap, "OOM allocating Whisper log-mel workspace");
+        return TRIPI_AUDIO_ERR_OOM;
+    }
+
+    if (samples && n_samples > 0u) {
+        size_t copy_n = n_samples < target_samples ? n_samples : target_samples;
+        memcpy(padded, samples, copy_n * sizeof(float));
+    }
+
+    for (size_t n = 0; n < n_fft; n++) {
+        hann[n] = 0.5 * (1.0 - cos(2.0 * TRIPI_AUDIO_PI * (double)n / (double)n_fft));
+    }
+    for (size_t n = 0; n < n_fft; n++) {
+        double ang = TRIPI_AUDIO_PI * (double)(n * n) / (double)n_fft;
+        chirp_re[n] = cos(ang);
+        chirp_im[n] = -sin(ang);
+    }
+    b_re[0] = 1.0;
+    b_im[0] = 0.0;
+    for (size_t n = 1; n < n_fft; n++) {
+        double ang = TRIPI_AUDIO_PI * (double)(n * n) / (double)n_fft;
+        double cr = cos(ang);
+        double ci = sin(ang);
+        b_re[n] = cr;
+        b_im[n] = ci;
+        b_re[m_fft - n] = cr;
+        b_im[m_fft - n] = ci;
+    }
+    fft_radix2(b_re, b_im, m_fft, false);
+
+    double m_min = slaney_hz_to_mel(0.0);
+    double m_max = slaney_hz_to_mel(8000.0);
+    double f_pts[TRIPI_AUDIO_ASR_MEL_BINS_128 + 2u];
+    for (uint32_t i = 0; i < n_mels + 2u; i++) {
+        double m = m_min + ((m_max - m_min) * (double)i) / (double)(n_mels + 1u);
+        f_pts[i] = slaney_mel_to_hz(m);
+    }
+    double bin_hz = (double)TRIPI_AUDIO_ASR_TARGET_SR / (double)n_fft;
+    for (uint32_t m = 0; m < n_mels; m++) {
+        double f_left   = f_pts[m];
+        double f_center = f_pts[m + 1u];
+        double f_right  = f_pts[m + 2u];
+        double enorm = (f_right > f_left) ? (2.0 / (f_right - f_left)) : 1.0;
+        size_t ks = n_bins;
+        size_t ke = 0;
+        double *row = mel_fb + (size_t)m * n_bins;
+        for (size_t k = 0; k < n_bins; k++) {
+            double freq = (double)k * bin_hz;
+            double lower = (f_center > f_left) ? ((freq - f_left) / (f_center - f_left)) : 0.0;
+            double upper = (f_right > f_center) ? ((f_right - freq) / (f_right - f_center)) : 0.0;
+            double w = lower < upper ? lower : upper;
+            if (w > 0.0) {
+                row[k] = w * enorm;
+                if (k < ks) ks = k;
+                ke = k + 1u;
+            }
+        }
+        mel_k_start[m] = ks;
+        mel_k_end[m]   = ke;
+    }
+
+    float global_max = -1e30f;
+    for (size_t t = 0; t < n_frames_sz; t++) {
+        if ((t & 63u) == 0u && tripi_audio_cancel_is_set(cancel)) {
+            free(padded); free(spec_data); free(hann); free(mel_fb); free(mel_k_start);
+            free(mel_k_end); free(fft_re); free(fft_im); free(power);
+            free(chirp_re); free(chirp_im); free(b_re); free(b_im);
+            set_err(err, err_cap, "whisper log-mel cancelled at frame %zu", t);
+            return TRIPI_AUDIO_ERR_CANCELLED;
+        }
+        int64_t center_start = (int64_t)(t * hop) - (int64_t)pad;
+        memset(fft_re, 0, m_fft * sizeof(double));
+        memset(fft_im, 0, m_fft * sizeof(double));
+        for (size_t n = 0; n < n_fft; n++) {
+            size_t si = reflect_index(center_start + (int64_t)n, target_samples);
+            double xw = (double)padded[si] * hann[n];
+            fft_re[n] = xw * chirp_re[n];
+            fft_im[n] = xw * chirp_im[n];
+        }
+        fft_radix2(fft_re, fft_im, m_fft, false);
+        for (size_t i = 0; i < m_fft; i++) {
+            double ar = fft_re[i];
+            double ai = fft_im[i];
+            fft_re[i] = ar * b_re[i] - ai * b_im[i];
+            fft_im[i] = ar * b_im[i] + ai * b_re[i];
+        }
+        fft_radix2(fft_re, fft_im, m_fft, true);
+        for (size_t k = 0; k < n_bins; k++) {
+            double xr = fft_re[k] * chirp_re[k] - fft_im[k] * chirp_im[k];
+            double xi = fft_re[k] * chirp_im[k] + fft_im[k] * chirp_re[k];
+            power[k] = xr * xr + xi * xi;
+        }
+        for (uint32_t m = 0; m < n_mels; m++) {
+            double e = 0.0;
+            const double *row = mel_fb + (size_t)m * n_bins;
+            for (size_t k = mel_k_start[m]; k < mel_k_end[m]; k++) {
+                e += row[k] * power[k];
+            }
+            if (!(e > 1e-10)) e = 1e-10;
+            float lv = (float)log10(e);
+            spec_data[(size_t)m * n_frames_sz + t] = lv;
+            if (lv > global_max) global_max = lv;
+        }
+    }
+
+    float floor_val = global_max - 8.0f;
+    float nmin = 1e30f;
+    float nmax = -1e30f;
+    for (size_t i = 0; i < total_elems; i++) {
+        float v = spec_data[i];
+        if (v < floor_val) v = floor_val;
+        v = (v + 4.0f) * 0.25f;
+        spec_data[i] = v;
+        if (v < nmin) nmin = v;
+        if (v > nmax) nmax = v;
+    }
+
+    free(padded); free(hann); free(mel_fb); free(mel_k_start); free(mel_k_end);
+    free(fft_re); free(fft_im); free(power);
+    free(chirp_re); free(chirp_im); free(b_re); free(b_im);
+
+    out_spec->data        = spec_data;
+    out_spec->n_mels      = n_mels;
+    out_spec->n_frames    = (uint32_t)n_frames_sz;
+    out_spec->n_fft       = (uint32_t)n_fft;
+    out_spec->hop_length  = (uint32_t)hop;
+    out_spec->sample_rate = TRIPI_AUDIO_ASR_TARGET_SR;
+    out_spec->min_val     = nmin;
+    out_spec->max_val     = nmax;
+    return TRIPI_AUDIO_OK;
+}
+
 /* ============================================================================
  * X7-A: Bounded 30s ASR Segment Chunking
  * ============================================================================ */
@@ -1550,6 +1756,7 @@ TriPiAudioError tripi_audio_asr_run(const TriPiAsrCapability *cap,
 
     size_t total_text_len = 0;
     size_t seg_count = 0;
+    char   detected_lang[TRIPI_AUDIO_LANG_MAX] = {0};
 
     /* 5. Extract log-mel + invoke ASR decoder per chunk */
     for (size_t i = 0; i < n_chunks; i++) {
@@ -1572,7 +1779,7 @@ TriPiAudioError tripi_audio_asr_run(const TriPiAsrCapability *cap,
         cin.chunk_index   = (uint32_t)i;
         cin.total_chunks  = (uint32_t)n_chunks;
         cin.is_translation = opt.is_translation;
-        cin.language_hint = opt.language_hint[0] ? opt.language_hint : "en";
+        cin.language_hint = opt.language_hint[0] ? opt.language_hint : NULL;
         cin.chunk         = ch;
         cin.log_mel       = &mel;
         cin.cancel        = cancel;
@@ -1590,6 +1797,9 @@ TriPiAudioError tripi_audio_asr_run(const TriPiAsrCapability *cap,
                         i, tripi_audio_strerror(rc));
             }
             break;
+        }
+        if (detected_lang[0] == '\0' && cout.detected_language[0] != '\0') {
+            snprintf(detected_lang, sizeof(detected_lang), "%s", cout.detected_language);
         }
         chunk_text_buf[TRIPI_AUDIO_ASR_CHUNK_TEXT_CAP - 1u] = '\0';
         size_t tlen = strlen(chunk_text_buf);
@@ -1650,7 +1860,8 @@ TriPiAudioError tripi_audio_asr_run(const TriPiAsrCapability *cap,
 
     out_res->is_translation   = opt.is_translation;
     snprintf(out_res->language, sizeof(out_res->language), "%s",
-             opt.language_hint[0] ? opt.language_hint : "en");
+             opt.language_hint[0] ? opt.language_hint
+                                  : (detected_lang[0] ? detected_lang : "en"));
     out_res->audio_duration_s = audio_dur;
     out_res->wall_s           = wall_s;
     out_res->rtf              = rtf;
@@ -2011,6 +2222,85 @@ TriPiAudioError tripi_audio_tts_parse_speech_request(const TriPiTtsCapability *c
     return TRIPI_AUDIO_OK;
 }
 
+void tripi_audio_wav_header_write(uint8_t hdr[44], uint32_t sample_rate, uint32_t data_bytes) {
+    if (!hdr) return;
+    uint32_t riff_size = (data_bytes <= UINT32_MAX - 36u) ? (36u + data_bytes) : 0xFFFFFFFFu;
+    memcpy(hdr + 0,  "RIFF", 4);
+    wr_u32_le(hdr + 4,  riff_size);
+    memcpy(hdr + 8,  "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    wr_u32_le(hdr + 16, 16u);                  /* PCM fmt chunk size */
+    wr_u16_le(hdr + 20, 1u);                   /* PCM format tag */
+    wr_u16_le(hdr + 22, 1u);                   /* Mono */
+    wr_u32_le(hdr + 24, sample_rate);
+    wr_u32_le(hdr + 28, sample_rate * 2u);     /* Byte rate */
+    wr_u16_le(hdr + 32, 2u);                   /* Block align */
+    wr_u16_le(hdr + 34, 16u);                  /* Bits per sample */
+    memcpy(hdr + 36, "data", 4);
+    wr_u32_le(hdr + 40, data_bytes);
+}
+
+TriPiAudioError tripi_audio_pcm16_encode_raw(const float *samples,
+                                             size_t n_samples,
+                                             size_t max_output_bytes,
+                                             const TriPiAudioCancelToken *cancel,
+                                             uint8_t **out_pcm,
+                                             size_t *out_pcm_len,
+                                             char *err,
+                                             size_t err_cap) {
+    if (!out_pcm || !out_pcm_len) {
+        set_err(err, err_cap, "null output pointer to PCM16 encoder");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    *out_pcm     = NULL;
+    *out_pcm_len = 0;
+
+    if (tripi_audio_cancel_is_set(cancel)) {
+        set_err(err, err_cap, "PCM16 encode cancelled");
+        return TRIPI_AUDIO_ERR_CANCELLED;
+    }
+    if (!samples || n_samples == 0u) {
+        set_err(err, err_cap, "empty samples for PCM16 encode");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    if (max_output_bytes == 0u) {
+        max_output_bytes = TRIPI_AUDIO_TTS_DEFAULT_MAX_BYTES;
+    }
+    size_t raw_bytes = 0;
+    if (!sz_mul(n_samples, 2u, &raw_bytes) || raw_bytes > max_output_bytes) {
+        set_err(err, err_cap, "raw PCM16 output (%zu bytes) exceeds limit %zu",
+                raw_bytes, max_output_bytes);
+        return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+    }
+    uint8_t *buf = (uint8_t *)malloc(raw_bytes);
+    if (!buf) {
+        set_err(err, err_cap, "OOM allocating %zu-byte PCM16 output", raw_bytes);
+        return TRIPI_AUDIO_ERR_OOM;
+    }
+    for (size_t i = 0; i < n_samples; i++) {
+        if ((i & 4095u) == 0u && tripi_audio_cancel_is_set(cancel)) {
+            free(buf);
+            set_err(err, err_cap, "PCM16 encode cancelled at sample %zu", i);
+            return TRIPI_AUDIO_ERR_CANCELLED;
+        }
+        float s = samples[i];
+        if (!isfinite(s)) {
+            free(buf);
+            set_err(err, err_cap, "non-finite sample at index %zu during PCM16 encode", i);
+            return TRIPI_AUDIO_ERR_BACKEND_FAILED;
+        }
+        if (s > 1.0f) s = 1.0f;
+        if (s < -1.0f) s = -1.0f;
+        long q = lrintf(s * 32767.0f);
+        if (q > 32767L) q = 32767L;
+        if (q < -32768L) q = -32768L;
+        wr_i16_le(buf + i * 2u, (int16_t)q);
+    }
+    *out_pcm     = buf;
+    *out_pcm_len = raw_bytes;
+    return TRIPI_AUDIO_OK;
+}
+
 TriPiAudioError tripi_audio_wav_encode_pcm16(const float *samples,
                                              size_t n_samples,
                                              uint32_t sample_rate,
@@ -2343,4 +2633,41 @@ TriPiAudioError tripi_audio_tts_run(const TriPiTtsCapability *cap,
     out_res->rtf              = rtf;
     tripi_sha256_bytes_hex(out_bytes, out_len, out_res->output_sha256);
     return TRIPI_AUDIO_OK;
+}
+
+/* ============================================================================
+ * Backend Binding Wrappers (Whisper ASR & Kokoro TTS Integration Seams)
+ * ============================================================================ */
+
+TriPiAudioError tripi_audio_asr_run_backend(const TriPiAudioAsrBackend *backend,
+                                            const uint8_t *wav_bytes,
+                                            size_t wav_len,
+                                            const TriPiAsrRunOptions *opts,
+                                            const TriPiAudioCancelToken *cancel,
+                                            TriPiAsrResult *out_res,
+                                            char *err,
+                                            size_t err_cap) {
+    if (!backend) {
+        set_err(err, err_cap, "ASR backend is NULL");
+        return TRIPI_AUDIO_ERR_CAPABILITY_UNVERIFIED;
+    }
+    return tripi_audio_asr_run(&backend->cap, wav_bytes, wav_len, opts,
+                               backend->decode_fn, backend->ctx,
+                               cancel, out_res, err, err_cap);
+}
+
+TriPiAudioError tripi_audio_tts_run_backend(const TriPiAudioTtsBackend *backend,
+                                            const TriPiTtsSpeechRequest *req,
+                                            const TriPiAudioCancelToken *cancel,
+                                            TriPiTtsResult *out_res,
+                                            char *err,
+                                            size_t err_cap) {
+    if (!backend) {
+        set_err(err, err_cap, "TTS backend is NULL");
+        return TRIPI_AUDIO_ERR_CAPABILITY_UNVERIFIED;
+    }
+    return tripi_audio_tts_run(&backend->cap, req,
+                               backend->acoustic_fn, backend->acoustic_ctx,
+                               backend->vocoder_fn, backend->vocoder_ctx,
+                               cancel, out_res, err, err_cap);
 }

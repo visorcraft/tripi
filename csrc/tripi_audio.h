@@ -280,6 +280,21 @@ TriPiAudioError tripi_audio_extract_log_mel(const float *samples,
                                             char *err,
                                             size_t err_cap);
 
+/* Exact OpenAI Whisper log-mel extractor:
+ *   - Pads/trims 16 kHz mono PCM to target_frames * hop_length (default 3000 * 160 = 480000)
+ *   - Reflect-pads by n_fft/2 on both ends (torch.stft center=True, pad_mode='reflect')
+ *   - Drops final frame (stft[..., :-1]) so 480000 samples -> exact 3000 frames
+ *   - Periodic Hann window, n_fft=400, hop=160, Slaney Mel filterbank (80 or 128 bins)
+ *   - log10(max(e, 1e-10)) -> clamp(max - 8.0) -> (v + 4.0) / 4.0 */
+TriPiAudioError tripi_audio_extract_whisper_log_mel(const float *samples,
+                                                    size_t n_samples,
+                                                    uint32_t n_mels,
+                                                    uint32_t target_frames,
+                                                    const TriPiAudioCancelToken *cancel,
+                                                    TriPiLogMelSpec *out_spec,
+                                                    char *err,
+                                                    size_t err_cap);
+
 /* Utility: map a frequency in Hz to its nearest mel bin index for cfg. */
 int32_t tripi_audio_hz_to_mel_bin(double freq_hz, const TriPiMelConfig *cfg);
 
@@ -372,6 +387,7 @@ typedef struct {
     size_t  text_cap;
     double  avg_logprob;
     double  no_speech_prob;
+    char    detected_language[TRIPI_AUDIO_LANG_MAX]; /* Optional: filled by ASR backend */
 } TriPiAsrChunkOutput;
 
 typedef TriPiAudioError (*TriPiAsrDecodeChunkFn)(const TriPiAsrChunkInput *in,
@@ -455,6 +471,20 @@ TriPiAudioError tripi_audio_tts_parse_speech_request(const TriPiTtsCapability *c
                                                      char *err,
                                                      size_t err_cap);
 
+/* Write a 44-byte RIFF/WAVE PCM16 mono header (data_bytes may be 0xFFFFFFFFu for streaming). */
+void tripi_audio_wav_header_write(uint8_t hdr[44], uint32_t sample_rate, uint32_t data_bytes);
+
+/* Bounded raw signed 16-bit LE mono PCM encoder (no RIFF header).
+ * Caller frees *out_pcm via free(). */
+TriPiAudioError tripi_audio_pcm16_encode_raw(const float *samples,
+                                             size_t n_samples,
+                                             size_t max_output_bytes,
+                                             const TriPiAudioCancelToken *cancel,
+                                             uint8_t **out_pcm,
+                                             size_t *out_pcm_len,
+                                             char *err,
+                                             size_t err_cap);
+
 /* Bounded PCM16 mono WAV encoder (44-byte RIFF/WAVE header + signed 16-bit LE).
  * Caller frees *out_wav via free(). */
 TriPiAudioError tripi_audio_wav_encode_pcm16(const float *samples,
@@ -536,6 +566,40 @@ TriPiAudioError tripi_audio_tts_run(const TriPiTtsCapability *cap,
                                     TriPiTtsResult *out_res,
                                     char *err,
                                     size_t err_cap);
+
+/* ============================================================================
+ * Backend Binding Contracts (Whisper ASR & Kokoro TTS Integration Seams)
+ * ============================================================================ */
+
+typedef struct {
+    TriPiAsrCapability    cap;
+    TriPiAsrDecodeChunkFn decode_fn;
+    void                 *ctx;
+} TriPiAudioAsrBackend;
+
+typedef struct {
+    TriPiTtsCapability cap;
+    TriPiTtsAcousticFn acoustic_fn;
+    void              *acoustic_ctx;
+    TriPiTtsVocoderFn  vocoder_fn;
+    void              *vocoder_ctx;
+} TriPiAudioTtsBackend;
+
+TriPiAudioError tripi_audio_asr_run_backend(const TriPiAudioAsrBackend *backend,
+                                            const uint8_t *wav_bytes,
+                                            size_t wav_len,
+                                            const TriPiAsrRunOptions *opts,
+                                            const TriPiAudioCancelToken *cancel,
+                                            TriPiAsrResult *out_res,
+                                            char *err,
+                                            size_t err_cap);
+
+TriPiAudioError tripi_audio_tts_run_backend(const TriPiAudioTtsBackend *backend,
+                                            const TriPiTtsSpeechRequest *req,
+                                            const TriPiAudioCancelToken *cancel,
+                                            TriPiTtsResult *out_res,
+                                            char *err,
+                                            size_t err_cap);
 
 #ifdef __cplusplus
 }
