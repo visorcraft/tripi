@@ -3,10 +3,13 @@
  *                           Phase 10 Task D5 (Image Conditioning, Masked
  *                           Latent Edits, Variations & Streaming Multipart).
  */
-#define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
@@ -15,10 +18,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "tripi_image_edit.h"
+
+#ifdef TRIPI_IMAGE_EDITS_LINKED_MODULES
+#include "tripi_anima_vae.h"
+#include "tripi_ideogram4.h"
+#include "tripi_safetensors.h"
+#include "tripi_server_http.h"
+#include "tripi_server_routes_imgedit.h"
+#else
+#include "tripi_safetensors.c"
+#include "tripi_executor.c"
+#include "tripi_anima_vae.c"
+#include "tripi_ideogram4.c"
+#include "tripi_tools.c"
+#include "tripi_server_http.c"
+#include "tripi_server_routes_imgedit.c"
+#endif
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -539,9 +559,19 @@ static int test_capability_matrix_and_encoder_probe(void) {
     CHECK(caps.vae_spatial_scale == 8);
     CHECK(caps.pixel_align_stride == 16);
 
-    /* Ideogram 4 & non-image families fail closed as UNSUPPORTED */
+    /* Ideogram 4 advertises MASKED_LATENT_BLEND (32-ch FLUX.2 VAE, NOT trained inpainting) */
+    CHECK(tripi_image_edit_family_caps(TRIPI_IMG_FAMILY_IDEOGRAM4, &caps) == TRIPI_IMGEDIT_OK);
+    CHECK(caps.edit_mode == TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND);
+    CHECK(caps.is_trained_inpaint == false);
+    CHECK(caps.supports_edits == true);
+    CHECK(caps.supports_variations == true);
+    CHECK(caps.requires_vae_encoder == true);
+    CHECK(caps.latent_channels == 32);
+    CHECK(caps.vae_spatial_scale == 8);
+    CHECK(caps.pixel_align_stride == 16);
+
+    /* Non-image families fail closed as UNSUPPORTED */
     TriPiImageFamily unsupported[] = {
-        TRIPI_IMG_FAMILY_IDEOGRAM4,
         TRIPI_IMG_FAMILY_TEXT_LLM,
         TRIPI_IMG_FAMILY_VISION_VLM,
         TRIPI_IMG_FAMILY_DETECTOR,
@@ -562,13 +592,17 @@ static int test_capability_matrix_and_encoder_probe(void) {
               == TRIPI_IMGEDIT_ERR_UNSUPPORTED_FAMILY);
     }
 
-    /* Requesting TRAINED_INPAINT on Anima must fail closed explicitly */
+    /* Requesting TRAINED_INPAINT on Anima or Ideogram 4 must fail closed explicitly */
     CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_ANIMA, TRIPI_IMG_OP_EDIT,
                                             TRIPI_IMG_EDIT_MODE_TRAINED_INPAINT,
                                             true, 16, 8, err, sizeof(err))
           == TRIPI_IMGEDIT_ERR_UNSUPPORTED_MODE);
     CHECK(strstr(err, "masked_latent_blend") != NULL);
     CHECK(strstr(err, "trained_inpaint") != NULL);
+    CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_IDEOGRAM4, TRIPI_IMG_OP_EDIT,
+                                            TRIPI_IMG_EDIT_MODE_TRAINED_INPAINT,
+                                            true, 32, 8, err, sizeof(err))
+          == TRIPI_IMGEDIT_ERR_UNSUPPORTED_MODE);
 
     /* Missing or mismatched VAE encoder fails closed with HTTP 501 */
     CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_ANIMA, TRIPI_IMG_OP_EDIT,
@@ -580,14 +614,26 @@ static int test_capability_matrix_and_encoder_probe(void) {
                                             TRIPI_IMG_EDIT_MODE_UNSUPPORTED,
                                             true, 32, 8, err, sizeof(err))
           == TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
+    CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_IDEOGRAM4, TRIPI_IMG_OP_EDIT,
+                                            TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND,
+                                            false, 32, 8, err, sizeof(err))
+          == TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
+    CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_IDEOGRAM4, TRIPI_IMG_OP_VARIATION,
+                                            TRIPI_IMG_EDIT_MODE_UNSUPPORTED,
+                                            true, 16, 8, err, sizeof(err))
+          == TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
 
-    /* Valid Anima + ready 16-ch scale-8 encoder passes */
+    /* Valid Anima (16-ch) and Ideogram 4 (32-ch) ready encoders pass */
     CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_ANIMA, TRIPI_IMG_OP_EDIT,
                                             TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND,
                                             true, 16, 8, err, sizeof(err))
           == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_check_capability(TRIPI_IMG_FAMILY_IDEOGRAM4, TRIPI_IMG_OP_EDIT,
+                                            TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND,
+                                            true, 32, 8, err, sizeof(err))
+          == TRIPI_IMGEDIT_OK);
 
-    /* Wan 2.1 encoder tensor verification */
+    /* Wan 2.1 & FLUX.2 encoder tensor verification */
     char missing[128] = {0};
     CHECK(tripi_image_edit_verify_wan_encoder_tensors(mock_has_tensor_decoder_only, NULL,
                                                       missing, sizeof(missing), err, sizeof(err))
@@ -598,6 +644,15 @@ static int test_capability_matrix_and_encoder_probe(void) {
                                                       missing, sizeof(missing), err, sizeof(err))
           == TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
     CHECK(strcmp(missing, "quant_conv.bias") == 0);
+
+    CHECK(tripi_image_edit_verify_flux2_encoder_tensors(mock_has_tensor_decoder_only, NULL,
+                                                        missing, sizeof(missing), err, sizeof(err))
+          == TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
+    CHECK(strcmp(missing, "encoder.conv_in.weight") == 0);
+
+    CHECK(tripi_image_edit_verify_flux2_encoder_tensors(mock_has_tensor_full_enc, NULL,
+                                                        missing, sizeof(missing), err, sizeof(err))
+          == TRIPI_IMGEDIT_OK);
 
     CHECK(tripi_image_edit_verify_wan_encoder_tensors(mock_has_tensor_full_enc, NULL,
                                                       missing, sizeof(missing), err, sizeof(err))
@@ -1093,11 +1148,20 @@ static int test_execute_masks_determinism_refusals_and_cancel(void) {
     tripi_image_edit_result_free(&res_mem);
 
     /* F. Unsupported family & missing encoder refusals BEFORE calling encoder */
-    TriPiImageEditBackend be_i4 = be;
-    be_i4.family = TRIPI_IMG_FAMILY_IDEOGRAM4;
+    TriPiImageEditBackend be_llm = be;
+    be_llm.family = TRIPI_IMG_FAMILY_TEXT_LLM;
     ctx.encode_calls = 0;
-    CHECK(tripi_image_edit_execute(&req, &be_i4, &opts, &res_mem, err, sizeof(err))
+    CHECK(tripi_image_edit_execute(&req, &be_llm, &opts, &res_mem, err, sizeof(err))
           == TRIPI_IMGEDIT_ERR_UNSUPPORTED_FAMILY);
+    CHECK(ctx.encode_calls == 0);
+
+    TriPiImageEditBackend be_i4_no_enc = be;
+    be_i4_no_enc.family          = TRIPI_IMG_FAMILY_IDEOGRAM4;
+    be_i4_no_enc.latent_channels = 32;
+    be_i4_no_enc.encoder_ready   = false;
+    ctx.encode_calls = 0;
+    CHECK(tripi_image_edit_execute(&req, &be_i4_no_enc, &opts, &res_mem, err, sizeof(err))
+          == TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
     CHECK(ctx.encode_calls == 0);
 
     TriPiImageEditBackend be_no_enc = make_ref_anima_backend(&ctx, false);
@@ -2138,6 +2202,1540 @@ static int test_phase2c_image_edit_hardening(void) {
 }
 
 /* ============================================================================
+ * Phase 5C Helpers: Pure-C SafeTensors Tiny-Checkpoint Builder (BF16/F32/I64)
+ * ============================================================================ */
+
+typedef enum {
+    STB_F32  = 0,
+    STB_BF16 = 1,
+    STB_I64  = 2
+} StbDtype;
+
+typedef struct {
+    char      name[192];
+    StbDtype  dtype;
+    int       ndims;
+    uint64_t  dims[5];
+    uint64_t  off0;
+    uint64_t  off1;
+} StbEntry;
+
+typedef struct {
+    StbEntry *entries;
+    size_t    n_entries;
+    size_t    cap_entries;
+    uint8_t  *data;
+    size_t    data_len;
+    size_t    data_cap;
+    uint64_t  rng_state;
+} StbBuilder;
+
+static void stb_init(StbBuilder *b, uint64_t seed) {
+    memset(b, 0, sizeof(*b));
+    b->rng_state = seed ? seed : 0x517CC1B727220A95ULL;
+}
+
+static void stb_free(StbBuilder *b) {
+    if (!b) return;
+    free(b->entries);
+    free(b->data);
+    memset(b, 0, sizeof(*b));
+}
+
+static float stb_rand_small(StbBuilder *b, float scale) {
+    uint64_t z = (b->rng_state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    double u = ((double)(z >> 11) / 9007199254740992.0) * 2.0 - 1.0;
+    return (float)(u * (double)scale);
+}
+
+static uint16_t stb_f32_to_bf16(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static int stb_add_raw(StbBuilder *b, const char *name, StbDtype dt,
+                       int ndims, const uint64_t *dims, const void *payload, size_t nbytes) {
+    if (b->n_entries == b->cap_entries) {
+        size_t nc = b->cap_entries ? b->cap_entries * 2u : 128u;
+        StbEntry *ne = (StbEntry *)realloc(b->entries, nc * sizeof(StbEntry));
+        if (!ne) return -1;
+        b->entries = ne;
+        b->cap_entries = nc;
+    }
+    if (b->data_len + nbytes > b->data_cap) {
+        size_t nc = b->data_cap ? b->data_cap * 2u : 65536u;
+        while (nc < b->data_len + nbytes) nc *= 2u;
+        uint8_t *nd = (uint8_t *)realloc(b->data, nc);
+        if (!nd) return -1;
+        b->data = nd;
+        b->data_cap = nc;
+    }
+    StbEntry *e = &b->entries[b->n_entries++];
+    memset(e, 0, sizeof(*e));
+    (void)snprintf(e->name, sizeof(e->name), "%s", name);
+    e->dtype = dt;
+    e->ndims = ndims;
+    for (int i = 0; i < ndims && i < 5; i++) e->dims[i] = dims[i];
+    e->off0 = b->data_len;
+    e->off1 = b->data_len + nbytes;
+    if (nbytes > 0u) memcpy(b->data + b->data_len, payload, nbytes);
+    b->data_len += nbytes;
+    return 0;
+}
+
+static int stb_add_float_tensor(StbBuilder *b, const char *name, StbDtype dt,
+                                int ndims, const uint64_t *dims,
+                                const float *vals_opt, float fill_const, float rand_scale) {
+    size_t n = 1u;
+    for (int i = 0; i < ndims; i++) n *= (size_t)dims[i];
+    size_t elem_b = (dt == STB_BF16) ? 2u : 4u;
+    uint8_t *tmp = (uint8_t *)malloc(n * elem_b);
+    if (!tmp) return -1;
+    for (size_t i = 0; i < n; i++) {
+        float v = vals_opt ? vals_opt[i]
+                           : (rand_scale > 0.0f ? (fill_const + stb_rand_small(b, rand_scale)) : fill_const);
+        if (dt == STB_BF16) {
+            uint16_t bf = stb_f32_to_bf16(v);
+            memcpy(tmp + i * 2u, &bf, 2u);
+        } else {
+            memcpy(tmp + i * 4u, &v, 4u);
+        }
+    }
+    int rc = stb_add_raw(b, name, dt, ndims, dims, tmp, n * elem_b);
+    free(tmp);
+    return rc;
+}
+
+static int stb_write_file(const StbBuilder *b, const char *path) {
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 8192u);
+    tripi_jb_putc(&jb, '{');
+    for (size_t i = 0; i < b->n_entries; i++) {
+        const StbEntry *e = &b->entries[i];
+        if (i > 0u) tripi_jb_putc(&jb, ',');
+        tripi_jb_cstr(&jb, e->name);
+        const char *dts = (e->dtype == STB_BF16) ? "BF16" : ((e->dtype == STB_I64) ? "I64" : "F32");
+        tripi_jb_printf(&jb, ":{\"dtype\":\"%s\",\"shape\":[", dts);
+        for (int d = 0; d < e->ndims; d++) {
+            if (d > 0) tripi_jb_putc(&jb, ',');
+            tripi_jb_printf(&jb, "%" PRIu64, e->dims[d]);
+        }
+        tripi_jb_printf(&jb, "],\"data_offsets\":[%" PRIu64 ",%" PRIu64 "]}", e->off0, e->off1);
+    }
+    tripi_jb_putc(&jb, '}');
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { tripi_jb_free(&jb); return -1; }
+    uint64_t hlen = (uint64_t)jb.len;
+    bool ok = (fwrite(&hlen, 8u, 1u, fp) == 1u) &&
+              (fwrite(jb.buf, 1u, jb.len, fp) == jb.len) &&
+              (b->data_len == 0u || fwrite(b->data, 1u, b->data_len, fp) == b->data_len);
+    fclose(fp);
+    tripi_jb_free(&jb);
+    return ok ? 0 : -1;
+}
+
+/* ============================================================================
+ * Wan 2.1 Tiny-Checkpoint Builder (EXACT 194-key schema: 106 dec + 2 pq + 84 enc + 2 q)
+ * ============================================================================ */
+
+static int stb_add_wan_resblock(StbBuilder *b, const char *pfx, int in_ch, int out_ch, StbDtype dt) {
+    char k[192];
+    uint64_t d_n1[4] = { (uint64_t)in_ch, 1u, 1u, 1u };
+    uint64_t d_c1[5] = { (uint64_t)out_ch, (uint64_t)in_ch, 3u, 3u, 3u };
+    uint64_t d_b1[1] = { (uint64_t)out_ch };
+    uint64_t d_n2[4] = { (uint64_t)out_ch, 1u, 1u, 1u };
+    uint64_t d_c2[5] = { (uint64_t)out_ch, (uint64_t)out_ch, 3u, 3u, 3u };
+
+    snprintf(k, sizeof(k), "%s.norm1.gamma", pfx);
+    if (stb_add_float_tensor(b, k, dt, 4, d_n1, NULL, 1.0f, 0.05f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.conv1.weight", pfx);
+    if (stb_add_float_tensor(b, k, dt, 5, d_c1, NULL, 0.0f, 0.08f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.conv1.bias", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, d_b1, NULL, 0.0f, 0.02f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.norm2.gamma", pfx);
+    if (stb_add_float_tensor(b, k, dt, 4, d_n2, NULL, 1.0f, 0.05f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.conv2.weight", pfx);
+    if (stb_add_float_tensor(b, k, dt, 5, d_c2, NULL, 0.0f, 0.08f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.conv2.bias", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, d_b1, NULL, 0.0f, 0.02f) != 0) return -1;
+
+    if (in_ch != out_ch) {
+        uint64_t d_sc[5] = { (uint64_t)out_ch, (uint64_t)in_ch, 1u, 1u, 1u };
+        snprintf(k, sizeof(k), "%s.conv_shortcut.weight", pfx);
+        if (stb_add_float_tensor(b, k, dt, 5, d_sc, NULL, 0.0f, 0.10f) != 0) return -1;
+        snprintf(k, sizeof(k), "%s.conv_shortcut.bias", pfx);
+        if (stb_add_float_tensor(b, k, dt, 1, d_b1, NULL, 0.0f, 0.02f) != 0) return -1;
+    }
+    return 0;
+}
+
+static int stb_add_wan_attn(StbBuilder *b, const char *pfx, int dim, StbDtype dt) {
+    char k[192];
+    uint64_t d_ng[3]  = { (uint64_t)dim, 1u, 1u };
+    uint64_t d_qkv[4] = { (uint64_t)(3 * dim), (uint64_t)dim, 1u, 1u };
+    uint64_t d_qb[1]  = { (uint64_t)(3 * dim) };
+    uint64_t d_pr[4]  = { (uint64_t)dim, (uint64_t)dim, 1u, 1u };
+    uint64_t d_pb[1]  = { (uint64_t)dim };
+
+    snprintf(k, sizeof(k), "%s.norm.gamma", pfx);
+    if (stb_add_float_tensor(b, k, dt, 3, d_ng, NULL, 1.0f, 0.02f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.to_qkv.weight", pfx);
+    if (stb_add_float_tensor(b, k, dt, 4, d_qkv, NULL, 0.0f, 0.08f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.to_qkv.bias", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, d_qb, NULL, 0.0f, 0.01f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.proj.weight", pfx);
+    if (stb_add_float_tensor(b, k, dt, 4, d_pr, NULL, 0.0f, 0.08f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.proj.bias", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, d_pb, NULL, 0.0f, 0.01f) != 0) return -1;
+    return 0;
+}
+
+static int build_tiny_wan21_vae_safetensors(const char *path, StbDtype dt,
+                                            bool include_encoder, bool omit_quant_bias,
+                                            size_t *out_n_tensors) {
+    const int d0 = 4, d1 = 8, d2 = 16;
+    StbBuilder b;
+    stb_init(&b, 0xA11A2101ULL);
+
+    /* Decoder (106 keys) + post_quant_conv (2 keys) = 108 keys */
+    {
+        uint64_t d_pq[5] = { 16u, 16u, 1u, 1u, 1u }, d_pqb[1] = { 16u };
+        uint64_t d_ci[5] = { (uint64_t)d2, 16u, 3u, 3u, 3u }, d_cib[1] = { (uint64_t)d2 };
+        if (stb_add_float_tensor(&b, "post_quant_conv.weight", dt, 5, d_pq, NULL, 0.0f, 0.15f) != 0 ||
+            stb_add_float_tensor(&b, "post_quant_conv.bias", dt, 1, d_pqb, NULL, 0.0f, 0.02f) != 0 ||
+            stb_add_float_tensor(&b, "decoder.conv_in.weight", dt, 5, d_ci, NULL, 0.0f, 0.10f) != 0 ||
+            stb_add_float_tensor(&b, "decoder.conv_in.bias", dt, 1, d_cib, NULL, 0.0f, 0.02f) != 0 ||
+            stb_add_wan_resblock(&b, "decoder.mid_block.resnets.0", d2, d2, dt) != 0 ||
+            stb_add_wan_attn(&b, "decoder.mid_block.attentions.0", d2, dt) != 0 ||
+            stb_add_wan_resblock(&b, "decoder.mid_block.resnets.1", d2, d2, dt) != 0) {
+            stb_free(&b); return -1;
+        }
+        const int up_in[4]   = { d2, d1, d1, d0 };
+        const int up_out[4]  = { d2, d2, d1, d0 };
+        const int up_next[4] = { d1, d1, d0,  0 };
+        for (int u = 0; u < 4; u++) {
+            int cur = up_in[u];
+            for (int r = 0; r < 3; r++) {
+                char pfx[128];
+                snprintf(pfx, sizeof(pfx), "decoder.up_blocks.%d.resnets.%d", u, r);
+                if (stb_add_wan_resblock(&b, pfx, cur, up_out[u], dt) != 0) { stb_free(&b); return -1; }
+                cur = up_out[u];
+            }
+            if (u < 3) {
+                char kw[160], kb[160];
+                uint64_t duw[4] = { (uint64_t)up_next[u], (uint64_t)up_out[u], 3u, 3u };
+                uint64_t dub[1] = { (uint64_t)up_next[u] };
+                snprintf(kw, sizeof(kw), "decoder.up_blocks.%d.upsamplers.0.resample.1.weight", u);
+                snprintf(kb, sizeof(kb), "decoder.up_blocks.%d.upsamplers.0.resample.1.bias", u);
+                if (stb_add_float_tensor(&b, kw, dt, 4, duw, NULL, 0.0f, 0.10f) != 0 ||
+                    stb_add_float_tensor(&b, kb, dt, 1, dub, NULL, 0.0f, 0.02f) != 0) {
+                    stb_free(&b); return -1;
+                }
+                /* Include decoder upsampler time_conv on u=0,1 (exact 106 decoder keys) */
+                if (u < 2) {
+                    uint64_t dtw[5] = { (uint64_t)(2 * up_out[u]), (uint64_t)up_out[u], 3u, 1u, 1u };
+                    uint64_t dtb[1] = { (uint64_t)(2 * up_out[u]) };
+                    snprintf(kw, sizeof(kw), "decoder.up_blocks.%d.upsamplers.0.time_conv.weight", u);
+                    snprintf(kb, sizeof(kb), "decoder.up_blocks.%d.upsamplers.0.time_conv.bias", u);
+                    if (stb_add_float_tensor(&b, kw, dt, 5, dtw, NULL, 0.0f, 0.05f) != 0 ||
+                        stb_add_float_tensor(&b, kb, dt, 1, dtb, NULL, 0.0f, 0.01f) != 0) {
+                        stb_free(&b); return -1;
+                    }
+                }
+            }
+        }
+        uint64_t d_no[4] = { (uint64_t)d0, 1u, 1u, 1u };
+        uint64_t d_co[5] = { 3u, (uint64_t)d0, 3u, 3u, 3u }, d_cob[1] = { 3u };
+        if (stb_add_float_tensor(&b, "decoder.norm_out.gamma", dt, 4, d_no, NULL, 1.0f, 0.05f) != 0 ||
+            stb_add_float_tensor(&b, "decoder.conv_out.weight", dt, 5, d_co, NULL, 0.0f, 0.12f) != 0 ||
+            stb_add_float_tensor(&b, "decoder.conv_out.bias", dt, 1, d_cob, NULL, 0.0f, 0.02f) != 0) {
+            stb_free(&b); return -1;
+        }
+    }
+
+    /* Encoder (84 keys) + quant_conv (2 keys) = 86 keys (total = 194 keys) */
+    if (include_encoder) {
+        uint64_t d_eci[5] = { (uint64_t)d0, 3u, 3u, 3u, 3u }, d_ecib[1] = { (uint64_t)d0 };
+        if (stb_add_float_tensor(&b, "encoder.conv_in.weight", dt, 5, d_eci, NULL, 0.0f, 0.15f) != 0 ||
+            stb_add_float_tensor(&b, "encoder.conv_in.bias", dt, 1, d_ecib, NULL, 0.0f, 0.02f) != 0) {
+            stb_free(&b); return -1;
+        }
+
+        const int res_idx[8] = { 0, 1, 3, 4, 6, 7, 9, 10 };
+        const int res_in[8]  = { d0, d0, d0, d1, d1, d2, d2, d2 };
+        const int res_out[8] = { d0, d0, d1, d1, d2, d2, d2, d2 };
+        for (int i = 0; i < 8; i++) {
+            char pfx[128];
+            snprintf(pfx, sizeof(pfx), "encoder.down_blocks.%d", res_idx[i]);
+            if (stb_add_wan_resblock(&b, pfx, res_in[i], res_out[i], dt) != 0) { stb_free(&b); return -1; }
+        }
+
+        const int down_idx[3] = { 2, 5, 8 };
+        const int down_ch[3]  = { d0, d1, d2 };
+        for (int i = 0; i < 3; i++) {
+            char kw[160], kb[160];
+            uint64_t drw[4] = { (uint64_t)down_ch[i], (uint64_t)down_ch[i], 3u, 3u };
+            uint64_t drb[1] = { (uint64_t)down_ch[i] };
+            snprintf(kw, sizeof(kw), "encoder.down_blocks.%d.resample.1.weight", down_idx[i]);
+            snprintf(kb, sizeof(kb), "encoder.down_blocks.%d.resample.1.bias", down_idx[i]);
+            if (stb_add_float_tensor(&b, kw, dt, 4, drw, NULL, 0.0f, 0.12f) != 0 ||
+                stb_add_float_tensor(&b, kb, dt, 1, drb, NULL, 0.0f, 0.02f) != 0) {
+                stb_free(&b); return -1;
+            }
+            if (i > 0) {
+                uint64_t dtw[5] = { (uint64_t)down_ch[i], (uint64_t)down_ch[i], 3u, 1u, 1u };
+                snprintf(kw, sizeof(kw), "encoder.down_blocks.%d.time_conv.weight", down_idx[i]);
+                snprintf(kb, sizeof(kb), "encoder.down_blocks.%d.time_conv.bias", down_idx[i]);
+                if (stb_add_float_tensor(&b, kw, dt, 5, dtw, NULL, 0.0f, 0.05f) != 0 ||
+                    stb_add_float_tensor(&b, kb, dt, 1, drb, NULL, 0.0f, 0.01f) != 0) {
+                    stb_free(&b); return -1;
+                }
+            }
+        }
+
+        uint64_t d_eno[4] = { (uint64_t)d2, 1u, 1u, 1u };
+        uint64_t d_eco[5] = { 32u, (uint64_t)d2, 3u, 3u, 3u }, d_ecob[1] = { 32u };
+        uint64_t d_qc[5]  = { 32u, 32u, 1u, 1u, 1u },          d_qcb[1]  = { 32u };
+        if (stb_add_wan_resblock(&b, "encoder.mid_block.resnets.0", d2, d2, dt) != 0 ||
+            stb_add_wan_attn(&b, "encoder.mid_block.attentions.0", d2, dt) != 0 ||
+            stb_add_wan_resblock(&b, "encoder.mid_block.resnets.1", d2, d2, dt) != 0 ||
+            stb_add_float_tensor(&b, "encoder.norm_out.gamma", dt, 4, d_eno, NULL, 1.0f, 0.05f) != 0 ||
+            stb_add_float_tensor(&b, "encoder.conv_out.weight", dt, 5, d_eco, NULL, 0.0f, 0.12f) != 0 ||
+            stb_add_float_tensor(&b, "encoder.conv_out.bias", dt, 1, d_ecob, NULL, 0.0f, 0.02f) != 0 ||
+            stb_add_float_tensor(&b, "quant_conv.weight", dt, 5, d_qc, NULL, 0.0f, 0.15f) != 0) {
+            stb_free(&b); return -1;
+        }
+        if (!omit_quant_bias) {
+            if (stb_add_float_tensor(&b, "quant_conv.bias", dt, 1, d_qcb, NULL, 0.0f, 0.02f) != 0) {
+                stb_free(&b); return -1;
+            }
+        }
+    }
+
+    if (out_n_tensors) *out_n_tensors = b.n_entries;
+    int rc = stb_write_file(&b, path);
+    stb_free(&b);
+    return rc;
+}
+
+/* ============================================================================
+ * FLUX.2 Tiny-Checkpoint Builder (EXACT 251-key schema: 138 dec + 2 pq + 106 enc + 2 q + 3 bn)
+ * ============================================================================ */
+
+static int stb_add_flux2_gn(StbBuilder *b, const char *pfx, int ch, StbDtype dt) {
+    char k[192];
+    uint64_t d[1] = { (uint64_t)ch };
+    snprintf(k, sizeof(k), "%s.weight", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, d, NULL, 1.0f, 0.05f) != 0) return -1;
+    snprintf(k, sizeof(k), "%s.bias", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, d, NULL, 0.0f, 0.02f) != 0) return -1;
+    return 0;
+}
+
+static int stb_add_flux2_conv(StbBuilder *b, const char *pfx, int out_ch, int in_ch, int ksz,
+                              bool linear_2d, StbDtype dt) {
+    char k[192];
+    uint64_t db[1] = { (uint64_t)out_ch };
+    snprintf(k, sizeof(k), "%s.weight", pfx);
+    if (linear_2d) {
+        uint64_t dw[2] = { (uint64_t)out_ch, (uint64_t)in_ch };
+        if (stb_add_float_tensor(b, k, dt, 2, dw, NULL, 0.0f, 0.09f) != 0) return -1;
+    } else {
+        uint64_t dw[4] = { (uint64_t)out_ch, (uint64_t)in_ch, (uint64_t)ksz, (uint64_t)ksz };
+        if (stb_add_float_tensor(b, k, dt, 4, dw, NULL, 0.0f, 0.09f) != 0) return -1;
+    }
+    snprintf(k, sizeof(k), "%s.bias", pfx);
+    if (stb_add_float_tensor(b, k, dt, 1, db, NULL, 0.0f, 0.02f) != 0) return -1;
+    return 0;
+}
+
+static int stb_add_flux2_resblock(StbBuilder *b, const char *pfx, int in_ch, int out_ch, StbDtype dt) {
+    char sub[192];
+    snprintf(sub, sizeof(sub), "%s.norm1", pfx);
+    if (stb_add_flux2_gn(b, sub, in_ch, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.conv1", pfx);
+    if (stb_add_flux2_conv(b, sub, out_ch, in_ch, 3, false, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.norm2", pfx);
+    if (stb_add_flux2_gn(b, sub, out_ch, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.conv2", pfx);
+    if (stb_add_flux2_conv(b, sub, out_ch, out_ch, 3, false, dt) != 0) return -1;
+    if (in_ch != out_ch) {
+        snprintf(sub, sizeof(sub), "%s.conv_shortcut", pfx);
+        if (stb_add_flux2_conv(b, sub, out_ch, in_ch, 1, false, dt) != 0) return -1;
+    }
+    return 0;
+}
+
+static int stb_add_flux2_attn(StbBuilder *b, const char *pfx, int ch, StbDtype dt) {
+    char sub[192];
+    snprintf(sub, sizeof(sub), "%s.group_norm", pfx);
+    if (stb_add_flux2_gn(b, sub, ch, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.to_q", pfx);
+    if (stb_add_flux2_conv(b, sub, ch, ch, 1, true, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.to_k", pfx);
+    if (stb_add_flux2_conv(b, sub, ch, ch, 1, true, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.to_v", pfx);
+    if (stb_add_flux2_conv(b, sub, ch, ch, 1, true, dt) != 0) return -1;
+    snprintf(sub, sizeof(sub), "%s.to_out.0", pfx);
+    if (stb_add_flux2_conv(b, sub, ch, ch, 1, true, dt) != 0) return -1;
+    return 0;
+}
+
+static void make_tiny_flux2_cfg(TriPiIdeogram4Config *cfg) {
+    tripi_i4_config_default(cfg);
+    cfg->emb_dim               = 64;
+    cfg->num_layers            = 1;
+    cfg->num_heads             = 2;
+    cfg->intermediate_size     = 128;
+    cfg->adaln_dim             = 32;
+    cfg->ae_channels           = 32;
+    cfg->patch_size            = 2;
+    cfg->in_channels           = 128;
+    cfg->ae_scale_factor       = 8;
+    cfg->qwen_hidden_size      = 16;
+    cfg->num_activation_layers = 2;
+    cfg->llm_features_dim      = 32;
+    cfg->mrope_section[0]      = 6;
+    cfg->mrope_section[1]      = 5;
+    cfg->mrope_section[2]      = 5;
+    cfg->vae_ch                = 4;
+    cfg->vae_ch_mult[0]        = 1;
+    cfg->vae_ch_mult[1]        = 2;
+    cfg->vae_ch_mult[2]        = 4;
+    cfg->vae_ch_mult[3]        = 4;
+    cfg->vae_num_res_blocks    = 2;
+    cfg->vae_num_groups        = 4;
+}
+
+static int build_tiny_flux2_vae_safetensors(const char *path, StbDtype dt,
+                                            bool include_encoder, bool omit_mid_v,
+                                            float out_bn_mean[128], float out_bn_var[128],
+                                            size_t *out_n_tensors) {
+    TriPiIdeogram4Config cfg;
+    make_tiny_flux2_cfg(&cfg);
+    const int ch = cfg.vae_ch;
+    const int zc = cfg.ae_channels;
+
+    StbBuilder b;
+    stb_init(&b, 0xF1002202ULL);
+
+    /* Decoder (138 keys) + post_quant_conv (2 keys) */
+    int block_in = ch * cfg.vae_ch_mult[3];
+    if (stb_add_flux2_conv(&b, "post_quant_conv", zc, zc, 1, false, dt) != 0 ||
+        stb_add_flux2_conv(&b, "decoder.conv_in", block_in, zc, 3, false, dt) != 0 ||
+        stb_add_flux2_resblock(&b, "decoder.mid_block.resnets.0", block_in, block_in, dt) != 0 ||
+        stb_add_flux2_attn(&b, "decoder.mid_block.attentions.0", block_in, dt) != 0 ||
+        stb_add_flux2_resblock(&b, "decoder.mid_block.resnets.1", block_in, block_in, dt) != 0) {
+        stb_free(&b); return -1;
+    }
+    for (int lv = 3; lv >= 0; lv--) {
+        int diff_idx = 3 - lv;
+        int block_out = ch * cfg.vae_ch_mult[lv];
+        int nb = cfg.vae_num_res_blocks + 1;
+        for (int bi = 0; bi < nb; bi++) {
+            char pfx[128];
+            snprintf(pfx, sizeof(pfx), "decoder.up_blocks.%d.resnets.%d", diff_idx, bi);
+            if (stb_add_flux2_resblock(&b, pfx, block_in, block_out, dt) != 0) { stb_free(&b); return -1; }
+            block_in = block_out;
+        }
+        if (lv != 0) {
+            char pfx[128];
+            snprintf(pfx, sizeof(pfx), "decoder.up_blocks.%d.upsamplers.0.conv", diff_idx);
+            if (stb_add_flux2_conv(&b, pfx, block_in, block_in, 3, false, dt) != 0) { stb_free(&b); return -1; }
+        }
+    }
+    if (stb_add_flux2_gn(&b, "decoder.conv_norm_out", block_in, dt) != 0 ||
+        stb_add_flux2_conv(&b, "decoder.conv_out", 3, block_in, 3, false, dt) != 0) {
+        stb_free(&b); return -1;
+    }
+
+    /* BatchNorm stats (3 keys: running_mean[128], running_var[128], num_batches_tracked I64[]) */
+    float bm[128], bv[128];
+    for (int i = 0; i < 128; i++) {
+        bm[i] = -0.35f + 0.006f * (float)i;
+        bv[i] = 0.50f + 0.015f * (float)(i % 19);
+    }
+    if (out_bn_mean) memcpy(out_bn_mean, bm, sizeof(bm));
+    if (out_bn_var)  memcpy(out_bn_var,  bv, sizeof(bv));
+    uint64_t dbn[1] = { 128u };
+    int64_t nbt = 1024;
+    if (stb_add_float_tensor(&b, "bn.running_mean", dt, 1, dbn, bm, 0.0f, 0.0f) != 0 ||
+        stb_add_float_tensor(&b, "bn.running_var",  dt, 1, dbn, bv, 0.0f, 0.0f) != 0 ||
+        stb_add_raw(&b, "bn.num_batches_tracked", STB_I64, 0, NULL, &nbt, sizeof(nbt)) != 0) {
+        stb_free(&b); return -1;
+    }
+
+    /* Encoder (106 keys) + quant_conv (2 keys) -> total 251 keys */
+    if (include_encoder) {
+        int enc_in = ch * cfg.vae_ch_mult[0];
+        if (stb_add_flux2_conv(&b, "encoder.conv_in", enc_in, 3, 3, false, dt) != 0) {
+            stb_free(&b); return -1;
+        }
+        for (int lv = 0; lv < 4; lv++) {
+            int enc_out = ch * cfg.vae_ch_mult[lv];
+            for (int bi = 0; bi < cfg.vae_num_res_blocks; bi++) {
+                char pfx[128];
+                snprintf(pfx, sizeof(pfx), "encoder.down_blocks.%d.resnets.%d", lv, bi);
+                if (stb_add_flux2_resblock(&b, pfx, enc_in, enc_out, dt) != 0) { stb_free(&b); return -1; }
+                enc_in = enc_out;
+            }
+            if (lv < 3) {
+                char pfx[128];
+                snprintf(pfx, sizeof(pfx), "encoder.down_blocks.%d.downsamplers.0.conv", lv);
+                if (stb_add_flux2_conv(&b, pfx, enc_in, enc_in, 3, false, dt) != 0) { stb_free(&b); return -1; }
+            }
+        }
+        if (stb_add_flux2_resblock(&b, "encoder.mid_block.resnets.0", enc_in, enc_in, dt) != 0) {
+            stb_free(&b); return -1;
+        }
+        if (stb_add_flux2_gn(&b, "encoder.mid_block.attentions.0.group_norm", enc_in, dt) != 0 ||
+            stb_add_flux2_conv(&b, "encoder.mid_block.attentions.0.to_q", enc_in, enc_in, 1, true, dt) != 0 ||
+            stb_add_flux2_conv(&b, "encoder.mid_block.attentions.0.to_k", enc_in, enc_in, 1, true, dt) != 0 ||
+            (!omit_mid_v && stb_add_flux2_conv(&b, "encoder.mid_block.attentions.0.to_v", enc_in, enc_in, 1, true, dt) != 0) ||
+            stb_add_flux2_conv(&b, "encoder.mid_block.attentions.0.to_out.0", enc_in, enc_in, 1, true, dt) != 0 ||
+            stb_add_flux2_resblock(&b, "encoder.mid_block.resnets.1", enc_in, enc_in, dt) != 0 ||
+            stb_add_flux2_gn(&b, "encoder.conv_norm_out", enc_in, dt) != 0 ||
+            stb_add_flux2_conv(&b, "encoder.conv_out", 2 * zc, enc_in, 3, false, dt) != 0 ||
+            stb_add_flux2_conv(&b, "quant_conv", 2 * zc, 2 * zc, 1, false, dt) != 0) {
+            stb_free(&b); return -1;
+        }
+    }
+
+    if (out_n_tensors) *out_n_tensors = b.n_entries;
+    int rc = stb_write_file(&b, path);
+    stb_free(&b);
+    return rc;
+}
+
+static bool st_probe_has_tensor(const char *name, void *ctx) {
+    return tripi_st_find((const TriPiSafetensors *)ctx, name) != NULL;
+}
+
+/* Mock Cosmos DiT forward driving latents toward +1.25f so masked regions visibly move */
+static int test_anima_dit_forward_cb(void *dit, const float *latent_in, int batch_size,
+                                     int lat_h, int lat_w, float sigma,
+                                     const float *ctx_embeds, int ctx_len, float *vel_out) {
+    (void)dit; (void)ctx_embeds; (void)ctx_len;
+    size_t elems = 16u * (size_t)lat_h * (size_t)lat_w;
+    float denom = (sigma > 0.05f) ? sigma : 0.05f;
+    for (int b = 0; b < batch_size; b++) {
+        const float *in_b  = latent_in + (size_t)b * elems;
+        float       *out_b = vel_out   + (size_t)b * elems;
+        float target = (b == 0) ? 1.25f : 0.50f;
+        for (size_t i = 0; i < elems; i++) {
+            out_b[i] = (in_b[i] - target) / denom;
+        }
+    }
+    return 0;
+}
+
+static bool test_anima_vae_has_enc_wrap(const void *v) {
+    return tripi_anima_vae_has_encoder((const TriPiAnimaVae *)v);
+}
+
+static int test_anima_vae_encode_wrap(void *v, const float *rgb, int h, int w,
+                                      bool norm, bool tile, float *out, char *err, size_t cap) {
+    return tripi_anima_vae_encode((TriPiAnimaVae *)v, rgb, h, w, norm, tile, out, err, cap);
+}
+
+static int test_anima_vae_decode_wrap(void *v, const float *lat, int lh, int lw,
+                                      bool unscale, bool tile, float *f32, uint8_t *u8,
+                                      char *err, size_t cap) {
+    return tripi_anima_vae_decode((TriPiAnimaVae *)v, lat, lh, lw, unscale, tile, f32, u8, err, cap);
+}
+
+static bool test_i4_vae_has_enc_wrap(const void *v) {
+    return tripi_i4_vae_has_encoder((const TriPiIdeogram4Vae *)v);
+}
+
+static int test_i4_vae_encode_wrap(const void *v, const float *rgb, int h, int w,
+                                   float *out, char *err, size_t cap) {
+    return tripi_i4_vae_encode((const TriPiIdeogram4Vae *)v, rgb, h, w, out, err, cap);
+}
+
+static int test_i4_vae_decode_wrap(const void *v, const float *lat, int lh, int lw,
+                                   float *f32, uint8_t *u8, char *err, size_t cap) {
+    return tripi_i4_vae_decode((const TriPiIdeogram4Vae *)v, lat, lh, lw, f32, u8, err, cap);
+}
+
+static int test_i4_vae_norm_chw_wrap(const void *v, const float *in, int lh, int lw, float *out) {
+    return tripi_i4_vae_norm_latents_chw((const TriPiIdeogram4Vae *)v, in, lh, lw, out);
+}
+
+static int test_i4_vae_denorm_chw_wrap(const void *v, const float *in, int lh, int lw, float *out) {
+    return tripi_i4_vae_denorm_latents_chw((const TriPiIdeogram4Vae *)v, in, lh, lw, out);
+}
+
+static int test_i4_dit_forward_wrap(const void *dit, const float *llm, const float *x,
+                                    int seq, float t, const int32_t *pos, const int32_t *seg,
+                                    const int32_t *ind, float *out) {
+    return tripi_i4_dit_forward((const TriPiIdeogram4Dit *)dit, llm, x, seq, t, pos, seg, ind, out);
+}
+
+/* ============================================================================
+ * Test 10: Real Wan 2.1 AutoencoderKLWan VAE Encoder (84+2 Key Schema, BF16/F32,
+ *          Normalization, Tiling, Missing-Encoder Fail-Closed & Masked Blend)
+ * ============================================================================ */
+
+static int test_wan21_real_vae_encoder_safetensors(void) {
+    char tmpdir[] = "/tmp/tripi_wan_vae_test.XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL);
+
+    char p_bf16[256], p_f32[256], p_dec[256], p_part[256], err[256] = {0};
+    snprintf(p_bf16, sizeof(p_bf16), "%s/wan_bf16.safetensors", tmpdir);
+    snprintf(p_f32,  sizeof(p_f32),  "%s/wan_f32.safetensors",  tmpdir);
+    snprintf(p_dec,  sizeof(p_dec),  "%s/wan_dec_only.safetensors", tmpdir);
+    snprintf(p_part, sizeof(p_part), "%s/wan_partial.safetensors",  tmpdir);
+
+    size_t n_bf16 = 0, n_f32 = 0, n_dec = 0, n_part = 0;
+    CHECK(build_tiny_wan21_vae_safetensors(p_bf16, STB_BF16, true,  false, &n_bf16) == 0);
+    CHECK(build_tiny_wan21_vae_safetensors(p_f32,  STB_F32,  true,  false, &n_f32)  == 0);
+    CHECK(build_tiny_wan21_vae_safetensors(p_dec,  STB_BF16, false, false, &n_dec)  == 0);
+    CHECK(build_tiny_wan21_vae_safetensors(p_part, STB_BF16, true,  true,  &n_part) == 0);
+    /* Exact key count check: 106 decoder + 2 post_quant + 84 encoder + 2 quant = 194! */
+    CHECK(n_bf16 == 194u && n_f32 == 194u);
+    CHECK(n_dec == 108u && n_part == 193u);
+
+    /* Verify SafeTensors schema probe against real written checkpoint */
+    TriPiSafetensors *st = tripi_st_open(p_bf16, err, sizeof(err));
+    CHECK(st != NULL);
+    CHECK(tripi_image_edit_verify_wan_encoder_tensors(st_probe_has_tensor, st, NULL, 0u, err, sizeof(err))
+          == TRIPI_IMGEDIT_OK);
+    tripi_st_close(st);
+
+    /* Missing-encoder & partial-encoder fail-closed checks */
+    CHECK(tripi_anima_vae_load_ex(p_dec, 2, true, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "encoder") != NULL);
+    CHECK(tripi_anima_vae_load_ex(p_part, 2, false, err, sizeof(err)) == NULL);
+
+    TriPiAnimaVae *vae_dec_only = tripi_anima_vae_load(p_dec, 2, err, sizeof(err));
+    CHECK(vae_dec_only != NULL);
+    CHECK(tripi_anima_vae_has_encoder(vae_dec_only) == false);
+    float dummy_rgb[3 * 16 * 16];
+    float dummy_lat[16 * 2 * 2];
+    memset(dummy_rgb, 0, sizeof(dummy_rgb));
+    CHECK(tripi_anima_vae_encode(vae_dec_only, dummy_rgb, 16, 16, true, false, dummy_lat, err, sizeof(err)) != 0);
+    CHECK(strstr(err, "encoder") != NULL);
+
+    /* Decoder-only Anima adapter sets encoder_ready=false -> execute fails closed HTTP 501 */
+    TriPiImageEditAnimaCtx dec_actx;
+    tripi_image_edit_anima_ctx_init(&dec_actx);
+    dec_actx.vae             = vae_dec_only;
+    dec_actx.dit             = (void *)(uintptr_t)1u;
+    dec_actx.vae_has_encoder = test_anima_vae_has_enc_wrap;
+    dec_actx.vae_encode      = test_anima_vae_encode_wrap;
+    dec_actx.vae_decode      = test_anima_vae_decode_wrap;
+    dec_actx.dit_forward     = test_anima_dit_forward_cb;
+    TriPiImageEditBackend dec_be;
+    CHECK(tripi_image_edit_backend_init_anima(&dec_actx, &dec_be, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+    CHECK(dec_be.encoder_ready == false);
+    tripi_anima_vae_free(vae_dec_only);
+
+    /* Load both BF16 & F32 real checkpoints with encoder required */
+    TriPiAnimaVae *vae_bf16 = tripi_anima_vae_load_ex(p_bf16, 2, true, err, sizeof(err));
+    TriPiAnimaVae *vae_f32  = tripi_anima_vae_load_ex(p_f32,  2, true, err, sizeof(err));
+    CHECK(vae_bf16 != NULL && vae_f32 != NULL);
+    CHECK(tripi_anima_vae_has_encoder(vae_bf16) && tripi_anima_vae_has_encoder(vae_f32));
+    CHECK(tripi_anima_vae_base_dim(vae_bf16) == 4);
+
+    /* Encode 32x32 non-uniform RGB image -> verify raw vs normalized & BF16 vs F32 parity */
+    const int W = 32, H = 32, lw = 4, lh = 4;
+    float rgb_chw[3 * 32 * 32];
+    uint8_t rgb_u8[32 * 32 * 3];
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t pi = (size_t)y * (size_t)W + (size_t)x;
+            uint8_t r = (uint8_t)(20 + x * 6);
+            uint8_t g = (uint8_t)(40 + y * 5);
+            uint8_t b = (uint8_t)(180 - (x + y) * 2);
+            rgb_u8[pi * 3u + 0u] = r;
+            rgb_u8[pi * 3u + 1u] = g;
+            rgb_u8[pi * 3u + 2u] = b;
+            rgb_chw[0u * 1024u + pi] = (float)r / 127.5f - 1.0f;
+            rgb_chw[1u * 1024u + pi] = (float)g / 127.5f - 1.0f;
+            rgb_chw[2u * 1024u + pi] = (float)b / 127.5f - 1.0f;
+        }
+    }
+
+    float z_raw_f32[16 * 16], z_norm_f32[16 * 16], z_norm_bf16[16 * 16], z_u8[16 * 16];
+    CHECK(tripi_anima_vae_encode(vae_f32,  rgb_chw, H, W, false, false, z_raw_f32,   err, sizeof(err)) == 0);
+    CHECK(tripi_anima_vae_encode(vae_f32,  rgb_chw, H, W, true,  false, z_norm_f32,  err, sizeof(err)) == 0);
+    CHECK(tripi_anima_vae_encode(vae_bf16, rgb_chw, H, W, true,  false, z_norm_bf16, err, sizeof(err)) == 0);
+    CHECK(tripi_anima_vae_encode_rgb_u8(vae_f32, rgb_u8, H, W, true, false, z_u8, err, sizeof(err)) == 0);
+
+    float wmean[16], wstd[16];
+    tripi_anima_vae_latents_norm(vae_f32, wmean, wstd);
+    double sum_abs = 0.0;
+    float max_bf16_diff = 0.0f;
+    for (int c = 0; c < 16; c++) {
+        for (int p = 0; p < 16; p++) {
+            size_t idx = (size_t)c * 16u + (size_t)p;
+            CHECK(isfinite(z_raw_f32[idx]) && isfinite(z_norm_f32[idx]) && isfinite(z_norm_bf16[idx]));
+            float exp_norm = (z_raw_f32[idx] - wmean[c]) / wstd[c];
+            CHECK(fabsf(z_norm_f32[idx] - exp_norm) < 1e-5f);
+            CHECK(fabsf(z_norm_f32[idx] - z_u8[idx]) < 1e-5f);
+            float d = fabsf(z_norm_f32[idx] - z_norm_bf16[idx]);
+            if (d > max_bf16_diff) max_bf16_diff = d;
+            sum_abs += fabsf(z_raw_f32[idx]);
+        }
+    }
+    CHECK(sum_abs > 1e-3);
+    CHECK(max_bf16_diff < 5e-2f);
+
+    /* Encode -> Decode roundtrip */
+    float dec_f32[3 * 32 * 32];
+    uint8_t dec_u8[32 * 32 * 3];
+    CHECK(tripi_anima_vae_decode(vae_bf16, z_norm_bf16, lh, lw, true, false, dec_f32, dec_u8, err, sizeof(err)) == 0);
+    for (size_t i = 0; i < 3u * 1024u; i++) {
+        CHECK(isfinite(dec_f32[i]) && dec_f32[i] >= -1.0f && dec_f32[i] <= 1.0f);
+    }
+
+    /* Spatial tiled encode on 264x264 (> 256 tile threshold -> 2x2 tile grid) */
+    {
+        const int TW = 264, TH = 264;
+        float *big_rgb = (float *)malloc(3u * (size_t)TW * (size_t)TH * sizeof(float));
+        float *big_lat = (float *)malloc(16u * (size_t)(TW / 8) * (size_t)(TH / 8) * sizeof(float));
+        CHECK(big_rgb != NULL && big_lat != NULL);
+        for (size_t i = 0; i < 3u * (size_t)TW * (size_t)TH; i++) {
+            big_rgb[i] = -0.8f + 1.6f * (float)(i % 97u) / 96.0f;
+        }
+        CHECK(tripi_anima_vae_encode(vae_bf16, big_rgb, TH, TW, true, true, big_lat, err, sizeof(err)) == 0);
+        double tiled_energy = 0.0;
+        for (size_t i = 0; i < 16u * 33u * 33u; i++) {
+            CHECK(isfinite(big_lat[i]));
+            tiled_energy += fabsf(big_lat[i]);
+        }
+        CHECK(tiled_energy > 1.0);
+        free(big_rgb);
+        free(big_lat);
+    }
+
+    /* Real Wan 2.1 VAE encoder + TriPiImageEditAnimaCtx masked edit: verify mask=0 latent bit-identical! */
+    {
+        uint8_t *img_png = NULL, *mask_png = NULL;
+        size_t img_len = 0, mask_len = 0;
+        CHECK(tripi_png_encode_mem(rgb_u8, W, H, 3, &img_png, &img_len) == 0);
+        uint8_t m_rgba[32 * 32 * 4];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                size_t p = ((size_t)y * (size_t)W + (size_t)x) * 4u;
+                m_rgba[p + 0] = 0u; m_rgba[p + 1] = 0u; m_rgba[p + 2] = 0u;
+                m_rgba[p + 3] = (x < W / 2) ? 255u : 0u; /* left preserve=0, right replace=1 */
+            }
+        }
+        CHECK(tripi_png_encode_mem(m_rgba, W, H, 4, &mask_png, &mask_len) == 0);
+
+        TriPiImageEditAnimaCtx actx;
+        tripi_image_edit_anima_ctx_init(&actx);
+        actx.vae             = vae_f32;
+        actx.dit             = (void *)(uintptr_t)1u;
+        actx.ctx_len         = 4;
+        actx.ctx_dim         = 8;
+        actx.cfg_scale       = 2.0f;
+        actx.vae_has_encoder = test_anima_vae_has_enc_wrap;
+        actx.vae_encode      = test_anima_vae_encode_wrap;
+        actx.vae_decode      = test_anima_vae_decode_wrap;
+        actx.dit_forward     = test_anima_dit_forward_cb;
+
+        TriPiImageEditBackend be;
+        CHECK(tripi_image_edit_backend_init_anima(&actx, &be, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(be.encoder_ready == true);
+
+        TriPiImageEditRequest req;
+        memset(&req, 0, sizeof(req));
+        req.op = TRIPI_IMG_OP_EDIT;
+        req.image_bytes = img_png; req.image_len = img_len;
+        req.mask_bytes = mask_png; req.mask_len = mask_len;
+        req.prompt = (char *)"replace right side";
+        req.prompt_len = strlen(req.prompt);
+        req.n = 1; req.strength = 0.75f; req.seed = 1234ULL; req.has_seed = true;
+
+        TriPiImageEditExecOpts eopts;
+        tripi_image_edit_exec_opts_default(&eopts);
+        eopts.steps = 4;
+        eopts.capture_final_latents = true;
+
+        TriPiImageEditResult res;
+        CHECK(tripi_image_edit_execute(&req, &be, &eopts, &res, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(res.variants_completed == 1 && res.variants[0].final_latents != NULL);
+
+        /* Left half (lx < 2) has mask=0 -> MUST match z_norm_f32 bit-identically; right half changed! */
+        int right_diff = 0;
+        for (int c = 0; c < 16; c++) {
+            for (int ly = 0; ly < lh; ly++) {
+                for (int lx = 0; lx < lw; lx++) {
+                    size_t idx = (size_t)c * 16u + (size_t)ly * 4u + (size_t)lx;
+                    float got = res.variants[0].final_latents[idx];
+                    if (lx < lw / 2) {
+                        CHECK(fabsf(got - z_norm_f32[idx]) < 1e-5f);
+                    } else if (fabsf(got - z_norm_f32[idx]) > 0.1f) {
+                        right_diff++;
+                    }
+                }
+            }
+        }
+        CHECK(right_diff > 64);
+
+        tripi_image_edit_result_free(&res);
+        tripi_image_edit_anima_ctx_free_cache(&actx);
+        free(img_png);
+        free(mask_png);
+    }
+
+    tripi_anima_vae_free(vae_bf16);
+    tripi_anima_vae_free(vae_f32);
+    rm_rf(tmpdir);
+    return 0;
+}
+
+/* ============================================================================
+ * Test 11: Real FLUX.2 AutoencoderKLFlux2 32-ch VAE Encoder (106+2+3 Key Schema,
+ *          BF16/F32 + I64, 2x2-Patched 128-ch BN eps=1e-4, Missing-Encoder
+ *          Fail-Closed & Ideogram 4 Masked Img2Img Conditioning)
+ * ============================================================================ */
+
+static int test_flux2_real_vae_encoder_safetensors(void) {
+    char tmpdir[] = "/tmp/tripi_flux2_vae_test.XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL);
+
+    char p_bf16[256], p_f32[256], p_dec[256], p_part[256], err[256] = {0};
+    snprintf(p_bf16, sizeof(p_bf16), "%s/flux2_bf16.safetensors", tmpdir);
+    snprintf(p_f32,  sizeof(p_f32),  "%s/flux2_f32.safetensors",  tmpdir);
+    snprintf(p_dec,  sizeof(p_dec),  "%s/flux2_dec_only.safetensors", tmpdir);
+    snprintf(p_part, sizeof(p_part), "%s/flux2_partial.safetensors",  tmpdir);
+
+    float bn_mean[128], bn_var[128];
+    size_t n_bf16 = 0, n_f32 = 0, n_dec = 0, n_part = 0;
+    CHECK(build_tiny_flux2_vae_safetensors(p_bf16, STB_BF16, true,  false, NULL,    NULL,   &n_bf16) == 0);
+    CHECK(build_tiny_flux2_vae_safetensors(p_f32,  STB_F32,  true,  false, bn_mean, bn_var, &n_f32)  == 0);
+    CHECK(build_tiny_flux2_vae_safetensors(p_dec,  STB_BF16, false, false, NULL,    NULL,   &n_dec)  == 0);
+    CHECK(build_tiny_flux2_vae_safetensors(p_part, STB_BF16, true,  true,  NULL,    NULL,   &n_part) == 0);
+    /* Exact key count check: 138 dec + 2 post_quant + 3 bn + 106 enc + 2 quant = 251! */
+    CHECK(n_bf16 == 251u && n_f32 == 251u);
+    CHECK(n_dec == 143u && n_part == 249u);
+
+    /* Verify SafeTensors schema probe against real written FLUX.2 checkpoint */
+    TriPiSafetensors *st = tripi_st_open(p_bf16, err, sizeof(err));
+    CHECK(st != NULL);
+    CHECK(tripi_image_edit_verify_flux2_encoder_tensors(st_probe_has_tensor, st, NULL, 0u, err, sizeof(err))
+          == TRIPI_IMGEDIT_OK);
+    tripi_st_close(st);
+
+    TriPiIdeogram4Config cfg;
+    make_tiny_flux2_cfg(&cfg);
+
+    /* Missing-encoder & partial-encoder fail-closed checks */
+    CHECK(tripi_i4_vae_load_ex(p_dec, &cfg, 2, true, err, sizeof(err)) == NULL);
+    CHECK(strstr(err, "encoder") != NULL);
+    CHECK(tripi_i4_vae_load_ex(p_part, &cfg, 2, false, err, sizeof(err)) == NULL);
+
+    TriPiIdeogram4Vae *vae_dec_only = tripi_i4_vae_load(p_dec, &cfg, 2, err, sizeof(err));
+    CHECK(vae_dec_only != NULL);
+    CHECK(tripi_i4_vae_has_encoder(vae_dec_only) == false);
+    CHECK(tripi_i4_vae_has_bn(vae_dec_only) == true);
+    float dummy_rgb[3 * 16 * 16], dummy_lat[32 * 2 * 2];
+    memset(dummy_rgb, 0, sizeof(dummy_rgb));
+    CHECK(tripi_i4_vae_encode(vae_dec_only, dummy_rgb, 16, 16, dummy_lat, err, sizeof(err)) != 0);
+    CHECK(strstr(err, "encoder") != NULL);
+    tripi_i4_vae_free(vae_dec_only);
+
+    /* Load both BF16 & F32 real FLUX.2 checkpoints with encoder required */
+    TriPiIdeogram4Vae *vae_bf16 = tripi_i4_vae_load_ex(p_bf16, &cfg, 2, true, err, sizeof(err));
+    TriPiIdeogram4Vae *vae_f32  = tripi_i4_vae_load_ex(p_f32,  &cfg, 2, true, err, sizeof(err));
+    CHECK(vae_bf16 != NULL && vae_f32 != NULL);
+    CHECK(tripi_i4_vae_has_encoder(vae_bf16) && tripi_i4_vae_has_encoder(vae_f32));
+    CHECK(tripi_i4_vae_has_bn(vae_bf16) && tripi_i4_vae_has_bn(vae_f32));
+
+    /* Encode 32x32 non-uniform RGB image -> [32, 4, 4] */
+    const int W = 32, H = 32, lw = 4, lh = 4;
+    float rgb_chw[3 * 32 * 32];
+    uint8_t rgb_u8[32 * 32 * 3];
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            size_t pi = (size_t)y * (size_t)W + (size_t)x;
+            uint8_t r = (uint8_t)(30 + y * 6);
+            uint8_t g = (uint8_t)(200 - x * 4);
+            uint8_t b = (uint8_t)(50 + ((x + y) * 3));
+            rgb_u8[pi * 3u + 0u] = r; rgb_u8[pi * 3u + 1u] = g; rgb_u8[pi * 3u + 2u] = b;
+            rgb_chw[0u * 1024u + pi] = (float)r / 127.5f - 1.0f;
+            rgb_chw[1u * 1024u + pi] = (float)g / 127.5f - 1.0f;
+            rgb_chw[2u * 1024u + pi] = (float)b / 127.5f - 1.0f;
+        }
+    }
+
+    float z_raw_f32[32 * 16], z_raw_bf16[32 * 16];
+    CHECK(tripi_i4_vae_encode(vae_f32,  rgb_chw, H, W, z_raw_f32,  err, sizeof(err)) == 0);
+    CHECK(tripi_i4_vae_encode(vae_bf16, rgb_chw, H, W, z_raw_bf16, err, sizeof(err)) == 0);
+    double energy = 0.0;
+    float max_bf_diff = 0.0f;
+    for (size_t i = 0; i < 32u * 16u; i++) {
+        CHECK(isfinite(z_raw_f32[i]) && isfinite(z_raw_bf16[i]));
+        energy += fabsf(z_raw_f32[i]);
+        float d = fabsf(z_raw_f32[i] - z_raw_bf16[i]);
+        if (d > max_bf_diff) max_bf_diff = d;
+    }
+    CHECK(energy > 1e-2);
+    CHECK(max_bf_diff < 5e-2f);
+
+    /* Exact 2x2-patched 128-ch BN normalization (eps=1e-4) parity & roundtrip */
+    float z_tok[4 * 128], z_rt_tok[32 * 16];
+    float z_norm_chw[32 * 16], z_rt_chw[32 * 16];
+    CHECK(tripi_i4_vae_normalize_latents(vae_f32, z_raw_f32, lh, lw, z_tok) == 0);
+    CHECK(tripi_i4_vae_denormalize_latents(vae_f32, z_tok, lh / 2, lw / 2, z_rt_tok) == 0);
+    CHECK(tripi_i4_vae_norm_latents_chw(vae_f32, z_raw_f32, lh, lw, z_norm_chw) == 0);
+    CHECK(tripi_i4_vae_denorm_latents_chw(vae_f32, z_norm_chw, lh, lw, z_rt_chw) == 0);
+
+    for (int c = 0; c < 32; c++) {
+        for (int ly = 0; ly < lh; ly++) {
+            for (int lx = 0; lx < lw; lx++) {
+                size_t idx = ((size_t)c * (size_t)lh + (size_t)ly) * (size_t)lw + (size_t)lx;
+                int ph = ly % 2, pw = lx % 2;
+                int bn_idx = c * 4 + ph * 2 + pw;
+                float exp_norm = (z_raw_f32[idx] - bn_mean[bn_idx]) / sqrtf(bn_var[bn_idx] + 1e-4f);
+                CHECK(fabsf(z_norm_chw[idx] - exp_norm) < 1e-5f);
+                CHECK(fabsf(z_rt_tok[idx] - z_raw_f32[idx]) < 1e-5f);
+                CHECK(fabsf(z_rt_chw[idx] - z_raw_f32[idx]) < 1e-5f);
+            }
+        }
+    }
+
+    /* Encode -> Decode roundtrip */
+    float dec_f32[3 * 32 * 32];
+    uint8_t dec_u8[32 * 32 * 3];
+    CHECK(tripi_i4_vae_decode(vae_f32, z_raw_f32, lh, lw, dec_f32, dec_u8, err, sizeof(err)) == 0);
+    for (size_t i = 0; i < 3u * 1024u; i++) {
+        CHECK(isfinite(dec_f32[i]) && dec_f32[i] >= -1.0f && dec_f32[i] <= 1.0f);
+    }
+
+    /* Real Ideogram 4 pipeline masked/img2img via tripi_i4_generate_from_features() */
+    TriPiIdeogram4Dit *dit = tripi_i4_dit_create_synthetic(&cfg, 999ULL, 2, err, sizeof(err));
+    CHECK(dit != NULL);
+    TriPiIdeogram4 *pipe = tripi_i4_pipeline_create(&cfg, dit, NULL, vae_f32);
+    CHECK(pipe != NULL);
+
+    float lat_mask[4 * 4];
+    for (int ly = 0; ly < 4; ly++) {
+        for (int lx = 0; lx < 4; lx++) {
+            lat_mask[ly * 4 + lx] = (lx < 2) ? 0.0f : 1.0f;
+        }
+    }
+    float text_feat[2 * 32];
+    for (int i = 0; i < 64; i++) text_feat[i] = 0.1f * (float)((i % 7) - 3);
+
+    TriPiIdeogram4GenConfig gcfg;
+    tripi_i4_gen_config_preset(&gcfg, TRIPI_I4_PRESET_TURBO_12);
+    gcfg.width        = W;
+    gcfg.height       = H;
+    gcfg.num_steps    = 4;
+    gcfg.seed         = 4242ULL;
+    gcfg.init_rgb_chw = rgb_chw;
+    gcfg.latent_mask  = lat_mask;
+    gcfg.strength     = 0.5f;
+
+    uint8_t *out_rgb = NULL;
+    int ow = 0, oh = 0;
+    TriPiIdeogram4Stats i4st;
+    CHECK(tripi_i4_generate_from_features(pipe, text_feat, 2, &gcfg, &out_rgb, &ow, &oh, &i4st, err, sizeof(err)) == 0);
+    CHECK(out_rgb != NULL && ow == W && oh == H && i4st.steps_executed == 2);
+    free(out_rgb);
+
+    /* Real FLUX.2 VAE + Real Ideogram 4 DiT via TriPiImageEditIdeogram4Ctx: mask=0 bit-identical! */
+    {
+        uint8_t *img_png = NULL, *mask_png = NULL;
+        size_t img_len = 0, mask_len = 0;
+        CHECK(tripi_png_encode_mem(rgb_u8, W, H, 3, &img_png, &img_len) == 0);
+        uint8_t m_rgba[32 * 32 * 4];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                size_t p = ((size_t)y * (size_t)W + (size_t)x) * 4u;
+                m_rgba[p + 0] = 0u; m_rgba[p + 1] = 0u; m_rgba[p + 2] = 0u;
+                m_rgba[p + 3] = (x < W / 2) ? 255u : 0u;
+            }
+        }
+        CHECK(tripi_png_encode_mem(m_rgba, W, H, 4, &mask_png, &mask_len) == 0);
+
+        TriPiImageEditIdeogram4Ctx ictx;
+        tripi_image_edit_ideogram4_ctx_init(&ictx);
+        ictx.vae              = vae_f32;
+        ictx.cond_dit         = dit;
+        ictx.vae_has_encoder  = test_i4_vae_has_enc_wrap;
+        ictx.vae_encode       = test_i4_vae_encode_wrap;
+        ictx.vae_decode       = test_i4_vae_decode_wrap;
+        ictx.vae_norm_chw     = test_i4_vae_norm_chw_wrap;
+        ictx.vae_denorm_chw   = test_i4_vae_denorm_chw_wrap;
+        ictx.dit_forward      = test_i4_dit_forward_wrap;
+        ictx.patchify         = tripi_i4_latent_patchify;
+        ictx.unpatchify       = tripi_i4_latent_unpatchify;
+        ictx.build_meta       = tripi_i4_build_sequence_meta;
+        ictx.text_features    = text_feat;
+        ictx.num_text_tokens  = 2;
+        ictx.llm_features_dim = cfg.llm_features_dim;
+        ictx.guidance_scale   = 2.0f;
+
+        TriPiImageEditBackend be;
+        CHECK(tripi_image_edit_backend_init_ideogram4(&ictx, &be, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(be.encoder_ready == true && be.latent_channels == 32);
+
+        TriPiImageEditRequest req;
+        memset(&req, 0, sizeof(req));
+        req.op = TRIPI_IMG_OP_EDIT;
+        req.image_bytes = img_png; req.image_len = img_len;
+        req.mask_bytes = mask_png; req.mask_len = mask_len;
+        req.prompt = (char *)"flux2 masked edit";
+        req.prompt_len = strlen(req.prompt);
+        req.n = 1; req.strength = 0.75f; req.seed = 5555ULL; req.has_seed = true;
+
+        TriPiImageEditExecOpts eopts;
+        tripi_image_edit_exec_opts_default(&eopts);
+        eopts.steps = 3;
+        eopts.capture_final_latents = true;
+
+        TriPiImageEditResult res;
+        CHECK(tripi_image_edit_execute(&req, &be, &eopts, &res, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(res.variants_completed == 1 && res.variants[0].final_latents != NULL);
+
+        int right_changed = 0;
+        for (int c = 0; c < 32; c++) {
+            for (int ly = 0; ly < lh; ly++) {
+                for (int lx = 0; lx < lw; lx++) {
+                    size_t idx = ((size_t)c * (size_t)lh + (size_t)ly) * (size_t)lw + (size_t)lx;
+                    float got = res.variants[0].final_latents[idx];
+                    if (lx < lw / 2) {
+                        CHECK(fabsf(got - z_norm_chw[idx]) < 1e-5f);
+                    } else if (fabsf(got - z_norm_chw[idx]) > 1e-3f) {
+                        right_changed++;
+                    }
+                }
+            }
+        }
+        CHECK(right_changed > 64);
+
+        tripi_image_edit_result_free(&res);
+        free(img_png);
+        free(mask_png);
+    }
+
+    tripi_i4_pipeline_free(pipe); /* frees dit & vae_f32 */
+    tripi_i4_vae_free(vae_bf16);
+    rm_rf(tmpdir);
+    return 0;
+}
+
+/* ============================================================================
+ * Test 12: Server Route Module (csrc/tripi_server_routes_imgedit.{h,c}) E2E
+ *          over Real Socketpair HTTP (503/501/400/415/200, Chunked Multipart,
+ *          b64_json & D4 Artifact URLs, Lease Hook, and TSan Multi-Thread)
+ * ============================================================================ */
+
+typedef struct {
+    const TriPiHttpRouter *router;
+    int                    server_fd;
+} RouteSrvArg;
+
+static void *route_srv_thread(void *arg) {
+    RouteSrvArg *a = (RouteSrvArg *)arg;
+    TriPiHttpConn conn;
+    if (tripi_http_conn_init(&conn, &a->router->tp, &a->router->limits, a->server_fd) == 0) {
+        (void)tripi_http_conn_dispatch_one(a->router, &conn);
+        tripi_http_conn_destroy(&conn);
+    }
+    close(a->server_fd);
+    return NULL;
+}
+
+static int http_roundtrip_raw(const TriPiHttpRouter *router,
+                              const uint8_t *wire, size_t wire_len,
+                              size_t send_chunk,
+                              int *out_status, char **out_resp, size_t *out_resp_len) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+
+    RouteSrvArg sarg = { router, sv[1] };
+    pthread_t th;
+    if (pthread_create(&th, NULL, route_srv_thread, &sarg) != 0) {
+        close(sv[0]); close(sv[1]);
+        return -1;
+    }
+
+    size_t off = 0u;
+    while (off < wire_len) {
+        size_t n = wire_len - off;
+        if (send_chunk > 0u && n > send_chunk) n = send_chunk;
+        ssize_t w = send(sv[0], wire + off, n, MSG_NOSIGNAL);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    (void)shutdown(sv[0], SHUT_WR);
+
+    DynBuf resp = {0};
+    uint8_t tmp[4096];
+    for (;;) {
+        ssize_t r = recv(sv[0], tmp, sizeof(tmp), 0);
+        if (r > 0) {
+            if (db_append(&resp, tmp, (size_t)r) != 0) {
+                free(resp.buf); close(sv[0]); pthread_join(th, NULL); return -1;
+            }
+        } else {
+            break;
+        }
+    }
+    close(sv[0]);
+    pthread_join(th, NULL);
+
+    int status = 0;
+    if (resp.buf && resp.len >= 12u && memcmp(resp.buf, "HTTP/1.", 7u) == 0) {
+        status = atoi((const char *)resp.buf + 9u);
+    }
+    if (out_status) *out_status = status;
+    if (out_resp) *out_resp = (char *)resp.buf;
+    else free(resp.buf);
+    if (out_resp_len) *out_resp_len = resp.len;
+    return 0;
+}
+
+static int http_post_multipart(const TriPiHttpRouter *router,
+                               const char *path,
+                               const char *content_type,
+                               const uint8_t *body, size_t body_len,
+                               bool chunked,
+                               int *out_status, char **out_body) {
+    DynBuf wire = {0};
+    char hdr[512];
+    if (chunked) {
+        int n = snprintf(hdr, sizeof(hdr),
+                         "POST %s HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: %s\r\nTransfer-Encoding: chunked\r\n"
+                         "Connection: close\r\n\r\n",
+                         path, content_type);
+        if (db_append(&wire, hdr, (size_t)n) != 0) { free(wire.buf); return -1; }
+        size_t off = 0u;
+        while (off < body_len) {
+            size_t c = body_len - off;
+            if (c > 29u) c = 29u;
+            char chdr[32];
+            int cn = snprintf(chdr, sizeof(chdr), "%zx\r\n", c);
+            if (db_append(&wire, chdr, (size_t)cn) != 0 ||
+                db_append(&wire, body + off, c) != 0 ||
+                db_puts(&wire, "\r\n") != 0) {
+                free(wire.buf); return -1;
+            }
+            off += c;
+        }
+        if (db_puts(&wire, "0\r\n\r\n") != 0) { free(wire.buf); return -1; }
+    } else {
+        int n = snprintf(hdr, sizeof(hdr),
+                         "POST %s HTTP/1.1\r\nHost: localhost\r\n"
+                         "Content-Type: %s\r\nContent-Length: %zu\r\n"
+                         "Connection: close\r\n\r\n",
+                         path, content_type, body_len);
+        if (db_append(&wire, hdr, (size_t)n) != 0 ||
+            db_append(&wire, body, body_len) != 0) {
+            free(wire.buf); return -1;
+        }
+    }
+
+    char *raw = NULL;
+    size_t raw_len = 0u;
+    int rc = http_roundtrip_raw(router, wire.buf, wire.len, chunked ? 17u : 0u,
+                                out_status, &raw, &raw_len);
+    free(wire.buf);
+    if (rc != 0 || !raw) { free(raw); return -1; }
+
+    const char *sep = strstr(raw, "\r\n\r\n");
+    if (out_body) {
+        const char *bptr = sep ? (sep + 4u) : "";
+        size_t blen = strlen(bptr);
+        *out_body = (char *)malloc(blen + 1u);
+        if (*out_body) memcpy(*out_body, bptr, blen + 1u);
+    }
+    free(raw);
+    return 0;
+}
+
+typedef struct {
+    TriPiImageEditBackend backend;
+    int                   resolve_calls;
+    int                   release_calls;
+} TestLeaseResolver;
+
+static int test_lease_resolve(const char *model_id, TriPiImageEditOp op,
+                              TriPiImageEditBackend *out_be, void **out_lease,
+                              int *out_http, char *err_buf, size_t err_cap, void *user) {
+    (void)model_id; (void)op; (void)out_http; (void)err_buf; (void)err_cap;
+    TestLeaseResolver *lr = (TestLeaseResolver *)user;
+    lr->resolve_calls++;
+    *out_be = lr->backend;
+    *out_lease = (void *)(uintptr_t)0xBEEFu;
+    return 0;
+}
+
+static void test_lease_release(void *lease, void *user) {
+    TestLeaseResolver *lr = (TestLeaseResolver *)user;
+    if (lease == (void *)(uintptr_t)0xBEEFu) lr->release_calls++;
+}
+
+static bool test_route_get_principal(const TriPiHttpConn *conn, TriPiAuthPrincipal *out_princ, void *user) {
+    (void)conn; (void)user;
+    *out_princ = make_principal("tenant-route-e2e");
+    return true;
+}
+
+typedef struct {
+    const TriPiHttpRouter *router;
+    const uint8_t         *mp_body;
+    size_t                 mp_len;
+    const char            *path;
+    const char            *ct;
+    int                    ok;
+} RouteConcArg;
+
+static void *route_conc_worker(void *arg) {
+    RouteConcArg *a = (RouteConcArg *)arg;
+    int st = 0;
+    char *body = NULL;
+    if (http_post_multipart(a->router, a->path, a->ct, a->mp_body, a->mp_len, false, &st, &body) == 0 &&
+        st == 200 && body != NULL && strstr(body, "\"data\"") != NULL) {
+        a->ok = 1;
+    }
+    free(body);
+    return NULL;
+}
+
+static int test_server_routes_imgedit_e2e(void) {
+    char tmpdir[] = "/tmp/tripi_imgedit_route_e2e.XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL);
+
+    char p_wan[256], p_flux[256], p_flux_dec[256], art_dir[256], err[256] = {0};
+    snprintf(p_wan,      sizeof(p_wan),      "%s/wan.safetensors", tmpdir);
+    snprintf(p_flux,     sizeof(p_flux),     "%s/flux2.safetensors", tmpdir);
+    snprintf(p_flux_dec, sizeof(p_flux_dec), "%s/flux2_dec.safetensors", tmpdir);
+    snprintf(art_dir,    sizeof(art_dir),    "%s/artifacts", tmpdir);
+
+    CHECK(build_tiny_wan21_vae_safetensors(p_wan, STB_BF16, true, false, NULL) == 0);
+    CHECK(build_tiny_flux2_vae_safetensors(p_flux, STB_BF16, true, false, NULL, NULL, NULL) == 0);
+    CHECK(build_tiny_flux2_vae_safetensors(p_flux_dec, STB_BF16, false, false, NULL, NULL, NULL) == 0);
+
+    /* Build test PNG + partial mask + mismatched mask */
+    uint8_t *img_png = NULL, *mask_png = NULL, *bad_mask_png = NULL;
+    size_t img_len = 0, mask_len = 0, bad_mask_len = 0;
+    CHECK(make_tile_rgb_png(32, 32, &img_png, &img_len, NULL) == 0);
+    uint8_t m_rgba[32 * 32 * 4];
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 32; x++) {
+            size_t p = ((size_t)y * 32u + (size_t)x) * 4u;
+            m_rgba[p + 0] = 0u; m_rgba[p + 1] = 0u; m_rgba[p + 2] = 0u;
+            m_rgba[p + 3] = (x < 16) ? 255u : 0u;
+        }
+    }
+    CHECK(tripi_png_encode_mem(m_rgba, 32, 32, 4, &mask_png, &mask_len) == 0);
+    uint8_t m_bad[16 * 16 * 4];
+    memset(m_bad, 0, sizeof(m_bad));
+    CHECK(tripi_png_encode_mem(m_bad, 16, 16, 4, &bad_mask_png, &bad_mask_len) == 0);
+
+    const char *bnd = "RouteTestBnd5C";
+    const char *ct  = "multipart/form-data; boundary=RouteTestBnd5C";
+
+    /* 1. Unconfigured route state -> returns 503 Service Unavailable for both routes */
+    {
+        TriPiHttpTransport tp = { NULL, -1, 8u * 1024u * 1024u, NULL };
+        TriPiHttpRouter router;
+        tripi_http_router_init(&router, &tp);
+        TriPiServerImgEditState *st_empty = tripi_server_imgedit_create(NULL, err, sizeof(err));
+        CHECK(st_empty != NULL);
+        CHECK(tripi_server_imgedit_register_routes(&router, st_empty) == 0);
+
+        DynBuf mp = {0};
+        CHECK(mp_add_file(&mp, bnd, "image", "a.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_field(&mp, bnd, "prompt", "hello") == 0);
+        CHECK(mp_close(&mp, bnd) == 0);
+
+        int st1 = 0, st2 = 0;
+        char *b1 = NULL, *b2 = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp.buf, mp.len, false, &st1, &b1) == 0);
+        CHECK(http_post_multipart(&router, "/v1/images/variations", ct, mp.buf, mp.len, false, &st2, &b2) == 0);
+        CHECK(st1 == 503 && b1 != NULL && strstr(b1, "\"error\"") != NULL);
+        CHECK(st2 == 503 && b2 != NULL && strstr(b2, "\"error\"") != NULL);
+        free(b1); free(b2); free(mp.buf);
+        tripi_server_imgedit_destroy(st_empty);
+    }
+
+    /* 2. Real Anima (Wan 2.1 VAE) + Real Ideogram 4 (FLUX.2 VAE + DiT) + Decoder-Only 501 */
+    TriPiAnimaVae *wan_vae = tripi_anima_vae_load_ex(p_wan, 1, true, err, sizeof(err));
+    CHECK(wan_vae != NULL);
+
+    TriPiIdeogram4Config i4cfg;
+    make_tiny_flux2_cfg(&i4cfg);
+    TriPiIdeogram4Vae *flux_vae = tripi_i4_vae_load_ex(p_flux, &i4cfg, 1, true, err, sizeof(err));
+    TriPiIdeogram4Vae *flux_dec = tripi_i4_vae_load(p_flux_dec, &i4cfg, 1, err, sizeof(err));
+    TriPiIdeogram4Dit *i4_dit   = tripi_i4_dit_create_synthetic(&i4cfg, 777ULL, 1, err, sizeof(err));
+    CHECK(flux_vae != NULL && flux_dec != NULL && i4_dit != NULL);
+
+    TriPiImageEditAnimaCtx actx;
+    tripi_image_edit_anima_ctx_init(&actx);
+    actx.vae             = wan_vae;
+    actx.dit             = (void *)(uintptr_t)1u;
+    actx.ctx_len         = 4;
+    actx.ctx_dim         = 8;
+    actx.cfg_scale       = 1.5f;
+    actx.vae_has_encoder = test_anima_vae_has_enc_wrap;
+    actx.vae_encode      = test_anima_vae_encode_wrap;
+    actx.vae_decode      = test_anima_vae_decode_wrap;
+    actx.dit_forward     = test_anima_dit_forward_cb;
+
+    TriPiImageEditIdeogram4Ctx ictx, ictx_dec;
+    tripi_image_edit_ideogram4_ctx_init(&ictx);
+    ictx.vae              = flux_vae;
+    ictx.cond_dit         = i4_dit;
+    ictx.vae_has_encoder  = test_i4_vae_has_enc_wrap;
+    ictx.vae_encode       = test_i4_vae_encode_wrap;
+    ictx.vae_decode       = test_i4_vae_decode_wrap;
+    ictx.vae_norm_chw     = test_i4_vae_norm_chw_wrap;
+    ictx.vae_denorm_chw   = test_i4_vae_denorm_chw_wrap;
+    ictx.dit_forward      = test_i4_dit_forward_wrap;
+    ictx.patchify         = tripi_i4_latent_patchify;
+    ictx.unpatchify       = tripi_i4_latent_unpatchify;
+    ictx.build_meta       = tripi_i4_build_sequence_meta;
+    ictx.guidance_scale   = 1.0f;
+
+    ictx_dec = ictx;
+    ictx_dec.vae = flux_dec;
+
+    TriPiImageEditBackend be_anima, be_i4, be_i4_dec;
+    CHECK(tripi_image_edit_backend_init_anima(&actx, &be_anima, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_backend_init_ideogram4(&ictx, &be_i4, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_backend_init_ideogram4(&ictx_dec, &be_i4_dec, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+
+    TriPiImageEditRegistry *reg = tripi_image_edit_registry_create();
+    CHECK(reg != NULL);
+    CHECK(tripi_image_edit_registry_register(reg, "anima-gem-2.9b", &be_anima, true) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_registry_register(reg, "ideogram-4", &be_i4, false) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_registry_register(reg, "ideogram-4-dec-only", &be_i4_dec, false) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_registry_count(reg) == 3u);
+
+    /* Open D4 artifact store for response_format="url" */
+    TriPiArtifactStoreConfig acfg;
+    tripi_artifact_store_config_default(&acfg, art_dir);
+    acfg.allow_unscoped_local = true;
+    TriPiArtError aerr = TRIPI_ART_OK;
+    TriPiArtifactStore *store = tripi_artifact_store_open(&acfg, &aerr, err, sizeof(err));
+    CHECK(store != NULL);
+
+    TriPiServerImgEditConfig rcfg;
+    tripi_server_imgedit_config_default(&rcfg);
+    rcfg.registry            = reg;
+    rcfg.artifacts           = store;
+    rcfg.get_principal       = test_route_get_principal;
+    rcfg.exec_opts.steps     = 2;
+    rcfg.include_tripi_stats = true;
+
+    TriPiServerImgEditState *rst = tripi_server_imgedit_create(&rcfg, err, sizeof(err));
+    CHECK(rst != NULL);
+
+    TriPiHttpTransport tp = { NULL, -1, 8u * 1024u * 1024u, NULL };
+    TriPiHttpRouter router;
+    tripi_http_router_init(&router, &tp);
+    CHECK(tripi_server_imgedit_register_routes(&router, rst) == 0);
+
+    /* 2a. POST /v1/images/edits -> Anima real Wan 2.1 VAE (b64_json default) */
+    DynBuf mp_anima = {0};
+    CHECK(mp_add_file(&mp_anima, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+    CHECK(mp_add_file(&mp_anima, bnd, "mask", "mask.png", "image/png", mask_png, mask_len) == 0);
+    CHECK(mp_add_field(&mp_anima, bnd, "prompt", "sunny sky") == 0);
+    CHECK(mp_add_field(&mp_anima, bnd, "model", "anima-gem-2.9b") == 0);
+    CHECK(mp_close(&mp_anima, bnd) == 0);
+    {
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp_anima.buf, mp_anima.len, false, &st, &body) == 0);
+        CHECK(st == 200 && body != NULL);
+        CHECK(strstr(body, "\"b64_json\":\"") != NULL);
+        CHECK(strstr(body, "\"family\":\"anima\"") != NULL);
+        TriPiJson *j = tripi_json_parse(body, strlen(body));
+        CHECK(j != NULL);
+        const TriPiJson *arr = tripi_json_get(j, "data");
+        CHECK(arr != NULL && arr->type == TRIPI_JSON_ARRAY && arr->v.arr.len == 1u);
+        const char *b64 = tripi_json_get_str(arr->v.arr.items[0], "b64_json", NULL);
+        CHECK(b64 != NULL && b64[0] != '\0');
+        uint8_t *dec_png = NULL; size_t dec_len = 0;
+        CHECK(tripi_base64_decode(b64, strlen(b64), &dec_png, &dec_len) == 0);
+        int32_t pw = 0, ph = 0, pch = 0;
+        CHECK(tripi_image_inspect_png_header(dec_png, dec_len, &pw, &ph, &pch, NULL, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(pw == 32 && ph == 32);
+        free(dec_png);
+        tripi_json_free(j);
+        free(body);
+    }
+
+    /* 2b. POST /v1/images/edits -> Ideogram 4 real FLUX.2 VAE via Transfer-Encoding: chunked! */
+    DynBuf mp_i4 = {0};
+    CHECK(mp_add_file(&mp_i4, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+    CHECK(mp_add_file(&mp_i4, bnd, "mask", "mask.png", "image/png", mask_png, mask_len) == 0);
+    CHECK(mp_add_field(&mp_i4, bnd, "prompt", "flux2 edit") == 0);
+    CHECK(mp_add_field(&mp_i4, bnd, "model", "ideogram-4") == 0);
+    CHECK(mp_close(&mp_i4, bnd) == 0);
+    {
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp_i4.buf, mp_i4.len, true, &st, &body) == 0);
+        CHECK(st == 200 && body != NULL);
+        CHECK(strstr(body, "\"b64_json\":\"") != NULL);
+        CHECK(strstr(body, "\"family\":\"ideogram4\"") != NULL);
+        free(body);
+    }
+
+    /* 2c. POST /v1/images/edits -> Decoder-only FLUX.2 model returns 501 Not Implemented */
+    {
+        DynBuf mp_dec = {0};
+        CHECK(mp_add_file(&mp_dec, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_field(&mp_dec, bnd, "prompt", "fail closed") == 0);
+        CHECK(mp_add_field(&mp_dec, bnd, "model", "ideogram-4-dec-only") == 0);
+        CHECK(mp_close(&mp_dec, bnd) == 0);
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp_dec.buf, mp_dec.len, false, &st, &body) == 0);
+        CHECK(st == 501 && body != NULL && strstr(body, "\"error\"") != NULL);
+        free(body);
+        free(mp_dec.buf);
+    }
+
+    /* 2d. POST /v1/images/variations with response_format=url -> D4 artifact stored & readable */
+    DynBuf mp_var_url = {0};
+    CHECK(mp_add_file(&mp_var_url, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+    CHECK(mp_add_field(&mp_var_url, bnd, "response_format", "url") == 0);
+    CHECK(mp_close(&mp_var_url, bnd) == 0);
+    {
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/variations", ct, mp_var_url.buf, mp_var_url.len, false, &st, &body) == 0);
+        CHECK(st == 200 && body != NULL);
+        TriPiJson *j = tripi_json_parse(body, strlen(body));
+        CHECK(j != NULL);
+        const TriPiJson *arr = tripi_json_get(j, "data");
+        CHECK(arr != NULL && arr->type == TRIPI_JSON_ARRAY && arr->v.arr.len == 1u);
+        const char *url = tripi_json_get_str(arr->v.arr.items[0], "url", NULL);
+        const char *aid = tripi_json_get_str(arr->v.arr.items[0], "artifact_id", NULL);
+        CHECK(url != NULL && strncmp(url, "/v1/files/img-", 14u) == 0);
+        CHECK(aid != NULL && strncmp(aid, "img-", 4u) == 0);
+        /* Verify artifact exists and is readable by owning tenant */
+        TriPiAuthPrincipal owner = make_principal("tenant-route-e2e");
+        uint8_t *art_bytes = NULL; size_t art_len = 0;
+        CHECK(tripi_artifact_read_all(store, &owner, aid, 1024u * 1024u, &art_bytes, &art_len, NULL, err, sizeof(err))
+              == TRIPI_ART_OK);
+        CHECK(art_bytes != NULL && art_len > 32u);
+        free(art_bytes);
+        tripi_json_free(j);
+        free(body);
+    }
+
+    /* 2e. response_format=url when artifacts store detached -> 503 Service Unavailable */
+    tripi_server_imgedit_set_artifacts(rst, NULL);
+    {
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/variations", ct, mp_var_url.buf, mp_var_url.len, false, &st, &body) == 0);
+        CHECK(st == 503 && body != NULL && strstr(body, "artifacts") != NULL);
+        free(body);
+    }
+    tripi_server_imgedit_set_artifacts(rst, store);
+
+    /* 2f. Error mapping checks: 415 non-multipart, 400 mask on variations, 400 mask mismatch */
+    {
+        int st = 0; char *body = NULL;
+        const char *jbody = "{\"prompt\":\"nope\"}";
+        CHECK(http_post_multipart(&router, "/v1/images/edits", "application/json",
+                                  (const uint8_t *)jbody, strlen(jbody), false, &st, &body) == 0);
+        CHECK(st == 415);
+        free(body);
+
+        DynBuf mp_vm = {0};
+        CHECK(mp_add_file(&mp_vm, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_file(&mp_vm, bnd, "mask", "mask.png", "image/png", mask_png, mask_len) == 0);
+        CHECK(mp_close(&mp_vm, bnd) == 0);
+        CHECK(http_post_multipart(&router, "/v1/images/variations", ct, mp_vm.buf, mp_vm.len, false, &st, &body) == 0);
+        CHECK(st == 400);
+        free(body);
+        free(mp_vm.buf);
+
+        DynBuf mp_mm = {0};
+        CHECK(mp_add_file(&mp_mm, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_file(&mp_mm, bnd, "mask", "bad.png", "image/png", bad_mask_png, bad_mask_len) == 0);
+        CHECK(mp_add_field(&mp_mm, bnd, "prompt", "bad mask") == 0);
+        CHECK(mp_close(&mp_mm, bnd) == 0);
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp_mm.buf, mp_mm.len, false, &st, &body) == 0);
+        CHECK(st == 400);
+        free(body);
+        free(mp_mm.buf);
+    }
+
+    /* 2g. Dynamic resolver lease acquisition & guaranteed release check */
+    {
+        TestLeaseResolver lr;
+        memset(&lr, 0, sizeof(lr));
+        lr.backend = be_anima;
+
+        TriPiServerImgEditConfig lcfg;
+        tripi_server_imgedit_config_default(&lcfg);
+        lcfg.resolve_backend = test_lease_resolve;
+        lcfg.release_backend = test_lease_release;
+        lcfg.backend_user    = &lr;
+        lcfg.exec_opts.steps = 2;
+
+        TriPiServerImgEditState *lst = tripi_server_imgedit_create(&lcfg, err, sizeof(err));
+        CHECK(lst != NULL);
+        TriPiHttpRouter lrouter;
+        tripi_http_router_init(&lrouter, &tp);
+        CHECK(tripi_server_imgedit_register_routes(&lrouter, lst) == 0);
+
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&lrouter, "/v1/images/edits", ct, mp_anima.buf, mp_anima.len, false, &st, &body) == 0);
+        CHECK(st == 200 && lr.resolve_calls == 1 && lr.release_calls == 1);
+        free(body);
+        tripi_server_imgedit_destroy(lst);
+    }
+
+    /* 3. TSan concurrent 4-thread HTTP route dispatch against shared router + state + artifact store */
+    {
+        pthread_t th[4];
+        RouteConcArg args[4];
+        for (int i = 0; i < 4; i++) {
+            args[i].router  = &router;
+            args[i].ct      = ct;
+            args[i].ok      = 0;
+            if ((i % 2) == 0) {
+                args[i].path    = "/v1/images/edits";
+                args[i].mp_body = mp_i4.buf;
+                args[i].mp_len  = mp_i4.len;
+            } else {
+                args[i].path    = "/v1/images/variations";
+                args[i].mp_body = mp_var_url.buf;
+                args[i].mp_len  = mp_var_url.len;
+            }
+            CHECK(pthread_create(&th[i], NULL, route_conc_worker, &args[i]) == 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            pthread_join(th[i], NULL);
+            CHECK(args[i].ok == 1);
+        }
+    }
+
+    free(mp_anima.buf);
+    free(mp_i4.buf);
+    free(mp_var_url.buf);
+    tripi_server_imgedit_destroy(rst);
+    tripi_artifact_store_close(store);
+    tripi_image_edit_registry_destroy(reg);
+    tripi_image_edit_anima_ctx_free_cache(&actx);
+    tripi_i4_dit_free(i4_dit);
+    tripi_i4_vae_free(flux_dec);
+    tripi_i4_vae_free(flux_vae);
+    tripi_anima_vae_free(wan_vae);
+    free(img_png); free(mask_png); free(bad_mask_png);
+    rm_rf(tmpdir);
+    return 0;
+}
+
+/* ============================================================================
  * Main
  * ============================================================================ */
 
@@ -2179,6 +3777,18 @@ int main(void) {
     if (rc) return rc;
     printf("[PASS] test_phase2c_image_edit_hardening\n");
 
-    printf("ALL D5 IMAGE EDIT & VARIATION TESTS PASSED (9/9)\n");
+    rc |= test_wan21_real_vae_encoder_safetensors();
+    if (rc) return rc;
+    printf("[PASS] test_wan21_real_vae_encoder_safetensors\n");
+
+    rc |= test_flux2_real_vae_encoder_safetensors();
+    if (rc) return rc;
+    printf("[PASS] test_flux2_real_vae_encoder_safetensors\n");
+
+    rc |= test_server_routes_imgedit_e2e();
+    if (rc) return rc;
+    printf("[PASS] test_server_routes_imgedit_e2e\n");
+
+    printf("ALL D5 IMAGE EDIT & VARIATION TESTS PASSED (12/12)\n");
     return 0;
 }

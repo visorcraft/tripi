@@ -45,6 +45,10 @@ typedef struct {
     int   init_noise;       /* If non-zero, fill latents_io with deterministic N(0,1) */
     void (*progress_cb)(int step, int total_steps, double step_ms, void *user);
     void *progress_user;
+    /* Optional img2img & masked latent blending (NULL/0 = txt2img default): */
+    const float *init_latents; /* [16, height/8, width/8] normalized source latent z_orig */
+    const float *latent_mask;  /* [height/8, width/8] mask in [0=preserve, 1=replace] */
+    float        strength;     /* Denoising strength in (0, 1] when init_latents != NULL (<=0 -> 1.0) */
 } TriPiAnimaDitParams;
 
 typedef struct {
@@ -113,6 +117,22 @@ int  tripi_anima_dit_denoise_ex(
 
 /* Utility: FlowMatch shifted sigma schedule (writes steps + 1 values, sigmas_out[steps] = 0.0f). */
 void tripi_anima_flow_sigmas(int steps, float shift, float *sigmas_out);
+
+/* Utility: Compute img2img starting step index in [0, steps-1] for strength in (0, 1]. */
+int  tripi_anima_dit_strength_start_step(int steps, float strength);
+
+/* Utility: Apply exact FlowMatch per-step masked latent blending in-place on [16, lat_h, lat_w]:
+ *   z_orig_next = (1 - sigma_next) * z_orig + sigma_next * eps   (exact z_orig at sigma_next <= 0)
+ *   latents_io  = (1 - m) * z_orig_next + m * latents_io         (bit-exact z_orig_next for m <= 0) */
+void tripi_anima_dit_blend_masked_latent(
+    const float *z_orig,
+    const float *eps,
+    float        sigma_next,
+    const float *latent_mask,
+    int          lat_h,
+    int          lat_w,
+    float       *latents_io
+);
 
 /* Utility: Deterministic Box-Muller N(0,1) noise generator. */
 void tripi_anima_randn(uint64_t seed, float *out, size_t n);

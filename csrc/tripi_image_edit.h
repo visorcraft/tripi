@@ -110,7 +110,7 @@ typedef enum {
 typedef enum {
     TRIPI_IMG_FAMILY_UNKNOWN    = 0,
     TRIPI_IMG_FAMILY_ANIMA      = 1, /* Anima-Gem-2.9B (Wan 2.1 16-ch VAE + Cosmos DiT) */
-    TRIPI_IMG_FAMILY_IDEOGRAM4  = 2, /* Ideogram 4 (FLUX.2 decoder-only in TriPi; edits unsupported) */
+    TRIPI_IMG_FAMILY_IDEOGRAM4  = 2, /* Ideogram 4 (FLUX.2 32-ch KL VAE + 9.3B Single-Stream DiT) */
     TRIPI_IMG_FAMILY_TEXT_LLM   = 3, /* Generative LLM (no image editing pipeline) */
     TRIPI_IMG_FAMILY_VISION_VLM = 4, /* Multimodal VLM (image input only, no image output) */
     TRIPI_IMG_FAMILY_DETECTOR   = 5  /* Object detector (no image editing pipeline) */
@@ -246,8 +246,8 @@ TriPiImageEditError tripi_image_edit_check_capability(TriPiImageFamily family,
                                                       int32_t encoder_spatial_scale,
                                                       char *err_buf, size_t err_cap);
 
-/* Verify required Wan 2.1 AutoencoderKLWan encoder tensors exist in a checkpoint
- * inventory before advertising Anima VAE-encode readiness. */
+/* Verify required Wan 2.1 AutoencoderKLWan encoder tensors (84 encoder.* + 2 quant_conv.*)
+ * exist in a checkpoint inventory before advertising Anima VAE-encode readiness. */
 typedef bool (*TriPiImageHasTensorFn)(const char *tensor_name, void *ctx);
 
 TriPiImageEditError tripi_image_edit_verify_wan_encoder_tensors(TriPiImageHasTensorFn has_tensor,
@@ -256,6 +256,15 @@ TriPiImageEditError tripi_image_edit_verify_wan_encoder_tensors(TriPiImageHasTen
                                                                 size_t missing_cap,
                                                                 char *err_buf,
                                                                 size_t err_cap);
+
+/* Verify required FLUX.2 AutoencoderKLFlux2 encoder tensors (106 encoder.* + 2 quant_conv.* +
+ * bn.running_mean / bn.running_var) exist before advertising Ideogram 4 VAE-encode readiness. */
+TriPiImageEditError tripi_image_edit_verify_flux2_encoder_tensors(TriPiImageHasTensorFn has_tensor,
+                                                                  void *ctx,
+                                                                  char *out_missing,
+                                                                  size_t missing_cap,
+                                                                  char *err_buf,
+                                                                  size_t err_cap);
 
 /* Overflow-checked peak working memory estimation (called BEFORE allocation). */
 TriPiImageEditError tripi_image_edit_estimate_working_bytes(int32_t src_w,
@@ -615,6 +624,24 @@ TriPiImageEditError tripi_image_edit_parse_multipart_variations(const char *cont
 
 void tripi_image_edit_request_free(TriPiImageEditRequest *req);
 
+/* Incremental streaming multipart request collector for HTTP body sinks
+ * (feeds wire slices directly into TriPiMultipartParser with zero full-body
+ * raw multipart buffering). */
+typedef struct TriPiImageEditStreamParser TriPiImageEditStreamParser;
+
+TriPiImageEditStreamParser *tripi_image_edit_stream_init(TriPiImageEditOp op,
+                                                         const char *content_type,
+                                                         const TriPiMultipartLimits *limits,
+                                                         TriPiImageEditError *out_err,
+                                                         char *err_buf, size_t err_cap);
+TriPiImageEditError         tripi_image_edit_stream_feed(TriPiImageEditStreamParser *sp,
+                                                         const uint8_t *data, size_t len,
+                                                         char *err_buf, size_t err_cap);
+TriPiImageEditError         tripi_image_edit_stream_finish(TriPiImageEditStreamParser *sp,
+                                                           TriPiImageEditRequest *out_req,
+                                                           char *err_buf, size_t err_cap);
+void                        tripi_image_edit_stream_destroy(TriPiImageEditStreamParser *sp);
+
 /* ============================================================================
  * End-to-End Execution Pipeline & D4 Artifact Store Delivery
  * ============================================================================ */
@@ -720,6 +747,125 @@ TriPiImageEditError tripi_image_edit_deliver_response(const TriPiImageEditResult
                                                       size_t out_artifacts_cap,
                                                       size_t *out_artifact_count,
                                                       char *err_buf, size_t err_cap);
+
+/* ============================================================================
+ * Real Anima (Wan 2.1 VAE + Cosmos DiT) & Ideogram 4 (FLUX.2 VAE + DiT)
+ * Edit/Variation Backend Adapters & Thread-Safe Backend Registry
+ * ============================================================================ */
+
+#define TRIPI_IMGEDIT_REGISTRY_MAX 16u
+
+/* Concrete adapter binding real Wan 2.1 AutoencoderKLWan VAE + Cosmos DiT +
+ * optional Anima text encoder callbacks into a TriPiImageEditBackend without
+ * creating hard link dependencies from standalone image-edit unit tests. */
+typedef struct TriPiImageEditAnimaCtx {
+    void  *vae;      /* TriPiAnimaVae * */
+    void  *dit;      /* TriPiAnimaDit * (optional if custom denoise_step_override set) */
+    void  *text_enc; /* Optional TriPiAnimaTextEncoder * */
+
+    /* Bound Wan 2.1 VAE + Cosmos DiT + Text Encoder function pointers */
+    bool (*vae_has_encoder)(const void *vae);
+    int  (*vae_encode)(void *vae, const float *rgb_chw_f32, int height, int width,
+                       bool normalize_latents, bool use_tiling,
+                       float *out_latents_16xHxW, char *err, size_t err_cap);
+    int  (*vae_decode)(void *vae, const float *latents_16xHxW, int lat_h, int lat_w,
+                       bool unscale_latents, bool use_tiling,
+                       float *out_rgb_f32, uint8_t *out_rgb_u8, char *err, size_t err_cap);
+    int  (*dit_forward)(void *dit, const float *latent_in, int batch_size,
+                        int lat_h, int lat_w, float sigma,
+                        const float *ctx_embeds, int ctx_len, float *vel_out);
+    int  (*text_encode)(void *text_enc, const char *prompt,
+                        float *out_embeds, int *out_n_tokens, char *err, size_t err_cap);
+
+    /* Optional precomputed embeddings [ctx_len, ctx_dim] (used when text_enc == NULL) */
+    const float *cond_embeds;
+    const float *uncond_embeds;
+    int          ctx_len;  /* Default 512 (TRIPI_ANIMA_TEXT_SEQ_LEN) */
+    int          ctx_dim;  /* Default 1024 (TRIPI_ANIMA_TEXT_DIM) */
+    float        cfg_scale; /* Default 4.5; <= 1.0 disables CFG (B=1) */
+    bool         vae_tiling;
+
+    /* Internal prompt embedding cache (owned; freed via tripi_image_edit_anima_ctx_free_cache) */
+    char  *cached_prompt;
+    float *cached_cond;
+    size_t cached_elems;
+} TriPiImageEditAnimaCtx;
+
+void tripi_image_edit_anima_ctx_init(TriPiImageEditAnimaCtx *ctx);
+void tripi_image_edit_anima_ctx_free_cache(TriPiImageEditAnimaCtx *ctx);
+
+/* Populate TriPiImageEditBackend for Anima-Gem-2.9B using real Wan 2.1 VAE + Cosmos DiT
+ * callbacks. Sets encoder_ready = (ctx->vae && ctx->vae_has_encoder(ctx->vae)) so
+ * decoder-only checkpoints fail closed cleanly with HTTP 501. */
+TriPiImageEditError tripi_image_edit_backend_init_anima(TriPiImageEditAnimaCtx *ctx,
+                                                        TriPiImageEditBackend *out_backend,
+                                                        char *err_buf, size_t err_cap);
+
+/* Concrete adapter binding real FLUX.2 32-ch KL VAE (with 2x2-patched 128-ch BN) +
+ * Ideogram 4 Single-Stream DiT callbacks into a TriPiImageEditBackend. */
+typedef struct TriPiImageEditIdeogram4Ctx {
+    void  *vae;        /* TriPiIdeogram4Vae * */
+    void  *cond_dit;   /* TriPiIdeogram4Dit * */
+    void  *uncond_dit; /* Optional TriPiIdeogram4Dit * (NULL reuses cond_dit) */
+
+    /* Bound FLUX.2 VAE + Ideogram 4 DiT function pointers */
+    bool (*vae_has_encoder)(const void *vae);
+    int  (*vae_encode)(const void *vae, const float *rgb_chw_f32, int height, int width,
+                       float *out_latents_chw, char *err, size_t err_cap);
+    int  (*vae_decode)(const void *vae, const float *latents_chw, int lat_h, int lat_w,
+                       float *out_rgb_f32, uint8_t *out_rgb_u8, char *err, size_t err_cap);
+    int  (*vae_norm_chw)(const void *vae, const float *lat_in_chw, int lat_h, int lat_w,
+                         float *lat_out_chw);
+    int  (*vae_denorm_chw)(const void *vae, const float *lat_in_chw, int lat_h, int lat_w,
+                           float *lat_out_chw);
+    int  (*dit_forward)(const void *dit, const float *llm_features, const float *x,
+                        int seq_len, float t_scalar, const int32_t *position_ids,
+                        const int32_t *segment_ids, const int32_t *indicator,
+                        float *out_velocity);
+    void (*patchify)(const float *latent_chw, int ae_ch, int grid_h, int grid_w,
+                     int patch_size, float *out_tokens);
+    void (*unpatchify)(const float *tokens, int ae_ch, int grid_h, int grid_w,
+                       int patch_size, bool apply_latent_norm, float *out_latent_chw);
+    void (*build_meta)(int num_text_tokens, int grid_h, int grid_w,
+                       int32_t *out_pos_ids, int32_t *out_seg_ids, int32_t *out_indicator);
+
+    /* Conditioning & architecture config */
+    const float *text_features;   /* Optional [num_text_tokens, llm_features_dim] */
+    int          num_text_tokens; /* 0 if unconditional / variation */
+    int          llm_features_dim;
+    int          ae_channels;     /* Default 32 */
+    int          patch_size;      /* Default 2 */
+    float        guidance_scale;  /* Default 7.0; <= 1.0 skips uncond branch */
+} TriPiImageEditIdeogram4Ctx;
+
+void tripi_image_edit_ideogram4_ctx_init(TriPiImageEditIdeogram4Ctx *ctx);
+
+/* Populate TriPiImageEditBackend for Ideogram 4 using real FLUX.2 32-ch VAE +
+ * Ideogram 4 DiT callbacks (applying 2x2-patched 128-ch BN eps=1e-4 and exact
+ * t_i4 = 1 - sigma / v_fm = -v_i4 FlowMatch sign conversion).
+ * Sets encoder_ready = (ctx->vae && ctx->vae_has_encoder(ctx->vae)) so checkpoints
+ * omitting encoder.* fail closed cleanly with HTTP 501. */
+TriPiImageEditError tripi_image_edit_backend_init_ideogram4(TriPiImageEditIdeogram4Ctx *ctx,
+                                                            TriPiImageEditBackend *out_backend,
+                                                            char *err_buf, size_t err_cap);
+
+/* Thread-safe registry mapping model IDs / family names to TriPiImageEditBackend
+ * instances (zero mutable globals; instance-owned mutex). */
+typedef struct TriPiImageEditRegistry TriPiImageEditRegistry;
+
+TriPiImageEditRegistry *tripi_image_edit_registry_create(void);
+void                    tripi_image_edit_registry_destroy(TriPiImageEditRegistry *reg);
+
+TriPiImageEditError tripi_image_edit_registry_register(TriPiImageEditRegistry *reg,
+                                                       const char *model_id,
+                                                       const TriPiImageEditBackend *backend,
+                                                       bool is_default);
+TriPiImageEditError tripi_image_edit_registry_unregister(TriPiImageEditRegistry *reg,
+                                                         const char *model_id);
+bool                tripi_image_edit_registry_resolve(const TriPiImageEditRegistry *reg,
+                                                      const char *model_id_opt,
+                                                      TriPiImageEditBackend *out_backend);
+size_t              tripi_image_edit_registry_count(const TriPiImageEditRegistry *reg);
 
 #ifdef __cplusplus
 }

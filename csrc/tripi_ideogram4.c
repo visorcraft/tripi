@@ -12,7 +12,9 @@
  *   - quantized_loading.py  : FP8 E4M3FN (per-row float32 scale) & bitsandbytes NF4 loaders
  *   - GGUF v2/v3 & zero-copy Safetensors (single/sharded) weight loading
  */
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "tripi_ideogram4.h"
 #include "tripi_arm_bfmmla.h"
@@ -2149,13 +2151,19 @@ static float *i4_raw_to_f32(const I4RawTensor *t, size_t expected_elems) {
             memcpy(out, t->ptr, ne * sizeof(float));
             break;
         case I4_RAW_BF16: {
-            const uint16_t *p = (const uint16_t *)t->ptr;
-            for (size_t i = 0; i < ne; i++) out[i] = tripi_i4_bf16_to_f32(p[i]);
+            for (size_t i = 0; i < ne; i++) {
+                uint16_t raw = 0u;
+                memcpy(&raw, t->ptr + i * sizeof(uint16_t), sizeof(uint16_t));
+                out[i] = tripi_i4_bf16_to_f32(raw);
+            }
             break;
         }
         case I4_RAW_F16: {
-            const uint16_t *p = (const uint16_t *)t->ptr;
-            for (size_t i = 0; i < ne; i++) out[i] = tripi_i4_f16_to_f32(p[i]);
+            for (size_t i = 0; i < ne; i++) {
+                uint16_t raw = 0u;
+                memcpy(&raw, t->ptr + i * sizeof(uint16_t), sizeof(uint16_t));
+                out[i] = tripi_i4_f16_to_f32(raw);
+            }
             break;
         }
         case I4_RAW_F8_E4M3:
@@ -3165,12 +3173,20 @@ typedef struct {
     I4Conv2d       upsample_conv;
 } I4VaeUpLevel;
 
+typedef struct {
+    I4ResnetBlock *blocks; /* num_res_blocks (2) */
+    int            n_blocks;
+    bool           has_downsample;
+    I4Conv2d       downsample_conv;
+} I4VaeDownLevel;
+
 struct TriPiIdeogram4Vae {
     TriPiIdeogram4Config cfg;
     int                  n_threads;
     I4ThreadPool        *pool;
     size_t               weight_bytes;
 
+    /* Decoder weights */
     I4Conv2d       post_quant_conv; /* [z_ch, z_ch, 1, 1] */
     I4Conv2d       conv_in;         /* [block_in, z_ch, 3, 3] */
     I4ResnetBlock  mid_block_1;
@@ -3179,7 +3195,20 @@ struct TriPiIdeogram4Vae {
     I4VaeUpLevel   up[4];
     I4GroupNorm    norm_out;
     I4Conv2d       conv_out;        /* [3, ch, 3, 3] */
-    float         *bn_mean;         /* optional AutoencoderKLFlux2 bn.running_mean [IC] */
+
+    /* Encoder weights (AutoencoderKLFlux2: 106 encoder.* + 2 quant_conv.*) */
+    bool           has_encoder;
+    I4Conv2d       enc_conv_in;     /* [ch * mult[0], 3, 3, 3] */
+    I4VaeDownLevel down[4];
+    I4ResnetBlock  enc_mid_block_1;
+    I4VaeAttnBlock enc_mid_attn_1;
+    I4ResnetBlock  enc_mid_block_2;
+    I4GroupNorm    enc_norm_out;    /* [ch * mult[3]] */
+    I4Conv2d       enc_conv_out;    /* [2*z_ch, ch * mult[3], 3, 3] */
+    I4Conv2d       quant_conv;      /* [2*z_ch, 2*z_ch, 1, 1] */
+
+    /* AutoencoderKLFlux2 2x2-patched batch-norm stats (eps=1e-4) */
+    float         *bn_mean;         /* optional bn.running_mean [IC] */
     float         *bn_std;          /* optional sqrt(bn.running_var + 1e-4) [IC] */
     int            bn_channels;
 };
@@ -3254,6 +3283,27 @@ void tripi_i4_vae_free(TriPiIdeogram4Vae *vae) {
     }
     i4_gn_free(&vae->norm_out);
     i4_conv2d_free(&vae->conv_out);
+
+    /* Encoder weights */
+    i4_conv2d_free(&vae->enc_conv_in);
+    for (int lv = 0; lv < 4; lv++) {
+        if (vae->down[lv].blocks) {
+            for (int b = 0; b < vae->down[lv].n_blocks; b++) i4_res_free(&vae->down[lv].blocks[b]);
+            free(vae->down[lv].blocks);
+        }
+        if (vae->down[lv].has_downsample) i4_conv2d_free(&vae->down[lv].downsample_conv);
+    }
+    i4_res_free(&vae->enc_mid_block_1);
+    i4_gn_free(&vae->enc_mid_attn_1.norm);
+    i4_conv2d_free(&vae->enc_mid_attn_1.q);
+    i4_conv2d_free(&vae->enc_mid_attn_1.k);
+    i4_conv2d_free(&vae->enc_mid_attn_1.v);
+    i4_conv2d_free(&vae->enc_mid_attn_1.proj_out);
+    i4_res_free(&vae->enc_mid_block_2);
+    i4_gn_free(&vae->enc_norm_out);
+    i4_conv2d_free(&vae->enc_conv_out);
+    i4_conv2d_free(&vae->quant_conv);
+
     free(vae->bn_mean);
     free(vae->bn_std);
     i4_pool_destroy(vae->pool);
@@ -3473,6 +3523,9 @@ typedef struct {
     float          *Y;
     int             H;
     int             W;
+    int             out_H;
+    int             out_W;
+    int             stride; /* 1 (symmetric pad=1 for 3x3) or 2 (ZeroPad2d(0,1,0,1) for 3x3) */
     int             errs[64];
 } I4Conv2dCtx;
 
@@ -3535,9 +3588,12 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
     const I4Conv2d *c = ctx->conv;
     const int H = ctx->H;
     const int W = ctx->W;
-    const size_t HW = (size_t)H * (size_t)W;
-    const size_t p_start = (HW * (size_t)tid) / (size_t)n_workers;
-    const size_t p_end   = (HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    const int out_H = ctx->out_H;
+    const int out_W = ctx->out_W;
+    const size_t in_HW  = (size_t)H * (size_t)W;
+    const size_t out_HW = (size_t)out_H * (size_t)out_W;
+    const size_t p_start = (out_HW * (size_t)tid) / (size_t)n_workers;
+    const size_t p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)n_workers;
     if (p_start >= p_end) return;
 
     const int K = c->in_ch * c->k * c->k;
@@ -3567,9 +3623,9 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
             blk_mc[bi] = mc;
             blk_mp[bi] = mpairs;
 
-            if (c->k == 1) {
+            if (ctx->stride == 1 && c->k == 1) {
                 for (int ic = 0; ic < c->in_ch; ic++) {
-                    const float *xrow = ctx->X + (size_t)ic * HW + p0;
+                    const float *xrow = ctx->X + (size_t)ic * in_HW + p0;
                     float *crow = col_f32 + (size_t)ic * 8u;
                     if (mc == 8) {
                         vst1q_f32(crow,     vld1q_f32(xrow));
@@ -3577,6 +3633,28 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
                     } else {
                         for (int m = 0; m < mc; m++) crow[m] = xrow[m];
                         for (int m = mc; m < 8; m++) crow[m] = 0.0f;
+                    }
+                }
+            } else if (ctx->stride == 2) {
+                int oys[8], oxs[8];
+                for (int m = 0; m < mc; m++) {
+                    size_t p = p0 + (size_t)m;
+                    oys[m] = (int)(p / (size_t)out_W);
+                    oxs[m] = (int)(p % (size_t)out_W);
+                }
+                for (int ic = 0; ic < c->in_ch; ic++) {
+                    const float *xplane = ctx->X + (size_t)ic * in_HW;
+                    for (int ky = 0; ky < 3; ky++) {
+                        for (int kx = 0; kx < 3; kx++) {
+                            float *crow = col_f32 + (size_t)((ic * 3 + ky) * 3 + kx) * 8u;
+                            for (int m = 0; m < mc; m++) {
+                                int y = oys[m] * 2 + ky;
+                                int x = oxs[m] * 2 + kx;
+                                crow[m] = ((unsigned)y < (unsigned)H && (unsigned)x < (unsigned)W)
+                                          ? xplane[(size_t)y * (size_t)W + (size_t)x] : 0.0f;
+                            }
+                            for (int m = mc; m < 8; m++) crow[m] = 0.0f;
+                        }
                     }
                 }
             } else {
@@ -3588,7 +3666,7 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
                     size_t base_r1 = (size_t)(y0    ) * (size_t)W + (size_t)(x0 - 1);
                     size_t base_r2 = (size_t)(y0 + 1) * (size_t)W + (size_t)(x0 - 1);
                     for (int ic = 0; ic < c->in_ch; ic++) {
-                        const float *xp = ctx->X + (size_t)ic * HW;
+                        const float *xp = ctx->X + (size_t)ic * in_HW;
                         float *dst = col_f32 + (size_t)(ic * 9) * 8u;
                         const float *p_r0 = xp + base_r0;
                         const float *p_r1 = xp + base_r1;
@@ -3611,7 +3689,7 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
                         xs[m] = (int)(p % (size_t)W);
                     }
                     for (int ic = 0; ic < c->in_ch; ic++) {
-                        const float *xplane = ctx->X + (size_t)ic * HW;
+                        const float *xplane = ctx->X + (size_t)ic * in_HW;
                         for (int ky = 0; ky < 3; ky++) {
                             int dy = ky - 1;
                             for (int kx = 0; kx < 3; kx++) {
@@ -3653,10 +3731,10 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
                 float o0[8], o1[8], o2[8], o3[8];
                 tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs_all + (size_t)bi * blk_stride,
                                       nk4, blk_mp[bi], o0, o1, o2, o3);
-                float *y0 = ctx->Y + (size_t)(oc + 0) * HW + p0;
-                float *y1 = ctx->Y + (size_t)(oc + 1) * HW + p0;
-                float *y2 = ctx->Y + (size_t)(oc + 2) * HW + p0;
-                float *y3 = ctx->Y + (size_t)(oc + 3) * HW + p0;
+                float *y0 = ctx->Y + (size_t)(oc + 0) * out_HW + p0;
+                float *y1 = ctx->Y + (size_t)(oc + 1) * out_HW + p0;
+                float *y2 = ctx->Y + (size_t)(oc + 2) * out_HW + p0;
+                float *y3 = ctx->Y + (size_t)(oc + 3) * out_HW + p0;
                 if (mc == 8) {
                     vst1q_f32(y0,     vaddq_f32(vld1q_f32(o0),     vb0));
                     vst1q_f32(y0 + 4, vaddq_f32(vld1q_f32(o0 + 4), vb0));
@@ -3688,7 +3766,7 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
                 float *outs[3] = { o0, o1, o2 };
                 for (int r = 0; r < rem; r++) {
                     float br = bias ? bias[oc + r] : 0.0f;
-                    float *yr = ctx->Y + (size_t)(oc + r) * HW + p0;
+                    float *yr = ctx->Y + (size_t)(oc + r) * out_HW + p0;
                     for (int m = 0; m < mc; m++) yr[m] = outs[r][m] + br;
                 }
             }
@@ -3705,9 +3783,12 @@ static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
     const I4Conv2d *c = ctx->conv;
     const int H = ctx->H;
     const int W = ctx->W;
-    const size_t HW = (size_t)H * (size_t)W;
-    const size_t p_start = (HW * (size_t)tid) / (size_t)n_workers;
-    const size_t p_end   = (HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    const int out_H = ctx->out_H;
+    const int out_W = ctx->out_W;
+    const size_t in_HW  = (size_t)H * (size_t)W;
+    const size_t out_HW = (size_t)out_H * (size_t)out_W;
+    const size_t p_start = (out_HW * (size_t)tid) / (size_t)n_workers;
+    const size_t p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)n_workers;
     if (p_start >= p_end) return;
 
     const int K = c->in_ch * c->k * c->k;
@@ -3721,12 +3802,34 @@ static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
         int M = (int)((p_end - p0 < (size_t)I4_CONV_M_TILE) ? (p_end - p0) : (size_t)I4_CONV_M_TILE);
         int M_pad = (M + 3) & ~3;
 
-        if (c->k == 1) {
+        if (ctx->stride == 1 && c->k == 1) {
             for (int ic = 0; ic < c->in_ch; ic++) {
-                const float *xrow = ctx->X + (size_t)ic * HW + p0;
+                const float *xrow = ctx->X + (size_t)ic * in_HW + p0;
                 float *crow = col + (size_t)ic * (size_t)M_pad;
                 memcpy(crow, xrow, (size_t)M * sizeof(float));
                 for (int m = M; m < M_pad; m++) crow[m] = 0.0f;
+            }
+        } else if (ctx->stride == 2) {
+            int oys[I4_CONV_M_TILE], oxs[I4_CONV_M_TILE];
+            for (int m = 0; m < M; m++) {
+                size_t p = p0 + (size_t)m;
+                oys[m] = (int)(p / (size_t)out_W);
+                oxs[m] = (int)(p % (size_t)out_W);
+            }
+            for (int ic = 0; ic < c->in_ch; ic++) {
+                const float *xplane = ctx->X + (size_t)ic * in_HW;
+                for (int ky = 0; ky < 3; ky++) {
+                    for (int kx = 0; kx < 3; kx++) {
+                        float *crow = col + (size_t)((ic * 3 + ky) * 3 + kx) * (size_t)M_pad;
+                        for (int m = 0; m < M; m++) {
+                            int y = oys[m] * 2 + ky;
+                            int x = oxs[m] * 2 + kx;
+                            crow[m] = ((unsigned)y < (unsigned)H && (unsigned)x < (unsigned)W)
+                                      ? xplane[(size_t)y * (size_t)W + (size_t)x] : 0.0f;
+                        }
+                        for (int m = M; m < M_pad; m++) crow[m] = 0.0f;
+                    }
+                }
             }
         } else {
             int y0 = (int)(p0 / (size_t)W);
@@ -3734,7 +3837,7 @@ static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
             bool fast_interior = (y0 >= 1 && y0 < H - 1 && x0 >= 1 && x0 + M <= W - 1);
             if (fast_interior) {
                 for (int ic = 0; ic < c->in_ch; ic++) {
-                    const float *xplane = ctx->X + (size_t)ic * HW;
+                    const float *xplane = ctx->X + (size_t)ic * in_HW;
                     for (int ky = 0; ky < 3; ky++) {
                         const float *row_src = xplane + (size_t)(y0 + ky - 1) * (size_t)W + (size_t)(x0 - 1);
                         for (int kx = 0; kx < 3; kx++) {
@@ -3752,7 +3855,7 @@ static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
                     xs[m] = (int)(p % (size_t)W);
                 }
                 for (int ic = 0; ic < c->in_ch; ic++) {
-                    const float *xplane = ctx->X + (size_t)ic * HW;
+                    const float *xplane = ctx->X + (size_t)ic * in_HW;
                     for (int ky = 0; ky < 3; ky++) {
                         int dy = ky - 1;
                         for (int kx = 0; kx < 3; kx++) {
@@ -3770,26 +3873,32 @@ static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
                 }
             }
         }
-        i4_sgemm_tile_4x4(ctx->Y, HW, p0, M, c->weight, c->bias, col, K, c->out_ch, M_pad);
+        i4_sgemm_tile_4x4(ctx->Y, out_HW, p0, M, c->weight, c->bias, col, K, c->out_ch, M_pad);
     }
     free(col);
 }
 
-static int i4_conv2d_chw(const I4Conv2d *conv, const float *x, int H, int W, float *y, I4ThreadPool *pool) {
-    size_t HW = (size_t)H * (size_t)W;
+static int i4_conv2d_chw_ex(const I4Conv2d *conv, const float *x, int H, int W, int stride,
+                            float *y, I4ThreadPool *pool) {
+    int out_H = (stride == 2) ? (H / 2) : H;
+    int out_W = (stride == 2) ? (W / 2) : W;
+    size_t out_HW = (size_t)out_H * (size_t)out_W;
     size_t K_in = (size_t)conv->in_ch * (size_t)conv->k * (size_t)conv->k;
     int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
     if (nt > 64) nt = 64;
-    if (HW < (size_t)nt) nt = (int)HW;
-    if (nt > 1 && HW * (size_t)conv->out_ch * K_in < 65536u) nt = 1;
+    if (out_HW < (size_t)nt) nt = (int)out_HW;
+    if (nt > 1 && out_HW * (size_t)conv->out_ch * K_in < 65536u) nt = 1;
 
     I4Conv2dCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.conv = conv;
-    ctx.X    = x;
-    ctx.Y    = y;
-    ctx.H    = H;
-    ctx.W    = W;
+    ctx.conv   = conv;
+    ctx.X      = x;
+    ctx.Y      = y;
+    ctx.H      = H;
+    ctx.W      = W;
+    ctx.out_H  = out_H;
+    ctx.out_W  = out_W;
+    ctx.stride = stride;
 
 #if TRIPI_I4_HAS_BFMMLA
     if (conv->w_bf16 && !i4_fp32_ref_enabled()) {
@@ -3805,6 +3914,14 @@ static int i4_conv2d_chw(const I4Conv2d *conv, const float *x, int H, int W, flo
         if (ctx.errs[t] != 0) return -1;
     }
     return 0;
+}
+
+static int i4_conv2d_chw(const I4Conv2d *conv, const float *x, int H, int W, float *y, I4ThreadPool *pool) {
+    return i4_conv2d_chw_ex(conv, x, H, W, 1, y, pool);
+}
+
+static int i4_conv2d_downsample2x_chw(const I4Conv2d *conv, const float *x, int H, int W, float *y, I4ThreadPool *pool) {
+    return i4_conv2d_chw_ex(conv, x, H, W, 2, y, pool);
 }
 
 static void i4_upsample_2x_nearest(const float *x, int C, int H, int W, float *y) {
@@ -4078,6 +4195,48 @@ TriPiIdeogram4Vae *tripi_i4_vae_create_synthetic(
         i4_synth_conv2d(&vae->conv_out, block_in, 3, 3, &rng, &vae->weight_bytes) != 0) {
         tripi_i4_vae_free(vae); return NULL;
     }
+
+    /* Synthetic FLUX.2 encoder blocks matching exact AutoencoderKLFlux2 topology */
+    {
+        int enc_in = ch * cfg->vae_ch_mult[0];
+        if (i4_synth_conv2d(&vae->enc_conv_in, 3, enc_in, 3, &rng, &vae->weight_bytes) != 0) {
+            tripi_i4_vae_free(vae); return NULL;
+        }
+        for (int lv = 0; lv < 4; lv++) {
+            int enc_out = ch * cfg->vae_ch_mult[lv];
+            int nb = cfg->vae_num_res_blocks;
+            vae->down[lv].blocks = (I4ResnetBlock *)calloc((size_t)nb, sizeof(I4ResnetBlock));
+            if (!vae->down[lv].blocks) { tripi_i4_vae_free(vae); return NULL; }
+            vae->down[lv].n_blocks = nb;
+            for (int b = 0; b < nb; b++) {
+                if (i4_synth_resblock(&vae->down[lv].blocks[b], enc_in, enc_out, ng, &rng, &vae->weight_bytes) != 0) {
+                    tripi_i4_vae_free(vae); return NULL;
+                }
+                enc_in = enc_out;
+            }
+            if (lv < 3) {
+                vae->down[lv].has_downsample = true;
+                if (i4_synth_conv2d(&vae->down[lv].downsample_conv, enc_in, enc_in, 3, &rng, &vae->weight_bytes) != 0) {
+                    tripi_i4_vae_free(vae); return NULL;
+                }
+            }
+        }
+        vae->enc_mid_attn_1.ch = enc_in;
+        if (i4_synth_resblock(&vae->enc_mid_block_1, enc_in, enc_in, ng, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_gn(&vae->enc_mid_attn_1.norm, enc_in, ng, &vae->weight_bytes) != 0 ||
+            i4_synth_conv2d(&vae->enc_mid_attn_1.q, enc_in, enc_in, 1, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_conv2d(&vae->enc_mid_attn_1.k, enc_in, enc_in, 1, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_conv2d(&vae->enc_mid_attn_1.v, enc_in, enc_in, 1, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_conv2d(&vae->enc_mid_attn_1.proj_out, enc_in, enc_in, 1, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_resblock(&vae->enc_mid_block_2, enc_in, enc_in, ng, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_gn(&vae->enc_norm_out, enc_in, ng, &vae->weight_bytes) != 0 ||
+            i4_synth_conv2d(&vae->enc_conv_out, enc_in, 2 * cfg->ae_channels, 3, &rng, &vae->weight_bytes) != 0 ||
+            i4_synth_conv2d(&vae->quant_conv, 2 * cfg->ae_channels, 2 * cfg->ae_channels, 1, &rng, &vae->weight_bytes) != 0) {
+            tripi_i4_vae_free(vae); return NULL;
+        }
+        vae->has_encoder = true;
+    }
+
     vae->pool = i4_pool_create(vae->n_threads);
     return vae;
 }
@@ -4194,10 +4353,102 @@ static int i4_load_vae_resblock(
     return 0;
 }
 
-TriPiIdeogram4Vae *tripi_i4_vae_load(
+static bool i4_archive_has_encoder_prefix(const I4WeightArchive *ar) {
+    for (size_t i = 0; i < ar->n_tensors; i++) {
+        const char *name = ar->tensors[i].name;
+        if (!name) continue;
+        if (strncmp(name, "encoder.", 8u) == 0 ||
+            strncmp(name, "quant_conv.", 11u) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int i4_load_vae_encoder(
+    const I4WeightArchive *ar,
+    TriPiIdeogram4Vae *vae,
+    char *err,
+    size_t err_cap
+) {
+    const TriPiIdeogram4Config *cfg = &vae->cfg;
+    int ch = cfg->vae_ch;
+    int ng = cfg->vae_num_groups;
+    int enc_in = ch * cfg->vae_ch_mult[0];
+
+    if (i4_load_vae_conv2d(ar, "encoder.conv_in", "encoder.conv_in",
+                           3, enc_in, 3, &vae->enc_conv_in, &vae->weight_bytes, err, err_cap) != 0) {
+        return -1;
+    }
+
+    for (int lv = 0; lv < 4; lv++) {
+        int enc_out = ch * cfg->vae_ch_mult[lv];
+        int nb = cfg->vae_num_res_blocks;
+        vae->down[lv].blocks = (I4ResnetBlock *)calloc((size_t)nb, sizeof(I4ResnetBlock));
+        if (!vae->down[lv].blocks) {
+            i4_set_err(err, err_cap, "OOM allocating FLUX.2 VAE encoder down level %d", lv);
+            return -1;
+        }
+        vae->down[lv].n_blocks = nb;
+        for (int b = 0; b < nb; b++) {
+            char np[128], dp[128];
+            snprintf(np, sizeof(np), "encoder.down.%d.block.%d", lv, b);
+            snprintf(dp, sizeof(dp), "encoder.down_blocks.%d.resnets.%d", lv, b);
+            if (i4_load_vae_resblock(ar, np, dp, enc_in, enc_out, ng,
+                                     &vae->down[lv].blocks[b], &vae->weight_bytes, err, err_cap) != 0) {
+                return -1;
+            }
+            enc_in = enc_out;
+        }
+        if (lv < 3) {
+            char np[128], dp[128];
+            snprintf(np, sizeof(np), "encoder.down.%d.downsample.conv", lv);
+            snprintf(dp, sizeof(dp), "encoder.down_blocks.%d.downsamplers.0.conv", lv);
+            vae->down[lv].has_downsample = true;
+            if (i4_load_vae_conv2d(ar, np, dp, enc_in, enc_in, 3,
+                                   &vae->down[lv].downsample_conv, &vae->weight_bytes, err, err_cap) != 0) {
+                return -1;
+            }
+        }
+    }
+
+    vae->enc_mid_attn_1.ch = enc_in;
+    if (i4_load_vae_resblock(ar, "encoder.mid.block_1", "encoder.mid_block.resnets.0",
+                             enc_in, enc_in, ng, &vae->enc_mid_block_1, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_gn(ar, "encoder.mid.attn_1.norm", "encoder.mid_block.attentions.0.group_norm",
+                       enc_in, ng, &vae->enc_mid_attn_1.norm, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "encoder.mid.attn_1.q", "encoder.mid_block.attentions.0.to_q",
+                           enc_in, enc_in, 1, &vae->enc_mid_attn_1.q, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "encoder.mid.attn_1.k", "encoder.mid_block.attentions.0.to_k",
+                           enc_in, enc_in, 1, &vae->enc_mid_attn_1.k, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "encoder.mid.attn_1.v", "encoder.mid_block.attentions.0.to_v",
+                           enc_in, enc_in, 1, &vae->enc_mid_attn_1.v, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "encoder.mid.attn_1.proj_out", "encoder.mid_block.attentions.0.to_out.0",
+                           enc_in, enc_in, 1, &vae->enc_mid_attn_1.proj_out, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_resblock(ar, "encoder.mid.block_2", "encoder.mid_block.resnets.1",
+                             enc_in, enc_in, ng, &vae->enc_mid_block_2, &vae->weight_bytes, err, err_cap) != 0) {
+        return -1;
+    }
+
+    if (i4_load_vae_gn(ar, "encoder.norm_out", "encoder.conv_norm_out",
+                       enc_in, ng, &vae->enc_norm_out, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "encoder.conv_out", "encoder.conv_out",
+                           enc_in, 2 * cfg->ae_channels, 3, &vae->enc_conv_out, &vae->weight_bytes, err, err_cap) != 0 ||
+        i4_load_vae_conv2d(ar, "encoder.quant_conv", "quant_conv",
+                           2 * cfg->ae_channels, 2 * cfg->ae_channels, 1,
+                           &vae->quant_conv, &vae->weight_bytes, err, err_cap) != 0) {
+        return -1;
+    }
+
+    vae->has_encoder = true;
+    return 0;
+}
+
+TriPiIdeogram4Vae *tripi_i4_vae_load_ex(
     const char *path,
     const TriPiIdeogram4Config *cfg,
     int n_threads,
+    bool require_encoder,
     char *err,
     size_t err_cap
 ) {
@@ -4266,7 +4517,7 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
         goto fail;
     }
 
-    /* Optional AutoencoderKLFlux2 batch-norm latent denormalization stats (bn.running_mean / bn.running_var) */
+    /* Optional AutoencoderKLFlux2 batch-norm latent stats (bn.running_mean / bn.running_var, eps=1e-4) */
     {
         const I4RawTensor *t_bm = i4_archive_find(ar, "bn.running_mean");
         const I4RawTensor *t_bv = i4_archive_find(ar, "bn.running_var");
@@ -4304,6 +4555,18 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
         }
     }
 
+    /* FLUX.2 encoder.* + quant_conv.* weights (fail closed if required or partial/corrupt) */
+    if (i4_archive_has_encoder_prefix(ar)) {
+        if (i4_load_vae_encoder(ar, vae, err, err_cap) != 0) {
+            goto fail;
+        }
+    } else if (require_encoder) {
+        i4_set_err(err, err_cap,
+                   "FLUX.2 VAE checkpoint '%s' omits required encoder.* / quant_conv.* weights",
+                   path ? path : "");
+        goto fail;
+    }
+
     i4_archive_close(ar);
     vae->pool = i4_pool_create(vae->n_threads);
     return vae;
@@ -4312,6 +4575,336 @@ fail:
     i4_archive_close(ar);
     tripi_i4_vae_free(vae);
     return NULL;
+}
+
+TriPiIdeogram4Vae *tripi_i4_vae_load(
+    const char *path,
+    const TriPiIdeogram4Config *cfg,
+    int n_threads,
+    char *err,
+    size_t err_cap
+) {
+    return tripi_i4_vae_load_ex(path, cfg, n_threads, false, err, err_cap);
+}
+
+bool tripi_i4_vae_has_encoder(const TriPiIdeogram4Vae *vae) {
+    return vae != NULL && vae->has_encoder;
+}
+
+bool tripi_i4_vae_has_bn(const TriPiIdeogram4Vae *vae) {
+    return vae != NULL && vae->bn_mean != NULL && vae->bn_std != NULL && vae->bn_channels > 0;
+}
+
+int tripi_i4_vae_encode(
+    const TriPiIdeogram4Vae *vae,
+    const float *rgb_chw_f32,
+    int height,
+    int width,
+    float *out_latents_chw,
+    char *err,
+    size_t err_cap
+) {
+    if (!vae || !rgb_chw_f32 || !out_latents_chw || height <= 0 || width <= 0) {
+        i4_set_err(err, err_cap, "invalid arguments to tripi_i4_vae_encode");
+        return -1;
+    }
+    if (!vae->has_encoder) {
+        i4_set_err(err, err_cap,
+                   "FLUX.2 VAE encoder weights not loaded (checkpoint omits encoder.* weights)");
+        return -1;
+    }
+    if ((height % TRIPI_I4_DEFAULT_AE_SCALE) != 0 || (width % TRIPI_I4_DEFAULT_AE_SCALE) != 0) {
+        i4_set_err(err, err_cap,
+                   "FLUX.2 VAE encode requires height (%d) and width (%d) divisible by %d",
+                   height, width, TRIPI_I4_DEFAULT_AE_SCALE);
+        return -1;
+    }
+
+    int H = height;
+    int W = width;
+    int z_ch = vae->cfg.ae_channels;
+    int cur_ch = vae->cfg.vae_ch * vae->cfg.vae_ch_mult[0];
+
+    float *h = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
+    if (!h) { i4_set_err(err, err_cap, "OOM allocating FLUX.2 encoder conv_in buffer"); return -1; }
+    if (i4_conv2d_chw(&vae->enc_conv_in, rgb_chw_f32, H, W, h, vae->pool) != 0) {
+        free(h);
+        i4_set_err(err, err_cap, "FLUX.2 encoder conv_in failed");
+        return -1;
+    }
+
+    for (int lv = 0; lv < 4; lv++) {
+        for (int b = 0; b < vae->down[lv].n_blocks; b++) {
+            const I4ResnetBlock *rb = &vae->down[lv].blocks[b];
+            float *nxt = (float *)i4_alloc64((size_t)rb->out_ch * (size_t)H * (size_t)W * sizeof(float));
+            if (!nxt || i4_resblock_forward(rb, h, H, W, nxt, vae->pool) != 0) {
+                free(nxt); free(h);
+                i4_set_err(err, err_cap, "FLUX.2 encoder down_blocks.%d.resnets.%d failed", lv, b);
+                return -1;
+            }
+            free(h);
+            h = nxt;
+            cur_ch = rb->out_ch;
+        }
+        if (vae->down[lv].has_downsample) {
+            int H2 = H / 2;
+            int W2 = W / 2;
+            float *down = (float *)i4_alloc64((size_t)cur_ch * (size_t)H2 * (size_t)W2 * sizeof(float));
+            if (!down || i4_conv2d_downsample2x_chw(&vae->down[lv].downsample_conv, h, H, W, down, vae->pool) != 0) {
+                free(down); free(h);
+                i4_set_err(err, err_cap, "FLUX.2 encoder down_blocks.%d.downsamplers.0 failed", lv);
+                return -1;
+            }
+            free(h);
+            h = down;
+            H = H2;
+            W = W2;
+        }
+    }
+
+    /* Mid block */
+    float *tmp = (float *)i4_alloc64((size_t)cur_ch * (size_t)H * (size_t)W * sizeof(float));
+    if (!tmp) { free(h); i4_set_err(err, err_cap, "OOM allocating FLUX.2 encoder mid buffer"); return -1; }
+    if (i4_resblock_forward(&vae->enc_mid_block_1, h, H, W, tmp, vae->pool) != 0 ||
+        i4_vae_attn_forward(&vae->enc_mid_attn_1, tmp, H, W, h, vae->pool) != 0 ||
+        i4_resblock_forward(&vae->enc_mid_block_2, h, H, W, tmp, vae->pool) != 0) {
+        free(h); free(tmp);
+        i4_set_err(err, err_cap, "FLUX.2 encoder mid_block failed");
+        return -1;
+    }
+    free(h);
+    h = tmp;
+
+    /* Head: conv_norm_out -> SiLU -> conv_out (2*z_ch) -> quant_conv (2*z_ch) -> posterior mean mu (first z_ch) */
+    size_t lhw = (size_t)H * (size_t)W;
+    size_t fn  = (size_t)cur_ch * lhw;
+    float *h_norm  = (float *)i4_alloc64(fn * sizeof(float));
+    float *moments = (float *)i4_alloc64((size_t)(2 * z_ch) * lhw * sizeof(float));
+    float *qout    = (float *)i4_alloc64((size_t)(2 * z_ch) * lhw * sizeof(float));
+    if (!h_norm || !moments || !qout) {
+        free(h_norm); free(moments); free(qout); free(h);
+        i4_set_err(err, err_cap, "OOM allocating FLUX.2 encoder output buffers");
+        return -1;
+    }
+
+    i4_group_norm_chw(&vae->enc_norm_out, h, H, W, h_norm, vae->pool);
+    free(h);
+    for (size_t i = 0; i < fn; i++) h_norm[i] = i4_silu(h_norm[i]);
+
+    if (i4_conv2d_chw(&vae->enc_conv_out, h_norm, H, W, moments, vae->pool) != 0) {
+        free(h_norm); free(moments); free(qout);
+        i4_set_err(err, err_cap, "FLUX.2 encoder conv_out failed");
+        return -1;
+    }
+    free(h_norm);
+
+    if (i4_conv2d_chw(&vae->quant_conv, moments, H, W, qout, vae->pool) != 0) {
+        free(moments); free(qout);
+        i4_set_err(err, err_cap, "FLUX.2 encoder quant_conv failed");
+        return -1;
+    }
+    free(moments);
+
+    /* Take posterior mean mu (first ae_channels of 2*ae_channels) */
+    memcpy(out_latents_chw, qout, (size_t)z_ch * lhw * sizeof(float));
+    free(qout);
+    return 0;
+}
+
+int tripi_i4_vae_normalize_latents(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_chw,
+    int lat_h,
+    int lat_w,
+    float *out_tokens
+) {
+    if (!vae || !latents_chw || !out_tokens || lat_h <= 0 || lat_w <= 0) return -1;
+    int ps = vae->cfg.patch_size;
+    int ae_ch = vae->cfg.ae_channels;
+    int IC = vae->cfg.in_channels;
+    if (ps <= 0 || (lat_h % ps) != 0 || (lat_w % ps) != 0 || IC != ae_ch * ps * ps) return -1;
+    int grid_h = lat_h / ps;
+    int grid_w = lat_w / ps;
+
+    tripi_i4_latent_patchify(latents_chw, ae_ch, grid_h, grid_w, ps, out_tokens);
+
+    if (vae->bn_mean && vae->bn_std && vae->bn_channels == IC) {
+        /* AutoencoderKLFlux2 BN channel order is c * (ps*ps) + ph * ps + pw,
+         * while token layout is (ph * ps + pw) * ae_ch + c. */
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                float *row = out_tokens + (size_t)(gh * grid_w + gw) * (size_t)IC;
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int tok_base = (ph * ps + pw) * ae_ch;
+                        for (int c = 0; c < ae_ch; c++) {
+                            int bn_idx = c * (ps * ps) + ph * ps + pw;
+                            row[tok_base + c] = (row[tok_base + c] - vae->bn_mean[bn_idx])
+                                              / vae->bn_std[bn_idx];
+                        }
+                    }
+                }
+            }
+        }
+    } else if (IC == 128) {
+        int num_tok = grid_h * grid_w;
+        for (int t = 0; t < num_tok; t++) {
+            float *row = out_tokens + (size_t)t * 128u;
+            for (int c = 0; c < 128; c++) {
+                row[c] = (row[c] - TRIPI_I4_LATENT_SHIFT[c]) / TRIPI_I4_LATENT_SCALE[c];
+            }
+        }
+    }
+    return 0;
+}
+
+int tripi_i4_vae_denormalize_latents(
+    const TriPiIdeogram4Vae *vae,
+    const float *tokens,
+    int grid_h,
+    int grid_w,
+    float *out_latents_chw
+) {
+    if (!vae || !tokens || !out_latents_chw || grid_h <= 0 || grid_w <= 0) return -1;
+    int ps = vae->cfg.patch_size;
+    int ae_ch = vae->cfg.ae_channels;
+    int IC = vae->cfg.in_channels;
+    if (ps <= 0 || IC != ae_ch * ps * ps) return -1;
+
+    if (vae->bn_mean && vae->bn_std && vae->bn_channels == IC) {
+        int lat_h = grid_h * ps;
+        int lat_w = grid_w * ps;
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                const float *row = tokens + (size_t)(gh * grid_w + gw) * (size_t)IC;
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int y = gh * ps + ph;
+                        int x = gw * ps + pw;
+                        int tok_base = (ph * ps + pw) * ae_ch;
+                        for (int c = 0; c < ae_ch; c++) {
+                            int bn_idx = c * (ps * ps) + ph * ps + pw;
+                            float v = row[tok_base + c] * vae->bn_std[bn_idx] + vae->bn_mean[bn_idx];
+                            out_latents_chw[((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x] = v;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    tripi_i4_latent_unpatchify(tokens, ae_ch, grid_h, grid_w, ps, true, out_latents_chw);
+    return 0;
+}
+
+int tripi_i4_vae_norm_latents_chw(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_in_chw,
+    int lat_h,
+    int lat_w,
+    float *latents_out_chw
+) {
+    if (!vae || !latents_in_chw || !latents_out_chw || lat_h <= 0 || lat_w <= 0) return -1;
+    int ps = vae->cfg.patch_size;
+    int ae_ch = vae->cfg.ae_channels;
+    int IC = vae->cfg.in_channels;
+    if (ps <= 0 || (lat_h % ps) != 0 || (lat_w % ps) != 0 || IC != ae_ch * ps * ps) return -1;
+    int grid_h = lat_h / ps;
+    int grid_w = lat_w / ps;
+
+    if (vae->bn_mean && vae->bn_std && vae->bn_channels == IC) {
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int y = gh * ps + ph;
+                        int x = gw * ps + pw;
+                        for (int c = 0; c < ae_ch; c++) {
+                            size_t idx = ((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x;
+                            int bn_idx = c * (ps * ps) + ph * ps + pw;
+                            latents_out_chw[idx] = (latents_in_chw[idx] - vae->bn_mean[bn_idx])
+                                                 / vae->bn_std[bn_idx];
+                        }
+                    }
+                }
+            }
+        }
+    } else if (IC == 128) {
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int y = gh * ps + ph;
+                        int x = gw * ps + pw;
+                        int tok_base = (ph * ps + pw) * ae_ch;
+                        for (int c = 0; c < ae_ch; c++) {
+                            size_t idx = ((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x;
+                            latents_out_chw[idx] = (latents_in_chw[idx] - TRIPI_I4_LATENT_SHIFT[tok_base + c])
+                                                 / TRIPI_I4_LATENT_SCALE[tok_base + c];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        memcpy(latents_out_chw, latents_in_chw, (size_t)ae_ch * (size_t)lat_h * (size_t)lat_w * sizeof(float));
+    }
+    return 0;
+}
+
+int tripi_i4_vae_denorm_latents_chw(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_in_chw,
+    int lat_h,
+    int lat_w,
+    float *latents_out_chw
+) {
+    if (!vae || !latents_in_chw || !latents_out_chw || lat_h <= 0 || lat_w <= 0) return -1;
+    int ps = vae->cfg.patch_size;
+    int ae_ch = vae->cfg.ae_channels;
+    int IC = vae->cfg.in_channels;
+    if (ps <= 0 || (lat_h % ps) != 0 || (lat_w % ps) != 0 || IC != ae_ch * ps * ps) return -1;
+    int grid_h = lat_h / ps;
+    int grid_w = lat_w / ps;
+
+    if (vae->bn_mean && vae->bn_std && vae->bn_channels == IC) {
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int y = gh * ps + ph;
+                        int x = gw * ps + pw;
+                        for (int c = 0; c < ae_ch; c++) {
+                            size_t idx = ((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x;
+                            int bn_idx = c * (ps * ps) + ph * ps + pw;
+                            latents_out_chw[idx] = latents_in_chw[idx] * vae->bn_std[bn_idx]
+                                                 + vae->bn_mean[bn_idx];
+                        }
+                    }
+                }
+            }
+        }
+    } else if (IC == 128) {
+        for (int gh = 0; gh < grid_h; gh++) {
+            for (int gw = 0; gw < grid_w; gw++) {
+                for (int ph = 0; ph < ps; ph++) {
+                    for (int pw = 0; pw < ps; pw++) {
+                        int y = gh * ps + ph;
+                        int x = gw * ps + pw;
+                        int tok_base = (ph * ps + pw) * ae_ch;
+                        for (int c = 0; c < ae_ch; c++) {
+                            size_t idx = ((size_t)c * (size_t)lat_h + (size_t)y) * (size_t)lat_w + (size_t)x;
+                            latents_out_chw[idx] = latents_in_chw[idx] * TRIPI_I4_LATENT_SCALE[tok_base + c]
+                                                 + TRIPI_I4_LATENT_SHIFT[tok_base + c];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        memcpy(latents_out_chw, latents_in_chw, (size_t)ae_ch * (size_t)lat_h * (size_t)lat_w * sizeof(float));
+    }
+    return 0;
 }
 
 int tripi_i4_vae_decode(
@@ -4857,21 +5450,40 @@ int tripi_i4_generate_from_features(
         return -1;
     }
 
+    bool is_img2img = (gcfg->init_rgb_chw != NULL || gcfg->init_latents != NULL);
+    if (gcfg->latent_mask && !is_img2img) {
+        i4_set_err(err, err_cap, "latent_mask requires init_rgb_chw or init_latents");
+        return -1;
+    }
+    float strength = 1.0f;
+    if (is_img2img) {
+        strength = (gcfg->strength > 0.0f) ? gcfg->strength : 1.0f;
+        if (!isfinite(strength) || strength > 1.0f) {
+            i4_set_err(err, err_cap, "strength must be finite and in (0, 1]");
+            return -1;
+        }
+    }
+
     double t_start = i4_now_ms();
     if (stats) memset(stats, 0, sizeof(*stats));
 
     int grid_h = gcfg->height / stride;
     int grid_w = gcfg->width  / stride;
+    int lat_h_pre = grid_h * pipe->cfg.patch_size;
+    int lat_w_pre = grid_w * pipe->cfg.patch_size;
     int num_img = grid_h * grid_w;
     int total_seq = num_text_tokens + num_img;
     int IC = pipe->cfg.in_channels;
     int LD = pipe->cfg.llm_features_dim;
     int AD = pipe->cfg.adaln_dim;
+    int n_lat_elems = num_img * IC;
 
     int32_t *pos_ids = (int32_t *)i4_alloc64((size_t)total_seq * 3u * sizeof(int32_t));
     int32_t *seg_ids = (int32_t *)i4_alloc64((size_t)total_seq * sizeof(int32_t));
     int32_t *indic   = (int32_t *)i4_alloc64((size_t)total_seq * sizeof(int32_t));
     float   *z       = (float *)i4_alloc64((size_t)num_img * (size_t)IC * sizeof(float));
+    float   *z_orig  = is_img2img ? (float *)i4_alloc64((size_t)n_lat_elems * sizeof(float)) : NULL;
+    float   *z_eps   = is_img2img ? (float *)i4_alloc64((size_t)n_lat_elems * sizeof(float)) : NULL;
     float   *pos_x   = (float *)i4_alloc64((size_t)total_seq * (size_t)IC * sizeof(float));
     float   *pos_out = (float *)i4_alloc64((size_t)total_seq * (size_t)IC * sizeof(float));
     float   *neg_v   = (float *)i4_alloc64((size_t)num_img * (size_t)IC * sizeof(float));
@@ -4883,12 +5495,39 @@ int tripi_i4_generate_from_features(
     float *comb_v    = (float *)i4_alloc64((size_t)num_img * (size_t)IC * sizeof(float));
 
     if (!pos_ids || !seg_ids || !indic || !z || !pos_x || !pos_out || !neg_v || !adaln_sig || !comb_v ||
+        (is_img2img && (!z_orig || !z_eps)) ||
         (num_text_tokens > 0 && text_features && LD > 0 && !full_llm)) {
-        free(pos_ids); free(seg_ids); free(indic); free(z);
+        free(pos_ids); free(seg_ids); free(indic); free(z); free(z_orig); free(z_eps);
         free(pos_x); free(pos_out); free(neg_v); free(full_llm);
         free(adaln_sig); free(comb_v);
         i4_set_err(err, err_cap, "OOM allocating generation buffers");
         return -1;
+    }
+
+    if (is_img2img) {
+        if (gcfg->init_rgb_chw) {
+            float *raw_lat = (float *)i4_alloc64((size_t)pipe->cfg.ae_channels * (size_t)lat_h_pre * (size_t)lat_w_pre * sizeof(float));
+            if (!raw_lat) {
+                free(pos_ids); free(seg_ids); free(indic); free(z); free(z_orig); free(z_eps);
+                free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+                free(adaln_sig); free(comb_v);
+                i4_set_err(err, err_cap, "OOM allocating FLUX.2 encoder latent buffer");
+                return -1;
+            }
+            if (tripi_i4_vae_encode(pipe->vae, gcfg->init_rgb_chw, gcfg->height, gcfg->width,
+                                    raw_lat, err, err_cap) != 0 ||
+                tripi_i4_vae_normalize_latents(pipe->vae, raw_lat, lat_h_pre, lat_w_pre, z_orig) != 0) {
+                free(raw_lat);
+                free(pos_ids); free(seg_ids); free(indic); free(z); free(z_orig); free(z_eps);
+                free(pos_x); free(pos_out); free(neg_v); free(full_llm);
+                free(adaln_sig); free(comb_v);
+                return -1;
+            }
+            free(raw_lat);
+        } else {
+            tripi_i4_latent_patchify(gcfg->init_latents, pipe->cfg.ae_channels,
+                                     grid_h, grid_w, pipe->cfg.patch_size, z_orig);
+        }
     }
 
     tripi_i4_build_sequence_meta(num_text_tokens, grid_h, grid_w, pos_ids, seg_ids, indic);
@@ -4896,19 +5535,38 @@ int tripi_i4_generate_from_features(
         memcpy(full_llm, text_features, (size_t)num_text_tokens * (size_t)LD * sizeof(float));
     }
 
-    /* Seeded initial Gaussian latent noise z ~ N(0, I). */
+    /* Seeded initial Gaussian latent noise eps ~ N(0, I). */
     I4Rng rng;
     i4_rng_seed(&rng, gcfg->seed);
-    int n_lat_elems = num_img * IC;
-    for (int i = 0; i < n_lat_elems; i++) z[i] = i4_rng_normal(&rng);
+    if (is_img2img) {
+        for (int i = 0; i < n_lat_elems; i++) z_eps[i] = i4_rng_normal(&rng);
+    } else {
+        for (int i = 0; i < n_lat_elems; i++) z[i] = i4_rng_normal(&rng);
+    }
 
     TriPiI4Schedule sched = tripi_i4_schedule_for_resolution(
         gcfg->height, gcfg->width, gcfg->mu, gcfg->std, gcfg->logsnr_min, gcfg->logsnr_max
     );
 
+    int active_steps = gcfg->num_steps;
+    if (is_img2img) {
+        active_steps = (strength >= 1.0f)
+                       ? gcfg->num_steps
+                       : (int)floor((double)gcfg->num_steps * (double)strength);
+        if (active_steps < 1) active_steps = 1;
+        if (active_steps > gcfg->num_steps) active_steps = gcfg->num_steps;
+
+        double u_init = (double)active_steps / (double)gcfg->num_steps;
+        float t_init = (active_steps >= gcfg->num_steps) ? 0.0f : tripi_i4_schedule_eval(&sched, u_init);
+        float one_minus_t = 1.0f - t_init;
+        for (int k = 0; k < n_lat_elems; k++) {
+            z[k] = t_init * z_orig[k] + one_minus_t * z_eps[k];
+        }
+    }
+
     TriPiI4TeaCache tc;
     if (tripi_i4_teacache_init(&tc, gcfg->teacache_thresh, AD, n_lat_elems) != 0) {
-        free(pos_ids); free(seg_ids); free(indic); free(z);
+        free(pos_ids); free(seg_ids); free(indic); free(z); free(z_orig); free(z_eps);
         free(pos_x); free(pos_out); free(neg_v); free(full_llm);
         free(adaln_sig); free(comb_v);
         return -1;
@@ -4918,7 +5576,7 @@ int tripi_i4_generate_from_features(
     int steps_exec = 0, steps_skip = 0;
     double t_dit0 = i4_now_ms();
 
-    for (int i = gcfg->num_steps - 1; i >= 0; i--) {
+    for (int i = active_steps - 1; i >= 0; i--) {
         double u_t = (double)(i + 1) / (double)gcfg->num_steps;
         double u_s = (double)i       / (double)gcfg->num_steps;
         float t_val = tripi_i4_schedule_eval(&sched, u_t);
@@ -4927,9 +5585,40 @@ int tripi_i4_generate_from_features(
 
         if (gcfg->teacache_thresh > 0.0f) {
             i4_compute_adaln_input(pipe->cond_dit, t_val, adaln_sig);
-            if (tripi_i4_teacache_should_skip(&tc, adaln_sig, i, gcfg->num_steps)) {
+            if (tripi_i4_teacache_should_skip(&tc, adaln_sig, i, active_steps)) {
                 float delta = s_val - t_val;
                 for (int k = 0; k < n_lat_elems; k++) z[k] += tc.cached_v[k] * delta;
+                if (is_img2img && gcfg->latent_mask) {
+                    int ps = pipe->cfg.patch_size;
+                    int ae_ch = pipe->cfg.ae_channels;
+                    float s_blend = (i == 0) ? 1.0f : s_val;
+                    float one_minus_s = 1.0f - s_blend;
+                    for (int gh = 0; gh < grid_h; gh++) {
+                        for (int gw = 0; gw < grid_w; gw++) {
+                            size_t tok_off = (size_t)(gh * grid_w + gw) * (size_t)IC;
+                            for (int ph = 0; ph < ps; ph++) {
+                                for (int pw = 0; pw < ps; pw++) {
+                                    float m = gcfg->latent_mask[(size_t)(gh * ps + ph) * (size_t)lat_w_pre + (size_t)(gw * ps + pw)];
+                                    size_t base = tok_off + (size_t)(ph * ps + pw) * (size_t)ae_ch;
+                                    if (m <= 0.0f) {
+                                        for (int c = 0; c < ae_ch; c++) {
+                                            z[base + (size_t)c] = (s_blend >= 1.0f)
+                                                ? z_orig[base + (size_t)c]
+                                                : (s_blend * z_orig[base + (size_t)c] + one_minus_s * z_eps[base + (size_t)c]);
+                                        }
+                                    } else if (m < 1.0f) {
+                                        for (int c = 0; c < ae_ch; c++) {
+                                            float zo_s = (s_blend >= 1.0f)
+                                                ? z_orig[base + (size_t)c]
+                                                : (s_blend * z_orig[base + (size_t)c] + one_minus_s * z_eps[base + (size_t)c]);
+                                            z[base + (size_t)c] = (1.0f - m) * zo_s + m * z[base + (size_t)c];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 steps_skip++;
                 continue;
             }
@@ -4942,7 +5631,7 @@ int tripi_i4_generate_from_features(
                 pipe->cond_dit, full_llm, pos_x, total_seq, t_val,
                 pos_ids, seg_ids, indic, pos_out) != 0) {
             tripi_i4_teacache_free(&tc);
-            free(pos_ids); free(seg_ids); free(indic); free(z);
+            free(pos_ids); free(seg_ids); free(indic); free(z); free(z_orig); free(z_eps);
             free(pos_x); free(pos_out); free(neg_v); free(full_llm);
             free(adaln_sig); free(comb_v);
             i4_set_err(err, err_cap, "conditional DiT forward failed");
@@ -4958,7 +5647,7 @@ int tripi_i4_generate_from_features(
                 indic + num_text_tokens,
                 neg_v) != 0) {
             tripi_i4_teacache_free(&tc);
-            free(pos_ids); free(seg_ids); free(indic); free(z);
+            free(pos_ids); free(seg_ids); free(indic); free(z); free(z_orig); free(z_eps);
             free(pos_x); free(pos_out); free(neg_v); free(full_llm);
             free(adaln_sig); free(comb_v);
             i4_set_err(err, err_cap, "unconditional DiT forward failed");
@@ -4972,16 +5661,49 @@ int tripi_i4_generate_from_features(
             tripi_i4_teacache_update(&tc, adaln_sig, comb_v);
         }
         tripi_i4_euler_cfg_step(z, pos_v, neg_v, n_lat_elems, gw_i, t_val, s_val);
+
+        /* Per-step masked latent blending preserving mask=0 cells cleanly */
+        if (is_img2img && gcfg->latent_mask) {
+            int ps = pipe->cfg.patch_size;
+            int ae_ch = pipe->cfg.ae_channels;
+            float s_blend = (i == 0) ? 1.0f : s_val;
+            float one_minus_s = 1.0f - s_blend;
+            for (int gh = 0; gh < grid_h; gh++) {
+                for (int gw = 0; gw < grid_w; gw++) {
+                    size_t tok_off = (size_t)(gh * grid_w + gw) * (size_t)IC;
+                    for (int ph = 0; ph < ps; ph++) {
+                        for (int pw = 0; pw < ps; pw++) {
+                            float m = gcfg->latent_mask[(size_t)(gh * ps + ph) * (size_t)lat_w_pre + (size_t)(gw * ps + pw)];
+                            size_t base = tok_off + (size_t)(ph * ps + pw) * (size_t)ae_ch;
+                            if (m <= 0.0f) {
+                                for (int c = 0; c < ae_ch; c++) {
+                                    z[base + (size_t)c] = (s_blend >= 1.0f)
+                                        ? z_orig[base + (size_t)c]
+                                        : (s_blend * z_orig[base + (size_t)c] + one_minus_s * z_eps[base + (size_t)c]);
+                                }
+                            } else if (m < 1.0f) {
+                                for (int c = 0; c < ae_ch; c++) {
+                                    float zo_s = (s_blend >= 1.0f)
+                                        ? z_orig[base + (size_t)c]
+                                        : (s_blend * z_orig[base + (size_t)c] + one_minus_s * z_eps[base + (size_t)c]);
+                                    z[base + (size_t)c] = (1.0f - m) * zo_s + m * z[base + (size_t)c];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         steps_exec++;
     }
     double t_dit1 = i4_now_ms();
 
     tripi_i4_teacache_free(&tc);
-    free(pos_ids); free(seg_ids); free(indic);
+    free(pos_ids); free(seg_ids); free(indic); free(z_orig); free(z_eps);
     free(pos_x); free(pos_out); free(neg_v); free(full_llm);
     free(adaln_sig); free(comb_v);
 
-    /* Unpatchify (applying 128-ch latent norm when IC==128) + FLUX.2 VAE decode */
+    /* Unpatchify (applying 128-ch BN or latent norm) + FLUX.2 VAE decode */
     if (pipe->cfg.ae_scale_factor != TRIPI_I4_DEFAULT_AE_SCALE || pipe->cfg.patch_size <= 0) {
         free(z);
         i4_set_err(err, err_cap, "unsupported ae_scale_factor=%d (FLUX.2 KL VAE requires 8)",
@@ -5006,29 +5728,10 @@ int tripi_i4_generate_from_features(
         return -1;
     }
 
-    if (pipe->vae && pipe->vae->bn_mean && pipe->vae->bn_std && pipe->vae->bn_channels == IC) {
-        /* AutoencoderKLFlux2 BN channel order is c * (ps*ps) + ph * ps + pw,
-         * while token layout in z is (ph * ps + pw) * ae_ch + c. */
-        int ps = pipe->cfg.patch_size;
-        int ae_ch = pipe->cfg.ae_channels;
-        for (int gh = 0; gh < grid_h; gh++) {
-            for (int gw = 0; gw < grid_w; gw++) {
-                float *row = z + (size_t)(gh * grid_w + gw) * (size_t)IC;
-                for (int ph = 0; ph < ps; ph++) {
-                    for (int pw = 0; pw < ps; pw++) {
-                        int tok_base = (ph * ps + pw) * ae_ch;
-                        for (int c = 0; c < ae_ch; c++) {
-                            int bn_idx = c * (ps * ps) + ph * ps + pw;
-                            row[tok_base + c] = row[tok_base + c] * pipe->vae->bn_std[bn_idx]
-                                              + pipe->vae->bn_mean[bn_idx];
-                        }
-                    }
-                }
-            }
-        }
-        tripi_i4_latent_unpatchify(z, pipe->cfg.ae_channels, grid_h, grid_w, pipe->cfg.patch_size, false, lat_chw);
-    } else {
-        tripi_i4_latent_unpatchify(z, pipe->cfg.ae_channels, grid_h, grid_w, pipe->cfg.patch_size, true, lat_chw);
+    if (tripi_i4_vae_denormalize_latents(pipe->vae, z, grid_h, grid_w, lat_chw) != 0) {
+        free(z); free(lat_chw); free(rgb);
+        i4_set_err(err, err_cap, "failed denormalizing Ideogram 4 latents");
+        return -1;
     }
     free(z);
 

@@ -15,6 +15,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,24 +318,25 @@ TriPiImageEditError tripi_image_edit_family_caps(TriPiImageFamily family,
             return TRIPI_IMGEDIT_OK;
 
         case TRIPI_IMG_FAMILY_IDEOGRAM4:
-            out_caps->edit_mode            = TRIPI_IMG_EDIT_MODE_UNSUPPORTED;
+            out_caps->edit_mode            = TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND;
             out_caps->schedule_kind        = TRIPI_IMG_SCHEDULE_RECTIFIED_FLOW;
-            out_caps->supports_edits       = false;
-            out_caps->supports_variations  = false;
-            out_caps->supports_mask        = false;
+            out_caps->supports_edits       = true;
+            out_caps->supports_variations  = true;
+            out_caps->supports_mask        = true;
             out_caps->is_trained_inpaint   = false;
             out_caps->requires_vae_encoder = true;
             out_caps->latent_channels      = 32;
             out_caps->vae_spatial_scale    = 8;
-            out_caps->pixel_align_stride   = 16;
+            out_caps->pixel_align_stride   = 16; /* vae_scale(8) * DiT patch(2) */
             out_caps->min_dim              = 16;
             out_caps->max_dim              = 2048;
             out_caps->default_shift        = 1.0f;
             out_caps->default_steps        = 20;
             out_caps->default_strength     = 0.75f;
             out_caps->notes =
-                "Ideogram 4: decoder-only FLUX.2 VAE path in TriPi; image edits and "
-                "variations are unsupported and fail closed.";
+                "Ideogram 4: masked latent blending via FLUX.2 32-ch KL VAE encoder + "
+                "2x2-patched 128-ch BN (eps=1e-4) + rectified-flow strength/mask schedule "
+                "(NOT a trained inpainting network; fails closed if VAE encoder weights are absent).";
             return TRIPI_IMGEDIT_OK;
 
         case TRIPI_IMG_FAMILY_TEXT_LLM:
@@ -413,18 +415,27 @@ TriPiImageEditError tripi_image_edit_check_capability(TriPiImageFamily family,
     return TRIPI_IMGEDIT_OK;
 }
 
+/* Exact AutoencoderKLWan 84 encoder.* + 2 quant_conv.* representative schema keys */
 static const char *const k_wan21_required_encoder_tensors[] = {
     "encoder.conv_in.weight",
     "encoder.conv_in.bias",
-    "encoder.down_blocks.0.resnets.0.conv1.weight",
-    "encoder.down_blocks.0.downsamplers.0.resample.1.weight",
-    "encoder.down_blocks.1.resnets.0.conv1.weight",
-    "encoder.down_blocks.1.downsamplers.0.resample.1.weight",
-    "encoder.down_blocks.2.resnets.0.conv1.weight",
-    "encoder.down_blocks.2.downsamplers.0.resample.1.weight",
-    "encoder.down_blocks.3.resnets.0.conv1.weight",
+    "encoder.down_blocks.0.conv1.weight",
+    "encoder.down_blocks.1.conv2.weight",
+    "encoder.down_blocks.2.resample.1.weight",
+    "encoder.down_blocks.3.conv_shortcut.weight",
+    "encoder.down_blocks.4.conv2.weight",
+    "encoder.down_blocks.5.resample.1.weight",
+    "encoder.down_blocks.5.time_conv.weight",
+    "encoder.down_blocks.6.conv_shortcut.weight",
+    "encoder.down_blocks.7.conv2.weight",
+    "encoder.down_blocks.8.resample.1.weight",
+    "encoder.down_blocks.8.time_conv.weight",
+    "encoder.down_blocks.9.conv1.weight",
+    "encoder.down_blocks.10.conv2.weight",
     "encoder.mid_block.resnets.0.conv1.weight",
+    "encoder.mid_block.attentions.0.norm.gamma",
     "encoder.mid_block.attentions.0.to_qkv.weight",
+    "encoder.mid_block.attentions.0.proj.weight",
     "encoder.mid_block.resnets.1.conv1.weight",
     "encoder.norm_out.gamma",
     "encoder.conv_out.weight",
@@ -454,6 +465,63 @@ TriPiImageEditError tripi_image_edit_verify_wan_encoder_tensors(TriPiImageHasTen
             }
             ie_set_err(err_buf, err_cap,
                        "missing required Wan 2.1 VAE encoder tensor '%s' "
+                       "(checkpoint appears decoder-only or incompatible)", tname);
+            return TRIPI_IMGEDIT_ERR_MISSING_ENCODER;
+        }
+    }
+    return TRIPI_IMGEDIT_OK;
+}
+
+/* Exact AutoencoderKLFlux2 106 encoder.* + 2 quant_conv.* + bn stats schema keys */
+static const char *const k_flux2_required_encoder_tensors[] = {
+    "encoder.conv_in.weight",
+    "encoder.conv_in.bias",
+    "encoder.down_blocks.0.resnets.0.conv1.weight",
+    "encoder.down_blocks.0.downsamplers.0.conv.weight",
+    "encoder.down_blocks.1.resnets.0.conv_shortcut.weight",
+    "encoder.down_blocks.1.downsamplers.0.conv.weight",
+    "encoder.down_blocks.2.resnets.0.conv_shortcut.weight",
+    "encoder.down_blocks.2.downsamplers.0.conv.weight",
+    "encoder.down_blocks.3.resnets.0.conv1.weight",
+    "encoder.down_blocks.3.resnets.1.conv2.weight",
+    "encoder.mid_block.resnets.0.conv1.weight",
+    "encoder.mid_block.attentions.0.group_norm.weight",
+    "encoder.mid_block.attentions.0.to_q.weight",
+    "encoder.mid_block.attentions.0.to_k.weight",
+    "encoder.mid_block.attentions.0.to_v.weight",
+    "encoder.mid_block.attentions.0.to_out.0.weight",
+    "encoder.mid_block.resnets.1.conv1.weight",
+    "encoder.conv_norm_out.weight",
+    "encoder.conv_norm_out.bias",
+    "encoder.conv_out.weight",
+    "encoder.conv_out.bias",
+    "quant_conv.weight",
+    "quant_conv.bias",
+    "bn.running_mean",
+    "bn.running_var"
+};
+
+TriPiImageEditError tripi_image_edit_verify_flux2_encoder_tensors(TriPiImageHasTensorFn has_tensor,
+                                                                  void *ctx,
+                                                                  char *out_missing,
+                                                                  size_t missing_cap,
+                                                                  char *err_buf,
+                                                                  size_t err_cap) {
+    if (out_missing && missing_cap > 0u) out_missing[0] = '\0';
+    if (!has_tensor) {
+        ie_set_err(err_buf, err_cap, "invalid tensor probe callback");
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    const size_t n_req = sizeof(k_flux2_required_encoder_tensors) /
+                         sizeof(k_flux2_required_encoder_tensors[0]);
+    for (size_t i = 0; i < n_req; i++) {
+        const char *tname = k_flux2_required_encoder_tensors[i];
+        if (!has_tensor(tname, ctx)) {
+            if (out_missing && missing_cap > 0u) {
+                (void)snprintf(out_missing, missing_cap, "%s", tname);
+            }
+            ie_set_err(err_buf, err_cap,
+                       "missing required FLUX.2 VAE encoder tensor '%s' "
                        "(checkpoint appears decoder-only or incompatible)", tname);
             return TRIPI_IMGEDIT_ERR_MISSING_ENCODER;
         }
@@ -3622,6 +3690,112 @@ void tripi_image_edit_request_free(TriPiImageEditRequest *req) {
     memset(req, 0, sizeof(*req));
 }
 
+struct TriPiImageEditStreamParser {
+    TriPiImageEditRequest req;
+    IeReqParseCtx         ctx;
+    TriPiMultipartParser *mp;
+    bool                  finished;
+};
+
+TriPiImageEditStreamParser *tripi_image_edit_stream_init(TriPiImageEditOp op,
+                                                         const char *content_type,
+                                                         const TriPiMultipartLimits *limits_in,
+                                                         TriPiImageEditError *out_err,
+                                                         char *err_buf, size_t err_cap) {
+    if (out_err) *out_err = TRIPI_IMGEDIT_OK;
+    if (op != TRIPI_IMG_OP_EDIT && op != TRIPI_IMG_OP_VARIATION) {
+        if (out_err) *out_err = TRIPI_IMGEDIT_ERR_INVALID_ARG;
+        ie_set_err(err_buf, err_cap, "invalid image edit operation %d", (int)op);
+        return NULL;
+    }
+
+    TriPiImageEditStreamParser *sp = (TriPiImageEditStreamParser *)calloc(1u, sizeof(*sp));
+    if (!sp) {
+        if (out_err) *out_err = TRIPI_IMGEDIT_ERR_OOM;
+        ie_set_err(err_buf, err_cap, "OOM allocating streaming multipart request parser");
+        return NULL;
+    }
+
+    sp->req.op              = op;
+    sp->req.n               = 1;
+    sp->req.strength        = TRIPI_IMGEDIT_DEFAULT_STRENGTH;
+    sp->req.seed            = TRIPI_IMGEDIT_DEFAULT_SEED;
+    sp->req.response_format = TRIPI_IMG_RESP_FMT_B64_JSON;
+
+    sp->ctx.op  = op;
+    sp->ctx.req = &sp->req;
+    ie_resolve_mp_limits(limits_in, &sp->ctx.limits);
+
+    TriPiMultipartCallbacks cbs;
+    cbs.on_part_begin = ie_req_on_part_begin;
+    cbs.on_part_data  = ie_req_on_part_data;
+    cbs.on_part_end   = ie_req_on_part_end;
+    cbs.user          = &sp->ctx;
+
+    TriPiImageEditError init_err = TRIPI_IMGEDIT_OK;
+    sp->mp = tripi_multipart_init(content_type, &sp->ctx.limits, &cbs, &init_err, err_buf, err_cap);
+    if (!sp->mp) {
+        if (out_err) *out_err = init_err;
+        free(sp);
+        return NULL;
+    }
+    return sp;
+}
+
+TriPiImageEditError tripi_image_edit_stream_feed(TriPiImageEditStreamParser *sp,
+                                                 const uint8_t *data, size_t len,
+                                                 char *err_buf, size_t err_cap) {
+    if (!sp || !sp->mp || sp->finished) {
+        ie_set_err(err_buf, err_cap, "invalid streaming multipart parser state");
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    return tripi_multipart_feed(sp->mp, data, len, err_buf, err_cap);
+}
+
+TriPiImageEditError tripi_image_edit_stream_finish(TriPiImageEditStreamParser *sp,
+                                                   TriPiImageEditRequest *out_req,
+                                                   char *err_buf, size_t err_cap) {
+    if (!sp || !sp->mp || !out_req || sp->finished) {
+        ie_set_err(err_buf, err_cap, "invalid arguments to tripi_image_edit_stream_finish");
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    memset(out_req, 0, sizeof(*out_req));
+    sp->finished = true;
+
+    TriPiImageEditError rc = tripi_multipart_finish(sp->mp, err_buf, err_cap);
+    if (rc != TRIPI_IMGEDIT_OK) {
+        return rc;
+    }
+
+    if (!sp->req.image_bytes || sp->req.image_len == 0u) {
+        ie_set_err(err_buf, err_cap, "missing required 'image' multipart part");
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    if (sp->req.op == TRIPI_IMG_OP_EDIT) {
+        const char *pt = NULL;
+        size_t ptl = 0u;
+        if (sp->req.prompt) ie_trim_ascii(sp->req.prompt, sp->req.prompt_len, &pt, &ptl);
+        if (!sp->req.prompt || ptl == 0u) {
+            ie_set_err(err_buf, err_cap,
+                       "missing or empty required 'prompt' part for /v1/images/edits");
+            return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Transfer ownership of parsed buffers to caller */
+    *out_req = sp->req;
+    memset(&sp->req, 0, sizeof(sp->req));
+    return TRIPI_IMGEDIT_OK;
+}
+
+void tripi_image_edit_stream_destroy(TriPiImageEditStreamParser *sp) {
+    if (!sp) return;
+    tripi_multipart_destroy(sp->mp);
+    free(sp->ctx.buf);
+    tripi_image_edit_request_free(&sp->req);
+    free(sp);
+}
+
 /* ============================================================================
  * End-to-End Execution Pipeline & D4 Artifact Store Delivery
  * ============================================================================ */
@@ -4161,4 +4335,526 @@ TriPiImageEditError tripi_image_edit_deliver_response(const TriPiImageEditResult
     }
     tripi_jb_putc(out_json, '}');
     return TRIPI_IMGEDIT_OK;
+}
+
+/* ============================================================================
+ * Real Anima (Wan 2.1 VAE + Cosmos DiT) & Ideogram 4 (FLUX.2 VAE + DiT)
+ * Callback Adapters & Thread-Safe Backend Registry
+ * ============================================================================ */
+
+void tripi_image_edit_anima_ctx_init(TriPiImageEditAnimaCtx *ctx) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->ctx_len   = 512;
+    ctx->ctx_dim   = 1024;
+    ctx->cfg_scale = 4.5f;
+}
+
+void tripi_image_edit_anima_ctx_free_cache(TriPiImageEditAnimaCtx *ctx) {
+    if (!ctx) return;
+    free(ctx->cached_prompt);
+    free(ctx->cached_cond);
+    ctx->cached_prompt = NULL;
+    ctx->cached_cond   = NULL;
+    ctx->cached_elems  = 0u;
+}
+
+static int ie_anima_vae_encode_cb(const float *rgb_chw_f32, int32_t w, int32_t h,
+                                  float *out_latents, int32_t lat_w, int32_t lat_h,
+                                  void *vctx, char *err_buf, size_t err_cap) {
+    TriPiImageEditAnimaCtx *ctx = (TriPiImageEditAnimaCtx *)vctx;
+    if (!ctx || !ctx->vae || !ctx->vae_encode) {
+        ie_set_err(err_buf, err_cap, "Anima Wan 2.1 VAE encoder callback not bound");
+        return -1;
+    }
+    if (lat_w * 8 != w || lat_h * 8 != h) {
+        ie_set_err(err_buf, err_cap, "Anima VAE latent grid mismatch (%dx%d vs %dx%d)",
+                   lat_w, lat_h, w, h);
+        return -1;
+    }
+    /* Return raw posterior mean mu; tripi_image_edit_execute applies exact WAN_LATENTS_MEAN/STD */
+    return ctx->vae_encode(ctx->vae, rgb_chw_f32, h, w, false, ctx->vae_tiling,
+                           out_latents, err_buf, err_cap);
+}
+
+static int ie_anima_denoise_step_cb(const float *z_curr, int32_t channels,
+                                    int32_t lat_h, int32_t lat_w,
+                                    float sigma, int32_t step_idx, int32_t total_steps,
+                                    const char *prompt,
+                                    float *out_pred, void *vctx,
+                                    char *err_buf, size_t err_cap) {
+    (void)step_idx; (void)total_steps;
+    TriPiImageEditAnimaCtx *ctx = (TriPiImageEditAnimaCtx *)vctx;
+    if (!ctx || !ctx->dit || !ctx->dit_forward) {
+        ie_set_err(err_buf, err_cap, "Anima Cosmos DiT forward callback not bound");
+        return -1;
+    }
+    if (channels != 16 || lat_h <= 0 || lat_w <= 0) {
+        ie_set_err(err_buf, err_cap, "invalid Anima DiT latent shape [%d,%d,%d]",
+                   channels, lat_h, lat_w);
+        return -1;
+    }
+
+    int ctx_len = (ctx->ctx_len > 0) ? ctx->ctx_len : 512;
+    int ctx_dim = (ctx->ctx_dim > 0) ? ctx->ctx_dim : 1024;
+    size_t emb_elems = (size_t)ctx_len * (size_t)ctx_dim;
+
+    const float *cond_ptr = ctx->cond_embeds;
+    if (!cond_ptr && ctx->text_enc && ctx->text_encode) {
+        const char *pstr = prompt ? prompt : "";
+        bool cache_hit = (ctx->cached_cond != NULL && ctx->cached_elems == emb_elems &&
+                          ctx->cached_prompt != NULL && strcmp(ctx->cached_prompt, pstr) == 0);
+        if (!cache_hit) {
+            float *nb = (float *)calloc(emb_elems, sizeof(float));
+            size_t plen = strlen(pstr);
+            char *np = (char *)malloc(plen + 1u);
+            if (!nb || !np) {
+                free(nb);
+                free(np);
+                ie_set_err(err_buf, err_cap, "OOM allocating Anima prompt embedding buffer");
+                return -1;
+            }
+            memcpy(np, pstr, plen + 1u);
+            if (ctx->text_encode(ctx->text_enc, pstr, nb, NULL, err_buf, err_cap) != 0) {
+                free(nb);
+                free(np);
+                return -1;
+            }
+            free(ctx->cached_cond);
+            free(ctx->cached_prompt);
+            ctx->cached_cond   = nb;
+            ctx->cached_prompt = np;
+            ctx->cached_elems  = emb_elems;
+        }
+        cond_ptr = ctx->cached_cond;
+    }
+
+    bool do_cfg = (ctx->cfg_scale > 1.0f);
+    int B = do_cfg ? 2 : 1;
+    size_t lat_elems = (size_t)channels * (size_t)lat_h * (size_t)lat_w;
+
+    float *lat_b = (float *)malloc((size_t)B * lat_elems * sizeof(float));
+    float *vel_b = (float *)malloc((size_t)B * lat_elems * sizeof(float));
+    float *emb_b = (float *)calloc((size_t)B * emb_elems, sizeof(float));
+    if (!lat_b || !vel_b || !emb_b) {
+        free(lat_b); free(vel_b); free(emb_b);
+        ie_set_err(err_buf, err_cap, "OOM allocating Anima DiT CFG buffers");
+        return -1;
+    }
+
+    memcpy(lat_b, z_curr, lat_elems * sizeof(float));
+    if (do_cfg) memcpy(lat_b + lat_elems, z_curr, lat_elems * sizeof(float));
+    if (cond_ptr) memcpy(emb_b, cond_ptr, emb_elems * sizeof(float));
+    if (do_cfg && ctx->uncond_embeds) {
+        memcpy(emb_b + emb_elems, ctx->uncond_embeds, emb_elems * sizeof(float));
+    }
+
+    int rc = ctx->dit_forward(ctx->dit, lat_b, B, lat_h, lat_w, sigma, emb_b, ctx_len, vel_b);
+    if (rc == 0) {
+        if (do_cfg) {
+            const float *v_cond = vel_b;
+            const float *v_unc  = vel_b + lat_elems;
+            float cfg = ctx->cfg_scale;
+            for (size_t i = 0; i < lat_elems; i++) {
+                out_pred[i] = v_unc[i] + cfg * (v_cond[i] - v_unc[i]);
+            }
+        } else {
+            memcpy(out_pred, vel_b, lat_elems * sizeof(float));
+        }
+    } else {
+        ie_set_err(err_buf, err_cap, "Anima Cosmos DiT forward failed at sigma=%.4f", (double)sigma);
+    }
+
+    free(lat_b);
+    free(vel_b);
+    free(emb_b);
+    return rc;
+}
+
+static int ie_anima_vae_decode_cb(const float *latents, int32_t lat_w, int32_t lat_h,
+                                  float *out_rgb_chw_f32, int32_t w, int32_t h,
+                                  void *vctx, char *err_buf, size_t err_cap) {
+    TriPiImageEditAnimaCtx *ctx = (TriPiImageEditAnimaCtx *)vctx;
+    if (!ctx || !ctx->vae || !ctx->vae_decode) {
+        ie_set_err(err_buf, err_cap, "Anima Wan 2.1 VAE decoder callback not bound");
+        return -1;
+    }
+    if (lat_w * 8 != w || lat_h * 8 != h) {
+        ie_set_err(err_buf, err_cap, "Anima VAE decode geometry mismatch (%dx%d vs %dx%d)",
+                   lat_w, lat_h, w, h);
+        return -1;
+    }
+    /* tripi_image_edit_execute already denormalized latents -> pass unscale_latents=false */
+    return ctx->vae_decode(ctx->vae, latents, lat_h, lat_w, false, ctx->vae_tiling,
+                           out_rgb_chw_f32, NULL, err_buf, err_cap);
+}
+
+TriPiImageEditError tripi_image_edit_backend_init_anima(TriPiImageEditAnimaCtx *ctx,
+                                                        TriPiImageEditBackend *out_backend,
+                                                        char *err_buf, size_t err_cap) {
+    if (!ctx || !out_backend) {
+        ie_set_err(err_buf, err_cap, "invalid arguments to tripi_image_edit_backend_init_anima");
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    memset(out_backend, 0, sizeof(*out_backend));
+    out_backend->family            = TRIPI_IMG_FAMILY_ANIMA;
+    out_backend->mode              = TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND;
+    out_backend->encoder_ready     = (ctx->vae != NULL && ctx->vae_has_encoder != NULL &&
+                                      ctx->vae_has_encoder(ctx->vae));
+    out_backend->latent_channels   = 16;
+    out_backend->vae_spatial_scale = 8;
+    out_backend->use_latent_norm   = true;
+    tripi_image_latent_norm_wan21(&out_backend->latent_norm);
+    out_backend->vae_encode        = ie_anima_vae_encode_cb;
+    out_backend->denoise_step      = ie_anima_denoise_step_cb;
+    out_backend->vae_decode        = ie_anima_vae_decode_cb;
+    out_backend->ctx               = ctx;
+    return TRIPI_IMGEDIT_OK;
+}
+
+void tripi_image_edit_ideogram4_ctx_init(TriPiImageEditIdeogram4Ctx *ctx) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->ae_channels    = 32;
+    ctx->patch_size     = 2;
+    ctx->guidance_scale = 7.0f;
+}
+
+static int ie_i4_vae_encode_cb(const float *rgb_chw_f32, int32_t w, int32_t h,
+                               float *out_latents, int32_t lat_w, int32_t lat_h,
+                               void *vctx, char *err_buf, size_t err_cap) {
+    TriPiImageEditIdeogram4Ctx *ctx = (TriPiImageEditIdeogram4Ctx *)vctx;
+    if (!ctx || !ctx->vae || !ctx->vae_encode) {
+        ie_set_err(err_buf, err_cap, "Ideogram 4 FLUX.2 VAE encoder callback not bound");
+        return -1;
+    }
+    if (lat_w * 8 != w || lat_h * 8 != h) {
+        ie_set_err(err_buf, err_cap, "FLUX.2 VAE encode geometry mismatch (%dx%d vs %dx%d)",
+                   lat_w, lat_h, w, h);
+        return -1;
+    }
+    int ae_ch = (ctx->ae_channels > 0) ? ctx->ae_channels : 32;
+    size_t n = (size_t)ae_ch * (size_t)lat_h * (size_t)lat_w;
+    float *raw = (float *)malloc(n * sizeof(float));
+    if (!raw) {
+        ie_set_err(err_buf, err_cap, "OOM allocating FLUX.2 VAE raw latent buffer");
+        return -1;
+    }
+    int rc = ctx->vae_encode(ctx->vae, rgb_chw_f32, h, w, raw, err_buf, err_cap);
+    if (rc == 0) {
+        if (ctx->vae_norm_chw) {
+            rc = ctx->vae_norm_chw(ctx->vae, raw, lat_h, lat_w, out_latents);
+            if (rc != 0) ie_set_err(err_buf, err_cap, "FLUX.2 2x2-patched BN latent normalization failed");
+        } else {
+            memcpy(out_latents, raw, n * sizeof(float));
+        }
+    }
+    free(raw);
+    return rc;
+}
+
+static int ie_i4_denoise_step_cb(const float *z_curr, int32_t channels,
+                                 int32_t lat_h, int32_t lat_w,
+                                 float sigma, int32_t step_idx, int32_t total_steps,
+                                 const char *prompt,
+                                 float *out_pred, void *vctx,
+                                 char *err_buf, size_t err_cap) {
+    (void)step_idx; (void)total_steps; (void)prompt;
+    TriPiImageEditIdeogram4Ctx *ctx = (TriPiImageEditIdeogram4Ctx *)vctx;
+    if (!ctx || !ctx->cond_dit || !ctx->dit_forward || !ctx->patchify || !ctx->unpatchify || !ctx->build_meta) {
+        ie_set_err(err_buf, err_cap, "Ideogram 4 DiT forward callbacks not bound");
+        return -1;
+    }
+    int ps = (ctx->patch_size > 0) ? ctx->patch_size : 2;
+    if (channels <= 0 || (lat_h % ps) != 0 || (lat_w % ps) != 0) {
+        ie_set_err(err_buf, err_cap, "Ideogram 4 latent dims (%dx%d) not divisible by patch_size=%d",
+                   lat_h, lat_w, ps);
+        return -1;
+    }
+
+    int grid_h = lat_h / ps;
+    int grid_w = lat_w / ps;
+    int num_img = grid_h * grid_w;
+    int IC = channels * ps * ps;
+    int n_txt = (ctx->text_features && ctx->num_text_tokens > 0 && ctx->llm_features_dim > 0)
+                ? ctx->num_text_tokens : 0;
+    int total_seq = n_txt + num_img;
+
+    int32_t *pos_ids = (int32_t *)calloc((size_t)total_seq * 3u, sizeof(int32_t));
+    int32_t *seg_ids = (int32_t *)calloc((size_t)total_seq, sizeof(int32_t));
+    int32_t *indic   = (int32_t *)calloc((size_t)total_seq, sizeof(int32_t));
+    float   *z_tok   = (float *)malloc((size_t)num_img * (size_t)IC * sizeof(float));
+    float   *pos_x   = (float *)calloc((size_t)total_seq * (size_t)IC, sizeof(float));
+    float   *pos_out = (float *)malloc((size_t)total_seq * (size_t)IC * sizeof(float));
+    float   *neg_v   = (float *)malloc((size_t)num_img * (size_t)IC * sizeof(float));
+    float   *comb_v  = (float *)malloc((size_t)num_img * (size_t)IC * sizeof(float));
+    float   *full_llm = NULL;
+    if (n_txt > 0) {
+        full_llm = (float *)calloc((size_t)total_seq * (size_t)ctx->llm_features_dim, sizeof(float));
+    }
+
+    if (!pos_ids || !seg_ids || !indic || !z_tok || !pos_x || !pos_out || !neg_v || !comb_v ||
+        (n_txt > 0 && !full_llm)) {
+        free(pos_ids); free(seg_ids); free(indic); free(z_tok);
+        free(pos_x); free(pos_out); free(neg_v); free(comb_v); free(full_llm);
+        ie_set_err(err_buf, err_cap, "OOM allocating Ideogram 4 DiT step buffers");
+        return -1;
+    }
+
+    ctx->build_meta(n_txt, grid_h, grid_w, pos_ids, seg_ids, indic);
+    ctx->patchify(z_curr, channels, grid_h, grid_w, ps, z_tok);
+    memcpy(pos_x + (size_t)n_txt * (size_t)IC, z_tok, (size_t)num_img * (size_t)IC * sizeof(float));
+    if (full_llm) {
+        memcpy(full_llm, ctx->text_features,
+               (size_t)n_txt * (size_t)ctx->llm_features_dim * sizeof(float));
+    }
+
+    /* Map FlowMatch sigma in [1->0] to Ideogram 4 flow time t_i4 = 1 - sigma in [0->1].
+     * Because z(t_i4) = t_i4 * z_orig + (1 - t_i4) * eps = (1 - sigma) * z_orig + sigma * eps,
+     * v_fm = dz/dsigma = -dz/dt_i4 = -v_i4. */
+    float t_i4 = 1.0f - sigma;
+    if (t_i4 < 1e-4f) t_i4 = 1e-4f;
+    if (t_i4 > 1.0f - 1e-4f) t_i4 = 1.0f - 1e-4f;
+
+    int rc = ctx->dit_forward(ctx->cond_dit, full_llm, pos_x, total_seq, t_i4,
+                              pos_ids, seg_ids, indic, pos_out);
+    if (rc == 0) {
+        const float *pos_v = pos_out + (size_t)n_txt * (size_t)IC;
+        size_t n_elems = (size_t)num_img * (size_t)IC;
+        if (ctx->guidance_scale > 1.0f && n_txt > 0) {
+            const void *unc_dit = ctx->uncond_dit ? ctx->uncond_dit : ctx->cond_dit;
+            rc = ctx->dit_forward(unc_dit, NULL, z_tok, num_img, t_i4,
+                                  pos_ids + (size_t)n_txt * 3u,
+                                  seg_ids + n_txt,
+                                  indic + n_txt,
+                                  neg_v);
+            if (rc == 0) {
+                float gw = ctx->guidance_scale;
+                float wn = 1.0f - gw;
+                for (size_t i = 0; i < n_elems; i++) {
+                    comb_v[i] = -(gw * pos_v[i] + wn * neg_v[i]);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < n_elems; i++) comb_v[i] = -pos_v[i];
+        }
+    }
+
+    if (rc == 0) {
+        ctx->unpatchify(comb_v, channels, grid_h, grid_w, ps, false, out_pred);
+    } else {
+        ie_set_err(err_buf, err_cap, "Ideogram 4 DiT forward failed at t=%.4f", (double)t_i4);
+    }
+
+    free(pos_ids); free(seg_ids); free(indic); free(z_tok);
+    free(pos_x); free(pos_out); free(neg_v); free(comb_v); free(full_llm);
+    return rc;
+}
+
+static int ie_i4_vae_decode_cb(const float *latents, int32_t lat_w, int32_t lat_h,
+                               float *out_rgb_chw_f32, int32_t w, int32_t h,
+                               void *vctx, char *err_buf, size_t err_cap) {
+    TriPiImageEditIdeogram4Ctx *ctx = (TriPiImageEditIdeogram4Ctx *)vctx;
+    if (!ctx || !ctx->vae || !ctx->vae_decode) {
+        ie_set_err(err_buf, err_cap, "Ideogram 4 FLUX.2 VAE decoder callback not bound");
+        return -1;
+    }
+    if (lat_w * 8 != w || lat_h * 8 != h) {
+        ie_set_err(err_buf, err_cap, "FLUX.2 VAE decode geometry mismatch (%dx%d vs %dx%d)",
+                   lat_w, lat_h, w, h);
+        return -1;
+    }
+    int ae_ch = (ctx->ae_channels > 0) ? ctx->ae_channels : 32;
+    size_t n = (size_t)ae_ch * (size_t)lat_h * (size_t)lat_w;
+    float *denorm = (float *)malloc(n * sizeof(float));
+    if (!denorm) {
+        ie_set_err(err_buf, err_cap, "OOM allocating FLUX.2 VAE denorm latent buffer");
+        return -1;
+    }
+    int rc = 0;
+    if (ctx->vae_denorm_chw) {
+        rc = ctx->vae_denorm_chw(ctx->vae, latents, lat_h, lat_w, denorm);
+        if (rc != 0) ie_set_err(err_buf, err_cap, "FLUX.2 2x2-patched BN latent denormalization failed");
+    } else {
+        memcpy(denorm, latents, n * sizeof(float));
+    }
+    if (rc == 0) {
+        rc = ctx->vae_decode(ctx->vae, denorm, lat_h, lat_w, out_rgb_chw_f32, NULL, err_buf, err_cap);
+    }
+    free(denorm);
+    return rc;
+}
+
+TriPiImageEditError tripi_image_edit_backend_init_ideogram4(TriPiImageEditIdeogram4Ctx *ctx,
+                                                            TriPiImageEditBackend *out_backend,
+                                                            char *err_buf, size_t err_cap) {
+    if (!ctx || !out_backend) {
+        ie_set_err(err_buf, err_cap, "invalid arguments to tripi_image_edit_backend_init_ideogram4");
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    memset(out_backend, 0, sizeof(*out_backend));
+    out_backend->family            = TRIPI_IMG_FAMILY_IDEOGRAM4;
+    out_backend->mode              = TRIPI_IMG_EDIT_MODE_MASKED_LATENT_BLEND;
+    out_backend->encoder_ready     = (ctx->vae != NULL && ctx->vae_has_encoder != NULL &&
+                                      ctx->vae_has_encoder(ctx->vae));
+    out_backend->latent_channels   = (ctx->ae_channels > 0) ? ctx->ae_channels : 32;
+    out_backend->vae_spatial_scale = 8;
+    /* 2x2-patched 128-ch BN is handled inside ie_i4_vae_encode_cb / ie_i4_vae_decode_cb */
+    out_backend->use_latent_norm   = false;
+    out_backend->vae_encode        = ie_i4_vae_encode_cb;
+    out_backend->denoise_step      = ie_i4_denoise_step_cb;
+    out_backend->vae_decode        = ie_i4_vae_decode_cb;
+    out_backend->ctx               = ctx;
+    return TRIPI_IMGEDIT_OK;
+}
+
+typedef struct {
+    bool                  used;
+    bool                  is_default;
+    char                  model_id[TRIPI_ART_MODEL_ID_MAX + 1u];
+    TriPiImageEditBackend backend;
+} IeRegEntry;
+
+struct TriPiImageEditRegistry {
+    pthread_mutex_t mu;
+    IeRegEntry      entries[TRIPI_IMGEDIT_REGISTRY_MAX];
+};
+
+TriPiImageEditRegistry *tripi_image_edit_registry_create(void) {
+    TriPiImageEditRegistry *reg = (TriPiImageEditRegistry *)calloc(1u, sizeof(*reg));
+    if (!reg) return NULL;
+    if (pthread_mutex_init(&reg->mu, NULL) != 0) {
+        free(reg);
+        return NULL;
+    }
+    return reg;
+}
+
+void tripi_image_edit_registry_destroy(TriPiImageEditRegistry *reg) {
+    if (!reg) return;
+    pthread_mutex_destroy(&reg->mu);
+    free(reg);
+}
+
+TriPiImageEditError tripi_image_edit_registry_register(TriPiImageEditRegistry *reg,
+                                                       const char *model_id,
+                                                       const TriPiImageEditBackend *backend,
+                                                       bool is_default) {
+    if (!reg || !model_id || !model_id[0] || strlen(model_id) > TRIPI_ART_MODEL_ID_MAX || !backend) {
+        return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    }
+    pthread_mutex_lock(&reg->mu);
+
+    if (is_default) {
+        for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+            reg->entries[i].is_default = false;
+        }
+    }
+
+    size_t slot = TRIPI_IMGEDIT_REGISTRY_MAX;
+    for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+        if (reg->entries[i].used && ie_ascii_ieq(reg->entries[i].model_id, model_id)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == TRIPI_IMGEDIT_REGISTRY_MAX) {
+        for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+            if (!reg->entries[i].used) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == TRIPI_IMGEDIT_REGISTRY_MAX) {
+        pthread_mutex_unlock(&reg->mu);
+        return TRIPI_IMGEDIT_ERR_OOM;
+    }
+
+    reg->entries[slot].used       = true;
+    reg->entries[slot].is_default = is_default;
+    (void)snprintf(reg->entries[slot].model_id, sizeof(reg->entries[slot].model_id), "%s", model_id);
+    reg->entries[slot].backend    = *backend;
+
+    pthread_mutex_unlock(&reg->mu);
+    return TRIPI_IMGEDIT_OK;
+}
+
+TriPiImageEditError tripi_image_edit_registry_unregister(TriPiImageEditRegistry *reg,
+                                                         const char *model_id) {
+    if (!reg || !model_id || !model_id[0]) return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+    pthread_mutex_lock(&reg->mu);
+    for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+        if (reg->entries[i].used && ie_ascii_ieq(reg->entries[i].model_id, model_id)) {
+            memset(&reg->entries[i], 0, sizeof(reg->entries[i]));
+            pthread_mutex_unlock(&reg->mu);
+            return TRIPI_IMGEDIT_OK;
+        }
+    }
+    pthread_mutex_unlock(&reg->mu);
+    return TRIPI_IMGEDIT_ERR_INVALID_ARG;
+}
+
+bool tripi_image_edit_registry_resolve(const TriPiImageEditRegistry *reg_in,
+                                       const char *model_id_opt,
+                                       TriPiImageEditBackend *out_backend) {
+    if (!reg_in || !out_backend) return false;
+    TriPiImageEditRegistry *reg = (TriPiImageEditRegistry *)(uintptr_t)reg_in;
+    pthread_mutex_lock(&reg->mu);
+
+    bool found = false;
+    if (model_id_opt && model_id_opt[0]) {
+        /* 1. Exact (case-insensitive) model_id match */
+        for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+            if (reg->entries[i].used && ie_ascii_ieq(reg->entries[i].model_id, model_id_opt)) {
+                *out_backend = reg->entries[i].backend;
+                found = true;
+                break;
+            }
+        }
+        /* 2. Family-name match (e.g. "anima-gem-2.9b" -> registered TRIPI_IMG_FAMILY_ANIMA) */
+        if (!found) {
+            TriPiImageFamily fam = tripi_image_edit_family_from_name(model_id_opt);
+            if (fam != TRIPI_IMG_FAMILY_UNKNOWN) {
+                for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+                    if (reg->entries[i].used && reg->entries[i].backend.family == fam) {
+                        *out_backend = reg->entries[i].backend;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        /* Empty model_id: prefer explicit default, else first registered backend */
+        size_t first = TRIPI_IMGEDIT_REGISTRY_MAX;
+        for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+            if (!reg->entries[i].used) continue;
+            if (first == TRIPI_IMGEDIT_REGISTRY_MAX) first = i;
+            if (reg->entries[i].is_default) {
+                *out_backend = reg->entries[i].backend;
+                found = true;
+                break;
+            }
+        }
+        if (!found && first < TRIPI_IMGEDIT_REGISTRY_MAX) {
+            *out_backend = reg->entries[first].backend;
+            found = true;
+        }
+    }
+
+    pthread_mutex_unlock(&reg->mu);
+    return found;
+}
+
+size_t tripi_image_edit_registry_count(const TriPiImageEditRegistry *reg_in) {
+    if (!reg_in) return 0u;
+    TriPiImageEditRegistry *reg = (TriPiImageEditRegistry *)(uintptr_t)reg_in;
+    pthread_mutex_lock(&reg->mu);
+    size_t n = 0u;
+    for (size_t i = 0; i < TRIPI_IMGEDIT_REGISTRY_MAX; i++) {
+        if (reg->entries[i].used) n++;
+    }
+    pthread_mutex_unlock(&reg->mu);
+    return n;
 }

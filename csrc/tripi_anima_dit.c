@@ -1978,6 +1978,43 @@ void tripi_anima_randn(uint64_t seed, float *out, size_t n) {
     }
 }
 
+int tripi_anima_dit_strength_start_step(int steps, float strength) {
+    if (steps <= 1) return 0;
+    if (strength <= 0.0f || strength >= 1.0f) return 0;
+    int active = (int)floor((double)steps * (double)strength);
+    if (active < 1) active = 1;
+    if (active > steps) active = steps;
+    return steps - active;
+}
+
+void tripi_anima_dit_blend_masked_latent(
+    const float *z_orig,
+    const float *eps,
+    float        sigma_next,
+    const float *latent_mask,
+    int          lat_h,
+    int          lat_w,
+    float       *latents_io
+) {
+    if (!z_orig || !eps || !latent_mask || !latents_io || lat_h <= 0 || lat_w <= 0) return;
+    const size_t lhw = (size_t)lat_h * (size_t)lat_w;
+    const float one_minus_s = 1.0f - sigma_next;
+    for (int c = 0; c < 16; c++) {
+        const float *zo_c  = z_orig     + (size_t)c * lhw;
+        const float *eps_c = eps        + (size_t)c * lhw;
+        float       *io_c  = latents_io + (size_t)c * lhw;
+        for (size_t p = 0; p < lhw; p++) {
+            float m = latent_mask[p];
+            if (m <= 0.0f) {
+                io_c[p] = (sigma_next <= 0.0f) ? zo_c[p] : (one_minus_s * zo_c[p] + sigma_next * eps_c[p]);
+            } else if (m < 1.0f) {
+                float z_orig_t = (sigma_next <= 0.0f) ? zo_c[p] : (one_minus_s * zo_c[p] + sigma_next * eps_c[p]);
+                io_c[p] = (1.0f - m) * z_orig_t + m * io_c[p];
+            }
+        }
+    }
+}
+
 int tripi_anima_dit_denoise_ex(
     TriPiAnimaDit             *dit,
     const TriPiAnimaDitParams *params,
@@ -1988,6 +2025,7 @@ int tripi_anima_dit_denoise_ex(
     TriPiAnimaDitStats        *stats_out
 ) {
     if (!dit || !params || !cond_embeds || !latents_io || ctx_len <= 0) return -1;
+    if (params->latent_mask && !params->init_latents) return -1;
     int W = params->width  > 0 ? params->width  : 512;
     int H = params->height > 0 ? params->height : 512;
     if ((W % 16) != 0 || (H % 16) != 0) return -1;
@@ -1996,6 +2034,13 @@ int tripi_anima_dit_denoise_ex(
     float shift = params->shift > 0.0f ? params->shift : 3.0f;
     int do_cfg = (cfg > 1.0f) ? 1 : 0;
     int B = do_cfg ? 2 : 1;
+
+    bool is_img2img = (params->init_latents != NULL);
+    float strength = 1.0f;
+    if (is_img2img) {
+        strength = (params->strength > 0.0f) ? params->strength : 1.0f;
+        if (!isfinite(strength) || strength > 1.0f) return -1;
+    }
 
     const int lat_h = H / 8;
     const int lat_w = W / 8;
@@ -2010,15 +2055,12 @@ int tripi_anima_dit_denoise_ex(
     st.npu_wbuf_bytes = dit->npu ? dit->npu_info.wbuf_bytes : 0;
     st.using_gpu_attn = (dit->gpu_attn.ready && dit->gpu_attn.enabled) ? 1 : 0;
 
-    if (params->init_noise) {
-        tripi_anima_randn(params->seed, latents_io, lat_elems);
-    }
-
     float *sigmas = (float *)malloc((size_t)(steps + 1) * sizeof(float));
     float *rc = (float *)anima_alloc64((size_t)M * ANIMA_HD * sizeof(float));
     float *rs = (float *)anima_alloc64((size_t)M * ANIMA_HD * sizeof(float));
     float *lat_batched = (float *)anima_alloc64((size_t)B * lat_elems * sizeof(float));
     float *vel_batched = (float *)anima_alloc64((size_t)B * lat_elems * sizeof(float));
+    float *eps_img2img = is_img2img ? (float *)anima_alloc64(lat_elems * sizeof(float)) : NULL;
     float *x0_prev = (params->sampler == TRIPI_ANIMA_SAMPLER_DPMPP2M)
                      ? (float *)anima_alloc64(lat_elems * sizeof(float)) : NULL;
     float *tc_prev_mod = (params->teacache_thresh > 0.0f)
@@ -2027,21 +2069,41 @@ int tripi_anima_dit_denoise_ex(
                          ? (float *)anima_alloc64((size_t)B * (size_t)M * ANIMA_H * sizeof(float)) : NULL;
 
     if (!sigmas || !rc || !rs || !lat_batched || !vel_batched ||
+        (is_img2img && !eps_img2img) ||
         (params->sampler == TRIPI_ANIMA_SAMPLER_DPMPP2M && !x0_prev) ||
         (params->teacache_thresh > 0.0f && (!tc_prev_mod || !tc_prev_res))) {
         free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
-        free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
+        free(eps_img2img); free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
         return -1;
     }
 
     tripi_anima_flow_sigmas(steps, shift, sigmas);
     tripi_anima_cosmos_rope(1, lat_h / 2, lat_w / 2, rc, rs);
 
+    int start_idx = 0;
+    if (is_img2img) {
+        start_idx = tripi_anima_dit_strength_start_step(steps, strength);
+        if (params->init_noise) {
+            tripi_anima_randn(params->seed, eps_img2img, lat_elems);
+        } else {
+            memcpy(eps_img2img, latents_io, lat_elems * sizeof(float));
+        }
+        float sigma_start = sigmas[start_idx];
+        float one_minus_s = 1.0f - sigma_start;
+        for (size_t k = 0; k < lat_elems; k++) {
+            latents_io[k] = (sigma_start >= 1.0f)
+                            ? eps_img2img[k]
+                            : (one_minus_s * params->init_latents[k] + sigma_start * eps_img2img[k]);
+        }
+    } else if (params->init_noise) {
+        tripi_anima_randn(params->seed, latents_io, lat_elems);
+    }
+
     double tkv0 = anima_now_ms();
     AnimaCrossKvCache kv;
     if (anima_cross_kv_build(dit, cond_embeds, do_cfg ? uncond_embeds : NULL, B, ctx_len, &kv) != 0) {
         free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
-        free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
+        free(eps_img2img); free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
         return -1;
     }
     st.kv_cache_ms = anima_now_ms() - tkv0;
@@ -2049,9 +2111,10 @@ int tripi_anima_dit_denoise_ex(
     float tc_accum = 0.0f;
     int tc_has_prev = 0;
     float sigma_prev = 0.0f;
+    const int active_steps = steps - start_idx;
     double td0 = anima_now_ms();
 
-    for (int i = 0; i < steps; i++) {
+    for (int i = start_idx; i < steps; i++) {
         double ts0 = anima_now_ms();
         float sigma = sigmas[i];
         float sigma_next = sigmas[i + 1];
@@ -2059,13 +2122,13 @@ int tripi_anima_dit_denoise_ex(
         memcpy(lat_batched, latents_io, lat_elems * sizeof(float));
         if (do_cfg) memcpy(lat_batched + lat_elems, latents_io, lat_elems * sizeof(float));
 
-        int allow_tc = (i > 0 && i < steps - 1) ? 1 : 0;
+        int allow_tc = (i > start_idx && i < steps - 1) ? 1 : 0;
         if (anima_dit_step_internal(dit, lat_batched, B, lat_h, lat_w, sigma, &kv, rc, rs,
                                     vel_batched, params->teacache_thresh, allow_tc,
                                     tc_prev_mod, tc_prev_res, &tc_accum, &tc_has_prev, &st) != 0) {
             anima_cross_kv_free(&kv);
             free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
-            free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
+            free(eps_img2img); free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
             return -1;
         }
 
@@ -2073,7 +2136,7 @@ int tripi_anima_dit_denoise_ex(
         const float *v_cond = vel_batched;
         const float *v_unc  = do_cfg ? (vel_batched + lat_elems) : vel_batched;
 
-        if (params->sampler == TRIPI_ANIMA_SAMPLER_DPMPP2M && i > 0 && sigma_next > 1e-6f && sigma < 1.0f - 1e-6f) {
+        if (params->sampler == TRIPI_ANIMA_SAMPLER_DPMPP2M && i > start_idx && sigma_next > 1e-6f && sigma < 1.0f - 1e-6f) {
             double lam_prev = log((1.0 - (double)sigma_prev) / (double)sigma_prev);
             double lam_curr = log((1.0 - (double)sigma) / (double)sigma);
             double lam_next = log((1.0 - (double)sigma_next) / (double)sigma_next);
@@ -2100,12 +2163,20 @@ int tripi_anima_dit_denoise_ex(
                 latents_io[k] += dt * v;
             }
         }
+
+        /* Per-step masked latent blending: preserve unmasked regions cleanly */
+        if (is_img2img && params->latent_mask) {
+            tripi_anima_dit_blend_masked_latent(params->init_latents, eps_img2img,
+                                                sigma_next, params->latent_mask,
+                                                lat_h, lat_w, latents_io);
+        }
+
         sigma_prev = sigma;
         st.steps_run++;
 
         double step_ms = anima_now_ms() - ts0;
         if (params->progress_cb) {
-            params->progress_cb(i + 1, steps, step_ms, params->progress_user);
+            params->progress_cb(i - start_idx + 1, active_steps, step_ms, params->progress_user);
         }
     }
 
@@ -2116,7 +2187,7 @@ int tripi_anima_dit_denoise_ex(
 
     anima_cross_kv_free(&kv);
     free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
-    free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
+    free(eps_img2img); free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
     return 0;
 }
 

@@ -128,6 +128,11 @@ typedef struct {
     uint64_t      seed;               /* Deterministic PRNG seed (default 42) */
     float         teacache_thresh;    /* 0.0 = disabled, >0 enables TeaCache relative-L1 skip gating */
     int           n_threads;          /* 0 = auto */
+    /* Optional img2img & masked latent conditioning (NULL/0 = txt2img default): */
+    const float  *init_rgb_chw;       /* Optional [3, height, width] [-1,1] RGB image to encode via FLUX.2 VAE */
+    const float  *init_latents;       /* Optional pre-encoded normalized [ae_ch, lat_h, lat_w] latents */
+    const float  *latent_mask;        /* Optional [lat_h, lat_w] mask in [0=preserve, 1=replace] */
+    float         strength;           /* Denoising strength in (0, 1] when conditioning set (<=0 -> 1.0) */
 } TriPiIdeogram4GenConfig;
 
 typedef struct {
@@ -380,7 +385,7 @@ TriPiIdeogram4Vae *tripi_i4_vae_create_synthetic(
     size_t err_cap
 );
 
-/* Load FLUX.2 32-ch KL VAE decoder from diffusers or native Safetensors file. */
+/* Load FLUX.2 32-ch KL VAE (decoder + encoder when present) from diffusers or native Safetensors file. */
 TriPiIdeogram4Vae *tripi_i4_vae_load(
     const char *path,
     const TriPiIdeogram4Config *cfg,
@@ -388,7 +393,75 @@ TriPiIdeogram4Vae *tripi_i4_vae_load(
     char *err,
     size_t err_cap
 );
+
+/* Load FLUX.2 32-ch KL VAE with explicit encoder requirement.
+ * If require_encoder is true, fails closed with a clear diagnostic when the
+ * checkpoint omits encoder.* / quant_conv.* weights. */
+TriPiIdeogram4Vae *tripi_i4_vae_load_ex(
+    const char *path,
+    const TriPiIdeogram4Config *cfg,
+    int n_threads,
+    bool require_encoder,
+    char *err,
+    size_t err_cap
+);
+
 void tripi_i4_vae_free(TriPiIdeogram4Vae *vae);
+
+/* Query whether encoder.* + quant_conv.* weights / bn stats are loaded. */
+bool tripi_i4_vae_has_encoder(const TriPiIdeogram4Vae *vae);
+bool tripi_i4_vae_has_bn(const TriPiIdeogram4Vae *vae);
+
+/* Encode [3, height, width] CHW float32 RGB in [-1, 1] into raw posterior mean mu
+ * [ae_ch, height/8, width/8] CHW float32 (first ae_ch channels of 2*ae_ch quant_conv output).
+ * Fails closed with a clear diagnostic if encoder weights are absent or dims invalid. */
+int tripi_i4_vae_encode(
+    const TriPiIdeogram4Vae *vae,
+    const float *rgb_chw_f32,
+    int height,
+    int width,
+    float *out_latents_chw,
+    char *err,
+    size_t err_cap
+);
+
+/* Patchify [ae_ch, lat_h, lat_w] -> [grid_h*grid_w, in_channels] AND normalize via
+ * AutoencoderKLFlux2 bn.running_mean / sqrt(bn.running_var + 1e-4) (or fallback 128-ch norm). */
+int tripi_i4_vae_normalize_latents(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_chw,
+    int lat_h,
+    int lat_w,
+    float *out_tokens
+);
+
+/* Exact inverse of tripi_i4_vae_normalize_latents: denormalize & unpatchify
+ * [grid_h*grid_w, in_channels] -> [ae_ch, lat_h, lat_w]. */
+int tripi_i4_vae_denormalize_latents(
+    const TriPiIdeogram4Vae *vae,
+    const float *tokens,
+    int grid_h,
+    int grid_w,
+    float *out_latents_chw
+);
+
+/* Normalize / denormalize [ae_ch, lat_h, lat_w] directly in CHW layout using the exact
+ * 2x2-patched 128-ch bn.running_mean / sqrt(bn.running_var + 1e-4) (or fallback shift/scale). */
+int tripi_i4_vae_norm_latents_chw(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_in_chw,
+    int lat_h,
+    int lat_w,
+    float *latents_out_chw
+);
+
+int tripi_i4_vae_denorm_latents_chw(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_in_chw,
+    int lat_h,
+    int lat_w,
+    float *latents_out_chw
+);
 
 /* Decode [ae_ch, lat_h, lat_w] float32 latents into RGB [8*lat_h, 8*lat_w].
  *   out_rgb_f32: optional [3, 8*lat_h, 8*lat_w] CHW float32 clamped to [-1, 1].
