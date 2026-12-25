@@ -41,6 +41,7 @@
 #include "tripi_pmu.h"
 #include "tripi_recall_plan.h"
 #include "tripi_scheduler.h"
+#include "tripi_spec_study.h"
 #include "tripi_tokenizer.h"
 #include "tripi_v4.h"
 #include "tripi_version.h"
@@ -3017,6 +3018,187 @@ static void bench_recall(TriPiJsonBuf *jb) {
     (void)rm_rc;
 }
 
+static int run_spec_study_cli(const char *input_path, const char *out_path_opt,
+                              int n_prompt, int max_tokens) {
+    TriPiSpecStudy study;
+    int32_t p_toks = (n_prompt > 0) ? (int32_t)n_prompt : 512;
+    int32_t o_toks = (max_tokens > 0) ? (int32_t)max_tokens : 128;
+
+    if (!input_path || !input_path[0]) {
+        /* Report supported speculation study methods & schema cleanly without fabricating HW results */
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 1024);
+        tripi_jb_puts(&jb, "{\"mode\":\"spec_study_info\",\"usage\":\"tripi-bench --spec-study --spec-study-input <trials.json>\",\"methods\":[");
+        for (int m = 0; m < (int)TRIPI_SPEC_METHOD_COUNT; m++) {
+            if (m > 0) tripi_jb_putc(&jb, ',');
+            tripi_jb_cstr(&jb, tripi_spec_method_name((TriPiSpecMethod)m));
+        }
+        TriPiSpecTreePruneCfg pcfg;
+        tripi_spec_tree_prune_cfg_default(&pcfg);
+        tripi_jb_printf(&jb,
+            "],\"default_tree_prune\":{\"min_token_conf\":%.3f,\"min_cum_conf\":%.3f,\"depth_decay\":%.3f}}\n",
+            (double)pcfg.min_token_conf, (double)pcfg.min_cum_conf, (double)pcfg.depth_decay);
+        fwrite(jb.buf, 1u, jb.len, stdout);
+        tripi_jb_free(&jb);
+        return 0;
+    }
+
+    TriPiJson *root = tripi_json_parse_file(input_path);
+    if (!root || root->type != TRIPI_JSON_OBJECT) {
+        fprintf(stderr, "[bench] ERR --spec-study: failed to parse JSON object from '%s'\n", input_path);
+        tripi_json_free(root);
+        return 1;
+    }
+
+    p_toks = (int32_t)tripi_json_get_i64(root, "prompt_tokens", p_toks);
+    o_toks = (int32_t)tripi_json_get_i64(root, "output_tokens", o_toks);
+    tripi_spec_study_init(&study, p_toks, o_toks);
+
+    const TriPiJson *jmethods = tripi_json_get(root, "methods");
+    if (!jmethods || jmethods->type != TRIPI_JSON_ARRAY || tripi_json_len(jmethods) == 0u) {
+        fprintf(stderr, "[bench] ERR --spec-study: JSON input must include non-empty 'methods' array\n");
+        tripi_json_free(root);
+        return 2;
+    }
+
+    size_t nm = tripi_json_len(jmethods);
+    for (size_t i = 0u; i < nm; i++) {
+        const TriPiJson *jm = tripi_json_at(jmethods, i);
+        if (!jm || jm->type != TRIPI_JSON_OBJECT) continue;
+        const char *mname = tripi_json_get_str(jm, "method", NULL);
+        TriPiSpecMethod method = TRIPI_SPEC_METHOD_PLAIN;
+        if (!mname || !tripi_spec_method_from_str(mname, &method)) {
+            fprintf(stderr, "[bench] ERR --spec-study: unknown method '%s' at index %zu\n",
+                    mname ? mname : "", i);
+            tripi_json_free(root);
+            return 2;
+        }
+
+        TriPiSpecPrefillCost pcost;
+        memset(&pcost, 0, sizeof(pcost));
+        pcost.prefill_base_ms        = tripi_json_get_num(jm, "prefill_base_ms", 0.0);
+        pcost.priming_overhead_ms    = tripi_json_get_num(jm, "priming_overhead_ms", 0.0);
+        pcost.aux_capture_ms         = tripi_json_get_num(jm, "aux_capture_ms", 0.0);
+        pcost.drafter_priming_ms     = tripi_json_get_num(jm, "drafter_priming_ms", 0.0);
+        pcost.uncached_prompt_tokens = (int32_t)tripi_json_get_i64(jm, "uncached_prompt_tokens", p_toks);
+        pcost.actual_aux_rows        = (int32_t)tripi_json_get_i64(jm, "actual_aux_rows", 0);
+        pcost.drafter_state_reused   = tripi_json_get_bool(jm, "drafter_state_reused", false);
+        (void)tripi_spec_study_set_prefill_cost(&study, method, &pcost);
+
+        int64_t peak_mem = tripi_json_get_i64(jm, "peak_memory_bytes", 0);
+        if (peak_mem > 0) {
+            (void)tripi_spec_study_set_peak_memory(&study, method, (uint64_t)peak_mem);
+        }
+
+        const TriPiJson *jpasses = tripi_json_get(jm, "passes");
+        if (jpasses && jpasses->type == TRIPI_JSON_ARRAY) {
+            size_t np = tripi_json_len(jpasses);
+            for (size_t k = 0u; k < np; k++) {
+                const TriPiJson *jp = tripi_json_at(jpasses, k);
+                if (!jp || jp->type != TRIPI_JSON_OBJECT) continue;
+                TriPiSpecPassObs obs;
+                memset(&obs, 0, sizeof(obs));
+                obs.drafted_tokens   = (int32_t)tripi_json_get_i64(jp, "drafted_tokens", 0);
+                obs.accepted_tokens  = (int32_t)tripi_json_get_i64(jp, "accepted_tokens", 0);
+                obs.committed_tokens = (int32_t)tripi_json_get_i64(jp, "committed_tokens", 1);
+                obs.draft_ms         = tripi_json_get_num(jp, "draft_ms", 0.0);
+                obs.verify_ms        = tripi_json_get_num(jp, "verify_ms", 0.0);
+                obs.rollback_ms      = tripi_json_get_num(jp, "rollback_ms", 0.0);
+                obs.total_pass_ms    = tripi_json_get_num(jp, "total_pass_ms", 0.0);
+                if (tripi_spec_study_record_pass(&study, method, &obs) != 0) {
+                    fprintf(stderr, "[bench] ERR --spec-study: invalid pass obs for method '%s' idx=%zu\n",
+                            mname, k);
+                    tripi_json_free(root);
+                    return 2;
+                }
+            }
+        }
+
+        const TriPiJson *jhints = tripi_json_get(jm, "literal_hints");
+        if (jhints && jhints->type == TRIPI_JSON_ARRAY) {
+            size_t nh = tripi_json_len(jhints);
+            for (size_t k = 0u; k < nh; k++) {
+                const TriPiJson *jh = tripi_json_at(jhints, k);
+                if (jh && jh->type == TRIPI_JSON_BOOL) {
+                    (void)tripi_spec_study_record_literal_hint(&study, method, jh->v.b);
+                }
+            }
+        }
+    }
+
+    TriPiSpecComparison cmp;
+    if (tripi_spec_study_compare(&study, &cmp) != 0) {
+        fprintf(stderr, "[bench] ERR --spec-study: failed to compare recorded study observations\n");
+        tripi_json_free(root);
+        return 1;
+    }
+
+    /* Optional confidence-based speculative tree pruning evaluation */
+    bool has_tree = false;
+    TriPiSpecTreePruneStats tstats;
+    memset(&tstats, 0, sizeof(tstats));
+    int32_t rec_geom = 0;
+    const TriPiJson *jtree = tripi_json_get(root, "tree_nodes");
+    if (jtree && jtree->type == TRIPI_JSON_ARRAY && tripi_json_len(jtree) > 0u) {
+        size_t nn = tripi_json_len(jtree);
+        if (nn <= 256u) {
+            TriPiSpecTreeNode nodes[256];
+            memset(nodes, 0, nn * sizeof(nodes[0]));
+            for (size_t i = 0u; i < nn; i++) {
+                const TriPiJson *jn = tripi_json_at(jtree, i);
+                nodes[i].token_id   = (int32_t)tripi_json_get_i64(jn, "token_id", (int64_t)i);
+                nodes[i].parent_idx = (int32_t)tripi_json_get_i64(jn, "parent_idx", (int64_t)i - 1);
+                nodes[i].token_conf = (float)tripi_json_get_num(jn, "token_conf", 0.5);
+            }
+            TriPiSpecTreePruneCfg pcfg;
+            tripi_spec_tree_prune_cfg_default(&pcfg);
+            pcfg.min_token_conf   = (float)tripi_json_get_num(root, "min_token_conf", pcfg.min_token_conf);
+            pcfg.min_cum_conf     = (float)tripi_json_get_num(root, "min_cum_conf", pcfg.min_cum_conf);
+            pcfg.max_verify_nodes = (int32_t)tripi_json_get_i64(root, "max_verify_nodes", 0);
+            if (tripi_spec_prune_tree_by_conf(nodes, (int32_t)nn, &pcfg, &tstats) == 0) {
+                static const int32_t kGeoms[] = { 1, 2, 4, 8, 16, 32, 64 };
+                rec_geom = tripi_spec_recommend_verify_geom(
+                    tstats.kept_nodes, kGeoms, (int32_t)(sizeof(kGeoms) / sizeof(kGeoms[0])));
+                has_tree = true;
+            }
+        }
+    }
+    tripi_json_free(root);
+
+    char cmp_buf[16384];
+    size_t clen = tripi_spec_study_format_json(&cmp, cmp_buf, sizeof(cmp_buf));
+    if (clen == 0u || clen >= sizeof(cmp_buf)) {
+        fprintf(stderr, "[bench] ERR --spec-study: JSON output truncated\n");
+        return 1;
+    }
+
+    TriPiJsonBuf out_jb;
+    tripi_jb_init(&out_jb, clen + 512u);
+    if (has_tree) {
+        tripi_jb_puts(&out_jb, "{\"comparison\":");
+        tripi_jb_raw(&out_jb, cmp_buf, clen);
+        tripi_jb_printf(&out_jb,
+            ",\"tree_prune\":{\"input_nodes\":%d,\"kept_nodes\":%d,\"pruned_nodes\":%d"
+            ",\"rejection_reduction_frac\":%.4f,\"recommended_verify_geom\":%d}}\n",
+            tstats.input_nodes, tstats.kept_nodes, tstats.pruned_nodes,
+            tstats.rejection_reduction_frac, rec_geom);
+    } else {
+        tripi_jb_raw(&out_jb, cmp_buf, clen);
+        tripi_jb_putc(&out_jb, '\n');
+    }
+
+    if (out_path_opt && out_path_opt[0]) {
+        FILE *f = fopen(out_path_opt, "wb");
+        if (f) {
+            fwrite(out_jb.buf, 1u, out_jb.len, f);
+            fclose(f);
+        }
+    }
+    fwrite(out_jb.buf, 1u, out_jb.len, stdout);
+    tripi_jb_free(&out_jb);
+    return 0;
+}
+
 static void print_bench_usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s [options]\n"
@@ -3041,6 +3223,8 @@ static void print_bench_usage(const char *prog) {
         "  --env-b K=V,...            Environment overrides for B in --paired-ab\n"
         "  --blocks N                 ABBA/BAAB blocks for --paired-ab (default: 2)\n"
         "  --aa-blocks N              A/A noise calibration blocks for --paired-ab (default: 3)\n"
+        "  --spec-study [FILE]        Run X6 7-method speculation economics comparator & tree-prune study\n"
+        "  --spec-study-input FILE    JSON trials input file for --spec-study\n"
         "  --include-streaming        Include NVMe streaming targets when --filter is omitted\n"
         "  --geomean                  Run 3-prompt chat GeoMean suite (prose/code/math)\n"
         "  --in-process               Disable child subprocess isolation\n"
@@ -3061,11 +3245,14 @@ int main(int argc, char **argv) {
     char default_out[256];
     snprintf(default_out, sizeof(default_out), "bench/scoreboard.json");
     const char *out_path = default_out;
+    bool        out_explicit = false;
     const char *filter   = NULL;
     const char *child_id = NULL;
     const char *paired_ab = NULL;
     const char *env_a    = NULL;
     const char *env_b    = NULL;
+    bool        spec_study = false;
+    const char *spec_study_input = NULL;
     int runs             = 3;
     int n_prompt         = 512;
     int ab_blocks        = 2;
@@ -3079,12 +3266,25 @@ int main(int argc, char **argv) {
     bench_run_opts_apply_env(&run_opts, &n_prompt);
 
     for (int i = 1; i < argc; i++) {
-        if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) out_path = argv[++i];
+        if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) {
+            out_path = argv[++i];
+            out_explicit = true;
+        }
         else if (strcmp(argv[i], "--filter") == 0 && i + 1 < argc) filter = argv[++i];
         else if (strcmp(argv[i], "--child") == 0 && i + 1 < argc) child_id = argv[++i];
         else if (strcmp(argv[i], "--paired-ab") == 0 && i + 1 < argc) paired_ab = argv[++i];
         else if (strcmp(argv[i], "--env-a") == 0 && i + 1 < argc) env_a = argv[++i];
         else if (strcmp(argv[i], "--env-b") == 0 && i + 1 < argc) env_b = argv[++i];
+        else if (strcmp(argv[i], "--spec-study") == 0) {
+            spec_study = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                spec_study_input = argv[++i];
+            }
+        }
+        else if (strcmp(argv[i], "--spec-study-input") == 0 && i + 1 < argc) {
+            spec_study = true;
+            spec_study_input = argv[++i];
+        }
         else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) ab_blocks = atoi(argv[++i]);
         else if (strcmp(argv[i], "--aa-blocks") == 0 && i + 1 < argc) aa_blocks = atoi(argv[++i]);
         else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) runs = atoi(argv[++i]);
@@ -3124,6 +3324,11 @@ int main(int argc, char **argv) {
             print_bench_usage(argv[0]);
             return 2;
         }
+    }
+
+    if (spec_study) {
+        return run_spec_study_cli(spec_study_input, out_explicit ? out_path : NULL,
+                                  n_prompt, run_opts.max_tokens_cap);
     }
 
     if (list_targets) {

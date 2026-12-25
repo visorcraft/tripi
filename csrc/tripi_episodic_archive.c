@@ -973,6 +973,7 @@ typedef struct {
     char            tenant_id[TRIPI_RECALL_TENANT_MAX_LEN + 1u];
     uint64_t        deletion_epoch;
     uint64_t        cache_gen;
+    uint64_t        repo_chunk_count;
     char            query_sha256[TRIPI_SHA256_HEX];
     int             top_k;
     bool            allow_fm;
@@ -2634,6 +2635,10 @@ int tripi_episodic_query_scoped(
     uint64_t cur_epoch = 0u;
     uint64_t cur_gen   = 0u;
     bool is_priv       = tripi_recall_scope_is_private(scope);
+    bool tracks_repo   = (!is_priv || scope->allow_repo);
+    uint64_t pre_repo_chunks = (tracks_repo && arch->ops.recall_store && !arch->ops.query_scoped)
+                             ? tripi_recall_store_chunk_count(arch->ops.recall_store)
+                             : 0u;
 
     pthread_mutex_lock(&arch->mu);
     EpSession *s = is_priv ? ep_sess_find_by_key_locked(arch, skey) : NULL;
@@ -2646,30 +2651,34 @@ int tripi_episodic_query_scoped(
             return 0;
         }
     }
-    /* Probe bounded epoch-checked search cache. */
-    for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
-        EpSearchCacheSlot *sl = &arch->search_cache[i];
-        if (!sl->valid) continue;
-        if (strcmp(sl->scope_key, skey) == 0 &&
-            sl->deletion_epoch == cur_epoch &&
-            sl->cache_gen == cur_gen &&
-            sl->top_k == top_k &&
-            sl->allow_fm == allow_fm &&
-            sl->allow_repo == scope->allow_repo &&
-            strcmp(sl->query_sha256, qsha) == 0) {
-            sl->lru_tick = ++arch->search_cache_clock;
-            arch->stats.search_cache_hits++;
-            if (sl->n_hits > 0) {
-                TriPiRecallHit *cp = ep_clone_hits(sl->hits, sl->n_hits);
-                int nh = sl->n_hits;
+    /* Probe bounded epoch-checked search cache (skipped for unversioned custom repo callbacks). */
+    bool cacheable = is_priv || (arch->ops.recall_store && !arch->ops.query_scoped);
+    if (cacheable) {
+        for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
+            EpSearchCacheSlot *sl = &arch->search_cache[i];
+            if (!sl->valid) continue;
+            if (strcmp(sl->scope_key, skey) == 0 &&
+                sl->deletion_epoch == cur_epoch &&
+                sl->cache_gen == cur_gen &&
+                sl->repo_chunk_count == pre_repo_chunks &&
+                sl->top_k == top_k &&
+                sl->allow_fm == allow_fm &&
+                sl->allow_repo == scope->allow_repo &&
+                strcmp(sl->query_sha256, qsha) == 0) {
+                sl->lru_tick = ++arch->search_cache_clock;
+                arch->stats.search_cache_hits++;
+                if (sl->n_hits > 0) {
+                    TriPiRecallHit *cp = ep_clone_hits(sl->hits, sl->n_hits);
+                    int nh = sl->n_hits;
+                    pthread_mutex_unlock(&arch->mu);
+                    if (!cp) return -ENOMEM;
+                    *out_hits   = cp;
+                    *out_n_hits = nh;
+                    return 0;
+                }
                 pthread_mutex_unlock(&arch->mu);
-                if (!cp) return -ENOMEM;
-                *out_hits   = cp;
-                *out_n_hits = nh;
                 return 0;
             }
-            pthread_mutex_unlock(&arch->mu);
-            return 0;
         }
     }
     arch->stats.search_cache_misses++;
@@ -2687,7 +2696,11 @@ int tripi_episodic_query_scoped(
     }
     if (rc != 0) return rc;
 
-    /* Populate search cache ONLY if epoch & cache_gen did not advance concurrently (no stale cache!). */
+    uint64_t post_repo_chunks = (tracks_repo && arch->ops.recall_store && !arch->ops.query_scoped)
+                              ? tripi_recall_store_chunk_count(arch->ops.recall_store)
+                              : 0u;
+
+    /* Populate search cache ONLY if epoch, cache_gen & repo chunk count did not advance concurrently. */
     pthread_mutex_lock(&arch->mu);
     EpSession *s2 = is_priv ? ep_sess_find_by_key_locked(arch, skey) : NULL;
     uint64_t post_epoch = s2 ? s2->deletion_epoch : 0u;
@@ -2704,7 +2717,7 @@ int tripi_episodic_query_scoped(
         return 0;
     }
 
-    if (post_gen == cur_gen) {
+    if (cacheable && post_gen == cur_gen && post_repo_chunks == pre_repo_chunks) {
         size_t victim = 0u;
         uint64_t best_t = UINT64_MAX;
         for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
@@ -2718,24 +2731,73 @@ int tripi_episodic_query_scoped(
         if (n_hits == 0 || cached_copy != NULL) {
             ep_search_cache_slot_clear(&arch->search_cache[victim]);
             EpSearchCacheSlot *sl = &arch->search_cache[victim];
-            sl->valid          = true;
+            sl->valid            = true;
             snprintf(sl->scope_key, sizeof(sl->scope_key), "%s", skey);
             snprintf(sl->tenant_id, sizeof(sl->tenant_id), "%s", scope->tenant_id);
-            sl->deletion_epoch = post_epoch;
-            sl->cache_gen      = post_gen;
+            sl->deletion_epoch   = post_epoch;
+            sl->cache_gen        = post_gen;
+            sl->repo_chunk_count = post_repo_chunks;
             memcpy(sl->query_sha256, qsha, sizeof(sl->query_sha256));
-            sl->top_k          = top_k;
-            sl->allow_fm       = allow_fm;
-            sl->allow_repo     = scope->allow_repo;
-            sl->lru_tick       = ++arch->search_cache_clock;
-            sl->hits           = cached_copy;
-            sl->n_hits         = n_hits;
+            sl->top_k            = top_k;
+            sl->allow_fm         = allow_fm;
+            sl->allow_repo       = scope->allow_repo;
+            sl->lru_tick         = ++arch->search_cache_clock;
+            sl->hits             = cached_copy;
+            sl->n_hits           = n_hits;
         }
     }
     pthread_mutex_unlock(&arch->mu);
 
     *out_hits   = hits;
     *out_n_hits = n_hits;
+    return 0;
+}
+
+int tripi_episodic_query_dual_scoped(
+    TriPiEpisodicArchive *arch,
+    const TriPiRecallScope *private_scope,
+    const char *query,
+    size_t query_len,
+    int ep_top_k,
+    int repo_top_k,
+    bool allow_fm,
+    TriPiRecallHit **out_ep_hits,
+    int *out_n_ep_hits,
+    TriPiRecallHit **out_repo_hits,
+    int *out_n_repo_hits
+) {
+    if (out_ep_hits)     *out_ep_hits     = NULL;
+    if (out_n_ep_hits)   *out_n_ep_hits   = 0;
+    if (out_repo_hits)   *out_repo_hits   = NULL;
+    if (out_n_repo_hits) *out_n_repo_hits = 0;
+
+    if (!arch || !private_scope || !tripi_recall_scope_validate(private_scope) ||
+        !query || query_len == 0u || !out_ep_hits || !out_n_ep_hits ||
+        !out_repo_hits || !out_n_repo_hits) {
+        return -EINVAL;
+    }
+
+    bool is_priv = tripi_recall_scope_is_private(private_scope);
+    if (is_priv && ep_top_k > 0) {
+        TriPiRecallScope ep_only = *private_scope;
+        ep_only.allow_repo = false;
+        int rc = tripi_episodic_query_scoped(arch, &ep_only, query, query_len,
+                                             ep_top_k, allow_fm, out_ep_hits, out_n_ep_hits);
+        if (rc != 0) return rc;
+    }
+
+    bool want_repo = (!is_priv || private_scope->allow_repo) && repo_top_k > 0;
+    if (want_repo) {
+        TriPiRecallScope repo_sc = tripi_recall_scope_repo();
+        int rc = tripi_episodic_query_scoped(arch, &repo_sc, query, query_len,
+                                             repo_top_k, allow_fm, out_repo_hits, out_n_repo_hits);
+        if (rc != 0) {
+            tripi_recall_hits_free(*out_ep_hits, *out_n_ep_hits);
+            *out_ep_hits   = NULL;
+            *out_n_ep_hits = 0;
+            return rc;
+        }
+    }
     return 0;
 }
 

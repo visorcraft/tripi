@@ -1331,6 +1331,174 @@ static void test_dynamic_df_tab_growth_and_reload(const char *root_dir) {
     tripi_recall_store_close(rs);
 }
 
+/* 8. Phase 4.5 (R2+R3): Adaptive 40/60 dual budget with bidirectional rollover & all-auth-mode scopes */
+static int32_t mock_word_tok_count(const char *s, size_t n, void *ctx) {
+    (void)ctx;
+    int32_t toks = 1;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == ' ' || s[i] == '\n') toks++;
+    }
+    return toks;
+}
+
+static void test_dual_budget_40_60_and_rollover_and_all_auth_modes(const char *root_dir) {
+    TriPiRecallDualBudget b;
+
+    /* 1. Exact 40/60 split with saturated demands & odd-integer conservation */
+    CHECK(tripi_recall_split_dual_budget(1000, -1, -1, -1, &b) == 0, "split 1000 default");
+    CHECK(b.episodic_pct == 40 && b.episodic_base_toks == 400 && b.repo_base_toks == 600 &&
+          b.episodic_budget_toks == 400 && b.repo_budget_toks == 600 &&
+          b.rollover_ep_to_repo == 0 && b.rollover_repo_to_ep == 0 && b.unused_total_toks == 0,
+          "40/60 saturated split exact (ep=%d repo=%d)", b.episodic_budget_toks, b.repo_budget_toks);
+
+    CHECK(tripi_recall_split_dual_budget(1001, -1, -1, -1, &b) == 0, "split 1001 odd");
+    CHECK(b.episodic_budget_toks == 400 && b.repo_budget_toks == 601 &&
+          b.episodic_budget_toks + b.repo_budget_toks == 1001,
+          "odd total conservation exact");
+
+    /* 2. Unused episodic tokens roll into repo */
+    CHECK(tripi_recall_split_dual_budget(1000, -1, 100, 950, &b) == 0, "ep->repo rollover");
+    CHECK(b.episodic_budget_toks == 100 && b.repo_budget_toks == 900 &&
+          b.rollover_ep_to_repo == 300 && b.rollover_repo_to_ep == 0 && b.unused_total_toks == 0,
+          "unused 300 ep tokens rolled into repo (ep=%d repo=%d roll=%d)",
+          b.episodic_budget_toks, b.repo_budget_toks, b.rollover_ep_to_repo);
+
+    CHECK(tripi_recall_split_dual_budget(1000, -1, 0, -1, &b) == 0, "zero ep -> 100%% repo");
+    CHECK(b.episodic_budget_toks == 0 && b.repo_budget_toks == 1000 &&
+          b.rollover_ep_to_repo == 400 && b.unused_total_toks == 0,
+          "zero episodic rolls all 400 into repo");
+
+    /* 3. Unused repo tokens roll into episodic */
+    CHECK(tripi_recall_split_dual_budget(1000, -1, 900, 150, &b) == 0, "repo->ep rollover");
+    CHECK(b.episodic_budget_toks == 850 && b.repo_budget_toks == 150 &&
+          b.rollover_repo_to_ep == 450 && b.rollover_ep_to_repo == 0 && b.unused_total_toks == 0,
+          "unused 450 repo tokens rolled into episodic (ep=%d repo=%d roll=%d)",
+          b.episodic_budget_toks, b.repo_budget_toks, b.rollover_repo_to_ep);
+
+    CHECK(tripi_recall_split_dual_budget(1000, -1, -1, 0, &b) == 0, "zero repo -> 100%% ep");
+    CHECK(b.episodic_budget_toks == 1000 && b.repo_budget_toks == 0 &&
+          b.rollover_repo_to_ep == 600 && b.unused_total_toks == 0,
+          "zero repo rolls all 600 into episodic");
+
+    /* 4. Both demands below base -> exact allocation + unused_total_toks */
+    CHECK(tripi_recall_split_dual_budget(1000, -1, 120, 230, &b) == 0, "both under base");
+    CHECK(b.episodic_budget_toks == 120 && b.repo_budget_toks == 230 &&
+          b.rollover_ep_to_repo == 0 && b.rollover_repo_to_ep == 0 && b.unused_total_toks == 650,
+          "under-subscribed leaves 650 unused");
+
+    /* 5. Zero/negative budget -> zero cleanly */
+    CHECK(tripi_recall_split_dual_budget(0, -1, 100, 100, &b) == 0 &&
+          b.episodic_budget_toks == 0 && b.repo_budget_toks == 0, "zero budget safe");
+
+    /* 6. Sequential two-pass rollover helper (both directions + clamping) */
+    CHECK(tripi_recall_budget_rollover_after_pack(1000, 400, 120, 600) == 880,
+          "sequential ep->repo rollover: 600 + (400-120) = 880");
+    CHECK(tripi_recall_budget_rollover_after_pack(1000, 600, 200, 400) == 800,
+          "sequential repo->ep rollover: 400 + (600-200) = 800");
+    CHECK(tripi_recall_budget_rollover_after_pack(1000, 400, 1050, 600) == 0,
+          "over-budget first pass clamps second pass to 0");
+
+    /* 7. End-to-end partitioned store across SCOPED, LEGACY_KEY, and NONE tenant conventions + dual pack */
+    char db_dir[1024];
+    snprintf(db_dir, sizeof(db_dir), "%s/db_dual_budget", root_dir);
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    CHECK(rs != NULL, "open db_dual_budget");
+
+    TriPiRecallScope sc_scoped, sc_legacy, sc_none, sc_repo;
+    sc_repo = tripi_recall_scope_repo();
+    CHECK(tripi_recall_scope_init_conversation(&sc_scoped, "acme", "conv_scoped_1", true) == 0, "scoped conv");
+    CHECK(tripi_recall_scope_init_conversation(&sc_legacy, "auth_0123456789abcdef_fedcba9876543210", "conv_leg_1", true) == 0, "legacy conv");
+    CHECK(tripi_recall_scope_init_conversation(&sc_none,   "default", "conv_none_1", true) == 0, "none conv");
+
+    const char *repo_doc =
+        "REPO_KERNEL_FACT_9001: Mali-G720 Valhall split-K shader uses 64-byte tiles.\n"
+        "REPO_KERNEL_FACT_9002: Zhouyi V3 NPU doorbells drain cleanly on fault.\n"
+        "REPO_KERNEL_FACT_9003: Bounded Q8_0 KV ring preserves attention sink slots.\n";
+    const char *ep_scoped = "EP_SCOPED_ONLY_7001: Customer acme requested strict 40/60 recall rollover.\n";
+    const char *ep_legacy = "EP_LEGACY_ONLY_7002: Legacy key session configured batch size 4.\n";
+    const char *ep_none   = "EP_NONE_ONLY_7003: Local no-auth session tuned temperature 0.0.\n";
+
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_repo, "arch.md", repo_doc, strlen(repo_doc),
+                                          NULL, NULL, 1200, 128) >= 1, "ingest repo");
+    CHECK(tripi_recall_plan_ingest_episodic(rs, &sc_scoped, "turn_1", ep_scoped, strlen(ep_scoped),
+                                            NULL, 1200, 128) >= 1, "ingest ep scoped");
+    CHECK(tripi_recall_plan_ingest_episodic(rs, &sc_legacy, "turn_1", ep_legacy, strlen(ep_legacy),
+                                            NULL, 1200, 128) >= 1, "ingest ep legacy");
+    CHECK(tripi_recall_plan_ingest_episodic(rs, &sc_none,   "turn_1", ep_none,   strlen(ep_none),
+                                            NULL, 1200, 128) >= 1, "ingest ep none");
+
+    /* Verify strict cross-mode isolation: none of the private ingests leaked into repo or each other */
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_repo, "EP_SCOPED_ONLY_7001", 19, 4, true, &hits, &nh) == 0, "repo query");
+    for (int i = 0; i < nh; i++) {
+        CHECK(strstr(hits[i].text, "EP_SCOPED_ONLY_7001") == NULL &&
+              strstr(hits[i].text, "EP_LEGACY_ONLY_7002") == NULL &&
+              strstr(hits[i].text, "EP_NONE_ONLY_7003") == NULL,
+              "repo must never contain private episodic turns");
+    }
+    tripi_recall_hits_free(hits, nh);
+
+    /* Query episodic (private only) and repo separately for sc_scoped and dual-pack */
+    TriPiRecallScope sc_scoped_priv = sc_scoped;
+    sc_scoped_priv.allow_repo = false;
+    TriPiRecallHit *ep_h = NULL, *rp_h = NULL;
+    int n_ep = 0, n_rp = 0;
+    const char *q = "EP_SCOPED_ONLY_7001 REPO_KERNEL_FACT_9001";
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_scoped_priv, q, strlen(q), 4, true, &ep_h, &n_ep) == 0 && n_ep >= 1,
+          "query scoped episodic hits");
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_repo, q, strlen(q), 4, true, &rp_h, &n_rp) == 0 && n_rp >= 1,
+          "query repo hits");
+
+    int32_t avail = tripi_recall_compute_dual_budget(4096, 4096, 256, 256, -1, -1, -1, &b);
+    CHECK(avail > 0 && b.episodic_budget_toks > 0 && b.repo_budget_toks > 0,
+          "compute_dual_budget returns positive 40/60 split");
+
+    char *merged = NULL;
+    size_t merged_len = 0u, ep_used = 0u, rp_used = 0u;
+    char srcs[512] = {0};
+    CHECK(tripi_recall_pack_dual_user_turn_scoped(
+              rs, &sc_scoped_priv, q, strlen(q),
+              ep_h, n_ep, rp_h, n_rp, &b,
+              mock_word_tok_count, NULL,
+              &merged, &merged_len, srcs, sizeof(srcs), &ep_used, &rp_used) == 0 &&
+          merged != NULL && merged_len > 0u,
+          "pack_dual_user_turn_scoped succeeded");
+    CHECK(strstr(merged, "<tripi_recall>") != NULL && strstr(merged, "</tripi_recall>") != NULL,
+          "dual-packed output carries <tripi_recall> provenance markers");
+    CHECK(strstr(merged, "EP_SCOPED_ONLY_7001") != NULL && strstr(merged, "REPO_KERNEL_FACT_9001") != NULL,
+          "dual-packed output includes both episodic and repo spans");
+    CHECK(ep_used > 0u && rp_used > 0u && strstr(srcs, "episodic:") != NULL && strstr(srcs, "arch.md") != NULL,
+          "dual-packed usage & sources recorded cleanly");
+    free(merged);
+
+    /* Rollover test in dual packer: unused episodic chars roll into repo so repo exceeds its 60% base */
+    TriPiRecallDualBudget small_b;
+    CHECK(tripi_recall_split_dual_budget(120, -1, -1, -1, &small_b) == 0, "small dual budget");
+    small_b.max_prompt_toks = 4096;
+    /* base: ep=48 tok (144 chars), repo=72 tok (216 chars), total=360 chars;
+     * ep_scoped is ~112 chars (< 144), rolling ~32 chars into repo (cap ~248 chars),
+     * letting all 3 lines of repo_doc (~225-245 chars > 216 base!) fit! */
+    merged = NULL; merged_len = 0u; ep_used = 0u; rp_used = 0u;
+    CHECK(tripi_recall_pack_dual_user_turn_scoped(
+              rs, &sc_scoped_priv, q, strlen(q),
+              ep_h, n_ep, rp_h, n_rp, &small_b,
+              NULL, NULL,
+              &merged, &merged_len, srcs, sizeof(srcs), &ep_used, &rp_used) == 0 &&
+          merged != NULL,
+          "dual packer rollover succeeded");
+    CHECK(ep_used <= small_b.episodic_max_chars &&
+          rp_used > small_b.repo_max_chars &&
+          ep_used + rp_used <= 360u,
+          "unused episodic chars rolled into repo (ep=%zu <= %zu, repo=%zu > %zu, sum <= 360)",
+          ep_used, small_b.episodic_max_chars, rp_used, small_b.repo_max_chars);
+    free(merged);
+
+    tripi_recall_hits_free(ep_h, n_ep);
+    tripi_recall_hits_free(rp_h, n_rp);
+    tripi_recall_store_close(rs);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -1347,6 +1515,7 @@ int main(void) {
     test_tool_archive_and_pld_privacy_guard(tmp_dir);
     test_concurrent_four_tenants_tsan(tmp_dir);
     test_dynamic_df_tab_growth_and_reload(tmp_dir);
+    test_dual_budget_40_60_and_rollover_and_all_auth_modes(tmp_dir);
 
     rm_tree(tmp_dir);
 

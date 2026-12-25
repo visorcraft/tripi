@@ -589,6 +589,34 @@ static int mock_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle
         return -1;
     }
 
+    if (spec->role == TRIPI_MODEL_ROLE_EMBED) {
+        rt->owned_tok = tripi_tok_create_byte_identity("embed-ctx-byte", 256);
+        rt->tok       = rt->owned_tok;
+        rt->supports_embed_contextual = true;
+        rt->embed_is_bidirectional    = (strstr(spec->id, "bert") != NULL ||
+                                         strstr(spec->id, "xlmr") != NULL);
+        rt->embed_dim = rt->embed_is_bidirectional ? 1024 : 768;
+        snprintf(rt->info.arch, sizeof(rt->info.arch), "%s",
+                 rt->embed_is_bidirectional ? "xlm-roberta" : "qwen3-embed");
+        rt->info.H     = rt->embed_dim;
+        rt->info.vocab = SYN_VOCAB;
+        rt->info.tmax  = spec->tmax;
+        if (out_actual_bytes) *out_actual_bytes = spec->resident_bytes;
+        return 0;
+    }
+
+    if (spec->role == TRIPI_MODEL_ROLE_RERANK) {
+        rt->owned_tok = tripi_tok_create_byte_identity("rerank-byte", 256);
+        rt->tok       = rt->owned_tok;
+        rt->supports_rerank = true;
+        snprintf(rt->info.arch, sizeof(rt->info.arch), "bge-reranker");
+        rt->info.H     = 1024;
+        rt->info.vocab = SYN_VOCAB;
+        rt->info.tmax  = spec->tmax;
+        if (out_actual_bytes) *out_actual_bytes = spec->resident_bytes;
+        return 0;
+    }
+
     if (spec->role == TRIPI_MODEL_ROLE_EMBED_STATIC) {
         rt->owned_tok = tripi_tok_create_byte_identity("embed-byte", 256);
         rt->tok       = rt->owned_tok;
@@ -2399,6 +2427,187 @@ static void test_group12_p3a_per_domain_fallback_metrics_and_unpinned_sched(void
     mock_factory_destroy(&fc);
 }
 
+/* ============================================================================
+ * Group 13: Phase 4.2 EMBED (Contextual LLM + BERT/XLM-R) & RERANK Roles
+ * ============================================================================ */
+
+static void test_group13_p42_embed_and_rerank_roles(void) {
+    fprintf(stderr, "[test_server_models_unit] Group 13: Phase 4.2 EMBED & RERANK roles, lookup & acquire...\n");
+
+    /* 1. Role string parse/serialization round-trip */
+    TriPiModelRole r_parsed = TRIPI_MODEL_ROLE_CHAT;
+    CHECK(tripi_server_models_role_parse("embed", &r_parsed) == 0 &&
+          r_parsed == TRIPI_MODEL_ROLE_EMBED &&
+          strcmp(tripi_server_models_role_name(TRIPI_MODEL_ROLE_EMBED), "embed") == 0,
+          "embed role parse/name round-trip");
+    CHECK(tripi_server_models_role_parse("rerank", &r_parsed) == 0 &&
+          r_parsed == TRIPI_MODEL_ROLE_RERANK &&
+          strcmp(tripi_server_models_role_name(TRIPI_MODEL_ROLE_RERANK), "rerank") == 0,
+          "rerank role parse/name round-trip");
+    CHECK(tripi_server_models_role_parse("unknown_role", &r_parsed) != 0,
+          "unknown role string rejected");
+
+    /* 2. Strict role-operation compatibility matrix */
+    CHECK(tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_EMBED, TRIPI_SRV_OP_EMBED, false),
+          "EMBED compatible with OP_EMBED");
+    CHECK(tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_EMBED_STATIC, TRIPI_SRV_OP_EMBED, false),
+          "EMBED_STATIC compatible with OP_EMBED");
+    CHECK(!tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_EMBED, TRIPI_SRV_OP_CHAT, false) &&
+          !tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_EMBED, TRIPI_SRV_OP_COMPLETION, false) &&
+          !tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_EMBED, TRIPI_SRV_OP_RERANK, false),
+          "EMBED incompatible with CHAT, COMPLETION, RERANK");
+    CHECK(tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_RERANK, TRIPI_SRV_OP_RERANK, false),
+          "RERANK compatible with OP_RERANK");
+    CHECK(!tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_RERANK, TRIPI_SRV_OP_EMBED, false) &&
+          !tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_RERANK, TRIPI_SRV_OP_CHAT, false) &&
+          !tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_EMBED_STATIC, TRIPI_SRV_OP_RERANK, false) &&
+          !tripi_server_models_role_compatible(TRIPI_MODEL_ROLE_CHAT, TRIPI_SRV_OP_RERANK, false),
+          "V4 invariant: only RERANK satisfies OP_RERANK; RERANK never serves EMBED/CHAT");
+
+    /* 3. Multi-model catalog with chat + embed_static + contextual embed + BERT embed + rerank */
+    const char *cat_json =
+        "{"
+        "  \"ram_budget_bytes\": 268435456,"
+        "  \"models\": ["
+        "    {\"id\":\"chat-main\",\"model_path\":\"/tmp/p42_chat.gguf\",\"role\":\"chat\","
+        "     \"device_policy\":\"cpu\",\"resident_bytes\":16777216,\"preload\":false},"
+        "    {\"id\":\"embed-static\",\"model_path\":\"/tmp/p42_es.gguf\",\"role\":\"embed_static\","
+        "     \"device_policy\":\"cpu\",\"resident_bytes\":8388608,\"preload\":false},"
+        "    {\"id\":\"qwen3-embed\",\"aliases\":[\"ctx-embed\"],\"model_path\":\"/tmp/p42_qe.gguf\","
+        "     \"role\":\"embed\",\"device_policy\":\"cpu\",\"resident_bytes\":16777216,\"preload\":false},"
+        "    {\"id\":\"bge-m3-bert\",\"aliases\":[\"bert-embed\"],\"model_path\":\"/tmp/p42_bert.gguf\","
+        "     \"role\":\"embed\",\"device_policy\":\"cpu\",\"resident_bytes\":16777216,\"preload\":false},"
+        "    {\"id\":\"bge-reranker-v2\",\"aliases\":[\"rerank-default\"],\"model_path\":\"/tmp/p42_rr.gguf\","
+        "     \"role\":\"rerank\",\"device_policy\":\"cpu\",\"resident_bytes\":16777216,\"preload\":false}"
+        "  ]"
+        "}";
+
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char err[256] = {0};
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+            "catalog parse failed: %s", err);
+
+    MockFactoryCtx fc;
+    mock_factory_init(&fc);
+    TriPiServerRuntimeFactory factory = make_mock_factory(&fc);
+    TriPiServerModelsConfig scfg;
+    tripi_server_models_config_default(&scfg);
+    scfg.mgr_cfg.disable_reaper_thread = true;
+    TriPiServerModels *sm = tripi_server_models_create(&cat, &factory, &scfg, err, sizeof(err));
+    tripi_model_catalog_free(&cat);
+    REQUIRE(sm != NULL, "create server_models with EMBED & RERANK roles: %s", err);
+    CHECK(atomic_load(&fc.load_calls) == 0, "no preloads triggered yet");
+
+    /* 4. Non-forcing count/list by role & /v1/models + /api/show formatting */
+    CHECK(tripi_server_models_count_by_role(sm, TRIPI_MODEL_ROLE_EMBED) == 2u, "2 EMBED models");
+    CHECK(tripi_server_models_count_by_role(sm, TRIPI_MODEL_ROLE_RERANK) == 1u, "1 RERANK model");
+    CHECK(tripi_server_models_count_by_role(sm, TRIPI_MODEL_ROLE_IMAGE) == 0u, "0 IMAGE models");
+
+    TriPiServerRoleMeta metas[4];
+    size_t n_emb = tripi_server_models_list_by_role(sm, TRIPI_MODEL_ROLE_EMBED, metas, 4u);
+    CHECK(n_emb == 2u && !metas[0].loaded && metas[0].supports_embeddings && !metas[0].supports_rerank,
+          "non-forcing list_by_role(EMBED) reports configured metadata without loading");
+    size_t n_rr = tripi_server_models_list_by_role(sm, TRIPI_MODEL_ROLE_RERANK, metas, 4u);
+    CHECK(n_rr == 1u && strcmp(metas[0].id, "bge-reranker-v2") == 0 &&
+          !metas[0].loaded && metas[0].supports_rerank && !metas[0].supports_embeddings,
+          "non-forcing list_by_role(RERANK) reports configured metadata without loading");
+    CHECK(atomic_load(&fc.load_calls) == 0, "list_by_role must NEVER lazy-load");
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 1024);
+    int http_st = 0;
+    CHECK(tripi_server_models_format_openai_list(sm, &jb) == 0 &&
+          strstr(jb.buf, "\"role\":\"embed\"") != NULL &&
+          strstr(jb.buf, "\"role\":\"rerank\"") != NULL,
+          "/v1/models serializes embed & rerank roles");
+    tripi_jb_free(&jb);
+
+    tripi_jb_init(&jb, 1024);
+    CHECK(tripi_server_models_format_ollama_show(sm, "bge-m3-bert", &jb, &http_st, err, sizeof(err)) == 0 &&
+          http_st == 200 &&
+          strstr(jb.buf, "\"capabilities\":[\"embedding\"]") != NULL &&
+          strstr(jb.buf, "\"role\":\"embed\"") != NULL,
+          "/api/show for EMBED reports embedding capability only (no completion/tools)");
+    tripi_jb_free(&jb);
+
+    tripi_jb_init(&jb, 1024);
+    CHECK(tripi_server_models_format_ollama_show(sm, "bge-reranker-v2", &jb, &http_st, err, sizeof(err)) == 0 &&
+          http_st == 200 &&
+          strstr(jb.buf, "\"capabilities\":[\"rerank\"]") != NULL &&
+          strstr(jb.buf, "\"role\":\"rerank\"") != NULL,
+          "/api/show for RERANK reports rerank capability only (no completion/embedding/tools)");
+    tripi_jb_free(&jb);
+    CHECK(atomic_load(&fc.load_calls) == 0, "snapshot formatters must NEVER lazy-load");
+
+    /* 5. Role mismatch & ambiguity checks (NEVER lazy-load on 400!) */
+    TriPiModelLease lease;
+    CHECK(tripi_server_models_resolve_and_acquire(sm, NULL, TRIPI_SRV_OP_EMBED, false, &lease, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_ERR_AMBIGUOUS && http_st == 400,
+          "omitted model with multiple embed models returns 400 AMBIGUOUS");
+    CHECK(tripi_server_models_acquire_by_role(sm, TRIPI_MODEL_ROLE_EMBED, NULL, false, &lease, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_ERR_AMBIGUOUS && http_st == 400,
+          "acquire_by_role(EMBED, NULL) returns 400 AMBIGUOUS when 2 EMBED models exist");
+    CHECK(tripi_server_models_resolve_and_acquire(sm, "bge-m3-bert", TRIPI_SRV_OP_RERANK, false, &lease, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_ERR_INCOMPATIBLE && http_st == 400,
+          "EMBED model rejected on OP_RERANK with 400");
+    CHECK(tripi_server_models_acquire_by_role(sm, TRIPI_MODEL_ROLE_RERANK, "qwen3-embed", false, &lease, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_ERR_INCOMPATIBLE && http_st == 400,
+          "acquire_by_role(RERANK, embed_id) returns 400 INCOMPATIBLE");
+    CHECK(tripi_server_models_resolve_and_acquire(sm, "bge-reranker-v2", TRIPI_SRV_OP_EMBED, false, &lease, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_ERR_INCOMPATIBLE && http_st == 400,
+          "RERANK model rejected on OP_EMBED with 400");
+    CHECK(atomic_load(&fc.load_calls) == 0, "400 mismatches must NEVER trigger lazy loads");
+
+    /* 6. Acquire BERT embedder by alias, contextual embedder via manager hook, and sole reranker on omitted model */
+    REQUIRE(tripi_server_models_acquire_by_role(sm, TRIPI_MODEL_ROLE_EMBED, "bert-embed", false,
+                                                &lease, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK &&
+            http_st == 200, "acquire_by_role(EMBED, bert-embed): %s", err);
+    TriPiModelRuntime *brt = tripi_server_models_lease_runtime(&lease);
+    REQUIRE(brt != NULL, "bert runtime non-NULL");
+    CHECK(brt->role == TRIPI_MODEL_ROLE_EMBED && brt->embed_is_bidirectional &&
+          brt->embed_dim == 1024 && brt->sched == NULL && brt->skip_default_sched,
+          "BERT embed runtime loaded with skip_default_sched=true, bidirectional=true, dim=1024");
+    CHECK(tripi_server_models_release_lease(sm, &lease) == TRIPI_MM_OK, "release bert-embed");
+
+    /* Direct tripi_model_manager_acquire_by_role() for contextual EMBED + sole RERANK */
+    TriPiModelManager *mgr = tripi_server_models_manager(sm);
+    CHECK(tripi_model_manager_acquire_by_role(mgr, TRIPI_MODEL_ROLE_RERANK, "chat-main", 0u,
+                                              &lease, err, sizeof(err)) == TRIPI_MM_ERR_INVAL,
+          "manager acquire_by_role rejects mismatched role");
+    REQUIRE(tripi_model_manager_acquire_by_role(mgr, TRIPI_MODEL_ROLE_EMBED, "ctx-embed", 0u,
+                                                &lease, err, sizeof(err)) == TRIPI_MM_OK,
+            "manager acquire_by_role(EMBED, ctx-embed): %s", err);
+    TriPiModelRuntime *crt = tripi_server_models_lease_runtime(&lease);
+    CHECK(crt != NULL && crt->role == TRIPI_MODEL_ROLE_EMBED &&
+          !crt->embed_is_bidirectional && crt->embed_dim == 768 && crt->sched == NULL,
+          "contextual LLM embed runtime loaded cleanly");
+    CHECK(tripi_server_models_release_lease(sm, &lease) == TRIPI_MM_OK, "release ctx-embed");
+
+    /* Sole RERANK model acquires on omitted model (NULL) */
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, NULL, TRIPI_SRV_OP_RERANK, false,
+                                                    &lease, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK &&
+            http_st == 200, "sole RERANK acquires on omitted model: %s", err);
+    TriPiModelRuntime *rrt = tripi_server_models_lease_runtime(&lease);
+    CHECK(rrt != NULL && rrt->role == TRIPI_MODEL_ROLE_RERANK &&
+          rrt->supports_rerank && rrt->sched == NULL,
+          "rerank runtime loaded cleanly with skip_default_sched");
+    CHECK(tripi_server_models_release_lease(sm, &lease) == TRIPI_MM_OK, "release rerank");
+
+    /* Post-load list_by_role reflects loaded state, bidirectional flag, and native dim */
+    n_emb = tripi_server_models_list_by_role(sm, TRIPI_MODEL_ROLE_EMBED, metas, 4u);
+    CHECK(n_emb == 2u && metas[0].loaded && metas[1].loaded &&
+          !metas[0].embed_is_bidirectional && metas[0].embed_dim == 768 &&
+          metas[1].embed_is_bidirectional && metas[1].embed_dim == 1024,
+          "post-load list_by_role(EMBED) reports contextual(768) & bidirectional(1024)");
+    n_rr = tripi_server_models_list_by_role(sm, TRIPI_MODEL_ROLE_RERANK, metas, 4u);
+    CHECK(n_rr == 1u && metas[0].loaded && metas[0].supports_rerank,
+          "post-load list_by_role(RERANK) reports loaded reranker");
+
+    tripi_server_models_destroy(sm);
+    mock_factory_destroy(&fc);
+}
+
 int main(void) {
     test_group1_2_routing_aliases_snapshots_and_embeds();
     test_group3_simultaneous_streams_two_models();
@@ -2410,6 +2619,7 @@ int main(void) {
     test_group9_32_model_concurrent_churn_scrape();
     test_group11_ollama_http_multimodel_and_embed();
     test_group12_p3a_per_domain_fallback_metrics_and_unpinned_sched();
+    test_group13_p42_embed_and_rerank_roles();
 
     int pass = atomic_load(&g_pass);
     int fail = atomic_load(&g_fail);

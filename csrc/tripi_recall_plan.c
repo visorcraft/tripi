@@ -4319,6 +4319,307 @@ int32_t tripi_recall_compute_budget(
     return avail;
 }
 
+static size_t recall_toks_to_chars_cap(int32_t toks) {
+    if (toks <= 0) return 0u;
+    uint64_t c = (uint64_t)toks * 3u;
+    if (c > 32768u) c = 32768u;
+    return (size_t)c;
+}
+
+int tripi_recall_split_dual_budget(
+    int32_t total_budget_toks,
+    int32_t episodic_pct,
+    int32_t episodic_demand_toks,
+    int32_t repo_demand_toks,
+    TriPiRecallDualBudget *out
+) {
+    if (!out) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+
+    int32_t pct = (episodic_pct < 0)
+                ? TRIPI_RECALL_DEFAULT_EPISODIC_PCT
+                : ((episodic_pct > 100) ? 100 : episodic_pct);
+    out->episodic_pct         = pct;
+    out->episodic_demand_toks = episodic_demand_toks;
+    out->repo_demand_toks     = repo_demand_toks;
+
+    if (total_budget_toks <= 0) {
+        return 0;
+    }
+
+    out->total_budget_toks  = total_budget_toks;
+    int32_t ep_base         = (int32_t)(((int64_t)total_budget_toks * (int64_t)pct) / 100);
+    int32_t repo_base       = total_budget_toks - ep_base;
+    out->episodic_base_toks = ep_base;
+    out->repo_base_toks     = repo_base;
+
+    int32_t ep_dem = (episodic_demand_toks < 0 || episodic_demand_toks > total_budget_toks)
+                   ? total_budget_toks : episodic_demand_toks;
+    int32_t rp_dem = (repo_demand_toks < 0 || repo_demand_toks > total_budget_toks)
+                   ? total_budget_toks : repo_demand_toks;
+
+    int32_t ep_alloc = (ep_dem < ep_base) ? ep_dem : ep_base;
+    int32_t rp_alloc = (rp_dem < repo_base) ? rp_dem : repo_base;
+
+    int32_t ep_unused = ep_base - ep_alloc;
+    int32_t rp_unused = repo_base - rp_alloc;
+
+    /* Bidirectional unused-budget rollover: unused episodic -> repo, unused repo -> episodic */
+    int32_t rp_extra_need   = rp_dem - rp_alloc;
+    int32_t roll_ep_to_repo = (ep_unused < rp_extra_need) ? ep_unused : rp_extra_need;
+    if (roll_ep_to_repo < 0) roll_ep_to_repo = 0;
+    rp_alloc += roll_ep_to_repo;
+
+    int32_t ep_extra_need   = ep_dem - ep_alloc;
+    int32_t roll_repo_to_ep = (rp_unused < ep_extra_need) ? rp_unused : ep_extra_need;
+    if (roll_repo_to_ep < 0) roll_repo_to_ep = 0;
+    ep_alloc += roll_repo_to_ep;
+
+    out->episodic_budget_toks = ep_alloc;
+    out->repo_budget_toks     = rp_alloc;
+    out->rollover_ep_to_repo  = roll_ep_to_repo;
+    out->rollover_repo_to_ep  = roll_repo_to_ep;
+    out->unused_total_toks    = total_budget_toks - ep_alloc - rp_alloc;
+    out->episodic_max_chars   = recall_toks_to_chars_cap(ep_alloc);
+    out->repo_max_chars       = recall_toks_to_chars_cap(rp_alloc);
+    return 0;
+}
+
+int32_t tripi_recall_compute_dual_budget(
+    int32_t tmax,
+    int32_t effective_ctx,
+    int32_t base_toks,
+    int32_t max_new,
+    int32_t episodic_pct,
+    int32_t episodic_demand_toks,
+    int32_t repo_demand_toks,
+    TriPiRecallDualBudget *out
+) {
+    if (!out) return 0;
+    int32_t max_prompt = 0;
+    size_t  total_chars = 0u;
+    int32_t avail = tripi_recall_compute_budget(tmax, effective_ctx, base_toks, max_new,
+                                                &max_prompt, &total_chars);
+    (void)total_chars;
+    (void)tripi_recall_split_dual_budget(avail, episodic_pct,
+                                         episodic_demand_toks, repo_demand_toks, out);
+    out->max_prompt_toks = max_prompt;
+    return avail;
+}
+
+int32_t tripi_recall_budget_rollover_after_pack(
+    int32_t total_budget_toks,
+    int32_t first_budget_toks,
+    int32_t first_used_toks,
+    int32_t second_base_toks
+) {
+    if (total_budget_toks <= 0) return 0;
+    if (first_used_toks < 0) first_used_toks = 0;
+    if (first_used_toks >= total_budget_toks) return 0;
+    if (first_budget_toks < 0) first_budget_toks = 0;
+    if (second_base_toks < 0) second_base_toks = 0;
+
+    int32_t unused_first = (first_budget_toks > first_used_toks)
+                         ? (first_budget_toks - first_used_toks) : 0;
+    int64_t combined = (int64_t)second_base_toks + (int64_t)unused_first;
+    int64_t rem_cap  = (int64_t)total_budget_toks - (int64_t)first_used_toks;
+    if (combined > rem_cap) combined = rem_cap;
+    if (combined < 0) combined = 0;
+    return (int32_t)combined;
+}
+
+static size_t recall_spans_total_chars(const TriPiRecallSpan *spans, int n_spans) {
+    size_t sum = 0u;
+    for (int i = 0; i < n_spans; i++) {
+        if (spans[i].text) sum += spans[i].text_len;
+    }
+    return sum;
+}
+
+static void append_sanitized_csv_item(char *dst, size_t cap, size_t *io_len, const char *item);
+
+int tripi_recall_pack_dual_user_turn_scoped(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *episodic_scope_opt,
+    const char *user_query,
+    size_t user_query_len,
+    const TriPiRecallHit *ep_hits,
+    int n_ep_hits,
+    const TriPiRecallHit *repo_hits,
+    int n_repo_hits,
+    const TriPiRecallDualBudget *budget,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    char **out_merged,
+    size_t *out_merged_len,
+    char *out_sources_csv,
+    size_t sources_cap,
+    size_t *out_ep_chars_used_opt,
+    size_t *out_repo_chars_used_opt
+) {
+    if (out_merged) *out_merged = NULL;
+    if (out_merged_len) *out_merged_len = 0u;
+    if (out_sources_csv && sources_cap > 0u) out_sources_csv[0] = '\0';
+    if (out_ep_chars_used_opt) *out_ep_chars_used_opt = 0u;
+    if (out_repo_chars_used_opt) *out_repo_chars_used_opt = 0u;
+
+    if (!out_merged || !out_merged_len || !budget) return -EINVAL;
+    if (!user_query || user_query_len == 0u || budget->total_budget_toks <= 0) return 0;
+
+    bool has_ep   = (ep_hits != NULL && n_ep_hits > 0 &&
+                     episodic_scope_opt != NULL &&
+                     tripi_recall_scope_is_private(episodic_scope_opt) &&
+                     tripi_recall_scope_validate(episodic_scope_opt));
+    bool has_repo = (repo_hits != NULL && n_repo_hits > 0);
+    if (!has_ep && !has_repo) return 0;
+
+    TriPiRecallScope repo_sc = tripi_recall_scope_repo();
+
+    /* Compute initial total char ceiling & 40/60 base targets with rollover when one source is absent */
+    size_t total_max_chars = recall_toks_to_chars_cap(budget->total_budget_toks);
+    if (total_max_chars < 32u) return 0;
+
+    size_t base_ep_chars   = has_ep   ? budget->episodic_max_chars : 0u;
+    size_t base_repo_chars = has_repo ? budget->repo_max_chars     : 0u;
+    if (has_ep && !has_repo) {
+        base_ep_chars   = total_max_chars;
+        base_repo_chars = 0u;
+    } else if (!has_ep && has_repo) {
+        base_ep_chars   = 0u;
+        base_repo_chars = total_max_chars;
+    } else if (base_ep_chars + base_repo_chars > total_max_chars) {
+        size_t ep_c = (total_max_chars * (size_t)budget->episodic_pct) / 100u;
+        base_ep_chars   = ep_c;
+        base_repo_chars = total_max_chars - ep_c;
+    }
+
+    size_t cur_total_chars = total_max_chars;
+    size_t cur_ep_cap      = base_ep_chars;
+    size_t cur_repo_cap    = base_repo_chars;
+
+    while (cur_total_chars >= 32u) {
+        TriPiRecallSpan *ep_spans = NULL;
+        int n_ep_sp = 0;
+        TriPiRecallSpan *rp_spans = NULL;
+        int n_rp_sp = 0;
+
+        /* Pass 1: stitch & distill episodic within its strict private scope, then roll unused chars into repo */
+        size_t ep_used = 0u;
+        if (has_ep && cur_ep_cap >= 16u) {
+            if (tripi_recall_plan_stitch_and_distill_scoped(
+                    rs, episodic_scope_opt, user_query, user_query_len,
+                    ep_hits, n_ep_hits, cur_ep_cap, &ep_spans, &n_ep_sp) == 0 && n_ep_sp > 0) {
+                ep_used = recall_spans_total_chars(ep_spans, n_ep_sp);
+            }
+        }
+
+        size_t eff_repo_cap = cur_repo_cap;
+        if (has_repo && ep_used < cur_ep_cap) {
+            size_t extra = cur_ep_cap - ep_used;
+            if (eff_repo_cap + extra <= cur_total_chars) eff_repo_cap += extra;
+            else eff_repo_cap = cur_total_chars - ep_used;
+        }
+
+        size_t rp_used = 0u;
+        if (has_repo && eff_repo_cap >= 16u) {
+            if (tripi_recall_plan_stitch_and_distill_scoped(
+                    rs, &repo_sc, user_query, user_query_len,
+                    repo_hits, n_repo_hits, eff_repo_cap, &rp_spans, &n_rp_sp) == 0 && n_rp_sp > 0) {
+                rp_used = recall_spans_total_chars(rp_spans, n_rp_sp);
+            }
+        }
+
+        /* Reverse rollover: if repo used less than its share and episodic was capped, expand episodic! */
+        if (has_ep && has_repo && rp_used < cur_repo_cap && ep_used >= cur_ep_cap) {
+            size_t eff_ep_cap = cur_total_chars - rp_used;
+            if (eff_ep_cap > cur_ep_cap) {
+                tripi_recall_spans_free(ep_spans, n_ep_sp);
+                ep_spans = NULL;
+                n_ep_sp  = 0;
+                if (tripi_recall_plan_stitch_and_distill_scoped(
+                        rs, episodic_scope_opt, user_query, user_query_len,
+                        ep_hits, n_ep_hits, eff_ep_cap, &ep_spans, &n_ep_sp) == 0 && n_ep_sp > 0) {
+                    ep_used = recall_spans_total_chars(ep_spans, n_ep_sp);
+                }
+            }
+        }
+
+        if (n_ep_sp > 0 || n_rp_sp > 0) {
+            RecallStrBuf rb;
+            rsb_init(&rb, cur_total_chars + user_query_len + 320u);
+            rsb_puts(&rb, "<tripi_recall>\nRelevant retrieved context from local memory:\n");
+            for (int si = 0; si < n_ep_sp; si++) {
+                char hdr[208];
+                int hl = snprintf(hdr, sizeof(hdr), "--- [episodic] %s:L%d-L%d ---\n",
+                                  ep_spans[si].doc_id[0] ? ep_spans[si].doc_id : "ep",
+                                  ep_spans[si].src_line_start, ep_spans[si].src_line_end);
+                if (hl > 0) rsb_append(&rb, hdr, (size_t)hl < sizeof(hdr) ? (size_t)hl : sizeof(hdr) - 1u);
+                if (ep_spans[si].text && ep_spans[si].text_len > 0u) {
+                    rsb_append(&rb, ep_spans[si].text, ep_spans[si].text_len);
+                }
+                rsb_puts(&rb, "\n");
+            }
+            for (int si = 0; si < n_rp_sp; si++) {
+                char hdr[200];
+                int hl = snprintf(hdr, sizeof(hdr), "--- %s:L%d-L%d ---\n",
+                                  rp_spans[si].doc_id[0] ? rp_spans[si].doc_id : "repo",
+                                  rp_spans[si].src_line_start, rp_spans[si].src_line_end);
+                if (hl > 0) rsb_append(&rb, hdr, (size_t)hl < sizeof(hdr) ? (size_t)hl : sizeof(hdr) - 1u);
+                if (rp_spans[si].text && rp_spans[si].text_len > 0u) {
+                    rsb_append(&rb, rp_spans[si].text, rp_spans[si].text_len);
+                }
+                rsb_puts(&rb, "\n");
+            }
+            rsb_puts(&rb, "</tripi_recall>\n\nUser query:\n");
+            rsb_append(&rb, user_query, user_query_len);
+
+            if (!rb.oom && rb.buf) {
+                bool fits = true;
+                if (count_toks_fn && budget->max_prompt_toks > 0) {
+                    int32_t nt = count_toks_fn(rb.buf, rb.len, count_ctx);
+                    fits = (nt > 0 && nt <= budget->max_prompt_toks);
+                }
+                if (fits) {
+                    if (out_sources_csv && sources_cap > 0u) {
+                        size_t slen = 0u;
+                        out_sources_csv[0] = '\0';
+                        for (int si = 0; si < n_ep_sp; si++) {
+                            char item[192];
+                            snprintf(item, sizeof(item), "episodic:%s:L%d-L%d",
+                                     ep_spans[si].doc_id[0] ? ep_spans[si].doc_id : "ep",
+                                     ep_spans[si].src_line_start, ep_spans[si].src_line_end);
+                            append_sanitized_csv_item(out_sources_csv, sources_cap, &slen, item);
+                        }
+                        for (int si = 0; si < n_rp_sp; si++) {
+                            char item[176];
+                            snprintf(item, sizeof(item), "%s:L%d-L%d",
+                                     rp_spans[si].doc_id[0] ? rp_spans[si].doc_id : "repo",
+                                     rp_spans[si].src_line_start, rp_spans[si].src_line_end);
+                            append_sanitized_csv_item(out_sources_csv, sources_cap, &slen, item);
+                        }
+                    }
+                    if (out_ep_chars_used_opt)   *out_ep_chars_used_opt   = ep_used;
+                    if (out_repo_chars_used_opt) *out_repo_chars_used_opt = rp_used;
+                    tripi_recall_spans_free(ep_spans, n_ep_sp);
+                    tripi_recall_spans_free(rp_spans, n_rp_sp);
+                    *out_merged     = rb.buf;
+                    *out_merged_len = rb.len;
+                    return 0;
+                }
+            }
+            free(rb.buf);
+        }
+
+        tripi_recall_spans_free(ep_spans, n_ep_sp);
+        tripi_recall_spans_free(rp_spans, n_rp_sp);
+        cur_total_chars /= 2u;
+        cur_ep_cap      /= 2u;
+        cur_repo_cap    /= 2u;
+    }
+
+    return 0;
+}
+
 static void append_sanitized_csv_item(char *dst, size_t cap, size_t *io_len, const char *item) {
     if (!dst || cap == 0u || !io_len || !item || !item[0]) return;
     size_t cur = *io_len;

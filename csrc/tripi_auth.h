@@ -46,6 +46,7 @@ extern "C" {
 #define TRIPI_AUTH_MAX_TENANTS          64u
 #define TRIPI_AUTH_MAX_CONFIG_BYTES     (1024u * 1024u) /* 1 MiB */
 #define TRIPI_AUTH_TENANT_MAX_LEN       63u             /* fits char[64] in scheduler/mkkv/http */
+#define TRIPI_AUTH_CONV_MAX_LEN         127u            /* matches TRIPI_RECALL_CONV_MAX_LEN */
 #define TRIPI_AUTH_KEY_ID_MAX_LEN       63u
 #define TRIPI_AUTH_TOKEN_MAX_LEN        255u
 #define TRIPI_AUTH_SHA256_HEX_LEN       64u
@@ -90,8 +91,32 @@ typedef enum {
     TRIPI_AUTH_ROUTE_INFERENCE = 1, /* OpenAI/Ollama inference, models, MKKV, unknown routes */
     TRIPI_AUTH_ROUTE_METRICS   = 2, /* /metrics, /metrics/prometheus */
     TRIPI_AUTH_ROUTE_ADMIN     = 3, /* /v1/admin/..., model mutation (/api/create,delete,copy,pull,push,blobs) */
-    TRIPI_AUTH_ROUTE_RECALL    = 4, /* /v1/recall/... (denied 403 in scoped mode until R2) */
+    TRIPI_AUTH_ROUTE_RECALL    = 4, /* /v1/recall/... (R2 partitioned tenant/conv in scoped mode; reindex=admin) */
 } TriPiAuthRouteClass;
+
+/* R2 Recall operation & resolved partition policy (zero tripi_recall_plan.c link dep). */
+typedef enum {
+    TRIPI_AUTH_RECALL_OP_QUERY    = 0, /* /v1/recall/query or chat auto/explicit recall */
+    TRIPI_AUTH_RECALL_OP_INGEST   = 1, /* /v1/recall/ingest */
+    TRIPI_AUTH_RECALL_OP_COMPRESS = 2, /* /v1/recall/compress */
+    TRIPI_AUTH_RECALL_OP_RANGE    = 3, /* /v1/recall/range */
+    TRIPI_AUTH_RECALL_OP_REINDEX  = 4, /* /v1/recall/reindex (trusted repo only; admin in scoped mode) */
+    TRIPI_AUTH_RECALL_OP_DELETE   = 5, /* DELETE /v1/memory/session or scoped recall deletion */
+} TriPiAuthRecallOp;
+
+typedef enum {
+    TRIPI_AUTH_RECALL_PART_REPO         = 0, /* Global trusted repository partition */
+    TRIPI_AUTH_RECALL_PART_TENANT       = 1, /* Strictly isolated per-tenant partition */
+    TRIPI_AUTH_RECALL_PART_CONVERSATION = 2, /* Strictly isolated tenant+conversation partition */
+} TriPiAuthRecallPartition;
+
+typedef struct {
+    TriPiAuthRecallPartition partition;
+    char                     tenant_id[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+    char                     conv_id[TRIPI_AUTH_CONV_MAX_LEN + 1u];
+    bool                     allow_repo_read; /* true only on read/query when permitted; ALWAYS false on writes */
+    bool                     is_private;      /* true iff partition != TRIPI_AUTH_RECALL_PART_REPO */
+} TriPiAuthRecallScopePolicy;
 
 typedef enum {
     TRIPI_AUTH_CRED_NONE            = 0, /* No Authorization or X-API-Key header present */
@@ -301,6 +326,9 @@ bool tripi_auth_ct_digest_eq(const uint8_t a[TRIPI_SHA256_BYTES],
 /* Validate a safe configured tenant ID: [A-Za-z0-9][A-Za-z0-9._-]{0,62}, no "..", no NUL. */
 bool tripi_auth_tenant_id_valid(const char *s, size_t len);
 
+/* Validate a safe conversation ID: [A-Za-z0-9][A-Za-z0-9._-]{0,126}, no "..", no NUL. */
+bool tripi_auth_conv_id_valid(const char *s, size_t len);
+
 /* Validate and decode a 64-hex high-entropy SHA-256 digest into 32 canonical bytes. */
 int  tripi_auth_parse_key_sha256(const char *hex, size_t len,
                                  uint8_t out_digest[TRIPI_SHA256_BYTES],
@@ -377,7 +405,8 @@ int  tripi_auth_authorize_extracted(const TriPiAuth *auth,
 
 /* Authenticate and authorize a request BEFORE reading the HTTP body.
  * Resolves principal in constant time, enforces the 401/403/503 access policy matrix,
- * checks header tenant spoofing in scoped mode, and blocks /v1/recall/... in scoped mode.
+ * checks header tenant spoofing in scoped mode, and authorizes strictly partitioned
+ * /v1/recall/... routes (requiring INFERENCE + valid tenant_id; /v1/recall/reindex requires ADMIN).
  * Returns 0 on ALLOW, -1 on DENY (with out_decision populated for H1). */
 int  tripi_auth_authorize_http(const TriPiAuth *auth,
                                const TriPiHttpReq *req,
@@ -426,16 +455,53 @@ int  tripi_auth_resolve_tenant(const TriPiAuth *auth,
 bool tripi_auth_can_mutate_model(const TriPiAuth *auth, const TriPiAuthPrincipal *principal);
 
 /* ============================================================================
- * Scoped-Mode Recall & Tool-Archive Isolation Guard (Until R2 Lands)
+ * R2 Partitioned Recall & Tool-Archive Isolation Policy
  * ============================================================================ */
 
-/* Returns false (out_http_status = 403) in scoped mode; true in legacy modes. */
+/* Returns false (out_http_status = 403) in scoped mode for UNSCOPED shared recall;
+ * true in legacy modes. Partitioned R2 handlers must use
+ * tripi_auth_recall_allowed_for_principal() / tripi_auth_resolve_recall_scope(). */
 bool tripi_auth_recall_allowed(const TriPiAuth *auth, int *out_http_status,
                                char *err_buf, size_t err_cap);
 
+/* Principal-aware R2 recall gate: permits strictly partitioned tenant/conversation recall
+ * in SCOPED mode when `principal` is authenticated with valid `tenant_id` and required scope
+ * (INFERENCE for query/ingest/compress/range/delete; ADMIN + admin_enabled for REINDEX). */
+bool tripi_auth_recall_allowed_for_principal(const TriPiAuth *auth,
+                                             const TriPiAuthPrincipal *principal,
+                                             TriPiAuthRecallOp op,
+                                             int *out_http_status,
+                                             char *err_buf,
+                                             size_t err_cap);
+
+/* Authoritative R2 recall partition resolver across SCOPED, LEGACY_KEY, and NONE modes.
+ * Guarantees:
+ *   - SCOPED: strictly partitioned TENANT/CONVERSATION bound to principal->tenant_id
+ *     (rejects cross-tenant spoof & repo writes with 403; REINDEX requires ADMIN + admin_enabled).
+ *   - LEGACY_KEY: every ingest/compress targets private TENANT/CONVERSATION (derived from key/tenant);
+ *     NEVER leaks or falls back into the global repo partition.
+ *   - NONE: any request carrying a tenant_id, conv_id, or "tenant"/"conversation" scope targets
+ *     that private partition (or fails closed with 400), NEVER falling back into global repo.
+ * Returns 0 on success (populating *out_policy), -1 on denial/error (populating *out_http_status). */
+int  tripi_auth_resolve_recall_scope(const TriPiAuth *auth,
+                                     const TriPiAuthPrincipal *principal,
+                                     const TriPiHttpReq *req_opt,
+                                     TriPiAuthRecallOp op,
+                                     const char *body_tenant_opt,
+                                     size_t body_tenant_len,
+                                     const char *conv_id_opt,
+                                     size_t conv_id_len,
+                                     const char *requested_scope_opt,
+                                     bool allow_repo_opt,
+                                     TriPiAuthRecallScopePolicy *out_policy,
+                                     int *out_http_status,
+                                     char *err_buf,
+                                     size_t err_cap);
+
 /* Per-request recall guard for both OpenAI (/v1/chat/completions) and Ollama (/api/chat).
- * In scoped mode: suppresses auto-injection (out_should_inject=false) and rejects explicit
- * recall requests with -1 + out_http_status=403. */
+ * In scoped mode: permits strictly partitioned recall when `principal` is authenticated
+ * with INFERENCE scope + valid tenant_id; fails closed (suppress auto-inject, 403 explicit)
+ * when principal is missing/unauthenticated/invalid or lacks INFERENCE scope. */
 int  tripi_auth_check_recall_request(const TriPiAuth *auth,
                                      const TriPiAuthPrincipal *principal,
                                      bool explicit_recall_requested,

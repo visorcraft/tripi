@@ -336,6 +336,91 @@ int32_t tripi_recall_compute_budget(
     size_t  *out_max_chars
 );
 
+/* ============================================================================
+ * Phase 4.5 (R2+R3): Adaptive 40/60 Episodic/Repo Token Budget with Rollover
+ * ============================================================================ */
+#define TRIPI_RECALL_DEFAULT_EPISODIC_PCT 40
+#define TRIPI_RECALL_DEFAULT_REPO_PCT     60
+
+typedef struct {
+    int32_t total_budget_toks;    /* Total available recall token budget */
+    int32_t max_prompt_toks;      /* Context-safe max prompt tokens (0 if computed from total) */
+    int32_t episodic_pct;         /* Target episodic share in [0..100] (default 40) */
+    int32_t episodic_base_toks;   /* Initial 40% share before rollover */
+    int32_t repo_base_toks;       /* Initial 60% share before rollover */
+    int32_t episodic_demand_toks; /* Caller-reported episodic demand (-1 = saturate available) */
+    int32_t repo_demand_toks;     /* Caller-reported repo demand (-1 = saturate available) */
+    int32_t episodic_budget_toks; /* Final episodic token allocation (incl. rollover from repo) */
+    int32_t repo_budget_toks;     /* Final repo token allocation (incl. rollover from episodic) */
+    int32_t rollover_ep_to_repo;  /* Unused episodic tokens rolled over into repo */
+    int32_t rollover_repo_to_ep;  /* Unused repo tokens rolled over into episodic */
+    int32_t unused_total_toks;    /* Remaining tokens unallocated when both demands < total */
+    size_t  episodic_max_chars;   /* UTF-8 char ceiling for episodic packing (3*toks, <= 32768) */
+    size_t  repo_max_chars;       /* UTF-8 char ceiling for repo packing (3*toks, <= 32768) */
+} TriPiRecallDualBudget;
+
+/* Split total_budget_toks into adaptive episodic/repo shares (default 40/60 when
+ * episodic_pct < 0) with exact bidirectional unused-budget rollover:
+ *   - Unused episodic tokens (< episodic_base_toks) roll into repo up to repo_demand_toks.
+ *   - Unused repo tokens (< repo_base_toks) roll into episodic up to episodic_demand_toks.
+ * Pass demand < 0 to indicate unbounded/full demand; 0 to indicate no hits from that source.
+ * Guarantees episodic_budget_toks + repo_budget_toks <= total_budget_toks with zero waste. */
+int tripi_recall_split_dual_budget(
+    int32_t total_budget_toks,
+    int32_t episodic_pct,
+    int32_t episodic_demand_toks,
+    int32_t repo_demand_toks,
+    TriPiRecallDualBudget *out
+);
+
+/* Compute total recall budget via tripi_recall_compute_budget() and split 40/60 with rollover.
+ * Returns total available recall token budget (>0 to inject, 0 to skip). */
+int32_t tripi_recall_compute_dual_budget(
+    int32_t tmax,
+    int32_t effective_ctx,
+    int32_t base_toks,
+    int32_t max_new,
+    int32_t episodic_pct,
+    int32_t episodic_demand_toks,
+    int32_t repo_demand_toks,
+    TriPiRecallDualBudget *out
+);
+
+/* Two-pass sequential rollover helper: after packing the first source (episodic OR repo)
+ * with actual consumption `first_used_toks`, returns the exact rolled-over token budget
+ * available to the second source (never exceeding `total_budget_toks - first_used_toks`). */
+int32_t tripi_recall_budget_rollover_after_pack(
+    int32_t total_budget_toks,
+    int32_t first_budget_toks,
+    int32_t first_used_toks,
+    int32_t second_base_toks
+);
+
+/* Stitch, distill, and pack scoped episodic hits + trusted repo hits into one user turn
+ * using the adaptive 40/60 dual budget with automatic unused-char rollover. Wraps injected
+ * context in <tripi_recall>...</tripi_recall> so R3 episodic capture strips it cleanly,
+ * keeps private episodic & repo DF/IDF and span stitching strictly isolated, and verifies
+ * total tokens <= budget->max_prompt_toks via count_toks_fn (if non-NULL). */
+int tripi_recall_pack_dual_user_turn_scoped(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *episodic_scope_opt,
+    const char *user_query,
+    size_t user_query_len,
+    const TriPiRecallHit *ep_hits,
+    int n_ep_hits,
+    const TriPiRecallHit *repo_hits,
+    int n_repo_hits,
+    const TriPiRecallDualBudget *budget,
+    TriPiRecallCountToksFn count_toks_fn,
+    void *count_ctx,
+    char **out_merged,
+    size_t *out_merged_len,
+    char *out_sources_csv,
+    size_t sources_cap,
+    size_t *out_ep_chars_used_opt,
+    size_t *out_repo_chars_used_opt
+);
+
 /* Stitch, distill, and pack recall into a user turn bounded by init_max_chars and verified
  * against max_prompt_toks via count_toks_fn (if non-NULL). Drops tail spans or shrinks
  * max_chars down to 0 (omitting recall cleanly with *out_merged=NULL) so recall injection

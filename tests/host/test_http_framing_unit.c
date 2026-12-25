@@ -2987,6 +2987,616 @@ static void test_phase1_http_hardening(void) {
     printf("ok (12) Phase 1.1 hardening (X-TriPi-Tenant, dynamic CORS authz, 414 query, header injection, chunk caps, write deadline)\n");
 }
 
+/* ============================================================================
+ * Group 13: Phase 4.1 H7 Incremental O(1)-Memory Streaming Body-Sink Routing
+ * ============================================================================ */
+
+static uint64_t h7_fnv1a_update(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+typedef struct {
+    _Atomic int      begin_calls;
+    _Atomic int      chunk_calls;
+    _Atomic int      finish_calls;
+    _Atomic int      abort_calls;
+    _Atomic int      last_abort_reason;
+    _Atomic int      body_ptr_was_null;
+    _Atomic uint64_t last_total_bytes;
+    _Atomic uint64_t last_hash;
+    bool             reject_on_begin;
+    size_t           abort_after_bytes; /* >0: on_chunk sends 507 and returns -1 once reached */
+} H7RouteState;
+
+typedef struct {
+    uint64_t hash;
+    size_t   total;
+    int      chunks;
+} H7PerReqState;
+
+static int h7_on_begin(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                       void *route_ctx, void **out_stream_ctx) {
+    H7RouteState *rs = (H7RouteState *)route_ctx;
+    atomic_fetch_add(&rs->begin_calls, 1);
+    if (req->body != NULL) atomic_store(&rs->body_ptr_was_null, 0);
+    if (rs->reject_on_begin) {
+        (void)tripi_http_conn_send_json(conn, 507, "Insufficient Storage",
+                                        "{\"error\":\"quota_exceeded\"}", 26u);
+        return -1;
+    }
+    H7PerReqState *ps = (H7PerReqState *)calloc(1u, sizeof(H7PerReqState));
+    if (!ps) return -1;
+    ps->hash = 14695981039346656037ULL;
+    *out_stream_ctx = ps;
+    return 0;
+}
+
+static int h7_on_chunk(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                       const uint8_t *data, size_t len,
+                       void *route_ctx, void *stream_ctx) {
+    H7RouteState  *rs = (H7RouteState *)route_ctx;
+    H7PerReqState *ps = (H7PerReqState *)stream_ctx;
+    atomic_fetch_add(&rs->chunk_calls, 1);
+    if (req->body != NULL) atomic_store(&rs->body_ptr_was_null, 0);
+    ps->hash = h7_fnv1a_update(ps->hash, data, len);
+    ps->total += len;
+    ps->chunks++;
+    if (rs->abort_after_bytes > 0u && ps->total >= rs->abort_after_bytes) {
+        (void)tripi_http_conn_send_json(conn, 507, "Insufficient Storage",
+                                        "{\"error\":\"disk_full\"}", 21u);
+        return -1;
+    }
+    return 0;
+}
+
+static void h7_on_finish(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                         size_t total_body_bytes,
+                         void *route_ctx, void *stream_ctx) {
+    H7RouteState  *rs = (H7RouteState *)route_ctx;
+    H7PerReqState *ps = (H7PerReqState *)stream_ctx;
+    atomic_fetch_add(&rs->finish_calls, 1);
+    if (req->body != NULL) atomic_store(&rs->body_ptr_was_null, 0);
+    CHECK(ps->total == total_body_bytes, "H7 finish total_body_bytes matches summed chunks");
+    atomic_store(&rs->last_total_bytes, (uint64_t)total_body_bytes);
+    atomic_store(&rs->last_hash, ps->hash);
+    char body[128];
+    int bl = snprintf(body, sizeof(body), "{\"bytes\":%zu,\"hash\":\"%016llx\"}",
+                      total_body_bytes, (unsigned long long)ps->hash);
+    (void)tripi_http_conn_send_json(conn, 200, "OK", body, (size_t)bl);
+    free(ps);
+}
+
+static void h7_on_abort(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                        TriPiHttpStreamAbortReason reason,
+                        void *route_ctx, void *stream_ctx) {
+    (void)conn;
+    (void)req;
+    H7RouteState  *rs = (H7RouteState *)route_ctx;
+    H7PerReqState *ps = (H7PerReqState *)stream_ctx;
+    atomic_fetch_add(&rs->abort_calls, 1);
+    atomic_store(&rs->last_abort_reason, (int)reason);
+    free(ps);
+}
+
+static void h7_reset_state(H7RouteState *rs) {
+    atomic_store(&rs->begin_calls, 0);
+    atomic_store(&rs->chunk_calls, 0);
+    atomic_store(&rs->finish_calls, 0);
+    atomic_store(&rs->abort_calls, 0);
+    atomic_store(&rs->last_abort_reason, (int)TRIPI_HTTP_STREAM_ABORT_NONE);
+    atomic_store(&rs->body_ptr_was_null, 1);
+    atomic_store(&rs->last_total_bytes, 0u);
+    atomic_store(&rs->last_hash, 0u);
+    rs->reject_on_begin   = false;
+    rs->abort_after_bytes = 0u;
+}
+
+typedef struct {
+    const TriPiHttpRouter *router;
+    int                    tid;
+} H7TsanArg;
+
+static void *h7_tsan_worker(void *arg) {
+    H7TsanArg *wa = (H7TsanArg *)arg;
+    for (int iter = 0; iter < 16; iter++) {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "h7 tsan sp");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = wa->router; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "h7 tsan th");
+
+        if ((iter + wa->tid) % 3 == 0) {
+            /* Fixed Content-Length upload */
+            uint8_t payload[8192];
+            for (size_t i = 0; i < sizeof(payload); i++) {
+                payload[i] = (uint8_t)((i * 31u + (size_t)wa->tid * 7u + (size_t)iter) & 0xFFu);
+            }
+            uint64_t want = h7_fnv1a_update(14695981039346656037ULL, payload, sizeof(payload));
+            char hdr[256];
+            int hl = snprintf(hdr, sizeof(hdr),
+                "POST /v1/files HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n",
+                sizeof(payload));
+            CHECK(send_exact(sv[0], hdr, (size_t)hl), "tsan send hdr");
+            CHECK(send_exact(sv[0], payload, sizeof(payload)), "tsan send fixed");
+            RawHttpResp resp;
+            read_all_resp(sv[0], &resp);
+            char exp[64];
+            snprintf(exp, sizeof(exp), "\"hash\":\"%016llx\"", (unsigned long long)want);
+            CHECK(resp.status == 200 && strstr(resp.body, exp) != NULL, "tsan fixed hash match");
+            raw_resp_free(&resp);
+        } else if ((iter + wa->tid) % 3 == 1) {
+            /* Chunked upload */
+            const char *req =
+                "POST /v1/files HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                "5\r\nhello\r\n"
+                "6\r\n world\r\n"
+                "0\r\n\r\n";
+            uint64_t want = h7_fnv1a_update(14695981039346656037ULL, (const uint8_t *)"hello world", 11u);
+            CHECK(send_exact(sv[0], req, strlen(req)), "tsan send chunked");
+            RawHttpResp resp;
+            read_all_resp(sv[0], &resp);
+            char exp[64];
+            snprintf(exp, sizeof(exp), "\"hash\":\"%016llx\"", (unsigned long long)want);
+            CHECK(resp.status == 200 && strstr(resp.body, exp) != NULL, "tsan chunked hash match");
+            raw_resp_free(&resp);
+        } else {
+            /* Aborted mid-body disconnect */
+            const char *partial =
+                "POST /v1/files HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\npartial";
+            CHECK(send_exact(sv[0], partial, strlen(partial)), "tsan send partial");
+            shutdown(sv[0], SHUT_WR);
+            RawHttpResp resp;
+            read_all_resp(sv[0], &resp);
+            CHECK(resp.status == 400, "tsan partial disconnect -> 400");
+            raw_resp_free(&resp);
+        }
+        close(sv[0]);
+        pthread_join(th, NULL);
+    }
+    return NULL;
+}
+
+static void test_h7_streaming_body_sink_routing(void) {
+    TriPiHttpTransport tp = { NULL, -1, 4096u, NULL }; /* small default JSON cap = 4 KiB */
+    TriPiHttpRouter r;
+    tripi_http_router_init(&r, &tp);
+
+    H7RouteState rs_files;
+    h7_reset_state(&rs_files);
+    TriPiHttpStreamSink sink_files;
+    memset(&sink_files, 0, sizeof(sink_files));
+    sink_files.on_begin  = h7_on_begin;
+    sink_files.on_chunk  = h7_on_chunk;
+    sink_files.on_finish = h7_on_finish;
+    sink_files.on_abort  = h7_on_abort;
+
+    /* 1. Validation & duplicate/shadow rejection */
+    CHECK(tripi_http_router_add_stream(&r, "POST", "/v1/bad", false, 0u, 1024u, NULL, NULL) != 0,
+          "NULL sink rejected");
+    TriPiHttpStreamSink bad_sink = sink_files;
+    bad_sink.on_chunk = NULL;
+    CHECK(tripi_http_router_add_stream(&r, "POST", "/v1/bad", false, 0u, 1024u, &bad_sink, NULL) != 0,
+          "NULL on_chunk rejected");
+    bad_sink = sink_files;
+    bad_sink.on_finish = NULL;
+    CHECK(tripi_http_router_add_stream(&r, "POST", "/v1/bad", false, 0u, 1024u, &bad_sink, NULL) != 0,
+          "NULL on_finish rejected");
+
+    CHECK(tripi_http_router_add_stream(&r, "POST", "/v1/files", false,
+                                       TRIPI_HTTP_ROUTE_INFERENCE, 1024u * 1024u,
+                                       &sink_files, &rs_files) == 0,
+          "register streaming /v1/files (1 MiB cap)");
+    CHECK(tripi_http_router_add_stream(&r, "POST", "/v1/files", false,
+                                       TRIPI_HTTP_ROUTE_INFERENCE, 1024u * 1024u,
+                                       &sink_files, &rs_files) != 0,
+          "duplicate streaming route rejected");
+    CHECK(tripi_http_router_body_limit(&r, "POST", "/v1/files", 4096u) == 1024u * 1024u,
+          "stream route body limit returns per-route cap");
+    CHECK(tripi_http_router_add_conn(&r, "GET", "/health", false,
+                                     TRIPI_HTTP_ROUTE_PUBLIC, dummy_conn_handler, NULL) == 0,
+          "register /health");
+
+    /* Route with tight chunk/wire/timeout caps for deterministic cap & timeout tests */
+    H7RouteState rs_tight;
+    h7_reset_state(&rs_tight);
+    TriPiHttpStreamSink sink_tight = sink_files;
+    sink_tight.max_chunks      = 4u;    /* at most 3 data chunks + 1 zero-chunk */
+    sink_tight.max_wire_bytes  = 256u;  /* strict wire cap */
+    sink_tight.body_timeout_ms = 120;   /* fast body timeout */
+    CHECK(tripi_http_router_add_stream(&r, "POST", "/api/blobs/", true,
+                                       TRIPI_HTTP_ROUTE_ADMIN, 128u,
+                                       &sink_tight, &rs_tight) == 0,
+          "register tight streaming /api/blobs/* (128 B cap)");
+
+    /* 2. Large Content-Length (512 KiB > default 4 KiB JSON cap) with Expect: 100-continue in O(1) RAM */
+    {
+        h7_reset_state(&rs_files);
+        size_t total_sz = 512u * 1024u;
+        uint8_t *payload = (uint8_t *)malloc(total_sz);
+        CHECK(payload != NULL, "alloc 512 KiB test payload");
+        for (size_t i = 0; i < total_sz; i++) payload[i] = (uint8_t)((i * 131u + 17u) & 0xFFu);
+        uint64_t expect_hash = h7_fnv1a_update(14695981039346656037ULL, payload, total_sz);
+
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 fixed");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 fixed");
+
+        char hdr[256];
+        int hl = snprintf(hdr, sizeof(hdr),
+            "POST /v1/files HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Expect: 100-continue\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "Content-Length: %zu\r\n\r\n", total_sz);
+        CHECK(send_exact(sv[0], hdr, (size_t)hl), "send headers + 100-continue");
+
+        /* Wait for interim 100 Continue BEFORE sending body */
+        char cont[64] = {0};
+        size_t cg = 0u;
+        while (cg < sizeof(cont) - 1u && strstr(cont, "\r\n\r\n") == NULL) {
+            ssize_t n = recv(sv[0], cont + cg, sizeof(cont) - 1u - cg, 0);
+            CHECK(n > 0, "recv 100 Continue");
+            cg += (size_t)n;
+        }
+        CHECK(strstr(cont, "HTTP/1.1 100 Continue\r\n\r\n") != NULL, "received 100 Continue after on_begin");
+
+        /* Stream body in 13 KiB chunks (forces multiple rx_buf refills) */
+        size_t off = 0u;
+        while (off < total_sz) {
+            size_t step = (total_sz - off < 13333u) ? (total_sz - off) : 13333u;
+            CHECK(send_exact(sv[0], payload + off, step), "send 13 KiB slice");
+            off += step;
+        }
+
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 200, "512 KiB fixed stream -> 200");
+        CHECK(atomic_load(&rs_files.begin_calls) == 1 &&
+              atomic_load(&rs_files.chunk_calls) > 8 &&
+              atomic_load(&rs_files.finish_calls) == 1 &&
+              atomic_load(&rs_files.abort_calls) == 0,
+              "fixed stream callback counts exact");
+        CHECK(atomic_load(&rs_files.body_ptr_was_null) == 1, "req->body stayed NULL (O(1) memory)");
+        CHECK(atomic_load(&rs_files.last_total_bytes) == total_sz &&
+              atomic_load(&rs_files.last_hash) == expect_hash,
+              "512 KiB streamed payload hash exact");
+        raw_resp_free(&resp);
+        free(payload);
+    }
+
+    /* 3. Chunked Transfer-Encoding with binary NULs, chunk-ext, and valid trailer (byte-by-byte trickle!) */
+    {
+        h7_reset_state(&rs_files);
+        uint8_t expect_raw[11] = { 'A', 0x00, 'B', '\r', '\n', 'C', 0xFF, 0x00, 'D', 'E', 'F' };
+        uint64_t expect_hash = h7_fnv1a_update(14695981039346656037ULL, expect_raw, sizeof(expect_raw));
+        uint8_t wire[512];
+        size_t wl = 0u;
+        const char *h =
+            "POST /v1/files HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "6;ext=val\r\n";
+        memcpy(wire + wl, h, strlen(h)); wl += strlen(h);
+        memcpy(wire + wl, expect_raw, 6u); wl += 6u;
+        const char *m = "\r\n5\r\n";
+        memcpy(wire + wl, m, strlen(m)); wl += strlen(m);
+        memcpy(wire + wl, expect_raw + 6u, 5u); wl += 5u;
+        const char *t = "\r\n0\r\nX-Checksum: ok\r\n\r\n";
+        memcpy(wire + wl, t, strlen(t)); wl += strlen(t);
+
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 chunked");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 chunked");
+
+        for (size_t i = 0; i < wl; i += 3u) {
+            size_t step = (wl - i < 3u) ? (wl - i) : 3u;
+            CHECK(send_exact(sv[0], wire + i, step), "trickle chunked bytes");
+        }
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 200, "chunked binary stream -> 200");
+        CHECK(atomic_load(&rs_files.begin_calls) == 1 &&
+              atomic_load(&rs_files.finish_calls) == 1 &&
+              atomic_load(&rs_files.abort_calls) == 0 &&
+              atomic_load(&rs_files.body_ptr_was_null) == 1 &&
+              atomic_load(&rs_files.last_total_bytes) == sizeof(expect_raw) &&
+              atomic_load(&rs_files.last_hash) == expect_hash,
+              "chunked binary payload with NULs & trailer streamed bit-exact in O(1) RAM");
+        raw_resp_free(&resp);
+    }
+
+    /* 4. Pre-flight rejection in on_begin: NO 100 Continue, NO on_chunk, NO on_finish, NO on_abort */
+    {
+        h7_reset_state(&rs_files);
+        rs_files.reject_on_begin = true;
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 reject begin");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 reject begin");
+        const char *req =
+            "POST /v1/files HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Expect: 100-continue\r\n"
+            "Content-Length: 50000\r\n\r\n";
+        CHECK(send_exact(sv[0], req, strlen(req)), "send reject-begin req");
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 507 && strstr(resp.headers, "100 Continue") == NULL,
+              "on_begin rejection returns 507 without sending 100 Continue");
+        CHECK(atomic_load(&rs_files.begin_calls) == 1 &&
+              atomic_load(&rs_files.chunk_calls) == 0 &&
+              atomic_load(&rs_files.finish_calls) == 0 &&
+              atomic_load(&rs_files.abort_calls) == 0,
+              "on_begin rejection skips chunk/finish/abort");
+        raw_resp_free(&resp);
+    }
+
+    /* 5. Per-route max_body_bytes cap: Fixed CL > cap rejected 413 BEFORE on_begin; chunked > cap aborts 413 */
+    {
+        /* 5a. Fixed CL = 200 > 128 on /api/blobs/sha256:aaa */
+        h7_reset_state(&rs_tight);
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 cl cap");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 cl cap");
+        const char *req =
+            "POST /api/blobs/sha256:aaa HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Expect: 100-continue\r\n"
+            "Content-Length: 200\r\n\r\n";
+        CHECK(send_exact(sv[0], req, strlen(req)), "send oversize CL");
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 413 && atomic_load(&rs_tight.begin_calls) == 0,
+              "oversize Content-Length rejected 413 before on_begin");
+        raw_resp_free(&resp);
+
+        /* 5b. Chunked decoded body > 128 B aborts cleanly with PAYLOAD_TOO_LARGE */
+        h7_reset_state(&rs_tight);
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 chunked cap");
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 chunked cap");
+        char req_c[512];
+        char block80[81];
+        memset(block80, 'Q', 80u); block80[80] = '\0';
+        snprintf(req_c, sizeof(req_c),
+            "POST /api/blobs/sha256:bbb HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "50\r\n%s\r\n50\r\n%s\r\n0\r\n\r\n", block80, block80);
+        CHECK(send_exact(sv[0], req_c, strlen(req_c)), "send oversize chunked");
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 413 &&
+              atomic_load(&rs_tight.begin_calls) == 1 &&
+              atomic_load(&rs_tight.finish_calls) == 0 &&
+              atomic_load(&rs_tight.abort_calls) == 1 &&
+              atomic_load(&rs_tight.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_PAYLOAD_TOO_LARGE,
+              "oversize chunked body triggers 413 + on_abort(PAYLOAD_TOO_LARGE)");
+        raw_resp_free(&resp);
+    }
+
+    /* 6. Chunk-count cap, wire-byte cap, and forbidden trailer on streaming route */
+    {
+        /* 6a. Exceed max_chunks (4): 4 data chunks + 0-chunk = 5 chunk lines -> 413 */
+        h7_reset_state(&rs_tight);
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 chunk cnt");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 chunk cnt");
+        const char *req_cnt =
+            "POST /api/blobs/sha256:cnt HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n0\r\n\r\n";
+        CHECK(send_exact(sv[0], req_cnt, strlen(req_cnt)), "send too many chunks");
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 413 &&
+              atomic_load(&rs_tight.abort_calls) == 1 &&
+              atomic_load(&rs_tight.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_PAYLOAD_TOO_LARGE,
+              "max_chunks cap triggers 413 + on_abort(PAYLOAD_TOO_LARGE)");
+        raw_resp_free(&resp);
+
+        /* 6b. Exceed max_wire_bytes (256) with tiny decoded payload (1 byte) via long chunk-ext */
+        h7_reset_state(&rs_tight);
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 wire cap");
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 wire cap");
+        char ext[300];
+        memset(ext, 'x', 260u); ext[260] = '\0';
+        char req_w[512];
+        snprintf(req_w, sizeof(req_w),
+            "POST /api/blobs/sha256:wire HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "1;e=%s\r\na\r\n0\r\n\r\n", ext);
+        CHECK(send_exact(sv[0], req_w, strlen(req_w)), "send wire bloat");
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 413 &&
+              atomic_load(&rs_tight.abort_calls) == 1 &&
+              atomic_load(&rs_tight.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_PAYLOAD_TOO_LARGE,
+              "max_wire_bytes cap triggers 413 + on_abort(PAYLOAD_TOO_LARGE)");
+        raw_resp_free(&resp);
+
+        /* 6c. Forbidden security trailer -> 400 + on_abort(PROTOCOL_ERROR) */
+        h7_reset_state(&rs_tight);
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 bad trailer");
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 bad trailer");
+        const char *req_tr =
+            "POST /api/blobs/sha256:tr HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "2\r\nhi\r\n0\r\nAuthorization: Bearer evil\r\n\r\n";
+        CHECK(send_exact(sv[0], req_tr, strlen(req_tr)), "send forbidden trailer");
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 400 &&
+              atomic_load(&rs_tight.finish_calls) == 0 &&
+              atomic_load(&rs_tight.abort_calls) == 1 &&
+              atomic_load(&rs_tight.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR,
+              "forbidden trailer triggers 400 + on_abort(PROTOCOL_ERROR)");
+        raw_resp_free(&resp);
+    }
+
+    /* 7. Client disconnect mid-body (chunked EOF) AND body timeout (408) */
+    {
+        /* 7a. Disconnect mid-chunk */
+        h7_reset_state(&rs_tight);
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 eof");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 eof");
+        const char *half =
+            "POST /api/blobs/sha256:eof HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+            "a\r\n1234";
+        CHECK(send_exact(sv[0], half, strlen(half)), "send half chunk");
+        shutdown(sv[0], SHUT_WR);
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 400 &&
+              atomic_load(&rs_tight.finish_calls) == 0 &&
+              atomic_load(&rs_tight.abort_calls) == 1 &&
+              atomic_load(&rs_tight.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_DISCONNECT,
+              "mid-chunk disconnect triggers on_abort(DISCONNECT) exactly once");
+        raw_resp_free(&resp);
+
+        /* 7b. Body timeout (120 ms per-route deadline) */
+        h7_reset_state(&rs_tight);
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 timeout");
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 timeout");
+        const char *stalled =
+            "POST /api/blobs/sha256:to HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\nabcd";
+        CHECK(send_exact(sv[0], stalled, strlen(stalled)), "send stalled stream");
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 408 &&
+              atomic_load(&rs_tight.finish_calls) == 0 &&
+              atomic_load(&rs_tight.abort_calls) == 1 &&
+              atomic_load(&rs_tight.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_TIMEOUT,
+              "stalled stream body triggers 408 + on_abort(TIMEOUT)");
+        raw_resp_free(&resp);
+    }
+
+    /* 8. Sink error mid-body (on_chunk sends 507 and returns -1) -> on_abort(SINK_ERROR), preserves 507 */
+    {
+        h7_reset_state(&rs_files);
+        rs_files.abort_after_bytes = 64u;
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 sink err");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 sink err");
+        char req_s[512];
+        char body128[129];
+        memset(body128, 'M', 128u); body128[128] = '\0';
+        snprintf(req_s, sizeof(req_s),
+            "POST /v1/files HTTP/1.1\r\nHost: localhost\r\nContent-Length: 128\r\n\r\n%s", body128);
+        CHECK(send_exact(sv[0], req_s, strlen(req_s)), "send sink-err body");
+        RawHttpResp resp;
+        read_all_resp(sv[0], &resp);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(resp.status == 507 && strstr(resp.body, "disk_full") != NULL &&
+              atomic_load(&rs_files.finish_calls) == 0 &&
+              atomic_load(&rs_files.abort_calls) == 1 &&
+              atomic_load(&rs_files.last_abort_reason) == (int)TRIPI_HTTP_STREAM_ABORT_SINK_ERROR,
+              "on_chunk failure calls on_abort(SINK_ERROR) and preserves 507 response");
+        raw_resp_free(&resp);
+    }
+
+    /* 9. Zero-byte streaming request (CL: 0 + empty chunked) & pipelined keep-alive after stream */
+    {
+        h7_reset_state(&rs_files);
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "sp h7 ka pipe");
+        ServeThreadCtx st;
+        memset(&st, 0, sizeof(st));
+        st.router = &r; st.fd = sv[1]; st.idle_stop_efd = -1; st.pool_handle.slot = -1;
+        st.use_cfg = true; tripi_http_server_config_default(&st.cfg); st.cfg.keep_alive_ms = 5000u;
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, serve_conn_thread, &st) == 0, "th h7 ka pipe");
+
+        const char *piped =
+            "POST /v1/files HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            "POST /v1/files HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        CHECK(send_exact(sv[0], piped, strlen(piped)), "send 3 pipelined reqs incl 0-byte streams");
+
+        RawHttpResp r1, r2, r3;
+        CHECK(read_one_framed_resp(sv[0], 2000, &r1) && r1.status == 200 &&
+              strstr(r1.body, "\"bytes\":0") != NULL, "pipelined CL:0 stream -> 200 bytes=0");
+        CHECK(read_one_framed_resp(sv[0], 2000, &r2) && r2.status == 200 &&
+              strstr(r2.body, "\"bytes\":0") != NULL, "pipelined empty chunked stream -> 200 bytes=0");
+        CHECK(read_one_framed_resp(sv[0], 2000, &r3) && r3.status == 200,
+              "pipelined /health after streams -> 200");
+        raw_resp_free(&r1); raw_resp_free(&r2); raw_resp_free(&r3);
+        close(sv[0]); pthread_join(th, NULL);
+        CHECK(atomic_load(&rs_files.begin_calls) == 2 &&
+              atomic_load(&rs_files.chunk_calls) == 0 &&
+              atomic_load(&rs_files.finish_calls) == 2 &&
+              atomic_load(&rs_files.abort_calls) == 0 &&
+              st.requests_handled == 3u,
+              "zero-byte + pipelined keep-alive streaming exact");
+    }
+
+    /* 10. Multi-threaded TSan stress across shared streaming router */
+    {
+        h7_reset_state(&rs_files);
+        pthread_t threads[4];
+        H7TsanArg args[4];
+        for (int t = 0; t < 4; t++) {
+            args[t].router = &r;
+            args[t].tid    = t;
+            CHECK(pthread_create(&threads[t], NULL, h7_tsan_worker, &args[t]) == 0, "spawn h7 tsan");
+        }
+        for (int t = 0; t < 4; t++) pthread_join(threads[t], NULL);
+        CHECK(atomic_load(&rs_files.begin_calls) == 64 &&
+              atomic_load(&rs_files.finish_calls) + atomic_load(&rs_files.abort_calls) == 64 &&
+              atomic_load(&rs_files.body_ptr_was_null) == 1,
+              "TSan stress: every begun stream reached exactly one of finish or abort in O(1) RAM");
+    }
+
+    CHECK(strcmp(tripi_http_stream_abort_reason_str(TRIPI_HTTP_STREAM_ABORT_TIMEOUT), "timeout") == 0,
+          "abort reason string helper");
+
+    printf("ok (13) Phase 4.1 H7 streaming body-sink routing (Content-Length, chunked, O(1) RAM, caps, timeouts, aborts, pipelining, TSan)\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_pure_validators_and_logs();
@@ -3001,6 +3611,7 @@ int main(void) {
     test_idle_eviction_and_fd_ownership_races();
     test_binary_mkkv_headers_and_body();
     test_phase1_http_hardening();
-    printf("ALL PASS (test_http_framing_unit: 12 groups)\n");
+    test_h7_streaming_body_sink_routing();
+    printf("ALL PASS (test_http_framing_unit: 13 groups)\n");
     return 0;
 }

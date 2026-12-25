@@ -2215,6 +2215,134 @@ static void test_12_turn_recovery_2048_budget_and_nonblocking_owner(void) {
           atomic_load(&slow_cnt));
 }
 
+/* ============================================================================
+ * Test 9: Phase 4.5 (R2+R3) Dual Scoped Query Across All Auth Modes,
+ *         Repo Cache Freshness, 40/60 Budget Rollover & Strip Round-Trip
+ * ============================================================================ */
+static void test_dual_scoped_query_auth_modes_and_rollover(void) {
+    char db_dir[256], state_dir[256];
+    make_tmp_dir(db_dir, sizeof(db_dir), "dual_db");
+    make_tmp_dir(state_dir, sizeof(state_dir), "dual_st");
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    CHECK(rs != NULL, "open dual recall store");
+
+    TriPiEpisodicConfig cfg;
+    tripi_episodic_config_default(&cfg);
+    cfg.enabled = true;
+    snprintf(cfg.state_dir, sizeof(cfg.state_dir), "%s", state_dir);
+
+    TriPiEpisodicBackendOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.recall_store = rs;
+
+    TriPiEpisodicArchive *arch = tripi_episodic_archive_create(&cfg, &ops, NULL, 0);
+    CHECK(arch != NULL, "create episodic archive for dual query test");
+
+    /* Scopes matching all 3 auth modes: SCOPED, LEGACY_KEY, NONE */
+    TriPiRecallScope sc_scoped, sc_legacy, sc_none, sc_repo;
+    sc_repo = tripi_recall_scope_repo();
+    CHECK(tripi_recall_scope_init_conversation(&sc_scoped, "tenant_acme", "conv_s1", true) == 0, "sc_scoped");
+    CHECK(tripi_recall_scope_init_conversation(&sc_legacy, "auth_aabbccddeeff0011", "conv_l1", true) == 0, "sc_legacy");
+    CHECK(tripi_recall_scope_init_conversation(&sc_none,   "default", "conv_n1", true) == 0, "sc_none");
+
+    const char *r1 = "REPO_DOC_ALPHA_111: TriPi CIX P1 Sky1 runs 8x A720 + 4x A520.\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_repo, "sky1.md", r1, strlen(r1),
+                                          NULL, NULL, 1200, 128) >= 1, "ingest repo doc 1");
+
+    TriPiEpisodicTriggerCtx trig = { .logical_history_tokens = 1800, .effective_ctx_limit = 2048 };
+    TriPiEpisodicTurnInput t_s = make_turn(TRIPI_EP_ROLE_USER, "ts-1", "SCOPED_EP_TOKEN_301 belongs strictly to tenant_acme");
+    TriPiEpisodicTurnInput t_l = make_turn(TRIPI_EP_ROLE_USER, "tl-1", "LEGACY_EP_TOKEN_302 belongs strictly to legacy auth key");
+    TriPiEpisodicTurnInput t_n = make_turn(TRIPI_EP_ROLE_USER, "tn-1", "NONE_EP_TOKEN_303 belongs strictly to local default conv");
+
+    CHECK(tripi_episodic_enqueue_committed(arch, &sc_scoped, &t_s, &trig, NULL) == 0, "enq scoped");
+    CHECK(tripi_episodic_enqueue_committed(arch, &sc_legacy, &t_l, &trig, NULL) == 0, "enq legacy");
+    CHECK(tripi_episodic_enqueue_committed(arch, &sc_none,   &t_n, &trig, NULL) == 0, "enq none");
+    CHECK(tripi_episodic_archive_flush(arch, 5000u) == 0, "flush dual archive");
+
+    /* 1. Dual query separates private episodic hits & repo hits without cross-auth-mode leakage */
+    TriPiRecallHit *ep_h = NULL, *rp_h = NULL;
+    int n_ep = 0, n_rp = 0;
+    const char *q1 = "SCOPED_EP_TOKEN_301 REPO_DOC_ALPHA_111";
+    CHECK(tripi_episodic_query_dual_scoped(arch, &sc_scoped, q1, strlen(q1), 4, 4, true,
+                                           &ep_h, &n_ep, &rp_h, &n_rp) == 0, "dual query scoped");
+    CHECK(hits_contain(ep_h, n_ep, "SCOPED_EP_TOKEN_301") &&
+          !hits_contain(ep_h, n_ep, "LEGACY_EP_TOKEN_302") &&
+          !hits_contain(ep_h, n_ep, "NONE_EP_TOKEN_303") &&
+          !hits_contain(ep_h, n_ep, "REPO_DOC_ALPHA_111"),
+          "ep hits contain ONLY tenant_acme episodic turns");
+    CHECK(hits_contain(rp_h, n_rp, "REPO_DOC_ALPHA_111") &&
+          !hits_contain(rp_h, n_rp, "SCOPED_EP_TOKEN_301"),
+          "repo hits contain ONLY trusted repo docs");
+
+    /* Feed dual query directly into 40/60 dual budget packer + verify capture strips <tripi_recall> */
+    TriPiRecallDualBudget db;
+    CHECK(tripi_recall_compute_dual_budget(4096, 4096, 128, 256, -1, -1, -1, &db) > 0, "dual budget");
+    char *merged = NULL;
+    size_t merged_len = 0u;
+    TriPiRecallScope sc_scoped_priv = sc_scoped;
+    sc_scoped_priv.allow_repo = false;
+    CHECK(tripi_recall_pack_dual_user_turn_scoped(
+              rs, &sc_scoped_priv, "Summarize Sky1 architecture", 27,
+              ep_h, n_ep, rp_h, n_rp, &db, NULL, NULL,
+              &merged, &merged_len, NULL, 0u, NULL, NULL) == 0 && merged != NULL,
+          "dual pack from episodic_query_dual_scoped");
+
+    TriPiEpisodicTurnInput re_in = make_turn(TRIPI_EP_ROLE_USER, "ts-2", merged);
+    TriPiEpisodicSpan cap_sp;
+    TriPiEpisodicRejectReason rej = TRIPI_EP_REJECT_NONE;
+    CHECK(tripi_episodic_capture_turn(&sc_scoped_priv, &re_in, &cap_sp, &rej) == 0,
+          "capture turn after dual pack");
+    CHECK(cap_sp.stripped_recall &&
+          strstr(cap_sp.text, "SCOPED_EP_TOKEN_301") == NULL &&
+          strstr(cap_sp.text, "REPO_DOC_ALPHA_111") == NULL &&
+          strstr(cap_sp.text, "Summarize Sky1 architecture") != NULL,
+          "episodic capture cleanly strips dual-packed <tripi_recall> block");
+    tripi_episodic_span_free(&cap_sp);
+    free(merged);
+    tripi_recall_hits_free(ep_h, n_ep);
+    tripi_recall_hits_free(rp_h, n_rp);
+
+    /* 2. Verify legacy & none scopes see ONLY their own turns */
+    CHECK(tripi_episodic_query_dual_scoped(arch, &sc_legacy, "LEGACY_EP_TOKEN_302", 19, 4, 4, true,
+                                           &ep_h, &n_ep, &rp_h, &n_rp) == 0 &&
+          hits_contain(ep_h, n_ep, "LEGACY_EP_TOKEN_302") &&
+          !hits_contain(ep_h, n_ep, "SCOPED_EP_TOKEN_301"),
+          "legacy scope sees own episodic turn only");
+    tripi_recall_hits_free(ep_h, n_ep);
+    tripi_recall_hits_free(rp_h, n_rp);
+
+    CHECK(tripi_episodic_query_dual_scoped(arch, &sc_none, "NONE_EP_TOKEN_303", 17, 4, 4, true,
+                                           &ep_h, &n_ep, &rp_h, &n_rp) == 0 &&
+          hits_contain(ep_h, n_ep, "NONE_EP_TOKEN_303") &&
+          !hits_contain(ep_h, n_ep, "LEGACY_EP_TOKEN_302"),
+          "none scope sees own episodic turn only");
+    tripi_recall_hits_free(ep_h, n_ep);
+    tripi_recall_hits_free(rp_h, n_rp);
+
+    /* 3. Repo search cache freshness: ingest NEW repo doc AFTER caching repo query -> immediately visible! */
+    const char *q_fresh = "REPO_FRESH_INGEST_999";
+    TriPiRecallHit *fh = NULL;
+    int nfh = 0;
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo, q_fresh, strlen(q_fresh), 4, true, &fh, &nfh) == 0 &&
+          !hits_contain(fh, nfh, "REPO_FRESH_INGEST_999"),
+          "before ingest: fresh repo marker absent");
+    tripi_recall_hits_free(fh, nfh);
+
+    const char *r2 = "REPO_FRESH_INGEST_999: Newly indexed repo document invalidates repo cache.\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_repo, "fresh.md", r2, strlen(r2),
+                                          NULL, NULL, 1200, 128) >= 1, "ingest fresh repo doc");
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo, q_fresh, strlen(q_fresh), 4, true, &fh, &nfh) == 0 &&
+          hits_contain(fh, nfh, "REPO_FRESH_INGEST_999"),
+          "after repo ingest: episodic_query_scoped immediately sees fresh repo doc");
+    tripi_recall_hits_free(fh, nfh);
+
+    tripi_episodic_archive_destroy(arch);
+    tripi_recall_store_close(rs);
+    rm_tree(db_dir);
+    rm_tree(state_dir);
+}
+
 int main(void) {
     test_config_defaults_and_pressure();
     test_capture_provenance_and_refusals();
@@ -2224,6 +2352,7 @@ int main(void) {
     test_wipe_vs_inflight_write_race_torture();
     test_restart_recovery_caps_compaction_and_http_handler();
     test_12_turn_recovery_2048_budget_and_nonblocking_owner();
+    test_dual_scoped_query_auth_modes_and_rollover();
 
     int passed = atomic_load(&g_pass);
     int failed = atomic_load(&g_fail);

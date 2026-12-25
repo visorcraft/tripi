@@ -805,8 +805,42 @@ static void test_access_policy_matrix(void) {
     CHECK_EQ_INT(dec.status, 403);
 
     TriPiHttpReq r_rec_q = make_req("POST", "/v1/recall?q=x", "tok-infer-only", NULL, NULL);
-    CHECK(tripi_auth_authorize_http(&auth, &r_rec_q, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_rec_q, NULL, &p, &dec), 0);
+    CHECK_STREQ(p.tenant_id, "t-inf");
+
+    /* /v1/recall/reindex requires ADMIN scope in scoped mode (403 for inference-only) */
+    TriPiHttpReq r_rec_reidx = make_req("POST", "/v1/recall/reindex", "tok-infer-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_rec_reidx, NULL, &p, &dec) != 0);
     CHECK_EQ_INT(dec.status, 403);
+
+    /* Phase 4.1/4.2/4.4 route classifications: /v1/files, /v1/batches, /v1/rerank, /rerank -> INFERENCE;
+     * /v1/admin/recall/migrate, /api/blobs/..., /api/{create,copy,delete,pull,push} -> ADMIN. */
+    const char *p4_inf_paths[] = {
+        "/v1/files", "/v1/files/file_abc123", "/v1/files/file_abc123/content",
+        "/v1/batches", "/v1/batches/batch_01", "/v1/batches/batch_01/cancel",
+        "/v1/rerank", "/v1/rerank?top_n=5", "/rerank", "/rerank?top_n=3"
+    };
+    for (size_t i = 0; i < sizeof(p4_inf_paths) / sizeof(p4_inf_paths[0]); i++) {
+        CHECK_EQ_INT(tripi_auth_classify_route("POST", p4_inf_paths[i], NULL), TRIPI_AUTH_ROUTE_INFERENCE);
+        TriPiHttpReq ri = make_req("POST", p4_inf_paths[i], "tok-infer-only", NULL, NULL);
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &ri, NULL, &p, &dec), 0);
+        TriPiHttpReq rm = make_req("POST", p4_inf_paths[i], "tok-metrics-only", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &rm, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+    }
+    const char *p4_adm_paths[] = {
+        "/v1/admin/recall/migrate", "/v1/admin/recall/migrate?dry=1",
+        "/health/%2e%2e/v1/admin/recall/migrate",
+        "/api/blobs/sha256:0123456789abcdef", "/api/create", "/api/copy",
+        "/api/delete", "/api/pull", "/api/push",
+        "//api/blobs/sha256:deadbeef", "/v1/files/%2e%2e/admin/recall/migrate"
+    };
+    for (size_t i = 0; i < sizeof(p4_adm_paths) / sizeof(p4_adm_paths[0]); i++) {
+        CHECK_EQ_INT(tripi_auth_classify_route("POST", p4_adm_paths[i], NULL), TRIPI_AUTH_ROUTE_ADMIN);
+        TriPiHttpReq ri = make_req("POST", p4_adm_paths[i], "tok-infer-only", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &ri, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+    }
 
     TriPiHttpReq r_met_q = make_req("GET", "/metrics?format=prom", "tok-infer-only", NULL, NULL);
     CHECK(tripi_auth_authorize_http(&auth, &r_met_q, NULL, &p, &dec) != 0);
@@ -834,6 +868,18 @@ static void test_access_policy_matrix(void) {
 
     TriPiHttpReq r_blob = make_req("POST", "/api/blobs/sha256:abcd", "tok-admin-only", NULL, NULL);
     CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_blob, NULL, &p, &dec), 0);
+    const char *p4_adm_allow[] = {
+        "/v1/admin/recall/migrate", "/api/create", "/api/copy", "/api/delete",
+        "/api/pull", "/api/push", "/api/blobs/sha256:abcd", "/v1/recall/reindex"
+    };
+    for (size_t i = 0; i < sizeof(p4_adm_allow) / sizeof(p4_adm_allow[0]); i++) {
+        TriPiHttpReq ra = make_req("POST", p4_adm_allow[i], "tok-admin-only", NULL, NULL);
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &ra, NULL, &p, &dec), 0);
+    }
+    /* Admin-only key (without inference) is denied on partitioned /v1/recall/query and /v1/files */
+    TriPiHttpReq r_adm_rec = make_req("POST", "/v1/recall/query", "tok-admin-only", NULL, NULL);
+    CHECK(tripi_auth_authorize_http(&auth, &r_adm_rec, NULL, &p, &dec) != 0);
+    CHECK_EQ_INT(dec.status, 403);
     /* Still denied on inference and metrics */
     r_chat = make_req("POST", "/v1/chat/completions", "tok-admin-only", NULL, NULL);
     CHECK(tripi_auth_authorize_http(&auth, &r_chat, NULL, &p, &dec) != 0);
@@ -870,7 +916,8 @@ static void test_access_policy_matrix(void) {
 
     /* Valid legacy key DENIED (403) on /v1/admin/... and model mutation — even with X-Tenant-Id: admin! */
     const char *admin_paths[] = {
-        "/v1/admin/drain", "/v1/admin/models/m1/unload", "/api/create", "/api/delete", "/api/pull", "/api/blobs/x"
+        "/v1/admin/drain", "/v1/admin/models/m1/unload", "/v1/admin/recall/migrate",
+        "/api/create", "/api/copy", "/api/delete", "/api/pull", "/api/push", "/api/blobs/x"
     };
     for (size_t i = 0; i < sizeof(admin_paths) / sizeof(admin_paths[0]); i++) {
         TriPiHttpReq r_leg_adm = make_req("POST", admin_paths[i], "legacy-master-key", NULL, "admin");
@@ -1006,46 +1053,123 @@ static void test_tenant_spoof_and_legacy_parity(void) {
 }
 
 /* ============================================================================
- * 6. Scoped-Mode Recall / Tool-Archive / MCP Isolation Guard
+ * 6. R2 Partitioned Recall / Tool-Archive / Scope-Isolation Policy
  * ============================================================================ */
 static void test_recall_isolation_guard(void) {
-    char h1[TRIPI_SHA256_HEX];
-    sha256_str_hex("recall-guard-key", h1);
-    char cfg[512], err[256], diag[256];
+    char h1[TRIPI_SHA256_HEX], h_met[TRIPI_SHA256_HEX], h_inf[TRIPI_SHA256_HEX];
+    sha256_str_hex("recall-full-key", h1);
+    sha256_str_hex("recall-metrics-key", h_met);
+    sha256_str_hex("recall-infer-key", h_inf);
+    char cfg[1536], err[256], diag[256];
     int st = 0;
     bool inject = true, eff_auto = true;
     TriPiAuth auth = {0};
 
-    /* Scoped mode: deny recall store, tool archive, MCP endpoints, explicit requests, & auto-recall */
     snprintf(cfg, sizeof(cfg),
-        "{\"keys\":[{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
-        "\"scopes\":[\"inference\",\"metrics\",\"admin\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000}]}", h1);
+        "{\"keys\":["
+        "{\"key_sha256\":\"%s\",\"tenant_id\":\"acme\","
+        " \"scopes\":[\"inference\",\"metrics\",\"admin\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "{\"key_sha256\":\"%s\",\"tenant_id\":\"obs\","
+        " \"scopes\":[\"metrics\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000},"
+        "{\"key_sha256\":\"%s\",\"tenant_id\":\"beta\","
+        " \"scopes\":[\"inference\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000}"
+        "]}", h1, h_met, h_inf);
     CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
 
+    /* Unscoped shared recall guard still fails closed (403) in scoped mode */
     CHECK(!tripi_auth_recall_allowed(&auth, &st, err, sizeof(err)));
     CHECK_EQ_INT(st, 403);
+    CHECK(tripi_auth_route_requires_quota(TRIPI_AUTH_ROUTE_RECALL));
 
-    /* All 5 MCP / recall endpoints return 403 in scoped mode even with full scopes */
-    const char *recall_eps[] = {
-        "/v1/recall/query", "/v1/recall/ingest", "/v1/recall/compress",
-        "/v1/recall/range", "/v1/recall/reindex"
+    /* Partitioned tenant/conversation recall endpoints PERMITTED with inference scope + valid tenant_id */
+    const char *part_eps[] = {
+        "/v1/recall/query", "/v1/recall/ingest", "/v1/recall/compress", "/v1/recall/range"
     };
-    for (size_t i = 0; i < sizeof(recall_eps) / sizeof(recall_eps[0]); i++) {
-        TriPiHttpReq r = make_req("POST", recall_eps[i], "recall-guard-key", NULL, NULL);
+    for (size_t i = 0; i < sizeof(part_eps) / sizeof(part_eps[0]); i++) {
+        TriPiHttpReq r = make_req("POST", part_eps[i], "recall-infer-key", NULL, "beta");
         TriPiAuthPrincipal p;
         TriPiHttpAuthzDecision dec;
-        CHECK(tripi_auth_authorize_http(&auth, &r, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r, NULL, &p, &dec), 0);
+        CHECK_STREQ(p.tenant_id, "beta");
+
+        /* Cross-tenant header spoof rejected 403 */
+        TriPiHttpReq r_spoof = make_req("POST", part_eps[i], "recall-infer-key", NULL, "acme");
+        CHECK(tripi_auth_authorize_http(&auth, &r_spoof, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+
+        /* Metrics-only key (no inference scope) rejected 403 */
+        TriPiHttpReq r_met = make_req("POST", part_eps[i], "recall-metrics-key", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &r_met, NULL, &p, &dec) != 0);
         CHECK_EQ_INT(dec.status, 403);
     }
 
-    /* Per-request check (OpenAI & Ollama): auto-recall suppressed; explicit recall -> 403 */
+    /* /v1/recall/reindex requires admin scope + admin_enabled in scoped mode */
+    {
+        TriPiAuthPrincipal p;
+        TriPiHttpAuthzDecision dec;
+        TriPiHttpReq r_inf_re = make_req("POST", "/v1/recall/reindex", "recall-infer-key", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &r_inf_re, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+
+        TriPiHttpReq r_adm_re = make_req("POST", "/v1/recall/reindex", "recall-full-key", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &r_adm_re, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 503);
+
+        CHECK_EQ_INT(tripi_auth_set_admin_enabled(&auth, true), 0);
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_adm_re, NULL, &p, &dec), 0);
+        CHECK_EQ_INT(tripi_auth_set_admin_enabled(&auth, false), 0);
+    }
+
+    /* Per-request check: NULL principal still fails closed; valid scoped principal PERMITTED */
     CHECK_EQ_INT(tripi_auth_check_recall_request(&auth, NULL, false, true, &inject, &st, err, sizeof(err)), 0);
     CHECK(!inject);
     CHECK(tripi_auth_check_recall_request(&auth, NULL, true, false, &inject, &st, err, sizeof(err)) != 0);
     CHECK_EQ_INT(st, 403);
     CHECK(!inject);
 
-    /* Startup config check: strict_reject=true rejects --recall-auto; strict_reject=false disables it */
+    {
+        TriPiHttpReq r_ok = make_req("POST", "/v1/chat/completions", "recall-infer-key", NULL, NULL);
+        TriPiAuthPrincipal p_ok;
+        TriPiHttpAuthzDecision dec;
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_ok, NULL, &p_ok, &dec), 0);
+        CHECK_EQ_INT(tripi_auth_check_recall_request(&auth, &p_ok, false, true, &inject, &st, err, sizeof(err)), 0);
+        CHECK(inject);
+        CHECK_EQ_INT(tripi_auth_check_recall_request(&auth, &p_ok, true, false, &inject, &st, err, sizeof(err)), 0);
+        CHECK(inject);
+
+        /* Resolve scoped recall partitions cleanly in SCOPED mode */
+        TriPiAuthRecallScopePolicy pol;
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_ok, &r_ok, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, "conv-42", 7, NULL, true, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_CONVERSATION);
+        CHECK_STREQ(pol.tenant_id, "beta");
+        CHECK_STREQ(pol.conv_id, "conv-42");
+        CHECK(pol.is_private);
+        CHECK(!pol.allow_repo_read);
+
+        /* Scoped principal CANNOT write into global repo */
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_ok, &r_ok, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, NULL, 0, "repo", false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 403);
+
+        /* Scoped principal CANNOT spoof body tenant_id */
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_ok, &r_ok, TRIPI_AUTH_RECALL_OP_INGEST,
+            "acme", 4, "conv-1", 6, NULL, false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 403);
+
+        /* Scoped query allows allow_repo_read when requested */
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_ok, &r_ok, TRIPI_AUTH_RECALL_OP_QUERY,
+            NULL, 0, NULL, 0, NULL, true, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_TENANT);
+        CHECK_STREQ(pol.tenant_id, "beta");
+        CHECK(pol.is_private && pol.allow_repo_read);
+    }
+
+    /* Startup config check: strict_reject=true rejects global --recall-auto; strict_reject=false disables it */
     CHECK_EQ_INT(tripi_auth_validate_startup_recall_config(
         &auth, true, false, true, true, &eff_auto, diag, sizeof(diag)), -1);
     CHECK(!eff_auto);
@@ -1061,7 +1185,7 @@ static void test_recall_isolation_guard(void) {
     CHECK(!eff_auto);
     tripi_auth_destroy(&auth);
 
-    /* Legacy modes: recall allowed */
+    /* LEGACY_KEY mode: scoped ingests NEVER leak or fall back into global repo */
     CHECK_EQ_INT(tripi_auth_init_legacy_key(&auth, "leg-key", err, sizeof(err)), 0);
     CHECK(tripi_auth_recall_allowed(&auth, &st, err, sizeof(err)));
     CHECK_EQ_INT(st, 200);
@@ -1070,6 +1194,98 @@ static void test_recall_isolation_guard(void) {
     CHECK_EQ_INT(tripi_auth_validate_startup_recall_config(
         &auth, true, false, true, true, &eff_auto, diag, sizeof(diag)), 0);
     CHECK(eff_auto);
+    {
+        TriPiHttpReq r_leg = make_req("POST", "/v1/recall/ingest", "leg-key", NULL, NULL);
+        TriPiAuthPrincipal p_leg;
+        TriPiHttpAuthzDecision dec;
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_leg, NULL, &p_leg, &dec), 0);
+
+        TriPiAuthRecallScopePolicy pol;
+        /* Unspecified scope ingest under LEGACY_KEY stays inside private derived tenant partition */
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_leg, &r_leg, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, NULL, 0, NULL, true, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_TENANT);
+        CHECK(pol.is_private && !pol.allow_repo_read);
+        CHECK(strncmp(pol.tenant_id, "auth_", 5u) == 0);
+
+        /* Conversation-scoped ingest under LEGACY_KEY stays strictly partitioned */
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_leg, &r_leg, TRIPI_AUTH_RECALL_OP_INGEST,
+            "team-x", 6, "conv-9", 6, "conversation", false, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_CONVERSATION);
+        CHECK(pol.is_private && !pol.allow_repo_read);
+        CHECK_STREQ(pol.conv_id, "conv-9");
+
+        /* Explicit scope='repo' on ingest in LEGACY_KEY mode REJECTED (never writes global repo) */
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_leg, &r_leg, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, NULL, 0, "repo", false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 403);
+
+        /* Malformed tenant/conv in LEGACY_KEY mode fails closed 400 (NEVER falls back to repo) */
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_leg, &r_leg, TRIPI_AUTH_RECALL_OP_INGEST,
+            "../evil", 7, NULL, 0, NULL, false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 400);
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_leg, &r_leg, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, "../badconv", 10, NULL, false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 400);
+    }
+    tripi_auth_destroy(&auth);
+
+    /* NONE mode: scoped ingests NEVER leak or fall back into global repo! */
+    CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
+    {
+        TriPiHttpReq r_none = make_req("POST", "/v1/recall/ingest", NULL, NULL, NULL);
+        TriPiAuthPrincipal p_none;
+        TriPiHttpAuthzDecision dec;
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_none, NULL, &p_none, &dec), 0);
+
+        TriPiAuthRecallScopePolicy pol;
+        /* Tenant-scoped ingest in NONE mode -> private TENANT partition (NOT global repo!) */
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            "team-local", 10, NULL, 0, NULL, false, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_TENANT);
+        CHECK(pol.is_private && !pol.allow_repo_read);
+        CHECK_STREQ(pol.tenant_id, "team-local");
+
+        /* Conversation-scoped ingest in NONE mode (even without explicit tenant) -> private CONV */
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, "sess-1", 6, NULL, false, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_CONVERSATION);
+        CHECK(pol.is_private && !pol.allow_repo_read);
+        CHECK_STREQ(pol.tenant_id, "default");
+        CHECK_STREQ(pol.conv_id, "sess-1");
+
+        /* Invalid tenant or conflicting scope='repo' with tenant/conv fails closed 400 (NEVER falls back!) */
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            "../bad", 6, NULL, 0, NULL, false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 400);
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            "team-local", 10, NULL, 0, "repo", false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 400);
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, NULL, 0, "tenant", false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 400);
+        CHECK(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, NULL, 0, "conversation", false, &pol, &st, err, sizeof(err)) != 0);
+        CHECK_EQ_INT(st, 400);
+
+        /* Truly unscoped local NONE-mode ingest still targets REPO */
+        CHECK_EQ_INT(tripi_auth_resolve_recall_scope(
+            &auth, &p_none, &r_none, TRIPI_AUTH_RECALL_OP_INGEST,
+            NULL, 0, NULL, 0, NULL, false, &pol, &st, err, sizeof(err)), 0);
+        CHECK_EQ_INT(pol.partition, TRIPI_AUTH_RECALL_PART_REPO);
+        CHECK(!pol.is_private);
+    }
     tripi_auth_destroy(&auth);
 
     g_tests_run++;
@@ -1499,6 +1715,8 @@ static void test_h1_prebody_socketpair_integration(void) {
     CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/chat/completions", false, TRIPI_HTTP_ROUTE_NONE, route_chat_ok, &hctx), 0);
     CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/admin/drain", false, TRIPI_HTTP_ROUTE_ADMIN, route_admin_ok, &hctx), 0);
     CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/recall/query", false, TRIPI_HTTP_ROUTE_NONE, route_chat_ok, &hctx), 0);
+    CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/recall/reindex", false, TRIPI_HTTP_ROUTE_NONE, route_chat_ok, &hctx), 0);
+    CHECK_EQ_INT(tripi_http_router_add_conn(&router, "POST", "/v1/admin/recall/migrate", false, TRIPI_HTTP_ROUTE_ADMIN, route_admin_ok, &hctx), 0);
 
     char resp[4096];
 
@@ -1525,11 +1743,29 @@ static void test_h1_prebody_socketpair_integration(void) {
     CHECK(strstr(resp, "HTTP/1.1 403 Forbidden") != NULL);
     CHECK_EQ_INT(hctx.handler_hits, 0);
 
-    /* 4. Scoped recall endpoint denied BEFORE body read with 403! */
+    /* 4. Scoped /v1/recall/reindex and /v1/admin/recall/migrate denied BEFORE body read with 403! */
+    send_and_dispatch(&router,
+        "POST /v1/recall/reindex HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-API-Key: h1-infer-tok\r\n"
+        "Content-Length: 10485760\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 Forbidden") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 0);
+
+    send_and_dispatch(&router,
+        "POST /v1/admin/recall/migrate HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "X-API-Key: h1-infer-tok\r\n"
+        "Content-Length: 10485760\r\n\r\n", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 403 Forbidden") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 0);
+
+    /* Scoped /v1/recall/query with spoofed tenant denied BEFORE body read with 403! */
     send_and_dispatch(&router,
         "POST /v1/recall/query HTTP/1.1\r\n"
         "Host: localhost\r\n"
         "X-API-Key: h1-infer-tok\r\n"
+        "X-Tenant-Id: victim\r\n"
         "Content-Length: 10485760\r\n\r\n", resp, sizeof(resp));
     CHECK(strstr(resp, "HTTP/1.1 403 Forbidden") != NULL);
     CHECK_EQ_INT(hctx.handler_hits, 0);
@@ -1563,12 +1799,22 @@ static void test_h1_prebody_socketpair_integration(void) {
     CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
     CHECK_EQ_INT(hctx.handler_hits, 2);
 
+    /* 8. Authorized partitioned /v1/recall/query over H1 socket -> 200 OK */
+    send_and_dispatch(&router,
+        "POST /v1/recall/query HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Authorization: Bearer h1-infer-tok\r\n"
+        "X-Tenant-Id: acme\r\n"
+        "Content-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+    CHECK_EQ_INT(hctx.handler_hits, 3);
+
     TriPiAuthQuotaSnapshot snap;
     CHECK_EQ_INT(tripi_auth_tenant_quota_snapshot(&auth, "acme", &snap), 0);
     CHECK_EQ_U64(snap.in_flight, 0);
-    CHECK_EQ_U64(snap.total_acquires, 2);
-    CHECK_EQ_U64(snap.total_releases, 2);
-    CHECK_EQ_U64(snap.tokens_in_window, 60);
+    CHECK_EQ_U64(snap.total_acquires, 3);
+    CHECK_EQ_U64(snap.total_releases, 3);
+    CHECK_EQ_U64(snap.tokens_in_window, 90);
 
     tripi_auth_destroy(&auth);
     g_tests_run++;

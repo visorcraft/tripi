@@ -256,6 +256,17 @@ bool tripi_auth_tenant_id_valid(const char *s, size_t len) {
     return true;
 }
 
+bool tripi_auth_conv_id_valid(const char *s, size_t len) {
+    if (!s || len == 0u || len > TRIPI_AUTH_CONV_MAX_LEN) return false;
+    if (!auth_is_alnum((unsigned char)s[0])) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\0' || !auth_is_safe_id_char(c)) return false;
+        if (i + 1u < len && s[i] == '.' && s[i + 1u] == '.') return false;
+    }
+    return true;
+}
+
 static bool auth_key_id_valid(const char *s, size_t len) {
     if (!s || len == 0u || len > TRIPI_AUTH_KEY_ID_MAX_LEN) return false;
     if (!auth_is_alnum((unsigned char)s[0])) return false;
@@ -1929,7 +1940,7 @@ TriPiAuthRouteClass tripi_auth_classify_route(const char *method, const char *pa
 }
 
 bool tripi_auth_route_requires_quota(TriPiAuthRouteClass rc) {
-    return (rc == TRIPI_AUTH_ROUTE_INFERENCE);
+    return (rc == TRIPI_AUTH_ROUTE_INFERENCE || rc == TRIPI_AUTH_ROUTE_RECALL);
 }
 
 static bool cors_origin_matches(const AuthCorsState *cs, const char *origin,
@@ -2475,12 +2486,50 @@ int tripi_auth_authorize_extracted(const TriPiAuth *auth,
         }
     }
 
-    /* 5b. Scoped-mode recall / tool-archive isolation guard (until R2 lands) */
+    /* 5b. R2 Scoped-mode strictly partitioned recall & tool-archive authorization:
+     *     - /v1/recall/reindex targets global trusted repo from filesystem paths ->
+     *       requires explicit TRIPI_AUTH_SCOPE_ADMIN + admin_enabled (403 / 503).
+     *     - Tenant/conversation partitioned recall endpoints (/v1/recall/query, ingest,
+     *       compress, range) require TRIPI_AUTH_SCOPE_INFERENCE + valid authenticated
+     *       principal tenant_id (header tenant spoofing was already rejected in 5a). */
     if (rclass == TRIPI_AUTH_ROUTE_RECALL) {
-        set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 403, "Forbidden",
-                     "shared recall and tool archives are disabled in scoped mode until R2 isolation lands",
-                     true);
-        return -1;
+        char norm_rec[512];
+        bool rec_susp = false;
+        auth_normalize_path(path, norm_rec, sizeof(norm_rec), &rec_susp);
+        (void)rec_susp;
+        bool is_reindex = path_exact_or_prefix(path, "/v1/recall/reindex") ||
+                          path_exact_or_prefix(norm_rec, "/v1/recall/reindex");
+        if (is_reindex) {
+            if ((local_p.scopes & TRIPI_AUTH_SCOPE_ADMIN) == 0u) {
+                set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 403, "Forbidden",
+                             "missing required scope: admin (required for /v1/recall/reindex)",
+                             true);
+                return -1;
+            }
+            if (!impl->admin_enabled) {
+                set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 503, "Service Unavailable",
+                             "administration endpoints are disabled by configuration", true);
+                return -1;
+            }
+            set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, true);
+            populate_decision_cors_for_origin(auth, ext, out_decision);
+            return 0;
+        }
+        if ((local_p.scopes & TRIPI_AUTH_SCOPE_INFERENCE) == 0u) {
+            set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 403, "Forbidden",
+                         "missing required scope: inference (required for partitioned recall)",
+                         true);
+            return -1;
+        }
+        if (!tripi_auth_tenant_id_valid(local_p.tenant_id, strlen(local_p.tenant_id))) {
+            set_decision(out_decision, TRIPI_HTTP_AUTHZ_DENY, 403, "Forbidden",
+                         "authenticated principal lacks a valid tenant_id for partitioned recall",
+                         true);
+            return -1;
+        }
+        set_decision(out_decision, TRIPI_HTTP_AUTHZ_ALLOW, 200, "OK", NULL, true);
+        populate_decision_cors_for_origin(auth, ext, out_decision);
+        return 0;
     }
 
     /* 5c. Scope & admin_enabled matrix */
@@ -2761,7 +2810,7 @@ bool tripi_auth_can_mutate_model(const TriPiAuth *auth, const TriPiAuthPrincipal
 }
 
 /* ============================================================================
- * Scoped-Mode Recall & Tool-Archive Isolation Guard (Until R2 Lands)
+ * R2 Partitioned Recall & Tool-Archive Isolation Policy
  * ============================================================================ */
 
 bool tripi_auth_recall_allowed(const TriPiAuth *auth, int *out_http_status,
@@ -2775,11 +2824,342 @@ bool tripi_auth_recall_allowed(const TriPiAuth *auth, int *out_http_status,
     if (auth->impl->mode == TRIPI_AUTH_MODE_SCOPED) {
         if (out_http_status) *out_http_status = 403;
         auth_set_err(err_buf, err_cap,
-                     "shared recall, tool archives, and auto-injection are disabled in scoped mode until R2 tenant isolation lands");
+                     "unscoped shared recall is disabled in scoped mode; use R2 tenant/conversation partitioned recall");
         return false;
     }
     if (out_http_status) *out_http_status = 200;
     return true;
+}
+
+bool tripi_auth_recall_allowed_for_principal(const TriPiAuth *auth,
+                                             const TriPiAuthPrincipal *principal,
+                                             TriPiAuthRecallOp op,
+                                             int *out_http_status,
+                                             char *err_buf,
+                                             size_t err_cap) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_http_status) *out_http_status = 200;
+    if (!auth || !auth->impl) {
+        if (out_http_status) *out_http_status = 500;
+        auth_set_err(err_buf, err_cap, "authentication subsystem not initialized");
+        return false;
+    }
+
+    const struct TriPiAuthImpl *impl = auth->impl;
+    if (impl->mode == TRIPI_AUTH_MODE_SCOPED) {
+        if (!principal || !principal->authenticated) {
+            if (out_http_status) *out_http_status = 401;
+            auth_set_err(err_buf, err_cap, "authentication required for scoped recall");
+            return false;
+        }
+        if (op == TRIPI_AUTH_RECALL_OP_REINDEX) {
+            if ((principal->scopes & TRIPI_AUTH_SCOPE_ADMIN) == 0u) {
+                if (out_http_status) *out_http_status = 403;
+                auth_set_err(err_buf, err_cap, "missing required scope: admin (required for recall reindex)");
+                return false;
+            }
+            if (!impl->admin_enabled) {
+                if (out_http_status) *out_http_status = 503;
+                auth_set_err(err_buf, err_cap, "administration endpoints are disabled by configuration");
+                return false;
+            }
+            return true;
+        }
+        if ((principal->scopes & TRIPI_AUTH_SCOPE_INFERENCE) == 0u) {
+            if (out_http_status) *out_http_status = 403;
+            auth_set_err(err_buf, err_cap, "missing required scope: inference (required for partitioned recall)");
+            return false;
+        }
+        if (!tripi_auth_tenant_id_valid(principal->tenant_id, strlen(principal->tenant_id))) {
+            if (out_http_status) *out_http_status = 403;
+            auth_set_err(err_buf, err_cap, "authenticated principal lacks a valid tenant_id");
+            return false;
+        }
+        return true;
+    }
+
+    if (impl->mode == TRIPI_AUTH_MODE_LEGACY_KEY) {
+        if (!principal || !principal->authenticated) {
+            if (out_http_status) *out_http_status = 401;
+            auth_set_err(err_buf, err_cap, "valid legacy API key required for recall");
+            return false;
+        }
+        return true;
+    }
+
+    return true;
+}
+
+int tripi_auth_resolve_recall_scope(const TriPiAuth *auth,
+                                    const TriPiAuthPrincipal *principal,
+                                    const TriPiHttpReq *req_opt,
+                                    TriPiAuthRecallOp op,
+                                    const char *body_tenant_opt,
+                                    size_t body_tenant_len,
+                                    const char *conv_id_opt,
+                                    size_t conv_id_len,
+                                    const char *requested_scope_opt,
+                                    bool allow_repo_opt,
+                                    TriPiAuthRecallScopePolicy *out_policy,
+                                    int *out_http_status,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    enum { REQ_SCOPE_AUTO = 0, REQ_SCOPE_REPO = 1, REQ_SCOPE_TENANT = 2, REQ_SCOPE_CONV = 3 };
+
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_http_status) *out_http_status = 500;
+    if (out_policy) memset(out_policy, 0, sizeof(*out_policy));
+
+    if (!auth || !auth->impl || !out_policy) {
+        auth_set_err(err_buf, err_cap, "invalid arguments to tripi_auth_resolve_recall_scope");
+        return -1;
+    }
+
+    /* 1. Validate optional requested_scope string strictly (fail closed on unknown values) */
+    int req_scope = REQ_SCOPE_AUTO;
+    if (requested_scope_opt && requested_scope_opt[0] != '\0') {
+        if (strcmp(requested_scope_opt, "auto") == 0) {
+            req_scope = REQ_SCOPE_AUTO;
+        } else if (strcmp(requested_scope_opt, "repo") == 0) {
+            req_scope = REQ_SCOPE_REPO;
+        } else if (strcmp(requested_scope_opt, "tenant") == 0) {
+            req_scope = REQ_SCOPE_TENANT;
+        } else if (strcmp(requested_scope_opt, "conversation") == 0) {
+            req_scope = REQ_SCOPE_CONV;
+        } else {
+            if (out_http_status) *out_http_status = 400;
+            auth_set_err(err_buf, err_cap,
+                         "invalid recall scope '%s' (expected auto, repo, tenant, or conversation)",
+                         requested_scope_opt);
+            return -1;
+        }
+    }
+
+    /* 2. Validate optional conversation_id strictly (never fall back on invalid/NUL conv_id) */
+    bool has_conv = (conv_id_len > 0u);
+    if (has_conv) {
+        if (!conv_id_opt || memchr(conv_id_opt, '\0', conv_id_len) != NULL ||
+            !tripi_auth_conv_id_valid(conv_id_opt, conv_id_len)) {
+            if (out_http_status) *out_http_status = 400;
+            auth_set_err(err_buf, err_cap, "invalid conversation_id for recall scope");
+            return -1;
+        }
+    }
+
+    /* 3. Principal & scope gate */
+    int p_st = 200;
+    if (!tripi_auth_recall_allowed_for_principal(auth, principal, op, &p_st, err_buf, err_cap)) {
+        if (out_http_status) *out_http_status = p_st;
+        return -1;
+    }
+
+    const struct TriPiAuthImpl *impl = auth->impl;
+    bool has_hdr_ten  = (req_opt && (req_opt->has_tenant_hdr || req_opt->tenant_hdr[0] != '\0' ||
+                                     req_opt->tenant_hdr_truncated));
+    bool has_body_ten = (body_tenant_opt != NULL && body_tenant_len > 0u);
+    bool has_explicit_ten = (has_hdr_ten || has_body_ten);
+    bool is_write = (op == TRIPI_AUTH_RECALL_OP_INGEST ||
+                     op == TRIPI_AUTH_RECALL_OP_COMPRESS ||
+                     op == TRIPI_AUTH_RECALL_OP_DELETE);
+
+    /* Reject explicit empty X-Tenant-Id header across ALL modes (never fall back to global repo) */
+    if (req_opt && req_opt->has_tenant_hdr && req_opt->tenant_hdr[0] == '\0' &&
+        !req_opt->tenant_hdr_truncated) {
+        if (out_http_status) *out_http_status = 400;
+        auth_set_err(err_buf, err_cap, "empty tenant header is invalid for scoped recall");
+        return -1;
+    }
+
+    /* 4. REINDEX: strictly trusted REPO partition only (never private partitions) */
+    if (op == TRIPI_AUTH_RECALL_OP_REINDEX) {
+        if (req_scope == REQ_SCOPE_TENANT || req_scope == REQ_SCOPE_CONV || has_conv) {
+            if (out_http_status) *out_http_status = 403;
+            auth_set_err(err_buf, err_cap,
+                         "recall reindex is restricted to trusted repository scope");
+            return -1;
+        }
+        out_policy->partition       = TRIPI_AUTH_RECALL_PART_REPO;
+        out_policy->is_private      = false;
+        out_policy->allow_repo_read = false;
+        if (out_http_status) *out_http_status = 200;
+        return 0;
+    }
+
+    /* 5. Mode-specific fail-closed partition resolution */
+    if (impl->mode == TRIPI_AUTH_MODE_SCOPED) {
+        char eff_ten[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+        int  tst = 200;
+        if (tripi_auth_resolve_tenant(auth, principal, req_opt,
+                                      body_tenant_opt, body_tenant_len,
+                                      eff_ten, sizeof(eff_ten), &tst, err_buf, err_cap) != 0) {
+            if (out_http_status) *out_http_status = tst;
+            return -1;
+        }
+        if (req_scope == REQ_SCOPE_REPO) {
+            if (op != TRIPI_AUTH_RECALL_OP_QUERY) {
+                if (out_http_status) *out_http_status = 403;
+                auth_set_err(err_buf, err_cap,
+                             "scoped principals cannot target global repo scope for write/range/delete recall");
+                return -1;
+            }
+            if (has_conv) {
+                if (out_http_status) *out_http_status = 400;
+                auth_set_err(err_buf, err_cap,
+                             "cannot combine scope='repo' with conversation_id");
+                return -1;
+            }
+            out_policy->partition       = TRIPI_AUTH_RECALL_PART_REPO;
+            out_policy->is_private      = false;
+            out_policy->allow_repo_read = true;
+            if (out_http_status) *out_http_status = 200;
+            return 0;
+        }
+        if (has_conv || req_scope == REQ_SCOPE_CONV) {
+            if (!has_conv) {
+                if (out_http_status) *out_http_status = 400;
+                auth_set_err(err_buf, err_cap,
+                             "conversation_id is required when scope='conversation'");
+                return -1;
+            }
+            out_policy->partition = TRIPI_AUTH_RECALL_PART_CONVERSATION;
+            snprintf(out_policy->tenant_id, sizeof(out_policy->tenant_id), "%s", eff_ten);
+            memcpy(out_policy->conv_id, conv_id_opt, conv_id_len);
+            out_policy->conv_id[conv_id_len] = '\0';
+            out_policy->is_private      = true;
+            out_policy->allow_repo_read = (!is_write && op == TRIPI_AUTH_RECALL_OP_QUERY)
+                                        ? allow_repo_opt : false;
+            if (out_http_status) *out_http_status = 200;
+            return 0;
+        }
+        out_policy->partition = TRIPI_AUTH_RECALL_PART_TENANT;
+        snprintf(out_policy->tenant_id, sizeof(out_policy->tenant_id), "%s", eff_ten);
+        out_policy->is_private      = true;
+        out_policy->allow_repo_read = (!is_write && op == TRIPI_AUTH_RECALL_OP_QUERY)
+                                    ? allow_repo_opt : false;
+        if (out_http_status) *out_http_status = 200;
+        return 0;
+    }
+
+    if (impl->mode == TRIPI_AUTH_MODE_LEGACY_KEY) {
+        char eff_ten[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+        int  tst = 200;
+        if (tripi_auth_resolve_tenant(auth, principal, req_opt,
+                                      body_tenant_opt, body_tenant_len,
+                                      eff_ten, sizeof(eff_ten), &tst, err_buf, err_cap) != 0) {
+            if (out_http_status) *out_http_status = tst;
+            return -1;
+        }
+        if (req_scope == REQ_SCOPE_REPO) {
+            if (is_write || has_explicit_ten || has_conv) {
+                if (out_http_status) *out_http_status = is_write ? 403 : 400;
+                auth_set_err(err_buf, err_cap,
+                             "scoped or authenticated legacy-key recall ingests cannot target global repo");
+                return -1;
+            }
+            if (op == TRIPI_AUTH_RECALL_OP_RANGE) {
+                if (out_http_status) *out_http_status = 403;
+                auth_set_err(err_buf, err_cap,
+                             "tool archive range cannot target global repo in legacy-key mode");
+                return -1;
+            }
+            out_policy->partition       = TRIPI_AUTH_RECALL_PART_REPO;
+            out_policy->is_private      = false;
+            out_policy->allow_repo_read = true;
+            if (out_http_status) *out_http_status = 200;
+            return 0;
+        }
+        if (has_conv || req_scope == REQ_SCOPE_CONV) {
+            if (!has_conv) {
+                if (out_http_status) *out_http_status = 400;
+                auth_set_err(err_buf, err_cap,
+                             "conversation_id is required when scope='conversation'");
+                return -1;
+            }
+            out_policy->partition = TRIPI_AUTH_RECALL_PART_CONVERSATION;
+            snprintf(out_policy->tenant_id, sizeof(out_policy->tenant_id), "%s", eff_ten);
+            memcpy(out_policy->conv_id, conv_id_opt, conv_id_len);
+            out_policy->conv_id[conv_id_len] = '\0';
+            out_policy->is_private      = true;
+            out_policy->allow_repo_read = (!is_write && op == TRIPI_AUTH_RECALL_OP_QUERY)
+                                        ? allow_repo_opt : false;
+            if (out_http_status) *out_http_status = 200;
+            return 0;
+        }
+        /* All LEGACY_KEY ingests, tool-archive ops, deletes, and default queries stay strictly
+         * partitioned inside the derived tenant namespace (never leaking into global repo). */
+        out_policy->partition = TRIPI_AUTH_RECALL_PART_TENANT;
+        snprintf(out_policy->tenant_id, sizeof(out_policy->tenant_id), "%s", eff_ten);
+        out_policy->is_private      = true;
+        out_policy->allow_repo_read = (!is_write && op == TRIPI_AUTH_RECALL_OP_QUERY)
+                                    ? allow_repo_opt : false;
+        if (out_http_status) *out_http_status = 200;
+        return 0;
+    }
+
+    /* TRIPI_AUTH_MODE_NONE:
+     * ANY explicit tenant_id, conversation_id, or "tenant"/"conversation" scope MUST resolve
+     * to a private partition (or fail closed with 400) and NEVER fall back to global repo! */
+    bool scoped_req = (has_explicit_ten || has_conv ||
+                       req_scope == REQ_SCOPE_TENANT || req_scope == REQ_SCOPE_CONV);
+    if (scoped_req) {
+        if (req_scope == REQ_SCOPE_REPO) {
+            if (out_http_status) *out_http_status = 400;
+            auth_set_err(err_buf, err_cap,
+                         "conflicting scope='repo' with explicit tenant or conversation selector");
+            return -1;
+        }
+        if (req_scope == REQ_SCOPE_TENANT && !has_explicit_ten) {
+            if (out_http_status) *out_http_status = 400;
+            auth_set_err(err_buf, err_cap,
+                         "tenant_id is required when scope='tenant' in no-auth mode");
+            return -1;
+        }
+        char eff_ten[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+        int  tst = 200;
+        if (tripi_auth_resolve_tenant(auth, principal, req_opt,
+                                      body_tenant_opt, body_tenant_len,
+                                      eff_ten, sizeof(eff_ten), &tst, err_buf, err_cap) != 0) {
+            if (out_http_status) *out_http_status = tst;
+            return -1;
+        }
+        if (has_conv || req_scope == REQ_SCOPE_CONV) {
+            if (!has_conv) {
+                if (out_http_status) *out_http_status = 400;
+                auth_set_err(err_buf, err_cap,
+                             "conversation_id is required when scope='conversation'");
+                return -1;
+            }
+            out_policy->partition = TRIPI_AUTH_RECALL_PART_CONVERSATION;
+            snprintf(out_policy->tenant_id, sizeof(out_policy->tenant_id), "%s", eff_ten);
+            memcpy(out_policy->conv_id, conv_id_opt, conv_id_len);
+            out_policy->conv_id[conv_id_len] = '\0';
+            out_policy->is_private      = true;
+            out_policy->allow_repo_read = (!is_write && op == TRIPI_AUTH_RECALL_OP_QUERY)
+                                        ? allow_repo_opt : false;
+            if (out_http_status) *out_http_status = 200;
+            return 0;
+        }
+        out_policy->partition = TRIPI_AUTH_RECALL_PART_TENANT;
+        snprintf(out_policy->tenant_id, sizeof(out_policy->tenant_id), "%s", eff_ten);
+        out_policy->is_private      = true;
+        out_policy->allow_repo_read = (!is_write && op == TRIPI_AUTH_RECALL_OP_QUERY)
+                                    ? allow_repo_opt : false;
+        if (out_http_status) *out_http_status = 200;
+        return 0;
+    }
+
+    /* Truly unscoped local NONE-mode request */
+    if (op == TRIPI_AUTH_RECALL_OP_DELETE) {
+        if (out_http_status) *out_http_status = 403;
+        auth_set_err(err_buf, err_cap,
+                     "cannot delete global repository scope; supply a private tenant or conversation scope");
+        return -1;
+    }
+    out_policy->partition       = TRIPI_AUTH_RECALL_PART_REPO;
+    out_policy->is_private      = false;
+    out_policy->allow_repo_read = (op == TRIPI_AUTH_RECALL_OP_QUERY);
+    if (out_http_status) *out_http_status = 200;
+    return 0;
 }
 
 int tripi_auth_check_recall_request(const TriPiAuth *auth,
@@ -2790,7 +3170,6 @@ int tripi_auth_check_recall_request(const TriPiAuth *auth,
                                     int *out_http_status,
                                     char *err_buf,
                                     size_t err_cap) {
-    (void)principal;
     if (err_buf && err_cap > 0u) err_buf[0] = '\0';
     if (out_should_inject) *out_should_inject = false;
     if (out_http_status) *out_http_status = 200;
@@ -2802,12 +3181,23 @@ int tripi_auth_check_recall_request(const TriPiAuth *auth,
     }
 
     if (auth->impl->mode == TRIPI_AUTH_MODE_SCOPED) {
-        if (out_should_inject) *out_should_inject = false;
-        if (explicit_recall_requested) {
-            if (out_http_status) *out_http_status = 403;
-            auth_set_err(err_buf, err_cap,
-                         "explicit recall and tool-archive access are forbidden in scoped mode until R2 isolation lands");
-            return -1;
+        bool valid_scoped = (principal != NULL &&
+                             principal->authenticated &&
+                             (principal->scopes & TRIPI_AUTH_SCOPE_INFERENCE) != 0u &&
+                             tripi_auth_tenant_id_valid(principal->tenant_id,
+                                                        strlen(principal->tenant_id)));
+        if (!valid_scoped) {
+            if (out_should_inject) *out_should_inject = false;
+            if (explicit_recall_requested) {
+                if (out_http_status) *out_http_status = 403;
+                auth_set_err(err_buf, err_cap,
+                             "scoped recall requires an authenticated principal with inference scope and valid tenant_id");
+                return -1;
+            }
+            return 0;
+        }
+        if (out_should_inject) {
+            *out_should_inject = explicit_recall_requested || auto_recall_enabled;
         }
         return 0;
     }

@@ -32,6 +32,7 @@
 #include "tripi_v4.h"
 #include "tripi_gguf.h"
 #include "tripi_json.h"
+#include "tripi_kv_profile.h"
 #include "tripi_mm.h"
 #include "tripi_png.h"
 #include "tripi_prompt.h"
@@ -257,6 +258,8 @@ static void print_usage(const char *prog) {
         "  --threads <n>              Worker threads (default: 0 = planner auto)\n"
         "  --tmax <n>                 Max sequence length (default: 4096)\n"
         "  --kv-type <f16|q8_0>       KV cache dtype (default: planner auto)\n"
+        "  --kv-profile <codec|list>  Validate/select KV precision profile (f16|q8_0|k8v4_had|had4|had3|list)\n"
+        "  --kv-profile-json          Print validated KV profile sizing & layout identity JSON and exit\n"
         "  --kv-window <n>            Bounded KV ring window (0 = unbounded)\n"
         "  --kv-sinks <n>             Attention sink tokens for bounded KV (default: 64)\n"
         "  --long-context-policy <exact|bounded>  Explicit long-context KV policy\n"
@@ -346,6 +349,123 @@ static void print_usage(const char *prog) {
         "  --dit <path>               Optional DiT .safetensors override\n"
         "  --vae-tiling               Enable overlapping spatial VAE tiling\n",
         prog);
+}
+
+static int run_kv_profile_cli(const char *profile_arg, const TriPiEngineConfig *cfg) {
+    if (!profile_arg || strcmp(profile_arg, "list") == 0) {
+        size_t n_inv = 0u;
+        const TriPiKvParamInventoryEntry *inv = tripi_kv_profile_param_inventory(&n_inv);
+        TriPiJsonBuf jb;
+        tripi_jb_init(&jb, 2048);
+        tripi_jb_puts(&jb, "{\"codecs\":[\"f16\",\"q8_0\",\"k8v4_had\",\"had4\",\"had3\"],\"inventory\":[");
+        for (size_t i = 0u; i < n_inv; i++) {
+            if (i > 0u) tripi_jb_putc(&jb, ',');
+            const char *sc = (inv[i].scope == TRIPI_KV_SCOPE_ALLOC_TIME) ? "alloc_time"
+                           : (inv[i].scope == TRIPI_KV_SCOPE_PER_SLOT)   ? "per_slot"
+                                                                         : "fixed_graph_locked";
+            tripi_jb_puts(&jb, "{\"name\":");
+            tripi_jb_cstr(&jb, inv[i].name);
+            tripi_jb_puts(&jb, ",\"scope\":");
+            tripi_jb_cstr(&jb, sc);
+            tripi_jb_printf(&jb, ",\"affects_layout_digest\":%s,\"must_match_to_cobatch\":%s}",
+                            inv[i].affects_layout_digest ? "true" : "false",
+                            inv[i].must_match_to_cobatch ? "true" : "false");
+        }
+        tripi_jb_puts(&jb, "]}\n");
+        fwrite(jb.buf, 1u, jb.len, stdout);
+        tripi_jb_free(&jb);
+        return 0;
+    }
+
+    TriPiKvCodec codec = TRIPI_KV_CODEC_Q8_0;
+    if (tripi_kv_codec_parse(profile_arg, &codec) != TRIPI_KV_OK) {
+        fprintf(stderr, "error: invalid --kv-profile '%s' (expected f16, q8_0, k8v4_had, had4, had3, or list)\n",
+                profile_arg);
+        return 2;
+    }
+
+    TriPiKvAllocConfig alloc;
+    memset(&alloc, 0, sizeof(alloc));
+    alloc.n_layers             = 32u;
+    alloc.kv_heads             = 8u;
+    alloc.head_dim             = 128u;
+    alloc.supported_codec_mask = TRIPI_KV_CODEC_BIT_ALL;
+    alloc.max_tmax             = (cfg && cfg->tmax > 0) ? (uint32_t)cfg->tmax : 4096u;
+    snprintf(alloc.model_id, sizeof(alloc.model_id), "cli-generic");
+
+    if (cfg && cfg->gguf_path && cfg->gguf_path[0]) {
+        TriPiGguf *g = tripi_gguf_open(cfg->gguf_path);
+        if (!g) {
+            fprintf(stderr, "error: --kv-profile failed to open GGUF: %s\n", cfg->gguf_path);
+            return 1;
+        }
+        snprintf(alloc.model_id, sizeof(alloc.model_id), "%s", tripi_gguf_arch(g));
+        int64_t nl  = tripi_gguf_base_block_count(g, NULL);
+        int64_t nh  = tripi_gguf_arch_i64(g, "attention.head_count", 8);
+        int64_t nkv = tripi_gguf_arch_i64(g, "attention.head_count_kv", nh > 0 ? nh : 8);
+        int64_t hd  = tripi_gguf_arch_i64(g, "attention.key_length", 0);
+        if (hd <= 0) {
+            int64_t emb = tripi_gguf_arch_i64(g, "embedding_length", 4096);
+            hd = (nh > 0) ? (emb / nh) : 128;
+        }
+        int64_t ctx = tripi_gguf_arch_i64(g, "context_length", (int64_t)alloc.max_tmax);
+        if (nl > 0)  alloc.n_layers = (uint32_t)nl;
+        if (nkv > 0) alloc.kv_heads = (uint32_t)nkv;
+        if (hd > 0)  alloc.head_dim = (uint32_t)hd;
+        if (ctx > (int64_t)alloc.max_tmax) alloc.max_tmax = (uint32_t)ctx;
+        tripi_gguf_close(g);
+    }
+
+    TriPiKvSlotProfile prof;
+    memset(&prof, 0, sizeof(prof));
+    snprintf(prof.name, sizeof(prof.name), "%s", tripi_kv_codec_name(codec));
+    prof.codec          = codec;
+    prof.tmax           = (cfg && cfg->tmax > 0) ? (uint32_t)cfg->tmax : 4096u;
+    if (prof.tmax > alloc.max_tmax) alloc.max_tmax = prof.tmax;
+    prof.swa_window     = (cfg && cfg->kv_window > 0) ? (uint32_t)cfg->kv_window : 0u;
+    prof.sink_tokens    = (cfg && cfg->kv_window > 0 && cfg->kv_sinks > 0) ? (uint32_t)cfg->kv_sinks : 0u;
+    prof.layout_version = TRIPI_KV_PROFILE_LAYOUT_VERSION;
+
+    char err[256] = {0};
+    int vrc = tripi_kv_profile_validate(&alloc, &prof, err, sizeof(err));
+    if (vrc != TRIPI_KV_OK) {
+        fprintf(stderr, "error: KV profile '%s' invalid (%s): %s\n",
+                profile_arg, tripi_kv_profile_status_str((TriPiKvProfileStatus)vrc), err);
+        return 2;
+    }
+
+    size_t slot_bytes = 0u;
+    int src = tripi_kv_profile_slot_bytes(&alloc, &prof, &slot_bytes);
+    if (src != TRIPI_KV_OK) {
+        fprintf(stderr, "error: failed to size KV profile '%s' (%s)\n",
+                profile_arg, tripi_kv_profile_status_str((TriPiKvProfileStatus)src));
+        return 1;
+    }
+
+    TriPiKvCheckpointHeader ckpt;
+    memset(&ckpt, 0, sizeof(ckpt));
+    if (tripi_kv_profile_make_ckpt_header(&alloc, &prof, 0u, &ckpt) != TRIPI_KV_OK) {
+        fprintf(stderr, "error: failed to compute KV layout identity\n");
+        return 1;
+    }
+
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 512);
+    tripi_jb_puts(&jb, "{\"model_id\":");
+    tripi_jb_cstr(&jb, alloc.model_id);
+    tripi_jb_puts(&jb, ",\"codec\":");
+    tripi_jb_cstr(&jb, tripi_kv_codec_name(codec));
+    tripi_jb_printf(&jb,
+        ",\"n_layers\":%u,\"kv_heads\":%u,\"head_dim\":%u"
+        ",\"tmax\":%u,\"swa_window\":%u,\"sink_tokens\":%u"
+        ",\"slot_bytes\":%zu,\"layout_digest\":",
+        alloc.n_layers, alloc.kv_heads, alloc.head_dim,
+        prof.tmax, prof.swa_window, prof.sink_tokens, slot_bytes);
+    tripi_jb_cstr(&jb, ckpt.layout_digest);
+    tripi_jb_puts(&jb, "}\n");
+    fwrite(jb.buf, 1u, jb.len, stdout);
+    tripi_jb_free(&jb);
+    return 0;
 }
 
 static int run_inspect(const char *model_path) {
@@ -509,6 +629,8 @@ int main(int argc, char **argv) {
     const char *detect_meta   = NULL;
     const char *recall_dir    = NULL;
     const char *index_dir     = NULL;
+    const char *kv_profile    = NULL;
+    bool        kv_profile_json = false;
     int         recall_top_k  = 4;
     double      recall_min_sc = 0.0;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
@@ -644,6 +766,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--kv-type") == 0 && i + 1 < argc) {
             const char *kt = argv[++i];
             cfg.kv_type = (strcmp(kt, "q8_0") == 0 || strcmp(kt, "q8") == 0 || strcmp(kt, "1") == 0) ? 1 : 0;
+        } else if (strcmp(a, "--kv-profile") == 0 && i + 1 < argc) {
+            kv_profile = argv[++i];
+        } else if (strcmp(a, "--kv-profile-json") == 0) {
+            kv_profile_json = true;
         } else if (strcmp(a, "--kv-window") == 0 && i + 1 < argc) {
             cfg.kv_window = atoi(argv[++i]);
         } else if (strcmp(a, "--kv-sinks") == 0 && i + 1 < argc) {
@@ -1104,6 +1230,28 @@ int main(int argc, char **argv) {
         fprintf(stderr, "error: --xtc-probability and --mirostat-* are mutually exclusive\n");
         tripi_req_opts_destroy(&req_opts);
         return 2;
+    }
+
+    if (kv_profile && strcmp(kv_profile, "list") == 0) {
+        tripi_req_opts_destroy(&req_opts);
+        return run_kv_profile_cli("list", &cfg);
+    }
+    if (kv_profile_json || (kv_profile && !cfg.gguf_path)) {
+        tripi_req_opts_destroy(&req_opts);
+        return run_kv_profile_cli(kv_profile ? kv_profile : "q8_0", &cfg);
+    }
+    if (kv_profile) {
+        TriPiKvCodec pcodec = TRIPI_KV_CODEC_Q8_0;
+        if (tripi_kv_codec_parse(kv_profile, &pcodec) != TRIPI_KV_OK) {
+            fprintf(stderr, "error: invalid --kv-profile '%s' (expected f16, q8_0, k8v4_had, had4, had3, or list)\n",
+                    kv_profile);
+            tripi_req_opts_destroy(&req_opts);
+            return 2;
+        }
+        TriPiKvFormat kf = TRIPI_KV_F16, vf = TRIPI_KV_F16;
+        if (tripi_kv_codec_to_format(pcodec, &kf, &vf) == TRIPI_KV_OK) {
+            cfg.kv_type = (kf == TRIPI_KV_F16 && vf == TRIPI_KV_F16) ? 0 : 1;
+        }
     }
 
     if (!cfg.gguf_path) {

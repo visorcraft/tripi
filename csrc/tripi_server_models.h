@@ -85,7 +85,15 @@ typedef enum {
     TRIPI_SRV_OP_DETECT     = 5,
     TRIPI_SRV_OP_MKKV       = 6,
     TRIPI_SRV_OP_RECALL     = 7,
+    TRIPI_SRV_OP_RERANK     = 8,
 } TriPiServerOpKind;
+
+/* Forward declarations for Phase 4.2 contextual/BERT embedder & cross-encoder reranker
+ * runtimes (avoids extra link deps in lightweight host model-manager tests). */
+struct TriPiEmbedProvider;
+struct TriPiEmbedOwner;
+struct TriPiBertEncoder;
+struct TriPiReranker;
 
 typedef enum {
     TRIPI_TEARDOWN_SCHED_STOP        = 1,
@@ -129,7 +137,15 @@ typedef struct TriPiModelRuntime {
     TriPiToolParserMode      tool_parser;
 
     /* Role-specific & auxiliary model-scoped state */
-    TriPiEmbedStaticProvider *embed_static;/* non-NULL when role == TRIPI_MODEL_ROLE_EMBED_STATIC */
+    TriPiEmbedStaticProvider  *embed_static; /* non-NULL when role == TRIPI_MODEL_ROLE_EMBED_STATIC */
+    struct TriPiEmbedProvider *embed_ctx;    /* contextual LLM or BERT-backed embed provider (EMBED) */
+    struct TriPiEmbedOwner    *embed_owner;  /* single-owner worker for TRIPI_MODEL_ROLE_EMBED */
+    struct TriPiBertEncoder   *bert_enc;     /* bidirectional BERT/RoBERTa/XLM-R encoder (EMBED/RERANK) */
+    struct TriPiReranker      *reranker;     /* cross-encoder reranker (TRIPI_MODEL_ROLE_RERANK) */
+    bool                       embed_is_bidirectional;    /* true when backed by BERT/XLM-R */
+    bool                       supports_embed_contextual; /* true when contextual/BERT embed mounted */
+    bool                       supports_rerank;           /* true when cross-encoder reranker mounted */
+    int32_t                    embed_dim;                 /* native embedding dim for EMBED/EMBED_STATIC */
     TriPiMmContext          *mm;
     TriPiMmInfo              mm_info;
     TriPiDetector           *det;
@@ -286,6 +302,18 @@ typedef struct TriPiServerHealthSummary {
     char            primary_resolved_cfg_json[1024];
 } TriPiServerHealthSummary;
 
+/* Non-forcing role metadata snapshot (Phase 4.2: EMBED / RERANK / etc.). */
+typedef struct TriPiServerRoleMeta {
+    char            id[TRIPI_CATALOG_ID_MAX_LEN + 1u];
+    TriPiModelRole  role;
+    TriPiModelState state;
+    bool            loaded;
+    bool            supports_embeddings;
+    bool            supports_rerank;
+    bool            embed_is_bidirectional;
+    int32_t         embed_dim;
+} TriPiServerRoleMeta;
+
 typedef struct TriPiServerModels TriPiServerModels;
 
 /* ============================================================================
@@ -319,9 +347,49 @@ void               tripi_server_models_register_all_metrics(TriPiServerModels *s
 
 const char *tripi_server_models_status_name(TriPiServerModelsStatus st);
 int         tripi_server_models_status_http(TriPiServerModelsStatus st);
+const char *tripi_server_models_role_name(TriPiModelRole role);
+int         tripi_server_models_role_parse(const char *s, TriPiModelRole *out);
 bool        tripi_server_models_role_compatible(TriPiModelRole role,
                                                 TriPiServerOpKind op,
                                                 bool legacy_has_detect);
+
+/* Role inspection & acquisition hooks (Phase 4.2: EMBED contextual/BERT & RERANK). */
+size_t tripi_server_models_count_by_role(const TriPiServerModels *sm, TriPiModelRole role);
+size_t tripi_server_models_list_by_role(const TriPiServerModels *sm,
+                                        TriPiModelRole role,
+                                        TriPiServerRoleMeta *out,
+                                        size_t cap);
+
+TriPiServerModelsStatus tripi_server_models_resolve_by_role(
+    const TriPiServerModels *sm,
+    TriPiModelRole role,
+    const char *requested_model_opt,
+    bool ollama_tag_match,
+    size_t *out_index,
+    int *out_http_status,
+    char *err_buf, size_t err_cap
+);
+
+TriPiServerModelsStatus tripi_server_models_acquire_by_role(
+    TriPiServerModels *sm,
+    TriPiModelRole role,
+    const char *requested_model_opt,
+    bool ollama_tag_match,
+    TriPiModelLease *out_lease,
+    int *out_http_status,
+    char *err_buf, size_t err_cap
+);
+
+/* Direct manager-level acquire-by-role helper: validates exact role match (or sole
+ * configured entry for `role` when `id_or_alias_opt` is NULL/empty) before leasing. */
+TriPiModelMgrStatus tripi_model_manager_acquire_by_role(
+    TriPiModelManager *mgr,
+    TriPiModelRole role,
+    const char *id_or_alias_opt,
+    uint32_t wait_timeout_ms,
+    TriPiModelLease *out_lease,
+    char *err_buf, size_t err_cap
+);
 
 /* Non-forcing catalog resolution (NEVER triggers lazy loads). */
 TriPiServerModelsStatus tripi_server_models_resolve_index(

@@ -96,7 +96,20 @@ typedef enum {
     TRIPI_HTTP_ERR_OOM,               /* 500 allocation failure */
     TRIPI_HTTP_ERR_INVALID_CHUNK,     /* 400 malformed chunk size, overflow, chunk-ext, or CRLF */
     TRIPI_HTTP_ERR_FORBIDDEN_TRAILER, /* 400 security or framing header in chunked trailer */
+    TRIPI_HTTP_ERR_SINK_ABORT,        /* 500 streaming body-sink callback aborted body ingestion */
 } TriPiHttpParseError;
+
+/* Streaming body-sink abort reasons (H7: tripi_http_router_add_stream). */
+typedef enum {
+    TRIPI_HTTP_STREAM_ABORT_NONE = 0,
+    TRIPI_HTTP_STREAM_ABORT_DISCONNECT,        /* Client EOF / socket error mid-body */
+    TRIPI_HTTP_STREAM_ABORT_TIMEOUT,           /* Body read deadline exceeded */
+    TRIPI_HTTP_STREAM_ABORT_SHUTDOWN,          /* Server shutdown / stop_efd signaled */
+    TRIPI_HTTP_STREAM_ABORT_PAYLOAD_TOO_LARGE, /* Decoded body or chunk wire/count cap exceeded (413) */
+    TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR,    /* Malformed chunk/trailer, invalid framing, or OOM */
+    TRIPI_HTTP_STREAM_ABORT_SINK_ERROR,        /* on_chunk callback returned non-zero */
+    TRIPI_HTTP_STREAM_ABORT_WRITE_ERROR,       /* Failed writing 100 Continue interim response */
+} TriPiHttpStreamAbortReason;
 
 typedef enum {
     TRIPI_HTTP_CLOSE_NONE = 0,
@@ -245,6 +258,33 @@ typedef void (*TriPiHttpConnRouteFn)(TriPiHttpConn *conn, const TriPiHttpReq *re
 typedef void (*TriPiHttpHookFn)(const TriPiHttpReq *req, void *ctx);
 typedef void (*TriPiHttpCleanupFn)(void *ctx);
 
+/* Low-level incremental parser body-chunk callback (0 = continue, non-zero = abort). */
+typedef int (*TriPiHttpParserBodyChunkFn)(const uint8_t *data, size_t len, void *ctx);
+
+/* Incremental streaming body-sink callbacks (H7: O(1) memory for Content-Length & chunked).
+ *   - on_begin (optional): runs AFTER headers, route match, authz, admission, Expect check,
+ *     and declared Content-Length <= max_body_bytes check, BEFORE 100 Continue or body reads.
+ *     Returning non-zero rejects cleanly without calling on_chunk/on_finish/on_abort or 100 Continue.
+ *   - on_chunk (required): receives decoded payload slices incrementally (zero full-body buffering).
+ *     Returning non-zero immediately aborts body ingestion and invokes on_abort(SINK_ERROR).
+ *   - Exactly ONE of on_finish (required) or on_abort (optional) runs once on_begin succeeds. */
+typedef struct {
+    int  (*on_begin)(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                     void *route_ctx, void **out_stream_ctx);
+    int  (*on_chunk)(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                     const uint8_t *data, size_t len,
+                     void *route_ctx, void *stream_ctx);
+    void (*on_finish)(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                      size_t total_body_bytes,
+                      void *route_ctx, void *stream_ctx);
+    void (*on_abort)(TriPiHttpConn *conn, const TriPiHttpReq *req,
+                     TriPiHttpStreamAbortReason reason,
+                     void *route_ctx, void *stream_ctx);
+    uint32_t max_chunks;      /* Optional chunk cap for chunked bodies (0 -> TRIPI_HTTP_MAX_CHUNKS) */
+    size_t   max_wire_bytes;  /* Optional total wire-byte cap for chunked bodies (0 -> default formula) */
+    int      body_timeout_ms; /* Optional per-route body read deadline (0 -> conn->limits.body_timeout_ms) */
+} TriPiHttpStreamSink;
+
 typedef struct {
     TriPiHttpCleanupFn fn;
     void              *ctx;
@@ -333,6 +373,14 @@ typedef struct {
     int                 err_status;
     char                err_msg[160];
     TriPiHttpReq        req;
+
+    /* H7 incremental O(1)-memory streaming body-sink parser state. */
+    bool                       stream_body;
+    bool                       stream_sink_err;
+    uint32_t                   max_chunks_override;
+    size_t                     max_wire_bytes_override;
+    TriPiHttpParserBodyChunkFn stream_cb;
+    void                      *stream_ctx;
 } TriPiHttpParser;
 
 struct TriPiHttpConn {
@@ -410,8 +458,10 @@ struct TriPiHttpRoute {
     bool                 prefix;
     uint32_t             flags;
     size_t               max_body_bytes; /* optional per-route override (0 -> default) */
-    TriPiHttpRouteFn     handler;        /* legacy fd handler (mutually exclusive with conn_handler) */
-    TriPiHttpConnRouteFn conn_handler;   /* H1 connection-aware handler */
+    TriPiHttpRouteFn     handler;        /* legacy fd handler (mutually exclusive with conn_handler/stream) */
+    TriPiHttpConnRouteFn conn_handler;   /* H1 connection-aware buffered handler */
+    bool                 is_stream;      /* H7 incremental O(1)-memory body-sink route */
+    TriPiHttpStreamSink  stream_sink;    /* valid iff is_stream == true */
     void                *ctx;
 };
 
@@ -464,6 +514,7 @@ TriPiHttpErrorShape tripi_http_error_shape_for_path(const char *path);
 
 const char *tripi_http_close_reason_str(TriPiHttpCloseReason reason);
 const char *tripi_http_parse_error_str(TriPiHttpParseError err);
+const char *tripi_http_stream_abort_reason_str(TriPiHttpStreamAbortReason reason);
 
 /* Sanitize an unmatched path for structured logs (strip query, clamp chars/length). */
 void tripi_http_sanitize_route(const char *path, char *out, size_t out_cap);
@@ -493,6 +544,17 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
  * Returns TRIPI_HTTP_PARSE_COMPLETE immediately if Content-Length == 0,
  * TRIPI_HTTP_PARSE_NEED_DATA if body bytes remain, or TRIPI_HTTP_PARSE_ERROR (413/500). */
 TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max_body_bytes);
+
+/* H7 O(1)-memory streaming variant of tripi_http_parser_begin_body():
+ * Delivers decoded payload slices for BOTH fixed Content-Length and Transfer-Encoding: chunked
+ * directly to on_chunk(data, len, chunk_ctx) without allocating req.body. Enforces max_body_bytes,
+ * max_chunks (0 -> TRIPI_HTTP_MAX_CHUNKS), and max_wire_bytes (0 -> default formula). */
+TriPiHttpParseResult tripi_http_parser_begin_body_stream(TriPiHttpParser *p,
+                                                         size_t max_body_bytes,
+                                                         uint32_t max_chunks,
+                                                         size_t max_wire_bytes,
+                                                         TriPiHttpParserBodyChunkFn on_chunk,
+                                                         void *chunk_ctx);
 
 /* Notify parser of EOF on the input stream. Returns COMPLETE if already done,
  * else ERROR (TRIPI_HTTP_ERR_INCOMPLETE). */
@@ -631,6 +693,14 @@ int  tripi_http_router_add_conn(TriPiHttpRouter *r, const char *method, const ch
 int  tripi_http_router_add_conn_body(TriPiHttpRouter *r, const char *method, const char *path,
                                      bool prefix, uint32_t flags, size_t max_body_bytes,
                                      TriPiHttpConnRouteFn handler, void *ctx);
+
+/* H7 incremental O(1)-memory streaming body-sink route registration.
+ * Streams both fixed Content-Length and chunked Transfer-Encoding request bodies directly
+ * into sink->{on_begin, on_chunk, on_finish, on_abort} with zero full-body heap buffering
+ * and explicit per-route max_body_bytes cap (0 -> inherit connection/transport default). */
+int  tripi_http_router_add_stream(TriPiHttpRouter *r, const char *method, const char *path,
+                                  bool prefix, uint32_t flags, size_t max_body_bytes,
+                                  const TriPiHttpStreamSink *sink, void *ctx);
 /* Effective request-body cap for (method, path): the per-route override when one is
  * registered, otherwise default_bytes. Returns default_bytes when no route matches. */
 size_t tripi_http_router_body_limit(const TriPiHttpRouter *r, const char *method,

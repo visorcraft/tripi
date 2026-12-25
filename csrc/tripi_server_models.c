@@ -54,6 +54,9 @@ typedef struct {
     bool            supports_mkkv_kv_min_pos;
     bool            supports_mkkv_attn_sculpt;
     bool            supports_detect;
+    bool            supports_rerank;
+    bool            embed_is_bidirectional;
+    int32_t         embed_dim;
     char            resolved_cfg_json[1024];
 
     /* Live/cached scheduler & queue gauges */
@@ -618,7 +621,18 @@ static void sm_publish_slot_meta_from_rt(TriPiServerModels *sm,
                               rt->role != TRIPI_MODEL_ROLE_RERANK &&
                               rt->info.family != TRIPI_FAMILY_PIXELLM);
     m->is_image_gen        = (rt->is_anima || rt->is_ideogram4 || rt->role == TRIPI_MODEL_ROLE_IMAGE);
-    m->supports_embeddings = (rt->role == TRIPI_MODEL_ROLE_EMBED_STATIC && rt->embed_static != NULL);
+    m->supports_embeddings = (rt->role == TRIPI_MODEL_ROLE_EMBED_STATIC && rt->embed_static != NULL) ||
+                             (rt->role == TRIPI_MODEL_ROLE_EMBED &&
+                              (rt->embed_owner != NULL || rt->embed_ctx != NULL ||
+                               rt->bert_enc != NULL || rt->supports_embed_contextual));
+    m->supports_rerank     = (rt->role == TRIPI_MODEL_ROLE_RERANK &&
+                              (rt->reranker != NULL || rt->supports_rerank));
+    m->embed_is_bidirectional = rt->embed_is_bidirectional || (rt->bert_enc != NULL);
+    m->embed_dim           = (rt->embed_dim > 0)
+                           ? rt->embed_dim
+                           : ((rt->role == TRIPI_MODEL_ROLE_EMBED ||
+                               rt->role == TRIPI_MODEL_ROLE_EMBED_STATIC)
+                                  ? rt->info.H : 0);
     m->supports_mkkv       = (rt->supports_mkkv && rt->mkkv_cache != NULL);
     m->supports_mkkv_kv_min_pos = rt->eng ? tripi_engine_has_kv_min_pos(rt->eng) : false;
     m->supports_mkkv_attn_sculpt = rt->eng ? tripi_engine_has_mkkv_attn_sculpt(rt->eng) : false;
@@ -685,6 +699,11 @@ static void *sm_mm_load_with_domains(const TriPiCatalogModelSpec *spec,
     }
     rt->role                  = spec->role;
     rt->device_policy         = spec->device_policy;
+    if (spec->role == TRIPI_MODEL_ROLE_EMBED_STATIC ||
+        spec->role == TRIPI_MODEL_ROLE_EMBED ||
+        spec->role == TRIPI_MODEL_ROLE_RERANK) {
+        rt->skip_default_sched = true;
+    }
     rt->tool_parser           = sm->cfg.default_tool_parser;
     rt->max_batch             = spec->max_batch;
     rt->max_queued            = spec->max_queued;
@@ -926,7 +945,9 @@ TriPiServerModels *tripi_server_models_create(const TriPiModelCatalog *catalog,
         m->info.tmax        = sp->tmax;
         m->queue_capacity   = sp->max_queued;
         m->is_image_gen     = (sp->role == TRIPI_MODEL_ROLE_IMAGE);
-        m->supports_embeddings = (sp->role == TRIPI_MODEL_ROLE_EMBED_STATIC);
+        m->supports_embeddings = (sp->role == TRIPI_MODEL_ROLE_EMBED_STATIC ||
+                                  sp->role == TRIPI_MODEL_ROLE_EMBED);
+        m->supports_rerank  = (sp->role == TRIPI_MODEL_ROLE_RERANK);
         m->supports_detect  = (sp->role == TRIPI_MODEL_ROLE_DETECT) ||
                               (sm->is_legacy_single && sm->cfg.legacy_has_detect_heads);
         m->has_vision       = (sp->mmproj_path != NULL && sp->mmproj_path[0] != '\0') ||
@@ -1128,6 +1149,14 @@ int tripi_server_models_status_http(TriPiServerModelsStatus st) {
     return 500;
 }
 
+const char *tripi_server_models_role_name(TriPiModelRole role) {
+    return tripi_model_role_name(role);
+}
+
+int tripi_server_models_role_parse(const char *s, TriPiModelRole *out) {
+    return tripi_model_role_parse(s, out);
+}
+
 bool tripi_server_models_role_compatible(TriPiModelRole role,
                                          TriPiServerOpKind op,
                                          bool legacy_has_detect) {
@@ -1141,8 +1170,12 @@ bool tripi_server_models_role_compatible(TriPiModelRole role,
                     role == TRIPI_MODEL_ROLE_CHAT ||
                     role == TRIPI_MODEL_ROLE_VISION);
         case TRIPI_SRV_OP_EMBED:
-            /* V1 invariant: generative models NEVER support embeddings (must return 400). */
-            return (role == TRIPI_MODEL_ROLE_EMBED_STATIC);
+            /* V1/V2/V3 invariant: generative & rerank models NEVER serve embeddings (400). */
+            return (role == TRIPI_MODEL_ROLE_EMBED_STATIC ||
+                    role == TRIPI_MODEL_ROLE_EMBED);
+        case TRIPI_SRV_OP_RERANK:
+            /* V4 invariant: embedding-only & generative models NEVER substitute for rerankers (400). */
+            return (role == TRIPI_MODEL_ROLE_RERANK);
         case TRIPI_SRV_OP_IMAGE:
             return (role == TRIPI_MODEL_ROLE_IMAGE);
         case TRIPI_SRV_OP_DETECT:
@@ -1205,6 +1238,7 @@ static bool sm_find_entry_index(const TriPiServerModels *sm,
 static const char *sm_incompat_msg(TriPiServerOpKind op) {
     switch (op) {
         case TRIPI_SRV_OP_EMBED:      return "this model does not support embeddings";
+        case TRIPI_SRV_OP_RERANK:     return "selected model does not support reranking";
         case TRIPI_SRV_OP_IMAGE:      return "selected model does not support /v1/images/generations";
         case TRIPI_SRV_OP_DETECT:     return "selected model does not support /v1/detect";
         case TRIPI_SRV_OP_MKKV:       return "selected model does not support MKKV pages";
@@ -1350,6 +1384,212 @@ TriPiServerModelsStatus tripi_server_models_resolve_and_acquire(
 
     if (out_http_status) *out_http_status = 200;
     return TRIPI_SRV_MODELS_OK;
+}
+
+size_t tripi_server_models_count_by_role(const TriPiServerModels *sm, TriPiModelRole role) {
+    if (!sm || !sm->mgr) return 0u;
+    size_t n = tripi_model_manager_model_count(sm->mgr);
+    size_t cnt = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_by_index(sm->mgr, i);
+        if (sp && sp->role == role) cnt++;
+    }
+    return cnt;
+}
+
+size_t tripi_server_models_list_by_role(const TriPiServerModels *sm,
+                                        TriPiModelRole role,
+                                        TriPiServerRoleMeta *out,
+                                        size_t cap) {
+    if (!sm || !sm->mgr) return 0u;
+    TriPiModelSnapshot snaps[TRIPI_CATALOG_MAX_MODELS];
+    size_t n = tripi_model_manager_snapshot_all(sm->mgr, snaps, TRIPI_CATALOG_MAX_MODELS);
+    if (n > TRIPI_CATALOG_MAX_MODELS) n = TRIPI_CATALOG_MAX_MODELS;
+
+    SMSlotMeta meta_copy[TRIPI_CATALOG_MAX_MODELS];
+    pthread_mutex_lock((pthread_mutex_t *)&sm->meta_mu);
+    memcpy(meta_copy, sm->slot_meta, n * sizeof(SMSlotMeta));
+    pthread_mutex_unlock((pthread_mutex_t *)&sm->meta_mu);
+
+    size_t matched = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_by_index(sm->mgr, i);
+        if (!sp || sp->role != role) continue;
+        if (out && matched < cap) {
+            TriPiServerRoleMeta *rm = &out[matched];
+            memset(rm, 0, sizeof(*rm));
+            snprintf(rm->id, sizeof(rm->id), "%s", sp->id);
+            rm->role                   = sp->role;
+            rm->state                  = snaps[i].state;
+            rm->loaded                 = (snaps[i].state == TRIPI_MODEL_STATE_READY);
+            rm->supports_embeddings    = meta_copy[i].supports_embeddings;
+            rm->supports_rerank        = meta_copy[i].supports_rerank;
+            rm->embed_is_bidirectional = meta_copy[i].embed_is_bidirectional;
+            rm->embed_dim              = meta_copy[i].embed_dim;
+        }
+        matched++;
+    }
+    return matched;
+}
+
+TriPiServerModelsStatus tripi_server_models_resolve_by_role(
+    const TriPiServerModels *sm,
+    TriPiModelRole role,
+    const char *requested_model_opt,
+    bool ollama_tag_match,
+    size_t *out_index,
+    int *out_http_status,
+    char *err_buf, size_t err_cap
+) {
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_http_status) *out_http_status = 500;
+    if (!sm || !sm->mgr || !out_index) {
+        if (out_http_status) *out_http_status = 400;
+        sm_set_err(err_buf, err_cap, "invalid arguments to resolve_by_role");
+        return TRIPI_SRV_MODELS_ERR_INVALID;
+    }
+
+    if (requested_model_opt && requested_model_opt[0] != '\0') {
+        size_t idx = 0u;
+        bool ambig = false;
+        if (!sm_find_entry_index(sm, requested_model_opt, ollama_tag_match, &idx, &ambig)) {
+            if (ambig) {
+                if (out_http_status) *out_http_status = 400;
+                sm_set_err(err_buf, err_cap, "ambiguous model identifier \"%s\"", requested_model_opt);
+                return TRIPI_SRV_MODELS_ERR_AMBIGUOUS;
+            }
+            if (out_http_status) *out_http_status = 404;
+            sm_set_err(err_buf, err_cap, "model \"%s\" not found", requested_model_opt);
+            return TRIPI_SRV_MODELS_ERR_NOT_FOUND;
+        }
+        const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_by_index(sm->mgr, idx);
+        if (!sp || sp->role != role) {
+            if (out_http_status) *out_http_status = 400;
+            sm_set_err(err_buf, err_cap, "model \"%s\" has role \"%s\", expected \"%s\"",
+                       requested_model_opt,
+                       sp ? tripi_model_role_name(sp->role) : "unknown",
+                       tripi_model_role_name(role));
+            return TRIPI_SRV_MODELS_ERR_INCOMPATIBLE;
+        }
+        *out_index = idx;
+        if (out_http_status) *out_http_status = 200;
+        return TRIPI_SRV_MODELS_OK;
+    }
+
+    size_t n = tripi_model_manager_model_count(sm->mgr);
+    size_t match_cnt = 0u;
+    size_t sole_idx  = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_by_index(sm->mgr, i);
+        if (sp && sp->role == role) {
+            match_cnt++;
+            sole_idx = i;
+        }
+    }
+    if (match_cnt == 1u) {
+        *out_index = sole_idx;
+        if (out_http_status) *out_http_status = 200;
+        return TRIPI_SRV_MODELS_OK;
+    }
+    if (match_cnt > 1u) {
+        if (out_http_status) *out_http_status = 400;
+        sm_set_err(err_buf, err_cap,
+                   "model parameter is required: %zu models configured with role \"%s\"",
+                   match_cnt, tripi_model_role_name(role));
+        return TRIPI_SRV_MODELS_ERR_AMBIGUOUS;
+    }
+    if (out_http_status) *out_http_status = 400;
+    sm_set_err(err_buf, err_cap, "no model configured with role \"%s\"",
+               tripi_model_role_name(role));
+    return TRIPI_SRV_MODELS_ERR_INCOMPATIBLE;
+}
+
+TriPiServerModelsStatus tripi_server_models_acquire_by_role(
+    TriPiServerModels *sm,
+    TriPiModelRole role,
+    const char *requested_model_opt,
+    bool ollama_tag_match,
+    TriPiModelLease *out_lease,
+    int *out_http_status,
+    char *err_buf, size_t err_cap
+) {
+    if (out_lease) memset(out_lease, 0, sizeof(*out_lease));
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_http_status) *out_http_status = 500;
+
+    if (!sm || !sm->mgr || !out_lease) {
+        if (out_http_status) *out_http_status = 400;
+        sm_set_err(err_buf, err_cap, "invalid arguments to acquire_by_role");
+        return TRIPI_SRV_MODELS_ERR_INVALID;
+    }
+
+    size_t idx = 0u;
+    TriPiServerModelsStatus rst = tripi_server_models_resolve_by_role(
+        sm, role, requested_model_opt, ollama_tag_match, &idx, out_http_status, err_buf, err_cap);
+    if (rst != TRIPI_SRV_MODELS_OK) {
+        return rst;
+    }
+
+    TriPiModelMgrStatus mst = tripi_model_manager_acquire_index(
+        sm->mgr, idx, sm->cfg.acquire_wait_timeout_ms, out_lease, err_buf, err_cap);
+    if (mst != TRIPI_MM_OK) {
+        return sm_map_mm_status(mst, out_http_status);
+    }
+
+    if (out_http_status) *out_http_status = 200;
+    return TRIPI_SRV_MODELS_OK;
+}
+
+TriPiModelMgrStatus tripi_model_manager_acquire_by_role(
+    TriPiModelManager *mgr,
+    TriPiModelRole role,
+    const char *id_or_alias_opt,
+    uint32_t wait_timeout_ms,
+    TriPiModelLease *out_lease,
+    char *err_buf, size_t err_cap
+) {
+    if (out_lease) memset(out_lease, 0, sizeof(*out_lease));
+    if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (!mgr || !out_lease) {
+        sm_set_err(err_buf, err_cap, "invalid arguments to tripi_model_manager_acquire_by_role");
+        return TRIPI_MM_ERR_INVAL;
+    }
+
+    size_t idx = 0u;
+    if (id_or_alias_opt && id_or_alias_opt[0] != '\0') {
+        const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_find(mgr, id_or_alias_opt, &idx);
+        if (!sp) {
+            sm_set_err(err_buf, err_cap, "model \"%s\" not found", id_or_alias_opt);
+            return TRIPI_MM_ERR_NOT_FOUND;
+        }
+        if (sp->role != role) {
+            sm_set_err(err_buf, err_cap, "model \"%s\" has role \"%s\", expected \"%s\"",
+                       id_or_alias_opt, tripi_model_role_name(sp->role), tripi_model_role_name(role));
+            return TRIPI_MM_ERR_INVAL;
+        }
+        return tripi_model_manager_acquire_index(mgr, idx, wait_timeout_ms, out_lease, err_buf, err_cap);
+    }
+
+    size_t n = tripi_model_manager_model_count(mgr);
+    size_t cnt = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const TriPiCatalogModelSpec *sp = tripi_model_manager_spec_by_index(mgr, i);
+        if (sp && sp->role == role) {
+            cnt++;
+            idx = i;
+        }
+    }
+    if (cnt == 1u) {
+        return tripi_model_manager_acquire_index(mgr, idx, wait_timeout_ms, out_lease, err_buf, err_cap);
+    }
+    if (cnt > 1u) {
+        sm_set_err(err_buf, err_cap, "ambiguous acquire_by_role: %zu models have role \"%s\"",
+                   cnt, tripi_model_role_name(role));
+        return TRIPI_MM_ERR_INVAL;
+    }
+    sm_set_err(err_buf, err_cap, "no model configured with role \"%s\"",
+               tripi_model_role_name(role));
+    return TRIPI_MM_ERR_NOT_FOUND;
 }
 
 TriPiModelRuntime *tripi_server_models_lease_runtime(const TriPiModelLease *lease) {
@@ -2452,8 +2692,11 @@ int tripi_server_models_format_ollama_show(TriPiServerModels *sm,
 
     tripi_jb_puts(jb, "},\"capabilities\":[");
     bool first_cap = true;
-    if (sp->role == TRIPI_MODEL_ROLE_EMBED_STATIC) {
+    if (sp->role == TRIPI_MODEL_ROLE_EMBED_STATIC || sp->role == TRIPI_MODEL_ROLE_EMBED) {
         tripi_jb_puts(jb, "\"embedding\"");
+        first_cap = false;
+    } else if (sp->role == TRIPI_MODEL_ROLE_RERANK) {
+        tripi_jb_puts(jb, "\"rerank\"");
         first_cap = false;
     } else if (sp->role == TRIPI_MODEL_ROLE_IMAGE) {
         tripi_jb_puts(jb, "\"image\"");
@@ -2467,7 +2710,11 @@ int tripi_server_models_format_ollama_show(TriPiServerModels *sm,
         tripi_jb_puts(jb, "\"vision\"");
         first_cap = false;
     }
-    if (m.has_tools && sp->role != TRIPI_MODEL_ROLE_EMBED_STATIC && sp->role != TRIPI_MODEL_ROLE_IMAGE) {
+    if (m.has_tools &&
+        sp->role != TRIPI_MODEL_ROLE_EMBED_STATIC &&
+        sp->role != TRIPI_MODEL_ROLE_EMBED &&
+        sp->role != TRIPI_MODEL_ROLE_RERANK &&
+        sp->role != TRIPI_MODEL_ROLE_IMAGE) {
         if (!first_cap) tripi_jb_putc(jb, ',');
         tripi_jb_puts(jb, "\"tools\"");
     }

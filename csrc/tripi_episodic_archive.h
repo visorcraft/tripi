@@ -503,7 +503,7 @@ int tripi_episodic_observe_history(TriPiEpisodicArchive *arch,
 int tripi_episodic_archive_flush(TriPiEpisodicArchive *arch, uint32_t timeout_ms);
 
 /* Epoch-checked scoped query with bounded per-archive search cache (automatically invalidated
- * on writes, evictions, and session deletions). Caller frees hits via tripi_recall_hits_free(). */
+ * on writes, evictions, repo mutations, and session deletions). Caller frees hits via tripi_recall_hits_free(). */
 int tripi_episodic_query_scoped(TriPiEpisodicArchive *arch,
                                 const TriPiRecallScope *scope,
                                 const char *query,
@@ -512,6 +512,23 @@ int tripi_episodic_query_scoped(TriPiEpisodicArchive *arch,
                                 bool allow_fm,
                                 TriPiRecallHit **out_hits,
                                 int *out_n_hits);
+
+/* Dual-source scoped query for adaptive 40/60 episodic/repo packing (Phase 4.5 R2+R3):
+ * Queries private episodic hits strictly within `private_scope` (with allow_repo forced false)
+ * and, when `private_scope->allow_repo && repo_top_k > 0`, separately queries the trusted repo
+ * partition so callers can apply tripi_recall_compute_dual_budget() + rollover without mixing
+ * DF/IDF statistics or stitching across scope boundaries. Works cleanly across all auth modes. */
+int tripi_episodic_query_dual_scoped(TriPiEpisodicArchive *arch,
+                                     const TriPiRecallScope *private_scope,
+                                     const char *query,
+                                     size_t query_len,
+                                     int ep_top_k,
+                                     int repo_top_k,
+                                     bool allow_fm,
+                                     TriPiRecallHit **out_ep_hits,
+                                     int *out_n_ep_hits,
+                                     TriPiRecallHit **out_repo_hits,
+                                     int *out_n_repo_hits);
 
 /* Immediate LOGICAL session wipe: atomically bumps deletion_epoch, purges pending jobs,
  * drains in-flight writes (preventing resurrection), tombstones indexed docs, clears

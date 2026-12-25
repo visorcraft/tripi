@@ -586,7 +586,22 @@ const char *tripi_http_parse_error_str(TriPiHttpParseError err) {
         case TRIPI_HTTP_ERR_OOM:               return "oom";
         case TRIPI_HTTP_ERR_INVALID_CHUNK:     return "invalid_chunk";
         case TRIPI_HTTP_ERR_FORBIDDEN_TRAILER: return "forbidden_trailer";
+        case TRIPI_HTTP_ERR_SINK_ABORT:        return "sink_abort";
         default:                               return "unknown";
+    }
+}
+
+const char *tripi_http_stream_abort_reason_str(TriPiHttpStreamAbortReason reason) {
+    switch (reason) {
+        case TRIPI_HTTP_STREAM_ABORT_NONE:              return "none";
+        case TRIPI_HTTP_STREAM_ABORT_DISCONNECT:        return "disconnect";
+        case TRIPI_HTTP_STREAM_ABORT_TIMEOUT:           return "timeout";
+        case TRIPI_HTTP_STREAM_ABORT_SHUTDOWN:          return "shutdown";
+        case TRIPI_HTTP_STREAM_ABORT_PAYLOAD_TOO_LARGE: return "payload_too_large";
+        case TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR:    return "protocol_error";
+        case TRIPI_HTTP_STREAM_ABORT_SINK_ERROR:        return "sink_error";
+        case TRIPI_HTTP_STREAM_ABORT_WRITE_ERROR:       return "write_error";
+        default:                                        return "unknown";
     }
 }
 
@@ -1243,6 +1258,9 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
 }
 
 static size_t parser_chunk_wire_cap(const TriPiHttpParser *p) {
+    if (p->max_wire_bytes_override > 0u) {
+        return p->max_wire_bytes_override;
+    }
     size_t overhead = TRIPI_HTTP_MAX_CHUNK_OVERHEAD + (p->max_body_bytes / 8u);
     if (p->max_body_bytes > SIZE_MAX - overhead) return SIZE_MAX;
     return p->max_body_bytes + overhead;
@@ -1263,7 +1281,10 @@ static TriPiHttpParseResult parse_chunk_size_line(TriPiHttpParser *p) {
         return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
                            "chunked request wire size exceeds server limit");
     }
-    if (p->chunk_count >= TRIPI_HTTP_MAX_CHUNKS) {
+    uint32_t max_chunks = (p->max_chunks_override > 0u)
+                        ? p->max_chunks_override
+                        : TRIPI_HTTP_MAX_CHUNKS;
+    if (p->chunk_count >= max_chunks) {
         return parser_fail(p, TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE, 413,
                            "chunked request exceeds maximum chunk count");
     }
@@ -1375,8 +1396,9 @@ static TriPiHttpParseResult parse_chunk_size_line(TriPiHttpParser *p) {
                            "chunked request size overflows aggregate limit");
     }
 
-    /* Grow decoded body buffer geometrically, strictly capped at max_body_bytes + 1 */
-    if (new_total + 1u > p->body_cap) {
+    /* Grow decoded body buffer geometrically, strictly capped at max_body_bytes + 1.
+     * In H7 streaming mode (p->stream_body == true), skip body allocation completely (O(1) memory). */
+    if (!p->stream_body && new_total + 1u > p->body_cap) {
         size_t cap_ceiling = p->max_body_bytes + 1u;
         size_t ncap = p->body_cap ? p->body_cap : 256u;
         while (ncap < new_total + 1u) {
@@ -1472,17 +1494,26 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
     if (p->state == PSTATE_HEADERS_DONE) return TRIPI_HTTP_PARSE_HEADERS_OK;
     if (!data || len == 0u)              return TRIPI_HTTP_PARSE_NEED_DATA;
 
-    /* Fixed-length body phase: copy exact Content-Length bytes, never consuming pipelined bytes */
+    /* Fixed-length body phase: copy or stream exact Content-Length bytes, never consuming pipelined bytes */
     if (p->state == PSTATE_BODY) {
         size_t need = p->req.content_length - p->body_received;
         size_t take = (len < need) ? len : need;
-        if (take > 0u && p->req.body) {
-            memcpy(p->req.body + p->body_received, data, take);
+        if (take > 0u) {
+            if (p->stream_body) {
+                if (p->stream_cb && p->stream_cb(data, take, p->stream_ctx) != 0) {
+                    p->stream_sink_err = true;
+                    if (consumed) *consumed = take;
+                    return parser_fail(p, TRIPI_HTTP_ERR_SINK_ABORT, 500,
+                                       "streaming request body sink aborted");
+                }
+            } else if (p->req.body) {
+                memcpy(p->req.body + p->body_received, data, take);
+            }
             p->body_received += take;
         }
         if (consumed) *consumed = take;
         if (p->body_received == p->req.content_length) {
-            if (p->req.body) p->req.body[p->req.content_length] = '\0';
+            if (!p->stream_body && p->req.body) p->req.body[p->req.content_length] = '\0';
             p->req.body_len = p->req.content_length;
             p->state        = PSTATE_DONE;
             return TRIPI_HTTP_PARSE_COMPLETE;
@@ -1513,7 +1544,14 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
                                            "chunked request wire size exceeds server limit");
                     }
                     p->chunk_wire_bytes += take;
-                    if (p->req.body) {
+                    if (p->stream_body) {
+                        if (p->stream_cb && p->stream_cb(data + i, take, p->stream_ctx) != 0) {
+                            p->stream_sink_err = true;
+                            if (consumed) *consumed = i + take;
+                            return parser_fail(p, TRIPI_HTTP_ERR_SINK_ABORT, 500,
+                                               "streaming request body sink aborted");
+                        }
+                    } else if (p->req.body) {
                         memcpy(p->req.body + p->body_received, data + i, take);
                     }
                     p->body_received += take;
@@ -1688,7 +1726,13 @@ TriPiHttpParseResult tripi_http_parser_feed(TriPiHttpParser *p,
     return TRIPI_HTTP_PARSE_NEED_DATA;
 }
 
-TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max_body_bytes) {
+static TriPiHttpParseResult parser_begin_body_impl(TriPiHttpParser *p,
+                                                   size_t max_body_bytes,
+                                                   bool stream_body,
+                                                   uint32_t max_chunks,
+                                                   size_t max_wire_bytes,
+                                                   TriPiHttpParserBodyChunkFn on_chunk,
+                                                   void *chunk_ctx) {
     if (!p) return TRIPI_HTTP_PARSE_ERROR;
     if (p->state == PSTATE_DONE)  return TRIPI_HTTP_PARSE_COMPLETE;
     if (p->state == PSTATE_ERROR) return TRIPI_HTTP_PARSE_ERROR;
@@ -1696,7 +1740,14 @@ TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max
         return parser_fail(p, TRIPI_HTTP_ERR_BAD_REQUEST, 400, "cannot begin body before headers complete");
     }
 
-    p->max_body_bytes = max_body_bytes;
+    p->max_body_bytes          = max_body_bytes;
+    p->stream_body             = stream_body;
+    p->stream_sink_err         = false;
+    p->max_chunks_override     = max_chunks;
+    p->max_wire_bytes_override = max_wire_bytes;
+    p->stream_cb               = on_chunk;
+    p->stream_ctx              = chunk_ctx;
+
     if (p->req.transfer_encoding_chunked) {
         p->req.body         = NULL;
         p->req.body_len     = 0u;
@@ -1729,6 +1780,15 @@ TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max
                            "request size overflows aggregate limit");
     }
 
+    if (stream_body) {
+        p->req.body      = NULL;
+        p->req.body_len  = 0u;
+        p->body_received = 0u;
+        p->body_cap      = 0u;
+        p->state         = PSTATE_BODY;
+        return TRIPI_HTTP_PARSE_NEED_DATA;
+    }
+
     p->req.body = (char *)malloc(p->req.content_length + 1u);
     if (!p->req.body) {
         return parser_fail(p, TRIPI_HTTP_ERR_OOM, 500, "out of memory allocating request body");
@@ -1739,6 +1799,20 @@ TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max
     p->body_cap      = p->req.content_length + 1u;
     p->state         = PSTATE_BODY;
     return TRIPI_HTTP_PARSE_NEED_DATA;
+}
+
+TriPiHttpParseResult tripi_http_parser_begin_body(TriPiHttpParser *p, size_t max_body_bytes) {
+    return parser_begin_body_impl(p, max_body_bytes, false, 0u, 0u, NULL, NULL);
+}
+
+TriPiHttpParseResult tripi_http_parser_begin_body_stream(TriPiHttpParser *p,
+                                                         size_t max_body_bytes,
+                                                         uint32_t max_chunks,
+                                                         size_t max_wire_bytes,
+                                                         TriPiHttpParserBodyChunkFn on_chunk,
+                                                         void *chunk_ctx) {
+    return parser_begin_body_impl(p, max_body_bytes, true, max_chunks, max_wire_bytes,
+                                  on_chunk, chunk_ctx);
 }
 
 TriPiHttpParseResult tripi_http_parser_eof(TriPiHttpParser *p) {
@@ -2880,10 +2954,11 @@ static bool routes_conflict(const TriPiHttpRoute *a, const char *method,
 static int router_add_internal(TriPiHttpRouter *r, const char *method, const char *path,
                                bool prefix, uint32_t flags, size_t max_body_bytes,
                                TriPiHttpRouteFn handler, TriPiHttpConnRouteFn conn_handler,
-                               void *ctx) {
+                               const TriPiHttpStreamSink *stream_sink, void *ctx) {
     if (!r || !method || !method[0] || !path || path[0] != '/') return -1;
-    if (!handler && !conn_handler) return -1;
-    if (handler && conn_handler) return -1;
+    int kind_count = (handler ? 1 : 0) + (conn_handler ? 1 : 0) + (stream_sink ? 1 : 0);
+    if (kind_count != 1) return -1;
+    if (stream_sink && (!stream_sink->on_chunk || !stream_sink->on_finish)) return -1;
     if (r->n_routes < 0 || r->n_routes >= TRIPI_HTTP_MAX_ROUTES) return -1;
 
     /* Validate method token & path characters */
@@ -2921,25 +2996,40 @@ static int router_add_internal(TriPiHttpRouter *r, const char *method, const cha
     rt->max_body_bytes = max_body_bytes;
     rt->handler        = handler;
     rt->conn_handler   = conn_handler;
+    if (stream_sink) {
+        rt->is_stream   = true;
+        rt->stream_sink = *stream_sink;
+    }
     rt->ctx            = ctx;
     return 0;
 }
 
 int tripi_http_router_add(TriPiHttpRouter *r, const char *method, const char *path,
                           bool prefix, TriPiHttpRouteFn handler, void *ctx) {
-    return router_add_internal(r, method, path, prefix, TRIPI_HTTP_ROUTE_NONE, 0u, handler, NULL, ctx);
+    return router_add_internal(r, method, path, prefix, TRIPI_HTTP_ROUTE_NONE, 0u,
+                               handler, NULL, NULL, ctx);
 }
 
 int tripi_http_router_add_conn(TriPiHttpRouter *r, const char *method, const char *path,
                                bool prefix, uint32_t flags,
                                TriPiHttpConnRouteFn handler, void *ctx) {
-    return router_add_internal(r, method, path, prefix, flags, 0u, NULL, handler, ctx);
+    return router_add_internal(r, method, path, prefix, flags, 0u,
+                               NULL, handler, NULL, ctx);
 }
 
 int tripi_http_router_add_conn_body(TriPiHttpRouter *r, const char *method, const char *path,
                                     bool prefix, uint32_t flags, size_t max_body_bytes,
                                     TriPiHttpConnRouteFn handler, void *ctx) {
-    return router_add_internal(r, method, path, prefix, flags, max_body_bytes, NULL, handler, ctx);
+    return router_add_internal(r, method, path, prefix, flags, max_body_bytes,
+                               NULL, handler, NULL, ctx);
+}
+
+int tripi_http_router_add_stream(TriPiHttpRouter *r, const char *method, const char *path,
+                                 bool prefix, uint32_t flags, size_t max_body_bytes,
+                                 const TriPiHttpStreamSink *sink, void *ctx) {
+    if (!sink || !sink->on_chunk || !sink->on_finish) return -1;
+    return router_add_internal(r, method, path, prefix, flags, max_body_bytes,
+                               NULL, NULL, sink, ctx);
 }
 
 /* Pure read-only route lookup; also collects Allow header if path exists for other methods. */
@@ -3190,6 +3280,19 @@ static int conn_read_more(TriPiHttpConn *conn, double deadline_mono, size_t max_
         }
         return -2;
     }
+}
+
+typedef struct {
+    TriPiHttpConn        *conn;
+    const TriPiHttpRoute *rt;
+    void                 *stream_ctx;
+} HttpStreamBridgeCtx;
+
+static int http_stream_route_chunk_bridge(const uint8_t *data, size_t len, void *ctx) {
+    HttpStreamBridgeCtx *sb = (HttpStreamBridgeCtx *)ctx;
+    if (!sb || !sb->rt || !sb->rt->stream_sink.on_chunk) return -1;
+    return sb->rt->stream_sink.on_chunk(sb->conn, &sb->conn->req, data, len,
+                                        sb->rt->ctx, sb->stream_ctx);
 }
 
 int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) {
@@ -3620,9 +3723,211 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
         goto done;
     }
 
-    /* 2.6 Pre-body size limit check & allocation via parser_begin_body */
+    /* 2.6 Pre-body size limit check & allocation/streaming setup via parser_begin_body[_stream] */
     size_t max_body = tripi_http_router_body_limit(r, conn->req.method, conn->req.path,
                                                    conn->limits.max_body_bytes);
+
+    if (rt->is_stream) {
+        /* H7 Incremental O(1)-Memory Streaming Body-Sink Route Dispatch */
+        HttpStreamBridgeCtx sbridge;
+        sbridge.conn       = conn;
+        sbridge.rt         = rt;
+        sbridge.stream_ctx = NULL;
+
+        /* Validate declared Content-Length <= max_body_bytes BEFORE invoking on_begin()! */
+        pr = tripi_http_parser_begin_body_stream(
+            &parser,
+            max_body,
+            rt->stream_sink.max_chunks,
+            rt->stream_sink.max_wire_bytes,
+            NULL,
+            NULL);
+        if (pr == TRIPI_HTTP_PARSE_ERROR) {
+            int st = parser.err_status > 0 ? parser.err_status : 413;
+            int s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, st,
+                                                           default_status_text(st), parser.err_msg);
+            conn->requests_handled++;
+            conn->close_reason = (s_rc == TRIPI_HTTP_SEND_OK)
+                               ? TRIPI_HTTP_CLOSE_PROTOCOL_ERROR : TRIPI_HTTP_CLOSE_WRITE_ERROR;
+            ret = (s_rc == TRIPI_HTTP_SEND_OK) ? 0 : -1;
+            goto done;
+        }
+
+        if (r->on_request) {
+            r->on_request(&conn->req, r->on_request_ctx);
+        }
+
+        TriPiHttpConn *prev_tls = g_tls_active_conn;
+        g_tls_active_conn = conn;
+
+        if (rt->stream_sink.on_begin) {
+            int brc = rt->stream_sink.on_begin(conn, &conn->req, rt->ctx, &sbridge.stream_ctx);
+            if (brc != 0) {
+                if (!conn->headers_sent) {
+                    (void)tripi_http_conn_send_error_for_path(
+                        conn, conn->req.path, 500, "Internal Server Error",
+                        "streaming upload rejected at pre-flight");
+                }
+                g_tls_active_conn = prev_tls;
+                conn->requests_handled++;
+                conn->keep_alive_next = false;
+                conn->close_reason = conn->write_error
+                                   ? TRIPI_HTTP_CLOSE_WRITE_ERROR
+                                   : TRIPI_HTTP_CLOSE_COMPLETE;
+                ret = conn->write_error ? -1 : 0;
+                goto done;
+            }
+        }
+
+        /* Attach live on_chunk bridge now that on_begin succeeded. */
+        parser.stream_cb  = http_stream_route_chunk_bridge;
+        parser.stream_ctx = &sbridge;
+
+        /* Send 100 Continue ONLY AFTER route match, authz, admission, size check, AND on_begin! */
+        if (conn->req.expect_100_continue &&
+            conn->req.http_major == 1u && conn->req.http_minor == 1u &&
+            has_req_body) {
+            bool need_continue = conn->req.transfer_encoding_chunked
+                               ? (tripi_http_conn_unread_bytes(conn) == 0u)
+                               : (tripi_http_conn_unread_bytes(conn) < conn->req.content_length);
+            if (need_continue) {
+                if (tripi_http_conn_send_interim(conn, 100, "Continue") != TRIPI_HTTP_SEND_OK) {
+                    conn->req.body_len = parser.body_received;
+                    if (rt->stream_sink.on_abort) {
+                        rt->stream_sink.on_abort(conn, &conn->req,
+                                                 TRIPI_HTTP_STREAM_ABORT_WRITE_ERROR,
+                                                 rt->ctx, sbridge.stream_ctx);
+                    }
+                    g_tls_active_conn = prev_tls;
+                    ret = -1;
+                    goto done;
+                }
+            }
+        }
+
+        if (pr == TRIPI_HTTP_PARSE_NEED_DATA) {
+            int bto_ms = (rt->stream_sink.body_timeout_ms > 0)
+                       ? rt->stream_sink.body_timeout_ms
+                       : conn->limits.body_timeout_ms;
+            double body_deadline = tripi_mono_sec() + (double)bto_ms * 1e-3;
+            while (pr == TRIPI_HTTP_PARSE_NEED_DATA) {
+                if (conn->rx_pos < conn->rx_len) {
+                    size_t cons = 0u;
+                    pr = tripi_http_parser_feed(&parser,
+                                                conn->rx_buf + conn->rx_pos,
+                                                conn->rx_len - conn->rx_pos,
+                                                &cons);
+                    conn->rx_pos += cons;
+                    if (conn->rx_pos == conn->rx_len) {
+                        conn->rx_pos = 0u;
+                        conn->rx_len = 0u;
+                    }
+                    if (pr != TRIPI_HTTP_PARSE_NEED_DATA) break;
+                }
+                size_t need = parser.req.transfer_encoding_chunked
+                            ? 0u
+                            : (parser.req.content_length - parser.body_received);
+                int poll_rc = 1;
+                int rr = conn_read_more(conn, body_deadline, need, -1, &poll_rc);
+                if (rr == 1) continue;
+
+                TriPiHttpStreamAbortReason abort_reason = TRIPI_HTTP_STREAM_ABORT_DISCONNECT;
+                int err_st = 400;
+                const char *err_st_txt = "Bad Request";
+                const char *err_msg    = "incomplete HTTP request body";
+                bool send_err          = true;
+
+                if (rr == 0) {
+                    (void)tripi_http_parser_eof(&parser);
+                    conn->close_reason = TRIPI_HTTP_CLOSE_EOF_INCOMPLETE;
+                    abort_reason       = TRIPI_HTTP_STREAM_ABORT_DISCONNECT;
+                } else if (rr == -3) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+                    abort_reason       = TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR;
+                    err_st = 500; err_st_txt = "Internal Server Error"; err_msg = "out of memory";
+                } else if (rr == -4) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+                    abort_reason       = TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR;
+                    err_st = 431; err_st_txt = "Request Header Fields Too Large";
+                    err_msg = "connection receive buffer limit exceeded";
+                } else if (poll_rc == -1) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_SHUTDOWN;
+                    abort_reason       = TRIPI_HTTP_STREAM_ABORT_SHUTDOWN;
+                    send_err           = false;
+                } else if (poll_rc == 0) {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_BODY_TIMEOUT;
+                    abort_reason       = TRIPI_HTTP_STREAM_ABORT_TIMEOUT;
+                    err_st = 408; err_st_txt = "Request Timeout";
+                    err_msg = "request body read deadline exceeded";
+                } else {
+                    conn->close_reason = TRIPI_HTTP_CLOSE_EOF_INCOMPLETE;
+                    abort_reason       = TRIPI_HTTP_STREAM_ABORT_DISCONNECT;
+                    send_err           = false;
+                }
+
+                conn->req.body_len  = parser.body_received;
+                conn->body_complete = false;
+                if (rt->stream_sink.on_abort) {
+                    rt->stream_sink.on_abort(conn, &conn->req, abort_reason,
+                                             rt->ctx, sbridge.stream_ctx);
+                }
+                if (send_err && !conn->headers_sent) {
+                    (void)tripi_http_conn_send_error_for_path(conn, conn->req.path,
+                                                              err_st, err_st_txt, err_msg);
+                }
+                g_tls_active_conn = prev_tls;
+                conn->keep_alive_next = false;
+                ret = -1;
+                goto done;
+            }
+        }
+
+        if (pr == TRIPI_HTTP_PARSE_ERROR) {
+            TriPiHttpStreamAbortReason abort_reason = TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR;
+            if (parser.err_code == TRIPI_HTTP_ERR_SINK_ABORT) {
+                abort_reason       = TRIPI_HTTP_STREAM_ABORT_SINK_ERROR;
+                conn->close_reason = TRIPI_HTTP_CLOSE_CANCELLED;
+            } else if (parser.err_code == TRIPI_HTTP_ERR_PAYLOAD_TOO_LARGE) {
+                abort_reason       = TRIPI_HTTP_STREAM_ABORT_PAYLOAD_TOO_LARGE;
+                conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+            } else {
+                abort_reason       = TRIPI_HTTP_STREAM_ABORT_PROTOCOL_ERROR;
+                conn->close_reason = TRIPI_HTTP_CLOSE_PROTOCOL_ERROR;
+            }
+            conn->req.body_len  = parser.body_received;
+            conn->body_complete = false;
+            if (rt->stream_sink.on_abort) {
+                rt->stream_sink.on_abort(conn, &conn->req, abort_reason,
+                                         rt->ctx, sbridge.stream_ctx);
+            }
+            int s_rc = TRIPI_HTTP_SEND_OK;
+            if (!conn->headers_sent) {
+                int st = parser.err_status > 0 ? parser.err_status : 400;
+                s_rc = tripi_http_conn_send_error_for_path(conn, conn->req.path, st,
+                                                           default_status_text(st), parser.err_msg);
+            } else if (conn->write_error) {
+                s_rc = TRIPI_HTTP_SEND_ERR_IO;
+            }
+            g_tls_active_conn = prev_tls;
+            conn->requests_handled++;
+            conn->keep_alive_next = false;
+            ret = (s_rc == TRIPI_HTTP_SEND_OK && !conn->write_error) ? 0 : -1;
+            goto done;
+        }
+
+        /* Complete request body received cleanly in O(1) memory; invoke on_finish once. */
+        tripi_http_parser_take_req(&parser, &conn->req);
+        conn->req.body       = NULL;
+        conn->pre_body_phase = false;
+        conn->body_complete  = true;
+
+        rt->stream_sink.on_finish(conn, &conn->req, conn->req.body_len,
+                                  rt->ctx, sbridge.stream_ctx);
+        g_tls_active_conn = prev_tls;
+        conn->requests_handled++;
+        goto post_dispatch;
+    }
+
     pr = tripi_http_parser_begin_body(&parser, max_body);
     if (pr == TRIPI_HTTP_PARSE_ERROR) {
         int st = parser.err_status > 0 ? parser.err_status : 413;
@@ -3740,6 +4045,7 @@ int tripi_http_conn_dispatch_one(const TriPiHttpRouter *r, TriPiHttpConn *conn) 
 
     conn->requests_handled++;
 
+post_dispatch:
     /* Post-dispatch re-verification of all keep-alive safety invariants */
     {
         uint32_t max_reqs = (conn->max_requests_per_conn > 0u)
