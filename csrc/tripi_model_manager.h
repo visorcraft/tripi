@@ -31,6 +31,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "tripi_device_lease.h"
 #include "tripi_planner.h"
 
 #ifdef __cplusplus
@@ -315,6 +316,7 @@ typedef struct TriPiModelSnapshot {
     int64_t            ttl_ms;
     bool               has_device_reservation;
     bool               pending_evict;
+    uint32_t           reserved_domains; /* Granted TRIPI_LEASE_DEV_* mask (Phase 3A-3 append-only) */
 } TriPiModelSnapshot;
 
 /* Manager-wide value-owning aggregate snapshot (for observability, metrics & verification). */
@@ -389,6 +391,21 @@ typedef struct TriPiModelRuntimeOps {
                             void **out_dev_handle, char *err_buf, size_t err_cap);
     /* Optional device release invoked strictly AFTER destroy completes (or after failed load). */
     void  (*device_release)(const TriPiCatalogModelSpec *spec, void *dev_handle, void *user);
+
+    /* Phase 3A-3 append-only domain-aware hooks (NULL preserves legacy defaults):
+     * - resolve_domains: resolve actual hardware domains (TRIPI_LEASE_DEV_*) for `spec` before
+     *   admission (especially for device_policy="auto"). NULL -> tripi_model_spec_default_domains().
+     * - device_reserve_domains: acquire exact requested domain mask `domains` (which may be
+     *   TRIPI_LEASE_DEV_CPU after an AUTO fallback). Preferred over legacy device_reserve.
+     * - load_with_domains: load hook receiving both dev_handle and effective_domains. */
+    uint32_t (*resolve_domains)(const TriPiCatalogModelSpec *spec, void *user);
+    int      (*device_reserve_domains)(const TriPiCatalogModelSpec *spec, uint32_t domains,
+                                       void *user, void **out_dev_handle,
+                                       uint32_t *out_granted_domains,
+                                       char *err_buf, size_t err_cap);
+    void    *(*load_with_domains)(const TriPiCatalogModelSpec *spec, void *dev_handle,
+                                  uint32_t effective_domains, void *user,
+                                  uint64_t *out_actual_bytes, char *err_buf, size_t err_cap);
 } TriPiModelRuntimeOps;
 
 /* Manager runtime configuration. Initialize with tripi_model_manager_config_default(). */
@@ -409,6 +426,7 @@ int         tripi_model_role_parse(const char *s, TriPiModelRole *out);
 
 const char *tripi_device_policy_name(TriPiDevicePolicy policy);
 int         tripi_device_policy_parse(const char *s, TriPiDevicePolicy *out);
+uint32_t    tripi_model_spec_default_domains(const TriPiCatalogModelSpec *spec);
 
 const char *tripi_model_state_name(TriPiModelState state);
 

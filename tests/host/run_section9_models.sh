@@ -25,6 +25,7 @@ echo "== [2/3] Nemotron-Labs-Cascade-3-30B-A3B (nemotron_h_moe) =="
 $CC $CFLAGS \
     "${ROOT}/tests/host/test_nemotron_cascade3.c" \
     "${ROOT}/csrc/tripi_nemotron_h.c" \
+    "${ROOT}/csrc/tripi_executor.c" \
     "${ROOT}/csrc/tripi_gguf.c" \
     "${ROOT}/csrc/tripi_hash.c" \
     -lm -lpthread -o "${TMPDIR}/test_nemotron_cascade3"
@@ -34,6 +35,7 @@ echo "== [3/3] Ideogram 4 Single-Stream DiT + FLUX.2 VAE =="
 $CC $CFLAGS \
     "${ROOT}/tests/host/test_ideogram4.c" \
     "${ROOT}/csrc/tripi_ideogram4.c" \
+    "${ROOT}/csrc/tripi_executor.c" \
     "${ROOT}/csrc/tripi_png.c" \
     "${ROOT}/csrc/tripi_json.c" \
     -lm -lpthread -o "${TMPDIR}/test_ideogram4"

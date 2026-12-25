@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5203,6 +5204,30 @@ static void *sched_expiry_timer_main(void *arg) {
 /* ============================================================================
  * Single-Owner Scheduler Main Loop
  * ============================================================================ */
+
+/* Phase 3A-3: Default to unpinned (-1, OS scheduler across available cores) so
+ * concurrent models do not pile onto cpu0. Explicit opt-in via TRIPI_SCHED_PIN_CPU:
+ *   - unset / empty / "-1" / "off" / "none": unpinned (default)
+ *   - "v2" / "auto" / "caller": legacy tripi_v2_pin_caller()
+ *   - non-negative integer N: pin scheduler thread to explicit CPU N */
+static void sched_apply_optional_thread_pin(void) {
+    const char *e = getenv("TRIPI_SCHED_PIN_CPU");
+    if (!e || !e[0]) return;
+    if (strcmp(e, "-1") == 0 || strcmp(e, "off") == 0 || strcmp(e, "none") == 0) return;
+    if (strcmp(e, "v2") == 0 || strcmp(e, "auto") == 0 || strcmp(e, "caller") == 0) {
+        tripi_v2_pin_caller();
+        return;
+    }
+    char *ep = NULL;
+    long cpu = strtol(e, &ep, 10);
+    if (ep && *ep == '\0' && cpu >= 0 && cpu < CPU_SETSIZE) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET((int)cpu, &cs);
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    }
+}
+
 static void *scheduler_main(void *arg) {
     TriPiScheduler *s = (TriPiScheduler *)arg;
     /* Bind engine's R1 thread-local backend contexts on the scheduler worker thread
@@ -5210,8 +5235,8 @@ static void *scheduler_main(void *arg) {
     if (s->eng) {
         (void)tripi_engine_bind_context(s->eng);
     }
-    /* Scheduler thread executes tid=0 of the A720 v2 pool; pin it directly to P.cpu_ids[0]. */
-    tripi_v2_pin_caller();
+    /* Leave scheduler thread unpinned by default so concurrent models spread across cores. */
+    sched_apply_optional_thread_pin();
 
     TriPiSchedReq *expired[TRIPI_SCHED_MAX_QUEUED_CAP];
     for (;;) {
@@ -5494,6 +5519,10 @@ TriPiScheduler *tripi_scheduler_create(TriPiEngine *eng, const TriPiSchedulerCon
             }
         }
     }
+
+    /* Restore creator thread's original affinity BEFORE spawning timer & scheduler threads
+     * so neither child thread inherits a 1-core cpu0 pin left by engine init! */
+    tripi_v2_restore_caller_affinity();
 
     if (pthread_create(&s->timer_thread, NULL, sched_expiry_timer_main, s) != 0) {
         if (s->prefix_idx && tripi_prefix_index_close) {

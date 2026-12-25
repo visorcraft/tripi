@@ -91,6 +91,13 @@ else
     make -C "$ROOT" install DESTDIR="$PKGROOT" PREFIX="$PREFIX"
 fi
 
+# Verify public ABI DSO and its mandatory sibling internal runtime DSO are staged together
+if [[ -f "$PKGROOT${PREFIX}/lib/libtripi_engine.so.${SOVERSION}" ]] \
+    && [[ ! -f "$PKGROOT${PREFIX}/lib/libtripi_runtime_int.so.${SOVERSION}" ]]; then
+    echo "error: staged tree contains libtripi_engine.so.${SOVERSION} without required sibling libtripi_runtime_int.so.${SOVERSION}" >&2
+    exit 1
+fi
+
 # 2. Ensure relocatable pkg-config and CMake package files are present in staged tree
 install -d "$PKGROOT${PREFIX}/lib/pkgconfig" "$PKGROOT${PREFIX}/lib/cmake/TriPi"
 
@@ -326,10 +333,10 @@ Description: TriPi C11 and Vulkan SPIR-V heterogeneous inference engine
  (Sky1 / CD8180) systems (Cortex-A720/A520, Zhouyi V3 NPU, Mali-G720 GPU,
  and Linlon VPU).
  .
- Installs TriPi binaries, versioned shared libraries (libtripi_engine.so.${SOVERSION}
- and sibling runtime libraries), public C11 headers, SPIR-V shaders,
- quantization recipes, relocatable pkg-config and CMake package files, and a
- least-privileged systemd service (tripi-server.service) with SendSIGKILL=no.
+ Installs TriPi binaries, versioned shared libraries (libtripi_engine.so.${SOVERSION},
+ libtripi_runtime_int.so.${SOVERSION}, and sibling runtime libraries), public C11 headers,
+ SPIR-V shaders, quantization recipes, relocatable pkg-config and CMake package files,
+ and a least-privileged systemd service (tripi-server.service) with SendSIGKILL=no.
  .
  Optional hardware acceleration uses the CIX Sky1 Zhouyi V3 NPU kernel driver
  (/dev/aipu), Mali-G720 PanVK Vulkan driver (libvulkan1 + mesa-vulkan-drivers),

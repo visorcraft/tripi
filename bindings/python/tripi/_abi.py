@@ -385,3 +385,21 @@ def inspect_ctypes_layout() -> Dict[str, Dict[str, object]]:
             "fields": fields,
         }
     return result
+
+
+def verify_lp64_layout() -> None:
+    """Assert that every ctypes ABI struct matches the frozen LP64 size, alignment, and field layout."""
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return
+    actual = inspect_ctypes_layout()
+    for name, (exp_size, exp_align, exp_fields) in EXPECTED_LP64_LAYOUT.items():
+        got = actual[name]
+        if got["size"] != exp_size:
+            raise AssertionError(f"{name}: sizeof={got['size']} != expected {exp_size}")
+        if got["align"] != exp_align:
+            raise AssertionError(f"{name}: alignof={got['align']} != expected {exp_align}")
+        if got["fields"] != exp_fields:
+            raise AssertionError(f"{name}: field layout mismatch: {got['fields']} != {exp_fields}")
+
+
+verify_lp64_layout()

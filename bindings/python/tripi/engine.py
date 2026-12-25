@@ -6,7 +6,7 @@ import os
 import threading
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Callable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ._abi import (
     TRIPI_ABI_ERR_BUFFER_TOO_SMALL,
@@ -17,6 +17,7 @@ from ._abi import (
     TRIPI_ABI_ERR_OVERFLOW,
     TRIPI_ABI_GEN_OPT_FLAG_NONE,
     TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE,
+    TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE,
     TRIPI_ABI_OK,
     TRIPI_ABI_POLICY_AUTO,
     TRIPI_ABI_POLICY_OFF,
@@ -27,6 +28,8 @@ from ._abi import (
     TriPiAbiGenOptions,
     TriPiAbiGenParams,
     TriPiAbiGenStats,
+    TriPiAbiLogitBias,
+    TriPiAbiLogprobCallback,
     TriPiAbiTokenCallback,
 )
 from ._library import (
@@ -99,11 +102,51 @@ class GenParams:
 
 
 @dataclass(frozen=True)
+class LogitBias:
+    """ABI v1.3 additive logit bias for a single token ID (`TriPiAbiLogitBias`)."""
+
+    token_id: int
+    bias: float
+
+
+@dataclass(frozen=True)
+class LogprobAlt:
+    """ABI v1.3 top-alternative token log-probability (`TriPiAbiLogprobAlt`)."""
+
+    token_id: int
+    logprob: float
+    utf8_bytes: bytes
+
+
+@dataclass(frozen=True)
+class TokenLogprob:
+    """ABI v1.3 per-token log-probability event (`TriPiAbiTokenLogprob`)."""
+
+    token_id: int
+    utf8_bytes: bytes
+    logprob: float
+    draw_prob: float
+    top_alternatives: Tuple[LogprobAlt, ...] = ()
+
+
+LogprobCallback = Callable[[TokenLogprob], Optional[Union[int, bool]]]
+
+
+@dataclass(frozen=True)
 class GenOptions:
-    """Versioned ABI v1.1+ generation options mirroring `TriPiAbiGenOptions`."""
+    """Versioned ABI v1.1..v1.3 generation options mirroring `TriPiAbiGenOptions`."""
 
     flags: int = TRIPI_ABI_GEN_OPT_FLAG_NONE
     abi_version: Optional[int] = None
+    min_p: float = 0.0
+    typical_p: float = 1.0
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    penalty_window: int = 0
+    logit_biases: Union[Mapping[int, float], Sequence[Union[LogitBias, Tuple[int, float]]]] = ()
+    logprobs: bool = False
+    top_logprobs: int = 0
+    logprob_callback: Optional[LogprobCallback] = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +234,54 @@ def _encode_c_string(val: Union[str, os.PathLike[str]], name: str) -> bytes:
     if b"\x00" in raw:
         raise ValueError(f"{name} must not contain embedded NUL bytes")
     return raw
+
+
+def _check_float(val: Union[int, float], name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"{name} must be a float, got {type(val).__name__}")
+    return float(val)
+
+
+def _pack_logit_biases(
+    biases: Union[Mapping[int, float], Sequence[Union[LogitBias, Tuple[int, float]]]]
+) -> Tuple[Optional[ctypes.Array], int]:
+    if not biases:
+        return None, 0
+    if isinstance(biases, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"logit_biases must be a mapping or sequence of LogitBias/(token_id, bias), "
+            f"not {type(biases).__name__}"
+        )
+    items: List[Tuple[int, float]] = []
+    if isinstance(biases, Mapping):
+        for tid, bval in biases.items():
+            items.append((_check_int32(tid, "logit_biases.token_id"), _check_float(bval, "logit_biases.bias")))
+    else:
+        for i, entry in enumerate(biases):
+            if isinstance(entry, LogitBias):
+                items.append(
+                    (
+                        _check_int32(entry.token_id, f"logit_biases[{i}].token_id"),
+                        _check_float(entry.bias, f"logit_biases[{i}].bias"),
+                    )
+                )
+            elif isinstance(entry, tuple) and len(entry) == 2:
+                items.append(
+                    (
+                        _check_int32(entry[0], f"logit_biases[{i}][0]"),
+                        _check_float(entry[1], f"logit_biases[{i}][1]"),
+                    )
+                )
+            else:
+                raise TypeError(
+                    f"logit_biases[{i}] must be a LogitBias or (token_id, bias) tuple, "
+                    f"got {type(entry).__name__}"
+                )
+    arr = (TriPiAbiLogitBias * len(items))()
+    for i, (tid, bval) in enumerate(items):
+        arr[i].token_id = tid
+        arr[i].bias = bval
+    return arr, len(items)
 
 
 def _pack_int32_array(values: Sequence[int], name: str):
@@ -682,10 +773,21 @@ class Engine:
         params: Optional[GenParams],
         options: Optional[GenOptions],
         callback: Optional[TokenCallback],
+        logprob_callback: Optional[LogprobCallback] = None,
     ) -> GenerateResult:
         if len(prompt_ids) == 0:
             raise ValueError("prompt_ids must be non-empty")
         prompt_arr, n_prompt = _pack_int32_array(prompt_ids, "prompt_ids")
+
+        if options is not None and options.logprob_callback is not None and logprob_callback is not None:
+            raise ValueError("Cannot specify both options.logprob_callback and logprob_callback argument")
+        effective_lp_cb: Optional[LogprobCallback] = (
+            logprob_callback
+            if logprob_callback is not None
+            else (options.logprob_callback if options is not None else None)
+        )
+        if use_ex and effective_lp_cb is not None and options is None:
+            options = GenOptions(logprobs=True, logprob_callback=effective_lp_cb)
 
         callback_exc: List[Optional[BaseException]] = [None]
         if callback is not None:
@@ -717,6 +819,58 @@ class Engine:
         else:
             c_cb = TriPiAbiTokenCallback(0)
 
+        # Keep logprob callback trampoline strictly alive across the entire native call.
+        if use_ex and effective_lp_cb is not None:
+            def _lp_trampoline(entry_ptr, _user: Optional[int]) -> int:
+                if callback_exc[0] is not None:
+                    return 1
+                if not entry_ptr:
+                    return 0
+                try:
+                    ent = entry_ptr.contents
+                    tok_bytes = (
+                        ctypes.string_at(ent.utf8_bytes, ent.utf8_len)
+                        if (ent.utf8_bytes and ent.utf8_len > 0)
+                        else b""
+                    )
+                    n_alt = int(ent.n_top_alternatives)
+                    alts: List[LogprobAlt] = []
+                    if n_alt > 0 and ent.top_alternatives:
+                        for i in range(n_alt):
+                            alt = ent.top_alternatives[i]
+                            alt_bytes = (
+                                ctypes.string_at(alt.utf8_bytes, alt.utf8_len)
+                                if (alt.utf8_bytes and alt.utf8_len > 0)
+                                else b""
+                            )
+                            alts.append(
+                                LogprobAlt(
+                                    token_id=int(alt.token_id),
+                                    logprob=float(alt.logprob),
+                                    utf8_bytes=alt_bytes,
+                                )
+                            )
+                    event = TokenLogprob(
+                        token_id=int(ent.token_id),
+                        utf8_bytes=tok_bytes,
+                        logprob=float(ent.logprob),
+                        draw_prob=float(ent.draw_prob),
+                        top_alternatives=tuple(alts),
+                    )
+                    res = effective_lp_cb(event)
+                    if res is None or res is False or res == 0:
+                        return 0
+                    if isinstance(res, bool):
+                        return 1
+                    return 1 if int(res) != 0 else 0
+                except BaseException as exc:
+                    callback_exc[0] = exc
+                    return 1
+
+            _pinned_lp_cb = TriPiAbiLogprobCallback(_lp_trampoline)
+        else:
+            _pinned_lp_cb = TriPiAbiLogprobCallback(0)
+
         with self._lock:
             lib, h = self._require_handle()
             if use_ex:
@@ -727,13 +881,40 @@ class Engine:
 
             c_opts = None
             c_opts_ptr = None
+            _pinned_bias_arr = None
             if use_ex and options is not None:
+                uses_v1_3 = (
+                    options.min_p != 0.0
+                    or options.typical_p not in (0.0, 1.0)
+                    or options.presence_penalty != 0.0
+                    or options.frequency_penalty != 0.0
+                    or options.penalty_window != 0
+                    or bool(options.logit_biases)
+                    or bool(options.logprobs)
+                    or options.top_logprobs != 0
+                    or effective_lp_cb is not None
+                )
+                if uses_v1_3:
+                    lib.require_abi_v1_3("generate_ids_ex (ABI v1.3 options)")
+
                 c_opts = TriPiAbiGenOptions()
-                target_cap = ctypes.sizeof(c_opts)
                 if options.abi_version is not None:
                     req_ver = _check_uint32(options.abi_version, "options.abi_version")
                     if req_ver < TRIPI_ENGINE_ABI_V1_3:
+                        if uses_v1_3:
+                            raise ValueError(
+                                "ABI v1.3 sampler/logprob options require abi_version >= TRIPI_ENGINE_ABI_V1_3"
+                            )
                         target_cap = TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE
+                    else:
+                        target_cap = TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE
+                else:
+                    target_cap = (
+                        TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE
+                        if lib.has_abi_v1_3
+                        else TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE
+                    )
+
                 rc_opt = int(
                     lib.tripi_abi_gen_options_default_sized(ctypes.byref(c_opts), target_cap)
                 )
@@ -742,6 +923,35 @@ class Engine:
                 c_opts.flags = _check_uint64(options.flags, "options.flags")
                 if options.abi_version is not None:
                     c_opts.abi_version = _check_uint32(options.abi_version, "options.abi_version")
+
+                if target_cap >= TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE:
+                    c_opts.min_p = _check_float(options.min_p, "options.min_p")
+                    c_opts.typical_p = _check_float(options.typical_p, "options.typical_p")
+                    c_opts.presence_penalty = _check_float(
+                        options.presence_penalty, "options.presence_penalty"
+                    )
+                    c_opts.frequency_penalty = _check_float(
+                        options.frequency_penalty, "options.frequency_penalty"
+                    )
+                    c_opts.penalty_window = _check_int32(
+                        options.penalty_window, "options.penalty_window"
+                    )
+                    c_opts.top_logprobs = _check_int32(options.top_logprobs, "options.top_logprobs")
+                    if isinstance(options.logprobs, bool):
+                        c_opts.logprobs = 1 if options.logprobs else 0
+                    else:
+                        c_opts.logprobs = _check_uint32(options.logprobs, "options.logprobs")
+                    _pinned_bias_arr, n_biases = _pack_logit_biases(options.logit_biases)
+                    c_opts.n_logit_biases = n_biases
+                    c_opts.logit_biases = (
+                        ctypes.cast(_pinned_bias_arr, ctypes.POINTER(TriPiAbiLogitBias))
+                        if _pinned_bias_arr is not None
+                        else None
+                    )
+                    c_opts.logprob_cb = _pinned_lp_cb
+                    c_opts.logprob_user = None
+                    c_opts.reserved_v1_3 = 0
+
                 c_opts_ptr = ctypes.byref(c_opts)
 
             out_ids_ptr = ctypes.c_void_p(0)
@@ -825,6 +1035,7 @@ class Engine:
         options: Optional[GenOptions] = None,
         *,
         callback: Optional[TokenCallback] = None,
+        logprob_callback: Optional[LogprobCallback] = None,
     ) -> GenerateResult:
         return self._run_generate(
             use_ex=True,
@@ -832,4 +1043,5 @@ class Engine:
             params=params,
             options=options,
             callback=callback,
+            logprob_callback=logprob_callback,
         )

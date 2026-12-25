@@ -21,6 +21,7 @@
 
 #include "tripi_arena.h"
 #include "tripi_executor.h"
+#include "tripi_math_neon.h"
 #include "tripi_vk_common.h"
 
 /* ============================================================================
@@ -751,8 +752,9 @@ static void test_concurrent_arena_and_executor_tsan(void) {
     assert(arena != NULL);
     assert(ledger.host_anon_bytes == 8192u);
 
-    TriPiWorkerScratch ws;
-    assert(tripi_arena_alloc_worker_scratch(arena, 4, 256u, true, &ws) == 0);
+    TriPiWorkerScratch ws1, ws2;
+    assert(tripi_arena_alloc_worker_scratch(arena, 4, 256u, true, &ws1) == 0);
+    assert(tripi_arena_alloc_worker_scratch(arena, 4, 256u, true, &ws2) == 0);
 
     TriPiExecutorConfig ecfg;
     tripi_executor_config_default(&ecfg);
@@ -763,8 +765,8 @@ static void test_concurrent_arena_and_executor_tsan(void) {
 
     _Atomic uint64_t checksum;
     atomic_init(&checksum, 0u);
-    MultiCallerArenaArg a1 = { ex, &ws, 256u, 30, &checksum };
-    MultiCallerArenaArg a2 = { ex, &ws, 256u, 30, &checksum };
+    MultiCallerArenaArg a1 = { ex, &ws1, 256u, 30, &checksum };
+    MultiCallerArenaArg a2 = { ex, &ws2, 256u, 30, &checksum };
     pthread_t t1, t2;
     assert(pthread_create(&t1, NULL, multi_caller_arena_main, &a1) == 0);
     assert(pthread_create(&t2, NULL, multi_caller_arena_main, &a2) == 0);
@@ -775,7 +777,7 @@ static void test_concurrent_arena_and_executor_tsan(void) {
     tripi_executor_destroy(ex);
     tripi_arena_destroy(arena);
     assert(ledger.host_anon_bytes == 0u);
-    printf("ok (6) concurrent multi-caller executor + disjoint worker scratch arena (TSan clean)\n");
+    printf("ok (6) concurrent multi-caller shared executor + disjoint per-caller worker scratch (TSan clean)\n");
 }
 
 static void simple_inc_task(int tid, int nt, void *ctx) {
@@ -856,6 +858,439 @@ static void test_split_range_width_and_multi_executor_affinity(void) {
     printf("ok (7) split_range exact once-coverage across widths + multi-executor nested affinity restore\n");
 }
 
+/* ============================================================================
+ * 8. Two Concurrent Independent Executors (Zero Global Serialization)
+ * ============================================================================ */
+
+typedef struct {
+    TriPiExecutor *ex;
+    _Atomic int   *rendezvous;
+    _Atomic int   *timed_out;
+    float         *out;
+    int            n;
+    float          bias;
+} DualExecTaskCtx;
+
+static void dual_exec_task_fn(int tid, int nt, void *p) {
+    DualExecTaskCtx *c = (DualExecTaskCtx *)p;
+    if (tid == 0) {
+        atomic_fetch_add_explicit(c->rendezvous, 1, memory_order_acq_rel);
+        int spins = 0;
+        while (atomic_load_explicit(c->rendezvous, memory_order_acquire) < 2) {
+            if (++spins > 5000000) {
+                atomic_store_explicit(c->timed_out, 1, memory_order_release);
+                break;
+            }
+            sched_yield();
+        }
+    }
+    int lo = 0, hi = 0;
+    tripi_executor_split_range(c->ex, tid, nt, c->n, 1, &lo, &hi);
+    for (int i = lo; i < hi; i++) {
+        c->out[i] = (float)i * 0.5f + c->bias;
+    }
+}
+
+typedef struct {
+    DualExecTaskCtx task;
+    int             rounds;
+} DualExecThreadArg;
+
+static void *dual_exec_thread_main(void *arg) {
+    DualExecThreadArg *a = (DualExecThreadArg *)arg;
+    for (int r = 0; r < a->rounds; r++) {
+        tripi_executor_dispatch(a->task.ex, dual_exec_task_fn, &a->task);
+    }
+    return NULL;
+}
+
+static void test_two_independent_executors_parallel(void) {
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 4;
+    cfg.spin_limit = 64;
+    TriPiExecutor *exA = tripi_executor_create(&cfg);
+    TriPiExecutor *exB = tripi_executor_create(&cfg);
+    assert(exA != NULL && exB != NULL);
+
+    float outA[512], outB[512];
+    memset(outA, 0, sizeof(outA));
+    memset(outB, 0, sizeof(outB));
+
+    _Atomic int rendezvous = 0;
+    _Atomic int timed_out  = 0;
+    DualExecThreadArg argA = {
+        .task   = { exA, &rendezvous, &timed_out, outA, 512, 1.0f },
+        .rounds = 1,
+    };
+    DualExecThreadArg argB = {
+        .task   = { exB, &rendezvous, &timed_out, outB, 512, 2.0f },
+        .rounds = 1,
+    };
+
+    pthread_t tA, tB;
+    assert(pthread_create(&tA, NULL, dual_exec_thread_main, &argA) == 0);
+    assert(pthread_create(&tB, NULL, dual_exec_thread_main, &argB) == 0);
+    pthread_join(tA, NULL);
+    pthread_join(tB, NULL);
+
+    /* Both executors reached the rendezvous simultaneously without serialization */
+    assert(atomic_load(&rendezvous) == 2);
+    assert(atomic_load(&timed_out) == 0);
+    for (int i = 0; i < 512; i++) {
+        assert(fabsf(outA[i] - ((float)i * 0.5f + 1.0f)) < 1e-6f);
+        assert(fabsf(outB[i] - ((float)i * 0.5f + 2.0f)) < 1e-6f);
+    }
+
+    /* Multi-round parallel stress on both independent executors */
+    argA.rounds = 25;
+    argB.rounds = 25;
+    assert(pthread_create(&tA, NULL, dual_exec_thread_main, &argA) == 0);
+    assert(pthread_create(&tB, NULL, dual_exec_thread_main, &argB) == 0);
+    pthread_join(tA, NULL);
+    pthread_join(tB, NULL);
+
+    tripi_executor_destroy(exA);
+    tripi_executor_destroy(exB);
+    printf("ok (8) two independent TriPiExecutor instances run concurrently without global serialization\n");
+}
+
+/* ============================================================================
+ * 9. Single Shared Work-Stealing Executor (Concurrent Callers + Parallel-For + Nested)
+ * ============================================================================ */
+
+typedef struct {
+    int            *hits;
+    _Atomic int    *workers_seen_mask;
+    _Atomic int    *rendezvous;
+    _Atomic int    *timed_out;
+    int             total;
+} SharedParallelJob;
+
+static void shared_range_fn(int start, int end, int worker_tid, void *p) {
+    SharedParallelJob *j = (SharedParallelJob *)p;
+    if (worker_tid >= 0 && worker_tid < 16) {
+        atomic_fetch_or_explicit(j->workers_seen_mask, (1 << worker_tid), memory_order_relaxed);
+    }
+    if (start == 0 && j->rendezvous) {
+        atomic_fetch_add_explicit(j->rendezvous, 1, memory_order_acq_rel);
+        int spins = 0;
+        while (atomic_load_explicit(j->rendezvous, memory_order_acquire) < 2) {
+            if (++spins > 5000000) {
+                atomic_store_explicit(j->timed_out, 1, memory_order_release);
+                break;
+            }
+            sched_yield();
+        }
+    }
+    for (int i = start; i < end; i++) {
+        j->hits[i] += 1;
+    }
+}
+
+typedef struct {
+    TriPiExecutor     *ex;
+    SharedParallelJob *job;
+    int                chunk;
+    int                rounds;
+} SharedParallelThreadArg;
+
+static void *shared_parallel_thread_main(void *arg) {
+    SharedParallelThreadArg *a = (SharedParallelThreadArg *)arg;
+    for (int r = 0; r < a->rounds; r++) {
+        tripi_executor_dispatch_parallel(a->ex, a->job->total, a->chunk, shared_range_fn, a->job);
+    }
+    return NULL;
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    _Atomic int    nested_count;
+} NestedCtx;
+
+static void nested_inner_fn(int tid, int nt, void *p) {
+    (void)tid; (void)nt;
+    _Atomic int *cnt = (_Atomic int *)p;
+    atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed);
+}
+
+static void nested_outer_fn(int tid, int nt, void *p) {
+    (void)tid; (void)nt;
+    NestedCtx *nc = (NestedCtx *)p;
+    tripi_executor_dispatch(nc->ex, nested_inner_fn, &nc->nested_count);
+}
+
+static void test_shared_executor_work_stealing_parallel(void) {
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 4;
+    cfg.spin_limit = 64;
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    assert(ex != NULL);
+
+    /* (a) Concurrent tripi_executor_dispatch() on ONE shared executor makes parallel progress */
+    float outA[256], outB[256];
+    _Atomic int rv_disp = 0;
+    _Atomic int to_disp = 0;
+    DualExecThreadArg dA = { .task = { ex, &rv_disp, &to_disp, outA, 256, 3.0f }, .rounds = 1 };
+    DualExecThreadArg dB = { .task = { ex, &rv_disp, &to_disp, outB, 256, 7.0f }, .rounds = 1 };
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, dual_exec_thread_main, &dA) == 0);
+    assert(pthread_create(&t2, NULL, dual_exec_thread_main, &dB) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    assert(atomic_load(&rv_disp) == 2 && atomic_load(&to_disp) == 0);
+    for (int i = 0; i < 256; i++) {
+        assert(fabsf(outA[i] - ((float)i * 0.5f + 3.0f)) < 1e-6f);
+        assert(fabsf(outB[i] - ((float)i * 0.5f + 7.0f)) < 1e-6f);
+    }
+
+    /* (b) Concurrent tripi_executor_dispatch_parallel() work-stealing across two jobs */
+    enum { PAR_N = 1024 };
+    int hitsA[PAR_N], hitsB[PAR_N];
+    memset(hitsA, 0, sizeof(hitsA));
+    memset(hitsB, 0, sizeof(hitsB));
+    _Atomic int maskA = 0, maskB = 0;
+    _Atomic int rv_par = 0, to_par = 0;
+    SharedParallelJob jobA = { hitsA, &maskA, &rv_par, &to_par, PAR_N };
+    SharedParallelJob jobB = { hitsB, &maskB, &rv_par, &to_par, PAR_N };
+    SharedParallelThreadArg pA = { ex, &jobA, 16, 1 };
+    SharedParallelThreadArg pB = { ex, &jobB, 16, 1 };
+    assert(pthread_create(&t1, NULL, shared_parallel_thread_main, &pA) == 0);
+    assert(pthread_create(&t2, NULL, shared_parallel_thread_main, &pB) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    assert(atomic_load(&rv_par) == 2 && atomic_load(&to_par) == 0);
+    for (int i = 0; i < PAR_N; i++) {
+        assert(hitsA[i] == 1 && hitsB[i] == 1);
+    }
+
+    /* Multi-round work-stealing stress (TSan clean) */
+    jobA.rendezvous = NULL;
+    jobB.rendezvous = NULL;
+    pA.rounds = 15;
+    pB.rounds = 15;
+    assert(pthread_create(&t1, NULL, shared_parallel_thread_main, &pA) == 0);
+    assert(pthread_create(&t2, NULL, shared_parallel_thread_main, &pB) == 0);
+    pthread_join(t1, NULL);
+    pthread_join(t2, NULL);
+    for (int i = 0; i < PAR_N; i++) {
+        assert(hitsA[i] == 16 && hitsB[i] == 16);
+    }
+
+    /* (c) Nested dispatch inside worker callbacks never deadlocks */
+    NestedCtx nc;
+    nc.ex = ex;
+    atomic_init(&nc.nested_count, 0);
+    tripi_executor_dispatch(ex, nested_outer_fn, &nc);
+    assert(atomic_load(&nc.nested_count) == 16); /* 4 outer x 4 inner */
+
+    tripi_executor_destroy(ex);
+    printf("ok (9) shared work-stealing executor: concurrent dispatch, parallel-for stealing, nested dispatch\n");
+}
+
+/* ============================================================================
+ * 10. 64 Sequential & 16 Simultaneous Executors Affinity Restoration (No TLS Cap)
+ * ============================================================================ */
+
+static void test_64_executors_affinity_and_guard(void) {
+    cpu_set_t orig;
+    CPU_ZERO(&orig);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(orig), &orig) != 0) {
+        printf("ok (10) 64-executor affinity restoration (skipped: getaffinity unavailable)\n");
+        return;
+    }
+
+    int avail[2] = { -1, -1 };
+    int n_avail = 0;
+    for (int c = 0; c < CPU_SETSIZE && n_avail < 2; c++) {
+        if (CPU_ISSET(c, &orig)) avail[n_avail++] = c;
+    }
+    assert(n_avail >= 1);
+
+    /* (a) 64 sequential create -> pin_caller dispatch -> destroy cycles on one thread */
+    for (int iter = 0; iter < 64; iter++) {
+        int c_pin = avail[iter % n_avail];
+        int cpus[2] = { c_pin, avail[(iter + 1) % n_avail] };
+        TriPiExecutorConfig cfg;
+        tripi_executor_config_default(&cfg);
+        cfg.n_threads  = 2;
+        cfg.cpu_ids    = cpus;
+        cfg.pin_caller = true;
+        cfg.spin_limit = 32;
+        TriPiExecutor *ex = tripi_executor_create(&cfg);
+        assert(ex != NULL);
+        _Atomic int cnt = 0;
+        tripi_executor_dispatch(ex, simple_inc_task, &cnt);
+        assert(atomic_load(&cnt) == 2);
+        tripi_executor_destroy(ex);
+
+        cpu_set_t after;
+        CPU_ZERO(&after);
+        assert(pthread_getaffinity_np(pthread_self(), sizeof(after), &after) == 0);
+        assert(CPU_EQUAL(&orig, &after));
+    }
+
+    /* (b) 16 simultaneous pin_caller executors (> old 8-slot TLS limit) nested restore */
+    TriPiExecutor *sim[16];
+    for (int i = 0; i < 16; i++) {
+        int cpus[2] = { avail[i % n_avail], avail[(i + 1) % n_avail] };
+        TriPiExecutorConfig cfg;
+        tripi_executor_config_default(&cfg);
+        cfg.n_threads  = 2;
+        cfg.cpu_ids    = cpus;
+        cfg.pin_caller = true;
+        cfg.spin_limit = 32;
+        sim[i] = tripi_executor_create(&cfg);
+        assert(sim[i] != NULL);
+        _Atomic int cnt = 0;
+        tripi_executor_dispatch(sim[i], simple_inc_task, &cnt);
+        assert(atomic_load(&cnt) == 2);
+    }
+    for (int i = 15; i >= 0; i--) {
+        assert(tripi_executor_restore_caller_affinity(sim[i]) == 0);
+    }
+    cpu_set_t after_sim;
+    CPU_ZERO(&after_sim);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(after_sim), &after_sim) == 0);
+    assert(CPU_EQUAL(&orig, &after_sim));
+    for (int i = 0; i < 16; i++) tripi_executor_destroy(sim[i]);
+
+    /* (c) Explicit TriPiExecAffGuard nested scope enter/leave */
+    TriPiExecAffGuard g1, g2;
+    assert(tripi_executor_aff_guard_enter(avail[0], &g1) == 0);
+    assert(tripi_executor_aff_guard_enter(avail[n_avail - 1], &g2) == 0);
+    assert(tripi_executor_aff_guard_leave(&g2) == 0);
+    assert(tripi_executor_aff_guard_leave(&g1) == 0);
+    cpu_set_t after_g;
+    CPU_ZERO(&after_g);
+    assert(pthread_getaffinity_np(pthread_self(), sizeof(after_g), &after_g) == 0);
+    assert(CPU_EQUAL(&orig, &after_g));
+
+    printf("ok (10) 64 sequential + 16 simultaneous executors + TriPiExecAffGuard restore affinity with zero leaks\n");
+}
+
+/* ============================================================================
+ * 11. Shared NEON/Scalar Math Parity (tripi_math_neon.h)
+ * ============================================================================ */
+
+static void test_math_neon_parity(void) {
+    /* 1. fast_exp_f32 parity vs expf across [-85, 85] + edge values */
+    float max_rel = 0.0f;
+    for (int i = 0; i <= 1700; i++) {
+        float x = -85.0f + (float)i * 0.1f;
+        float got = tripi_fast_exp_f32(x);
+        float ref = expf(x);
+        float rel = fabsf(got - ref) / (ref > 1e-37f ? ref : 1e-37f);
+        if (rel > max_rel) max_rel = rel;
+        assert(rel < 5e-7f);
+    }
+    assert(fabsf(tripi_fast_exp_f32(0.0f) - 1.0f) < 1e-6f);
+    assert(tripi_fast_exp_f32(-1000.0f) == 0.0f);
+    assert(isfinite(tripi_fast_exp_f32(1000.0f)) && tripi_fast_exp_f32(1000.0f) > 1e37f);
+    assert(isnan(tripi_fast_exp_f32(NAN)));
+    for (int i = -100; i <= 100; i++) {
+        float x = (float)i * 0.1f;
+        float ref_silu = x / (1.0f + expf(-x));
+        float ref_sig  = 1.0f / (1.0f + expf(-x));
+        assert(fabsf(tripi_silu_f32(x) - ref_silu) < 2e-6f);
+        assert(fabsf(tripi_sigmoid_f32(x) - ref_sig) < 1e-6f);
+    }
+#if TRIPI_MATH_HAS_NEON
+    {
+        float in4[4] = { -12.5f, -0.37f, 0.0f, 11.25f };
+        float out4[4];
+        vst1q_f32(out4, tripi_fast_exp_f32x4(vld1q_f32(in4)));
+        for (int k = 0; k < 4; k++) {
+            float ref = expf(in4[k]);
+            assert(fabsf(out4[k] - ref) / ref < 5e-7f);
+        }
+    }
+#endif
+
+    /* 2. RMSNorm (out-of-place, in-place, NULL weight, BF16 weight) across odd & vector lengths */
+    const size_t dims[] = { 1, 3, 4, 7, 8, 15, 64, 129, 256 };
+    for (size_t di = 0; di < sizeof(dims) / sizeof(dims[0]); di++) {
+        const size_t n = dims[di];
+        float x[256], w[256], y[256], y_ip[256], y_nw[256], y_bf[256];
+        uint16_t w_bf[256];
+        double ss = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            x[i] = sinf((float)i * 0.37f + 0.1f) * 2.5f;
+            w[i] = 0.5f + 0.5f * cosf((float)i * 0.21f);
+            uint32_t u = 0;
+            memcpy(&u, &w[i], sizeof(u));
+            w_bf[i] = (uint16_t)(u >> 16);
+            y_ip[i] = x[i];
+            ss += (double)x[i] * (double)x[i];
+        }
+        const float eps = 1e-5f;
+        const double inv_ref = 1.0 / sqrt(ss / (double)n + (double)eps);
+
+        tripi_rmsnorm_f32(y, x, w, n, eps);
+        tripi_rmsnorm_f32_inplace(y_ip, w, n, eps);
+        tripi_rmsnorm_f32(y_nw, x, NULL, n, eps);
+        tripi_rmsnorm_f32_bf16w(y_bf, x, w_bf, n, eps);
+
+        for (size_t i = 0; i < n; i++) {
+            float ref_w  = (float)((double)x[i] * inv_ref * (double)w[i]);
+            float ref_nw = (float)((double)x[i] * inv_ref);
+            float ref_bf = (float)((double)x[i] * inv_ref * (double)tripi_bf16_bits_to_f32(w_bf[i]));
+            assert(fabsf(y[i] - ref_w) < 1e-5f);
+            assert(fabsf(y_ip[i] - ref_w) < 1e-5f);
+            assert(fabsf(y_nw[i] - ref_nw) < 1e-5f);
+            assert(fabsf(y_bf[i] - ref_bf) < 1e-5f);
+        }
+    }
+
+    /* 3. RoPE (Interleaved + NeoX, full & partial rot_dim) vs FP64 reference */
+    const size_t n_heads = 3, head_dim = 128, rot_dim = 84, max_pos = 8;
+    float cos_tbl[8 * 42], sin_tbl[8 * 42];
+    tripi_rope_precompute_f32(cos_tbl, sin_tbl, max_pos, rot_dim, 10000.0);
+
+    float v_inter[3 * 128], v_neox[3 * 128], orig_v[3 * 128];
+    for (size_t i = 0; i < n_heads * head_dim; i++) {
+        orig_v[i] = cosf((float)i * 0.13f - 0.4f);
+    }
+    memcpy(v_inter, orig_v, sizeof(orig_v));
+    memcpy(v_neox,  orig_v, sizeof(orig_v));
+
+    const size_t pos = 5;
+    const float *crow = cos_tbl + pos * (rot_dim / 2u);
+    const float *srow = sin_tbl + pos * (rot_dim / 2u);
+    tripi_rope_f32(v_inter, n_heads, head_dim, rot_dim, crow, srow, TRIPI_ROPE_INTERLEAVED);
+    tripi_rope_f32(v_neox,  n_heads, head_dim, rot_dim, crow, srow, TRIPI_ROPE_NEOX);
+
+    const size_t half = rot_dim / 2u;
+    for (size_t h = 0; h < n_heads; h++) {
+        const float *src = orig_v + h * head_dim;
+        const float *gi  = v_inter + h * head_dim;
+        const float *gn  = v_neox  + h * head_dim;
+        for (size_t i = 0; i < half; i++) {
+            double freq = 1.0 / pow(10000.0, (double)(2u * i) / (double)rot_dim);
+            double ang  = (double)pos * freq;
+            double c = cos(ang), s = sin(ang);
+            /* Interleaved check */
+            double ix0 = src[2u * i], ix1 = src[2u * i + 1u];
+            assert(fabsf(gi[2u * i]      - (float)(ix0 * c - ix1 * s)) < 1e-5f);
+            assert(fabsf(gi[2u * i + 1u] - (float)(ix0 * s + ix1 * c)) < 1e-5f);
+            /* NeoX check */
+            double nx0 = src[i], nx1 = src[i + half];
+            assert(fabsf(gn[i]        - (float)(nx0 * c - nx1 * s)) < 1e-5f);
+            assert(fabsf(gn[i + half] - (float)(nx1 * c + nx0 * s)) < 1e-5f);
+        }
+        /* Partial RoPE must leave tail [rot_dim..head_dim) bit-identical */
+        for (size_t i = rot_dim; i < head_dim; i++) {
+            assert(gi[i] == src[i]);
+            assert(gn[i] == src[i]);
+        }
+    }
+    printf("ok (11) tripi_math_neon.h parity: fast_exp (max_rel=%.2e), RMSNorm (f32/inplace/bf16w), RoPE (interleaved/NeoX/partial)\n",
+           (double)max_rel);
+}
+
+#include "test_vk_ctx_cases.inc"
+
 int main(void) {
     test_executor_core_and_telemetry();
     test_arena_aliasing_budget_and_worker_slices();
@@ -864,6 +1299,11 @@ int main(void) {
     test_caller_affinity_restoration();
     test_concurrent_arena_and_executor_tsan();
     test_split_range_width_and_multi_executor_affinity();
-    printf("ALL PASS (r8_runtime_unit: 7/7 groups)\n");
+    test_two_independent_executors_parallel();
+    test_shared_executor_work_stealing_parallel();
+    test_64_executors_affinity_and_guard();
+    test_math_neon_parity();
+    test_vk_ctx_cases_all();
+    printf("ALL PASS (r8_runtime_unit: 11/11 groups + 4/4 vk_ctx groups)\n");
     return 0;
 }

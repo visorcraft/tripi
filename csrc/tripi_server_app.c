@@ -9709,6 +9709,95 @@ static void server_compute_adapter_digest(const TriPiEngineConfig *ecfg, char ou
     tripi_jb_free(&ab);
 }
 
+static uint32_t server_factory_resolve_domains(const TriPiCatalogModelSpec *spec, void *user) {
+    ServerState *srv = (ServerState *)user;
+    if (!spec) return TRIPI_LEASE_DEV_CPU;
+    if (spec->role == TRIPI_MODEL_ROLE_EMBED_STATIC) return TRIPI_LEASE_DEV_CPU;
+    if (spec->device_policy == TRIPI_DEV_POLICY_CPU) return TRIPI_LEASE_DEV_CPU;
+
+    const ServerFactoryCfg *fcfg = srv ? &srv->factory_cfg : NULL;
+
+    /* Image generation roles (Anima vs Ideogram4) */
+    if (fcfg) {
+        bool is_i4_dir = (spec->model_path && tripi_i4_is_model_dir(spec->model_path));
+        bool use_i4    = (spec->role == TRIPI_MODEL_ROLE_IMAGE &&
+                          (strcmp(fcfg->image_backend, "ideogram4") == 0 ||
+                           (strcmp(fcfg->image_backend, "auto") == 0 && is_i4_dir)));
+        bool use_anima = (spec->role == TRIPI_MODEL_ROLE_IMAGE && !use_i4) ||
+                         (fcfg->is_legacy_single && !is_i4_dir &&
+                          (strcmp(fcfg->image_backend, "anima") == 0 ||
+                           (strcmp(fcfg->image_backend, "auto") == 0 &&
+                            spec->model_path && tripi_anima_is_model_dir(spec->model_path))));
+        if (use_i4) {
+            if (spec->device_policy == TRIPI_DEV_POLICY_GPU)   return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_GPU_AUX;
+            if (spec->device_policy == TRIPI_DEV_POLICY_NPU)   return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU;
+            if (spec->device_policy == TRIPI_DEV_POLICY_ACCEL) return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU | TRIPI_LEASE_DEV_GPU_AUX;
+            return TRIPI_LEASE_DEV_CPU;
+        }
+        if (use_anima) {
+            uint32_t d = TRIPI_LEASE_DEV_CPU;
+            if (spec->device_policy == TRIPI_DEV_POLICY_NPU) {
+                d |= TRIPI_LEASE_DEV_NPU;
+            } else if (spec->device_policy == TRIPI_DEV_POLICY_GPU) {
+                d |= TRIPI_LEASE_DEV_GPU_AUX;
+            } else if (spec->device_policy == TRIPI_DEV_POLICY_ACCEL) {
+                d |= TRIPI_LEASE_DEV_NPU | TRIPI_LEASE_DEV_GPU_AUX;
+            } else {
+                if (fcfg->anima_cfg.use_npu && spec->npu_policy != TRIPI_POLICY_OFF) {
+                    d |= TRIPI_LEASE_DEV_NPU;
+                }
+                if (fcfg->anima_cfg.use_gpu && spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+                    d |= TRIPI_LEASE_DEV_GPU_AUX;
+                }
+            }
+            return d;
+        }
+    }
+
+    uint32_t d = tripi_model_spec_default_domains(spec);
+    if (fcfg) {
+        if (fcfg->is_legacy_single) {
+            if (fcfg->legacy_eng_cfg.npu_policy == TRIPI_POLICY_OFF &&
+                !(spec->explicit_mask & TRIPI_SPEC_EXP_NPU_POLICY)) {
+                d &= ~TRIPI_LEASE_DEV_NPU;
+            } else if (fcfg->legacy_eng_cfg.npu_policy == TRIPI_POLICY_ON &&
+                       spec->device_policy != TRIPI_DEV_POLICY_GPU) {
+                d |= TRIPI_LEASE_DEV_NPU;
+            }
+            if (fcfg->legacy_eng_cfg.gpu_head_policy == TRIPI_POLICY_OFF &&
+                fcfg->legacy_eng_cfg.gpu_head_frac <= 0.0f &&
+                !(spec->explicit_mask & (TRIPI_SPEC_EXP_GPU_HEAD_POLICY | TRIPI_SPEC_EXP_GPU_HEAD_FRAC))) {
+                d &= ~TRIPI_LEASE_DEV_GPU_HEAD;
+            } else if ((fcfg->legacy_eng_cfg.gpu_head_policy == TRIPI_POLICY_ON ||
+                        fcfg->legacy_eng_cfg.gpu_head_frac > 0.0f) &&
+                       spec->device_policy != TRIPI_DEV_POLICY_NPU) {
+                d |= TRIPI_LEASE_DEV_GPU_HEAD;
+            }
+            if (fcfg->legacy_eng_cfg.gpu_shared_policy == TRIPI_POLICY_ON &&
+                spec->device_policy != TRIPI_DEV_POLICY_NPU) {
+                d |= TRIPI_LEASE_DEV_GPU_SHARED;
+            }
+        }
+        if ((spec->mmproj_path && spec->mmproj_path[0]) || spec->role == TRIPI_MODEL_ROLE_VISION) {
+            if (fcfg->use_vpu) d |= TRIPI_LEASE_DEV_VPU;
+            if (fcfg->vis_gfrac > 0.0f &&
+                spec->device_policy != TRIPI_DEV_POLICY_NPU &&
+                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+                d |= TRIPI_LEASE_DEV_GPU_VISION;
+            }
+        }
+    }
+
+    if (spec->device_policy == TRIPI_DEV_POLICY_NPU) {
+        d &= ~TRIPI_LEASE_DEV_GPU_MASK;
+        d |= TRIPI_LEASE_DEV_NPU;
+    } else if (spec->device_policy == TRIPI_DEV_POLICY_GPU) {
+        d &= ~TRIPI_LEASE_DEV_NPU;
+        if ((d & TRIPI_LEASE_DEV_CLASS_GPU_MASK) == 0u) d |= TRIPI_LEASE_DEV_GPU_HEAD;
+    }
+    return d | TRIPI_LEASE_DEV_CPU;
+}
+
 static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
                                        void *dev_handle,
                                        TriPiModelRuntime *rt,
@@ -9776,10 +9865,12 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
         rt->anima_default_cfg = fcfg->anima_cfg;
         rt->anima_default_cfg.n_threads    = spec->n_threads;
         rt->anima_default_cfg.npu_pack_dir = spec->npu_cache_dir;
-        if (spec->device_policy == TRIPI_DEV_POLICY_CPU || spec->npu_policy == TRIPI_POLICY_OFF) {
+        if (spec->device_policy == TRIPI_DEV_POLICY_CPU || spec->npu_policy == TRIPI_POLICY_OFF ||
+            (rt->reserved_domains != 0u && (rt->reserved_domains & TRIPI_LEASE_DEV_NPU) == 0u)) {
             rt->anima_default_cfg.use_npu = false;
         }
-        if (spec->device_policy == TRIPI_DEV_POLICY_CPU || spec->gpu_head_policy == TRIPI_POLICY_OFF) {
+        if (spec->device_policy == TRIPI_DEV_POLICY_CPU || spec->gpu_head_policy == TRIPI_POLICY_OFF ||
+            (rt->reserved_domains != 0u && (rt->reserved_domains & TRIPI_LEASE_DEV_GPU_MASK) == 0u)) {
             rt->anima_default_cfg.use_gpu = false;
         }
         snprintf(rt->info.arch, sizeof(rt->info.arch), "anima-cosmos-2.9b");
@@ -9845,24 +9936,26 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
         ecfg.bounded_kv_policy = spec->bounded_kv_policy;
     }
 
-    /* Enforce device_policy contract (CPU policy MUST never touch NPU or GPU!) */
-    if (spec->device_policy == TRIPI_DEV_POLICY_CPU) {
-        ecfg.npu_policy        = TRIPI_POLICY_OFF;
-        ecfg.gpu_head_policy   = TRIPI_POLICY_OFF;
-        ecfg.gpu_shared_policy = TRIPI_POLICY_OFF;
-        ecfg.gpu_head_frac     = 0.0f;
-        ecfg.npu_cache_dir     = NULL;
-        ecfg.eager_npu         = 0;
-    } else if (spec->device_policy == TRIPI_DEV_POLICY_NPU) {
-        ecfg.gpu_head_policy   = TRIPI_POLICY_OFF;
-        ecfg.gpu_shared_policy = TRIPI_POLICY_OFF;
-        ecfg.gpu_head_frac     = 0.0f;
-        if (ecfg.npu_policy == TRIPI_POLICY_AUTO) ecfg.npu_policy = TRIPI_POLICY_ON;
-    } else if (spec->device_policy == TRIPI_DEV_POLICY_GPU) {
+    /* Enforce device_policy and effective leased domains (CPU / fallback MUST never touch unleased hardware!) */
+    bool deny_npu = (spec->device_policy == TRIPI_DEV_POLICY_CPU ||
+                     spec->device_policy == TRIPI_DEV_POLICY_GPU ||
+                     (rt->reserved_domains != 0u && (rt->reserved_domains & TRIPI_LEASE_DEV_NPU) == 0u));
+    bool deny_gpu = (spec->device_policy == TRIPI_DEV_POLICY_CPU ||
+                     spec->device_policy == TRIPI_DEV_POLICY_NPU ||
+                     (rt->reserved_domains != 0u && (rt->reserved_domains & TRIPI_LEASE_DEV_GPU_MASK) == 0u));
+    if (deny_npu) {
         ecfg.npu_policy        = TRIPI_POLICY_OFF;
         ecfg.npu_cache_dir     = NULL;
         ecfg.eager_npu         = 0;
-        if (ecfg.gpu_head_policy == TRIPI_POLICY_AUTO) ecfg.gpu_head_policy = TRIPI_POLICY_ON;
+    } else if (spec->device_policy == TRIPI_DEV_POLICY_NPU && ecfg.npu_policy == TRIPI_POLICY_AUTO) {
+        ecfg.npu_policy        = TRIPI_POLICY_ON;
+    }
+    if (deny_gpu) {
+        ecfg.gpu_head_policy   = TRIPI_POLICY_OFF;
+        ecfg.gpu_shared_policy = TRIPI_POLICY_OFF;
+        ecfg.gpu_head_frac     = 0.0f;
+    } else if (spec->device_policy == TRIPI_DEV_POLICY_GPU && ecfg.gpu_head_policy == TRIPI_POLICY_AUTO) {
+        ecfg.gpu_head_policy   = TRIPI_POLICY_ON;
     }
 
     rt->eng = tripi_engine_create(&ecfg);
@@ -9878,10 +9971,16 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
 
     if (spec->mmproj_path && spec->mmproj_path[0]) {
         char merr[256] = {0};
+        int eff_vpu = fcfg->use_vpu;
+        float eff_vis_gfrac = fcfg->vis_gfrac;
+        if (rt->reserved_domains != 0u) {
+            if ((rt->reserved_domains & TRIPI_LEASE_DEV_VPU) == 0u) eff_vpu = 0;
+            if ((rt->reserved_domains & TRIPI_LEASE_DEV_GPU_VISION) == 0u) eff_vis_gfrac = 0.0f;
+        }
         rt->mm = tripi_mm_open(spec->mmproj_path, NULL, ecfg.spv_dir,
-                               fcfg->use_vpu, fcfg->vpu_dev,
+                               eff_vpu, fcfg->vpu_dev,
                                ecfg.n_threads > 0 ? ecfg.n_threads : 8,
-                               fcfg->vis_gfrac, fcfg->vis_gmode, fcfg->vis_size,
+                               eff_vis_gfrac, fcfg->vis_gmode, fcfg->vis_size,
                                merr, sizeof(merr));
         if (!rt->mm) {
             snprintf(err_buf, err_cap, "failed to initialize mmproj %s: %s", spec->mmproj_path, merr);
@@ -10372,6 +10471,7 @@ int tripi_server_app_init(TriPiServerApp **out_app,
         factory.load_backend        = server_factory_load_backend;
         factory.destroy_aux         = server_factory_destroy_aux;
         factory.destroy_engine      = server_factory_destroy_engine;
+        factory.resolve_domains     = server_factory_resolve_domains;
         factory.customize_sched_cfg = server_factory_customize_sched_cfg;
         factory.get_spec_gate_stats = server_factory_get_spec_gate_stats;
         factory.user                = srv;
@@ -11938,6 +12038,7 @@ int tripi_server_app_main(int argc, char **argv) {
     factory.load_backend        = server_factory_load_backend;
     factory.destroy_aux         = server_factory_destroy_aux;
     factory.destroy_engine      = server_factory_destroy_engine;
+    factory.resolve_domains     = server_factory_resolve_domains;
     factory.customize_sched_cfg = server_factory_customize_sched_cfg;
     factory.get_spec_gate_stats = server_factory_get_spec_gate_stats;
     factory.user                = &srv;

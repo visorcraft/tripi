@@ -3,6 +3,8 @@
 // Directly consumes CHW FP32 frames from Linlon VPU DMA-BUF (`libtripi_vpu.so`) or still images.
 
 #define _GNU_SOURCE
+#include <vulkan/vulkan.h>
+
 #include "tripi_vision.h"
 #include "tripi_arm_bfmmla.h"
 #include "tripi_cpu_topo.h"
@@ -18,41 +20,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <vulkan/vulkan.h>
 
 // ============================================================================
-// Mali-G720 Valhall Vulkan Co-Execution Context (Concurrent GPU || 8x A720!)
+// Mali-G720 Valhall Vulkan Co-Execution Context (Explicit TriPiVkContext)
 // ============================================================================
 typedef struct {
-    VkBuffer       buf;
-    VkDeviceMemory mem;
-    void          *map;
-    size_t         sz;
-} VisVkBuf;
-
-typedef struct {
-    VkInstance            inst;
-    VkPhysicalDevice      phys;
-    VkDevice              dev;
-    VkQueue               q;
-    uint32_t              qf;
-    uint32_t              mem_type;
-    VkCommandPool         cpool;
+    TriPiVkContext       *vk;
+    TriPiVkNativeHandles  vkh;
     VkCommandBuffer       cb;
-    VkDescriptorPool      dpool;
-    VkDescriptorSetLayout dsl;
-    VkPipelineLayout      pl;
-    VkShaderModule        sm;
-    VkPipeline            pipe;
-    VkDescriptorSet       ds;
     VkFence               fence;
-    VisVkBuf              bw, bx, bb, bsx, by;
+    TriPiVkBuffer         bw, bx, bb, bsx, by;
+    TriPiVkPipeline       pipe;
     int                   mode;       // 1 = BF16->FP32, 2 = W8A8 INT8 dotPacked4x8EXT
     int                   max_tokens;
     int                   max_K;
     int                   max_N_gpu;
-    int                   faulted;
-} VisGpuCtx;
+    _Atomic int           faulted;
+} TriPiVisionGpu;
 
 /* S2: Persistent process-lifetime vision GPU quarantine latch and cross-DSO fault bridge.
  * Bit/reason values match TriPiLeaseDeviceDomain / TriPiDevFaultReason in tripi_device_lease.h. */
@@ -62,6 +46,12 @@ typedef void (*VisFaultNotifyFn)(uint32_t dom_mask, int reason, const char *deta
 
 static _Atomic int       g_vis_gpu_quarantined = 0;
 static _Atomic uintptr_t g_vis_fault_cb        = 0;
+
+static inline bool vis_gpu_is_faulted_ptr(const TriPiVisionGpu *g) {
+    if (!g) return false;
+    return atomic_load_explicit(&g->faulted, memory_order_acquire) != 0 ||
+           tripi_vk_ctx_is_faulted(g->vk);
+}
 
 __attribute__((visibility("default")))
 void tripi_vision_set_fault_callback(VisFaultNotifyFn cb) {
@@ -74,19 +64,38 @@ __attribute__((visibility("default")))
 int tripi_vision_gpu_is_faulted(const TriPiVisSpec *spec) {
     if (atomic_load_explicit(&g_vis_gpu_quarantined, memory_order_acquire) != 0) return 1;
     if (spec && spec->gpu_ctx) {
-        const VisGpuCtx *g = (const VisGpuCtx *)spec->gpu_ctx;
-        return g->faulted ? 1 : 0;
+        const TriPiVisionGpu *g = (const TriPiVisionGpu *)spec->gpu_ctx;
+        return vis_gpu_is_faulted_ptr(g) ? 1 : 0;
     }
     return 0;
 }
 
-static void vis_mark_gpu_faulted(VisGpuCtx *gpu, const char *detail) {
-    if (gpu) gpu->faulted = 1;
+static void vis_notify_global_fault(uint32_t dom_mask, int reason, const char *detail) {
     atomic_store_explicit(&g_vis_gpu_quarantined, 1, memory_order_release);
     uintptr_t raw = atomic_load_explicit(&g_vis_fault_cb, memory_order_acquire);
     VisFaultNotifyFn cb = NULL;
     memcpy(&cb, &raw, sizeof(cb));
-    if (cb) cb(VIS_DEV_GPU_VISION_BIT, VIS_FAULT_GPU_VISION_TO, detail);
+    if (cb) cb(dom_mask ? dom_mask : VIS_DEV_GPU_VISION_BIT,
+               reason ? reason : VIS_FAULT_GPU_VISION_TO, detail);
+}
+
+static void vis_vk_fault_bridge(void *user, uint32_t dom_mask, int reason, const char *detail) {
+    TriPiVisionGpu *gpu = (TriPiVisionGpu *)user;
+    if (gpu) atomic_store_explicit(&gpu->faulted, 1, memory_order_release);
+    vis_notify_global_fault(dom_mask, reason, detail);
+}
+
+static void vis_mark_gpu_faulted(TriPiVisionGpu *gpu, const char *detail) {
+    if (gpu) {
+        atomic_store_explicit(&gpu->faulted, 1, memory_order_release);
+        if (gpu->vk) {
+            /* Latch ctx->faulted and fire vis_vk_fault_bridge -> vis_notify_global_fault. */
+            tripi_vk_ctx_record_fault(gpu->vk, VIS_DEV_GPU_VISION_BIT,
+                                      VIS_FAULT_GPU_VISION_TO, 0, detail);
+            return;
+        }
+    }
+    vis_notify_global_fault(VIS_DEV_GPU_VISION_BIT, VIS_FAULT_GPU_VISION_TO, detail);
 }
 
 static int vis_vk_status_to_errno(TriPiVkStatus st) {
@@ -101,108 +110,63 @@ static int vis_vk_status_to_errno(TriPiVkStatus st) {
         case TRIPI_VK_ERR_MAP_FAILED:  return -ENOMEM;
         case TRIPI_VK_ERR_SPV_IO:      return -ENOENT;
         case TRIPI_VK_ERR_SPV_INVALID: return -EINVAL;
+        case TRIPI_VK_ERR_TIMEOUT:     return -ETIMEDOUT;
         case TRIPI_VK_ERR_PIPELINE:
-        case TRIPI_VK_ERR_VK_CALL:     return -EIO;
+        case TRIPI_VK_ERR_VK_CALL:
+        case TRIPI_VK_ERR_QUARANTINED:
+        case TRIPI_VK_ERR_SUBMIT:      return -EIO;
     }
     return -EIO;
 }
 
-static void vis_gpu_destroy(VisGpuCtx *g);
+static void vis_gpu_destroy(TriPiVisionGpu *g);
 
-static int vis_vk_fail(VisGpuCtx *g, TriPiVkStatus st, VkResult vr, const char *op) {
-    fprintf(stderr, "[tripi_vision] Vulkan %s failed (%s, VkResult=%d)\n",
-            op, tripi_vk_status_str(st), (int)vr);
+static int vis_vk_fail_err(TriPiVisionGpu *g, TriPiVkStatus st, const TriPiVkError *vk_err, const char *op) {
+    fprintf(stderr, "[tripi_vision] Vulkan %s failed (%s, VkResult=%d): %s\n",
+            op, tripi_vk_status_str(st), vk_err ? (int)vk_err->vk_result : 0,
+            (vk_err && vk_err->msg[0]) ? vk_err->msg : "");
     vis_gpu_destroy(g);
     return vis_vk_status_to_errno(st);
 }
 
-static int vis_vk_mk_buf(VisGpuCtx *g, size_t sz, VisVkBuf *out) {
-    memset(out, 0, sizeof(*out));
-    if (sz < 256) sz = 256;
-    out->sz = sz;
-    VkBufferCreateInfo bi = {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .size  = sz,
-        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    };
-    VkResult vr = vkCreateBuffer(g->dev, &bi, NULL, &out->buf);
-    if (vr != VK_SUCCESS) {
-        fprintf(stderr, "[tripi_vision] vkCreateBuffer(%zu) failed (%s, VkResult=%d)\n",
-                sz, tripi_vk_status_str(TRIPI_VK_ERR_VK_CALL), (int)vr);
-        return -ENOMEM;
-    }
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(g->dev, out->buf, &req);
-    VkMemoryAllocateInfo ai = {
-        .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize  = req.size,
-        .memoryTypeIndex = g->mem_type,
-    };
-    vr = vkAllocateMemory(g->dev, &ai, NULL, &out->mem);
-    if (vr != VK_SUCCESS) {
-        fprintf(stderr, "[tripi_vision] vkAllocateMemory(%zu) failed (%s, VkResult=%d)\n",
-                (size_t)req.size, tripi_vk_status_str(TRIPI_VK_ERR_OOM), (int)vr);
-        vkDestroyBuffer(g->dev, out->buf, NULL);
-        memset(out, 0, sizeof(*out));
-        return -ENOMEM;
-    }
-    vr = vkBindBufferMemory(g->dev, out->buf, out->mem, 0);
-    if (vr != VK_SUCCESS) {
-        fprintf(stderr, "[tripi_vision] vkBindBufferMemory failed (%s, VkResult=%d)\n",
-                tripi_vk_status_str(TRIPI_VK_ERR_VK_CALL), (int)vr);
-        vkFreeMemory(g->dev, out->mem, NULL);
-        vkDestroyBuffer(g->dev, out->buf, NULL);
-        memset(out, 0, sizeof(*out));
-        return -ENOMEM;
-    }
-    vr = vkMapMemory(g->dev, out->mem, 0, sz, 0, &out->map);
-    if (vr != VK_SUCCESS) {
-        fprintf(stderr, "[tripi_vision] vkMapMemory(%zu) failed (%s, VkResult=%d)\n",
-                sz, tripi_vk_status_str(TRIPI_VK_ERR_MAP_FAILED), (int)vr);
-        vkFreeMemory(g->dev, out->mem, NULL);
-        vkDestroyBuffer(g->dev, out->buf, NULL);
-        memset(out, 0, sizeof(*out));
-        return -ENOMEM;
-    }
-    return 0;
-}
-
-static void vis_vk_free_buf(VisGpuCtx *g, VisVkBuf *b) {
-    if (b->mem) {
-        if (b->map) vkUnmapMemory(g->dev, b->mem);
-        vkFreeMemory(g->dev, b->mem, NULL);
-    }
-    if (b->buf) vkDestroyBuffer(g->dev, b->buf, NULL);
-    memset(b, 0, sizeof(*b));
-}
-
-static void vis_gpu_destroy(VisGpuCtx *g) {
+static void vis_gpu_destroy(TriPiVisionGpu *g) {
     if (!g) return;
-    if (g->faulted) {
+    if (vis_gpu_is_faulted_ptr(g)) {
         /* S2 safety: after a vision GPU timeout/submit fault, never call vkDeviceWaitIdle()
-         * or free potentially live Vulkan buffers/device (prevents PanVK hang/UAF). */
+         * or free potentially live Vulkan buffers/device (prevents PanVK hang/UAF).
+         * tripi_vk_ctx_destroy() honors ctx->faulted and frees only host context memory. */
         fprintf(stderr, "[tripi_vision] skipping Vulkan teardown on quarantined vision GPU context\n");
+        if (g->vk) {
+            if (!tripi_vk_ctx_is_faulted(g->vk)) {
+                tripi_vk_ctx_record_fault(g->vk, VIS_DEV_GPU_VISION_BIT,
+                                          VIS_FAULT_GPU_VISION_TO, 0, "quarantined destroy");
+            }
+            tripi_vk_ctx_destroy(g->vk);
+            g->vk = NULL;
+        }
         free(g);
         return;
     }
-    if (g->dev) {
-        vkDeviceWaitIdle(g->dev);
-        if (g->fence) vkDestroyFence(g->dev, g->fence, NULL);
-        if (g->cb && g->cpool) vkFreeCommandBuffers(g->dev, g->cpool, 1, &g->cb);
-        if (g->pipe) vkDestroyPipeline(g->dev, g->pipe, NULL);
-        if (g->sm) vkDestroyShaderModule(g->dev, g->sm, NULL);
-        if (g->pl) vkDestroyPipelineLayout(g->dev, g->pl, NULL);
-        if (g->dsl) vkDestroyDescriptorSetLayout(g->dev, g->dsl, NULL);
-        if (g->dpool) vkDestroyDescriptorPool(g->dev, g->dpool, NULL);
-        if (g->cpool) vkDestroyCommandPool(g->dev, g->cpool, NULL);
-        vis_vk_free_buf(g, &g->bw);
-        vis_vk_free_buf(g, &g->bx);
-        vis_vk_free_buf(g, &g->bb);
-        vis_vk_free_buf(g, &g->bsx);
-        vis_vk_free_buf(g, &g->by);
-        vkDestroyDevice(g->dev, NULL);
+    if (g->vk) {
+        if (g->vkh.dev) {
+            tripi_vk_ctx_lock_queue(g->vk);
+            vkDeviceWaitIdle(g->vkh.dev);
+            tripi_vk_ctx_unlock_queue(g->vk);
+            if (g->fence) {
+                vkDestroyFence(g->vkh.dev, g->fence, NULL);
+                g->fence = VK_NULL_HANDLE;
+            }
+        }
+        tripi_vk_ctx_free_cmd_buf(g->vk, &g->cb);
+        tripi_vk_pipe_destroy(g->vk, &g->pipe);
+        tripi_vk_buf_destroy(g->vk, &g->bw);
+        tripi_vk_buf_destroy(g->vk, &g->bx);
+        tripi_vk_buf_destroy(g->vk, &g->bb);
+        tripi_vk_buf_destroy(g->vk, &g->bsx);
+        tripi_vk_buf_destroy(g->vk, &g->by);
+        tripi_vk_ctx_destroy(g->vk);
+        g->vk = NULL;
     }
-    if (g->inst) vkDestroyInstance(g->inst, NULL);
     free(g);
 }
 
@@ -438,194 +402,78 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
     }
     if (n_attached == 0 || w_v4_tot == 0) return -ENOTSUP;
 
-    // 2. Initialize Vulkan compute device + pipeline
-    VisGpuCtx *g = (VisGpuCtx *)calloc(1, sizeof(*g));
+    // 2. Initialize explicit TriPiVkContext compute handle + command buffer + fence
+    TriPiVisionGpu *g = (TriPiVisionGpu *)calloc(1, sizeof(*g));
     if (!g) return -ENOMEM;
     g->mode       = gpu_mode;
     g->max_tokens = max_tokens > 0 ? max_tokens : 1024;
     g->max_K      = max_K;
     g->max_N_gpu  = max_N_gpu;
+    atomic_init(&g->faulted, 0);
 
-    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
-    VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-    VkResult vr = vkCreateInstance(&ici, NULL, &g->inst);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_NO_VULKAN, vr, "vkCreateInstance");
+    TriPiVkError vk_err;
+    TriPiVkContextConfig vk_cfg;
+    memset(&vk_cfg, 0, sizeof(vk_cfg));
+    vk_cfg.prefer_integrated       = true;
+    vk_cfg.require_shader_dot_prod = (gpu_mode == 2);
+    vk_cfg.descriptor_max_sets     = 4u;
+    vk_cfg.descriptor_count        = 16u;
+    vk_cfg.fault_cb                = vis_vk_fault_bridge;
+    vk_cfg.fault_cb_user           = g;
+    vk_cfg.fault_domain_mask       = VIS_DEV_GPU_VISION_BIT;
 
-    uint32_t nd = 0;
-    vr = vkEnumeratePhysicalDevices(g->inst, &nd, NULL);
-    if (vr != VK_SUCCESS || nd == 0) return vis_vk_fail(g, TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices");
-    VkPhysicalDevice devs[8];
-    if (nd > 8) nd = 8;
-    vr = vkEnumeratePhysicalDevices(g->inst, &nd, devs);
-    if (vr != VK_SUCCESS || nd == 0) return vis_vk_fail(g, TRIPI_VK_ERR_NO_DEVICE, vr, "vkEnumeratePhysicalDevices");
-    for (uint32_t i = 0; i < nd; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(devs[i], &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) { g->phys = devs[i]; break; }
-    }
-    if (!g->phys) g->phys = devs[0];
+    TriPiVkStatus st = tripi_vk_ctx_create(&vk_cfg, &g->vk, &vk_err);
+    if (st != TRIPI_VK_OK) return vis_vk_fail_err(g, st, &vk_err, "tripi_vk_ctx_create");
 
-    uint32_t nq = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nq, NULL);
-    VkQueueFamilyProperties qps[8];
-    if (nq > 8) nq = 8;
-    vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nq, qps);
-    int found_q = 0;
-    for (uint32_t i = 0; i < nq; i++) {
-        if (qps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { g->qf = i; found_q = 1; break; }
-    }
-    if (!found_q) return vis_vk_fail(g, TRIPI_VK_ERR_NO_QUEUE, VK_SUCCESS, "compute queue lookup");
+    st = tripi_vk_ctx_native_handles(g->vk, &g->vkh);
+    if (st != TRIPI_VK_OK) return vis_vk_fail_err(g, st, NULL, "tripi_vk_ctx_native_handles");
 
-    VkPhysicalDeviceMemoryProperties mp;
-    vkGetPhysicalDeviceMemoryProperties(g->phys, &mp);
-    int found_mt = 0;
-    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
-        VkMemoryPropertyFlags fl = mp.memoryTypes[i].propertyFlags;
-        if ((fl & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
-            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-            g->mem_type = i;
-            found_mt = 1;
-            if (fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) break;
-        }
-    }
-    if (!found_mt) return vis_vk_fail(g, TRIPI_VK_ERR_NO_MEM_TYPE, VK_SUCCESS, "host-coherent memory type lookup");
-
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = g->qf, .queueCount = 1, .pQueuePriorities = &prio,
-    };
-    VkPhysicalDeviceVulkan13Features f13 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .shaderIntegerDotProduct = (gpu_mode == 2) ? VK_TRUE : VK_FALSE,
-    };
-    VkPhysicalDeviceFeatures2 f2 = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-        .pNext = (gpu_mode == 2) ? &f13 : NULL,
-    };
-    VkDeviceCreateInfo dci = {
-        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = (gpu_mode == 2) ? &f2 : NULL,
-        .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-    };
-    vr = vkCreateDevice(g->phys, &dci, NULL, &g->dev);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_NO_DEVICE, vr, "vkCreateDevice");
-    vkGetDeviceQueue(g->dev, g->qf, 0, &g->q);
-
-    VkCommandPoolCreateInfo cpci = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex = g->qf,
-        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-    };
-    vr = vkCreateCommandPool(g->dev, &cpci, NULL, &g->cpool);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_OOM, vr, "vkCreateCommandPool");
-    VkCommandBufferAllocateInfo cai = {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = g->cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1,
-    };
-    vr = vkAllocateCommandBuffers(g->dev, &cai, &g->cb);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_OOM, vr, "vkAllocateCommandBuffers");
+    st = tripi_vk_ctx_alloc_cmd_buf(g->vk, &g->cb, &vk_err);
+    if (st != TRIPI_VK_OK) return vis_vk_fail_err(g, st, &vk_err, "tripi_vk_ctx_alloc_cmd_buf");
 
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    vr = vkCreateFence(g->dev, &fci, NULL, &g->fence);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_OOM, vr, "vkCreateFence");
-
-    // 3. Allocate zero-copy Vulkan storage buffers (4 for BF16: W,X,B,Y; 5 for I8: W,X,WB,SX,Y)
-    size_t x_bytes = (size_t)g->max_tokens * (size_t)g->max_K * (gpu_mode == 2 ? 1u : 2u);
-    size_t b_bytes = (b_f_tot > 0 ? b_f_tot : 64) * (gpu_mode == 2 ? (2 * sizeof(float)) : sizeof(float));
-    if (vis_vk_mk_buf(g, w_v4_tot * 16, &g->bw) != 0 ||
-        vis_vk_mk_buf(g, x_bytes, &g->bx) != 0 ||
-        vis_vk_mk_buf(g, b_bytes, &g->bb) != 0 ||
-        (gpu_mode == 2 && vis_vk_mk_buf(g, (size_t)g->max_tokens * sizeof(float), &g->bsx) != 0) ||
-        vis_vk_mk_buf(g, (size_t)g->max_tokens * (size_t)g->max_N_gpu * sizeof(float), &g->by) != 0) {
-        vis_gpu_destroy(g);
-        return -ENOMEM;
+    VkResult vr = vkCreateFence(g->vkh.dev, &fci, NULL, &g->fence);
+    if (vr != VK_SUCCESS) {
+        vk_err.code = TRIPI_VK_ERR_OOM;
+        vk_err.vk_result = (int32_t)vr;
+        snprintf(vk_err.msg, sizeof(vk_err.msg), "vkCreateFence failed");
+        return vis_vk_fail_err(g, TRIPI_VK_ERR_OOM, &vk_err, "vkCreateFence");
     }
 
-    // 4. Load & validate SPIR-V compute shader via R8 TriPiVkCommon + bind fixed descriptor set
-    uint32_t *code = NULL;
-    size_t code_bytes = 0;
-    TriPiVkError vk_err;
-    TriPiVkStatus spv_st = tripi_vk_load_spv_file(spv_path, &code, &code_bytes, &vk_err);
-    if (spv_st != TRIPI_VK_OK) {
-        fprintf(stderr, "[tripi_vision] SPIR-V load failed (%s): %s\n",
-                tripi_vk_status_str(spv_st), vk_err.msg);
-        vis_gpu_destroy(g);
-        return vis_vk_status_to_errno(spv_st);
-    }
-    VkShaderModuleCreateInfo smci = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = code_bytes, .pCode = code,
-    };
-    VkResult sr = vkCreateShaderModule(g->dev, &smci, NULL, &g->sm);
-    free(code);
-    if (sr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_SPV_INVALID, sr, "vkCreateShaderModule");
+    // 3. Allocate zero-copy Vulkan storage buffers via TriPiVkContext (4 for BF16: W,X,B,Y; 5 for I8: W,X,WB,SX,Y)
+    size_t w_bytes  = w_v4_tot * 16u;
+    size_t x_bytes  = (size_t)g->max_tokens * (size_t)g->max_K * (gpu_mode == 2 ? 1u : 2u);
+    size_t b_bytes  = (b_f_tot > 0 ? b_f_tot : 64u) * (gpu_mode == 2 ? (2u * sizeof(float)) : sizeof(float));
+    size_t sx_bytes = (size_t)g->max_tokens * sizeof(float);
+    size_t y_bytes  = (size_t)g->max_tokens * (size_t)g->max_N_gpu * sizeof(float);
+    if (w_bytes  < 256u) w_bytes  = 256u;
+    if (x_bytes  < 256u) x_bytes  = 256u;
+    if (b_bytes  < 256u) b_bytes  = 256u;
+    if (sx_bytes < 256u) sx_bytes = 256u;
+    if (y_bytes  < 256u) y_bytes  = 256u;
 
-    const uint32_t nb = (gpu_mode == 2) ? 5u : 4u;
+    if ((st = tripi_vk_buf_create(g->vk, w_bytes, &g->bw, &vk_err)) != TRIPI_VK_OK ||
+        (st = tripi_vk_buf_create(g->vk, x_bytes, &g->bx, &vk_err)) != TRIPI_VK_OK ||
+        (st = tripi_vk_buf_create(g->vk, b_bytes, &g->bb, &vk_err)) != TRIPI_VK_OK ||
+        (gpu_mode == 2 && (st = tripi_vk_buf_create(g->vk, sx_bytes, &g->bsx, &vk_err)) != TRIPI_VK_OK) ||
+        (st = tripi_vk_buf_create(g->vk, y_bytes, &g->by, &vk_err)) != TRIPI_VK_OK) {
+        return vis_vk_fail_err(g, st, &vk_err, "tripi_vk_buf_create");
+    }
+
+    // 4. Load & validate SPIR-V compute shader + build pipeline & bound descriptor set via TriPiVkContext
+    const int nb = (gpu_mode == 2) ? 5 : 4;
     const uint32_t pc_sz = (gpu_mode == 2) ? 32u : 40u;
-    VkDescriptorSetLayoutBinding bs[5] = {0};
-    for (uint32_t i = 0; i < nb; i++) {
-        bs[i].binding = i;
-        bs[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        bs[i].descriptorCount = 1;
-        bs[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    const TriPiVkBuffer *bufs_bf[4] = { &g->bw, &g->bx, &g->bb, &g->by };
+    const TriPiVkBuffer *bufs_i8[5] = { &g->bw, &g->bx, &g->bb, &g->bsx, &g->by };
+    const TriPiVkBuffer *const *bufs = (gpu_mode == 2) ? bufs_i8 : bufs_bf;
+    st = tripi_vk_pipe_create_from_file(g->vk, spv_path, nb, bufs, pc_sz, &g->pipe, &vk_err);
+    if (st != TRIPI_VK_OK) {
+        return vis_vk_fail_err(g, st, &vk_err, "tripi_vk_pipe_create_from_file");
     }
-    VkDescriptorSetLayoutCreateInfo dlci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = nb, .pBindings = bs,
-    };
-    vr = vkCreateDescriptorSetLayout(g->dev, &dlci, NULL, &g->dsl);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreateDescriptorSetLayout");
-    VkPushConstantRange pcr = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = pc_sz };
-    VkPipelineLayoutCreateInfo plci = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &g->dsl,
-        .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr,
-    };
-    vr = vkCreatePipelineLayout(g->dev, &plci, NULL, &g->pl);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreatePipelineLayout");
-    VkComputePipelineCreateInfo pci = {
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = g->sm, .pName = "main",
-        },
-        .layout = g->pl,
-    };
-    vr = vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &pci, NULL, &g->pipe);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreateComputePipelines");
-    VkDescriptorPoolSize dps = { .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = nb };
-    VkDescriptorPoolCreateInfo dpci = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps,
-    };
-    vr = vkCreateDescriptorPool(g->dev, &dpci, NULL, &g->dpool);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkCreateDescriptorPool");
-    VkDescriptorSetAllocateInfo dsai = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = g->dpool, .descriptorSetCount = 1, .pSetLayouts = &g->dsl,
-    };
-    vr = vkAllocateDescriptorSets(g->dev, &dsai, &g->ds);
-    if (vr != VK_SUCCESS) return vis_vk_fail(g, TRIPI_VK_ERR_PIPELINE, vr, "vkAllocateDescriptorSets");
-    VisVkBuf *bufs_bf[4] = { &g->bw, &g->bx, &g->bb, &g->by };
-    VisVkBuf *bufs_i8[5] = { &g->bw, &g->bx, &g->bb, &g->bsx, &g->by };
-    VisVkBuf **bufs = (gpu_mode == 2) ? bufs_i8 : bufs_bf;
-    VkDescriptorBufferInfo bis[5];
-    VkWriteDescriptorSet ws[5] = {0};
-    for (uint32_t i = 0; i < nb; i++) {
-        bis[i] = (VkDescriptorBufferInfo){ .buffer = bufs[i]->buf, .offset = 0, .range = bufs[i]->sz };
-        ws[i] = (VkWriteDescriptorSet){
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = g->ds, .dstBinding = i,
-            .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .pBufferInfo = &bis[i],
-        };
-    }
-    vkUpdateDescriptorSets(g->dev, nb, ws, 0, NULL);
 
     // 5. Pack trailing GPU columns once into coalesced Valhall layout
-    void  *w_base = g->bw.map;
-    float *b_base = (float *)g->bb.map;
+    void  *w_base = g->bw.mapped;
+    float *b_base = (float *)g->bb.mapped;
     for (int l = 0; l < spec->n_layers; l++) {
         const TriPiVisLayer *L = &layers[l];
         if (L->conv2d_in_proj.w) {
@@ -670,7 +518,7 @@ int tripi_vision_gpu_attach(TriPiVisSpec *spec, const char *spv_path, float gpu_
 void tripi_vision_gpu_detach(TriPiVisSpec *spec) {
     if (!spec) return;
     if (spec->gpu_ctx) {
-        vis_gpu_destroy((VisGpuCtx *)spec->gpu_ctx);
+        vis_gpu_destroy((TriPiVisionGpu *)spec->gpu_ctx);
         spec->gpu_ctx = NULL;
     }
     if (spec->layers) {
@@ -697,16 +545,37 @@ void tripi_vision_gpu_detach(TriPiVisSpec *spec) {
 
 typedef void (*VisTaskFn)(int tid, int nt, void *ctx);
 
+// ============================================================================
+// Persistent Scratch Arena + Per-Instance Vision Context (Zero File-Scope Pools!)
+// ============================================================================
 typedef struct {
+    size_t         cap_patches, cap_pos, cap_nh, cap_nmax, cap_bf, cap_q80, cap_q8k, cap_rope, cap_scores, cap_w9;
+    float         *patches;
+    int           *pos_x, *pos_y;
+    int           *sp_perm, *inv_perm, *win_lo, *win_hi;
+    float         *hid, *norm, *q_buf, *k_buf, *v_buf, *o_buf, *kh_all, *vh_all, *pos_res;
+    float         *buf_a, *buf_b, *clamp_s;
+    uint16_t      *bf_s;
+    TriPiQ80Block *q80_s;
+    TriPiQ8KBlock *q8k_s;
+    float         *rope_ca, *rope_sa, *rope_cb, *rope_sb;
+    float         *scores_all;
+    float         *w9_buf;
+} VisScratch;
+
+struct TriPiVisionCtx {
     TriPiExecutor       *ex;
     TriPiExecutorAdapter adapter;
     int                  nt;
     int                  inited;
     int                  cpu_ids[VIS_MAX_THREADS];
-} VisPool;
+    VisScratch           scratch;
+    pthread_mutex_t      mu;
+};
 
-static VisPool VPOOL;
-static pthread_mutex_t g_vpool_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static TriPiVisionCtx *g_default_vis_ctx = NULL;
+static pthread_mutex_t g_default_vis_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local TriPiVisionCtx *g_tls_vis_ctx = NULL;
 
 static void vis_pin_cpu(int cpu) {
     if (cpu < 0) return;
@@ -716,58 +585,102 @@ static void vis_pin_cpu(int cpu) {
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
 }
 
-static inline void vis_split_range(int tid, int nt, int total, int align, int *lo, int *hi) {
-    if (!VPOOL.ex || nt <= 1) {
+static inline void vis_split_range(const TriPiVisionCtx *vctx, int tid, int nt,
+                                   int total, int align, int *lo, int *hi) {
+    if (!vctx || !vctx->ex || nt <= 1) {
         *lo = 0;
         *hi = total;
         return;
     }
-    VPOOL.adapter.split_fn(VPOOL.adapter.ex, tid, nt, total, align, lo, hi);
+    vctx->adapter.split_fn(vctx->adapter.ex, tid, nt, total, align, lo, hi);
 }
 
-static void vis_pool_ensure(int nt) {
+static void vis_ctx_ensure_executor(TriPiVisionCtx *vctx, int nt) {
+    if (!vctx || vctx->inited) return;
     if (nt < 1) nt = 1;
     if (nt > VIS_MAX_THREADS) nt = VIS_MAX_THREADS;
-    pthread_mutex_lock(&g_vpool_init_mu);
-    if (VPOOL.inited) {
-        pthread_mutex_unlock(&g_vpool_init_mu);
-        return;
-    }
-    memset(&VPOOL, 0, sizeof(VPOOL));
-    VPOOL.nt = nt;
+    vctx->nt = nt;
     int a720_cpus[8] = { 0, 9, 10, 11, 5, 6, 7, 8 };
     if (tripi_cpu_topo()->valid) {
         a720_cpus[0] = tripi_cpu_topo()->host;
         for (int i = 0; i < 7; i++) a720_cpus[i + 1] = tripi_cpu_topo()->workers[i];
     }
     for (int i = 0; i < nt; i++) {
-        VPOOL.cpu_ids[i] = a720_cpus[i];
+        vctx->cpu_ids[i] = a720_cpus[i];
     }
 
     TriPiExecutorConfig cfg;
     tripi_executor_config_default(&cfg);
     cfg.n_threads  = nt;
-    cfg.cpu_ids    = VPOOL.cpu_ids;
+    cfg.cpu_ids    = vctx->cpu_ids;
     cfg.spin_limit = 400000;
     cfg.pin_caller = false;
 
-    VPOOL.ex = tripi_executor_create(&cfg);
-    if (VPOOL.ex) {
-        tripi_executor_make_adapter(VPOOL.ex, &VPOOL.adapter);
-        vis_pin_cpu(VPOOL.cpu_ids[0]);
-        VPOOL.inited = 1;
+    vctx->ex = tripi_executor_create(&cfg);
+    if (vctx->ex) {
+        tripi_executor_make_adapter(vctx->ex, &vctx->adapter);
+        vis_pin_cpu(vctx->cpu_ids[0]);
+        vctx->inited = 1;
     } else {
-        VPOOL.nt = 1;
+        vctx->nt = 1;
     }
-    pthread_mutex_unlock(&g_vpool_init_mu);
 }
 
-static void vis_parallel(VisTaskFn fn, void *ctx) {
-    if (!VPOOL.inited || VPOOL.nt <= 1 || !VPOOL.ex) {
+static void vis_parallel(TriPiVisionCtx *vctx, VisTaskFn fn, void *ctx) {
+    if (!vctx || !vctx->inited || vctx->nt <= 1 || !vctx->ex) {
         fn(0, 1, ctx);
         return;
     }
-    VPOOL.adapter.parallel_fn(VPOOL.adapter.ex, fn, ctx);
+    vctx->adapter.parallel_fn(vctx->adapter.ex, fn, ctx);
+}
+
+static void vis_scratch_free(VisScratch *s) {
+    if (!s) return;
+    free(s->patches); free(s->pos_x); free(s->pos_y);
+    free(s->sp_perm); free(s->inv_perm); free(s->win_lo); free(s->win_hi);
+    free(s->hid); free(s->norm); free(s->q_buf); free(s->k_buf); free(s->v_buf);
+    free(s->o_buf); free(s->kh_all); free(s->vh_all); free(s->pos_res);
+    free(s->buf_a); free(s->buf_b); free(s->clamp_s);
+    free(s->bf_s); free(s->q80_s); free(s->q8k_s);
+    free(s->rope_ca); free(s->rope_sa); free(s->rope_cb); free(s->rope_sb);
+    free(s->scores_all);
+    free(s->w9_buf);
+    memset(s, 0, sizeof(*s));
+}
+
+TriPiVisionCtx *tripi_vision_ctx_create(int n_threads) {
+    TriPiVisionCtx *vctx = (TriPiVisionCtx *)calloc(1, sizeof(*vctx));
+    if (!vctx) return NULL;
+    if (pthread_mutex_init(&vctx->mu, NULL) != 0) {
+        free(vctx);
+        return NULL;
+    }
+    if (n_threads > 0) {
+        vis_ctx_ensure_executor(vctx, n_threads);
+    }
+    return vctx;
+}
+
+void tripi_vision_ctx_destroy(TriPiVisionCtx *vctx) {
+    if (!vctx) return;
+    if (g_tls_vis_ctx == vctx) g_tls_vis_ctx = NULL;
+    if (vctx->ex) {
+        tripi_executor_destroy(vctx->ex);
+        vctx->ex = NULL;
+    }
+    vis_scratch_free(&vctx->scratch);
+    pthread_mutex_destroy(&vctx->mu);
+    free(vctx);
+}
+
+static TriPiVisionCtx *vis_get_default_ctx(void) {
+    pthread_mutex_lock(&g_default_vis_ctx_mu);
+    if (!g_default_vis_ctx) {
+        g_default_vis_ctx = tripi_vision_ctx_create(0);
+    }
+    TriPiVisionCtx *vctx = g_default_vis_ctx;
+    pthread_mutex_unlock(&g_default_vis_ctx_mu);
+    return vctx;
 }
 
 // ============================================================================
@@ -908,9 +821,9 @@ static void vis_act_task(int tid, int nt, void *p) {
     }
 }
 
-static void vis_apply_act_parallel(float *a, const float *b, size_t n, int act_id, int gated) {
+static void vis_apply_act_parallel(TriPiVisionCtx *vctx, float *a, const float *b, size_t n, int act_id, int gated) {
     VisActCtx ac = { a, b, n, act_id, gated };
-    vis_parallel(vis_act_task, &ac);
+    vis_parallel(vctx, vis_act_task, &ac);
 }
 
 typedef struct {
@@ -979,14 +892,16 @@ static void vis_norm_task(int tid, int nt, void *p) {
 }
 
 static void vis_norm_rows(
+    TriPiVisionCtx *vctx,
     const float *x, float *y, int M, int D,
     const float *w, const float *b, int norm_type, float eps
 ) {
     VisNormCtx nc = { x, y, M, D, norm_type, w, b, eps };
-    vis_parallel(vis_norm_task, &nc);
+    vis_parallel(vctx, vis_norm_task, &nc);
 }
 
 typedef struct {
+    const TriPiVisionCtx *vctx;
     const TriPiVisLinear *lin;
     const float          *x;
     const uint16_t       *x_bf_pairs; // Pre-packed [n_mpairs, K/4, 8] bfloat16 tiles for BFMMLA!
@@ -1276,7 +1191,7 @@ static void vis_gemm_task(int tid, int nt, void *p) {
     VisGemmCtx *c = (VisGemmCtx *)p;
     const int N = c->N, N_cpu = c->N_cpu, K = c->K, M = c->M;
     int r0, r1;
-    vis_split_range(tid, nt, N_cpu, 4, &r0, &r1);
+    vis_split_range(c->vctx, tid, nt, N_cpu, 4, &r0, &r1);
     if (r0 >= r1) return;
 
     const TriPiVisLinear *lin = c->lin;
@@ -1458,22 +1373,23 @@ static inline int vis_same_in_clamp(const TriPiVisLinear *a, const TriPiVisLinea
 }
 
 typedef struct {
-    const float   *x;
-    float         *clamp_out;
-    TriPiQ80Block *q80_out;
-    TriPiQ8KBlock *q8k_out;
-    uint16_t      *gpu_x_bf16;  // optional GPU mode=1 BF16 X-mirror [M, K]
-    int8_t        *gpu_x_i8;    // optional GPU mode=2 INT8 X-mirror [M, K]
-    float         *gpu_x_sx;    // optional GPU mode=2 per-row scale [M]
-    int            M, K, sq80, sq8k;
-    int            has_clamp;
-    float          in_min, in_max;
+    const TriPiVisionCtx *vctx;
+    const float          *x;
+    float                *clamp_out;
+    TriPiQ80Block        *q80_out;
+    TriPiQ8KBlock        *q8k_out;
+    uint16_t             *gpu_x_bf16;  // optional GPU mode=1 BF16 X-mirror [M, K]
+    int8_t               *gpu_x_i8;    // optional GPU mode=2 INT8 X-mirror [M, K]
+    float                *gpu_x_sx;    // optional GPU mode=2 per-row scale [M]
+    int                   M, K, sq80, sq8k;
+    int                   has_clamp;
+    float                 in_min, in_max;
 } VisPrepQuantCtx;
 
 static void vis_prep_quant_task(int tid, int nt, void *p) {
     VisPrepQuantCtx *c = (VisPrepQuantCtx *)p;
     int m0 = 0, m1 = 0;
-    vis_split_range(tid, nt, c->M, 1, &m0, &m1);
+    vis_split_range(c->vctx, tid, nt, c->M, 1, &m0, &m1);
     if (m0 >= m1) return;
     const int K = c->K;
     const float32x4_t vlo = vdupq_n_f32(c->in_min);
@@ -1582,16 +1498,17 @@ static void vis_gpu_scatter_task(int tid, int nt, void *p) {
 }
 
 static void vis_linear_ex(
+    TriPiVisionCtx *vctx,
     const TriPiVisLinear *lin, const float *x, float *y, int M, int N, int K,
     float *clamp_scratch, uint16_t *bf_pairs_scratch, TriPiQ80Block *q80_buf, TriPiQ8KBlock *q8k_buf,
-    int reuse_bf, VisGpuCtx *gpu
+    int reuse_bf, TriPiVisionGpu *gpu
 ) {
-    if (gpu != NULL && !gpu->faulted && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
+    if (gpu != NULL && !vis_gpu_is_faulted_ptr(gpu) && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
         vis_gpu_fmt_enabled(lin->fmt) && K <= gpu->max_K && M > gpu->max_tokens) {
         const int step = gpu->max_tokens;
         for (int m0 = 0; m0 < M; m0 += step) {
             int mc = (M - m0 < step) ? (M - m0) : step;
-            vis_linear_ex(lin, x + (size_t)m0 * K, y + (size_t)m0 * N, mc, N, K,
+            vis_linear_ex(vctx, lin, x + (size_t)m0 * K, y + (size_t)m0 * N, mc, N, K,
                           clamp_scratch, bf_pairs_scratch, q80_buf, q8k_buf, 0, gpu);
         }
         return;
@@ -1599,7 +1516,7 @@ static void vis_linear_ex(
     const float *x_use = x;
     uint16_t *bf_pairs = NULL;
     int gpu_x_ready = 0;
-    const int use_gpu = (gpu != NULL && !gpu->faulted && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
+    const int use_gpu = (gpu != NULL && !vis_gpu_is_faulted_ptr(gpu) && lin->gpu_n_slice > 0 && lin->gpu_n_slice < N &&
                          vis_gpu_fmt_enabled(lin->fmt) && M <= gpu->max_tokens && K <= gpu->max_K);
     /* Only mirror X into GPU buffer when GPU dispatch will actually run (Phase 7 F11) */
     const int can_mirror_x = use_gpu;
@@ -1607,11 +1524,11 @@ static void vis_linear_ex(
     if ((lin->fmt == TRIPI_GGML_BF16 || lin->fmt == TRIPI_GGML_F16) && (K % 4) == 0 && bf_pairs_scratch) {
         if (!reuse_bf) {
             // Fuse QAT input clamping + BF16 pair packing + zero-copy GPU X mirror (BF16 or INT8) in ONE pass!
-            uint16_t *x_lin = (can_mirror_x && gpu->mode == 1) ? (uint16_t *)gpu->bx.map : NULL;
-            int8_t   *x_i8  = (can_mirror_x && gpu->mode == 2 && (K % 16) == 0) ? (int8_t *)gpu->bx.map : NULL;
-            float    *x_sx  = x_i8 ? (float *)gpu->bsx.map : NULL;
+            uint16_t *x_lin = (can_mirror_x && gpu->mode == 1) ? (uint16_t *)gpu->bx.mapped : NULL;
+            int8_t   *x_i8  = (can_mirror_x && gpu->mode == 2 && (K % 16) == 0) ? (int8_t *)gpu->bx.mapped : NULL;
+            float    *x_sx  = x_i8 ? (float *)gpu->bsx.mapped : NULL;
             VisPackBfCtx pc = { x, bf_pairs_scratch, x_lin, x_i8, x_sx, M, K, lin->has_clamp, lin->in_min, lin->in_max };
-            vis_parallel(vis_pack_bf_task, &pc);
+            vis_parallel(vctx, vis_pack_bf_task, &pc);
         }
         bf_pairs = bf_pairs_scratch;
         if (can_mirror_x) gpu_x_ready = 1;
@@ -1626,18 +1543,18 @@ static void vis_linear_ex(
     const int want_gpu_q = (!bf_pairs && can_mirror_x);
     if (want_clamp || want_q80 || want_q8k || want_gpu_q) {
         if (!reuse_bf) {
-            uint16_t *x_lin = (want_gpu_q && gpu->mode == 1) ? (uint16_t *)gpu->bx.map : NULL;
-            int8_t   *x_i8  = (want_gpu_q && gpu->mode == 2 && (K % 16) == 0) ? (int8_t *)gpu->bx.map : NULL;
-            float    *x_sx  = x_i8 ? (float *)gpu->bsx.map : NULL;
+            uint16_t *x_lin = (want_gpu_q && gpu->mode == 1) ? (uint16_t *)gpu->bx.mapped : NULL;
+            int8_t   *x_i8  = (want_gpu_q && gpu->mode == 2 && (K % 16) == 0) ? (int8_t *)gpu->bx.mapped : NULL;
+            float    *x_sx  = x_i8 ? (float *)gpu->bsx.mapped : NULL;
             VisPrepQuantCtx qc = {
-                x, want_clamp ? clamp_scratch : NULL,
+                vctx, x, want_clamp ? clamp_scratch : NULL,
                 want_q80 ? q80_buf : NULL,
                 want_q8k ? q8k_buf : NULL,
                 x_lin, x_i8, x_sx,
                 M, K, sq80, sq8k,
                 lin->has_clamp, lin->in_min, lin->in_max
             };
-            vis_parallel(vis_prep_quant_task, &qc);
+            vis_parallel(vctx, vis_prep_quant_task, &qc);
         }
         if (want_clamp) x_use = clamp_scratch;
         if (want_gpu_q) gpu_x_ready = 1;
@@ -1645,18 +1562,21 @@ static void vis_linear_ex(
 
     int N_cpu = N;
     int gpu_launched = 0;
-    if (use_gpu && gpu_x_ready && !gpu->faulted) {
+    if (use_gpu && gpu_x_ready && !vis_gpu_is_faulted_ptr(gpu)) {
         const int ng = lin->gpu_n_slice;
         N_cpu = N - ng;
-        // Launch Mali-G720 GPU asynchronously on trailing [N_cpu .. N) columns!
+        // Launch Mali-G720 GPU asynchronously on trailing [N_cpu .. N) columns via TriPiVkContext!
+        VkPipeline       vk_pipe = (VkPipeline)(uintptr_t)gpu->pipe.handle_pipe;
+        VkPipelineLayout vk_pl   = (VkPipelineLayout)(uintptr_t)gpu->pipe.handle_pl;
+        VkDescriptorSet  vk_ds   = (VkDescriptorSet)(uintptr_t)gpu->pipe.handle_ds;
         VkCommandBufferBeginInfo bi = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         };
         if (vkResetCommandBuffer(gpu->cb, 0) == VK_SUCCESS &&
             vkBeginCommandBuffer(gpu->cb, &bi) == VK_SUCCESS) {
-            vkCmdBindPipeline(gpu->cb, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pipe);
-            vkCmdBindDescriptorSets(gpu->cb, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pl, 0, 1, &gpu->ds, 0, NULL);
+            vkCmdBindPipeline(gpu->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipe);
+            vkCmdBindDescriptorSets(gpu->cb, VK_PIPELINE_BIND_POINT_COMPUTE, vk_pl, 0, 1, &vk_ds, 0, NULL);
             if (gpu->mode == 2) {
                 struct {
                     uint32_t w_off_v4, wb_off, N_slice, K, M, flags;
@@ -1671,7 +1591,7 @@ static void vis_linear_ex(
                     lin->out_min,
                     lin->out_max,
                 };
-                vkCmdPushConstants(gpu->cb, gpu->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdPushConstants(gpu->cb, vk_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             } else {
                 struct {
                     uint32_t w_off_v4, b_off_f, N_slice, N_total, col_off, K, M, flags;
@@ -1688,68 +1608,67 @@ static void vis_linear_ex(
                     lin->out_min,
                     lin->out_max,
                 };
-                vkCmdPushConstants(gpu->cb, gpu->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdPushConstants(gpu->cb, vk_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             }
             vkCmdDispatch(gpu->cb, (uint32_t)((ng + 127) / 128), (uint32_t)((M + 7) / 8), 1u);
             if (vkEndCommandBuffer(gpu->cb) == VK_SUCCESS) {
-                VkSubmitInfo sbi = {
-                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                    .commandBufferCount = 1, .pCommandBuffers = &gpu->cb,
-                };
-                if (vkQueueSubmit(gpu->q, 1, &sbi, gpu->fence) == VK_SUCCESS) {
+                TriPiVkError sub_err;
+                if (tripi_vk_ctx_submit_async_native(gpu->vk, gpu->cb, gpu->fence,
+                                                     VIS_DEV_GPU_VISION_BIT, VIS_FAULT_GPU_VISION_TO,
+                                                     &sub_err) == TRIPI_VK_OK) {
                     gpu_launched = 1;
                 }
             }
         }
         if (!gpu_launched) {
             /* Command reset/record/submit failed: quarantine GPU context and fall back to full CPU. */
-            vis_mark_gpu_faulted(gpu, "vision GPU command record/submit failed");
+            if (!vis_gpu_is_faulted_ptr(gpu)) {
+                vis_mark_gpu_faulted(gpu, "vision GPU command record/submit failed");
+            }
             N_cpu = N;
         }
     }
 
     // Run all 8 Cortex-A720 BFMMLA cores on [0 .. N_cpu) CONCURRENTLY with Mali-G720 GPU!
-    VisGemmCtx gc = { lin, x_use, bf_pairs, y, M, N, N_cpu, K, q80_buf, q8k_buf, sq80, sq8k };
-    vis_parallel(vis_gemm_task, &gc);
+    VisGemmCtx gc = { vctx, lin, x_use, bf_pairs, y, M, N, N_cpu, K, q80_buf, q8k_buf, sq80, sq8k };
+    vis_parallel(vctx, vis_gemm_task, &gc);
 
     if (gpu_launched) {
-        VkResult fvr;
-        uint32_t fspins = 0;
-        struct timespec ts0;
-        clock_gettime(CLOCK_MONOTONIC, &ts0);
-        while ((fvr = vkGetFenceStatus(gpu->dev, gpu->fence)) == VK_NOT_READY) {
-            if ((++fspins & 4095u) == 0u) {
-                struct timespec ts1;
-                clock_gettime(CLOCK_MONOTONIC, &ts1);
-                double dt = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9;
-                if (dt > 5.0) { fvr = VK_TIMEOUT; break; }
+        TriPiVkError wait_err;
+        TriPiVkStatus wst = tripi_vk_ctx_wait_fence_native(
+            gpu->vk, gpu->fence, 5000000000ull, true,
+            VIS_DEV_GPU_VISION_BIT, VIS_FAULT_GPU_VISION_TO, &wait_err
+        );
+        bool gpu_ok = (wst == TRIPI_VK_OK);
+        if (gpu_ok) {
+            VkResult rvr = vkResetFences(gpu->vkh.dev, 1, &gpu->fence);
+            if (rvr != VK_SUCCESS) {
+                gpu_ok = false;
+                vis_mark_gpu_faulted(gpu, "vision GPU fence reset error");
             }
-            __asm__ volatile("yield" ::: "memory");
-        }
-        bool gpu_ok = (fvr == VK_SUCCESS);
-        if (gpu_ok) {
-            VkResult rvr = vkResetFences(gpu->dev, 1, &gpu->fence);
-            if (rvr != VK_SUCCESS) gpu_ok = false;
         }
         if (gpu_ok) {
-            VisGpuScatterCtx sc = { (const float *)gpu->by.map, y, M, N, N_cpu, lin->gpu_n_slice };
-            vis_parallel(vis_gpu_scatter_task, &sc);
+            VisGpuScatterCtx sc = { (const float *)gpu->by.mapped, y, M, N, N_cpu, lin->gpu_n_slice };
+            vis_parallel(vctx, vis_gpu_scatter_task, &sc);
         } else {
-            /* GPU fence/reset failed: quarantine GPU path and fall back to full CPU projection. */
-            vis_mark_gpu_faulted(gpu, (fvr == VK_TIMEOUT) ? "vision GPU fence 5.0s timeout"
-                                                          : "vision GPU fence/reset error");
-            VisGemmCtx gc_fb = { lin, x_use, bf_pairs, y, M, N, N, K, q80_buf, q8k_buf, sq80, sq8k };
-            vis_parallel(vis_gemm_task, &gc_fb);
+            /* GPU fence/reset/timeout failed: quarantine GPU path (latched above) and fall back to full CPU. */
+            if (!vis_gpu_is_faulted_ptr(gpu)) {
+                vis_mark_gpu_faulted(gpu, (wst == TRIPI_VK_ERR_TIMEOUT) ? "vision GPU fence 5.0s timeout"
+                                                                        : "vision GPU fence/reset error");
+            }
+            VisGemmCtx gc_fb = { vctx, lin, x_use, bf_pairs, y, M, N, N, K, q80_buf, q8k_buf, sq80, sq8k };
+            vis_parallel(vctx, vis_gemm_task, &gc_fb);
         }
     }
 }
 
 static inline void vis_linear(
+    TriPiVisionCtx *vctx,
     const TriPiVisLinear *lin, const float *x, float *y, int M, int N, int K,
     float *clamp_scratch, uint16_t *bf_pairs_scratch, TriPiQ80Block *q80_buf, TriPiQ8KBlock *q8k_buf,
-    VisGpuCtx *gpu
+    TriPiVisionGpu *gpu
 ) {
-    vis_linear_ex(lin, x, y, M, N, K, clamp_scratch, bf_pairs_scratch, q80_buf, q8k_buf, 0, gpu);
+    vis_linear_ex(vctx, lin, x, y, M, N, K, clamp_scratch, bf_pairs_scratch, q80_buf, q8k_buf, 0, gpu);
 }
 
 // ============================================================================
@@ -1778,9 +1697,9 @@ static void vis_add_task(int tid, int nt, void *p) {
     for (; i < i1; i++) c->dst[i] += c->src[i];
 }
 
-static inline void vis_add_inplace(float *dst, const float *src, size_t n) {
+static inline void vis_add_inplace(TriPiVisionCtx *vctx, float *dst, const float *src, size_t n) {
     VisAddCtx ac = { dst, src, n };
-    vis_parallel(vis_add_task, &ac);
+    vis_parallel(vctx, vis_add_task, &ac);
 }
 
 typedef struct {
@@ -1808,6 +1727,7 @@ static void vis_qkv_split_task(int tid, int nt, void *p) {
 // Bidirectional Multi-Head Attention (Balanced (head, q-block) + Reg-Tiled P@V)
 // ============================================================================
 typedef struct {
+    const TriPiVisionCtx *vctx;
     const float *Q, *K, *V;
     float       *O;
     float       *kh_all, *vh_all;  // [n_kv_heads * n_pos * dh] pre-packed contiguous per KV head
@@ -1840,7 +1760,7 @@ static void vis_attn_task(int tid, int nt, void *p) {
     const int qb = c->q_blk, nqb = c->n_qblks;
     const int total_tasks = nh * nqb;
     int t0, t1;
-    vis_split_range(tid, nt, total_tasks, 1, &t0, &t1);
+    vis_split_range(c->vctx, tid, nt, total_tasks, 1, &t0, &t1);
     if (t0 >= t1) return;
 
     const float sc = c->kq_scale;
@@ -2536,54 +2456,19 @@ static void resize_pos_embd_bilinear_halfpixel(
     }
 }
 
-// ============================================================================
-// Persistent Scratch Arena (eliminates 12,000+ page faults per frame!)
-// ============================================================================
-typedef struct {
-    size_t         cap_patches, cap_pos, cap_nh, cap_nmax, cap_bf, cap_q80, cap_q8k, cap_rope, cap_scores, cap_w9;
-    float         *patches;
-    int           *pos_x, *pos_y;
-    int           *sp_perm, *inv_perm, *win_lo, *win_hi;
-    float         *hid, *norm, *q_buf, *k_buf, *v_buf, *o_buf, *kh_all, *vh_all, *pos_res;
-    float         *buf_a, *buf_b, *clamp_s;
-    uint16_t      *bf_s;
-    TriPiQ80Block *q80_s;
-    TriPiQ8KBlock *q8k_s;
-    float         *rope_ca, *rope_sa, *rope_cb, *rope_sb;
-    float         *scores_all;
-    float         *w9_buf;
-} VisScratch;
-
-static VisScratch g_default_vscratch;
-static pthread_mutex_t g_vscratch_default_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local VisScratch *g_cur_vscratch = &g_default_vscratch;
-#define VSCRATCH (*g_cur_vscratch)
-
 void *tripi_vis_ctx_create(void) {
-    return calloc(1, sizeof(VisScratch));
+    return (void *)tripi_vision_ctx_create(0);
 }
 void *tripi_vis_ctx_bind(void *ctx) {
-    void *prev = (g_cur_vscratch == &g_default_vscratch) ? NULL : (void *)g_cur_vscratch;
-    g_cur_vscratch = ctx ? (VisScratch *)ctx : &g_default_vscratch;
+    void *prev = (void *)g_tls_vis_ctx;
+    g_tls_vis_ctx = (TriPiVisionCtx *)ctx;
     return prev;
 }
 void tripi_vis_ctx_destroy(void *ctx) {
-    if (!ctx) return;
-    VisScratch *s = (VisScratch *)ctx;
-    if (g_cur_vscratch == s) g_cur_vscratch = &g_default_vscratch;
-    free(s->patches); free(s->pos_x); free(s->pos_y);
-    free(s->sp_perm); free(s->inv_perm); free(s->win_lo); free(s->win_hi);
-    free(s->hid); free(s->norm); free(s->q_buf); free(s->k_buf); free(s->v_buf);
-    free(s->o_buf); free(s->kh_all); free(s->vh_all); free(s->pos_res);
-    free(s->buf_a); free(s->buf_b); free(s->clamp_s);
-    free(s->bf_s); free(s->q80_s); free(s->q8k_s);
-    free(s->rope_ca); free(s->rope_sa); free(s->rope_cb); free(s->rope_sb);
-    free(s->scores_all);
-    free(s->w9_buf);
-    free(s);
+    tripi_vision_ctx_destroy((TriPiVisionCtx *)ctx);
 }
 
-static int vis_scratch_ensure(int n_pos, int H, int patch_dim, int max_dim, int dh) {
+static int vis_scratch_ensure(VisScratch *sc, int n_pos, int H, int patch_dim, int max_dim, int dh) {
     size_t need_patches = (size_t)n_pos * (size_t)patch_dim;
     size_t need_pos     = (size_t)n_pos;
     size_t need_nh      = (size_t)n_pos * (size_t)H;
@@ -2595,27 +2480,27 @@ static int vis_scratch_ensure(int n_pos, int H, int patch_dim, int max_dim, int 
     size_t need_scores  = (size_t)VIS_MAX_THREADS * 2 * (size_t)(n_pos + 8);
 
     #define VIS_GROW(field, cap, need, typ) do { \
-        if ((need) > VSCRATCH.cap) { \
-            void *np = realloc(VSCRATCH.field, (need) * sizeof(typ)); \
+        if ((need) > sc->cap) { \
+            void *np = realloc(sc->field, (need) * sizeof(typ)); \
             if (!np) return -ENOMEM; \
-            VSCRATCH.field = (typ *)np; \
+            sc->field = (typ *)np; \
         } \
     } while (0)
 
-    if (need_patches > VSCRATCH.cap_patches) {
+    if (need_patches > sc->cap_patches) {
         VIS_GROW(patches, cap_patches, need_patches, float);
-        VSCRATCH.cap_patches = need_patches;
+        sc->cap_patches = need_patches;
     }
-    if (need_pos > VSCRATCH.cap_pos) {
+    if (need_pos > sc->cap_pos) {
         VIS_GROW(pos_x,    cap_pos, need_pos, int);
         VIS_GROW(pos_y,    cap_pos, need_pos, int);
         VIS_GROW(sp_perm,  cap_pos, need_pos, int);
         VIS_GROW(inv_perm, cap_pos, need_pos, int);
         VIS_GROW(win_lo,   cap_pos, need_pos, int);
         VIS_GROW(win_hi,   cap_pos, need_pos, int);
-        VSCRATCH.cap_pos = need_pos;
+        sc->cap_pos = need_pos;
     }
-    if (need_nh > VSCRATCH.cap_nh) {
+    if (need_nh > sc->cap_nh) {
         VIS_GROW(hid,     cap_nh, need_nh, float);
         VIS_GROW(norm,    cap_nh, need_nh, float);
         VIS_GROW(q_buf,   cap_nh, need_nh, float);
@@ -2625,45 +2510,46 @@ static int vis_scratch_ensure(int n_pos, int H, int patch_dim, int max_dim, int 
         VIS_GROW(kh_all,  cap_nh, need_nh, float);
         VIS_GROW(vh_all,  cap_nh, need_nh, float);
         VIS_GROW(pos_res, cap_nh, need_nh, float);
-        VSCRATCH.cap_nh = need_nh;
+        sc->cap_nh = need_nh;
     }
-    if (need_nmax > VSCRATCH.cap_nmax) {
+    if (need_nmax > sc->cap_nmax) {
         VIS_GROW(buf_a,   cap_nmax, need_nmax, float);
         VIS_GROW(buf_b,   cap_nmax, need_nmax, float);
         VIS_GROW(clamp_s, cap_nmax, need_nmax, float);
-        VSCRATCH.cap_nmax = need_nmax;
+        sc->cap_nmax = need_nmax;
     }
-    if (need_bf > VSCRATCH.cap_bf) {
+    if (need_bf > sc->cap_bf) {
         VIS_GROW(bf_s, cap_bf, need_bf, uint16_t);
-        VSCRATCH.cap_bf = need_bf;
+        sc->cap_bf = need_bf;
     }
-    if (need_q80 > VSCRATCH.cap_q80) {
+    if (need_q80 > sc->cap_q80) {
         VIS_GROW(q80_s, cap_q80, need_q80, TriPiQ80Block);
-        VSCRATCH.cap_q80 = need_q80;
+        sc->cap_q80 = need_q80;
     }
-    if (need_q8k > VSCRATCH.cap_q8k) {
+    if (need_q8k > sc->cap_q8k) {
         VIS_GROW(q8k_s, cap_q8k, need_q8k, TriPiQ8KBlock);
-        VSCRATCH.cap_q8k = need_q8k;
+        sc->cap_q8k = need_q8k;
     }
-    if (need_rope > VSCRATCH.cap_rope) {
+    if (need_rope > sc->cap_rope) {
         VIS_GROW(rope_ca, cap_rope, need_rope, float);
         VIS_GROW(rope_sa, cap_rope, need_rope, float);
         VIS_GROW(rope_cb, cap_rope, need_rope, float);
         VIS_GROW(rope_sb, cap_rope, need_rope, float);
-        VSCRATCH.cap_rope = need_rope;
+        sc->cap_rope = need_rope;
     }
-    if (need_scores > VSCRATCH.cap_scores) {
+    if (need_scores > sc->cap_scores) {
         VIS_GROW(scores_all, cap_scores, need_scores, float);
-        VSCRATCH.cap_scores = need_scores;
+        sc->cap_scores = need_scores;
     }
     #undef VIS_GROW
     return 0;
 }
 
 // ============================================================================
-// Main Vision Encoder Entry Point
+// Main Vision Encoder Entry Points
 // ============================================================================
-int tripi_vision_encode(
+int tripi_vision_encode_ctx(
+    TriPiVisionCtx *vctx,
     const TriPiVisSpec *spec,
     const float *img_chw,
     int img_w,
@@ -2671,7 +2557,7 @@ int tripi_vision_encode(
     float *out_embeds,
     int max_out_tokens
 ) {
-    if (!spec || !img_chw || !out_embeds || !spec->patch_w0 || !spec->layers) return -EINVAL;
+    if (!vctx || !spec || !img_chw || !out_embeds || !spec->patch_w0 || !spec->layers) return -EINVAL;
     if (vis_validate_spec(spec) != 0) return -EINVAL;
     const int ps = spec->patch_size;
     const int nm = spec->n_merge > 0 ? spec->n_merge : 1;
@@ -2702,30 +2588,30 @@ int tripi_vision_encode(
     if (spec->proj_dim > max_dim) max_dim = spec->proj_dim;
     if (patch_dim > max_dim) max_dim = patch_dim;
 
-    vis_pool_ensure(spec->n_threads > 0 ? spec->n_threads : 8);
-    const int locked_default_scratch = (g_cur_vscratch == &g_default_vscratch);
-    if (locked_default_scratch) pthread_mutex_lock(&g_vscratch_default_mu);
-    if (vis_scratch_ensure(n_pos, H, patch_dim, max_dim, dh) != 0) {
-        if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
+    pthread_mutex_lock(&vctx->mu);
+    vis_ctx_ensure_executor(vctx, spec->n_threads > 0 ? spec->n_threads : 8);
+    VisScratch *vsc = &vctx->scratch;
+    if (vis_scratch_ensure(vsc, n_pos, H, patch_dim, max_dim, dh) != 0) {
+        pthread_mutex_unlock(&vctx->mu);
         return -ENOMEM;
     }
 
-    float *patches = VSCRATCH.patches;
-    int   *pos_x   = VSCRATCH.pos_x;
-    int   *pos_y   = VSCRATCH.pos_y;
-    float *hid     = VSCRATCH.hid;
-    float *norm    = VSCRATCH.norm;
-    float *buf_a   = VSCRATCH.buf_a;
-    float *buf_b   = VSCRATCH.buf_b;
-    float *q_buf   = VSCRATCH.q_buf;
-    float *k_buf   = VSCRATCH.k_buf;
-    float *v_buf   = VSCRATCH.v_buf;
-    float *o_buf   = VSCRATCH.o_buf;
-    float *clamp_s = VSCRATCH.clamp_s;
-    uint16_t *bf_s = VSCRATCH.bf_s;
-    TriPiQ80Block *q80_s = VSCRATCH.q80_s;
-    TriPiQ8KBlock *q8k_s = VSCRATCH.q8k_s;
-    VisGpuCtx *gpu = (VisGpuCtx *)spec->gpu_ctx;
+    float *patches = vsc->patches;
+    int   *pos_x   = vsc->pos_x;
+    int   *pos_y   = vsc->pos_y;
+    float *hid     = vsc->hid;
+    float *norm    = vsc->norm;
+    float *buf_a   = vsc->buf_a;
+    float *buf_b   = vsc->buf_b;
+    float *q_buf   = vsc->q_buf;
+    float *k_buf   = vsc->k_buf;
+    float *v_buf   = vsc->v_buf;
+    float *o_buf   = vsc->o_buf;
+    float *clamp_s = vsc->clamp_s;
+    uint16_t *bf_s = vsc->bf_s;
+    TriPiQ80Block *q80_s = vsc->q80_s;
+    TriPiQ8KBlock *q8k_s = vsc->q8k_s;
+    TriPiVisionGpu *gpu = (TriPiVisionGpu *)spec->gpu_ctx;
 
     // 1. Extract patches in architecture order & prepare 2D coordinates
     const size_t img_plane = (size_t)img_w * (size_t)img_h;
@@ -2768,8 +2654,8 @@ int tripi_vision_encode(
                 for (int py = y0; py < y1; py++) {
                     for (int px = x0; px < x1; px++) {
                         const int orig = py * nx + px;
-                        VSCRATCH.sp_perm[ptr]   = orig;
-                        VSCRATCH.inv_perm[orig] = ptr;
+                        vsc->sp_perm[ptr]   = orig;
+                        vsc->inv_perm[orig] = ptr;
                         pos_x[ptr] = px;
                         pos_y[ptr] = py;
                         float *dst = patches + (size_t)ptr * patch_dim;
@@ -2787,8 +2673,8 @@ int tripi_vision_encode(
                 }
                 const int w_end = ptr;
                 for (int k = w_start; k < w_end; k++) {
-                    VSCRATCH.win_lo[k] = w_start;
-                    VSCRATCH.win_hi[k] = w_end;
+                    vsc->win_lo[k] = w_start;
+                    vsc->win_hi[k] = w_end;
                 }
             }
         }
@@ -2816,18 +2702,18 @@ int tripi_vision_encode(
     if (spec->arch == TRIPI_VIS_ARCH_GEMMA4V || spec->arch == TRIPI_VIS_ARCH_QWEN3VL ||
         spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER || spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
         vis_rope_precompute(n_pos, dh, pos_x, pos_y, spec->rope_theta, spec->arch,
-                            VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb);
+                            vsc->rope_ca, vsc->rope_sa, vsc->rope_cb, vsc->rope_sb);
     }
 
     // 2. Patch embedding projection (GGUF conv2d weight [ps, ps, 3, H] == row-major [H, 3*ps*ps])
     TriPiVisLinear pl0 = { spec->patch_w0, spec->patch_b, spec->patch_w0_fmt, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX };
-    vis_linear(&pl0, patches, hid, n_pos, H, patch_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
+    vis_linear(vctx, &pl0, patches, hid, n_pos, H, patch_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
     if (spec->patch_w1) {
         // Temporal conv sum for still images in Qwen3VL (same frame duplicated across T=2)
         TriPiVisLinear pl1 = { spec->patch_w1, NULL, spec->patch_w1_fmt, 0, 0, 0, 0, 0, 0, 0, UINT32_MAX };
-        vis_linear_ex(&pl1, patches, buf_a, n_pos, H, patch_dim, clamp_s, bf_s, q80_s, q8k_s,
+        vis_linear_ex(vctx, &pl1, patches, buf_a, n_pos, H, patch_dim, clamp_s, bf_s, q80_s, q8k_s,
                       vis_same_in_clamp(&pl0, &pl1), NULL);
-        vis_add_inplace(hid, buf_a, (size_t)n_pos * H);
+        vis_add_inplace(vctx, hid, buf_a, (size_t)n_pos * H);
     }
 
     // 3. Add positional embeddings
@@ -2843,7 +2729,7 @@ int tripi_vision_encode(
                 for (int c = 0; c < H; c++) hp[c] += ex[c] + ey[c];
             }
         } else if (spec->pos_grid_size > 0) {
-            float *pos_res = VSCRATCH.pos_res;
+            float *pos_res = vsc->pos_res;
             if (spec->pos_grid_size == nx && spec->pos_grid_size == ny) {
                 memcpy(pos_res, spec->pos_embd, (size_t)n_pos * H * sizeof(float));
             } else if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
@@ -2860,7 +2746,7 @@ int tripi_vision_encode(
     }
 
     if (spec->pre_ln_w) {
-        vis_norm_rows(hid, hid, n_pos, H, spec->pre_ln_w, spec->pre_ln_b, spec->norm_type, spec->eps);
+        vis_norm_rows(vctx, hid, hid, n_pos, H, spec->pre_ln_w, spec->pre_ln_b, spec->norm_type, spec->eps);
     }
 
     const int q_blk = 16;
@@ -2873,36 +2759,36 @@ int tripi_vision_encode(
         const TriPiVisLayer *L = &spec->layers[il];
 
         // LN1 / RMSNorm1
-        vis_norm_rows(hid, norm, n_pos, H, L->ln1_w, L->ln1_b, spec->norm_type, spec->eps);
+        vis_norm_rows(vctx, hid, norm, n_pos, H, L->ln1_w, L->ln1_b, spec->norm_type, spec->eps);
 
         if (L->conv2d_in_proj.w && L->conv2d_spatial_w) {
             // LFM3-VL Hybrid Gated 3x3 Depthwise Conv2d block
             const size_t need_w9 = (size_t)9 * (size_t)H;
-            if (need_w9 > VSCRATCH.cap_w9) {
-                float *nw = (float *)realloc(VSCRATCH.w9_buf, need_w9 * sizeof(float));
+            if (need_w9 > vsc->cap_w9) {
+                float *nw = (float *)realloc(vsc->w9_buf, need_w9 * sizeof(float));
                 if (!nw) {
-                    if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
+                    pthread_mutex_unlock(&vctx->mu);
                     return -ENOMEM;
                 }
-                VSCRATCH.w9_buf = nw;
-                VSCRATCH.cap_w9 = need_w9;
+                vsc->w9_buf = nw;
+                vsc->cap_w9 = need_w9;
             }
-            float *w9_buf = VSCRATCH.w9_buf;
-            vis_linear(&L->conv2d_in_proj, norm, buf_a, n_pos, 3 * H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            float *w9_buf = vsc->w9_buf;
+            vis_linear(vctx, &L->conv2d_in_proj, norm, buf_a, n_pos, 3 * H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
             VisLfm3GateCtx gc = { buf_a, buf_b, n_pos, H };
-            vis_parallel(vis_lfm3vl_gate_task, &gc);
+            vis_parallel(vctx, vis_lfm3vl_gate_task, &gc);
             // Transpose [H, 9] -> [9, H] into L1-resident w9_buf for contiguous NEON FMA
             for (int ch = 0; ch < H; ch++) {
                 const float *sw = L->conv2d_spatial_w + (size_t)ch * 9;
                 for (int k = 0; k < 9; k++) w9_buf[(size_t)k * H + ch] = sw[k];
             }
             VisLfm3DwConvCtx dc = { buf_a, buf_b, w9_buf, o_buf, nx, ny, H };
-            vis_parallel(vis_lfm3vl_dwconv_task, &dc);
-            vis_linear(&L->conv2d_out_proj, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_parallel(vctx, vis_lfm3vl_dwconv_task, &dc);
+            vis_linear(vctx, &L->conv2d_out_proj, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
             if (L->attn_post_norm_w) {
-                vis_norm_rows(buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
+                vis_norm_rows(vctx, buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
             }
-            vis_add_inplace(hid, buf_a, tot_h);
+            vis_add_inplace(vctx, hid, buf_a, tot_h);
         } else {
             // Q, K, V projections + Per-head norms + Fused 2D RoPE & direct head-major K/V pack (Phase 7 F27)
             const int is_rope_arch = ((spec->arch == TRIPI_VIS_ARCH_GEMMA4V ||
@@ -2912,22 +2798,22 @@ int tripi_vision_encode(
                                       (dh % 4 == 0) && dh <= 256);
             int kv_packed = 0;
             if (L->qkv.w) {
-                vis_linear(&L->qkv, norm, buf_a, n_pos, qkv_dim, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+                vis_linear(vctx, &L->qkv, norm, buf_a, n_pos, qkv_dim, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
                 if (is_rope_arch && !L->q_norm_w && !L->k_norm_w) {
                     /* Direct fused QKV-split + 2D RoPE + head-major K/V pack in ONE parallel pass! */
                     VisRopeCtx rc = {
-                        buf_a, q_buf, NULL, NULL, VSCRATCH.kh_all, VSCRATCH.vh_all,
-                        VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb,
+                        buf_a, q_buf, NULL, NULL, vsc->kh_all, vsc->vh_all,
+                        vsc->rope_ca, vsc->rope_sa, vsc->rope_cb, vsc->rope_sb,
                         n_pos, nh, nkv, dh, spec->arch,
                         (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1 : 0, spec->eps
                     };
-                    vis_parallel(vis_rope_kv_pack_task, &rc);
+                    vis_parallel(vctx, vis_rope_kv_pack_task, &rc);
                     kv_packed = 1;
                 } else {
                     VisQkvSplitCtx sc = { buf_a, q_buf, k_buf, v_buf, n_pos, H, kv_dim };
-                    vis_parallel(vis_qkv_split_task, &sc);
+                    vis_parallel(vctx, vis_qkv_split_task, &sc);
                 }
-            } else if (gpu != NULL && n_pos > gpu->max_tokens && L->q.gpu_n_slice > 0) {
+            } else if (gpu != NULL && !vis_gpu_is_faulted_ptr(gpu) && n_pos > gpu->max_tokens && L->q.gpu_n_slice > 0) {
                 /* Chunk Q, K, V together per <= gpu->max_tokens slice so packed BF16 + GPU X mirror are reused across Q/K/V! */
                 const int step = gpu->max_tokens;
                 const int reuse_k = vis_same_in_clamp(&L->q, &L->k);
@@ -2935,32 +2821,32 @@ int tripi_vision_encode(
                 for (int m0 = 0; m0 < n_pos; m0 += step) {
                     int mc = (n_pos - m0 < step) ? (n_pos - m0) : step;
                     const float *nm_s = norm + (size_t)m0 * H;
-                    vis_linear_ex(&L->q, nm_s, q_buf + (size_t)m0 * H,      mc, H,      H, clamp_s, bf_s, q80_s, q8k_s, 0,       gpu);
-                    vis_linear_ex(&L->k, nm_s, k_buf + (size_t)m0 * kv_dim, mc, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
-                    vis_linear_ex(&L->v, nm_s, v_buf + (size_t)m0 * kv_dim, mc, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
+                    vis_linear_ex(vctx, &L->q, nm_s, q_buf + (size_t)m0 * H,      mc, H,      H, clamp_s, bf_s, q80_s, q8k_s, 0,       gpu);
+                    vis_linear_ex(vctx, &L->k, nm_s, k_buf + (size_t)m0 * kv_dim, mc, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
+                    vis_linear_ex(vctx, &L->v, nm_s, v_buf + (size_t)m0 * kv_dim, mc, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
                 }
             } else {
-                vis_linear(&L->q, norm, q_buf, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+                vis_linear(vctx, &L->q, norm, q_buf, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
                 int reuse_k = vis_same_in_clamp(&L->q, &L->k);
-                vis_linear_ex(&L->k, norm, k_buf, n_pos, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
+                vis_linear_ex(vctx, &L->k, norm, k_buf, n_pos, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_k, gpu);
                 int reuse_v = vis_same_in_clamp(&L->k, &L->v);
-                vis_linear_ex(&L->v, norm, v_buf, n_pos, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
+                vis_linear_ex(vctx, &L->v, norm, v_buf, n_pos, kv_dim, H, clamp_s, bf_s, q80_s, q8k_s, reuse_v, gpu);
             }
 
             if (!kv_packed) {
                 // Per-head Q/K norms
-                if (L->q_norm_w) vis_norm_rows(q_buf, q_buf, n_pos * nh,  dh, L->q_norm_w, NULL, spec->norm_type, spec->eps);
-                if (L->k_norm_w) vis_norm_rows(k_buf, k_buf, n_pos * nkv, dh, L->k_norm_w, NULL, spec->norm_type, spec->eps);
+                if (L->q_norm_w) vis_norm_rows(vctx, q_buf, q_buf, n_pos * nh,  dh, L->q_norm_w, NULL, spec->norm_type, spec->eps);
+                if (L->k_norm_w) vis_norm_rows(vctx, k_buf, k_buf, n_pos * nkv, dh, L->k_norm_w, NULL, spec->norm_type, spec->eps);
 
                 if (is_rope_arch) {
                     /* Fused 2D RoPE + Gemma4V V-RMSNorm + direct head-major K/V pack (eliminates vis_kv_pack_task) */
                     VisRopeCtx rc = {
-                        NULL, q_buf, k_buf, v_buf, VSCRATCH.kh_all, VSCRATCH.vh_all,
-                        VSCRATCH.rope_ca, VSCRATCH.rope_sa, VSCRATCH.rope_cb, VSCRATCH.rope_sb,
+                        NULL, q_buf, k_buf, v_buf, vsc->kh_all, vsc->vh_all,
+                        vsc->rope_ca, vsc->rope_sa, vsc->rope_cb, vsc->rope_sb,
                         n_pos, nh, nkv, dh, spec->arch,
                         (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) ? 1 : 0, spec->eps
                     };
-                    vis_parallel(vis_rope_kv_pack_task, &rc);
+                    vis_parallel(vctx, vis_rope_kv_pack_task, &rc);
                     kv_packed = 1;
                 }
             }
@@ -2971,52 +2857,52 @@ int tripi_vision_encode(
                 const int sf = (spec->sparse_factor > 0) ? spec->sparse_factor : 4;
                 use_sparse = (il != spec->n_layers - 1) && (((il + 1) % sf) != 0);
             }
-            VisAttnCtx ac = { q_buf, k_buf, v_buf, o_buf, VSCRATCH.kh_all, VSCRATCH.vh_all,
-                              VSCRATCH.scores_all, n_pos, nh, nkv, dh, H, kv_dim, q_blk, n_qblks, spec->kq_scale,
-                              use_sparse ? VSCRATCH.win_lo : NULL, use_sparse ? VSCRATCH.win_hi : NULL };
-            if (!kv_packed) vis_parallel(vis_kv_pack_task, &ac);
-            vis_parallel(vis_attn_task, &ac);
+            VisAttnCtx ac = { vctx, q_buf, k_buf, v_buf, o_buf, vsc->kh_all, vsc->vh_all,
+                              vsc->scores_all, n_pos, nh, nkv, dh, H, kv_dim, q_blk, n_qblks, spec->kq_scale,
+                              use_sparse ? vsc->win_lo : NULL, use_sparse ? vsc->win_hi : NULL };
+            if (!kv_packed) vis_parallel(vctx, vis_kv_pack_task, &ac);
+            vis_parallel(vctx, vis_attn_task, &ac);
 
             // Attention output projection + optional post-norm + parallel NEON residual
-            vis_linear(&L->o, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &L->o, o_buf, buf_a, n_pos, H, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
             if (L->attn_post_norm_w) {
-                vis_norm_rows(buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
+                vis_norm_rows(vctx, buf_a, buf_a, n_pos, H, L->attn_post_norm_w, NULL, spec->norm_type, spec->eps);
             }
-            vis_add_inplace(hid, buf_a, tot_h);
+            vis_add_inplace(vctx, hid, buf_a, tot_h);
         }
 
         // LN2 / RMSNorm2 + FFN (reuse packed BF16 input between gate and up when clamp matches!)
-        vis_norm_rows(hid, norm, n_pos, H, L->ln2_w, L->ln2_b, spec->norm_type, spec->eps);
+        vis_norm_rows(vctx, hid, norm, n_pos, H, L->ln2_w, L->ln2_b, spec->norm_type, spec->eps);
         if (L->ff_gate.w) {
-            if (gpu != NULL && n_pos > gpu->max_tokens && L->ff_gate.gpu_n_slice > 0) {
+            if (gpu != NULL && !vis_gpu_is_faulted_ptr(gpu) && n_pos > gpu->max_tokens && L->ff_gate.gpu_n_slice > 0) {
                 const int step = gpu->max_tokens;
                 const int reuse_up = vis_same_in_clamp(&L->ff_gate, &L->ff_up);
                 for (int m0 = 0; m0 < n_pos; m0 += step) {
                     int mc = (n_pos - m0 < step) ? (n_pos - m0) : step;
                     const float *nm_s = norm + (size_t)m0 * H;
-                    vis_linear_ex(&L->ff_gate, nm_s, buf_a + (size_t)m0 * FF, mc, FF, H, clamp_s, bf_s, q80_s, q8k_s, 0,        gpu);
-                    vis_linear_ex(&L->ff_up,   nm_s, buf_b + (size_t)m0 * FF, mc, FF, H, clamp_s, bf_s, q80_s, q8k_s, reuse_up, gpu);
+                    vis_linear_ex(vctx, &L->ff_gate, nm_s, buf_a + (size_t)m0 * FF, mc, FF, H, clamp_s, bf_s, q80_s, q8k_s, 0,        gpu);
+                    vis_linear_ex(vctx, &L->ff_up,   nm_s, buf_b + (size_t)m0 * FF, mc, FF, H, clamp_s, bf_s, q80_s, q8k_s, reuse_up, gpu);
                 }
             } else {
-                vis_linear(&L->ff_gate, norm, buf_a, n_pos, FF, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+                vis_linear(vctx, &L->ff_gate, norm, buf_a, n_pos, FF, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
                 int reuse_up = vis_same_in_clamp(&L->ff_gate, &L->ff_up);
-                vis_linear_ex(&L->ff_up, norm, buf_b, n_pos, FF, H, clamp_s, bf_s, q80_s, q8k_s, reuse_up, gpu);
+                vis_linear_ex(vctx, &L->ff_up, norm, buf_b, n_pos, FF, H, clamp_s, bf_s, q80_s, q8k_s, reuse_up, gpu);
             }
-            vis_apply_act_parallel(buf_a, buf_b, (size_t)n_pos * FF, spec->ffn_act, 1);
+            vis_apply_act_parallel(vctx, buf_a, buf_b, (size_t)n_pos * FF, spec->ffn_act, 1);
         } else {
-            vis_linear(&L->ff_up, norm, buf_a, n_pos, FF, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            vis_apply_act_parallel(buf_a, NULL, (size_t)n_pos * FF, spec->ffn_act, 0);
+            vis_linear(vctx, &L->ff_up, norm, buf_a, n_pos, FF, H, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(vctx, buf_a, NULL, (size_t)n_pos * FF, spec->ffn_act, 0);
         }
-        vis_linear(&L->ff_down, buf_a, o_buf, n_pos, H, FF, clamp_s, bf_s, q80_s, q8k_s, gpu);
+        vis_linear(vctx, &L->ff_down, buf_a, o_buf, n_pos, H, FF, clamp_s, bf_s, q80_s, q8k_s, gpu);
         if (L->ffn_post_norm_w) {
-            vis_norm_rows(o_buf, o_buf, n_pos, H, L->ffn_post_norm_w, NULL, spec->norm_type, spec->eps);
+            vis_norm_rows(vctx, o_buf, o_buf, n_pos, H, L->ffn_post_norm_w, NULL, spec->norm_type, spec->eps);
         }
-        vis_add_inplace(hid, o_buf, tot_h);
+        vis_add_inplace(vctx, hid, o_buf, tot_h);
     }
 
     // 5. Post-ViT norm + Spatial Pooling / Merger + Multimodal Projector
     if (spec->post_ln_w) {
-        vis_norm_rows(hid, hid, n_pos, H, spec->post_ln_w, spec->post_ln_b, spec->norm_type, spec->eps);
+        vis_norm_rows(vctx, hid, hid, n_pos, H, spec->post_ln_w, spec->post_ln_b, spec->norm_type, spec->eps);
     }
 
     if (spec->arch == TRIPI_VIS_ARCH_GEMMA4V) {
@@ -3042,18 +2928,18 @@ int tripi_vision_encode(
             }
         }
         // Parameter-free RMSNorm + mm.input_projection
-        vis_norm_rows(buf_a, buf_b, n_out, H, NULL, NULL, 1, spec->eps);
-        vis_linear(&spec->mm0, buf_b, out_embeds, n_out, spec->proj_dim, H, clamp_s, bf_s, q80_s, q8k_s, NULL);
+        vis_norm_rows(vctx, buf_a, buf_b, n_out, H, NULL, NULL, 1, spec->eps);
+        vis_linear(vctx, &spec->mm0, buf_b, out_embeds, n_out, spec->proj_dim, H, clamp_s, bf_s, q80_s, q8k_s, NULL);
     } else if (spec->arch == TRIPI_VIS_ARCH_QWEN3VL) {
         // Patches are ALREADY in spatial-merge order -> reshape [n_out, nm*nm*H] directly!
         const int merged_dim = nm * nm * H;
         const int mid_dim = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
         if (spec->mm2.w) {
-            vis_linear(&spec->mm0, hid, buf_a, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            vis_apply_act_parallel(buf_a, NULL, (size_t)n_out * mid_dim, 0, 0);
-            vis_linear(&spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, hid, buf_a, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(vctx, buf_a, NULL, (size_t)n_out * mid_dim, 0, 0);
+            vis_linear(vctx, &spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         } else {
-            vis_linear(&spec->mm0, hid, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, hid, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         }
     } else if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
         // Single-pass inv_perm + channel-outer pixel-shuffle: out[c*(nm*nm) + s] = hid[inv_perm[orig], c]
@@ -3067,7 +2953,7 @@ int tripi_vision_encode(
                 for (int dy = 0; dy < nm; dy++) {
                     for (int dx = 0; dx < nm; dx++) {
                         int orig = (oy * nm + dy) * nx + (ox * nm + dx);
-                        srcs[s++] = hid + (size_t)VSCRATCH.inv_perm[orig] * H;
+                        srcs[s++] = hid + (size_t)vsc->inv_perm[orig] * H;
                     }
                 }
                 if (n2 == 4) {
@@ -3086,22 +2972,22 @@ int tripi_vision_encode(
         const int mid0 = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
         const int mid1 = spec->mm1_out_dim > 0 ? spec->mm1_out_dim : mid0;
         if (spec->mm1.w && spec->mm2.w) {
-            vis_linear(&spec->mm0, buf_a, buf_b,      n_out, mid0,           merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            vis_apply_act_parallel(buf_b, NULL, (size_t)n_out * mid0, 1, 0);
-            vis_linear(&spec->mm1, buf_b, buf_a,      n_out, mid1,           mid0,       clamp_s, bf_s, q80_s, q8k_s, gpu);
-            vis_apply_act_parallel(buf_a, NULL, (size_t)n_out * mid1, 1, 0);
-            vis_linear(&spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid1,       clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, buf_a, buf_b,      n_out, mid0,           merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(vctx, buf_b, NULL, (size_t)n_out * mid0, 1, 0);
+            vis_linear(vctx, &spec->mm1, buf_b, buf_a,      n_out, mid1,           mid0,       clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(vctx, buf_a, NULL, (size_t)n_out * mid1, 1, 0);
+            vis_linear(vctx, &spec->mm2, buf_a, out_embeds, n_out, spec->proj_dim, mid1,       clamp_s, bf_s, q80_s, q8k_s, gpu);
         } else if (spec->mm2.w) {
-            vis_linear(&spec->mm0, buf_a, buf_b,      n_out, mid0,           merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            vis_apply_act_parallel(buf_b, NULL, (size_t)n_out * mid0, 1, 0);
-            vis_linear(&spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid0,       clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, buf_a, buf_b,      n_out, mid0,           merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(vctx, buf_b, NULL, (size_t)n_out * mid0, 1, 0);
+            vis_linear(vctx, &spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid0,       clamp_s, bf_s, q80_s, q8k_s, gpu);
         } else {
-            vis_linear(&spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         }
     } else if (spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
         // LFM3-VL: Per-patch LayerNorm(eps=1e-6) BEFORE 2x2 spatial merge -> mm0 -> GELU_ERF -> mm2
         if (spec->mm_in_norm_w) {
-            vis_norm_rows(hid, hid, n_pos, H, spec->mm_in_norm_w, spec->mm_in_norm_b, 0, 1e-6f);
+            vis_norm_rows(vctx, hid, hid, n_pos, H, spec->mm_in_norm_w, spec->mm_in_norm_b, 0, 1e-6f);
         }
         const int merged_dim = nm * nm * H;
         for (int oy = 0; oy < out_y; oy++) {
@@ -3119,11 +3005,11 @@ int tripi_vision_encode(
         }
         if (spec->mm2.w) {
             const int mid_dim = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
-            vis_linear(&spec->mm0, buf_a, buf_b, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
-            vis_apply_act_parallel(buf_b, NULL, (size_t)n_out * mid_dim, 1, 0); // GELU_ERF
-            vis_linear(&spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, buf_a, buf_b, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_apply_act_parallel(vctx, buf_b, NULL, (size_t)n_out * mid_dim, 1, 0); // GELU_ERF
+            vis_linear(vctx, &spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         } else {
-            vis_linear(&spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
+            vis_linear(vctx, &spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, gpu);
         }
     } else {
         // Generic SigLIP / LFM2 pixel-unshuffle + optional norm + 2-layer MLP
@@ -3142,18 +3028,31 @@ int tripi_vision_encode(
             }
         }
         if (spec->mm_in_norm_w) {
-            vis_norm_rows(buf_a, buf_a, n_out, merged_dim, spec->mm_in_norm_w, spec->mm_in_norm_b, 0, 1e-5f);
+            vis_norm_rows(vctx, buf_a, buf_a, n_out, merged_dim, spec->mm_in_norm_w, spec->mm_in_norm_b, 0, 1e-5f);
         }
         if (spec->mm2.w) {
             const int mid_dim = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : merged_dim;
-            vis_linear(&spec->mm0, buf_a, buf_b, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
-            vis_apply_act_parallel(buf_b, NULL, (size_t)n_out * mid_dim, spec->ffn_act, 0);
-            vis_linear(&spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
+            vis_linear(vctx, &spec->mm0, buf_a, buf_b, n_out, mid_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
+            vis_apply_act_parallel(vctx, buf_b, NULL, (size_t)n_out * mid_dim, spec->ffn_act, 0);
+            vis_linear(vctx, &spec->mm2, buf_b, out_embeds, n_out, spec->proj_dim, mid_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
         } else {
-            vis_linear(&spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
+            vis_linear(vctx, &spec->mm0, buf_a, out_embeds, n_out, spec->proj_dim, merged_dim, clamp_s, bf_s, q80_s, q8k_s, NULL);
         }
     }
 
-    if (locked_default_scratch) pthread_mutex_unlock(&g_vscratch_default_mu);
+    pthread_mutex_unlock(&vctx->mu);
     return n_out;
+}
+
+int tripi_vision_encode(
+    const TriPiVisSpec *spec,
+    const float *img_chw,
+    int img_w,
+    int img_h,
+    float *out_embeds,
+    int max_out_tokens
+) {
+    TriPiVisionCtx *vctx = g_tls_vis_ctx ? g_tls_vis_ctx : vis_get_default_ctx();
+    if (!vctx) return -ENOMEM;
+    return tripi_vision_encode_ctx(vctx, spec, img_chw, img_w, img_h, out_embeds, max_out_tokens);
 }

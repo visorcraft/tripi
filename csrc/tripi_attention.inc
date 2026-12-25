@@ -3,6 +3,7 @@
 #define TRIPI_ATTENTION_INC
 
 #include "tripi_v4_internal.h"
+#include "tripi_math_neon.h"
 #include "tripi_kv.inc"
 
 #include <arm_neon.h>
@@ -12,23 +13,7 @@
 #define V4_ATTN_TILE 256
 
 static inline float32x4_t v4_fast_exp_f32x4(float32x4_t x) {
-    x = vmaxq_f32(x, vdupq_n_f32(-87.3365f));
-    x = vminq_f32(x, vdupq_n_f32(88.7228f));
-    const float32x4_t ln2_inv = vdupq_n_f32(1.4426950408889634f);
-    const float32x4_t ln2_hi  = vdupq_n_f32(0.693359375f);
-    const float32x4_t ln2_lo  = vdupq_n_f32(-2.12194440e-4f);
-    float32x4_t n = vrndnq_f32(vmulq_f32(x, ln2_inv));
-    float32x4_t r = vfmsq_f32(vfmsq_f32(x, n, ln2_hi), n, ln2_lo);
-    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
-    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
-    int32x4_t pow2n = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
-    return vmulq_f32(p, vreinterpretq_f32_s32(pow2n));
+    return tripi_fast_exp_f32x4(x);
 }
 
 static inline void v4_scale_vec_f32(float *dst, float s, uint32_t n) {

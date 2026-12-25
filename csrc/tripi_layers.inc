@@ -1,6 +1,7 @@
 // TriPi v4 Composable Layer-Block Engine: Model Lifecycle, Continuous Batching, Logits & Tree Verify.
 #define _GNU_SOURCE
 #include "tripi_v4_internal.h"
+#include "tripi_math_neon.h"
 #include "tripi_attention.inc"
 #include "tripi_moe.inc"
 #include "tripi_mla.inc"
@@ -12,37 +13,11 @@
 #include <string.h>
 
 static void v4_build_rope_table(uint32_t tmax, uint32_t rot_dim, float theta, float *cos_t, float *sin_t) {
-    const uint32_t half = rot_dim / 2u;
-    for (uint32_t pos = 0; pos < tmax; pos++) {
-        for (uint32_t i = 0; i < half; i++) {
-            double freq = 1.0 / pow((double)theta, (double)(2u * i) / (double)rot_dim);
-            double ang = (double)pos * freq;
-            cos_t[(size_t)pos * half + i] = (float)cos(ang);
-            sin_t[(size_t)pos * half + i] = (float)sin(ang);
-        }
-    }
+    tripi_rope_precompute_f32(cos_t, sin_t, (size_t)tmax, (size_t)rot_dim, (double)theta);
 }
 
 static inline void v4_rmsnorm(const float *x, const float *w, uint32_t n, float eps, float *y) {
-    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
-    uint32_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        float32x4_t a = vld1q_f32(x + i), b = vld1q_f32(x + i + 4);
-        s0 = vfmaq_f32(s0, a, a);
-        s1 = vfmaq_f32(s1, b, b);
-    }
-    float ss = vaddvq_f32(vaddq_f32(s0, s1));
-    for (; i < n; i++) ss += x[i] * x[i];
-    float inv = 1.0f / sqrtf(ss / (float)n + eps);
-    float32x4_t vinv = vdupq_n_f32(inv);
-    i = 0;
-    if (w) {
-        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i)));
-        for (; i < n; i++) y[i] = x[i] * inv * w[i];
-    } else {
-        for (; i + 4 <= n; i += 4) vst1q_f32(y + i, vmulq_f32(vld1q_f32(x + i), vinv));
-        for (; i < n; i++) y[i] = x[i] * inv;
-    }
+    tripi_rmsnorm_f32(y, x, w, (size_t)n, eps);
 }
 
 static inline void v4_rope_apply(
@@ -52,22 +27,8 @@ static inline void v4_rope_apply(
     const uint32_t half = rot_dim / 2u;
     const float *c = rope_cos + (size_t)pos * half;
     const float *s = rope_sin + (size_t)pos * half;
-    for (uint32_t h = 0; h < n_heads; h++) {
-        float *vh = vec + (size_t)h * hd;
-        if (rope_type == 0) {
-            for (uint32_t i = 0; i < half; i++) {
-                float x0 = vh[2u * i], x1 = vh[2u * i + 1u];
-                vh[2u * i]      = x0 * c[i] - x1 * s[i];
-                vh[2u * i + 1u] = x0 * s[i] + x1 * c[i];
-            }
-        } else {
-            for (uint32_t i = 0; i < half; i++) {
-                float x0 = vh[i], x1 = vh[i + half];
-                vh[i]        = x0 * c[i] - x1 * s[i];
-                vh[i + half] = x0 * s[i] + x1 * c[i];
-            }
-        }
-    }
+    tripi_rope_f32(vec, (size_t)n_heads, (size_t)hd, (size_t)rot_dim, c, s,
+                   rope_type == 0u ? TRIPI_ROPE_INTERLEAVED : TRIPI_ROPE_NEOX);
 }
 
 int tripi_model_create(TriPiRuntime *rt, const TriPiModelSpec *spec, TriPiModel **out) {

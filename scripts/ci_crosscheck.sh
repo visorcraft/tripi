@@ -373,6 +373,36 @@ def eval_make_expr(expr, vars_map, root_dir, depth=0):
                 else:
                     val = eval_make_expr(args[2], vars_map, root_dir, depth + 1) if len(args) > 2 else ""
                 out.append(val)
+            elif inner.startswith("filter-out "):
+                args = split_make_args(inner[11:])
+                if len(args) == 2:
+                    pats = eval_make_expr(args[0], vars_map, root_dir, depth + 1).split()
+                    text = eval_make_expr(args[1], vars_map, root_dir, depth + 1).split()
+
+                    def _mk_pat_match(tok, pat):
+                        if "%" in pat:
+                            pre, suf = pat.split("%", 1)
+                            return tok.startswith(pre) and tok.endswith(suf) and len(tok) >= len(pre) + len(suf)
+                        return tok == pat
+
+                    out.append(" ".join(t for t in text if not any(_mk_pat_match(t, p) for p in pats)))
+                else:
+                    out.append("")
+            elif inner.startswith("filter "):
+                args = split_make_args(inner[7:])
+                if len(args) == 2:
+                    pats = eval_make_expr(args[0], vars_map, root_dir, depth + 1).split()
+                    text = eval_make_expr(args[1], vars_map, root_dir, depth + 1).split()
+
+                    def _mk_pat_match(tok, pat):
+                        if "%" in pat:
+                            pre, suf = pat.split("%", 1)
+                            return tok.startswith(pre) and tok.endswith(suf) and len(tok) >= len(pre) + len(suf)
+                        return tok == pat
+
+                    out.append(" ".join(t for t in text if any(_mk_pat_match(t, p) for p in pats)))
+                else:
+                    out.append("")
             elif inner.startswith("patsubst "):
                 args = split_make_args(inner[9:])
                 if len(args) == 3:
@@ -526,10 +556,11 @@ def parse_makefile_model(makefile_path, has_uring):
 
     # Detect OBJ_ENG TUs (compiled with -fPIC, default visibility)
     eng_tus = set()
-    if "PUREC_SRCS" in vars_map:
-        for tok in eval_make_expr(vars_map["PUREC_SRCS"], vars_map, ROOT).split():
-            if tok.endswith(".c") and os.path.isfile(os.path.join(ROOT, tok)):
-                eng_tus.add(tok)
+    for vname in ("PUREC_SRCS", "RUNTIME_INT_SRCS"):
+        if vname in vars_map:
+            for tok in eval_make_expr(vars_map[vname], vars_map, ROOT).split():
+                if tok.endswith(".c") and os.path.isfile(os.path.join(ROOT, tok)):
+                    eng_tus.add(tok)
 
     def parse_obj_ref(tok):
         m = re.match(r"^build/(obj|obj_pic|obj_eng|obj_tests)/([A-Za-z0-9_.-]+)\.o$", tok)
@@ -750,6 +781,8 @@ def _read_elf64_syms_python(path, dynamic=False):
             bind = st_info >> 4
             if st_shndx == 0:  # SHN_UNDEF
                 undefs.add(sym)
+            elif st_shndx == 0xFFF1:  # SHN_ABS (ELF version-node pseudo-symbols)
+                continue
             elif bind in (1, 2):  # STB_GLOBAL=1, STB_WEAK=2
                 defs.add(sym)
     return defs, undefs
@@ -776,6 +809,8 @@ def read_elf_syms(path, dynamic=False):
             continue
         if ndx == "UND":
             undefs.add(sym)
+        elif ndx == "ABS":
+            continue
         elif bind in ("GLOBAL", "WEAK"):
             defs.add(sym)
     return defs, undefs
@@ -952,9 +987,42 @@ def run_cross_link_gate(model, obj_paths, has_vulkan, has_uring, tmpdir):
             if sym.startswith("tripi_eng_") or sym.startswith("tripi_server_") or sym.startswith("tripi_sched_"):
                 audit_errs.append(f"forbidden internal symbol exported in DSO: {sym}")
         if name == "engine":
-            for req_sym in ("tripi_engine_abi_version", "tripi_abi_engine_create", "tripi_abi_engine_generate_ids_ex", "tripi_abi_engine_encode"):
-                if req_sym not in defs:
-                    audit_errs.append(f"required public ABI symbol missing from libtripi_engine: {req_sym}")
+            expected_engine_abi_syms = {
+                "tripi_engine_abi_version",
+                "tripi_engine_check_abi",
+                "tripi_engine_version_string",
+                "tripi_abi_config_default",
+                "tripi_abi_gen_params_default",
+                "tripi_abi_engine_create",
+                "tripi_abi_engine_destroy",
+                "tripi_abi_engine_reset",
+                "tripi_abi_engine_last_error",
+                "tripi_abi_engine_info",
+                "tripi_abi_engine_resolved_config_json",
+                "tripi_abi_registry_count",
+                "tripi_abi_registry_name",
+                "tripi_abi_engine_prefill",
+                "tripi_abi_engine_step",
+                "tripi_abi_engine_generate_ids",
+                "tripi_abi_free",
+                "tripi_abi_config_default_sized",
+                "tripi_abi_gen_params_default_sized",
+                "tripi_abi_gen_options_default_sized",
+                "tripi_abi_engine_generate_ids_ex",
+                "tripi_abi_engine_vocab_size",
+                "tripi_abi_engine_encode",
+                "tripi_abi_engine_decode",
+                "tripi_abi_engine_decode_piece",
+            }
+            got_pub = set(public_defs)
+            missing_pub = sorted(expected_engine_abi_syms - got_pub)
+            extra_pub = sorted(got_pub - expected_engine_abi_syms)
+            if missing_pub:
+                audit_errs.append(f"required public ABI symbol(s) missing from libtripi_engine: {missing_pub}")
+            if extra_pub:
+                audit_errs.append(
+                    f"non-public symbol(s) leaked into libtripi_engine (expected strictly 25 public ABI symbols): {extra_pub}"
+                )
 
         if audit_errs:
             dso_failed.append({"target": spec["soname"], "stderr": "; ".join(audit_errs)})

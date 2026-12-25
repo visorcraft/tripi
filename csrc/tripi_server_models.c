@@ -28,15 +28,12 @@
  * Internal Constants & Helpers (Zero abort()/exit())
  * ============================================================================ */
 
-#define SM_DEV_DOMAIN_CPU   (1u << 0)
-#define SM_DEV_DOMAIN_NPU   (1u << 1)
-#define SM_DEV_DOMAIN_GPU   (1u << 2)
-#define SM_DEV_DOMAIN_ACCEL (SM_DEV_DOMAIN_NPU | SM_DEV_DOMAIN_GPU)
-
 typedef struct {
-    uint64_t id;
-    uint32_t domains;
-    size_t   entry_index;
+    TriPiDeviceLease lease;
+    uint64_t         fallback_id;
+    uint32_t         domains;
+    size_t           entry_index;
+    bool             uses_real_lease;
 } SMDeviceHandle;
 
 /* Value-only per-slot metadata snapshot (ZERO borrowed pointers into TriPiModelRuntime!). */
@@ -110,14 +107,22 @@ struct TriPiServerModels {
     size_t                    n_models;
     int64_t                   created_epoch;
 
-    /* Built-in S2-aligned server accelerator reservation tracker (leaf mutex) */
+    /* Per-domain TriPiDeviceLeaseRegistry + per-slot live TriPiDeviceLease tracking.
+     * Uses real tripi_dev_lease_* APIs whenever tripi_device_lease.c is linked, with an
+     * identical 4-class per-domain fallback for partial-linkage host unit tests. */
     pthread_mutex_t           dev_mu;
-    uint64_t                  next_dev_id;
-    uint32_t                  cpu_owners;
-    uint64_t                  accel_owner_id;
-    size_t                    accel_owner_idx;
-    uint32_t                  accel_domains;
-    uint32_t                  quarantined_mask;
+    TriPiDeviceLeaseRegistry  dev_reg_owned;
+    TriPiDeviceLeaseRegistry *dev_reg;
+    bool                      owns_dev_reg;
+    bool                      use_real_dev_lease;
+    TriPiDeviceLease          slot_leases[TRIPI_CATALOG_MAX_MODELS];
+    uint64_t                  fb_next_id;
+    uint32_t                  fb_cpu_owners;
+    uint64_t                  fb_npu_owner_id;
+    uint64_t                  fb_gpu_owner_id;
+    uint64_t                  fb_gpu_shared_owner_id;
+    uint64_t                  fb_vpu_owner_id;
+    uint32_t                  fb_quarantined_mask;
 
     /* Value-only per-slot metadata cache + shutdown telemetry (leaf mutex) */
     pthread_mutex_t           meta_mu;
@@ -302,53 +307,87 @@ static void sm_build_namespaced_ckpt_dir(const TriPiServerModels *sm,
 }
 
 /* ============================================================================
- * Built-In S2-Aligned Device Reservation Tracker
+ * Per-Domain TriPiDeviceLease Reservation & Release (Phase 3A-3)
  * ============================================================================ */
 
-static uint32_t sm_domains_for_spec(const TriPiCatalogModelSpec *spec) {
-    if (!spec) return SM_DEV_DOMAIN_CPU;
-    if (spec->role == TRIPI_MODEL_ROLE_EMBED_STATIC) return SM_DEV_DOMAIN_CPU;
-    switch (spec->device_policy) {
-        case TRIPI_DEV_POLICY_CPU:
-            return SM_DEV_DOMAIN_CPU;
-        case TRIPI_DEV_POLICY_NPU:
-            return SM_DEV_DOMAIN_CPU | SM_DEV_DOMAIN_NPU;
-        case TRIPI_DEV_POLICY_GPU:
-            return SM_DEV_DOMAIN_CPU | SM_DEV_DOMAIN_GPU;
-        case TRIPI_DEV_POLICY_ACCEL:
-            return SM_DEV_DOMAIN_CPU | SM_DEV_DOMAIN_NPU | SM_DEV_DOMAIN_GPU;
-        case TRIPI_DEV_POLICY_AUTO:
-        default: {
-            uint32_t d = SM_DEV_DOMAIN_CPU;
-            if (spec->npu_policy == TRIPI_POLICY_ON) d |= SM_DEV_DOMAIN_NPU;
-            if (spec->gpu_head_policy == TRIPI_POLICY_ON || spec->gpu_head_frac > 0.0f) {
-                d |= SM_DEV_DOMAIN_GPU;
-            }
-            return d;
-        }
-    }
-}
-
-static int sm_builtin_device_reserve(TriPiServerModels *sm,
-                                     const TriPiCatalogModelSpec *spec,
-                                     size_t entry_index,
-                                     void **out_dev_handle,
-                                     char *err_buf, size_t err_cap) {
+static int sm_builtin_device_reserve_domains(TriPiServerModels *sm,
+                                             const TriPiCatalogModelSpec *spec,
+                                             uint32_t domains,
+                                             size_t entry_index,
+                                             void **out_dev_handle,
+                                             uint32_t *out_granted_domains,
+                                             char *err_buf, size_t err_cap) {
     if (!sm || !spec || !out_dev_handle) return TRIPI_MM_ERR_INVAL;
     *out_dev_handle = NULL;
 
-    uint32_t req_domains = sm_domains_for_spec(spec);
-    uint32_t accel = req_domains & SM_DEV_DOMAIN_ACCEL;
+    uint32_t req_domains = (domains & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
+    uint32_t accel       = req_domains & TRIPI_LEASE_DEV_ACCEL_MASK;
+    if (out_granted_domains) *out_granted_domains = req_domains;
 
+    if (sm->use_real_dev_lease && sm->dev_reg) {
+        /* Fail closed if the process-wide hardware quarantine latched any requested domain */
+        if (accel != 0u && tripi_dev_lease_quarantined_mask) {
+            uint32_t gq = tripi_dev_lease_quarantined_mask() & accel;
+            if (gq != 0u) {
+                char dbuf[128] = {0};
+                sm_set_err(err_buf, err_cap,
+                           "accelerator domain(s) [%s] quarantined for model '%s'",
+                           tripi_dev_lease_domains_str
+                               ? tripi_dev_lease_domains_str(gq, dbuf, sizeof(dbuf))
+                               : "accel",
+                           spec->id);
+                return TRIPI_MM_ERR_LOAD_FAILED;
+            }
+        }
+
+        TriPiDeviceLease lease;
+        memset(&lease, 0, sizeof(lease));
+        TriPiDevLeaseStatus lst = tripi_dev_lease_acquire_in(
+            sm->dev_reg, req_domains, spec->id, &lease, err_buf, err_cap);
+        if (lst != TRIPI_DEV_LEASE_OK) {
+            if (lst == TRIPI_DEV_LEASE_ERR_BUSY) {
+                return TRIPI_MM_ERR_DEVICE_BUSY;
+            }
+            return TRIPI_MM_ERR_LOAD_FAILED;
+        }
+
+        SMDeviceHandle *h = (SMDeviceHandle *)calloc(1u, sizeof(SMDeviceHandle));
+        if (!h) {
+            (void)tripi_dev_lease_release_in(&lease);
+            sm_set_err(err_buf, err_cap, "OOM allocating device reservation handle");
+            return TRIPI_MM_ERR_OOM;
+        }
+        h->lease           = lease;
+        h->domains         = lease.domains;
+        h->entry_index     = entry_index;
+        h->uses_real_lease = true;
+
+        if (entry_index < TRIPI_CATALOG_MAX_MODELS) {
+            pthread_mutex_lock(&sm->dev_mu);
+            sm->slot_leases[entry_index] = lease;
+            pthread_mutex_unlock(&sm->dev_mu);
+        }
+
+        if (out_granted_domains) *out_granted_domains = lease.domains;
+        *out_dev_handle = h;
+        return TRIPI_MM_OK;
+    }
+
+    /* Partial-linkage fallback: identical 4-class per-domain ownership */
     pthread_mutex_lock(&sm->dev_mu);
-    if (accel != 0u && (sm->quarantined_mask & accel) != 0u) {
+    if (accel != 0u && (sm->fb_quarantined_mask & accel) != 0u) {
         pthread_mutex_unlock(&sm->dev_mu);
         sm_set_err(err_buf, err_cap, "accelerator domain for model '%s' is quarantined", spec->id);
         return TRIPI_MM_ERR_LOAD_FAILED;
     }
-    if (accel != 0u && sm->accel_owner_id != 0u) {
+    bool conflict = false;
+    if ((accel & TRIPI_LEASE_DEV_CLASS_NPU_MASK) != 0u && sm->fb_npu_owner_id != 0ULL) conflict = true;
+    if ((accel & TRIPI_LEASE_DEV_CLASS_GPU_MASK) != 0u && sm->fb_gpu_owner_id != 0ULL) conflict = true;
+    if ((accel & TRIPI_LEASE_DEV_CLASS_SHARED_BANK_MASK) != 0u && sm->fb_gpu_shared_owner_id != 0ULL) conflict = true;
+    if ((accel & TRIPI_LEASE_DEV_CLASS_VPU_MASK) != 0u && sm->fb_vpu_owner_id != 0ULL) conflict = true;
+    if (conflict) {
         pthread_mutex_unlock(&sm->dev_mu);
-        sm_set_err(err_buf, err_cap, "accelerator busy (owned by another resident model) for '%s'", spec->id);
+        sm_set_err(err_buf, err_cap, "accelerator domain busy (owned by another resident model) for '%s'", spec->id);
         return TRIPI_MM_ERR_DEVICE_BUSY;
     }
 
@@ -358,18 +397,24 @@ static int sm_builtin_device_reserve(TriPiServerModels *sm,
         sm_set_err(err_buf, err_cap, "OOM allocating device reservation handle");
         return TRIPI_MM_ERR_OOM;
     }
-    h->id          = ++sm->next_dev_id;
-    h->domains     = req_domains;
-    h->entry_index = entry_index;
+    uint64_t fid = ++sm->fb_next_id;
+    if (fid == 0ULL) fid = ++sm->fb_next_id;
+    h->fallback_id     = fid;
+    h->domains         = req_domains;
+    h->entry_index     = entry_index;
+    h->uses_real_lease = false;
 
-    sm->cpu_owners++;
     if (accel != 0u) {
-        sm->accel_owner_id  = h->id;
-        sm->accel_owner_idx = entry_index;
-        sm->accel_domains   = accel;
+        if ((accel & TRIPI_LEASE_DEV_CLASS_NPU_MASK) != 0u)         sm->fb_npu_owner_id        = fid;
+        if ((accel & TRIPI_LEASE_DEV_CLASS_GPU_MASK) != 0u)         sm->fb_gpu_owner_id        = fid;
+        if ((accel & TRIPI_LEASE_DEV_CLASS_SHARED_BANK_MASK) != 0u) sm->fb_gpu_shared_owner_id = fid;
+        if ((accel & TRIPI_LEASE_DEV_CLASS_VPU_MASK) != 0u)         sm->fb_vpu_owner_id        = fid;
+    } else {
+        sm->fb_cpu_owners++;
     }
     pthread_mutex_unlock(&sm->dev_mu);
 
+    if (out_granted_domains) *out_granted_domains = req_domains;
     *out_dev_handle = h;
     return TRIPI_MM_OK;
 }
@@ -377,11 +422,31 @@ static int sm_builtin_device_reserve(TriPiServerModels *sm,
 static void sm_builtin_device_release(TriPiServerModels *sm, void *dev_handle) {
     if (!sm || !dev_handle) return;
     SMDeviceHandle *h = (SMDeviceHandle *)dev_handle;
+    if (h->uses_real_lease) {
+        uint64_t lid = h->lease.id;
+        if (tripi_dev_lease_release_in) {
+            (void)tripi_dev_lease_release_in(&h->lease);
+        }
+        if (h->entry_index < TRIPI_CATALOG_MAX_MODELS) {
+            pthread_mutex_lock(&sm->dev_mu);
+            if (sm->slot_leases[h->entry_index].id == lid) {
+                memset(&sm->slot_leases[h->entry_index], 0, sizeof(TriPiDeviceLease));
+            }
+            pthread_mutex_unlock(&sm->dev_mu);
+        }
+        free(h);
+        return;
+    }
+
     pthread_mutex_lock(&sm->dev_mu);
-    if (sm->cpu_owners > 0u) sm->cpu_owners--;
-    if (sm->accel_owner_id == h->id) {
-        sm->accel_owner_id = 0u;
-        sm->accel_domains  = 0u;
+    uint32_t accel = h->domains & TRIPI_LEASE_DEV_ACCEL_MASK;
+    if (accel != 0u) {
+        if (sm->fb_npu_owner_id        == h->fallback_id) sm->fb_npu_owner_id        = 0ULL;
+        if (sm->fb_gpu_owner_id        == h->fallback_id) sm->fb_gpu_owner_id        = 0ULL;
+        if (sm->fb_gpu_shared_owner_id == h->fallback_id) sm->fb_gpu_shared_owner_id = 0ULL;
+        if (sm->fb_vpu_owner_id        == h->fallback_id) sm->fb_vpu_owner_id        = 0ULL;
+    } else if (sm->fb_cpu_owners > 0u) {
+        sm->fb_cpu_owners--;
     }
     pthread_mutex_unlock(&sm->dev_mu);
     free(h);
@@ -400,6 +465,16 @@ static size_t sm_find_spec_index(const TriPiServerModels *sm, const TriPiCatalog
     return SIZE_MAX;
 }
 
+static uint32_t sm_mm_resolve_domains(const TriPiCatalogModelSpec *spec, void *user) {
+    TriPiServerModels *sm = (TriPiServerModels *)user;
+    if (!spec) return TRIPI_LEASE_DEV_CPU;
+    if (sm && sm->factory.resolve_domains) {
+        uint32_t d = sm->factory.resolve_domains(spec, sm->factory.user);
+        return (d & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
+    }
+    return tripi_model_spec_default_domains(spec);
+}
+
 static int sm_mm_probe_ram(const TriPiCatalogModelSpec *spec, void *user,
                            TriPiModelMemEstimate *out_est, char *err_buf, size_t err_cap) {
     TriPiServerModels *sm = (TriPiServerModels *)user;
@@ -411,15 +486,25 @@ static int sm_mm_probe_ram(const TriPiCatalogModelSpec *spec, void *user,
     return 0;
 }
 
-static int sm_mm_device_reserve(const TriPiCatalogModelSpec *spec, void *user,
-                                void **out_dev_handle, char *err_buf, size_t err_cap) {
+static int sm_mm_device_reserve_domains(const TriPiCatalogModelSpec *spec,
+                                        uint32_t domains,
+                                        void *user,
+                                        void **out_dev_handle,
+                                        uint32_t *out_granted_domains,
+                                        char *err_buf, size_t err_cap) {
     TriPiServerModels *sm = (TriPiServerModels *)user;
     if (!sm || !spec || !out_dev_handle) return TRIPI_MM_ERR_INVAL;
     if (sm->factory.device_reserve) {
-        return sm->factory.device_reserve(spec, out_dev_handle, err_buf, err_cap, sm->factory.user);
+        int rc = sm->factory.device_reserve(spec, out_dev_handle, err_buf, err_cap, sm->factory.user);
+        if (rc == 0 && out_granted_domains) {
+            *out_granted_domains = (domains & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
+        }
+        return rc;
     }
     size_t idx = sm_find_spec_index(sm, spec);
-    return sm_builtin_device_reserve(sm, spec, idx, out_dev_handle, err_buf, err_cap);
+    return sm_builtin_device_reserve_domains(sm, spec, domains, idx,
+                                             out_dev_handle, out_granted_domains,
+                                             err_buf, err_cap);
 }
 
 static void sm_mm_device_release(const TriPiCatalogModelSpec *spec, void *dev_handle, void *user) {
@@ -563,10 +648,12 @@ static void sm_publish_slot_meta_from_rt(TriPiServerModels *sm,
     pthread_mutex_unlock(&sm->meta_mu);
 }
 
-static void *sm_mm_load_with_device(const TriPiCatalogModelSpec *spec,
-                                    void *dev_handle, void *user,
-                                    uint64_t *out_actual_bytes,
-                                    char *err_buf, size_t err_cap) {
+static void *sm_mm_load_with_domains(const TriPiCatalogModelSpec *spec,
+                                     void *dev_handle,
+                                     uint32_t effective_domains,
+                                     void *user,
+                                     uint64_t *out_actual_bytes,
+                                     char *err_buf, size_t err_cap) {
     TriPiServerModels *sm = (TriPiServerModels *)user;
     if (!sm || !spec || !sm->factory.load_backend) {
         sm_set_err(err_buf, err_cap, "invalid server model factory configuration");
@@ -580,7 +667,8 @@ static void *sm_mm_load_with_device(const TriPiCatalogModelSpec *spec,
     }
 
     size_t idx = sm_find_spec_index(sm, spec);
-    rt->entry_index = idx;
+    rt->entry_index      = idx;
+    rt->reserved_domains = (effective_domains & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
     snprintf(rt->model_id, sizeof(rt->model_id), "%s", spec->id);
     snprintf(rt->model_namespace, sizeof(rt->model_namespace), "%s", spec->id);
     if (spec->model_path) {
@@ -816,6 +904,19 @@ TriPiServerModels *tripi_server_models_create(const TriPiModelCatalog *catalog,
     pthread_mutex_init(&sm->detach_mu, NULL);
     pthread_cond_init(&sm->detach_cv, NULL);
 
+    if (tripi_dev_lease_registry_init && tripi_dev_lease_registry_destroy &&
+        tripi_dev_lease_acquire_in && tripi_dev_lease_release_in) {
+        if (sm->cfg.dev_lease_registry) {
+            sm->dev_reg            = sm->cfg.dev_lease_registry;
+            sm->owns_dev_reg       = false;
+            sm->use_real_dev_lease = true;
+        } else if (tripi_dev_lease_registry_init(&sm->dev_reg_owned) == TRIPI_DEV_LEASE_OK) {
+            sm->dev_reg            = &sm->dev_reg_owned;
+            sm->owns_dev_reg       = true;
+            sm->use_real_dev_lease = true;
+        }
+    }
+
     /* Pre-populate configured-only value metadata from catalog specs (no lazy loads!) */
     for (size_t i = 0u; i < catalog->n_models && i < TRIPI_CATALOG_MAX_MODELS; i++) {
         const TriPiCatalogModelSpec *sp = &catalog->models[i];
@@ -844,15 +945,19 @@ TriPiServerModels *tripi_server_models_create(const TriPiModelCatalog *catalog,
 
     TriPiModelRuntimeOps mm_ops;
     memset(&mm_ops, 0, sizeof(mm_ops));
-    mm_ops.load_with_device = sm_mm_load_with_device;
-    mm_ops.destroy          = sm_mm_destroy;
-    mm_ops.probe_ram        = sm_mm_probe_ram;
-    mm_ops.device_reserve   = sm_mm_device_reserve;
-    mm_ops.device_release   = sm_mm_device_release;
-    mm_ops.user             = sm;
+    mm_ops.load_with_domains      = sm_mm_load_with_domains;
+    mm_ops.destroy                = sm_mm_destroy;
+    mm_ops.probe_ram              = sm_mm_probe_ram;
+    mm_ops.resolve_domains        = sm_mm_resolve_domains;
+    mm_ops.device_reserve_domains = sm_mm_device_reserve_domains;
+    mm_ops.device_release         = sm_mm_device_release;
+    mm_ops.user                   = sm;
 
     sm->mgr = tripi_model_manager_create(catalog, &mm_ops, &sm->cfg.mgr_cfg, err_buf, err_cap);
     if (!sm->mgr) {
+        if (sm->owns_dev_reg && tripi_dev_lease_registry_destroy) {
+            tripi_dev_lease_registry_destroy(&sm->dev_reg_owned);
+        }
         pthread_cond_destroy(&sm->detach_cv);
         pthread_mutex_destroy(&sm->detach_mu);
         pthread_mutex_destroy(&sm->active_mu);
@@ -930,6 +1035,11 @@ void tripi_server_models_destroy(TriPiServerModels *sm) {
         tripi_model_manager_destroy(sm->mgr);
         sm->mgr = NULL;
     }
+    if (sm->owns_dev_reg && tripi_dev_lease_registry_destroy) {
+        tripi_dev_lease_registry_destroy(&sm->dev_reg_owned);
+        sm->owns_dev_reg = false;
+    }
+    sm->dev_reg = NULL;
     free(sm->active_reqs);
     sm->active_reqs = NULL;
     sm->active_len  = 0u;
@@ -945,6 +1055,10 @@ void tripi_server_models_destroy(TriPiServerModels *sm) {
 
 TriPiModelManager *tripi_server_models_manager(TriPiServerModels *sm) {
     return sm ? sm->mgr : NULL;
+}
+
+TriPiDeviceLeaseRegistry *tripi_server_models_device_registry(TriPiServerModels *sm) {
+    return (sm && sm->use_real_dev_lease) ? sm->dev_reg : NULL;
 }
 
 bool tripi_server_models_is_legacy_single(const TriPiServerModels *sm) {

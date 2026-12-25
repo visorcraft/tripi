@@ -310,7 +310,8 @@ void tripi_v2_moe_restore_state(void) {}
 void tripi_v2_moe_set_next_verify_keep_rows(int k) { (void)k; }
 int  tripi_eng_moe_verify_batch(TriPiEngine *e, const int32_t *t, int m, int p, int32_t *o, float *h) { (void)e; (void)t; (void)m; (void)p; (void)o; (void)h; return -1; }
 void tripi_v2_moe_commit_spec_state(const int32_t *t, int p, int a, int m) { (void)t; (void)p; (void)a; (void)m; }
-void tripi_v2_pin_caller(void) {}
+static _Atomic int g_sched_pin_caller_calls = 0;
+void tripi_v2_pin_caller(void) { atomic_fetch_add(&g_sched_pin_caller_calls, 1); }
 void tripi_v2_restore_caller_affinity(void) {}
 
 int tripi_gemma4_inject_mkkv_v2(TriPiGemma4Runner *r, const uint8_t *b, size_t l, int32_t o,
@@ -2265,6 +2266,128 @@ static void test_group11_ollama_http_multimodel_and_embed(void) {
     mock_factory_destroy(&fc);
 }
 
+/* ============================================================================
+ * Group 12: Phase 3A-3 Per-Domain Coexistence, Idle NPU LRU Preserving GPU,
+ *           AUTO->CPU Fallback, Mandatory 503, Accurate device_reservations
+ *           Metric (CPU == 0), and Default Unpinned Scheduler Threads
+ * ============================================================================ */
+
+static uint32_t g12_resolve_domains(const TriPiCatalogModelSpec *spec, void *user) {
+    (void)user;
+    if (strcmp(spec->id, "auto-m") == 0) {
+        return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU;
+    }
+    return tripi_model_spec_default_domains(spec);
+}
+
+static void test_group12_p3a_per_domain_fallback_metrics_and_unpinned_sched(void) {
+    fprintf(stderr, "[test_server_models_unit] Group 12: Phase 3A-3 per-domain leasing, AUTO fallback, metrics & unpinned sched...\n");
+    unsetenv("TRIPI_SCHED_PIN_CPU");
+    atomic_store(&g_sched_pin_caller_calls, 0);
+
+    const char *cat_json =
+        "{"
+        "  \"ram_budget_bytes\": 1073741824,"
+        "  \"models\": ["
+        "    {\"id\":\"cpu-m\",\"model_path\":\"/tmp/g12_cpu.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+        "    {\"id\":\"gpu-m\",\"model_path\":\"/tmp/g12_gpu.gguf\",\"role\":\"chat\",\"device_policy\":\"gpu\",\"resident_bytes\":67108864,\"preload\":true},"
+        "    {\"id\":\"npu-1\",\"model_path\":\"/tmp/g12_n1.gguf\",\"role\":\"chat\",\"device_policy\":\"npu\",\"resident_bytes\":67108864,\"preload\":true},"
+        "    {\"id\":\"npu-2\",\"model_path\":\"/tmp/g12_n2.gguf\",\"role\":\"chat\",\"device_policy\":\"npu\",\"resident_bytes\":67108864,\"preload\":false},"
+        "    {\"id\":\"auto-m\",\"model_path\":\"/tmp/g12_auto.gguf\",\"role\":\"chat\",\"device_policy\":\"auto\",\"resident_bytes\":67108864,\"preload\":false}"
+        "  ]"
+        "}";
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char err[256] = {0};
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0, "parse g12");
+
+    MockFactoryCtx fc;
+    mock_factory_init(&fc);
+    TriPiServerRuntimeFactory factory = make_mock_factory(&fc);
+    factory.resolve_domains = g12_resolve_domains;
+    TriPiServerModelsConfig cfg;
+    tripi_server_models_config_default(&cfg);
+    cfg.mgr_cfg.disable_reaper_thread = true;
+
+    TriPiServerModels *sm = tripi_server_models_create(&cat, &factory, &cfg, err, sizeof(err));
+    tripi_model_catalog_free(&cat);
+    REQUIRE(sm != NULL, "create g12");
+
+    /* 1. Preload cpu-m + gpu-m + npu-1 simultaneously -> disjoint NPU & GPU coexist! */
+    REQUIRE(tripi_server_models_preload(sm, err, sizeof(err)) == TRIPI_MM_OK,
+            "co-resident CPU + GPU + NPU preload must succeed: %s", err);
+
+    /* Give spawned schedulers a brief tick to verify default unpinned behavior (0 cpu0 pins!) */
+    usleep(10000);
+    CHECK(atomic_load(&g_sched_pin_caller_calls) == 0,
+          "default scheduler threads must NOT pin to cpu0 (got %d pin calls)",
+          atomic_load(&g_sched_pin_caller_calls));
+
+    /* 2. CPU-only model MUST NOT inflate device_reservations! Only gpu-m + npu-1 count (= 2) */
+    TriPiServerHealthSummary hs;
+    tripi_server_models_health_summary(sm, &hs);
+    CHECK(hs.models_loaded == 3u && hs.device_reservations == 2u,
+          "expected 3 loaded models with exactly 2 accel reservations (got loaded=%u dev=%u)",
+          hs.models_loaded, hs.device_reservations);
+
+    char jext[4096], pext[4096];
+    (void)tripi_server_models_format_metrics_json_ext(sm, jext, sizeof(jext));
+    (void)tripi_server_models_format_metrics_prom_ext(sm, pext, sizeof(pext));
+    CHECK(strstr(jext, "\"device_reservations\":2") != NULL,
+          "JSON metrics device_reservations == 2 (got %s)", jext);
+    CHECK(strstr(pext, "tripi_model_slot_device_reserved{model=\"cpu-m\"} 0\n") != NULL &&
+          strstr(pext, "tripi_model_slot_device_reserved{model=\"gpu-m\"} 1\n") != NULL &&
+          strstr(pext, "tripi_model_slot_device_reserved{model=\"npu-1\"} 1\n") != NULL,
+          "Prom metrics must report 0 for CPU-only and 1 for GPU/NPU:\n%s", pext);
+
+    /* 3. Hold active lease on npu-1 -> mandatory npu-2 returns 503; auto-m falls back to CPU! */
+    TriPiModelLease l_n1, l_n2, l_auto;
+    memset(&l_n1, 0, sizeof(l_n1));
+    memset(&l_n2, 0, sizeof(l_n2));
+    memset(&l_auto, 0, sizeof(l_auto));
+    int http_st = 0;
+
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, "npu-1", TRIPI_SRV_OP_CHAT, false, &l_n1, &http_st, err, sizeof(err))
+            == TRIPI_SRV_MODELS_OK, "acq npu-1");
+    CHECK(tripi_server_models_resolve_and_acquire(sm, "npu-2", TRIPI_SRV_OP_CHAT, false, &l_n2, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_ERR_UNAVAILABLE && http_st == 503,
+          "mandatory npu-2 rejected 503 while npu-1 active (got http=%d)", http_st);
+
+    CHECK(tripi_server_models_resolve_and_acquire(sm, "auto-m", TRIPI_SRV_OP_CHAT, false, &l_auto, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_OK && http_st == 200,
+          "auto-m falls back cleanly to CPU while npu-1 active: %s", err);
+    TriPiModelRuntime *auto_rt = tripi_server_models_lease_runtime(&l_auto);
+    CHECK(auto_rt != NULL && auto_rt->reserved_domains == TRIPI_LEASE_DEV_CPU &&
+          auto_rt->device_policy == TRIPI_DEV_POLICY_CPU,
+          "auto-m runtime recorded CPU fallback (domains=0x%x policy=%d)",
+          auto_rt ? auto_rt->reserved_domains : 0u, auto_rt ? (int)auto_rt->device_policy : -1);
+    tripi_server_models_health_summary(sm, &hs);
+    CHECK(hs.models_loaded == 4u && hs.device_reservations == 2u,
+          "auto-m CPU fallback must NOT inflate device_reservations (got %u)", hs.device_reservations);
+    CHECK(tripi_server_models_release_lease(sm, &l_auto) == TRIPI_MM_OK, "rel auto-m");
+
+    /* 4. Release npu-1 (now idle; gpu-m is older & idle!) -> npu-2 evicts ONLY npu-1, preserving gpu-m! */
+    CHECK(tripi_server_models_release_lease(sm, &l_n1) == TRIPI_MM_OK, "rel npu-1");
+    CHECK(tripi_server_models_resolve_and_acquire(sm, "npu-2", TRIPI_SRV_OP_CHAT, false, &l_n2, &http_st, err, sizeof(err))
+          == TRIPI_SRV_MODELS_OK && http_st == 200,
+          "npu-2 evicts idle npu-1 cleanly: %s", err);
+    CHECK(tripi_server_models_release_lease(sm, &l_n2) == TRIPI_MM_OK, "rel npu-2");
+
+    TriPiModelSnapshot s_gpu, s_n1, s_n2, s_cpu;
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "gpu-m", &s_gpu) == TRIPI_MM_OK &&
+          s_gpu.state == TRIPI_MODEL_STATE_READY, "gpu-m preserved untouched during NPU LRU eviction");
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "cpu-m", &s_cpu) == TRIPI_MM_OK &&
+          s_cpu.state == TRIPI_MODEL_STATE_READY, "cpu-m preserved untouched");
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "npu-1", &s_n1) == TRIPI_MM_OK &&
+          s_n1.state == TRIPI_MODEL_STATE_EMPTY, "npu-1 evicted by NPU LRU");
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "npu-2", &s_n2) == TRIPI_MM_OK &&
+          s_n2.state == TRIPI_MODEL_STATE_READY && s_n2.has_device_reservation,
+          "npu-2 READY with NPU reservation");
+
+    tripi_server_models_destroy(sm);
+    mock_factory_destroy(&fc);
+}
+
 int main(void) {
     test_group1_2_routing_aliases_snapshots_and_embeds();
     test_group3_simultaneous_streams_two_models();
@@ -2275,6 +2398,7 @@ int main(void) {
     test_group8_s1_controls_and_queue_mapping();
     test_group9_32_model_concurrent_churn_scrape();
     test_group11_ollama_http_multimodel_and_embed();
+    test_group12_p3a_per_domain_fallback_metrics_and_unpinned_sched();
 
     int pass = atomic_load(&g_pass);
     int fail = atomic_load(&g_fail);

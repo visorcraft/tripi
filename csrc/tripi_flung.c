@@ -16,8 +16,10 @@
 #endif
 
 #include "tripi_flung.h"
+#include "tripi_executor.h"
 #include "tripi_lora.h"
 #include "tripi_cpu_topo.h"
+#include "tripi_math_neon.h"
 
 #include <errno.h>
 #include <math.h>
@@ -216,23 +218,7 @@ static inline float flung_silu_f32(float x) {
 
 #if defined(__ARM_NEON)
 static inline float32x4_t flung_fast_exp_f32x4(float32x4_t x) {
-    x = vmaxq_f32(x, vdupq_n_f32(-88.0f));
-    x = vminq_f32(x, vdupq_n_f32(88.0f));
-    const float32x4_t log2e  = vdupq_n_f32(1.4426950408889634f);
-    const float32x4_t ln2_hi = vdupq_n_f32(0.693359375f);
-    const float32x4_t ln2_lo = vdupq_n_f32(-2.12194440e-4f);
-    float32x4_t fx = vrndaq_f32(vmulq_f32(x, log2e));
-    float32x4_t r  = vfmsq_f32(vfmsq_f32(x, fx, ln2_hi), fx, ln2_lo);
-    float32x4_t p  = vdupq_n_f32(1.3888889e-3f);
-    p = vfmaq_f32(vdupq_n_f32(8.3333333e-3f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(4.1666667e-2f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.6666667e-1f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(5.0000000e-1f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0000000e+0f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0000000e+0f), p, r);
-    int32x4_t emm = vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127));
-    float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(emm, 23));
-    return vmulq_f32(p, pow2n);
+    return tripi_fast_exp_f32x4(x);
 }
 #endif
 
@@ -267,138 +253,29 @@ static inline void flung_npu_inval(void *ptr, size_t nbytes) {
 }
 
 /* ============================================================================
- * Persistent Clock-Weighted Spin-Barrier Thread Pool
+ * Owned TriPiExecutor Clock-Weighted Thread Pool Adapter
  * ============================================================================ */
 typedef void (*FlungTaskFn)(int tid, int nt, void *ctx);
 
 typedef struct {
-    int             initialized;
-    int             nt;
-    int             n_spawned;
-    int             pin_cores;
-    int             cpu_ids[FLUNG_MAX_THREADS];
-    double          cpu_ws[FLUNG_MAX_THREADS];
-    double          w_pref[FLUNG_MAX_THREADS + 1];
-    pthread_t       threads[FLUNG_MAX_THREADS];
-
-    _Atomic int     gen;
-    _Atomic int     done_cnt;
-    _Atomic int     stop;
-    _Atomic int     active_nt;
-    _Atomic int     resume_gen;
-    int             worker_parked[FLUNG_MAX_THREADS];
-    FlungTaskFn     fn;
-    void           *ctx;
-
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_cond_t  cv_state;
-    _Atomic int     sleeping;
+    int            initialized;
+    int            nt;
+    int            n_spawned;
+    TriPiExecutor *exec;
 } FlungPool;
 
 static _Thread_local int g_flung_in_par = 0;
 
-static void flung_pin_cpu(int cpu) {
-    if (cpu < 0) return;
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-}
-
-static double flung_cpu_weight(int cpu) {
-    if (cpu < 0) return 1.0;
-    char path[128];
-    snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
-    FILE *f = fopen(path, "r");
-    double mhz = 2300.0;
-    if (f) {
-        long khz = 0;
-        if (fscanf(f, "%ld", &khz) == 1 && khz > 0) mhz = (double)khz / 1000.0;
-        fclose(f);
-    }
-    if (mhz >= 2450.0) mhz *= 1.025;
-    return mhz;
-}
-
-static void flung_pool_recompute_weights(FlungPool *p, int n_active) {
-    double wsum = 0.0;
-    for (int i = 0; i < n_active; i++) wsum += p->cpu_ws[i];
-    if (wsum <= 0.0) wsum = 1.0;
-    p->w_pref[0] = 0.0;
-    double acc = 0.0;
-    for (int i = 0; i < n_active; i++) {
-        acc += p->cpu_ws[i];
-        p->w_pref[i + 1] = acc / wsum;
-    }
-    p->w_pref[n_active] = 1.0;
-}
-
 typedef struct {
-    FlungPool *pool;
-    int        tid;
-} FlungWorkerArg;
+    FlungTaskFn fn;
+    void       *ctx;
+} FlungExecWrap;
 
-static void *flung_worker_main(void *arg) {
-    FlungWorkerArg wa = *(const FlungWorkerArg *)arg;
-    free(arg);
-    FlungPool *p = wa.pool;
-    const int tid = wa.tid;
-    if (p->pin_cores && p->cpu_ids[tid] >= 0) flung_pin_cpu(p->cpu_ids[tid]);
-    int my_gen = 0;
-    while (!atomic_load_explicit(&p->stop, memory_order_acquire)) {
-        if (tid >= atomic_load_explicit(&p->active_nt, memory_order_acquire)) {
-            pthread_mutex_lock(&p->mu);
-            p->worker_parked[tid] = 1;
-            pthread_cond_broadcast(&p->cv_state);
-            while (tid >= atomic_load_explicit(&p->active_nt, memory_order_acquire) &&
-                   !atomic_load_explicit(&p->stop, memory_order_acquire)) {
-                pthread_cond_wait(&p->cv, &p->mu);
-            }
-            if (atomic_load_explicit(&p->stop, memory_order_acquire)) {
-                p->worker_parked[tid] = 0;
-                pthread_cond_broadcast(&p->cv_state);
-                pthread_mutex_unlock(&p->mu);
-                return NULL;
-            }
-            my_gen = atomic_load_explicit(&p->resume_gen, memory_order_acquire);
-            p->worker_parked[tid] = 0;
-            pthread_cond_broadcast(&p->cv_state);
-            pthread_mutex_unlock(&p->mu);
-            continue;
-        }
-        int spins = 0;
-        int parked_req = 0;
-        while (atomic_load_explicit(&p->gen, memory_order_acquire) == my_gen) {
-            if (atomic_load_explicit(&p->stop, memory_order_acquire)) return NULL;
-            if (tid >= atomic_load_explicit(&p->active_nt, memory_order_acquire)) {
-                parked_req = 1;
-                break;
-            }
-            if (++spins < 400000) {
-                flung_cpu_relax();
-            } else {
-                pthread_mutex_lock(&p->mu);
-                atomic_fetch_add_explicit(&p->sleeping, 1, memory_order_seq_cst);
-                while (atomic_load_explicit(&p->gen, memory_order_seq_cst) == my_gen &&
-                       !atomic_load_explicit(&p->stop, memory_order_acquire) &&
-                       tid < atomic_load_explicit(&p->active_nt, memory_order_acquire)) {
-                    pthread_cond_wait(&p->cv, &p->mu);
-                }
-                atomic_fetch_sub_explicit(&p->sleeping, 1, memory_order_seq_cst);
-                pthread_mutex_unlock(&p->mu);
-                spins = 0;
-            }
-        }
-        if (parked_req) continue;
-        my_gen = atomic_load_explicit(&p->gen, memory_order_acquire);
-        if (atomic_load_explicit(&p->stop, memory_order_acquire)) return NULL;
-        g_flung_in_par = 1;
-        p->fn(tid, p->nt, p->ctx);
-        g_flung_in_par = 0;
-        atomic_fetch_add_explicit(&p->done_cnt, 1, memory_order_release);
-    }
-    return NULL;
+static void flung_exec_wrap_fn(int tid, int nt, void *raw) {
+    const FlungExecWrap *w = (const FlungExecWrap *)raw;
+    g_flung_in_par = 1;
+    w->fn(tid, nt, w->ctx);
+    g_flung_in_par = 0;
 }
 
 static int flung_pool_init(FlungPool *p, int req_threads) {
@@ -418,67 +295,34 @@ static int flung_pool_init(FlungPool *p, int req_threads) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > FLUNG_MAX_THREADS) n_threads = FLUNG_MAX_THREADS;
 
-    p->nt = n_threads;
-    p->n_spawned = n_threads;
-    p->pin_cores = topo->valid ? 1 : 0;
+    int cpu_ids[FLUNG_MAX_THREADS];
     for (int i = 0; i < n_threads; i++) {
-        if (topo->valid) {
-            p->cpu_ids[i] = (i == 0) ? topo->host : topo->workers[i - 1];
-            p->cpu_ws[i] = flung_cpu_weight(p->cpu_ids[i]);
-        } else {
-            p->cpu_ids[i] = -1;
-            p->cpu_ws[i] = 1.0;
-        }
+        cpu_ids[i] = topo->valid ? ((i == 0) ? topo->host : topo->workers[i - 1]) : -1;
     }
-    flung_pool_recompute_weights(p, n_threads);
 
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv, NULL);
-    pthread_cond_init(&p->cv_state, NULL);
-    atomic_store(&p->gen, 0);
-    atomic_store(&p->done_cnt, 0);
-    atomic_store(&p->stop, 0);
-    atomic_store(&p->active_nt, n_threads);
-    atomic_store(&p->resume_gen, 0);
-    atomic_store(&p->sleeping, 0);
+    TriPiExecutorConfig ecfg;
+    tripi_executor_config_default(&ecfg);
+    ecfg.n_threads  = n_threads;
+    ecfg.cpu_ids    = topo->valid ? cpu_ids : NULL;
+    ecfg.spin_limit = 400000;
+    ecfg.pin_caller = false;
 
-    for (int i = 1; i < n_threads; i++) {
-        FlungWorkerArg *wa = (FlungWorkerArg *)malloc(sizeof(FlungWorkerArg));
-        if (!wa) {
-            p->n_spawned = i;
-            p->nt = i;
-            atomic_store(&p->active_nt, i);
-            flung_pool_recompute_weights(p, i);
-            break;
-        }
-        wa->pool = p;
-        wa->tid  = i;
-        if (pthread_create(&p->threads[i], NULL, flung_worker_main, wa) != 0) {
-            free(wa);
-            p->n_spawned = i;
-            p->nt = i;
-            atomic_store(&p->active_nt, i);
-            flung_pool_recompute_weights(p, i);
-            break;
-        }
+    p->exec = tripi_executor_create(&ecfg);
+    if (!p->exec) {
+        p->n_spawned = 1;
+        p->nt = 1;
+        p->initialized = 1;
+        return 0;
     }
+    p->n_spawned = tripi_executor_get_spawned_threads(p->exec);
+    p->nt = p->n_spawned;
     p->initialized = 1;
     return 0;
 }
 
 static void flung_pool_destroy(FlungPool *p) {
     if (!p || !p->initialized) return;
-    pthread_mutex_lock(&p->mu);
-    atomic_store_explicit(&p->stop, 1, memory_order_release);
-    atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
-    for (int i = 1; i < p->n_spawned; i++) {
-        pthread_join(p->threads[i], NULL);
-    }
-    pthread_cond_destroy(&p->cv_state);
-    pthread_cond_destroy(&p->cv);
-    pthread_mutex_destroy(&p->mu);
+    tripi_executor_destroy(p->exec);
     memset(p, 0, sizeof(*p));
 }
 
@@ -486,76 +330,26 @@ static int flung_pool_set_active(FlungPool *p, int n_active) {
     if (!p || !p->initialized) return -1;
     if (n_active < 1) n_active = 1;
     if (n_active > p->n_spawned) n_active = p->n_spawned;
-    if (n_active == p->nt) return p->nt;
-
-    pthread_mutex_lock(&p->mu);
-    atomic_store_explicit(&p->resume_gen, atomic_load_explicit(&p->gen, memory_order_acquire),
-                          memory_order_release);
-    atomic_store_explicit(&p->active_nt, n_active, memory_order_seq_cst);
-    pthread_cond_broadcast(&p->cv);
-    for (;;) {
-        int ready = 1;
-        for (int i = 1; i < p->n_spawned; i++) {
-            int want_parked = (i >= n_active) ? 1 : 0;
-            if (p->worker_parked[i] != want_parked) {
-                ready = 0;
-                break;
-            }
-        }
-        if (ready) break;
-        pthread_cond_wait(&p->cv_state, &p->mu);
+    if (!p->exec) {
+        p->nt = 1;
+        return 1;
     }
-    p->nt = n_active;
-    flung_pool_recompute_weights(p, n_active);
-    pthread_mutex_unlock(&p->mu);
+    int act = tripi_executor_set_active_threads(p->exec, n_active);
+    if (act > 0) p->nt = act;
     return p->nt;
 }
 
 static void flung_parallel(FlungPool *p, FlungTaskFn fn, void *ctx) {
-    if (!p || !p->initialized || p->nt <= 1 || g_flung_in_par) {
+    if (!p || !p->initialized || !p->exec || p->nt <= 1 || g_flung_in_par) {
         fn(0, 1, ctx);
         return;
     }
-    p->fn  = fn;
-    p->ctx = ctx;
-    atomic_store_explicit(&p->done_cnt, 0, memory_order_relaxed);
-    atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&p->sleeping, memory_order_seq_cst) > 0) {
-        pthread_mutex_lock(&p->mu);
-        pthread_cond_broadcast(&p->cv);
-        pthread_mutex_unlock(&p->mu);
-    }
-    g_flung_in_par = 1;
-    fn(0, p->nt, ctx);
-    g_flung_in_par = 0;
-    const int need = p->nt - 1;
-    int wspins = 0;
-    while (atomic_load_explicit(&p->done_cnt, memory_order_acquire) < need) {
-        if (++wspins >= 40000) {
-            if (atomic_load_explicit(&p->sleeping, memory_order_seq_cst) > 0) {
-                pthread_mutex_lock(&p->mu);
-                pthread_cond_broadcast(&p->cv);
-                pthread_mutex_unlock(&p->mu);
-            }
-            wspins = 0;
-        }
-        flung_cpu_relax();
-    }
+    FlungExecWrap wrap = { fn, ctx };
+    tripi_executor_dispatch(p->exec, flung_exec_wrap_fn, &wrap);
 }
 
 static inline void flung_split_range(const FlungPool *p, int tid, int nt, int total, int align, int *lo, int *hi) {
-    if (nt <= 1 || total <= 0) {
-        *lo = 0;
-        *hi = total;
-        return;
-    }
-    int units = total / align;
-    int u0 = (int)((double)units * p->w_pref[tid] + 0.5);
-    int u1 = (int)((double)units * p->w_pref[tid + 1] + 0.5);
-    if (tid == 0) u0 = 0;
-    if (tid == nt - 1) u1 = units;
-    *lo = u0 * align;
-    *hi = (tid == nt - 1) ? total : (u1 * align);
+    tripi_executor_split_range(p ? p->exec : NULL, tid, nt, total, align, lo, hi);
 }
 
 /* ============================================================================
@@ -2594,35 +2388,13 @@ typedef struct {
 } FlungQkvPrepCtx;
 
 static inline void flung_rmsnorm_head(float *v, const float *w, int HD, float eps) {
-    float ss = 0.0f;
-#if defined(__ARM_NEON)
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    int d = 0;
-    for (; d + 4 <= HD; d += 4) {
-        float32x4_t x = vld1q_f32(v + d);
-        acc = vfmaq_f32(acc, x, x);
-    }
-    ss = vaddvq_f32(acc);
-    for (; d < HD; d++) ss += v[d] * v[d];
-#else
-    for (int d = 0; d < HD; d++) ss += v[d] * v[d];
-#endif
-    const float inv = 1.0f / sqrtf(ss / (float)HD + eps);
-    for (int d = 0; d < HD; d++) {
-        v[d] = (v[d] * inv) * w[d];
-    }
+    if (HD <= 0) return;
+    tripi_rmsnorm_f32_inplace(v, w, (size_t)HD, eps);
 }
 
 static inline void flung_apply_rope_norm_head(float *v, const float *cs, const float *sn, int HD) {
-    const int half = HD / 2;
-    for (int k = 0; k < half; k++) {
-        float x0 = v[2 * k];
-        float x1 = v[2 * k + 1];
-        float c  = cs[k];
-        float s  = sn[k];
-        v[2 * k]     = x0 * c - x1 * s;
-        v[2 * k + 1] = x0 * s + x1 * c;
-    }
+    if (HD <= 0) return;
+    tripi_rope_interleaved_head_f32(v, cs, sn, (size_t)HD);
 }
 
 static void flung_qkv_prep_task(int tid, int nt, void *arg) {

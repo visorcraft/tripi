@@ -1,17 +1,25 @@
 /*
- * tripi_device_lease.h - Process-wide accelerator reservation, ownership,
+ * tripi_device_lease.h - Process-wide per-domain accelerator reservation, ownership,
  *                        in-flight job tracking, deferred shared-bank teardown,
- *                        and timeout quarantine registry (S2).
+ *                        and timeout quarantine registry (S2 / Phase 3A-3).
  *
  * Isolation & safety contracts:
- *   - Multiple independent CPU-only engines (TRIPI_DEV_CPU) may hold concurrent
- *     leases (validated CPU co-residency).
- *   - At most ONE active accelerated runtime holding any domain in
- *     TRIPI_DEV_ACCEL_MASK (NPU / Mali-G720 GPU / Linlon VPU) is admitted at a
- *     time, including across deferred Vulkan shared-bank teardown windows.
+ *   - Multiple independent CPU-only engines (TRIPI_LEASE_DEV_CPU) may hold
+ *     concurrent leases (unlimited CPU co-residency).
+ *   - Independent per-domain ownership across the 4 physical hardware classes:
+ *       1. NPU:         TRIPI_LEASE_DEV_NPU
+ *       2. GPU:         TRIPI_LEASE_DEV_GPU_HEAD | TRIPI_LEASE_DEV_GPU_CHAIN |
+ *                       TRIPI_LEASE_DEV_GPU_VISION | TRIPI_LEASE_DEV_GPU_AUX
+ *       3. SHARED_BANK: TRIPI_LEASE_DEV_GPU_SHARED (independent shared-bank token +
+ *                       deferred Vulkan shared-bank teardown window)
+ *       4. VPU:         TRIPI_LEASE_DEV_VPU
+ *     Disjoint domains coexist simultaneously (e.g., Model A on NPU + Model B on
+ *     GPU + Model C on VPU). Only overlapping classes (or GPU/SHARED_BANK during
+ *     Vulkan shared-bank teardown) conflict with TRIPI_DEV_LEASE_ERR_BUSY.
  *   - Quarantined accelerator domains (after GPU mid-chain timeout, GPU head
  *     timeout, vision GPU timeout, NPU fault, VPU fault, or teardown hang) are
- *     permanently blocked from reacquisition for the lifetime of the process.
+ *     permanently blocked from reacquisition for the lifetime of the process,
+ *     strictly isolated per domain (faulting GPU never blocks NPU, VPU, or CPU).
  *   - Library code never calls abort() or exit(); all failures return typed
  *     TriPiDevLeaseStatus codes and leave registry state consistent.
  */
@@ -44,6 +52,13 @@ typedef enum {
                                     TRIPI_LEASE_DEV_GPU_CHAIN | TRIPI_LEASE_DEV_GPU_VISION | TRIPI_LEASE_DEV_GPU_AUX)
 #define TRIPI_LEASE_DEV_ACCEL_MASK (TRIPI_LEASE_DEV_NPU | TRIPI_LEASE_DEV_GPU_MASK | TRIPI_LEASE_DEV_VPU)
 #define TRIPI_LEASE_DEV_ALL_MASK   (TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_ACCEL_MASK)
+
+/* Independent physical hardware reservation class masks (Phase 3A-3). */
+#define TRIPI_LEASE_DEV_CLASS_NPU_MASK         (TRIPI_LEASE_DEV_NPU)
+#define TRIPI_LEASE_DEV_CLASS_GPU_MASK         (TRIPI_LEASE_DEV_GPU_HEAD | TRIPI_LEASE_DEV_GPU_CHAIN | \
+                                                TRIPI_LEASE_DEV_GPU_VISION | TRIPI_LEASE_DEV_GPU_AUX)
+#define TRIPI_LEASE_DEV_CLASS_SHARED_BANK_MASK (TRIPI_LEASE_DEV_GPU_SHARED)
+#define TRIPI_LEASE_DEV_CLASS_VPU_MASK         (TRIPI_LEASE_DEV_VPU)
 
 #define TRIPI_DEV_DOMAIN_BITS 8
 #define TRIPI_DEV_LEASE_MAX_OWNERS 64
@@ -95,16 +110,22 @@ typedef struct TriPiDeviceLeaseRegistry {
     bool                   initialized;
     uint64_t               next_lease_id;
     uint64_t               next_shb_token;
-    uint64_t               accel_owner_id;
-    uint32_t               active_accel_domains;
+    uint64_t               accel_owner_id;       /* Legacy summary: first active accel owner ID (0 if none) */
+    uint32_t               active_accel_domains; /* Bitwise OR of all active accelerated domains */
     uint32_t               active_cpu_owners;
-    uint64_t               shared_bank_owner_id;
+    uint64_t               shared_bank_owner_id; /* Active shared-bank token holder */
     uint64_t               shared_bank_token;
     bool                   vk_shutdown_deferred;
     bool                   vk_shutting_down;
     uint32_t               quarantined_mask;
     TriPiDevFaultInfo      faults[TRIPI_DEV_DOMAIN_BITS];
     TriPiDevLeaseOwnerSlot owners[TRIPI_DEV_LEASE_MAX_OWNERS];
+    /* Independent per-domain hardware class owners (Phase 3A-3) */
+    uint64_t               npu_owner_id;
+    uint64_t               gpu_owner_id;
+    uint64_t               gpu_shared_owner_id;
+    uint64_t               vpu_owner_id;
+    uint32_t               active_accel_owners;
 } TriPiDeviceLeaseRegistry;
 
 typedef struct {
@@ -124,6 +145,11 @@ typedef struct {
     bool     vk_shutdown_deferred;
     bool     vk_shutting_down;
     uint32_t quarantined_mask;
+    /* Independent per-domain owner IDs (Phase 3A-3 append-only) */
+    uint64_t npu_owner_id;
+    uint64_t gpu_owner_id;
+    uint64_t gpu_shared_owner_id;
+    uint64_t vpu_owner_id;
 } TriPiDevLeaseSnapshot;
 
 /* Weak linkage when consumed by partial-linkage host unit tests that do not

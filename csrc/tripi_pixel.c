@@ -17,7 +17,9 @@
 #include "tripi_pixel.h"
 #include "tripi_arm_bfmmla.h"
 #include "tripi_cpu_topo.h"
+#include "tripi_executor.h"
 #include "tripi_json.h"
+#include "tripi_math_neon.h"
 #include "tripi_safetensors.h"
 #include "tripi_time.h"
 
@@ -177,84 +179,17 @@ int tripi_pixel_utf8_state_after_bytes(int state, const uint8_t *bytes, size_t n
     return state;
 }
 
-/* ---- Persistent Patch-Level Cortex-A720 Worker Pool ---- */
+/* ---- Owned TriPiExecutor Worker Pool Adapter ---- */
 
 typedef void (*PxJobFn)(int tid, int n_active, void *arg);
 
-typedef struct __attribute__((aligned(64))) {
-    uint64_t done_seq;
-    int      tid;
-    int      cpu_id;
-    long     freq_khz;
-    pthread_t th;
-    struct PxPool *pool;
-} PxWorker;
-
 typedef struct PxPool {
-    int             n_threads; /* total threads including lead (tid 0) */
-    int             n_workers; /* n_threads - 1 */
-    int             shutdown;
-    int             awake;     /* 1 = workers spin-wait, 0 = workers sleep on cond */
-
-    uint64_t        job_seq __attribute__((aligned(64)));
-    PxJobFn         job_fn;
-    void           *job_arg;
-    int             job_active;
-
-    PxWorker        workers[PX_MAX_THREADS]; /* index 0 = lead info, 1..n_workers = threads */
-    float           cum_weight[PX_MAX_THREADS + 1][PX_MAX_THREADS + 1]; /* [n_active][tid] */
-
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    pthread_mutex_t use_mu;
-#if defined(__linux__)
-    cpu_set_t       saved_lead_set;
-    int             has_saved_lead;
-#endif
+    int               n_threads; /* total threads including lead (tid 0) */
+    int               lead_cpu;
+    TriPiExecutor    *exec;
+    pthread_mutex_t   use_mu;
+    TriPiExecAffGuard lead_aff;
 } PxPool;
-
-static void *px_worker_main(void *arg) {
-    PxWorker *w = (PxWorker *)arg;
-    PxPool *p = w->pool;
-    int tid = w->tid;
-
-#if defined(__linux__)
-    if (w->cpu_id >= 0) {
-        cpu_set_t set;
-        CPU_ZERO(&set);
-        CPU_SET(w->cpu_id, &set);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-    }
-#endif
-
-    uint64_t seen = 0;
-    for (;;) {
-        uint64_t cur = __atomic_load_n(&p->job_seq, __ATOMIC_ACQUIRE);
-        if (cur != seen) {
-            seen = cur;
-            if (__atomic_load_n(&p->shutdown, __ATOMIC_ACQUIRE)) break;
-            int n_act = p->job_active;
-            if (tid < n_act && p->job_fn) {
-                p->job_fn(tid, n_act, p->job_arg);
-            }
-            __atomic_store_n(&w->done_seq, seen, __ATOMIC_RELEASE);
-            continue;
-        }
-        if (__atomic_load_n(&p->shutdown, __ATOMIC_ACQUIRE)) break;
-        if (__atomic_load_n(&p->awake, __ATOMIC_ACQUIRE)) {
-            px_cpu_yield();
-            continue;
-        }
-        pthread_mutex_lock(&p->mu);
-        while (!__atomic_load_n(&p->awake, __ATOMIC_ACQUIRE) &&
-               !__atomic_load_n(&p->shutdown, __ATOMIC_ACQUIRE) &&
-               __atomic_load_n(&p->job_seq, __ATOMIC_ACQUIRE) == seen) {
-            pthread_cond_wait(&p->cv, &p->mu);
-        }
-        pthread_mutex_unlock(&p->mu);
-    }
-    return NULL;
-}
 
 static PxPool *px_pool_create(int req_threads) {
     const TriPiCpuTopo *topo = tripi_cpu_topo();
@@ -267,142 +202,73 @@ static PxPool *px_pool_create(int req_threads) {
 
     PxPool *p = (PxPool *)px_alloc_aligned(sizeof(*p));
     if (!p) return NULL;
-    p->n_threads = n_threads;
-    p->n_workers = n_threads - 1;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv, NULL);
-    pthread_mutex_init(&p->use_mu, NULL);
+    if (pthread_mutex_init(&p->use_mu, NULL) != 0) {
+        free(p);
+        return NULL;
+    }
 
-    /* Assign big cores (fastest first) and read max frequencies for static clock-weighted splits */
+    int cpu_ids[PX_MAX_THREADS];
     for (int i = 0; i < n_threads; i++) {
-        p->workers[i].tid = i;
-        p->workers[i].pool = p;
-        p->workers[i].cpu_id = -1;
-        p->workers[i].freq_khz = 2200000;
-        if (topo->valid) {
-            int cpu = (i == 0) ? topo->host : topo->workers[i - 1];
-            p->workers[i].cpu_id = cpu;
-            char fpath[96];
-            snprintf(fpath, sizeof(fpath),
-                     "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
-            long f = tripi_topo_read_long(fpath, 2200000);
-            if (f > 0) p->workers[i].freq_khz = f;
-        }
+        cpu_ids[i] = topo->valid ? ((i == 0) ? topo->host : topo->workers[i - 1]) : -1;
     }
+    p->lead_cpu = topo->valid ? topo->host : -1;
 
-    /* Precompute cumulative clock weights for every active thread count 1..n_threads */
-    for (int na = 1; na <= n_threads; na++) {
-        double sum = 0.0;
-        for (int i = 0; i < na; i++) sum += (double)p->workers[i].freq_khz;
-        double acc = 0.0;
-        p->cum_weight[na][0] = 0.0f;
-        for (int i = 0; i < na; i++) {
-            acc += (double)p->workers[i].freq_khz;
-            p->cum_weight[na][i + 1] = (float)(acc / sum);
-        }
-        p->cum_weight[na][na] = 1.0f;
-    }
+    TriPiExecutorConfig ecfg;
+    tripi_executor_config_default(&ecfg);
+    ecfg.n_threads  = n_threads;
+    ecfg.cpu_ids    = topo->valid ? cpu_ids : NULL;
+    ecfg.spin_limit = 400000;
+    ecfg.pin_caller = false;
 
-    for (int i = 1; i < n_threads; i++) {
-        if (pthread_create(&p->workers[i].th, NULL, px_worker_main, &p->workers[i]) != 0) {
-            p->n_threads = i;
-            p->n_workers = i - 1;
-            break;
-        }
+    p->exec = tripi_executor_create(&ecfg);
+    if (!p->exec) {
+        pthread_mutex_destroy(&p->use_mu);
+        free(p);
+        return NULL;
     }
+    p->n_threads = tripi_executor_get_spawned_threads(p->exec);
     return p;
 }
 
 static void px_pool_destroy(PxPool *p) {
     if (!p) return;
-    pthread_mutex_lock(&p->mu);
-    __atomic_store_n(&p->shutdown, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&p->awake, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&p->job_seq, p->job_seq + 1u, __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
-    for (int i = 1; i < p->n_threads; i++) {
-        pthread_join(p->workers[i].th, NULL);
-    }
+    tripi_executor_destroy(p->exec);
+    p->exec = NULL;
     pthread_mutex_destroy(&p->use_mu);
-    pthread_cond_destroy(&p->cv);
-    pthread_mutex_destroy(&p->mu);
     free(p);
 }
 
 static void px_pool_enter(PxPool *p) {
     if (!p || p->n_threads <= 1) return;
     pthread_mutex_lock(&p->use_mu);
-#if defined(__linux__)
-    p->has_saved_lead = 0;
-    if (p->workers[0].cpu_id >= 0) {
-        if (pthread_getaffinity_np(pthread_self(), sizeof(p->saved_lead_set), &p->saved_lead_set) == 0) {
-            p->has_saved_lead = 1;
-            cpu_set_t set;
-            CPU_ZERO(&set);
-            CPU_SET(p->workers[0].cpu_id, &set);
-            (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-        }
+    if (p->lead_cpu >= 0) {
+        (void)tripi_executor_aff_guard_enter(p->lead_cpu, &p->lead_aff);
     }
-#endif
-    pthread_mutex_lock(&p->mu);
-    __atomic_store_n(&p->awake, 1, __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
 }
 
 static void px_pool_leave(PxPool *p) {
     if (!p || p->n_threads <= 1) return;
-    __atomic_store_n(&p->awake, 0, __ATOMIC_RELEASE);
-#if defined(__linux__)
-    if (p->has_saved_lead) {
-        (void)pthread_setaffinity_np(pthread_self(), sizeof(p->saved_lead_set), &p->saved_lead_set);
-        p->has_saved_lead = 0;
-    }
-#endif
+    (void)tripi_executor_aff_guard_leave(&p->lead_aff);
     pthread_mutex_unlock(&p->use_mu);
 }
 
 static inline void px_pool_dispatch(PxPool *p, PxJobFn fn, void *arg, int req_active) {
     int na = req_active;
-    if (!p || p->n_threads <= 1 || na <= 1) {
+    if (!p || !p->exec || p->n_threads <= 1 || na <= 1) {
         fn(0, 1, arg);
         return;
     }
     if (na > p->n_threads) na = p->n_threads;
-    p->job_fn = fn;
-    p->job_arg = arg;
-    p->job_active = na;
-    uint64_t next_seq = p->job_seq + 1u;
-    __atomic_store_n(&p->job_seq, next_seq, __ATOMIC_RELEASE);
-
-    /* Lead thread executes slice 0 immediately */
-    fn(0, na, arg);
-
-    /* Wait for active workers on their own cache lines (zero RMW contention) */
-    for (int i = 1; i < na; i++) {
-        while (__atomic_load_n(&p->workers[i].done_seq, __ATOMIC_ACQUIRE) < next_seq) {
-            px_cpu_yield();
-        }
+    if (tripi_executor_get_active_threads(p->exec) != na) {
+        tripi_executor_set_active_threads(p->exec, na);
     }
+    tripi_executor_dispatch(p->exec, fn, arg);
 }
 
 /* Compute clock-weighted aligned row partition [r0, r1) for worker tid of n_active */
 static inline void px_row_partition(const PxPool *p, int tid, int n_active,
                                     int N, int align, int *r0, int *r1) {
-    if (n_active <= 1) {
-        *r0 = 0;
-        *r1 = N;
-        return;
-    }
-    int nb = N / align;
-    int b0 = (int)(p->cum_weight[n_active][tid] * (float)nb + 0.5f);
-    int b1 = (int)(p->cum_weight[n_active][tid + 1] * (float)nb + 0.5f);
-    *r0 = (tid == 0) ? 0 : b0 * align;
-    *r1 = (tid + 1 == n_active) ? N : b1 * align;
-    if (*r0 > N) *r0 = N;
-    if (*r1 > N) *r1 = N;
-    if (*r1 < *r0) *r1 = *r0;
+    tripi_executor_split_range(p ? p->exec : NULL, tid, n_active, N, align, r0, r1);
 }
 
 /* ---- Model Structures ---- */
@@ -848,33 +714,16 @@ static void px_bf16_gemm_smallm(const uint16_t *w, const float *bias,
 
 static void px_rmsnorm(const float *x, const float * restrict w,
                        float *y, int dim, int strict_parity) {
-    float ss = 0.0f;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    if (!strict_parity && (dim & 3) == 0) {
-        float32x4_t acc = vdupq_n_f32(0.0f);
-        for (int i = 0; i < dim; i += 4) {
-            float32x4_t v = vld1q_f32(x + i);
-            acc = vfmaq_f32(acc, v, v);
-        }
-        ss = vaddvq_f32(acc);
-        float inv = 1.0f / sqrtf(ss / (float)dim + PX_RMS_EPS);
-        float32x4_t vinv = vdupq_n_f32(inv);
-        for (int i = 0; i < dim; i += 4) {
-            float32x4_t v = vmulq_f32(vmulq_f32(vld1q_f32(x + i), vinv), vld1q_f32(w + i));
-            vst1q_f32(y + i, v);
-        }
+    if (!strict_parity) {
+        tripi_rmsnorm_f32(y, x, w, (size_t)dim, PX_RMS_EPS);
         return;
     }
-#endif
+    float ss = 0.0f;
     for (int i = 0; i < dim; i++) ss += x[i] * x[i];
     float inv = 1.0f / sqrtf(ss / (float)dim + PX_RMS_EPS);
-    if (strict_parity) {
-        for (int i = 0; i < dim; i++) {
-            float xn = px_bf16_round(x[i] * inv);
-            y[i] = px_bf16_round(xn * w[i]);
-        }
-    } else {
-        for (int i = 0; i < dim; i++) y[i] = (x[i] * inv) * w[i];
+    for (int i = 0; i < dim; i++) {
+        float xn = px_bf16_round(x[i] * inv);
+        y[i] = px_bf16_round(xn * w[i]);
     }
 }
 
@@ -922,34 +771,16 @@ static void px_rmsnorm_mod_bf16(const float * restrict x, const float * restrict
 
 static void px_rope_apply(float * restrict v, const float * restrict cos_p,
                           const float * restrict sin_p, int hd, int strict_parity) {
-    int half = hd / 2;
-#if defined(__aarch64__) && defined(__ARM_NEON)
-    if (!strict_parity && (half & 3) == 0) {
-        for (int i = 0; i < half; i += 4) {
-            float32x4_t x0 = vld1q_f32(v + i);
-            float32x4_t x1 = vld1q_f32(v + i + half);
-            float32x4_t c  = vld1q_f32(cos_p + i);
-            float32x4_t s  = vld1q_f32(sin_p + i);
-            vst1q_f32(v + i,        vfmsq_f32(vmulq_f32(x0, c), x1, s));
-            vst1q_f32(v + i + half, vfmaq_f32(vmulq_f32(x1, c), x0, s));
-        }
+    if (!strict_parity) {
+        tripi_rope_neox_head_f32(v, cos_p, sin_p, (size_t)hd);
         return;
     }
-#endif
-    if (strict_parity) {
-        for (int i = 0; i < half; i++) {
-            float x0 = v[i], x1 = v[i + half];
-            float c = cos_p[i], s = sin_p[i];
-            v[i]        = px_bf16_round(px_bf16_round(x0 * c) + px_bf16_round((-x1) * s));
-            v[i + half] = px_bf16_round(px_bf16_round(x1 * c) + px_bf16_round(x0 * s));
-        }
-    } else {
-        for (int i = 0; i < half; i++) {
-            float x0 = v[i], x1 = v[i + half];
-            float c = cos_p[i], s = sin_p[i];
-            v[i]        = x0 * c - x1 * s;
-            v[i + half] = x1 * c + x0 * s;
-        }
+    int half = hd / 2;
+    for (int i = 0; i < half; i++) {
+        float x0 = v[i], x1 = v[i + half];
+        float c = cos_p[i], s = sin_p[i];
+        v[i]        = px_bf16_round(px_bf16_round(x0 * c) + px_bf16_round((-x1) * s));
+        v[i + half] = px_bf16_round(px_bf16_round(x1 * c) + px_bf16_round(x0 * s));
     }
 }
 

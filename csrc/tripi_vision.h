@@ -104,6 +104,11 @@ typedef struct {
 // DSO ABI version handshake (checked by tripi_bind_vision_ops).
 uint32_t tripi_vision_abi_version(void);
 
+// Explicit per-instance vision execution context (owns TriPiExecutor + scratch arena).
+typedef struct TriPiVisionCtx TriPiVisionCtx;
+TriPiVisionCtx *tripi_vision_ctx_create(int n_threads);
+void            tripi_vision_ctx_destroy(TriPiVisionCtx *ctx);
+
 // Attach a Mali-G720 Valhall GPU co-execution context to `spec` (mutates spec->layers[*].*.gpu_* and spec->gpu_ctx).
 // gpu_mode: 1 = bit-exact BF16->FP32 (valhall_vis_bf16.spv), 2 = W8A8 INT8 dotPacked4x8EXT (valhall_vis_i8.spv).
 // Returns 0 on success, negative errno on failure (safe to continue CPU-only if it fails).
@@ -114,6 +119,16 @@ void tripi_vision_gpu_detach(TriPiVisSpec *spec);
 // Encode a normalized CHW FP32 image [3, img_h, img_w] -> soft visual embeddings [n_out_tokens, proj_dim].
 // img_w and img_h must be positive multiples of (patch_size * n_merge).
 // Returns number of output visual tokens (>0) on success, or negative errno on error.
+int tripi_vision_encode_ctx(
+    TriPiVisionCtx *ctx,
+    const TriPiVisSpec *spec,
+    const float *img_chw,
+    int img_w,
+    int img_h,
+    float *out_embeds,
+    int max_out_tokens
+);
+
 int tripi_vision_encode(
     const TriPiVisSpec *spec,
     const float *img_chw,

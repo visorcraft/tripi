@@ -37,6 +37,7 @@ from ._abi import (
     TriPiAbiTokenLogprob,
     inspect_ctypes_layout,
     tripi_engine_abi_make_version,
+    verify_lp64_layout,
 )
 from ._library import (
     TriPiAbiError,
@@ -57,7 +58,11 @@ from .engine import (
     GenParams,
     GenStats,
     GenerateResult,
+    LogitBias,
+    LogprobAlt,
+    LogprobCallback,
     Policy,
+    TokenLogprob,
 )
 
 __version__ = "1.20.0"
@@ -99,6 +104,7 @@ __all__ = [
     "TriPiAbiTokenLogprob",
     "TriPiAbiGenOptions",
     "inspect_ctypes_layout",
+    "verify_lp64_layout",
     "TriPiError",
     "TriPiLibraryNotFoundError",
     "TriPiAbiError",
@@ -111,6 +117,10 @@ __all__ = [
     "Policy",
     "EngineConfig",
     "GenParams",
+    "LogitBias",
+    "LogprobAlt",
+    "TokenLogprob",
+    "LogprobCallback",
     "GenOptions",
     "EngineInfo",
     "GenStats",

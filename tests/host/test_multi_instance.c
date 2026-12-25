@@ -1057,7 +1057,7 @@ static int test_s2_conflict_and_preattach_rejection(const char *dense_gguf,
     CHECK(snap.active_accel_owners == 1 && (snap.active_accel_domains & TRIPI_LEASE_DEV_NPU) != 0u,
           "eng1 holds process-wide accelerator lease");
 
-    /* Reset counters: conflicting engines must be rejected BEFORE calling any backend loader */
+    /* Conflicting mandatory NPU engine MUST be rejected BEFORE calling any backend loader */
     reset_mock_counters();
     TriPiEngineConfig cfg_conflict_npu = cfg1;
     CHECK(tripi_engine_create(&cfg_conflict_npu) == NULL,
@@ -1066,18 +1066,33 @@ static int test_s2_conflict_and_preattach_rejection(const char *dense_gguf,
           "conflicting NPU acquisition rejected BEFORE attach (loads=%d probes=%d)",
           atomic_load(&g_load_calls), atomic_load(&g_npu_probe_calls));
 
-    TriPiEngineConfig cfg_conflict_gpu;
-    tripi_engine_config_default(&cfg_conflict_gpu);
-    cfg_conflict_gpu.gguf_path       = dense_gguf;
-    cfg_conflict_gpu.npu_policy      = TRIPI_POLICY_OFF;
-    cfg_conflict_gpu.gpu_head_policy = TRIPI_POLICY_ON;
-    cfg_conflict_gpu.gpu_head_frac   = 0.25f;
-    CHECK(tripi_engine_create(&cfg_conflict_gpu) == NULL,
-          "conflicting mandatory GPU head engine must be rejected while accel slot occupied");
+    /* Phase 3A-3 Coexistence: Disjoint mandatory GPU head engine MUST SUCCEED alongside active NPU! */
+    TriPiEngineConfig cfg_coexist_gpu;
+    tripi_engine_config_default(&cfg_coexist_gpu);
+    cfg_coexist_gpu.gguf_path       = dense_gguf;
+    cfg_coexist_gpu.npu_policy      = TRIPI_POLICY_OFF;
+    cfg_coexist_gpu.gpu_head_policy = TRIPI_POLICY_ON;
+    cfg_coexist_gpu.gpu_head_frac   = 0.25f;
+    TriPiEngine *eng_gpu = tripi_engine_create(&cfg_coexist_gpu);
+    CHECK(eng_gpu != NULL && eng_gpu->dev_lease.active,
+          "disjoint mandatory GPU head engine must coexist simultaneously with active NPU engine");
+
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 2 &&
+          snap.npu_owner_id != 0ULL && snap.gpu_owner_id != 0ULL &&
+          snap.npu_owner_id != snap.gpu_owner_id,
+          "NPU and GPU held independently by two co-resident engines (accel=%u npu=%llu gpu=%llu)",
+          snap.active_accel_owners, (unsigned long long)snap.npu_owner_id,
+          (unsigned long long)snap.gpu_owner_id);
+
+    /* Conflicting second mandatory GPU head engine MUST be rejected BEFORE attach */
+    reset_mock_counters();
+    CHECK(tripi_engine_create(&cfg_coexist_gpu) == NULL,
+          "conflicting second mandatory GPU head engine must be rejected");
     CHECK(atomic_load(&g_load_calls) == 0,
           "conflicting GPU acquisition rejected BEFORE attach");
 
-    /* Concurrent CPU-only engine MUST succeed alongside active accelerated engine */
+    /* Concurrent CPU-only engine MUST succeed alongside active NPU + GPU engines */
     TriPiEngineConfig cfg_cpu;
     tripi_engine_config_default(&cfg_cpu);
     cfg_cpu.gguf_path       = dense_gguf;
@@ -1085,9 +1100,9 @@ static int test_s2_conflict_and_preattach_rejection(const char *dense_gguf,
     cfg_cpu.gpu_head_policy = TRIPI_POLICY_OFF;
     TriPiEngine *eng_cpu = tripi_engine_create(&cfg_cpu);
     CHECK(eng_cpu != NULL && eng_cpu->unreserved_cpu_only,
-          "CPU-only engine must co-reside safely alongside active accelerated engine");
+          "CPU-only engine must co-reside safely alongside active NPU + GPU engines");
 
-    /* Opportunistic AUTO engine (qwen35) must degrade cleanly to CPU-only with ZERO NPU probes */
+    /* Opportunistic AUTO engine (qwen35 wanting NPU) must degrade cleanly to CPU-only with ZERO NPU probes */
     reset_mock_counters();
     TriPiEngineConfig cfg_auto;
     tripi_engine_config_default(&cfg_auto);
@@ -1096,18 +1111,19 @@ static int test_s2_conflict_and_preattach_rejection(const char *dense_gguf,
     cfg_auto.gpu_head_policy = TRIPI_POLICY_OFF;
     TriPiEngine *eng_auto = tripi_engine_create(&cfg_auto);
     CHECK(eng_auto != NULL && eng_auto->unreserved_cpu_only,
-          "opportunistic AUTO engine degrades cleanly to unreserved CPU-only while accel busy");
+          "opportunistic AUTO engine degrades cleanly to unreserved CPU-only while NPU busy");
     CHECK(atomic_load(&g_npu_probe_calls) == 0,
           "denied opportunistic engine must NOT probe NPU caches (got %d)",
           atomic_load(&g_npu_probe_calls));
 
     tripi_dev_lease_snapshot(&snap);
-    CHECK(snap.active_accel_owners == 1 && snap.active_cpu_owners == 2,
-          "expected 1 accel + 2 CPU co-resident owners (got accel=%u cpu=%u)",
+    CHECK(snap.active_accel_owners == 2 && snap.active_cpu_owners == 2,
+          "expected 2 accel (NPU+GPU) + 2 CPU co-resident owners (got accel=%u cpu=%u)",
           snap.active_accel_owners, snap.active_cpu_owners);
 
     tripi_engine_destroy(eng_auto);
     tripi_engine_destroy(eng_cpu);
+    tripi_engine_destroy(eng_gpu);
     tripi_engine_destroy(eng1);
     tripi_dev_lease_snapshot(&snap);
     CHECK(snap.active_accel_owners == 0 && snap.active_cpu_owners == 0, "all leases released");
@@ -1167,10 +1183,10 @@ static int test_s2_clean_teardown_and_reacquire(const char *dense_gguf) {
     CHECK(eng2 != NULL && eng2->dev_lease.active, "reacquisition after clean teardown succeeded");
     tripi_engine_destroy(eng2);
 
-    /* 4b. Deferred Vulkan shared-bank teardown lifecycle on isolated registry */
+    /* 4b. Deferred Vulkan shared-bank teardown lifecycle on isolated registry (per-domain!) */
     TriPiDeviceLeaseRegistry reg;
     CHECK(tripi_dev_lease_registry_init(&reg) == TRIPI_DEV_LEASE_OK, "init isolated reg");
-    TriPiDeviceLease l1, l2;
+    TriPiDeviceLease l1, l2, l_npu, l_vpu;
     char err[256] = {0};
     CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD | TRIPI_LEASE_DEV_GPU_SHARED,
                                      "shb-owner", &l1, err, sizeof(err)) == TRIPI_DEV_LEASE_OK,
@@ -1184,21 +1200,128 @@ static int test_s2_clean_teardown_and_reacquire(const char *dense_gguf) {
     /* Premature lease release before shared-bank release must be refused */
     CHECK(tripi_dev_lease_release_in(&l1) == TRIPI_DEV_LEASE_ERR_INFLIGHT,
           "cannot release lease while shared bank still owned");
-    /* Conflicting engine cannot acquire during deferred teardown */
-    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "other", &l2, err, sizeof(err))
-          == TRIPI_DEV_LEASE_ERR_BUSY, "conflicting accel rejected while shared bank active");
+    /* Conflicting GPU / GPU_SHARED rejected during deferred Vulkan teardown */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_SHARED, "other-shb", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "conflicting GPU_SHARED rejected while shared bank active");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_VISION, "other-gpu", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "conflicting GPU rejected during deferred vk shutdown");
+    /* Disjoint NPU and VPU MUST STILL SUCCEED during deferred Vulkan shared-bank teardown! */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "coexist-npu", &l_npu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "disjoint NPU succeeds while GPU shared bank active");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_VPU, "coexist-vpu", &l_vpu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "disjoint VPU succeeds while GPU shared bank active");
     /* Releasing shared bank triggers deferred vk shutdown */
     bool run_deferred = false;
     CHECK(tripi_dev_lease_shared_bank_release(&l1, shb_tok, &run_deferred) == TRIPI_DEV_LEASE_OK &&
           run_deferred, "shared bank release must trigger deferred vk shutdown");
-    /* While vk_shutting_down is active, conflicting accel still rejected */
-    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "other", &l2, err, sizeof(err))
-          == TRIPI_DEV_LEASE_ERR_BUSY, "conflicting accel rejected during deferred vk shutdown");
+    /* While vk_shutting_down is active, GPU & GPU_SHARED still rejected; NPU & VPU unaffected */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_SHARED, "other-shb", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "GPU_SHARED rejected during deferred vk shutdown");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD, "other-gpu", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "GPU_HEAD rejected during deferred vk shutdown");
     tripi_dev_lease_finish_vk_shutdown_in(&reg);
     CHECK(tripi_dev_lease_release_in(&l1) == TRIPI_DEV_LEASE_OK, "lease release after shb teardown");
-    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "next", &l2, err, sizeof(err))
-          == TRIPI_DEV_LEASE_OK, "reacquisition succeeds after deferred shb teardown finishes");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD | TRIPI_LEASE_DEV_GPU_SHARED,
+                                     "next-gpu", &l2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "GPU/GPU_SHARED reacquisition succeeds after deferred shb teardown finishes");
     CHECK(tripi_dev_lease_release_in(&l2) == TRIPI_DEV_LEASE_OK, "release l2");
+    CHECK(tripi_dev_lease_release_in(&l_vpu) == TRIPI_DEV_LEASE_OK, "release l_vpu");
+    CHECK(tripi_dev_lease_release_in(&l_npu) == TRIPI_DEV_LEASE_OK, "release l_npu");
+    tripi_dev_lease_registry_destroy(&reg);
+    return 0;
+}
+
+/* Phase 3A-3: Exhaustive Per-Domain Coexistence, Conflict, Downgrade, Expand & Quarantine Isolation */
+static int test_p3a_per_domain_coexistence_and_quarantine(void) {
+    TriPiDeviceLeaseRegistry reg;
+    CHECK(tripi_dev_lease_registry_init(&reg) == TRIPI_DEV_LEASE_OK, "init p3a reg");
+
+    TriPiDeviceLease l_npu, l_gpu, l_shb, l_vpu, l_cpu1, l_cpu2, l_bad;
+    char err[256] = {0};
+
+    /* 1. All 4 physical hardware classes + multiple CPU leases coexist simultaneously! */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "m-npu", &l_npu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "acquire NPU");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD, "m-gpu", &l_gpu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "acquire GPU alongside NPU");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_SHARED, "m-shb", &l_shb, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "acquire SHARED_BANK alongside NPU+GPU");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_VPU, "m-vpu", &l_vpu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "acquire VPU alongside NPU+GPU+SHARED_BANK");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_CPU, "m-cpu1", &l_cpu1, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "acquire CPU 1");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_CPU, "m-cpu2", &l_cpu2, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "acquire CPU 2");
+
+    TriPiDevLeaseSnapshot snap;
+    tripi_dev_lease_snapshot_in(&reg, &snap);
+    CHECK(snap.active_accel_owners == 4 && snap.active_cpu_owners == 2,
+          "expected 4 accel + 2 cpu owners (got accel=%u cpu=%u)",
+          snap.active_accel_owners, snap.active_cpu_owners);
+    CHECK(snap.npu_owner_id == l_npu.id && snap.gpu_owner_id == l_gpu.id &&
+          snap.gpu_shared_owner_id == l_shb.id && snap.vpu_owner_id == l_vpu.id,
+          "snapshot reports exact independent per-domain owner IDs");
+    CHECK(snap.active_accel_domains == (TRIPI_LEASE_DEV_NPU | TRIPI_LEASE_DEV_GPU_HEAD |
+                                        TRIPI_LEASE_DEV_GPU_SHARED | TRIPI_LEASE_DEV_VPU),
+          "active_accel_domains is exact union of all 4 active classes");
+
+    /* 2. Overlapping same-class acquisitions conflict with BUSY */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "dup-npu", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "duplicate NPU -> BUSY");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_VISION, "dup-gpu-vis", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "GPU_VISION conflicts with GPU_HEAD (same GPU class)");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_CHAIN, "dup-gpu-chain", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "GPU_CHAIN conflicts with GPU_HEAD (same GPU class)");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_AUX, "dup-gpu-aux", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "GPU_AUX conflicts with GPU_HEAD (same GPU class)");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_SHARED, "dup-shb", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "duplicate GPU_SHARED -> BUSY");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_VPU, "dup-vpu", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "duplicate VPU -> BUSY");
+
+    /* 3. Downgrading GPU releases ONLY GPU, leaving NPU, SHARED_BANK, VPU intact! */
+    CHECK(tripi_dev_lease_downgrade_to_cpu_in(&l_gpu) == TRIPI_DEV_LEASE_OK, "downgrade GPU to CPU");
+    tripi_dev_lease_snapshot_in(&reg, &snap);
+    CHECK(snap.active_accel_owners == 3 && snap.active_cpu_owners == 3 &&
+          snap.gpu_owner_id == 0ULL && snap.npu_owner_id == l_npu.id &&
+          snap.gpu_shared_owner_id == l_shb.id && snap.vpu_owner_id == l_vpu.id,
+          "downgrade GPU cleared ONLY GPU class");
+
+    /* Atomic composite request GPU_VISION | NPU fails BUSY without claiming GPU_VISION */
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_VISION | TRIPI_LEASE_DEV_NPU,
+                                     "partial-fail", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "composite GPU_VISION|NPU rejected while NPU busy");
+    tripi_dev_lease_snapshot_in(&reg, &snap);
+    CHECK(snap.gpu_owner_id == 0ULL, "failed composite acquire did not leak GPU claim");
+
+    /* Expanding l_cpu1 into free GPU_VISION succeeds; expanding into owned NPU fails cleanly */
+    CHECK(tripi_dev_lease_expand_in(&l_cpu1, TRIPI_LEASE_DEV_GPU_VISION, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "expand CPU lease into free GPU_VISION");
+    CHECK(tripi_dev_lease_expand_in(&l_cpu1, TRIPI_LEASE_DEV_NPU, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_BUSY, "expand into owned NPU fails BUSY");
+
+    CHECK(tripi_dev_lease_release_in(&l_npu) == TRIPI_DEV_LEASE_OK, "rel npu");
+    CHECK(tripi_dev_lease_release_in(&l_gpu) == TRIPI_DEV_LEASE_OK, "rel downgraded gpu");
+    CHECK(tripi_dev_lease_release_in(&l_shb) == TRIPI_DEV_LEASE_OK, "rel shb");
+    CHECK(tripi_dev_lease_release_in(&l_vpu) == TRIPI_DEV_LEASE_OK, "rel vpu");
+    CHECK(tripi_dev_lease_release_in(&l_cpu1) == TRIPI_DEV_LEASE_OK, "rel cpu1");
+    CHECK(tripi_dev_lease_release_in(&l_cpu2) == TRIPI_DEV_LEASE_OK, "rel cpu2");
+
+    /* 4. Per-domain quarantine isolation: faulting GPU NEVER blocks NPU, VPU, or CPU! */
+    tripi_dev_lease_quarantine_in(&reg, TRIPI_LEASE_DEV_CLASS_GPU_MASK,
+                                  TRIPI_DEV_FAULT_GPU_CHAIN_TIMEOUT, "isolated GPU fault");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_GPU_HEAD, "q-gpu", &l_bad, err, sizeof(err))
+          == TRIPI_DEV_LEASE_ERR_QUARANTINED, "quarantined GPU blocked");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_NPU, "ok-npu", &l_npu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "healthy NPU unblocked by GPU quarantine");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_VPU, "ok-vpu", &l_vpu, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "healthy VPU unblocked by GPU quarantine");
+    CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_CPU, "ok-cpu", &l_cpu1, err, sizeof(err))
+          == TRIPI_DEV_LEASE_OK, "CPU unblocked by GPU quarantine");
+    CHECK(tripi_dev_lease_release_in(&l_npu) == TRIPI_DEV_LEASE_OK, "rel ok-npu");
+    CHECK(tripi_dev_lease_release_in(&l_vpu) == TRIPI_DEV_LEASE_OK, "rel ok-vpu");
+    CHECK(tripi_dev_lease_release_in(&l_cpu1) == TRIPI_DEV_LEASE_OK, "rel ok-cpu");
+
     tripi_dev_lease_registry_destroy(&reg);
     return 0;
 }
@@ -1520,6 +1643,7 @@ int main(void) {
     if (rc == 0) rc = test_s2_failed_load_releases_leases(dense_p);
     if (rc == 0) rc = test_s2_conflict_and_preattach_rejection(dense_p, qwen35_p, gemma4_p);
     if (rc == 0) rc = test_s2_clean_teardown_and_reacquire(dense_p);
+    if (rc == 0) rc = test_p3a_per_domain_coexistence_and_quarantine();
     if (rc == 0) rc = test_s2_unreserved_cpu_suppresses_overrides(moe_p, qwen35_p);
     if (rc == 0) rc = test_s2_ctx_ownership_and_uaf_safety();
     if (rc == 0) rc = test_s2_quarantine_blocks_reacquisition(dense_p, moe_p, gemma4_p);

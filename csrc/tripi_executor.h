@@ -1,9 +1,10 @@
 /*
- * tripi_executor.h - R8 Shared CPU Runtime Executor.
+ * tripi_executor.h - Shared Non-Serializing Work-Stealing CPU Runtime Executor.
  *
- * Explicitly owned worker pool replacing duplicated A720 pools (V2Pool, CIX, v4, PxPool)
- * with clock-weighted partitioning, active-phase thread scaling, dispatch serialization,
- * idle sleep, caller-affinity restoration, and dispatch/imbalance telemetry.
+ * Explicitly owned worker pool replacing duplicated CPU pools across TriPi with
+ * lock-free work-stealing concurrent task dispatch, clock-weighted partitioning,
+ * active-phase thread scaling, idle sleep (CLOCK_MONOTONIC), handle-scoped
+ * caller-affinity guards (zero fixed TLS slot limits), and dispatch telemetry.
  */
 #ifndef TRIPI_EXECUTOR_H
 #define TRIPI_EXECUTOR_H
@@ -19,6 +20,9 @@ extern "C" {
 #define TRIPI_EXEC_MAX_THREADS 16
 
 typedef void (*TriPiExecTaskFn)(int tid, int nt, void *ctx);
+
+/* Fine-grained range callback for work-stealing parallel-for dispatch. */
+typedef void (*TriPiExecRangeFn)(int start, int end, int worker_tid, void *ctx);
 
 /* Coarse task batch entry for grouping fine-grained independent ops (R8 item 2). */
 typedef struct {
@@ -48,6 +52,12 @@ typedef struct {
     double   max_worker_imbalance_ratio;            /* Peak max_busy / mean_busy across workers */
 } TriPiExecutorStats;
 
+/* Explicit scope-based caller CPU affinity guard (opaque storage for OS cpu_set_t). */
+typedef struct {
+    bool     active;
+    uint64_t saved_mask[16];
+} TriPiExecAffGuard;
+
 typedef struct TriPiExecutor TriPiExecutor;
 
 void           tripi_executor_config_default(TriPiExecutorConfig *cfg);
@@ -66,13 +76,24 @@ int  tripi_executor_set_weights(TriPiExecutor *ex, const double *weights, int n_
 void tripi_executor_split_range(const TriPiExecutor *ex, int tid, int nt,
                                 int total, int align, int *lo, int *hi);
 
-/* Serialized parallel dispatch across active_threads (tid=0 runs on caller). */
+/* Non-serializing work-stealing parallel dispatch across active_threads
+ * (tid=0 runs on caller; slices 1..nt-1 are stolen across active concurrent jobs). */
 void tripi_executor_dispatch(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx);
 
-/* Coarse dispatch: runs n_items sequential/grouped tasks under a single barrier epoch. */
+/* Coarse dispatch: runs n_items sequential/grouped tasks under a single barrier epoch,
+ * without blocking unrelated concurrent dispatches on the same executor. */
 void tripi_executor_dispatch_coarse(TriPiExecutor *ex, const TriPiExecTaskItem *items, int n_items);
 
-/* Restore caller thread's original CPU affinity captured at tripi_executor_create(). */
+/* Work-stealing parallel-for over [0..total) in chunks of chunk_size (0 = auto).
+ * Idle workers and the calling thread cooperatively steal chunks across active jobs. */
+void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_size,
+                                      TriPiExecRangeFn fn, void *ctx);
+
+/* Scope-based caller CPU affinity guard helpers (zero TLS slots). */
+int  tripi_executor_aff_guard_enter(int cpu_id, TriPiExecAffGuard *guard);
+int  tripi_executor_aff_guard_leave(TriPiExecAffGuard *guard);
+
+/* Restore caller thread's original CPU affinity captured at create/dispatch. */
 int  tripi_executor_restore_caller_affinity(const TriPiExecutor *ex);
 
 /* Telemetry snapshots & reset. */

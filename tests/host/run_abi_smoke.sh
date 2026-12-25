@@ -1,203 +1,371 @@
 #!/usr/bin/env bash
-# Host-native R4a / A3 public libtripi_engine ABI, SONAME, symbol versioning,
-# partial-linkage environment, preserved v1.0 legacy binary compatibility,
-# $ORIGIN RPATH, install/uninstall, and external C client smoke test (release + ASan/UBSan).
+# Host-native Phase 3A-4 public/internal DSO split ABI smoke harness:
+#   - Compiles REAL libtripi_npu.so.1 (3 real TUs)
+#   - Compiles host libtripi_v2.so.1 (portable V2 TUs + explicit header-checked typed
+#     ARM64-NEON host-unavailable shims returning typed error codes — ZERO abort() stubs)
+#   - Compiles REAL libtripi_runtime_int.so.1 (ALL 41 portable RUNTIME_INT_SRCS + explicit
+#     typed ARM64-NEON host-unavailable shims for tripi_anima_dit.c — ZERO abort() stubs)
+#   - Compiles REAL libtripi_engine.so.1 (strictly csrc/tripi_engine_abi.c linked against
+#     -ltripi_runtime_int with $ORIGIN:$ORIGIN/../lib RPATH and -Wl,--no-undefined)
+#   - Verifies libtripi_engine.so.1 exports STRICTLY the 25 public symbols
+#   - Verifies external C client (tests/test_abi_client.c) links strictly against -ltripi_engine
+#     and resolves libtripi_runtime_int.so.1 via $ORIGIN RPATH with LD_LIBRARY_PATH unset
+#   - Verifies preserved unmodified v1.0 legacy binary compat against v1.3 split DSOs
+#   - Exercises REAL tripi_generate.c + REAL tripi_sampler.c + REAL tripi_tokenizer.c +
+#     REAL tripi_gguf.c across ABI v1.0, v1.1, v1.2, and v1.3 (min_p, typical_p,
+#     presence/frequency penalty, logit_biases, logprobs + top_logprobs + logprob_cb)
+#   - Runs BOTH release and ASan+UBSan+LSan passes and verifies make uninstall symmetry.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP="$(mktemp -d /tmp/tripi_abi_smoke.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
+trap 'wait 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 CC="${CC:-gcc}"
 SOVERSION=1
-MAP="$ROOT/csrc/exports/libtripi_engine.map"
+ENG_MAP="$ROOT/csrc/exports/libtripi_engine.map"
+RT_MAP="$ROOT/csrc/exports/libtripi_runtime_int.map"
+V2_MAP="$ROOT/csrc/exports/libtripi_v2.map"
+NPU_MAP="$ROOT/csrc/exports/libtripi_npu.map"
+JOBS="$(nproc 2>/dev/null || echo 4)"
 
-# 1. Static contract checks: no wildcards in any global: block, local: * present,
-#    no *_for_test or tripi_eng_* leaked into public headers/map, v1.1 symbols listed.
-echo "== Checking export map and public headers for wildcards, version nodes, and test hooks"
-if awk '
-    /global:/ { in_global = 1; next }
-    /local:/  { in_global = 0; next }
-    /\}[[:space:]]*[^;]*;/ { in_global = 0; next }
-    in_global { print }
-' "$MAP" | sed 's|/\*[^*]*\*/||g' | grep -q '\*'; then
-    echo "FAIL: wildcard found in global section of $MAP" >&2
-    exit 1
-fi
-if ! awk '/local:/,/};/' "$MAP" | grep -q '\*;'; then
-    echo "FAIL: local: *; hiding rule missing from $MAP" >&2
-    exit 1
-fi
-if grep -qE 'for_test|tripi_eng_' "$MAP" "$ROOT/csrc/tripi_engine_abi.h"; then
-    echo "FAIL: internal or test hook leaked into public ABI map/header" >&2
+# 1. Static export-map & public header contract verification (all 9 maps + strict engine/runtime_int checks)
+echo "== Checking all 9 export maps and public headers"
+bash "$ROOT/scripts/ci_host_suites.sh" --check-exports
+if grep -qE 'for_test|tripi_eng_' "$ENG_MAP" "$RT_MAP" "$ROOT/csrc/tripi_engine_abi.h"; then
+    echo "FAIL: internal or test hook leaked into ABI/runtime_int map or header" >&2
     exit 1
 fi
 if grep -q 'for_test' "$ROOT/csrc/tripi_v2.h"; then
     echo "FAIL: test hook leaked into tripi_v2.h" >&2
     exit 1
 fi
-for sym in tripi_abi_config_default_sized tripi_abi_gen_params_default_sized \
-           tripi_abi_gen_options_default_sized tripi_abi_engine_generate_ids_ex \
-           tripi_abi_engine_vocab_size tripi_abi_engine_encode \
-           tripi_abi_engine_decode tripi_abi_engine_decode_piece; do
-    if ! grep -q "${sym};" "$MAP"; then
-        echo "FAIL: v1.1/v1.2 ABI symbol ${sym} missing from $MAP" >&2
-        exit 1
-    fi
-done
+if grep -qE '^[[:space:]]*TRIPI_ENGINE_1\.3[[:space:]]*\{' "$ENG_MAP"; then
+    echo "FAIL: empty TRIPI_ENGINE_1.3 version node must not be emitted in $ENG_MAP" >&2
+    exit 1
+fi
 
-# 2. Partial-linkage host-native libtripi_engine.so.1 sources (includes real GGUF + tokenizer)
-ENGINE_SRCS=(
-    "$ROOT/csrc/tripi_config.c"
-    "$ROOT/csrc/tripi_registry.c"
-    "$ROOT/csrc/tripi_req_opts.c"
-    "$ROOT/csrc/tripi_head_select.c"
-    "$ROOT/csrc/tripi_spec_prefill.c"
-    "$ROOT/csrc/tripi_engine_c.c"
-    "$ROOT/csrc/tripi_engine_abi.c"
-    "$ROOT/csrc/tripi_sampler.c"
-    "$ROOT/csrc/tripi_tokenizer.c"
-    "$ROOT/csrc/tripi_gguf.c"
+# 2. Generate explicit, header-checked typed host-unavailable shims for strictly ARM64-NEON-only
+#    kernels (tripi_v2*.c and tripi_anima_dit.c). ZERO abort() calls; every prototype is checked
+#    against real headers with -Wall -Wextra -Werror.
+cat > "$TMP/host_anima_dit_arm64_shims.c" <<'EOF'
+#include "tripi_anima.h"
+#include "tripi_anima_dit.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static void set_host_unavail(char *err, size_t cap) {
+    if (err && cap > 0u) {
+        snprintf(err, cap, "ARM64 NEON Anima DiT kernel unavailable on x86_64 host");
+    }
+}
+
+TriPiAnimaDit *tripi_anima_dit_open(const char *model_path, int quant_mode,
+                                    const char *npu_cache_dir, const char *spv_dir,
+                                    char *err_buf, size_t err_cap) {
+    (void)model_path; (void)quant_mode; (void)npu_cache_dir; (void)spv_dir;
+    set_host_unavail(err_buf, err_cap);
+    return NULL;
+}
+void tripi_anima_dit_close(TriPiAnimaDit *dit) { (void)dit; }
+int tripi_anima_dit_set_gpu_attn(TriPiAnimaDit *dit, int enable) {
+    (void)dit; (void)enable;
+    return -1;
+}
+int tripi_anima_dit_forward(TriPiAnimaDit *dit, const float *latent_in, int batch_size,
+                            int lat_h, int lat_w, float sigma, const float *ctx_embeds,
+                            int ctx_len, float *vel_out) {
+    (void)dit; (void)latent_in; (void)batch_size; (void)lat_h; (void)lat_w;
+    (void)sigma; (void)ctx_embeds; (void)ctx_len; (void)vel_out;
+    return -1;
+}
+int tripi_anima_dit_denoise_ex(TriPiAnimaDit *dit, const TriPiAnimaDitParams *params,
+                               const float *cond_embeds, const float *uncond_embeds,
+                               int ctx_len, float *latents_io, TriPiAnimaDitStats *stats_out) {
+    (void)dit; (void)params; (void)cond_embeds; (void)uncond_embeds;
+    (void)ctx_len; (void)latents_io;
+    if (stats_out) memset(stats_out, 0, sizeof(*stats_out));
+    return -1;
+}
+void tripi_anima_flow_sigmas(int steps, float shift, float *sigmas_out) {
+    (void)shift;
+    if (sigmas_out && steps >= 0) memset(sigmas_out, 0, (size_t)(steps + 1) * sizeof(float));
+}
+void tripi_anima_randn(uint64_t seed, float *out, size_t n) {
+    (void)seed;
+    if (out && n > 0u) memset(out, 0, n * sizeof(float));
+}
+void tripi_anima_cosmos_rope(int t_p, int h_p, int w_p, float *cos_out, float *sin_out) {
+    (void)t_p; (void)h_p; (void)w_p; (void)cos_out; (void)sin_out;
+}
+uint64_t tripi_anima_dit_weight_bytes(const TriPiAnimaDit *dit) {
+    (void)dit;
+    return 0u;
+}
+TriPiAnimaDit *tripi_anima_dit_load(const char *model_dir, const TriPiAnimaGenConfig *cfg,
+                                    char *err, size_t err_cap) {
+    (void)model_dir; (void)cfg;
+    set_host_unavail(err, err_cap);
+    return NULL;
+}
+void tripi_anima_dit_free(TriPiAnimaDit *dit) { (void)dit; }
+int tripi_anima_dit_denoise(TriPiAnimaDit *dit, const float *cond_512x1024,
+                            const float *uncond_512x1024, const TriPiAnimaGenConfig *cfg,
+                            float *out_latents_16xHxW, TriPiAnimaStats *stats,
+                            char *err, size_t err_cap) {
+    (void)dit; (void)cond_512x1024; (void)uncond_512x1024; (void)cfg;
+    (void)out_latents_16xHxW;
+    if (stats) memset(stats, 0, sizeof(*stats));
+    set_host_unavail(err, err_cap);
+    return -1;
+}
+int tripi_anima_generate(const char *model_dir, const TriPiAnimaGenConfig *cfg,
+                         uint8_t **out_rgb_u8, int *out_w, int *out_h,
+                         TriPiAnimaStats *stats, char *err, size_t err_cap) {
+    (void)model_dir; (void)cfg;
+    if (out_rgb_u8) *out_rgb_u8 = NULL;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (stats) memset(stats, 0, sizeof(*stats));
+    set_host_unavail(err, err_cap);
+    return -1;
+}
+int tripi_anima_generate_png(const char *model_dir, const TriPiAnimaGenConfig *cfg,
+                             uint8_t **out_png, size_t *out_png_len,
+                             TriPiAnimaStats *stats, char *err, size_t err_cap) {
+    (void)model_dir; (void)cfg;
+    if (out_png) *out_png = NULL;
+    if (out_png_len) *out_png_len = 0u;
+    if (stats) memset(stats, 0, sizeof(*stats));
+    set_host_unavail(err, err_cap);
+    return -1;
+}
+EOF
+
+# Generate strictly typed, header-checked ARM64-NEON host-unavailable shims directly from tripi_v2.h
+python3 - "$ROOT/csrc/tripi_v2.h" "$TMP/host_v2_arm64_shims.c" <<'PYEOF'
+import re, sys
+
+hdr_path, out_c = sys.argv[1], sys.argv[2]
+txt = open(hdr_path, "r", encoding="utf-8").read()
+txt = re.sub(r"//.*", "", txt)
+txt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+txt = re.sub(r"#ifdef\s+__cplusplus\b.*?#endif", "", txt, flags=re.S)
+txt = re.sub(r"(?m)^\s*#[^\n]*", "", txt)
+# Strip inline function / struct bodies so statements inside braces are never parsed as prototypes
+while True:
+    nxt = re.sub(r"\{[^{}]*\}", ";", txt)
+    if nxt == txt:
+        break
+    txt = nxt
+
+lines = [
+    '#include "tripi_v2.h"',
+    '#include <stdbool.h>',
+    '#include <stddef.h>',
+    '#include <stdint.h>',
+    '',
+    '/* Explicit typed host-unavailable shims for ARM64-NEON-only libtripi_v2 kernels.',
+    ' * Compiled with -Wall -Wextra -Werror against tripi_v2.h; ZERO abort() calls. */',
+    '',
+]
+
+seen = set()
+for m in re.finditer(
+    r"(?m)^\s*((?:const\s+)?(?:unsigned\s+)?[A-Za-z_][A-Za-z0-9_*\s]*?\b(tripi_v2_[A-Za-z0-9_]+)\s*\(([^;{}]*)\))\s*;",
+    txt,
+):
+    proto = " ".join(m.group(1).split())
+    name = m.group(2)
+    params = m.group(3).strip()
+    if "static inline" in proto or "typedef" in proto or proto.startswith("return ") or name in seen:
+        continue
+    seen.add(name)
+
+    ret = proto[: proto.index(name)].strip()
+    if name == "tripi_v2_abi_version":
+        lines.append(f"{proto} {{ return TRIPI_V2_ABI_VERSION; }}")
+        continue
+
+    if params == "void" or params == "":
+        unused = ""
+    else:
+        pnames = []
+        for p in params.split(","):
+            p = p.strip()
+            if not p or p == "...":
+                continue
+            pm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", p)
+            if pm:
+                pnames.append(f"(void){pm.group(1)};")
+        unused = " ".join(pnames)
+
+    if ret == "void":
+        body = f"{unused}"
+    elif "*" in ret:
+        body = f"{unused} return NULL;"
+    elif ret == "bool":
+        body = f"{unused} return false;"
+    elif ret in ("double", "float"):
+        body = f"{unused} return 0.0;"
+    elif ret in ("uint64_t", "uint32_t", "size_t"):
+        body = f"{unused} return 0;"
+    else:
+        body = f"{unused} return -1;"
+    lines.append(f"{proto} {{ {body} }}")
+
+with open(out_c, "w", encoding="utf-8") as f:
+    f.write("\n".join(lines) + "\n")
+PYEOF
+
+# Derive ALL 41 portable RUNTIME_INT_SRCS directly from Makefile (all PUREC_SRCS minus
+# tripi_engine_abi.c and ARM64-only tripi_anima_dit.c, plus tripi_executor.c)
+PORTABLE_RT_SRCS=()
+while IFS= read -r s; do
+    [[ -n "$s" ]] && PORTABLE_RT_SRCS+=("$ROOT/$s")
+done < <(python3 - "$ROOT/Makefile" <<'PYEOF'
+import re, sys
+mk = re.sub(r"\\\n[ \t]*", " ", open(sys.argv[1], encoding="utf-8").read())
+purec = re.search(r"^PUREC_SRCS\s*:=\s*(.+)$", mk, re.M).group(1).split()
+for s in purec:
+    if s not in ("csrc/tripi_engine_abi.c", "csrc/tripi_anima_dit.c"):
+        print(s)
+print("csrc/tripi_executor.c")
+PYEOF
+)
+
+NPU_SRCS=(
+    "$ROOT/csrc/tripi_npu.c"
+    "$ROOT/csrc/tripi_npu_core.c"
     "$ROOT/csrc/tripi_hash.c"
 )
 
-# Extract TRIPI_V2_ABI_VERSION dynamically so partial-linkage stub matches tripi_v2.h
-V2_ABI_VER="$(sed -n 's/^#define[[:space:]]\+TRIPI_V2_ABI_VERSION[[:space:]]\+\(0x[0-9a-fA-F]\+u\?\)/\1/p' "$ROOT/csrc/tripi_v2.h" | head -n 1)"
-V2_ABI_VER="${V2_ABI_VER:-0x00040000u}"
+V2_PORTABLE_SRCS=(
+    "$ROOT/csrc/tripi_stream.c"
+    "$ROOT/csrc/tripi_stream_policy.c"
+    "$ROOT/csrc/tripi_kv_hadamard.c"
+    "$ROOT/csrc/tripi_qwen4_mhsp.c"
+    "$ROOT/csrc/tripi_hybrid_cache.c"
+    "$ROOT/csrc/tripi_kv_page.c"
+    "$ROOT/csrc/tripi_executor.c"
+    "$ROOT/csrc/tripi_hash.c"
+    "$TMP/host_v2_arm64_shims.c"
+)
+
+compile_parallel() {
+    local obj_dir="$1"; shift
+    local flags_str="$1"; shift
+    mkdir -p "$obj_dir"
+    local active=0
+    local pids=()
+    for s in "$@"; do
+        local b
+        b="$(basename "$s" .c)"
+        # shellcheck disable=SC2086
+        "$CC" $flags_str -I"$ROOT/csrc" -c "$s" -o "$obj_dir/${b}.o" &
+        pids+=($!)
+        active=$((active + 1))
+        if [[ "$active" -ge "$JOBS" ]]; then
+            wait "${pids[0]}"
+            pids=("${pids[@]:1}")
+            active=$((active - 1))
+        fi
+    done
+    local p
+    for p in "${pids[@]}"; do
+        wait "$p"
+    done
+}
 
 build_and_test() {
     local label="$1"; shift
     local extra_flags=("$@")
+    local extra_str="${extra_flags[*]:-}"
     local work="$TMP/$label"
     local stage="$work/stage"
-    mkdir -p "$work/obj" "$work/v10" "$stage/usr/local/bin" "$stage/usr/local/lib" "$stage/usr/local/include/tripi"
+    mkdir -p "$work/obj_npu" "$work/obj_v2" "$work/obj_rt" "$work/obj_eng" "$work/v10" \
+             "$stage/usr/local/bin" "$stage/usr/local/lib" "$stage/usr/local/include/tripi"
 
-    local objs=()
-    for s in "${ENGINE_SRCS[@]}"; do
-        local b="$(basename "$s" .c)"
-        "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
-            "${extra_flags[@]}" -I"$ROOT/csrc" -c "$s" -o "$work/obj/${b}.o"
-        objs+=("$work/obj/${b}.o")
-    done
+    echo "== [$label] building REAL 4-DSO host stack (npu + v2 + 41-TU runtime_int + 25-sym engine)"
 
-    # Stub only the backend/GGUF symbols not compiled into this partial-linkage host slice
-    comm -23 \
-        <(nm -u "${objs[@]}" | awk '/ U /{print $2}' | grep '^tripi_' | sort -u) \
-        <(nm -g --defined-only "${objs[@]}" | awk 'NF==3 && $2 ~ /^[TDRB]$/{print $3}' | sort -u) \
-        > "$work/undef.txt"
-    # Typed partial-linkage overrides (compiled with real headers)
-    cat > "$work/stubs_typed.c" <<EOF
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include "tripi_engine_c.h"
-#include "tripi_req_opts.h"
+    # 2a. REAL libtripi_npu.so.1
+    compile_parallel "$work/obj_npu" \
+        "-std=gnu11 -O1 -g -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-parameter ${extra_str}" \
+        "${NPU_SRCS[@]}"
+    "$CC" -std=gnu11 -O1 -g "${extra_flags[@]}" -shared \
+        -Wl,-soname,"libtripi_npu.so.${SOVERSION}" \
+        -Wl,--version-script="$NPU_MAP" \
+        -Wl,--no-undefined \
+        "$work/obj_npu/"*.o -lm -pthread \
+        -o "$work/libtripi_npu.so.${SOVERSION}"
+    ln -sf "libtripi_npu.so.${SOVERSION}" "$work/libtripi_npu.so"
 
-uint32_t tripi_v2_abi_version(void) { return ${V2_ABI_VER}; }
-bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
+    # 2b. Host libtripi_v2.so.1 (portable TUs + header-checked typed ARM64-NEON host-unavailable shims)
+    compile_parallel "$work/obj_v2" \
+        "-std=gnu11 -O1 -g -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Wno-unused-parameter ${extra_str}" \
+        "${V2_PORTABLE_SRCS[@]}"
+    "$CC" -std=gnu11 -O1 -g "${extra_flags[@]}" -shared \
+        -Wl,-soname,"libtripi_v2.so.${SOVERSION}" \
+        -Wl,--version-script="$V2_MAP" \
+        -Wl,--no-undefined \
+        "$work/obj_v2/"*.o -lm -pthread \
+        -o "$work/libtripi_v2.so.${SOVERSION}"
+    ln -sf "libtripi_v2.so.${SOVERSION}" "$work/libtripi_v2.so"
 
-/* Partial-linkage synthetic-compatible generate_ids driven via engine prefill/step ops */
-int tripi_engine_generate_ids(TriPiEngine *eng,
-                              const int32_t *prompt_ids, int n_prompt,
-                              const TriPiGenParams *params,
-                              TriPiTokenCallback cb, void *cb_user,
-                              int32_t **out_ids_opt, int *out_n_ids_opt,
-                              TriPiGenStats *out_stats) {
-    if (!eng || !prompt_ids || n_prompt <= 0) return -1;
-    int max_new = (params && params->max_new > 0) ? params->max_new : 4;
-    if (max_new > 16) max_new = 16;
-    int32_t tok = -1;
-    if (tripi_engine_prefill_ex(eng, prompt_ids, n_prompt, 0, true, NULL, &tok) != 0 || tok < 0) {
-        return -1;
-    }
-    int32_t *ids = (int32_t *)malloc((size_t)max_new * sizeof(int32_t));
-    if (!ids) return -1;
-    int emitted = 0;
-    for (int i = 0; i < max_new; i++) {
-        ids[emitted++] = tok;
-        if (cb && cb(tok, "x", 1u, cb_user) != 0) break;
-        if (i + 1 < max_new) {
-            int32_t nt = -1;
-            if (tripi_engine_step_ex(eng, tok, n_prompt + i, NULL, &nt) != 0 || nt < 0) {
-                free(ids);
-                return -1;
-            }
-            tok = nt;
-        }
-    }
-    if (out_stats) {
-        memset(out_stats, 0, sizeof(*out_stats));
-        out_stats->prompt_tokens    = n_prompt;
-        out_stats->generated_tokens = emitted;
-        out_stats->prefill_s        = 0.005;
-        out_stats->decode_s         = 0.010;
-        out_stats->pp_tps           = (double)n_prompt / 0.005;
-        out_stats->decode_tps       = (double)emitted / 0.010;
-        out_stats->ttft_ms          = 5.0;
-        memcpy(out_stats->finish_reason, "length", 7u);
-    }
-    if (out_ids_opt) {
-        *out_ids_opt = ids;
-        if (out_n_ids_opt) *out_n_ids_opt = emitted;
-    } else {
-        if (out_n_ids_opt) *out_n_ids_opt = emitted;
-        free(ids);
-    }
-    return 0;
-}
-
-int tripi_engine_generate_ids_opts(TriPiEngine *eng,
-                                   const int32_t *prompt_ids, int n_prompt,
-                                   const TriPiGenParams *params,
-                                   const TriPiReqOptions *opts,
-                                   TriPiTokenCallback cb, void *cb_user,
-                                   int32_t **out_ids_opt, int *out_n_ids_opt,
-                                   TriPiGenStats *out_stats) {
-    (void)opts;
-    return tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
-                                     cb, cb_user,
-                                     out_ids_opt, out_n_ids_opt, out_stats);
-}
-EOF
+    # 2c. REAL libtripi_runtime_int.so.1 (ALL 41 portable RUNTIME_INT_SRCS + typed anima_dit shims)
+    # Note: non-ARM64 fallback branches in a few model kernels (e.g. tripi_pixel_q8.inc) have
+    # unused-variable/function warnings on x86_64; keep strict -Werror on shims, ABI DSO & clients.
+    compile_parallel "$work/obj_rt" \
+        "-std=gnu11 -O1 -g -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function ${extra_str}" \
+        "${PORTABLE_RT_SRCS[@]}"
     "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
-        -I"$ROOT/csrc" "${extra_flags[@]}" -c "$work/stubs_typed.c" -o "$work/obj/stubs_typed.o"
-    objs+=("$work/obj/stubs_typed.o")
+        "${extra_flags[@]}" -I"$ROOT/csrc" -c "$TMP/host_anima_dit_arm64_shims.c" \
+        -o "$work/obj_rt/host_anima_dit_arm64_shims.o"
+    "$CC" -std=gnu11 -O1 -g "${extra_flags[@]}" -shared \
+        -Wl,-soname,"libtripi_runtime_int.so.${SOVERSION}" \
+        -Wl,--version-script="$RT_MAP" \
+        -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' \
+        -Wl,--no-undefined \
+        "$work/obj_rt/"*.o -L"$work" -ltripi_v2 -ltripi_npu -ldl -lm -pthread \
+        -o "$work/libtripi_runtime_int.so.${SOVERSION}"
+    ln -sf "libtripi_runtime_int.so.${SOVERSION}" "$work/libtripi_runtime_int.so"
 
-    {
-        while IFS= read -r sym; do
-            [ -z "$sym" ] && continue
-            case "$sym" in
-                tripi_v2_abi_version|tripi_pixel_is_model_path|tripi_engine_generate_ids|tripi_engine_generate_ids_opts)
-                    continue ;;
-            esac
-            echo "int ${sym}(void) { return -1; }"
-        done < "$work/undef.txt"
-    } > "$work/stubs.c"
-    "$CC" -std=gnu11 -O1 -g -fPIC "${extra_flags[@]}" -c "$work/stubs.c" -o "$work/obj/stubs.o"
-    objs+=("$work/obj/stubs.o")
-
-    # Link libtripi_engine.so.1 with version script, SONAME, and $ORIGIN RPATH
+    # 2d. REAL libtripi_engine.so.1 (strictly tripi_engine_abi.c -> -ltripi_runtime_int)
+    "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
+        "${extra_flags[@]}" -I"$ROOT/csrc" -c "$ROOT/csrc/tripi_engine_abi.c" \
+        -o "$work/obj_eng/tripi_engine_abi.o"
     "$CC" -std=gnu11 -O1 -g "${extra_flags[@]}" -shared \
         -Wl,-soname,"libtripi_engine.so.${SOVERSION}" \
-        -Wl,--version-script="$MAP" \
+        -Wl,--version-script="$ENG_MAP" \
         -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' \
-        "${objs[@]}" -ldl -lm -pthread \
+        -Wl,--no-undefined \
+        "$work/obj_eng/tripi_engine_abi.o" -L"$work" -ltripi_runtime_int \
         -o "$work/libtripi_engine.so.${SOVERSION}"
     ln -sf "libtripi_engine.so.${SOVERSION}" "$work/libtripi_engine.so"
 
-    # Verify ELF SONAME, RPATH/RUNPATH, symbol version nodes, and dynamic symbol hygiene
-    local dyn_out ver_out nm_out
+    # Verify ELF SONAME, DT_NEEDED, RPATH/RUNPATH, symbol version nodes, and exact 25-symbol public ABI
+    local dyn_out ver_out nm_out pub_cnt rt_dyn rt_ver rt_nm
     dyn_out="$(readelf -d "$work/libtripi_engine.so.${SOVERSION}")"
     ver_out="$(readelf -V "$work/libtripi_engine.so.${SOVERSION}")"
     nm_out="$(nm -D --defined-only "$work/libtripi_engine.so.${SOVERSION}")"
+    pub_cnt="$(awk '$2 != "A" { print $3 }' <<< "$nm_out" | wc -l)"
     grep -q "SONAME.*\[libtripi_engine.so.${SOVERSION}\]" <<< "$dyn_out"
+    grep -q "NEEDED.*\[libtripi_runtime_int.so.${SOVERSION}\]" <<< "$dyn_out"
     grep -q '\$ORIGIN:\$ORIGIN/../lib' <<< "$dyn_out"
     grep -q 'TRIPI_ENGINE_1\.0' <<< "$ver_out"
     grep -q 'TRIPI_ENGINE_1\.1' <<< "$ver_out"
     grep -q 'TRIPI_ENGINE_1\.2' <<< "$ver_out"
-    if grep -qE 'for_test|tripi_eng_' <<< "$nm_out"; then
+    if grep -q 'TRIPI_ENGINE_1\.3' <<< "$ver_out"; then
+        echo "FAIL ($label): unexpected empty TRIPI_ENGINE_1.3 version node in libtripi_engine.so" >&2
+        exit 1
+    fi
+    if [[ "$pub_cnt" -ne 25 ]]; then
+        echo "FAIL ($label): libtripi_engine.so.${SOVERSION} exported $pub_cnt symbols (expected strictly 25)" >&2
+        echo "$nm_out" >&2
+        exit 1
+    fi
+    if grep -qE 'for_test|tripi_eng_|tripi_config_|tripi_gguf_' <<< "$nm_out"; then
         echo "FAIL ($label): internal or test-hook symbol leaked in libtripi_engine.so" >&2
         exit 1
     fi
@@ -212,28 +380,54 @@ EOF
         fi
     done
 
-    # Stage installed headers + library (exact Makefile install layout)
-    install -m 0755 "$work/libtripi_engine.so.${SOVERSION}" "$stage/usr/local/lib/"
-    ln -sf "libtripi_engine.so.${SOVERSION}" "$stage/usr/local/lib/libtripi_engine.so"
+    rt_dyn="$(readelf -d "$work/libtripi_runtime_int.so.${SOVERSION}")"
+    rt_ver="$(readelf -V "$work/libtripi_runtime_int.so.${SOVERSION}")"
+    rt_nm="$(nm -D --defined-only "$work/libtripi_runtime_int.so.${SOVERSION}")"
+    grep -q "SONAME.*\[libtripi_runtime_int.so.${SOVERSION}\]" <<< "$rt_dyn"
+    grep -q '\$ORIGIN:\$ORIGIN/../lib' <<< "$rt_dyn"
+    grep -q 'TRIPI_RUNTIME_INT_1\.0' <<< "$rt_ver"
+    if grep -qE 'for_test|tripi_eng_' <<< "$rt_nm"; then
+        echo "FAIL ($label): forbidden symbol leaked into libtripi_runtime_int.so" >&2
+        exit 1
+    fi
+
+    # Stage installed headers + all 4 DSOs (exact Makefile install layout)
+    for libname in npu v2 runtime_int engine; do
+        install -m 0755 "$work/libtripi_${libname}.so.${SOVERSION}" "$stage/usr/local/lib/"
+        ln -sf "libtripi_${libname}.so.${SOVERSION}" "$stage/usr/local/lib/libtripi_${libname}.so"
+    done
     install -m 0644 "$ROOT/csrc/tripi_version.h" "$ROOT/csrc/tripi_engine_abi.h" \
         "$stage/usr/local/include/tripi/"
 
-    # 3. Compile external v1.2 C client strictly against installed headers ONLY (no -Icsrc!)
+    # 3. Compile external v1.3 C client strictly against installed headers & strictly -ltripi_engine ONLY
     "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
         -I"$stage/usr/local/include/tripi" \
         "$ROOT/tests/test_abi_client.c" \
         -L"$stage/usr/local/lib" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
         -o "$stage/usr/local/bin/test_abi_client"
 
-    # Run from /tmp with LD_LIBRARY_PATH unset to prove $ORIGIN/../lib RPATH works
-    echo "== [$label] running external v1.2 C client smoke test from /tmp (LD_LIBRARY_PATH unset)"
+    # Prove ldd resolves libtripi_engine.so.1 AND transitive libtripi_runtime_int/v2/npu via $ORIGIN
+    local ldd_out
+    ldd_out="$(cd /tmp && env -u LD_LIBRARY_PATH ldd "$stage/usr/local/bin/test_abi_client")"
+    for libname in engine runtime_int v2 npu; do
+        local resolved expected
+        resolved="$(awk -v lib="libtripi_${libname}.so.${SOVERSION}" '$1 == lib && $2 == "=>" { print $3 }' <<< "$ldd_out")"
+        expected="$(readlink -f "$stage/usr/local/lib/libtripi_${libname}.so.${SOVERSION}")"
+        if [[ -z "$resolved" ]] || [[ "$(readlink -f "$resolved")" != "$expected" ]]; then
+            echo "FAIL ($label): ldd did not resolve libtripi_${libname}.so.${SOVERSION} to $expected (got '${resolved}')" >&2
+            echo "$ldd_out" >&2
+            exit 1
+        fi
+    done
+
+    echo "== [$label] running external v1.3 C client (linked strictly to -ltripi_engine) from /tmp"
     (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_abi_client")
 
     # 4. Preserved v1.0 legacy binary compat test:
-    #    Build a pure v1.0-symbol-versioned stub DSO, compile & link a frozen v1.0 client
-    #    binary strictly against tests/host/abi_v1_0_snapshot.h (NO v1.1 headers or symbols),
-    #    then run that UNMODIFIED binary against the NEW v1.1 staged libtripi_engine.so.1!
+    #    Compile & link a frozen v1.0 client binary strictly against abi_v1_0_snapshot.h
+    #    and a v1.0-only stub DSO, then execute that UNMODIFIED binary against the NEW
+    #    v1.3 split libtripi_engine.so.1 + libtripi_runtime_int.so.1!
     cat > "$work/v10/v10.map" <<'EOF'
 TRIPI_ENGINE_1.0 {
     global:
@@ -303,8 +497,6 @@ EOF
 #define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "v1.0 legacy FAIL: %s\n", m); return 1; } } while (0)
 
 int main(void) {
-    /* Compiled against frozen v1.0 header (TRIPI_ENGINE_ABI_VERSION == 0x00010000),
-     * running unmodified against the new v1.3 libtripi_engine.so.1! */
     CHECK(TRIPI_ENGINE_ABI_VERSION == 0x00010000u, "compiled as v1.0 client");
     uint32_t actual = 0;
     CHECK(tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &actual) == 0, "v1.0 client accepted by v1.3 DSO");
@@ -316,7 +508,6 @@ int main(void) {
     CHECK(gc.cfg.struct_size == 64u && gc.cfg.tmax == 4096, "v1.0 config_default");
     for (int i = 0; i < 16; i++) CHECK(gc.pre[i] == 0xA5 && gc.post[i] == 0xA5, "v1.0 config guards");
 
-    /* Poison last 4 tail bytes [52..55] of LP64 56-byte TriPiAbiGenParams */
     struct { uint8_t pre[16]; TriPiAbiGenParams gp; uint8_t post[16]; } gg;
     memset(&gg, 0xA5, sizeof(gg));
     tripi_abi_gen_params_default(&gg.gp);
@@ -351,7 +542,6 @@ EOF
         -L"$work/v10" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
         -o "$stage/usr/local/bin/test_abi_v1_0_legacy"
 
-    # Verify the legacy binary binds ONLY to TRIPI_ENGINE_1.0 (never TRIPI_ENGINE_1.1/1.2/1.3)
     local leg_ver_out
     leg_ver_out="$(readelf -V "$stage/usr/local/bin/test_abi_v1_0_legacy")"
     grep -q 'TRIPI_ENGINE_1\.0' <<< "$leg_ver_out"
@@ -360,55 +550,122 @@ EOF
         exit 1
     fi
 
-    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.3 libtripi_engine.so.1"
+    echo "== [$label] running unmodified v1.0 legacy binary against NEW v1.3 split DSOs"
     (cd /tmp && env -u LD_LIBRARY_PATH ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         "$stage/usr/local/bin/test_abi_v1_0_legacy")
 
-    # 5. Partial-linkage DSO end-to-end check against REAL tripi_engine_c.c + tripi_engine_abi.c:
-    #    exercises real tripi_engine_config_default, tripi_gen_params_default,
-    #    tripi_canonicalize_sampler, tripi_engine_create_synthetic, tripi_abi_engine_info,
-    #    tripi_abi_engine_generate_ids, and tripi_abi_engine_generate_ids_ex through the DSO.
-    cat > "$work/dso_partial_link_test.c" <<'EOF'
+    # 5. Real-engine E2E check through REAL libtripi_engine.so.1 -> REAL libtripi_runtime_int.so.1
+    #    (REAL tripi_generate.c + REAL tripi_sampler.c + REAL tripi_tokenizer.c + REAL tripi_gguf.c)
+    cat > "$work/dso_real_engine_test.c" <<'EOF'
 #include "tripi_engine_abi.h"
 #include "tripi_engine_c.h"
 #include "tripi_registry.h"
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "DSO partial-link FAIL: %s\n", m); return 1; } } while (0)
+#define CHECK(c, m) do { if (!(c)) { fprintf(stderr, "DSO real-engine FAIL (%s:%d): %s\n", __FILE__, __LINE__, m); return 1; } } while (0)
 
-typedef struct { int32_t state; int resets; } SynCtx;
-static void syn_reset(void *c) { SynCtx *s = (SynCtx *)c; s->state = 7; s->resets++; }
+typedef struct {
+    int32_t state;
+    int     resets;
+} SynCtx;
+
+static void syn_reset(void *c) {
+    SynCtx *s = (SynCtx *)c;
+    s->state = 7;
+    s->resets++;
+}
+
 static bool syn_match_bpe(const TriPiArchProbe *p) {
     return p && p->arch && strcmp(p->arch, "abi_smoke_bpe") == 0;
 }
+
 static int syn_load_ok(struct TriPiEngine *eng) { (void)eng; return 0; }
+
 static int syn_prefill(void *c, const int32_t *ids, const float *em, int n, int pos0,
                        bool dh, float *oh, int32_t *ot) {
-    (void)em; (void)oh;
+    (void)em;
     SynCtx *s = (SynCtx *)c;
     s->state = 7 + pos0;
     for (int i = 0; i < n; i++) s->state = (s->state * 5 + ids[i]) % 64;
+    if (oh) {
+        for (int j = 0; j < 8; j++) oh[j] = (float)((s->state + j) % 64);
+    }
     if (ot) *ot = dh ? s->state : -1;
     return TRIPI_OPS_OK;
 }
+
 static int syn_step(void *c, int32_t tok, int pos, float *oh, int32_t *ot) {
-    (void)oh;
     SynCtx *s = (SynCtx *)c;
     s->state = (s->state * 3 + tok + pos + 1) % 64;
+    if (oh) {
+        for (int j = 0; j < 8; j++) oh[j] = (float)((s->state + j) % 64);
+    }
     if (ot) *ot = s->state;
     return TRIPI_OPS_OK;
 }
+
+static int syn_body_step(void *c, int32_t tok, int pos, float *oh) {
+    return syn_step(c, tok, pos, oh, NULL);
+}
+
+static int syn_logits(void *c, const float *h, float *out_logits) {
+    SynCtx *s = (SynCtx *)c;
+    int32_t target = h ? (((int32_t)h[0]) & 63) : (s->state & 63);
+    for (int v = 0; v < 64; v++) {
+        int d = (v - target + 64) % 64;
+        out_logits[v] = (d == 0) ? 4.0f : (3.0f - 0.05f * (float)d);
+    }
+    return TRIPI_OPS_OK;
+}
+
 static const TriPiArchDescriptor g_syn_desc = {
     .name = "abi-smoke-syn", .family = TRIPI_FAMILY_DENSE,
-    .caps = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_SYNTHETIC,
+    .caps = TRIPI_CAP_PREFILL | TRIPI_CAP_STEP | TRIPI_CAP_LOGITS | TRIPI_CAP_SYNTHETIC,
     .supported_kv_mask = TRIPI_KV_FMT_F16, .default_kv_type = 0,
     .max_batch = 1, .max_slots = 1,
-    .ops = { .reset = syn_reset, .prefill = syn_prefill, .step = syn_step },
+    .ops = {
+        .reset = syn_reset, .prefill = syn_prefill, .step = syn_step,
+        .body_step = syn_body_step, .logits = syn_logits
+    },
 };
+
+typedef struct {
+    int     count;
+    int     cancel_after;
+    int32_t tokens[16];
+    float   logprobs[16];
+    float   draw_probs[16];
+    int32_t alt_counts[16];
+    bool    sorted_ok;
+} LpRecord;
+
+static int smoke_lp_cb(const TriPiAbiTokenLogprob *entry, void *user) {
+    LpRecord *rec = (LpRecord *)user;
+    if (!rec || !entry) return 1;
+    if (entry->struct_size != (uint32_t)sizeof(TriPiAbiTokenLogprob) || entry->reserved != 0u) {
+        rec->sorted_ok = false;
+        return 1;
+    }
+    if (rec->count < 16) {
+        rec->tokens[rec->count]     = entry->token_id;
+        rec->logprobs[rec->count]   = entry->logprob;
+        rec->draw_probs[rec->count] = entry->draw_prob;
+        rec->alt_counts[rec->count] = entry->n_top_alternatives;
+    }
+    for (int32_t i = 1; i < entry->n_top_alternatives; i++) {
+        if (entry->top_alternatives[i].logprob > entry->top_alternatives[i - 1].logprob + 1e-6f) {
+            rec->sorted_ok = false;
+        }
+    }
+    rec->count++;
+    if (rec->cancel_after > 0 && rec->count >= rec->cancel_after) return 1;
+    return 0;
+}
 
 int main(void) {
     /* Real tripi_engine_c.c old initializers + guard bytes */
@@ -427,7 +684,7 @@ int main(void) {
     tripi_canonicalize_sampler(&gp.p, 64, &gcs.cs);
     for (int i = 0; i < 16; i++) CHECK(gcs.pre[i] == 0xA5 && gcs.post[i] == 0xA5, "real canonicalize_sampler guards");
 
-    /* Real DSO synthetic engine through narrow ABI info/generate_ids/generate_ids_ex */
+    /* Real DSO synthetic engine exercising REAL tripi_generate.c + REAL tripi_sampler.c */
     SynCtx ctx = { .state = 7, .resets = 0 };
     TriPiEngineInfo einfo;
     memset(&einfo, 0, sizeof(einfo));
@@ -445,7 +702,8 @@ int main(void) {
 
     TriPiAbiGenParams agp;
     CHECK(tripi_abi_gen_params_default_sized(&agp, sizeof(agp)) == 0, "DSO sized gp");
-    agp.max_new = 5;
+    agp.max_new     = 5;
+    agp.temperature = 0.0f;
     memset(((uint8_t *)&agp) + 52, 0xDD, 4); /* poison LP64 tail padding */
 
     const int32_t prompt[3] = { 3, 5, 11 };
@@ -456,10 +714,12 @@ int main(void) {
     memset(&st1, 0, sizeof(st1)); st1.struct_size = (uint32_t)sizeof(st1);
     memset(&st2, 0, sizeof(st2)); st2.struct_size = (uint32_t)sizeof(st2);
 
+    /* v1.0 generate_ids */
     CHECK(tripi_abi_engine_generate_ids(eng, prompt, 3, &agp, NULL, NULL, &ids0, &n0, &st0) == 0,
           "DSO generate_ids");
     tripi_abi_engine_reset(eng);
 
+    /* v1.1 16-byte header-only options */
     uint8_t *hdr16 = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE);
     CHECK(hdr16 != NULL, "malloc hdr16");
     CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)hdr16, 16u) == 0, "DSO hdr16 opts");
@@ -469,6 +729,7 @@ int main(void) {
     free(hdr16);
     tripi_abi_engine_reset(eng);
 
+    /* v1.1/v1.2 64-byte options */
     uint8_t *opts64_heap = (uint8_t *)malloc(TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE);
     CHECK(opts64_heap != NULL, "malloc opts64_heap");
     CHECK(tripi_abi_gen_options_default_sized((TriPiAbiGenOptions *)opts64_heap,
@@ -477,42 +738,80 @@ int main(void) {
                                            NULL, NULL, &ids2, &n2, &st2) == 0,
           "DSO generate_ids_ex 64B");
     free(opts64_heap);
-    tripi_abi_engine_reset(eng);
+    CHECK(n0 == 5 && n1 == 5 && n2 == 5 &&
+          memcmp(ids0, ids1, 5 * sizeof(int32_t)) == 0 &&
+          memcmp(ids0, ids2, 5 * sizeof(int32_t)) == 0 &&
+          st0.generated_tokens == 5 && st2.generated_tokens == 5,
+          "DSO v1.0 / v1.1 / v1.2 generate_ids parity");
 
+    /* v1.3 128-byte options: strong logit_bias + sampler controls + REAL logprob_cb via tripi_generate.c! */
+    tripi_abi_engine_reset(eng);
+    LpRecord lprec;
+    memset(&lprec, 0, sizeof(lprec));
+    lprec.sorted_ok = true;
     TriPiAbiGenOptions opts128;
     CHECK(tripi_abi_gen_options_default_sized(&opts128, sizeof(opts128)) == 0, "DSO opts128");
-    opts128.min_p = 0.05f;
-    opts128.typical_p = 0.9f;
-    opts128.presence_penalty = 0.2f;
+    opts128.min_p             = 0.05f;
+    opts128.typical_p         = 0.95f;
+    opts128.presence_penalty  = 0.2f;
     opts128.frequency_penalty = 0.1f;
-    opts128.penalty_window = 16;
-    TriPiAbiLogitBias dso_bias[1] = { { 10, 1.5f } };
-    opts128.n_logit_biases = 1u;
-    opts128.logit_biases = dso_bias;
+    opts128.penalty_window    = 16;
+    TriPiAbiLogitBias dso_bias[1] = { { 17, 50.0f } };
+    opts128.n_logit_biases    = 1u;
+    opts128.logit_biases      = dso_bias;
+    opts128.logprobs          = 1u;
+    opts128.top_logprobs      = 3;
+    opts128.logprob_cb        = smoke_lp_cb;
+    opts128.logprob_user      = &lprec;
+
     int32_t *ids3 = NULL;
     int n3 = 0;
     CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
                                            NULL, NULL, &ids3, &n3, NULL) == 0,
           "DSO generate_ids_ex 128B v1.3");
-    CHECK(n0 == 5 && n1 == 5 && n2 == 5 && n3 == 5 &&
-          memcmp(ids0, ids1, 5 * sizeof(int32_t)) == 0 &&
-          memcmp(ids0, ids2, 5 * sizeof(int32_t)) == 0 &&
-          memcmp(ids0, ids3, 5 * sizeof(int32_t)) == 0 &&
-          st0.generated_tokens == 5 && st2.generated_tokens == 5,
-          "DSO generate_ids / generate_ids_ex parity");
+    CHECK(n3 == 5 && ids3[0] == 17, "REAL tripi_sampler.c honored v1.3 logit_bias on token 17");
+    CHECK(lprec.count == 5 && lprec.sorted_ok, "REAL tripi_generate.c fired 5 sorted v1.3 logprob events");
+    for (int i = 0; i < 5; i++) {
+        CHECK(lprec.tokens[i] == ids3[i], "logprob event token matches generated id");
+        CHECK(lprec.logprobs[i] <= 0.0f && isfinite(lprec.logprobs[i]), "logprob finite <= 0");
+        CHECK(lprec.draw_probs[i] > 0.0f && lprec.draw_probs[i] <= 1.0001f, "draw_prob in (0, 1]");
+        CHECK(lprec.alt_counts[i] == 3, "top_logprobs == 3 delivered");
+    }
     tripi_abi_free(ids3);
 
-    /* Unknown flags and invalid v1.3 bias rejected through real DSO */
+    /* v1.3 logprob callback cancellation after 2 tokens */
+    tripi_abi_engine_reset(eng);
+    memset(&lprec, 0, sizeof(lprec));
+    lprec.sorted_ok    = true;
+    lprec.cancel_after = 2;
+    int32_t *ids_c = NULL;
+    int nc = 0;
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
+                                           NULL, NULL, &ids_c, &nc, NULL) == 0,
+          "DSO v1.3 logprob_cb cancel");
+    CHECK(lprec.count == 2 && nc == 2, "DSO v1.3 logprob_cb cancelled after 2 tokens");
+    tripi_abi_free(ids_c);
+
+    /* Unknown flags, OOB logit_bias, and v1.2 abi_version with 128B struct rejected cleanly */
+    opts128.logprob_cb = NULL;
+    opts128.logprobs = 0u;
+    opts128.top_logprobs = 0;
     opts128.flags = 1ULL << 4;
     CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
                                            NULL, NULL, NULL, NULL, NULL) != 0,
           "DSO unknown flags rejected");
     opts128.flags = 0ULL;
-    TriPiAbiLogitBias oob_bias[1] = { { 64, 1.0f } }; /* synth vocab == 64 */
+    TriPiAbiLogitBias oob_bias[1] = { { 64, 1.0f } };
     opts128.logit_biases = oob_bias;
     CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
                                            NULL, NULL, NULL, NULL, NULL) != 0,
           "DSO OOB logit_bias rejected");
+    opts128.n_logit_biases = 0u;
+    opts128.logit_biases = NULL;
+    opts128.abi_version = TRIPI_ENGINE_ABI_V1_2;
+    CHECK(tripi_abi_engine_generate_ids_ex(eng, prompt, 3, &agp, &opts128,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "DSO 128B struct with v1.2 abi_version rejected");
 
     /* Synthetic engine has no tokenizer: vocab_size falls back to info.vocab, tok ops return NO_TOKENIZER */
     CHECK(tripi_abi_engine_vocab_size(eng) == 64, "synthetic vocab_size fallback");
@@ -533,9 +832,8 @@ int main(void) {
     tripi_abi_free(ids2);
     tripi_abi_engine_destroy(eng);
 
-    /* Real GGUF-backed BPE tokenizer through tripi_abi_engine_create + real tripi_tokenizer.c! */
+    /* Real GGUF-backed BPE tokenizer through tripi_abi_engine_create + real tripi_tokenizer.c */
     {
-        /* Write minimal GGUF v3 file with real GPT-2 BPE vocab (256 byte tokens + BOS + specials + words + split emoji) */
         const char *gpath = getenv("TRIPI_SMOKE_GGUF");
         CHECK(gpath != NULL && gpath[0] != '\0', "TRIPI_SMOKE_GGUF path set");
 
@@ -580,7 +878,6 @@ int main(void) {
         CHECK(enc_ids[1] == 257, "real GGUF encode parse_special=true recognizes <|im_start|>");
         CHECK(enc_ids[got_n - 1] == 258, "real GGUF encode parse_special=true recognizes <|im_end|>");
 
-        /* parse_special=false must NOT emit special token IDs 257/258 */
         int32_t nosp_ids[64];
         int32_t nosp_n = 0;
         CHECK(tripi_abi_engine_encode(beng, prompt_txt, strlen(prompt_txt), false, false,
@@ -590,7 +887,6 @@ int main(void) {
             CHECK(nosp_ids[i] != 257 && nosp_ids[i] != 258, "parse_special=false avoids special IDs");
         }
 
-        /* Decode round-trip with skip_special=true -> "hi 😀" */
         char dec_buf[128];
         size_t dec_len = 0u;
         CHECK(tripi_abi_engine_decode(beng, enc_ids, got_n, true, NULL, 0u, &dec_len) ==
@@ -601,7 +897,6 @@ int main(void) {
               TRIPI_ABI_OK && dec_len == 7u && dec_buf[7] == '\0' &&
               strcmp(dec_buf, "hi \xF0\x9F\x98\x80") == 0, "real GGUF decode round-trip");
 
-        /* Partial UTF-8 via decode_piece on raw BPE byte tokens F0, 9F, 98, 80 */
         const int32_t emoji_ids[4] = { 0xF0, 0x9F, 0x98, 0x80 };
         char ebytes[4];
         for (int k = 0; k < 4; k++) {
@@ -611,13 +906,11 @@ int main(void) {
         }
         CHECK(memcmp(ebytes, "\xF0\x9F\x98\x80", 4u) == 0, "real GGUF decode_piece assembled emoji");
 
-        /* Truncated partial UTF-8 in decode() -> U+FFFD replacement */
         const int32_t trunc_utf8[2] = { 0xF0, 0x9F };
         CHECK(tripi_abi_engine_decode(beng, trunc_utf8, 2, true, dec_buf, sizeof(dec_buf), &dec_len) ==
               TRIPI_ABI_OK && dec_len == 3u && memcmp(dec_buf, "\xEF\xBF\xBD", 3u) == 0,
               "real GGUF decode partial UTF-8 -> U+FFFD");
 
-        /* Invalid token ID rejection */
         const int32_t inv_id = 264;
         CHECK(tripi_abi_engine_decode(beng, &inv_id, 1, true, dec_buf, sizeof(dec_buf), &dec_len) ==
               TRIPI_ABI_ERR_INVALID_TOKEN_ID, "real GGUF decode invalid ID rejected");
@@ -628,11 +921,11 @@ int main(void) {
         tripi_registry_unregister("abi-smoke-bpe");
     }
 
-    printf("dso_partial_link_test: PASS (resets=%d)\n", ctx.resets);
+    printf("dso_real_engine_test: PASS (resets=%d)\n", ctx.resets);
     return 0;
 }
 EOF
-    # Generate minimal valid GGUF v3 fixture with real GPT-2 BPE tokenizer for partial-link DSO test
+
     python3 - "$work/smoke_bpe.gguf" <<'PYEOF'
 import struct, sys
 
@@ -658,7 +951,6 @@ tokens = list(b2u) + [
     b2u[0x98] + b2u[0x80],
     b"",
 ]
-# token_type: 1=normal, 3=control (BOS/specials)
 ttypes = [1] * 256 + [3, 3, 3, 1, 1, 1, 1, 1]
 
 def w_str(s: bytes) -> bytes:
@@ -688,25 +980,31 @@ data = b"GGUF" + struct.pack("<IQQ", 3, 0, len(kvs)) + b"".join(kvs)
 with open(sys.argv[1], "wb") as f:
     f.write(data)
 PYEOF
+
     "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror "${extra_flags[@]}" \
         -I"$ROOT/csrc" \
-        "$work/dso_partial_link_test.c" \
-        -L"$stage/usr/local/lib" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine \
-        -o "$stage/usr/local/bin/test_dso_partial_link"
+        "$work/dso_real_engine_test.c" \
+        -L"$stage/usr/local/lib" -Wl,-rpath,'$ORIGIN/../lib' -ltripi_engine -ltripi_runtime_int -lm \
+        -o "$stage/usr/local/bin/test_dso_real_engine"
 
-    echo "== [$label] running partial-linkage DSO real-engine compatibility test from /tmp"
+    echo "== [$label] running REAL 4-DSO engine ABI v1.0-v1.3 compatibility test from /tmp"
     (cd /tmp && env -u LD_LIBRARY_PATH TRIPI_SMOKE_GGUF="$work/smoke_bpe.gguf" \
         ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
-        "$stage/usr/local/bin/test_dso_partial_link")
+        "$stage/usr/local/bin/test_dso_real_engine")
 
-    # 6. Verify Makefile uninstall removes installed libtripi_engine + headers cleanly
+    # 6. Verify Makefile uninstall removes BOTH libtripi_engine and libtripi_runtime_int + headers cleanly
     make -C "$ROOT" uninstall DESTDIR="$stage" PREFIX=/usr/local >/dev/null
-    if [ -e "$stage/usr/local/lib/libtripi_engine.so" ] || \
-       [ -e "$stage/usr/local/lib/libtripi_engine.so.${SOVERSION}" ] || \
-       [ -e "$stage/usr/local/include/tripi/tripi_engine_abi.h" ]; then
-        echo "FAIL ($label): make uninstall left libtripi_engine artifacts behind" >&2
-        exit 1
-    fi
+    for leftover in \
+        "$stage/usr/local/lib/libtripi_engine.so" \
+        "$stage/usr/local/lib/libtripi_engine.so.${SOVERSION}" \
+        "$stage/usr/local/lib/libtripi_runtime_int.so" \
+        "$stage/usr/local/lib/libtripi_runtime_int.so.${SOVERSION}" \
+        "$stage/usr/local/include/tripi/tripi_engine_abi.h"; do
+        if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+            echo "FAIL ($label): make uninstall left artifact behind: $leftover" >&2
+            exit 1
+        fi
+    done
 }
 
 build_and_test release

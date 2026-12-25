@@ -29,7 +29,33 @@ static int guard_eq(const uint8_t *p, size_t n, uint8_t v) {
     return 1;
 }
 
+typedef struct {
+    int count;
+    int saw_valid_entry;
+} ClientLogprobCtx;
+
+static int client_logprob_cb(const TriPiAbiTokenLogprob *entry, void *user) {
+    ClientLogprobCtx *ctx = (ClientLogprobCtx *)user;
+    if (!ctx || !entry) return 1;
+    ctx->count++;
+    if (entry->struct_size == (uint32_t)sizeof(TriPiAbiTokenLogprob) &&
+        entry->reserved == 0u &&
+        entry->draw_prob >= 0.0f && entry->draw_prob <= 1.0001f) {
+        ctx->saw_valid_entry = 1;
+    }
+    return 0;
+}
+
 int main(void) {
+    /* 0. Frozen ABI v1.3 struct size invariants */
+    CHECK(sizeof(TriPiAbiGenOptions) == TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE,
+          "TriPiAbiGenOptions size == 128");
+    CHECK(sizeof(TriPiAbiLogitBias) == 8u, "TriPiAbiLogitBias size == 8");
+#if defined(__LP64__)
+    CHECK(sizeof(TriPiAbiLogprobAlt) == 24u, "TriPiAbiLogprobAlt LP64 size == 24");
+    CHECK(sizeof(TriPiAbiTokenLogprob) == 48u, "TriPiAbiTokenLogprob LP64 size == 48");
+#endif
+
     /* 1. ABI version check + v1.0/v1.1/v1.2/v1.3 negotiation + mismatch rejection */
     uint32_t actual = 0;
     CHECK(tripi_engine_abi_version() == TRIPI_ENGINE_ABI_VERSION, "abi version constant");
@@ -149,6 +175,17 @@ int main(void) {
     CHECK(tripi_abi_engine_generate_ids_ex(NULL, dummy_prompt, 2, &gp, &opts,
                                            NULL, NULL, NULL, NULL, NULL) != 0,
           "unknown flags generate_ids_ex rejected");
+    opts.flags = 0ULL;
+    opts.reserved_v1_3 = 1ULL;
+    CHECK(tripi_abi_engine_generate_ids_ex(NULL, dummy_prompt, 2, &gp, &opts,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "non-zero reserved_v1_3 generate_ids_ex rejected");
+    opts.reserved_v1_3 = 0ULL;
+    opts.logprobs = 0u;
+    opts.logprob_cb = client_logprob_cb;
+    CHECK(tripi_abi_engine_generate_ids_ex(NULL, dummy_prompt, 2, &gp, &opts,
+                                           NULL, NULL, NULL, NULL, NULL) != 0,
+          "logprob_cb without logprobs=1 rejected");
 
     /* 3b. ABI v1.2 tokenizer wrappers: NULL / invalid-argument safety */
     {
@@ -277,6 +314,24 @@ int main(void) {
               "real model generate_ids_ex");
         CHECK(n0 == n1 && (n0 == 0 || memcmp(ids0, ids1, (size_t)n0 * sizeof(int32_t)) == 0),
               "real model generate_ids vs generate_ids_ex parity");
+
+        /* Exercise v1.3 sampler & logprob callback through installed libtripi_engine.so.1 */
+        tripi_abi_engine_reset(eng);
+        ClientLogprobCtx lp_ctx = { 0, 0 };
+        mopts.min_p        = 0.05f;
+        mopts.typical_p    = 0.95f;
+        mopts.logprobs     = 1u;
+        mopts.top_logprobs = 3;
+        mopts.logprob_cb   = client_logprob_cb;
+        mopts.logprob_user = &lp_ctx;
+        int32_t *ids2 = NULL;
+        int n2 = 0;
+        CHECK(tripi_abi_engine_generate_ids_ex(eng, p, 2, &mgp, &mopts, NULL, NULL,
+                                               &ids2, &n2, NULL) == 0,
+              "real model generate_ids_ex v1.3 logprobs");
+        CHECK(n2 == 0 || (lp_ctx.count == n2 && lp_ctx.saw_valid_entry),
+              "real model v1.3 logprob callback invoked for each generated token");
+        tripi_abi_free(ids2);
         tripi_abi_free(ids0);
         tripi_abi_free(ids1);
         tripi_abi_engine_destroy(eng);

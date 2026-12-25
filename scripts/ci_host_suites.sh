@@ -209,6 +209,7 @@ SECTION9_MANIFEST = [
         [
             "tests/host/test_nemotron_cascade3.c",
             "csrc/tripi_nemotron_h.c",
+            "csrc/tripi_executor.c",
             "csrc/tripi_gguf.c",
             "csrc/tripi_hash.c",
         ],
@@ -220,6 +221,7 @@ SECTION9_MANIFEST = [
         [
             "tests/host/test_ideogram4.c",
             "csrc/tripi_ideogram4.c",
+            "csrc/tripi_executor.c",
             "csrc/tripi_png.c",
             "csrc/tripi_json.c",
         ],
@@ -308,6 +310,38 @@ def check_public_headers_for_test_hooks(makefile_text=None):
     return errors
 
 
+PUBLIC_ENGINE_ABI_EXPORTS = {
+    # TRIPI_ENGINE_1.0 (17)
+    "tripi_engine_abi_version",
+    "tripi_engine_check_abi",
+    "tripi_engine_version_string",
+    "tripi_abi_config_default",
+    "tripi_abi_gen_params_default",
+    "tripi_abi_engine_create",
+    "tripi_abi_engine_destroy",
+    "tripi_abi_engine_reset",
+    "tripi_abi_engine_last_error",
+    "tripi_abi_engine_info",
+    "tripi_abi_engine_resolved_config_json",
+    "tripi_abi_registry_count",
+    "tripi_abi_registry_name",
+    "tripi_abi_engine_prefill",
+    "tripi_abi_engine_step",
+    "tripi_abi_engine_generate_ids",
+    "tripi_abi_free",
+    # TRIPI_ENGINE_1.1 (4)
+    "tripi_abi_config_default_sized",
+    "tripi_abi_gen_params_default_sized",
+    "tripi_abi_gen_options_default_sized",
+    "tripi_abi_engine_generate_ids_ex",
+    # TRIPI_ENGINE_1.2 (4)
+    "tripi_abi_engine_vocab_size",
+    "tripi_abi_engine_encode",
+    "tripi_abi_engine_decode",
+    "tripi_abi_engine_decode_piece",
+}
+
+
 def check_single_export_map(map_path, strict_no_wildcards=None):
     errors = []
     if not os.path.isfile(map_path):
@@ -319,13 +353,21 @@ def check_single_export_map(map_path, strict_no_wildcards=None):
     if stripped.count("{") == 0 or stripped.count("{") != stripped.count("}"):
         errors.append(f"{map_path}: unbalanced or missing braces in linker version script")
 
+    base = os.path.basename(map_path)
+    is_engine_map = (base == "libtripi_engine.map" or "TRIPI_ENGINE_" in stripped)
+    is_runtime_int_map = (base == "libtripi_runtime_int.map" or "TRIPI_RUNTIME_INT_" in stripped)
     if strict_no_wildcards is None:
-        strict_no_wildcards = (
-            os.path.basename(map_path) == "libtripi_engine.map"
-            or "TRIPI_ENGINE_" in stripped
-        )
+        strict_no_wildcards = is_engine_map or is_runtime_int_map
+
+    # Reject empty version nodes (e.g. an empty TRIPI_ENGINE_1.3 { } TRIPI_ENGINE_1.2;)
+    for m_node in re.finditer(r"([A-Za-z0-9_.-]+)?\s*\{([^}]*)\}", stripped, flags=re.S):
+        node_name = (m_node.group(1) or "<anonymous>").strip()
+        node_body = m_node.group(2)
+        if not re.search(r"\bglobal\s*:", node_body):
+            errors.append(f"{map_path}: version node '{node_name}' has no 'global:' section")
 
     glob_matches = list(re.finditer(r"\bglobal\s*:(.*?)(?:\blocal\s*:|\})", stripped, flags=re.S))
+    all_exported_syms = []
     if not glob_matches:
         errors.append(f"{map_path}: missing 'global:' section")
     else:
@@ -333,9 +375,12 @@ def check_single_export_map(map_path, strict_no_wildcards=None):
         for m_glob in glob_matches:
             glob_body = m_glob.group(1)
             if strict_no_wildcards and ("*" in glob_body or "?" in glob_body):
-                errors.append(f"{map_path}: wildcard forbidden in global: section of libtripi_engine.map")
+                errors.append(f"{map_path}: wildcard forbidden in global: section of {base}")
             syms = [s.strip() for s in re.findall(r"([A-Za-z0-9_*?]+)\s*;", glob_body)]
+            if not syms:
+                errors.append(f"{map_path}: empty 'global:' section in version node")
             total_syms += len(syms)
+            all_exported_syms.extend(syms)
             for sym in syms:
                 if not strict_no_wildcards and ("*" in sym or "?" in sym):
                     # Non-engine maps may use prefixed TriPi namespace wildcards (e.g. tripi_npu_*),
@@ -350,6 +395,22 @@ def check_single_export_map(map_path, strict_no_wildcards=None):
                     errors.append(f"{map_path}: forbidden server/scheduler internal exported: {sym}")
         if total_syms == 0:
             errors.append(f"{map_path}: empty 'global:' section")
+
+    if is_engine_map:
+        got_set = set(all_exported_syms)
+        leaked_internal = sorted(got_set - PUBLIC_ENGINE_ABI_EXPORTS)
+        missing_public = sorted(PUBLIC_ENGINE_ABI_EXPORTS - got_set)
+        if leaked_internal:
+            errors.append(
+                f"{map_path}: non-public/internal symbol(s) leaked into libtripi_engine.map "
+                f"(must export strictly the 25 tripi_engine_abi.h symbols): {leaked_internal}"
+            )
+        if missing_public:
+            errors.append(
+                f"{map_path}: missing public ABI symbol(s) in libtripi_engine.map: {missing_public}"
+            )
+        if len(all_exported_syms) != len(got_set):
+            errors.append(f"{map_path}: duplicate symbol entries in libtripi_engine.map")
 
     m_loc = re.search(r"\blocal\s*:\s*\*\s*;", stripped)
     if not m_loc:

@@ -1934,6 +1934,178 @@ static void run_phase1_security_e2e_suite(const char *gguf_path) {
     printf("  [PASS] Suite C Phase 1.1 security defaults E2E\n");
 }
 
+/* ============================================================================
+ * 10. Suite D: Phase 3A-3 Multi-Model Loopback HTTP E2E (Real TriPiDeviceLease
+ *              NPU/GPU/CPU Coexistence, Active NPU 503 + Retry-After, AUTO->CPU
+ *              Fallback, Idle NPU LRU Eviction Preserving GPU, Metric Hygiene)
+ * ============================================================================ */
+
+static void run_phase3a_multimodel_device_lease_e2e_suite(const char *gguf_path) {
+    printf("=== Suite D: Phase 3A-3 Multi-Model Device Lease & Coexistence Loopback HTTP E2E ===\n");
+    char cat_json[4096];
+    snprintf(cat_json, sizeof(cat_json),
+             "{"
+             "  \"ram_budget_bytes\": 2147483648,"
+             "  \"models\": ["
+             "    {\"id\":\"e2e-cpu\",\"model_path\":\"%s\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true,\"ttl_seconds\":300},"
+             "    {\"id\":\"e2e-gpu\",\"model_path\":\"%s\",\"role\":\"chat\",\"device_policy\":\"gpu\",\"resident_bytes\":67108864,\"preload\":true,\"ttl_seconds\":300},"
+             "    {\"id\":\"e2e-npu-a\",\"model_path\":\"%s\",\"role\":\"chat\",\"device_policy\":\"npu\",\"resident_bytes\":67108864,\"preload\":true,\"ttl_seconds\":300},"
+             "    {\"id\":\"e2e-npu-b\",\"model_path\":\"%s\",\"role\":\"chat\",\"device_policy\":\"npu\",\"resident_bytes\":67108864,\"preload\":false,\"ttl_seconds\":300},"
+             "    {\"id\":\"e2e-auto\",\"model_path\":\"%s\",\"role\":\"chat\",\"device_policy\":\"auto\",\"resident_bytes\":67108864,\"preload\":false,\"ttl_seconds\":300}"
+             "  ]"
+             "}",
+             gguf_path, gguf_path, gguf_path, gguf_path, gguf_path);
+
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char err[256] = {0};
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+            "Suite D catalog parse failed: %s", err);
+
+    E2eFactoryCtx fctx;
+    memset(&fctx, 0, sizeof(fctx));
+    snprintf(fctx.gguf_path, sizeof(fctx.gguf_path), "%s", gguf_path);
+
+    TriPiServerBackendFactory bfac;
+    memset(&bfac, 0, sizeof(bfac));
+    bfac.load_backend   = e2e_load_backend;
+    bfac.destroy_aux    = e2e_destroy_aux;
+    bfac.destroy_engine = e2e_destroy_engine;
+    bfac.user           = &fctx;
+
+    TriPiServerAppConfig cfg;
+    tripi_server_app_config_default(&cfg);
+    cfg.catalog           = &cat;
+    cfg.backend_factory   = &bfac;
+    cfg.ignore_env_auth   = true;
+    cfg.preload_models    = true;
+    cfg.shutdown_grace_ms = 5000u;
+
+    TriPiServerApp *app = NULL;
+    REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0 && app != NULL,
+            "Suite D tripi_server_app_init failed (CPU+GPU+NPU coexistence preload): %s", err);
+    tripi_model_catalog_free(&cat);
+
+    uint16_t port = 0u;
+    REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0 && port > 0u,
+            "Suite D start_loopback failed: %s", err);
+
+    /* Verify REAL TriPiDeviceLeaseRegistry is wired and holds NPU + GPU independently + 1 CPU */
+    TriPiServerModels *sm = tripi_server_app_models(app);
+    TriPiDeviceLeaseRegistry *dreg = tripi_server_models_device_registry(sm);
+    REQUIRE(dreg != NULL, "TriPiServerModels must be wired directly to real TriPiDeviceLeaseRegistry");
+    TriPiDevLeaseSnapshot lsnap;
+    tripi_dev_lease_snapshot_in(dreg, &lsnap);
+    CHECK(lsnap.active_accel_owners == 2u && lsnap.active_cpu_owners == 1u &&
+          lsnap.npu_owner_id != 0ULL && lsnap.gpu_owner_id != 0ULL &&
+          lsnap.npu_owner_id != lsnap.gpu_owner_id,
+          "real TriPiDeviceLeaseRegistry coexistence (accel=%u cpu=%u npu=%llu gpu=%llu)",
+          lsnap.active_accel_owners, lsnap.active_cpu_owners,
+          (unsigned long long)lsnap.npu_owner_id, (unsigned long long)lsnap.gpu_owner_id);
+
+    HttpResp r;
+
+    /* 1. /health, /metrics, /metrics/prometheus report device_reservations == 2 (CPU NOT counted!) */
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/health", NULL, NULL, &r) == 0 && r.status == 200,
+          "Suite D GET /health -> 200");
+    CHECK(r.body && strstr(r.body, "\"models_loaded\":3") != NULL &&
+          strstr(r.body, "\"device_reservations\":2") != NULL,
+          "Suite D /health reports 3 loaded and 2 accel reservations (got %s)", r.body ? r.body : "");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/metrics/prometheus", NULL, NULL, &r) == 0 && r.status == 200,
+          "Suite D GET /metrics/prometheus -> 200");
+    CHECK(r.body &&
+          strstr(r.body, "tripi_model_slot_device_reserved{model=\"e2e-cpu\"} 0\n") != NULL &&
+          strstr(r.body, "tripi_model_slot_device_reserved{model=\"e2e-gpu\"} 1\n") != NULL &&
+          strstr(r.body, "tripi_model_slot_device_reserved{model=\"e2e-npu-a\"} 1\n") != NULL,
+          "Suite D Prometheus slot device_reserved excludes CPU-only model");
+    http_resp_free(&r);
+
+    /* 2. Co-resident GPU and NPU models BOTH serve HTTP chat completions cleanly */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"e2e-gpu\",\"messages\":[{\"role\":\"user\",\"content\":\"hi gpu\"}],\"max_tokens\":16}",
+                           &r) == 0 && r.status == 200 && r.body && strstr(r.body, k_expected_reply) != NULL,
+          "Suite D POST /v1/chat/completions e2e-gpu -> 200");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"e2e-npu-a\",\"messages\":[{\"role\":\"user\",\"content\":\"hi npu-a\"}],\"max_tokens\":16}",
+                           &r) == 0 && r.status == 200 && r.body && strstr(r.body, k_expected_reply) != NULL,
+          "Suite D POST /v1/chat/completions e2e-npu-a -> 200");
+    http_resp_free(&r);
+
+    /* 3. Hold active lease on e2e-npu-a:
+     *    - mandatory e2e-npu-b MUST return HTTP 503 Service Unavailable + Retry-After header!
+     *    - device_policy="auto" e2e-auto MUST fall back to CPU and return HTTP 200 OK! */
+    TriPiModelLease held_npu_a;
+    memset(&held_npu_a, 0, sizeof(held_npu_a));
+    int lease_http = 0;
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, "e2e-npu-a", TRIPI_SRV_OP_CHAT, false,
+                                                    &held_npu_a, &lease_http, err, sizeof(err))
+            == TRIPI_SRV_MODELS_OK, "Suite D hold active lease on e2e-npu-a");
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"e2e-npu-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi npu-b\"}],\"max_tokens\":16}",
+                           &r) == 0 && r.status == 503,
+          "Suite D mandatory NPU conflict while active -> 503 (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    CHECK(r.headers && header_contains_ci(r.headers, "Retry-After: 1"),
+          "Suite D 503 mandatory device conflict MUST include Retry-After header (hdrs=%s)",
+          r.headers ? r.headers : "");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"e2e-auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hi auto\"}],\"max_tokens\":16}",
+                           &r) == 0 && r.status == 200 && r.body && strstr(r.body, k_expected_reply) != NULL,
+          "Suite D AUTO model degrades to CPU and serves 200 OK while NPU active (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/metrics/prometheus", NULL, NULL, &r) == 0 && r.status == 200,
+          "Suite D prom after auto fallback");
+    CHECK(r.body && strstr(r.body, "tripi_model_slot_device_reserved{model=\"e2e-auto\"} 0\n") != NULL,
+          "Suite D e2e-auto CPU fallback reports device_reserved == 0");
+    http_resp_free(&r);
+
+    /* 4. Release active lease on e2e-npu-a (now idle; e2e-gpu is ALSO idle and OLDER!):
+     *    POST e2e-npu-b MUST evict ONLY idle e2e-npu-a and preserve e2e-gpu + e2e-cpu! */
+    CHECK(tripi_server_models_release_lease(sm, &held_npu_a) == TRIPI_MM_OK, "Suite D release e2e-npu-a");
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"e2e-npu-b\",\"messages\":[{\"role\":\"user\",\"content\":\"hi npu-b now\"}],\"max_tokens\":16}",
+                           &r) == 0 && r.status == 200 && r.body && strstr(r.body, k_expected_reply) != NULL,
+          "Suite D e2e-npu-b evicts idle e2e-npu-a and serves 200 OK (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
+
+    /* Verify /v1/models reflects e2e-npu-b READY, e2e-npu-a EMPTY, e2e-gpu STILL READY! */
+    TriPiModelSnapshot sn_gpu, sn_na, sn_nb, sn_cpu;
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "e2e-gpu", &sn_gpu) == TRIPI_MM_OK &&
+          sn_gpu.state == TRIPI_MODEL_STATE_READY && sn_gpu.has_device_reservation,
+          "Suite D co-resident e2e-gpu preserved READY after NPU LRU eviction");
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "e2e-cpu", &sn_cpu) == TRIPI_MM_OK &&
+          sn_cpu.state == TRIPI_MODEL_STATE_READY && !sn_cpu.has_device_reservation,
+          "Suite D e2e-cpu preserved READY with has_device_reservation=false");
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "e2e-npu-a", &sn_na) == TRIPI_MM_OK &&
+          sn_na.state == TRIPI_MODEL_STATE_EMPTY && !sn_na.has_device_reservation,
+          "Suite D idle e2e-npu-a evicted cleanly to EMPTY");
+    CHECK(tripi_model_manager_snapshot(tripi_server_models_manager(sm), "e2e-npu-b", &sn_nb) == TRIPI_MM_OK &&
+          sn_nb.state == TRIPI_MODEL_STATE_READY && sn_nb.has_device_reservation,
+          "Suite D e2e-npu-b READY with NPU reservation");
+
+    tripi_dev_lease_snapshot_in(dreg, &lsnap);
+    CHECK(lsnap.active_accel_owners == 2u && lsnap.npu_owner_id != 0ULL && lsnap.gpu_owner_id != 0ULL,
+          "Suite D real TriPiDeviceLeaseRegistry holds e2e-npu-b + e2e-gpu simultaneously");
+
+    CHECK(tripi_server_app_shutdown(app) == 0, "Suite D graceful shutdown");
+    CHECK(atomic_load(&fctx.load_calls) == atomic_load(&fctx.destroy_calls) &&
+          atomic_load(&fctx.load_calls) == 5,
+          "Suite D balanced load/destroy across all 5 models (load=%d destroy=%d)",
+          atomic_load(&fctx.load_calls), atomic_load(&fctx.destroy_calls));
+    printf("  [PASS] Suite D Phase 3A-3 multi-model per-domain coexistence, 503 Retry-After, AUTO->CPU fallback & idle NPU LRU eviction\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -1963,6 +2135,7 @@ int main(int argc, char **argv) {
     run_plaintext_e2e_suite(gguf_path);
     run_tls_e2e_suite(workdir, gguf_path);
     run_phase1_security_e2e_suite(gguf_path);
+    run_phase3a_multimodel_device_lease_e2e_suite(gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

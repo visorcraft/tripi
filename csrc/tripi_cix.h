@@ -62,6 +62,45 @@ int  tripi_init_pool(int n_threads, const int *cpu_ids);
 void tripi_set_worker_weights(int geo_bucket, const double *weights);
 void tripi_shutdown(void);
 
+// Explicit per-instance CIX compute & Vulkan handle (owns TriPiVkContext + TriPiExecutor).
+typedef struct TriPiCixCtx TriPiCixCtx;
+TriPiCixCtx *tripi_cix_ctx_create(int n_threads, const int *cpu_ids);
+void         tripi_cix_ctx_destroy(TriPiCixCtx *ctx);
+int          tripi_cix_ctx_init_pool(TriPiCixCtx *ctx, int n_threads, const int *cpu_ids);
+void         tripi_cix_ctx_set_worker_weights(TriPiCixCtx *ctx, int geo_bucket, const double *weights);
+int          tripi_cix_ctx_is_gpu_faulted(const TriPiCixCtx *ctx);
+void         tripi_cix_ctx_head_launch(TriPiCixCtx *ctx, const float *h_raw, const float *w_out,
+                                       float eps, int M);
+void         tripi_cix_ctx_head_wait(TriPiCixCtx *ctx, int M,
+                                     float *gpu_max, int32_t *gpu_id,
+                                     float *cpu_max, int32_t *cpu_id,
+                                     double *out_gpu_ms, double *out_cpu_ms);
+int          tripi_cix_ctx_chain_arm(TriPiCixCtx *ctx, const TriPiChainStep *steps, int n_steps,
+                                     volatile int32_t *req_lines, volatile int32_t *ack_word,
+                                     int n_req_lines);
+void         tripi_cix_ctx_chain_cancel(TriPiCixCtx *ctx);
+int          tripi_cix_ctx_chain_wait(TriPiCixCtx *ctx, TriPiChainStats *out_stats);
+double       tripi_cix_ctx_bench_gemm(TriPiCixCtx *ctx, const uint8_t *w_packed, int fmt,
+                                      int N, int K, int M, const float *x_f32, float *out_f32, int reps);
+void         tripi_cix_ctx_q8_0_fp32_logits(TriPiCixCtx *ctx, const uint8_t *emb_q8_0, const float *hn,
+                                            int V, int H, float *out_logits);
+int          tripi_cix_ctx_q8_0_fp32_topk(TriPiCixCtx *ctx, const uint8_t *emb_q8_0, const float *hn,
+                                          int V, int H, int top_k, float repeat_penalty,
+                                          const int32_t *recent_ids, int n_recent,
+                                          int32_t *out_ids, float *out_vals);
+void         tripi_cix_ctx_q4_k_fp32_logits(TriPiCixCtx *ctx, const uint8_t *emb_q4_k, const float *hn,
+                                            int V, int H, float *out_logits);
+int          tripi_cix_ctx_q4_k_fp32_topk(TriPiCixCtx *ctx, const uint8_t *emb_q4_k, const float *hn,
+                                          int V, int H, int top_k, float repeat_penalty,
+                                          const int32_t *recent_ids, int n_recent,
+                                          int32_t *out_ids, float *out_vals);
+void         tripi_cix_ctx_q6_k_fp32_logits(TriPiCixCtx *ctx, const uint8_t *emb_q6_k, const float *hn,
+                                            int V, int H, float *out_logits);
+int          tripi_cix_ctx_q6_k_fp32_topk(TriPiCixCtx *ctx, const uint8_t *emb_q6_k, const float *hn,
+                                          int V, int H, int top_k, float repeat_penalty,
+                                          const int32_t *recent_ids, int n_recent,
+                                          int32_t *out_ids, float *out_vals);
+
 // Zero-copy ARM64 cache maintenance for direct NPU DDR buffer access
 void tripi_inval(void *ptr, size_t nbytes);
 void tripi_clean(void *ptr, size_t nbytes);
@@ -310,6 +349,15 @@ typedef struct {
     uint32_t max_wg_invocations;
     uint64_t coherent_heap_bytes;
 } TriPiGpuCaps;
+
+int  tripi_cix_ctx_gpu_query_caps(TriPiCixCtx *ctx, TriPiGpuCaps *out);
+int  tripi_cix_ctx_gpu_shared_bank_init_owned(
+    TriPiCixCtx *ctx, const char *spv_dir, uint32_t n_layers, uint32_t H, uint32_t FF, uint32_t max_M,
+    uint64_t *out_token
+);
+int  tripi_cix_ctx_gpu_shared_bank_submit(TriPiCixCtx *ctx, int layer, const float *h_in, int M);
+int  tripi_cix_ctx_gpu_shared_bank_wait_add(TriPiCixCtx *ctx, int M, float *out_accum);
+void tripi_cix_ctx_gpu_shared_bank_free_owned(TriPiCixCtx *ctx, uint64_t owner_token);
 
 int  tripi_gpu_query_caps(TriPiGpuCaps *out);
 int  tripi_gpu_attn_init(

@@ -23,13 +23,17 @@ from tripi import (
     EngineConfig,
     GenOptions,
     GenParams,
+    LogitBias,
+    LogprobAlt,
     Policy,
+    TokenLogprob,
     TriPiAbiError,
     TriPiClosedError,
     TriPiEngineError,
     TriPiLibraryNotFoundError,
     inspect_ctypes_layout,
     load_library,
+    verify_lp64_layout,
 )
 
 
@@ -134,6 +138,7 @@ class TestLibraryDiscoveryAndAbiNegotiation(unittest.TestCase):
         self.assertEqual((lib.abi_major, lib.abi_minor), (1, 0))
         self.assertFalse(lib.has_abi_v1_1)
         self.assertFalse(lib.has_abi_v1_2)
+        self.assertFalse(lib.has_abi_v1_3)
         self.assertIsNone(lib.tripi_abi_engine_generate_ids_ex)
         self.assertIsNone(lib.tripi_abi_engine_encode)
 
@@ -165,6 +170,31 @@ class TestLibraryDiscoveryAndAbiNegotiation(unittest.TestCase):
             with self.assertRaises(TriPiAbiError):
                 eng.decode_piece(1)
 
+    def test_v12_only_dso_degrades_v13_options_cleanly(self) -> None:
+        v12_only_dir = os.environ.get("TRIPI_TEST_LIB_V12_ONLY", "").strip()
+        if not v12_only_dir:
+            self.skipTest("TRIPI_TEST_LIB_V12_ONLY not set")
+        with self.assertRaises(TriPiAbiError):
+            load_library(lib_dir=v12_only_dir, min_abi_version=TRIPI_ENGINE_ABI_V1_3)
+
+        lib = load_library(lib_dir=v12_only_dir, min_abi_version=TRIPI_ENGINE_ABI_V1_2)
+        self.assertEqual(lib.abi_version, TRIPI_ENGINE_ABI_V1_2)
+        self.assertTrue(lib.has_abi_v1_1)
+        self.assertTrue(lib.has_abi_v1_2)
+        self.assertFalse(lib.has_abi_v1_3)
+
+        with Engine("/virtual/v12_only.gguf", lib=lib, tmax=512) as eng:
+            # v1.1/v1.2 default GenOptions (64-byte struct) succeeds on v1.2 DSO
+            res = eng.generate_ids_ex([1, 2], GenParams(max_new=2), GenOptions())
+            self.assertEqual(len(res.ids), 2)
+            # v1.3 sampler / logprob controls raise TriPiAbiError on pre-v1.3 DSO
+            with self.assertRaises(TriPiAbiError):
+                eng.generate_ids_ex([1, 2], GenParams(max_new=2), GenOptions(min_p=0.1))
+            with self.assertRaises(TriPiAbiError):
+                eng.generate_ids_ex([1, 2], GenParams(max_new=2), GenOptions(logprobs=True, top_logprobs=2))
+            with self.assertRaises(TriPiAbiError):
+                eng.generate_ids_ex([1, 2], GenParams(max_new=2), GenOptions(logit_biases={1: 1.0}))
+
 
 class TestV12EngineConformance(unittest.TestCase):
     @classmethod
@@ -178,9 +208,11 @@ class TestV12EngineConformance(unittest.TestCase):
         cls.lib = load_library(lib_dir=v12_dir, min_abi_version=TRIPI_ENGINE_ABI_V1_2)
 
     def test_abi_version_and_env_discovery(self) -> None:
+        verify_lp64_layout()
         self.assertEqual(self.lib.abi_version, TRIPI_ENGINE_ABI_V1_3)
         self.assertTrue(self.lib.has_abi_v1_1)
         self.assertTrue(self.lib.has_abi_v1_2)
+        self.assertTrue(self.lib.has_abi_v1_3)
         self.assertEqual(self.lib.version_string, tripi.__version__)
         self.assertIn("dense", self.lib.registry_names())
 
@@ -482,6 +514,183 @@ class TestV12EngineConformance(unittest.TestCase):
                 th.join(timeout=30.0)
                 self.assertFalse(th.is_alive(), "worker thread hung")
             self.assertEqual(errors, [], f"Concurrent thread serialization failures: {errors!r}")
+
+    def test_abi_v13_sampler_controls_logit_biases_and_logprob_callback(self) -> None:
+        returned_addrs = []
+        freed_addrs = []
+        orig_free = self.lib.tripi_abi_free
+        orig_gen_ex = self.lib.tripi_abi_engine_generate_ids_ex
+
+        def spy_gen_ex(*args):
+            rc = orig_gen_ex(*args)
+            out_ptr_ref = args[7]
+            if out_ptr_ref is not None:
+                val = out_ptr_ref._obj.value
+                if val:
+                    returned_addrs.append(int(val))
+            return rc
+
+        def spy_free(ptr: ctypes.c_void_p) -> None:
+            addr = ptr.value if isinstance(ptr, ctypes.c_void_p) else int(ptr or 0)
+            freed_addrs.append(addr)
+            orig_free(ptr)
+
+        self.lib.tripi_abi_engine_generate_ids_ex = spy_gen_ex
+        self.lib.tripi_abi_free = spy_free
+        try:
+            with Engine(self.gguf_path, lib=self.lib, tmax=512) as eng:
+                prompt = [5, 17, 29]
+                params = GenParams(max_new=4, temperature=0.0, seed=42)
+
+                # 1. Strong positive logit_bias via dict forces target token 42 via real tripi_sampler.c
+                lp_events: list[TokenLogprob] = []
+                opts_bias_dict = GenOptions(
+                    min_p=0.05,
+                    typical_p=0.95,
+                    presence_penalty=0.25,
+                    frequency_penalty=0.15,
+                    penalty_window=32,
+                    logit_biases={42: 50.0, 43: 10.0},
+                    logprobs=True,
+                    top_logprobs=3,
+                    logprob_callback=lambda ev: lp_events.append(ev),
+                )
+                res_dict = eng.generate_ids_ex(prompt, params, opts_bias_dict)
+                self.assertEqual(len(res_dict.ids), 4)
+                self.assertEqual(res_dict.ids[0], 42)
+                self.assertEqual(len(lp_events), 4)
+                for idx, ev in enumerate(lp_events):
+                    self.assertIsInstance(ev, TokenLogprob)
+                    self.assertEqual(ev.token_id, res_dict.ids[idx])
+                    self.assertIsInstance(ev.utf8_bytes, bytes)
+                    self.assertLessEqual(ev.logprob, 0.0)
+                    self.assertGreater(ev.draw_prob, 0.0)
+                    self.assertLessEqual(ev.draw_prob, 1.0001)
+                    self.assertEqual(len(ev.top_alternatives), 3)
+                    for alt in ev.top_alternatives:
+                        self.assertIsInstance(alt, LogprobAlt)
+                        self.assertIsInstance(alt.utf8_bytes, bytes)
+                        self.assertLessEqual(alt.logprob, 0.0)
+                    # Top alternatives must be sorted descending by logprob
+                    self.assertGreaterEqual(
+                        ev.top_alternatives[0].logprob, ev.top_alternatives[1].logprob
+                    )
+                    self.assertGreaterEqual(
+                        ev.top_alternatives[1].logprob, ev.top_alternatives[2].logprob
+                    )
+                # Confirm borrowed utf8_bytes survived callback return as copied Python bytes
+                self.assertEqual(lp_events[0].utf8_bytes, b"*")  # ASCII 42 == '*'
+
+                # 2. Sequence of LogitBias & (token_id, bias) tuples + logprob_callback kwarg
+                eng.reset()
+                lp_kw: list[TokenLogprob] = []
+                res_seq = eng.generate_ids_ex(
+                    prompt,
+                    params,
+                    GenOptions(
+                        logit_biases=[LogitBias(44, 50.0), (45, 10.0)],
+                        logprobs=True,
+                        top_logprobs=2,
+                    ),
+                    logprob_callback=lambda ev: lp_kw.append(ev),
+                )
+                self.assertEqual(res_seq.ids[0], 44)
+                self.assertEqual(len(lp_kw), 4)
+                self.assertEqual(len(lp_kw[0].top_alternatives), 2)
+
+                # 3. Convenience: passing logprob_callback with options=None auto-enables v1.3 logprobs
+                eng.reset()
+                lp_auto: list[TokenLogprob] = []
+                res_auto = eng.generate_ids_ex(
+                    prompt,
+                    GenParams(max_new=3, temperature=0.8, top_k=20, top_p=0.9, seed=77),
+                    None,
+                    logprob_callback=lambda ev: lp_auto.append(ev),
+                )
+                self.assertEqual(len(res_auto.ids), 3)
+                self.assertEqual(len(lp_auto), 3)
+
+                # 4. Logprob callback cancellation (return True on 2nd token)
+                eng.reset()
+                cancel_lps: list[TokenLogprob] = []
+
+                def cancel_lp(ev: TokenLogprob):
+                    cancel_lps.append(ev)
+                    return len(cancel_lps) >= 2
+
+                res_cancel = eng.generate_ids_ex(
+                    prompt,
+                    GenParams(max_new=5, temperature=0.0, seed=42),
+                    GenOptions(logprobs=True, top_logprobs=2, logprob_callback=cancel_lp),
+                )
+                self.assertEqual(len(cancel_lps), 2)
+                self.assertEqual(len(res_cancel.ids), 2)
+                self.assertEqual(res_cancel.stats.finish_reason, "cancelled")
+
+                # 5. Logprob callback exception: frees exact native buffer, unlocks engine, re-raises
+                frees_before = len(freed_addrs)
+                exc_lps: list[TokenLogprob] = []
+
+                def exploding_lp(ev: TokenLogprob):
+                    exc_lps.append(ev)
+                    if len(exc_lps) == 2:
+                        raise _CustomCallbackError("logprob callback boom on token 2")
+                    return 0
+
+                with self.assertRaises(_CustomCallbackError) as lp_exc:
+                    eng.generate_ids_ex(
+                        prompt,
+                        GenParams(max_new=5, temperature=0.0, seed=42),
+                        GenOptions(logprobs=True, top_logprobs=2, logprob_callback=exploding_lp),
+                    )
+                self.assertEqual(str(lp_exc.exception), "logprob callback boom on token 2")
+                self.assertEqual(len(exc_lps), 2)
+                self.assertEqual(len(freed_addrs), frees_before + 1)
+                self.assertEqual(freed_addrs, returned_addrs)
+
+                # Engine remains healthy after logprob callback exception
+                res_after = eng.generate_ids_ex(
+                    prompt, GenParams(max_new=2, temperature=0.0, seed=9), GenOptions(logprobs=True)
+                )
+                self.assertEqual(len(res_after.ids), 2)
+                self.assertEqual(freed_addrs, returned_addrs)
+
+                # 6. Validation errors: conflicting callback args, pre-v1.3 version with v1.3 fields,
+                #    logprob_callback with logprobs=False, OOB logit bias, bad range min_p/top_logprobs
+                with self.assertRaises(ValueError):
+                    eng.generate_ids_ex(
+                        prompt,
+                        params,
+                        GenOptions(logprobs=True, logprob_callback=lambda ev: None),
+                        logprob_callback=lambda ev: None,
+                    )
+                with self.assertRaises(ValueError):
+                    eng.generate_ids_ex(
+                        prompt,
+                        params,
+                        GenOptions(abi_version=TRIPI_ENGINE_ABI_V1_2, min_p=0.1),
+                    )
+                with self.assertRaises(TriPiEngineError):
+                    eng.generate_ids_ex(
+                        prompt,
+                        params,
+                        GenOptions(logprobs=False, logprob_callback=lambda ev: None),
+                    )
+                with self.assertRaises(TriPiEngineError):
+                    eng.generate_ids_ex(
+                        prompt, params, GenOptions(logit_biases={999999: 1.0})
+                    )
+                with self.assertRaises(TriPiEngineError):
+                    eng.generate_ids_ex(prompt, params, GenOptions(min_p=1.5))
+                with self.assertRaises(TriPiEngineError):
+                    eng.generate_ids_ex(prompt, params, GenOptions(logprobs=True, top_logprobs=25))
+                with self.assertRaises(TypeError):
+                    eng.generate_ids_ex(
+                        prompt, params, GenOptions(logit_biases="bad")  # type: ignore[arg-type]
+                    )
+        finally:
+            self.lib.tripi_abi_engine_generate_ids_ex = orig_gen_ex
+            self.lib.tripi_abi_free = orig_free
 
 
 if __name__ == "__main__":

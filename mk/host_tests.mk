@@ -285,7 +285,7 @@ test-audio-video-unit:
 	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_audio_video_unit.c csrc/tripi_audio.c csrc/tripi_video_gen.c csrc/tripi_json.c csrc/tripi_hash.c -lm -pthread,)
 
 test-cascade-hybrid-unit:
-	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_cascade_hybrid_unit.c csrc/tripi_nemotron_h.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_hybrid_cache.c -lm -pthread,)
+	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_cascade_hybrid_unit.c csrc/tripi_nemotron_h.c csrc/tripi_executor.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_hybrid_cache.c -lm -pthread,)
 
 test-qwen4-hybrid-unit:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_qwen4_hybrid_unit.c csrc/tripi_qwen4_mhsp.c csrc/tripi_hybrid_cache.c csrc/tripi_hash.c -lm -pthread,)

@@ -16,7 +16,9 @@
 
 #include "tripi_ideogram4.h"
 #include "tripi_arm_bfmmla.h"
+#include "tripi_executor.h"
 #include "tripi_json.h"
+#include "tripi_math_neon.h"
 #include "tripi_png.h"
 
 #include <ctype.h>
@@ -189,140 +191,52 @@ static inline bool i4_fp32_ref_enabled(void) {
 }
 
 /* =========================================================================
- * 2b. Persistent Thread Pool (I4ThreadPool)
+ * 2b. Owned TriPiExecutor Thread Pool Adapter (I4ThreadPool)
  * ========================================================================= */
 
 typedef void (*I4PoolFn)(int tid, int n_workers, void *ctx);
 
 typedef struct I4ThreadPool I4ThreadPool;
 
-typedef struct {
-    I4ThreadPool *pool;
-    int           tid;
-} I4PoolWorkerArg;
-
 struct I4ThreadPool {
-    int              n_threads;      /* total workers including caller (tid=0) */
-    int              n_spawned;      /* background pthreads (tid = 1..n_spawned) */
-    pthread_t       *threads;
-    I4PoolWorkerArg *args;
-    pthread_mutex_t  dispatch_mu;
-    pthread_mutex_t  mu;
-    pthread_cond_t   cv_work;
-    pthread_cond_t   cv_done;
-    uint64_t         gen;
-    int              done_count;
-    bool             shutdown;
-    I4PoolFn         fn;
-    void            *ctx;
-    int              cur_n_workers;
+    int            n_threads;      /* total workers including caller (tid=0) */
+    TriPiExecutor *exec;
 };
-
-static void *i4_pool_worker_main(void *arg) {
-    I4PoolWorkerArg *wa = (I4PoolWorkerArg *)arg;
-    I4ThreadPool *p = wa->pool;
-    int tid = wa->tid;
-    uint64_t my_gen = 0;
-
-    pthread_mutex_lock(&p->mu);
-    for (;;) {
-        while (!p->shutdown && p->gen == my_gen) {
-            pthread_cond_wait(&p->cv_work, &p->mu);
-        }
-        if (p->shutdown) break;
-        my_gen = p->gen;
-        int n_workers = p->cur_n_workers;
-        I4PoolFn fn = p->fn;
-        void *ctx = p->ctx;
-        pthread_mutex_unlock(&p->mu);
-
-        if (tid < n_workers && fn) {
-            fn(tid, n_workers, ctx);
-        }
-
-        pthread_mutex_lock(&p->mu);
-        p->done_count++;
-        if (p->done_count >= p->n_spawned) {
-            pthread_cond_signal(&p->cv_done);
-        }
-    }
-    pthread_mutex_unlock(&p->mu);
-    return NULL;
-}
 
 static void i4_pool_destroy(I4ThreadPool *p) {
     if (!p) return;
-    if (p->n_spawned > 0) {
-        pthread_mutex_lock(&p->mu);
-        p->shutdown = true;
-        pthread_cond_broadcast(&p->cv_work);
-        pthread_mutex_unlock(&p->mu);
-        for (int i = 0; i < p->n_spawned; i++) {
-            pthread_join(p->threads[i], NULL);
-        }
-    }
-    free(p->threads);
-    free(p->args);
-    pthread_cond_destroy(&p->cv_done);
-    pthread_cond_destroy(&p->cv_work);
-    pthread_mutex_destroy(&p->mu);
-    pthread_mutex_destroy(&p->dispatch_mu);
+    tripi_executor_destroy(p->exec);
+    p->exec = NULL;
     free(p);
 }
 
 static I4ThreadPool *i4_pool_create(int n_threads) {
     if (n_threads <= 1) return NULL;
-    if (n_threads > 64) n_threads = 64;
+    if (n_threads > TRIPI_EXEC_MAX_THREADS) n_threads = TRIPI_EXEC_MAX_THREADS;
     I4ThreadPool *p = (I4ThreadPool *)calloc(1, sizeof(*p));
     if (!p) return NULL;
-    if (pthread_mutex_init(&p->dispatch_mu, NULL) != 0) {
+
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = n_threads;
+    cfg.pin_caller = false;
+
+    p->exec = tripi_executor_create(&cfg);
+    if (!p->exec) {
         free(p);
         return NULL;
     }
-    if (pthread_mutex_init(&p->mu, NULL) != 0) {
-        pthread_mutex_destroy(&p->dispatch_mu);
-        free(p);
-        return NULL;
-    }
-    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
-        pthread_mutex_destroy(&p->mu);
-        pthread_mutex_destroy(&p->dispatch_mu);
-        free(p);
-        return NULL;
-    }
-    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
-        pthread_cond_destroy(&p->cv_work);
-        pthread_mutex_destroy(&p->mu);
-        pthread_mutex_destroy(&p->dispatch_mu);
-        free(p);
-        return NULL;
-    }
-    int bg = n_threads - 1;
-    p->threads = (pthread_t *)calloc((size_t)bg, sizeof(pthread_t));
-    p->args    = (I4PoolWorkerArg *)calloc((size_t)bg, sizeof(I4PoolWorkerArg));
-    if (!p->threads || !p->args) {
+    p->n_threads = tripi_executor_get_spawned_threads(p->exec);
+    if (p->n_threads <= 1) {
         i4_pool_destroy(p);
         return NULL;
     }
-    for (int i = 0; i < bg; i++) {
-        p->args[i].pool = p;
-        p->args[i].tid  = i + 1;
-        if (pthread_create(&p->threads[i], NULL, i4_pool_worker_main, &p->args[i]) != 0) {
-            break;
-        }
-        p->n_spawned = i + 1;
-    }
-    if (p->n_spawned == 0) {
-        i4_pool_destroy(p);
-        return NULL;
-    }
-    p->n_threads = p->n_spawned + 1;
     return p;
 }
 
 static void i4_pool_run(I4ThreadPool *p, int req_workers, I4PoolFn fn, void *ctx) {
     if (!fn) return;
-    if (!p || p->n_spawned == 0 || req_workers <= 1) {
+    if (!p || !p->exec || p->n_threads <= 1 || req_workers <= 1) {
         fn(0, 1, ctx);
         return;
     }
@@ -332,24 +246,10 @@ static void i4_pool_run(I4ThreadPool *p, int req_workers, I4PoolFn fn, void *ctx
         fn(0, 1, ctx);
         return;
     }
-    pthread_mutex_lock(&p->dispatch_mu);
-    pthread_mutex_lock(&p->mu);
-    p->fn            = fn;
-    p->ctx           = ctx;
-    p->cur_n_workers = nw;
-    p->done_count    = 0;
-    p->gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
-
-    fn(0, nw, ctx);
-
-    pthread_mutex_lock(&p->mu);
-    while (p->done_count < p->n_spawned) {
-        pthread_cond_wait(&p->cv_done, &p->mu);
+    if (tripi_executor_get_active_threads(p->exec) != nw) {
+        tripi_executor_set_active_threads(p->exec, nw);
     }
-    pthread_mutex_unlock(&p->mu);
-    pthread_mutex_unlock(&p->dispatch_mu);
+    tripi_executor_dispatch(p->exec, fn, ctx);
 }
 
 /* SplitMix64 + Box-Muller deterministic Gaussian PRNG. */
@@ -732,20 +632,13 @@ void tripi_i4_apply_rope_inplace(
     const float *cos_tbl,
     const float *sin_tbl
 ) {
-    int half = head_dim / 2;
+    if (!qk || !cos_tbl || !sin_tbl || num_heads <= 0 || seq_len <= 0 || head_dim < 2) return;
     for (int h = 0; h < num_heads; h++) {
         for (int l = 0; l < seq_len; l++) {
             float *v = qk + ((size_t)h * (size_t)seq_len + (size_t)l) * (size_t)head_dim;
             const float *c = cos_tbl + (size_t)l * (size_t)head_dim;
             const float *s = sin_tbl + (size_t)l * (size_t)head_dim;
-            for (int i = 0; i < half; i++) {
-                float x1 = v[i];
-                float x2 = v[i + half];
-                float ci = c[i];
-                float si = s[i];
-                v[i]        = x1 * ci - x2 * si;
-                v[i + half] = x2 * ci + x1 * si;
-            }
+            tripi_rope_neox_head_f32(v, c, s, (size_t)head_dim);
         }
     }
 }
@@ -1700,17 +1593,11 @@ static void i4_rms_norm(
     float eps,
     float *out
 ) {
+    if (!x || !out || rows <= 0 || dim <= 0) return;
     for (int r = 0; r < rows; r++) {
         const float *xr = x + (size_t)r * (size_t)dim;
         float *yr = out + (size_t)r * (size_t)dim;
-        double ss = 0.0;
-        for (int i = 0; i < dim; i++) ss += (double)xr[i] * (double)xr[i];
-        float inv = 1.0f / sqrtf((float)(ss / (double)dim) + eps);
-        if (weight) {
-            for (int i = 0; i < dim; i++) yr[i] = xr[i] * inv * weight[i];
-        } else {
-            for (int i = 0; i < dim; i++) yr[i] = xr[i] * inv;
-        }
+        tripi_rmsnorm_f32(yr, xr, weight, (size_t)dim, eps);
     }
 }
 
@@ -5750,21 +5637,47 @@ static int i4_tokenize_prompt(
 
 /* Apply 1D NeoX split-half RoPE to [n_heads, seq_len, head_dim]. */
 static void i4_qwen_apply_rope_1d(float *x, int n_heads, int seq_len, int head_dim, double rope_theta) {
-    int half = head_dim / 2;
+    if (!x || n_heads <= 0 || seq_len <= 0 || head_dim < 2) return;
+    const int half = head_dim / 2;
+    float cs_stack[256], sn_stack[256];
+    float *cs = cs_stack, *sn = sn_stack;
+    if (half > 256) {
+        cs = (float *)malloc((size_t)half * sizeof(float));
+        sn = (float *)malloc((size_t)half * sizeof(float));
+        if (!cs || !sn) {
+            free(cs);
+            free(sn);
+            for (int t = 0; t < seq_len; t++) {
+                for (int i = 0; i < half; i++) {
+                    double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)head_dim);
+                    double ang = (double)t * inv_freq;
+                    float c = (float)cos(ang), s = (float)sin(ang);
+                    for (int h = 0; h < n_heads; h++) {
+                        float *v = x + ((size_t)h * (size_t)seq_len + (size_t)t) * (size_t)head_dim;
+                        float x0 = v[i], x1 = v[i + half];
+                        v[i]        = x0 * c - x1 * s;
+                        v[i + half] = x1 * c + x0 * s;
+                    }
+                }
+            }
+            return;
+        }
+    }
     for (int t = 0; t < seq_len; t++) {
         for (int i = 0; i < half; i++) {
             double inv_freq = 1.0 / pow(rope_theta, (double)(2 * i) / (double)head_dim);
             double ang = (double)t * inv_freq;
-            float c = (float)cos(ang);
-            float s = (float)sin(ang);
-            for (int h = 0; h < n_heads; h++) {
-                float *v = x + ((size_t)h * (size_t)seq_len + (size_t)t) * (size_t)head_dim;
-                float x0 = v[i];
-                float x1 = v[i + half];
-                v[i]        = x0 * c - x1 * s;
-                v[i + half] = x1 * c + x0 * s;
-            }
+            cs[i] = (float)cos(ang);
+            sn[i] = (float)sin(ang);
         }
+        for (int h = 0; h < n_heads; h++) {
+            float *v = x + ((size_t)h * (size_t)seq_len + (size_t)t) * (size_t)head_dim;
+            tripi_rope_neox_head_f32(v, cs, sn, (size_t)head_dim);
+        }
+    }
+    if (cs != cs_stack) {
+        free(cs);
+        free(sn);
     }
 }
 

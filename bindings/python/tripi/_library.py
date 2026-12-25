@@ -12,6 +12,7 @@ from ._abi import (
     TRIPI_ENGINE_ABI_V1_0,
     TRIPI_ENGINE_ABI_V1_1,
     TRIPI_ENGINE_ABI_V1_2,
+    TRIPI_ENGINE_ABI_V1_3,
     TriPiAbiEngineConfig,
     TriPiAbiEngineInfo,
     TriPiAbiGenOptions,
@@ -210,6 +211,10 @@ class TriPiLibrary:
         if self.has_abi_v1_2:
             self._bind_v1_2()
 
+        # Step 6: Negotiate v1.3 (128-byte TriPiAbiGenOptions sampler & logprob extensions;
+        # no additional function exports beyond v1.2).
+        self.has_abi_v1_3: bool = int(check_abi(TRIPI_ENGINE_ABI_V1_3, None)) == 0
+
     def _bind(self, name: str, argtypes: list, restype) -> object:
         try:
             fn = getattr(self._cdll, name)
@@ -407,6 +412,13 @@ class TriPiLibrary:
         if not self.has_abi_v1_2:
             raise TriPiAbiError(
                 f"{operation}() requires libtripi_engine ABI >= {format_abi_version(TRIPI_ENGINE_ABI_V1_2)}, "
+                f"but loaded {self.path} provides ABI {format_abi_version(self.abi_version)}"
+            )
+
+    def require_abi_v1_3(self, operation: str) -> None:
+        if not self.has_abi_v1_3:
+            raise TriPiAbiError(
+                f"{operation}() requires libtripi_engine ABI >= {format_abi_version(TRIPI_ENGINE_ABI_V1_3)}, "
                 f"but loaded {self.path} provides ABI {format_abi_version(self.abi_version)}"
             )
 

@@ -119,6 +119,81 @@ int tripi_device_policy_parse(const char *s, TriPiDevicePolicy *out) {
     return 0;
 }
 
+uint32_t tripi_model_spec_default_domains(const TriPiCatalogModelSpec *spec) {
+    if (!spec) return TRIPI_LEASE_DEV_CPU;
+    if (spec->role == TRIPI_MODEL_ROLE_EMBED_STATIC) return TRIPI_LEASE_DEV_CPU;
+    switch (spec->device_policy) {
+        case TRIPI_DEV_POLICY_CPU:
+            return TRIPI_LEASE_DEV_CPU;
+        case TRIPI_DEV_POLICY_NPU:
+            return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU;
+        case TRIPI_DEV_POLICY_GPU: {
+            uint32_t d = TRIPI_LEASE_DEV_CPU;
+            if (spec->role == TRIPI_MODEL_ROLE_VISION ||
+                (spec->mmproj_path && spec->mmproj_path[0])) {
+                d |= TRIPI_LEASE_DEV_GPU_HEAD | TRIPI_LEASE_DEV_GPU_VISION;
+            } else if (spec->role == TRIPI_MODEL_ROLE_IMAGE) {
+                d |= TRIPI_LEASE_DEV_GPU_AUX;
+            } else {
+                d |= TRIPI_LEASE_DEV_GPU_HEAD;
+            }
+            if (spec->drafter_path && spec->drafter_path[0]) {
+                d |= TRIPI_LEASE_DEV_GPU_AUX;
+            }
+            return d;
+        }
+        case TRIPI_DEV_POLICY_ACCEL: {
+            uint32_t d = TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU | TRIPI_LEASE_DEV_GPU_HEAD;
+            if (spec->role == TRIPI_MODEL_ROLE_VISION ||
+                (spec->mmproj_path && spec->mmproj_path[0])) {
+                d |= TRIPI_LEASE_DEV_GPU_VISION;
+            }
+            if (spec->drafter_path && spec->drafter_path[0]) {
+                d |= TRIPI_LEASE_DEV_GPU_AUX;
+            }
+            return d;
+        }
+        case TRIPI_DEV_POLICY_AUTO:
+        default: {
+            uint32_t d = TRIPI_LEASE_DEV_CPU;
+            bool has_lora   = (spec->lora_path != NULL && spec->lora_path[0] != '\0');
+            bool has_stream = (spec->stream_path != NULL && spec->stream_path[0] != '\0');
+            if (spec->npu_policy == TRIPI_POLICY_ON) {
+                d |= TRIPI_LEASE_DEV_NPU;
+            } else if (spec->npu_policy == TRIPI_POLICY_AUTO && !has_lora && !has_stream) {
+                if (spec->role == TRIPI_MODEL_ROLE_CHAT ||
+                    spec->role == TRIPI_MODEL_ROLE_COMPLETION ||
+                    spec->role == TRIPI_MODEL_ROLE_VISION ||
+                    spec->role == TRIPI_MODEL_ROLE_IMAGE ||
+                    spec->role == TRIPI_MODEL_ROLE_DETECT ||
+                    (spec->tnpu_path && spec->tnpu_path[0]) ||
+                    (spec->npu_cache_dir && spec->npu_cache_dir[0])) {
+                    d |= TRIPI_LEASE_DEV_NPU;
+                }
+            }
+            if (spec->gpu_head_policy == TRIPI_POLICY_ON ||
+                spec->gpu_head_policy == TRIPI_POLICY_AUTO ||
+                spec->gpu_head_frac > 0.0f) {
+                d |= TRIPI_LEASE_DEV_GPU_HEAD;
+            }
+            if ((spec->role == TRIPI_MODEL_ROLE_VISION ||
+                 (spec->mmproj_path && spec->mmproj_path[0])) &&
+                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+                d |= TRIPI_LEASE_DEV_GPU_VISION;
+            }
+            if (spec->role == TRIPI_MODEL_ROLE_IMAGE &&
+                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+                d |= TRIPI_LEASE_DEV_GPU_AUX;
+            }
+            if (spec->drafter_path && spec->drafter_path[0] &&
+                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+                d |= TRIPI_LEASE_DEV_GPU_AUX;
+            }
+            return d;
+        }
+    }
+}
+
 const char *tripi_model_state_name(TriPiModelState state) {
     switch (state) {
         case TRIPI_MODEL_STATE_EMPTY:     return "EMPTY";
@@ -1494,7 +1569,8 @@ typedef struct {
     uint64_t            generation;
     void               *runtime;
     void               *dev_handle;
-    bool                has_device_reservation;
+    bool                has_dev_handle;    /* true iff dev_handle requires device_release() */
+    uint32_t            reserved_domains;  /* granted TRIPI_LEASE_DEV_* mask */
 
     /* Memory accounting (all guarded by m->mu) */
     uint64_t            reserved_bytes;
@@ -1540,7 +1616,7 @@ typedef struct {
     size_t   entry_index;
     void    *runtime;
     void    *dev_handle;
-    bool     has_device_reservation;
+    bool     has_dev_handle;
     uint64_t reserved_bytes;
     uint64_t observed_bytes;
 } MMDestroyJob;
@@ -1759,19 +1835,20 @@ static void mm_enqueue_destroy_locked(TriPiModelManager *m, size_t idx,
     MMModelEntry *e = &m->entries[idx];
     MMDestroyJob job;
     memset(&job, 0, sizeof(job));
-    job.entry_index            = idx;
-    job.runtime                = e->runtime;
-    job.dev_handle             = e->dev_handle;
-    job.has_device_reservation = e->has_device_reservation;
-    job.reserved_bytes         = e->reserved_bytes;
-    job.observed_bytes         = e->observed_bytes;
+    job.entry_index    = idx;
+    job.runtime        = e->runtime;
+    job.dev_handle     = e->dev_handle;
+    job.has_dev_handle = e->has_dev_handle;
+    job.reserved_bytes = e->reserved_bytes;
+    job.observed_bytes = e->observed_bytes;
 
-    e->runtime                = NULL;
-    e->dev_handle             = NULL;
-    e->has_device_reservation = false;
-    e->pending_evict_gen      = 0;
-    e->state                  = TRIPI_MODEL_STATE_DRAINING;
-    e->destroying             = true;
+    e->runtime           = NULL;
+    e->dev_handle        = NULL;
+    e->has_dev_handle    = false;
+    e->reserved_domains  = 0u;
+    e->pending_evict_gen = 0;
+    e->state             = TRIPI_MODEL_STATE_DRAINING;
+    e->destroying        = true;
 
     if (is_eviction) {
         e->evict_count++;
@@ -1795,11 +1872,56 @@ static void mm_enqueue_destroy_locked(TriPiModelManager *m, size_t idx,
     pthread_cond_broadcast(&m->state_cv);
 }
 
+/* Map a logical TRIPI_LEASE_DEV_* mask onto the 4 independent physical accelerator
+ * reservation classes (NPU, GPU, SHARED_BANK, VPU). CPU-only maps to 0. */
+static uint32_t mm_accel_class_mask(uint32_t domains) {
+    uint32_t c = 0u;
+    if ((domains & TRIPI_LEASE_DEV_CLASS_NPU_MASK) != 0u)         c |= (1u << 0);
+    if ((domains & TRIPI_LEASE_DEV_CLASS_GPU_MASK) != 0u)         c |= (1u << 1);
+    if ((domains & TRIPI_LEASE_DEV_CLASS_SHARED_BANK_MASK) != 0u) c |= (1u << 2);
+    if ((domains & TRIPI_LEASE_DEV_CLASS_VPU_MASK) != 0u)         c |= (1u << 3);
+    return c;
+}
+
+/* Return true if any other slot holding an overlapping physical accelerator class is
+ * currently non-evictable (actively leased, coalesced waiters, pinned, preload-pinned,
+ * or mid-load/reload). Also sets *out_any_overlapping if any slot overlaps req_classes. */
+static bool mm_has_non_evictable_domain_holder_locked(const TriPiModelManager *m,
+                                                      size_t self_idx,
+                                                      uint32_t req_classes,
+                                                      bool *out_any_overlapping) {
+    if (out_any_overlapping) *out_any_overlapping = false;
+    if (req_classes == 0u) return false;
+    bool blocked = false;
+    for (size_t i = 0; i < m->n_entries; i++) {
+        if (i == self_idx) continue;
+        const MMModelEntry *e = &m->entries[i];
+        uint32_t held_classes = mm_accel_class_mask(e->reserved_domains);
+        if ((held_classes & req_classes) == 0u) continue;
+        if (out_any_overlapping) *out_any_overlapping = true;
+        if (e->state == TRIPI_MODEL_STATE_LOADING ||
+            e->state == TRIPI_MODEL_STATE_RELOADING ||
+            e->state == TRIPI_MODEL_STATE_DRAINING ||
+            e->destroying) {
+            blocked = true;
+            continue;
+        }
+        if (e->state == TRIPI_MODEL_STATE_READY) {
+            if (e->active_leases > 0 || e->coalesced_waiters > 0 ||
+                e->pinned || e->ttl_ms < 0 || e->preload_pin) {
+                blocked = true;
+            }
+        }
+    }
+    return blocked;
+}
+
 /* Pick LRU eligible idle, unpinned READY entry (excluding self_idx).
- * When require_non_cpu is true (accelerator device contention), strictly skip CPU-only entries
- * so an active accelerator conflict never pointlessly evicts innocent CPU-only models. */
+ * When req_classes != 0, strictly restrict candidates to slots whose reserved_domains
+ * overlap req_classes so co-resident models holding disjoint domains are NEVER evicted! */
 static bool mm_find_lru_victim_locked(const TriPiModelManager *m, size_t self_idx,
                                       bool require_device, bool require_non_cpu,
+                                      uint32_t req_classes,
                                       size_t *out_idx) {
     bool     found = false;
     size_t   best  = 0;
@@ -1812,8 +1934,12 @@ static bool mm_find_lru_victim_locked(const TriPiModelManager *m, size_t self_id
         if (e->active_leases > 0 || e->coalesced_waiters > 0) continue;
         if (e->pinned || e->ttl_ms < 0 || e->preload_pin) continue;
         if (e->destroying) continue;
-        if (require_device && !e->has_device_reservation) continue;
-        if (require_non_cpu && m->catalog.models[i].device_policy == TRIPI_DEV_POLICY_CPU) continue;
+        if (require_device && !e->has_dev_handle) continue;
+        if (req_classes != 0u) {
+            if ((mm_accel_class_mask(e->reserved_domains) & req_classes) == 0u) continue;
+        } else if (require_non_cpu) {
+            if ((e->reserved_domains & TRIPI_LEASE_DEV_ACCEL_MASK) == 0u) continue;
+        }
 
         if (!found || e->lru_seq < best_seq) {
             found    = true;
@@ -1837,16 +1963,17 @@ static void mm_evict_victim_inline_locked(TriPiModelManager *m, size_t victim_id
 
     void    *v_rt      = v->runtime;
     void    *v_dev     = v->dev_handle;
-    bool     v_has_dev = v->has_device_reservation;
+    bool     v_has_dev = v->has_dev_handle;
     uint64_t v_res     = v->reserved_bytes;
     uint64_t v_obs     = v->observed_bytes;
 
-    v->runtime                = NULL;
-    v->dev_handle             = NULL;
-    v->has_device_reservation = false;
-    v->pending_evict_gen      = 0;
-    v->state                  = TRIPI_MODEL_STATE_DRAINING;
-    v->destroying             = true;
+    v->runtime           = NULL;
+    v->dev_handle        = NULL;
+    v->has_dev_handle    = false;
+    v->reserved_domains  = 0u;
+    v->pending_evict_gen = 0;
+    v->state             = TRIPI_MODEL_STATE_DRAINING;
+    v->destroying        = true;
     v->evict_count++;
     v->lru_evict_count++;
     m->total_evictions++;
@@ -1896,7 +2023,7 @@ static void *mm_destructor_thread(void *arg) {
         if (job.runtime != NULL && m->ops.destroy != NULL) {
             m->ops.destroy(spec, job.runtime, m->ops.user);
         }
-        if (job.has_device_reservation && m->ops.device_release != NULL) {
+        if (job.has_dev_handle && m->ops.device_release != NULL) {
             m->ops.device_release(spec, job.dev_handle, m->ops.user);
         }
 
@@ -2063,7 +2190,7 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
         /* Otherwise evict LRU idle unpinned READY victim */
         size_t victim_idx = 0;
         if (mm_find_lru_victim_locked(m, idx, /*require_device=*/false,
-                                      /*prefer_non_cpu=*/false, &victim_idx)) {
+                                      /*require_non_cpu=*/false, 0u, &victim_idx)) {
             mm_evict_victim_inline_locked(m, victim_idx);
             continue;
         }
@@ -2087,11 +2214,28 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
         m->reserved_high_water_bytes = m->total_reserved_bytes;
     }
 
-    /* 3. Device reservation + device-capacity LRU eviction (strictly outside m->mu) */
-    void *dev_handle = NULL;
-    bool  has_dev    = false;
+    /* 3. Per-domain device resolution, per-domain idle LRU eviction, AUTO->CPU fallback,
+     *    and device reservation (strictly outside m->mu). */
+    void    *dev_handle       = NULL;
+    bool     has_dev_handle   = false;
+    uint32_t granted_domains  = TRIPI_LEASE_DEV_CPU;
+    TriPiCatalogModelSpec eff_spec = *spec;
 
-    if (m->ops.device_reserve) {
+    if (m->ops.device_reserve_domains != NULL || m->ops.device_reserve != NULL) {
+        uint32_t req_domains = TRIPI_LEASE_DEV_CPU;
+        pthread_mutex_unlock(&m->mu);
+        if (m->ops.resolve_domains) {
+            req_domains = m->ops.resolve_domains(spec, m->ops.user);
+        } else {
+            req_domains = tripi_model_spec_default_domains(spec);
+        }
+        pthread_mutex_lock(&m->mu);
+
+        req_domains = (req_domains & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
+        uint32_t effective_domains = req_domains;
+        bool is_auto = (spec->device_policy == TRIPI_DEV_POLICY_AUTO);
+        bool fell_back_to_cpu = false;
+
         size_t evict_rounds = 0;
         size_t wait_rounds  = 0;
         for (;;) {
@@ -2104,13 +2248,23 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
 
             local_err[0] = '\0';
             void *cand_dev = NULL;
+            uint32_t cand_granted = effective_domains;
+            uint32_t eff_classes = mm_accel_class_mask(effective_domains);
+
             pthread_mutex_unlock(&m->mu);
-            int drc = m->ops.device_reserve(spec, m->ops.user, &cand_dev, local_err, sizeof(local_err));
+            int drc = 0;
+            if (m->ops.device_reserve_domains) {
+                drc = m->ops.device_reserve_domains(&eff_spec, effective_domains, m->ops.user,
+                                                    &cand_dev, &cand_granted, local_err, sizeof(local_err));
+            } else {
+                drc = m->ops.device_reserve(&eff_spec, m->ops.user, &cand_dev, local_err, sizeof(local_err));
+            }
             pthread_mutex_lock(&m->mu);
 
             if (drc == 0) {
-                dev_handle = cand_dev;
-                has_dev    = true;
+                dev_handle      = cand_dev;
+                has_dev_handle  = true;
+                granted_domains = (cand_granted & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
                 if (m->shutting_down) {
                     pthread_mutex_unlock(&m->mu);
                     if (m->ops.device_release) {
@@ -2122,24 +2276,61 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
                     mm_set_err(err_buf, err_cap, "model manager is shutting down");
                     return TRIPI_MM_ERR_SHUTDOWN;
                 }
+                e->reserved_domains = granted_domains;
                 break;
             }
 
-            if (drc == TRIPI_MM_ERR_DEVICE_BUSY) {
+            if (drc == TRIPI_MM_ERR_DEVICE_BUSY && eff_classes != 0u) {
                 if (m->active_destroys > 0 && wait_rounds < (m->n_entries * 2u + 4u)) {
                     wait_rounds++;
                     (void)pthread_cond_wait(&m->destroy_cv, &m->mu);
                     continue;
                 }
-                size_t victim_idx = 0;
-                bool require_non_cpu = (spec->device_policy != TRIPI_DEV_POLICY_CPU);
-                if (evict_rounds < m->n_entries &&
-                    mm_find_lru_victim_locked(m, idx, /*require_device=*/true,
-                                              require_non_cpu, &victim_idx)) {
-                    evict_rounds++;
-                    mm_evict_victim_inline_locked(m, victim_idx);
+
+                /* Never evict innocent or partial holders if any conflicting holder is
+                 * actively leased, pinned, or in-flight! */
+                bool any_overlap = false;
+                bool has_blocked_holder = mm_has_non_evictable_domain_holder_locked(
+                    m, idx, eff_classes, &any_overlap);
+
+                if (!has_blocked_holder && evict_rounds < m->n_entries) {
+                    size_t victim_idx = 0;
+                    bool found_victim = mm_find_lru_victim_locked(
+                        m, idx, /*require_device=*/true, /*require_non_cpu=*/true,
+                        eff_classes, &victim_idx);
+                    if (!found_victim && !any_overlap && !m->ops.device_reserve_domains) {
+                        /* Legacy single-slot mock fallback when no tracked domain classes overlap */
+                        found_victim = mm_find_lru_victim_locked(
+                            m, idx, /*require_device=*/true, /*require_non_cpu=*/true,
+                            0u, &victim_idx);
+                    }
+                    if (found_victim) {
+                        evict_rounds++;
+                        mm_evict_victim_inline_locked(m, victim_idx);
+                        continue;
+                    }
+                }
+
+                /* Conflicting holder is actively held (or pinned): AUTO falls back cleanly
+                 * to CPU-only; mandatory policy (NPU/GPU/ACCEL) rejects with DEVICE_BUSY (503). */
+                if (is_auto && !fell_back_to_cpu) {
+                    fell_back_to_cpu         = true;
+                    effective_domains        = TRIPI_LEASE_DEV_CPU;
+                    eff_spec.device_policy   = TRIPI_DEV_POLICY_CPU;
+                    eff_spec.npu_policy      = TRIPI_POLICY_OFF;
+                    eff_spec.gpu_head_policy = TRIPI_POLICY_OFF;
+                    eff_spec.gpu_head_frac   = 0.0f;
                     continue;
                 }
+            } else if (is_auto && !fell_back_to_cpu && eff_classes != 0u) {
+                /* Quarantined/unavailable accelerator under AUTO policy degrades cleanly to CPU. */
+                fell_back_to_cpu         = true;
+                effective_domains        = TRIPI_LEASE_DEV_CPU;
+                eff_spec.device_policy   = TRIPI_DEV_POLICY_CPU;
+                eff_spec.npu_policy      = TRIPI_POLICY_OFF;
+                eff_spec.gpu_head_policy = TRIPI_POLICY_OFF;
+                eff_spec.gpu_head_frac   = 0.0f;
+                continue;
             }
 
             m->total_device_rejections++;
@@ -2153,7 +2344,8 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
 
     /* 4. Invoke backend load callback strictly OUTSIDE m->mu (never cancelled!) */
     if (m->shutting_down) {
-        if (has_dev && m->ops.device_release) {
+        e->reserved_domains = 0u;
+        if (has_dev_handle && m->ops.device_release) {
             pthread_mutex_unlock(&m->mu);
             m->ops.device_release(spec, dev_handle, m->ops.user);
             pthread_mutex_lock(&m->mu);
@@ -2169,25 +2361,29 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
     pthread_mutex_unlock(&m->mu);
 
     void *rt = NULL;
-    if (m->ops.load_with_device) {
-        rt = m->ops.load_with_device(spec, dev_handle, m->ops.user,
+    if (m->ops.load_with_domains) {
+        rt = m->ops.load_with_domains(&eff_spec, dev_handle, granted_domains, m->ops.user,
+                                      &actual_bytes, local_err, sizeof(local_err));
+    } else if (m->ops.load_with_device) {
+        rt = m->ops.load_with_device(&eff_spec, dev_handle, m->ops.user,
                                      &actual_bytes, local_err, sizeof(local_err));
     } else {
-        rt = m->ops.load(spec, m->ops.user, &actual_bytes, local_err, sizeof(local_err));
+        rt = m->ops.load(&eff_spec, m->ops.user, &actual_bytes, local_err, sizeof(local_err));
     }
 
     pthread_mutex_lock(&m->mu);
 
     /* If shutdown began during the slow load, wait completed cleanly -> unwind runtime & device */
     if (m->shutting_down) {
-        if (rt != NULL || has_dev) {
+        e->reserved_domains = 0u;
+        if (rt != NULL || has_dev_handle) {
             e->destroying = true;
             m->active_destroys++;
             pthread_mutex_unlock(&m->mu);
             if (rt != NULL && m->ops.destroy != NULL) {
                 m->ops.destroy(spec, rt, m->ops.user);
             }
-            if (has_dev && m->ops.device_release != NULL) {
+            if (has_dev_handle && m->ops.device_release != NULL) {
                 m->ops.device_release(spec, dev_handle, m->ops.user);
             }
             pthread_mutex_lock(&m->mu);
@@ -2201,7 +2397,8 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
     }
 
     if (rt == NULL) {
-        if (has_dev && m->ops.device_release != NULL) {
+        e->reserved_domains = 0u;
+        if (has_dev_handle && m->ops.device_release != NULL) {
             pthread_mutex_unlock(&m->mu);
             m->ops.device_release(spec, dev_handle, m->ops.user);
             pthread_mutex_lock(&m->mu);
@@ -2240,17 +2437,18 @@ static TriPiModelMgrStatus mm_perform_load_locked(TriPiModelManager *m,
         m->ram_overrun_count++;
     }
 
-    e->runtime                = rt;
-    e->dev_handle             = dev_handle;
-    e->has_device_reservation = has_dev;
+    e->runtime           = rt;
+    e->dev_handle        = dev_handle;
+    e->has_dev_handle    = has_dev_handle;
+    e->reserved_domains  = granted_domains;
     e->generation++;
     e->load_count++;
     m->total_loads++;
-    e->last_error[0]          = '\0';
-    e->pending_evict_gen      = 0;
-    e->last_used_ns           = mm_now_mono_ns();
-    e->lru_seq                = ++m->lru_clock;
-    e->state                  = TRIPI_MODEL_STATE_READY;
+    e->last_error[0]     = '\0';
+    e->pending_evict_gen = 0;
+    e->last_used_ns      = mm_now_mono_ns();
+    e->lru_seq           = ++m->lru_clock;
+    e->state             = TRIPI_MODEL_STATE_READY;
 
     if (!e->pinned && e->ttl_ms > 0) {
         pthread_cond_signal(&m->reaper_cv);
@@ -2307,7 +2505,10 @@ static void mm_fill_snapshot_locked(const TriPiModelManager *m, size_t idx,
     out->ttl_evict_count           = e->ttl_evict_count;
     out->unload_count              = e->unload_count;
     out->last_used_ns              = e->last_used_ns;
-    out->has_device_reservation    = e->has_device_reservation;
+    out->reserved_domains          = e->reserved_domains;
+    /* Only count real accelerator reservations (NPU/GPU/VPU); CPU-only models must NOT inflate! */
+    out->has_device_reservation    = (e->has_dev_handle &&
+                                      ((e->reserved_domains & TRIPI_LEASE_DEV_ACCEL_MASK) != 0u));
     out->pending_evict             = pe;
     if (pe) {
         out->pinned      = false;
@@ -2391,8 +2592,8 @@ TriPiModelManager *tripi_model_manager_create(const TriPiModelCatalog *catalog,
         mm_set_err(err_buf, err_cap, "invalid model catalog passed to tripi_model_manager_create");
         return NULL;
     }
-    if (!ops || (!ops->load && !ops->load_with_device) || !ops->destroy) {
-        mm_set_err(err_buf, err_cap, "TriPiModelRuntimeOps requires load (or load_with_device) and destroy");
+    if (!ops || (!ops->load && !ops->load_with_device && !ops->load_with_domains) || !ops->destroy) {
+        mm_set_err(err_buf, err_cap, "TriPiModelRuntimeOps requires load (or load_with_device/load_with_domains) and destroy");
         return NULL;
     }
 
@@ -2600,15 +2801,16 @@ TriPiModelMgrStatus tripi_model_manager_preload_all(TriPiModelManager *mgr,
                 }
                 void    *rt      = e->runtime;
                 void    *dev     = e->dev_handle;
-                bool     has_dev = e->has_device_reservation;
+                bool     has_dev = e->has_dev_handle;
                 uint64_t res     = e->reserved_bytes;
                 uint64_t obs     = e->observed_bytes;
                 const TriPiCatalogModelSpec *sp = &mgr->catalog.models[j];
 
-                e->runtime                = NULL;
-                e->dev_handle             = NULL;
-                e->has_device_reservation = false;
-                e->destroying             = true;
+                e->runtime          = NULL;
+                e->dev_handle       = NULL;
+                e->has_dev_handle   = false;
+                e->reserved_domains = 0u;
+                e->destroying       = true;
                 mgr->active_destroys++;
                 pthread_mutex_unlock(&mgr->mu);
 
@@ -3008,15 +3210,16 @@ TriPiModelMgrStatus tripi_model_manager_unload(TriPiModelManager *mgr,
     /* Drain complete: detach runtime & destroy strictly OUTSIDE m->mu */
     void    *rt      = e->runtime;
     void    *dev     = e->dev_handle;
-    bool     has_dev = e->has_device_reservation;
+    bool     has_dev = e->has_dev_handle;
     uint64_t res     = e->reserved_bytes;
     uint64_t obs     = e->observed_bytes;
 
-    e->runtime                = NULL;
-    e->dev_handle             = NULL;
-    e->has_device_reservation = false;
-    e->pending_evict_gen      = 0;
-    e->destroying             = true;
+    e->runtime           = NULL;
+    e->dev_handle        = NULL;
+    e->has_dev_handle    = false;
+    e->reserved_domains  = 0u;
+    e->pending_evict_gen = 0;
+    e->destroying        = true;
     mgr->active_destroys++;
 
     pthread_mutex_unlock(&mgr->mu);
@@ -3118,15 +3321,16 @@ static TriPiModelMgrStatus mm_reload_impl(TriPiModelManager *mgr,
         /* Drain succeeded: teardown old runtime strictly outside m->mu while STAYING in RELOADING */
         void    *old_rt      = e->runtime;
         void    *old_dev     = e->dev_handle;
-        bool     old_has_dev = e->has_device_reservation;
+        bool     old_has_dev = e->has_dev_handle;
         uint64_t old_res     = e->reserved_bytes;
         uint64_t old_obs     = e->observed_bytes;
 
-        e->runtime                = NULL;
-        e->dev_handle             = NULL;
-        e->has_device_reservation = false;
-        e->pending_evict_gen      = 0;
-        e->destroying             = true;
+        e->runtime           = NULL;
+        e->dev_handle        = NULL;
+        e->has_dev_handle    = false;
+        e->reserved_domains  = 0u;
+        e->pending_evict_gen = 0;
+        e->destroying        = true;
         mgr->active_destroys++;
 
         pthread_mutex_unlock(&mgr->mu);
@@ -3947,12 +4151,61 @@ void tripi_model_manager_destroy(TriPiModelManager *mgr) {
 
     (void)tripi_model_manager_shutdown(mgr, -1);
 
-    /* Ensure background threads are joined even if a caller abandoned a lease */
+    /* Deterministic cleanup even if shutdown drain timed out on an abandoned lease:
+     * finish all in-flight ops/destroys, reclaim any remaining runtimes + device
+     * handles cleanly (destroy strictly before device_release), then join all
+     * background threads before tearing down synchronization primitives & heap. */
     pthread_mutex_lock(&mgr->mu);
+    mgr->shutting_down = true;
+    pthread_cond_broadcast(&mgr->reaper_cv);
+    pthread_cond_broadcast(&mgr->destroy_cv);
+    pthread_cond_broadcast(&mgr->state_cv);
+
+    while (mgr->active_ops > 0) {
+        (void)pthread_cond_wait(&mgr->state_cv, &mgr->mu);
+    }
+    while (mgr->active_destroys > 0) {
+        (void)pthread_cond_wait(&mgr->destroy_cv, &mgr->mu);
+    }
+
+    for (size_t i = 0; i < mgr->n_entries; i++) {
+        MMModelEntry *e = &mgr->entries[i];
+        if (e->runtime != NULL || e->has_dev_handle) {
+            void    *rt      = e->runtime;
+            void    *dev     = e->dev_handle;
+            bool     has_dev = e->has_dev_handle;
+            uint64_t res     = e->reserved_bytes;
+            uint64_t obs     = e->observed_bytes;
+            const TriPiCatalogModelSpec *sp = &mgr->catalog.models[i];
+
+            e->runtime           = NULL;
+            e->dev_handle        = NULL;
+            e->has_dev_handle    = false;
+            e->reserved_domains  = 0u;
+            e->pending_evict_gen = 0;
+            e->active_leases     = 0;
+            e->lease_ids.count   = 0;
+            e->destroying        = true;
+            e->state             = TRIPI_MODEL_STATE_DRAINING;
+            pthread_mutex_unlock(&mgr->mu);
+
+            if (rt != NULL && mgr->ops.destroy != NULL) {
+                mgr->ops.destroy(sp, rt, mgr->ops.user);
+            }
+            if (has_dev && mgr->ops.device_release != NULL) {
+                mgr->ops.device_release(sp, dev, mgr->ops.user);
+            }
+
+            pthread_mutex_lock(&mgr->mu);
+            mm_release_entry_mem_locked(mgr, e, res, obs);
+            e->destroying = false;
+            e->state      = TRIPI_MODEL_STATE_EMPTY;
+        }
+    }
+
     bool need_reaper_join = (mgr->reaper_started && !mgr->reaper_joined);
     bool need_dest_join   = (mgr->destructor_started && !mgr->destructor_joined);
-    mgr->shutting_down   = true;
-    mgr->stop_destructor = true;
+    mgr->stop_destructor  = true;
     pthread_cond_broadcast(&mgr->reaper_cv);
     pthread_cond_broadcast(&mgr->destroy_cv);
     pthread_cond_broadcast(&mgr->state_cv);

@@ -25,6 +25,7 @@ SRCS=(
     "$ROOT/csrc/tripi_planner.c"
     "$ROOT/csrc/tripi_placement.c"
     "$ROOT/csrc/tripi_png.c"
+    "$ROOT/csrc/tripi_executor.c"
     "$ROOT/csrc/tripi_nemotron_h.c"
     "$ROOT/csrc/tripi_ideogram4.c"
     "$ROOT/csrc/tripi_server_http.c"

@@ -77,6 +77,13 @@ else
     cp -a "$MAKE_DEST${PREFIX}/." "$STAGE_TOP/"
 fi
 
+# Verify public ABI DSO and its mandatory sibling internal runtime DSO are staged together
+if [[ -f "$STAGE_TOP/lib/libtripi_engine.so.${SOVERSION}" ]] \
+    && [[ ! -f "$STAGE_TOP/lib/libtripi_runtime_int.so.${SOVERSION}" ]]; then
+    echo "error: staged tree contains libtripi_engine.so.${SOVERSION} without required sibling libtripi_runtime_int.so.${SOVERSION}" >&2
+    exit 1
+fi
+
 # Ensure relocatable pkg-config and CMake metadata are installed cleanly
 install -d "$STAGE_TOP/lib/pkgconfig" "$STAGE_TOP/lib/cmake/TriPi"
 

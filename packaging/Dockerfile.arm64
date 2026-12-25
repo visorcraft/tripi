@@ -24,7 +24,7 @@ ARG TRIPI_UID=10001
 ARG TRIPI_GID=10001
 
 # =============================================================================
-# Stage 1: ARM64 native builder (compiles C11 binaries, 8 DSOs, and SPIR-V shaders)
+# Stage 1: ARM64 native builder (compiles C11 binaries, 9 DSOs, and SPIR-V shaders)
 # =============================================================================
 FROM --platform=linux/arm64 ${BASE_IMAGE} AS builder
 
@@ -73,6 +73,7 @@ RUN set -eux; \
     test ! -e "/stage${TRIPI_PREFIX}/bin/tripi-test"; \
     test ! -e "/stage${TRIPI_PREFIX}/bin/tripi-bench"; \
     test -f "/stage${TRIPI_PREFIX}/lib/libtripi_engine.so.1"; \
+    test -f "/stage${TRIPI_PREFIX}/lib/libtripi_runtime_int.so.1"; \
     test -f "/stage${TRIPI_PREFIX}/include/tripi/tripi_recall.h"; \
     test -f "/stage${TRIPI_PREFIX}/share/tripi/shaders/valhall_head_reduce.spv"; \
     ldd "/stage${TRIPI_PREFIX}/bin/tripi-server"

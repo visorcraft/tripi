@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_anima.h"
+#include "tripi_math_neon.h"
 #include "tripi_safetensors.h"
 #include "tripi_cpu_topo.h"
 
@@ -493,13 +494,7 @@ static void *wan_rms_norm_worker(void *arg) {
             for (int c = 0; c < C; c++) {
                 float32x4_t v = vmulq_f32(vmulq_f32(vld1q_f32(src + (size_t)c * HW + p), mult),
                                           vdupq_n_f32(gamma[c]));
-                float tmp[4];
-                vst1q_f32(tmp, v);
-                tmp[0] = tmp[0] / (1.0f + expf(-tmp[0]));
-                tmp[1] = tmp[1] / (1.0f + expf(-tmp[1]));
-                tmp[2] = tmp[2] / (1.0f + expf(-tmp[2]));
-                tmp[3] = tmp[3] / (1.0f + expf(-tmp[3]));
-                vst1q_f32(dst + (size_t)c * HW + p, vld1q_f32(tmp));
+                vst1q_f32(dst + (size_t)c * HW + p, tripi_silu_f32x4(v));
             }
         } else {
             for (int c = 0; c < C; c++) {

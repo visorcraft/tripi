@@ -93,7 +93,7 @@ endif
 endif
 
 V2_SRCS    := csrc/tripi_v2.c csrc/tripi_v2_pack.c csrc/tripi_v2_attn.c csrc/tripi_kv_page.c csrc/tripi_quant_common.c csrc/tripi_executor.c csrc/tripi_kv_hadamard.c csrc/tripi_qwen4_mhsp.c csrc/tripi_hybrid_cache.c csrc/tripi_hash.c
-V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c csrc/tripi_quant_common.c csrc/tripi_arena.c
+V4_SRCS    := csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_sequence.c csrc/tripi_v4_model.c csrc/tripi_quant_common.c csrc/tripi_arena.c csrc/tripi_executor.c
 PUREC_SRCS := csrc/tripi_config.c csrc/tripi_req_opts.c csrc/tripi_head_select.c csrc/tripi_registry.c csrc/tripi_device_lease.c csrc/tripi_backend_bind.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_io.c csrc/tripi_pack_cache.c csrc/tripi_planner.c csrc/tripi_placement.c \
               csrc/tripi_tokenizer.c csrc/tripi_stop_match.c csrc/tripi_sampler.c csrc/tripi_sampler_ext.c csrc/tripi_grammar.c csrc/tripi_pld.c \
               csrc/tripi_json.c csrc/tripi_tools.c csrc/tripi_safetensors.c csrc/tripi_drafter.c csrc/tripi_dense27b.c \
@@ -103,11 +103,14 @@ PUREC_SRCS := csrc/tripi_config.c csrc/tripi_req_opts.c csrc/tripi_head_select.c
               csrc/tripi_lora.c csrc/tripi_detect.c \
               csrc/tripi_engine_backend.c csrc/tripi_engine_load.c csrc/tripi_generate.c csrc/tripi_engine_c.c \
               csrc/tripi_engine_abi.c
+RUNTIME_INT_SRCS := $(filter-out csrc/tripi_engine_abi.c,$(PUREC_SRCS)) csrc/tripi_executor.c
 
-PUREC_OBJS     := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
-PUREC_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
-ENGINE_PIC_OBJS := $(patsubst csrc/%.c,$(OBJ_ENG)/%.o,$(PUREC_SRCS))
-ENGINE_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_ENG)/%.o,$(PUREC_SRCS))
+PUREC_OBJS           := $(patsubst csrc/%.c,$(OBJ)/%.o,$(PUREC_SRCS))
+PUREC_SAN_OBJS       := $(patsubst csrc/%.c,$(SAN_OBJ)/%.o,$(PUREC_SRCS))
+RUNTIME_INT_PIC_OBJS := $(patsubst csrc/%.c,$(OBJ_ENG)/%.o,$(RUNTIME_INT_SRCS))
+RUNTIME_INT_SAN_OBJS := $(patsubst csrc/%.c,$(SAN_ENG)/%.o,$(RUNTIME_INT_SRCS))
+ENGINE_PIC_OBJS      := $(OBJ_ENG)/tripi_engine_abi.o
+ENGINE_SAN_OBJS      := $(SAN_ENG)/tripi_engine_abi.o
 TEST_SRCS     := tests/test_json.c tests/test_pld_tok.c tests/test_spec_econ.c tests/test_registry.c tests/test_quant.c \
                  tests/test_stream_io.c tests/test_engine_spec.c tests/test_npu.c \
                  tests/test_mm_recall.c tests/test_serving.c tests/test_smol_engine.c tests/test_smol_serve.c \
@@ -124,7 +127,7 @@ V4_SAN_OBJS    := $(patsubst csrc/%.c,$(SAN_PIC)/%.o,$(V4_SRCS))
 # Support both pre-split tripi_server.c and split tripi_server.c + tripi_server_app.c cleanly.
 SERVER_APP_OBJ := $(if $(wildcard csrc/tripi_server_app.c),$(OBJ)/tripi_server_app.o,)
 
-LIB_NAMES := cix v2 v4 npu recall vpu vision engine
+LIB_NAMES := cix v2 v4 npu recall vpu vision runtime_int engine
 LIBS_SO   := $(patsubst %,$(BUILD)/libtripi_%.so.$(SOVERSION),$(LIB_NAMES))
 LIBS      := $(patsubst %,$(BUILD)/libtripi_%.so,$(LIB_NAMES))
 
@@ -211,8 +214,8 @@ endef
 $(BUILD)/libtripi_%.so: $(BUILD)/libtripi_%.so.$(SOVERSION)
 	ln -sf $(notdir $<) $@
 
-$(BUILD)/libtripi_cix.so.$(SOVERSION): $(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o csrc/exports/libtripi_cix.map | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_cix.map,$(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o,$(LDFLAGS))
+$(BUILD)/libtripi_cix.so.$(SOVERSION): $(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o $(OBJ_PIC)/tripi_executor.o csrc/exports/libtripi_cix.map | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_cix.map,$(OBJ_PIC)/tripi_cix.o $(OBJ_PIC)/tripi_vk_common.o $(OBJ_PIC)/tripi_executor.o,$(LDFLAGS))
 
 $(BUILD)/libtripi_v2.so.$(SOVERSION): $(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o $(OBJ_PIC)/tripi_stream_policy.o csrc/exports/libtripi_v2.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_v2.map,$(V2_PIC_OBJS) $(OBJ_PIC)/tripi_stream.o $(OBJ_PIC)/tripi_stream_policy.o,-lm -pthread $(URING_LDFLAGS))
@@ -232,15 +235,18 @@ $(BUILD)/libtripi_vision.so.$(SOVERSION): $(OBJ_PIC)/tripi_vision.o $(OBJ_PIC)/t
 $(BUILD)/libtripi_npu.so.$(SOVERSION): $(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o csrc/exports/libtripi_npu.map | $(BUILD)
 	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_npu.map,$(OBJ_PIC)/tripi_npu.o $(OBJ_PIC)/tripi_npu_core.o $(OBJ_PIC)/tripi_hash.o,-lm -pthread)
 
-$(BUILD)/libtripi_engine.so.$(SOVERSION): $(ENGINE_PIC_OBJS) csrc/exports/libtripi_engine.map $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_PIC_OBJS),-L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread)
+$(BUILD)/libtripi_runtime_int.so.$(SOVERSION): $(RUNTIME_INT_PIC_OBJS) csrc/exports/libtripi_runtime_int.map $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_runtime_int.map,$(RUNTIME_INT_PIC_OBJS),-L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_npu -ldl -lm -pthread)
+
+$(BUILD)/libtripi_engine.so.$(SOVERSION): $(ENGINE_PIC_OBJS) csrc/exports/libtripi_engine.map $(BUILD)/libtripi_runtime_int.so | $(BUILD)
+	$(call LINK_SHLIB,$(CFLAGS),csrc/exports/libtripi_engine.map,$(ENGINE_PIC_OBJS),-L$(BUILD) $(RPATH_FLAGS) -ltripi_runtime_int)
 
 # ---- Standalone Pure-C binaries ----
-$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-cli: $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_cli.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(SERVER_APP_OBJ) $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_server_admin.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_ollama_hub.o $(OBJ)/tripi_responses.o $(OBJ)/tripi_response_store.o $(OBJ)/tripi_anthropic.o $(OBJ)/tripi_gemini.o $(OBJ)/tripi_fim_ctx.o $(OBJ)/tripi_lora_registry.o $(OBJ)/tripi_upload.o $(OBJ)/tripi_artifacts.o $(OBJ)/tripi_media_fetch.o $(OBJ)/tripi_image_edit.o $(OBJ)/tripi_pdf.o $(OBJ)/tripi_ckpt_transfer.o $(OBJ)/tripi_audio.o $(OBJ)/tripi_video_gen.o $(OBJ)/tripi_tls.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_fanout.o $(OBJ)/tripi_kv_profile.o $(OBJ)/tripi_batch_backends.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_embed.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_embed_batch.o $(OBJ)/tripi_rerank.o $(OBJ)/tripi_recall_migrate.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_hybrid_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(SERVER_APP_OBJ) $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_server_admin.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_ollama_hub.o $(OBJ)/tripi_responses.o $(OBJ)/tripi_response_store.o $(OBJ)/tripi_anthropic.o $(OBJ)/tripi_gemini.o $(OBJ)/tripi_fim_ctx.o $(OBJ)/tripi_lora_registry.o $(OBJ)/tripi_upload.o $(OBJ)/tripi_artifacts.o $(OBJ)/tripi_media_fetch.o $(OBJ)/tripi_image_edit.o $(OBJ)/tripi_pdf.o $(OBJ)/tripi_ckpt_transfer.o $(OBJ)/tripi_audio.o $(OBJ)/tripi_video_gen.o $(OBJ)/tripi_tls.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_fanout.o $(OBJ)/tripi_kv_profile.o $(OBJ)/tripi_batch_backends.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_embed.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_embed_batch.o $(OBJ)/tripi_rerank.o $(OBJ)/tripi_recall_migrate.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_hybrid_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-server: $(OBJ)/tripi_server.o $(SERVER_APP_OBJ) $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_server_admin.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_ollama_hub.o $(OBJ)/tripi_responses.o $(OBJ)/tripi_response_store.o $(OBJ)/tripi_anthropic.o $(OBJ)/tripi_gemini.o $(OBJ)/tripi_fim_ctx.o $(OBJ)/tripi_lora_registry.o $(OBJ)/tripi_upload.o $(OBJ)/tripi_artifacts.o $(OBJ)/tripi_media_fetch.o $(OBJ)/tripi_image_edit.o $(OBJ)/tripi_pdf.o $(OBJ)/tripi_ckpt_transfer.o $(OBJ)/tripi_audio.o $(OBJ)/tripi_video_gen.o $(OBJ)/tripi_tls.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_fanout.o $(OBJ)/tripi_kv_profile.o $(OBJ)/tripi_batch_backends.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_embed.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_embed_batch.o $(OBJ)/tripi_rerank.o $(OBJ)/tripi_recall_migrate.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_hybrid_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_server.o $(SERVER_APP_OBJ) $(OBJ)/tripi_server_http.o $(OBJ)/tripi_server_lifecycle.o $(OBJ)/tripi_server_admin.o $(OBJ)/tripi_ollama.o $(OBJ)/tripi_ollama_hub.o $(OBJ)/tripi_responses.o $(OBJ)/tripi_response_store.o $(OBJ)/tripi_anthropic.o $(OBJ)/tripi_gemini.o $(OBJ)/tripi_fim_ctx.o $(OBJ)/tripi_lora_registry.o $(OBJ)/tripi_upload.o $(OBJ)/tripi_artifacts.o $(OBJ)/tripi_media_fetch.o $(OBJ)/tripi_image_edit.o $(OBJ)/tripi_pdf.o $(OBJ)/tripi_ckpt_transfer.o $(OBJ)/tripi_audio.o $(OBJ)/tripi_video_gen.o $(OBJ)/tripi_tls.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_fanout.o $(OBJ)/tripi_kv_profile.o $(OBJ)/tripi_batch_backends.o $(OBJ)/tripi_prompt.o $(OBJ)/tripi_gen_compat.o $(OBJ)/tripi_jinja.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_arbiter.o $(OBJ)/tripi_episodic_archive.o $(OBJ)/tripi_embed_static.o $(OBJ)/tripi_embed.o $(OBJ)/tripi_bert_enc.o $(OBJ)/tripi_embed_batch.o $(OBJ)/tripi_rerank.o $(OBJ)/tripi_recall_migrate.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_mkkv_cache.o $(OBJ)/tripi_mkkv_route.o $(OBJ)/tripi_hybrid_cache.o $(OBJ)/tripi_auth.o $(OBJ)/tripi_metrics.o $(OBJ)/tripi_model_manager.o $(OBJ)/tripi_server_models.o $(OBJ)/tripi_strict_cfg.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-index: $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_migrate.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_recall.so | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_index.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_recall_migrate.o $(OBJ)/tripi_backend_bind.o $(OBJ)/tripi_gguf.o $(OBJ)/tripi_hash.o $(OBJ)/tripi_json.o $(OBJ)/tripi_tokenizer.o $(OBJ)/tripi_pld.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ldl -lm -pthread -o $@
@@ -260,14 +266,14 @@ $(BUILD)/tripi-quantize: $(OBJ)/tripi_quantize_tool.o $(OBJ)/tripi_hf_convert.o 
 $(BUILD)/tripi-lora-train: $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_train.o | $(BUILD)
 	$(CC) $(CFLAGS) $(OBJ)/tripi_lora_train_tool.o $(OBJ)/tripi_lora_train.o -lm -pthread -o $@
 
-$(BUILD)/tripi-capture-mkkv: $(OBJ)/tripi_capture_mkkv_tool.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_capture_mkkv_tool.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-capture-mkkv: $(OBJ)/tripi_capture_mkkv_tool.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_capture_mkkv_tool.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-bench: $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_npu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_bench.o $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(OBJ)/tripi_spec_study.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v2 -ltripi_npu -ldl -lm -pthread -o $@
 
-$(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(PUREC_OBJS) $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
-	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(PUREC_OBJS) -L$(BUILD) $(RPATH_FLAGS) -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
+$(BUILD)/tripi-test: $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o $(BUILD)/libtripi_engine.so $(BUILD)/libtripi_runtime_int.so $(BUILD)/libtripi_v2.so $(BUILD)/libtripi_v4.so $(BUILD)/libtripi_npu.so $(BUILD)/libtripi_vpu.so | $(BUILD)
+	$(CC) $(CFLAGS) $(OBJ)/tripi_test.o $(TEST_OBJS) $(OBJ)/tripi_scheduler.o $(OBJ)/tripi_recall_plan.o $(OBJ)/tripi_prefix_index.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -ltripi_runtime_int -ltripi_v2 -ltripi_v4 -ltripi_npu -ltripi_vpu -ldl -lm -pthread -o $@
 
 $(BUILD)/tripi-abi-test: $(TEST_OBJ)/test_abi_client.o $(BUILD)/libtripi_engine.so | $(BUILD)
 	$(CC) $(CFLAGS) $(TEST_OBJ)/test_abi_client.o -L$(BUILD) $(RPATH_FLAGS) -ltripi_engine -o $@

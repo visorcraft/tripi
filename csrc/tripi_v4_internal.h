@@ -3,6 +3,7 @@
 
 #include "tripi_v4.h"
 #include "tripi_arena.h"
+#include "tripi_executor.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -13,19 +14,7 @@ struct TriPiRuntime {
     int             initialized;
     int             nt;
     int             cpu_ids[TRIPI_V4_MAX_THREADS];
-    double          w_pref[TRIPI_V4_MAX_THREADS + 1];
-    pthread_t       threads[TRIPI_V4_MAX_THREADS];
-
-    pthread_mutex_t dispatch_mu;
-    _Atomic int     gen;
-    _Atomic int     done_cnt;
-    _Atomic int     stop;
-    TriPiV4TaskFn   fn;
-    void           *ctx;
-
-    pthread_mutex_t mu;
-    pthread_cond_t  cv;
-    _Atomic int     sleeping;
+    TriPiExecutor  *exec;
 
     uint64_t          ram_limit_bytes;
     uint64_t          cma_limit_bytes;

@@ -15,6 +15,8 @@
 #include "tripi_anima_dit.h"
 #include "tripi_backend_bind.h"
 #include "tripi_anima_npu.h"
+#include "tripi_executor.h"
+#include "tripi_math_neon.h"
 #include "tripi_png.h"
 #include "tripi_safetensors.h"
 #include "tripi_v2.h"
@@ -94,119 +96,52 @@ static inline float f16_bits_to_f32(uint16_t u) {
 }
 
 /* ============================================================================
- * Lightweight Worker Thread Pool (7/8 Cortex-A720 threads for Flash-Attn & Q4_t)
+ * Owned TriPiExecutor Worker Pool Adapter (7/8 Cortex-A720 threads)
  * ============================================================================ */
 #define ANIMA_MAX_THREADS 8
 
 typedef void (*AnimaTaskFn)(int tid, int nt, void *ctx);
 
 typedef struct {
-    pthread_t       threads[ANIMA_MAX_THREADS];
-    int             cpu_ids[ANIMA_MAX_THREADS];
-    int             n_threads;
-    pthread_mutex_t mu;
-    pthread_cond_t  cv_work;
-    pthread_cond_t  cv_done;
-    AnimaTaskFn     fn;
-    void           *ctx;
-    uint64_t        gen;
-    int             done_cnt;
-    int             stop;
+    TriPiExecutor *exec;
+    int            n_threads;
 } AnimaPool;
-
-static void *anima_pool_worker(void *arg) {
-    AnimaPool *p = (AnimaPool *)((uintptr_t)arg & ~(uintptr_t)0xF);
-    int tid = (int)((uintptr_t)arg & (uintptr_t)0xF);
-    if (p->cpu_ids[tid] >= 0) {
-        cpu_set_t cs;
-        CPU_ZERO(&cs);
-        CPU_SET(p->cpu_ids[tid], &cs);
-        (void)sched_setaffinity(0, sizeof(cs), &cs);
-    }
-    uint64_t my_gen = 0;
-    for (;;) {
-        pthread_mutex_lock(&p->mu);
-        while (!p->stop && p->gen == my_gen) {
-            pthread_cond_wait(&p->cv_work, &p->mu);
-        }
-        if (p->stop) {
-            pthread_mutex_unlock(&p->mu);
-            break;
-        }
-        my_gen = p->gen;
-        AnimaTaskFn fn = p->fn;
-        void *ctx = p->ctx;
-        int nt = p->n_threads;
-        pthread_mutex_unlock(&p->mu);
-
-        if (fn) fn(tid, nt, ctx);
-
-        pthread_mutex_lock(&p->mu);
-        p->done_cnt++;
-        if (p->done_cnt == nt - 1) {
-            pthread_cond_signal(&p->cv_done);
-        }
-        pthread_mutex_unlock(&p->mu);
-    }
-    return NULL;
-}
 
 static AnimaPool *anima_pool_create(int n_threads, const int *cpu_ids) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > ANIMA_MAX_THREADS) n_threads = ANIMA_MAX_THREADS;
     AnimaPool *p = (AnimaPool *)anima_alloc64(sizeof(AnimaPool));
     if (!p) return NULL;
-    p->n_threads = n_threads;
-    for (int t = 0; t < ANIMA_MAX_THREADS; t++) p->cpu_ids[t] = (cpu_ids && t < n_threads) ? cpu_ids[t] : -1;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv_work, NULL);
-    pthread_cond_init(&p->cv_done, NULL);
-    for (int t = 1; t < n_threads; t++) {
-        uintptr_t packed = ((uintptr_t)p) | (uintptr_t)(t & 0xF);
-        if (pthread_create(&p->threads[t], NULL, anima_pool_worker, (void *)packed) != 0) {
-            p->n_threads = t;
-            break;
-        }
+
+    TriPiExecutorConfig ecfg;
+    tripi_executor_config_default(&ecfg);
+    ecfg.n_threads  = n_threads;
+    ecfg.cpu_ids    = cpu_ids;
+    ecfg.pin_caller = false;
+
+    p->exec = tripi_executor_create(&ecfg);
+    if (!p->exec) {
+        free(p);
+        return NULL;
     }
+    p->n_threads = tripi_executor_get_spawned_threads(p->exec);
     return p;
 }
 
 static void anima_pool_destroy(AnimaPool *p) {
     if (!p) return;
-    pthread_mutex_lock(&p->mu);
-    p->stop = 1;
-    p->gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
-    for (int t = 1; t < p->n_threads; t++) {
-        pthread_join(p->threads[t], NULL);
-    }
-    pthread_mutex_destroy(&p->mu);
-    pthread_cond_destroy(&p->cv_work);
-    pthread_cond_destroy(&p->cv_done);
+    tripi_executor_destroy(p->exec);
+    p->exec = NULL;
     free(p);
 }
 
 static void anima_pool_run(AnimaPool *p, AnimaTaskFn fn, void *ctx) {
-    if (!p || p->n_threads <= 1) {
+    if (!fn) return;
+    if (!p || !p->exec || p->n_threads <= 1) {
         fn(0, 1, ctx);
         return;
     }
-    pthread_mutex_lock(&p->mu);
-    p->fn = fn;
-    p->ctx = ctx;
-    p->done_cnt = 0;
-    p->gen++;
-    pthread_cond_broadcast(&p->cv_work);
-    pthread_mutex_unlock(&p->mu);
-
-    fn(0, p->n_threads, ctx);
-
-    pthread_mutex_lock(&p->mu);
-    while (p->done_cnt < p->n_threads - 1) {
-        pthread_cond_wait(&p->cv_done, &p->mu);
-    }
-    pthread_mutex_unlock(&p->mu);
+    tripi_executor_dispatch(p->exec, fn, ctx);
 }
 
 /* ============================================================================
@@ -880,21 +815,8 @@ static void anima_matmul_f32(const float *w, int N, int K, int M, const float *x
  * Cosmos Math Primitives (Timesteps, 3D RoPE, RMSNorm, AdaLN, GELU)
  * ============================================================================ */
 static void anima_rmsnorm_vec(const float *x, const float *w, int D, float eps, float *y) {
-    float32x4_t ss = vdupq_n_f32(0.0f);
-    int i = 0;
-    for (; i + 4 <= D; i += 4) {
-        float32x4_t v = vld1q_f32(x + i);
-        ss = vfmaq_f32(ss, v, v);
-    }
-    float sum = vaddvq_f32(ss);
-    for (; i < D; i++) sum += x[i] * x[i];
-    float r = 1.0f / sqrtf(sum / (float)D + eps);
-    float32x4_t vr = vdupq_n_f32(r);
-    i = 0;
-    for (; i + 4 <= D; i += 4) {
-        vst1q_f32(y + i, vmulq_f32(vmulq_f32(vld1q_f32(x + i), vr), vld1q_f32(w + i)));
-    }
-    for (; i < D; i++) y[i] = x[i] * r * w[i];
+    if (D <= 0) return;
+    tripi_rmsnorm_f32(y, x, w, (size_t)D, eps);
 }
 
 static void anima_timestep_embed(float sigma, float *out_2048) {
@@ -1075,25 +997,13 @@ static void qkv_prep_task(int tid, int nt, void *arg) {
         const float *rs = c->rope_sin + (size_t)pos * ANIMA_HD;
 
         for (int h = 0; h < ANIMA_NH; h++) {
-            float qtmp[ANIMA_HD], ktmp[ANIMA_HD];
-            anima_rmsnorm_vec(qs + h * ANIMA_HD, c->q_norm, ANIMA_HD, 1e-6f, qtmp);
-            anima_rmsnorm_vec(ks + h * ANIMA_HD, c->k_norm, ANIMA_HD, 1e-6f, ktmp);
             float *qh = qd + h * ANIMA_HD;
             float *kh = kd + h * ANIMA_HD;
+            anima_rmsnorm_vec(qs + h * ANIMA_HD, c->q_norm, ANIMA_HD, 1e-6f, qh);
+            anima_rmsnorm_vec(ks + h * ANIMA_HD, c->k_norm, ANIMA_HD, 1e-6f, kh);
             /* Cosmos RoPE: use_real_unbind_dim=-2 (half-split) */
-            for (int i = 0; i < 64; i += 4) {
-                float32x4_t c4  = vld1q_f32(rc + i);
-                float32x4_t s4  = vld1q_f32(rs + i);
-                float32x4_t q1  = vld1q_f32(qtmp + i);
-                float32x4_t q2  = vld1q_f32(qtmp + i + 64);
-                vst1q_f32(qh + i,      vfmsq_f32(vmulq_f32(q1, c4), q2, s4));
-                vst1q_f32(qh + i + 64, vfmaq_f32(vmulq_f32(q2, c4), q1, s4));
-
-                float32x4_t k1  = vld1q_f32(ktmp + i);
-                float32x4_t k2  = vld1q_f32(ktmp + i + 64);
-                vst1q_f32(kh + i,      vfmsq_f32(vmulq_f32(k1, c4), k2, s4));
-                vst1q_f32(kh + i + 64, vfmaq_f32(vmulq_f32(k2, c4), k1, s4));
-            }
+            tripi_rope_neox_head_f32(qh, rc, rs, ANIMA_HD);
+            tripi_rope_neox_head_f32(kh, rc, rs, ANIMA_HD);
         }
     }
 }
@@ -1103,21 +1013,9 @@ static void qkv_prep_task(int tid, int nt, void *arg) {
  * Head-major FP16 K/V + 4-query tiled online softmax for both self & cross attn.
  * ============================================================================ */
 
-/* Fast vectorized NEON expf (~2e-7 rel error, 10x faster than scalar libm expf) */
+/* Fast vectorized NEON expf via shared tripi_math_neon.h */
 static inline float32x4_t anima_vexpq_f32(float32x4_t x) {
-    x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.3762626647949f)), vdupq_n_f32(-87.3365447504f));
-    float32x4_t fx = vrndaq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
-    float32x4_t r  = vfmsq_f32(vfmsq_f32(x, fx, vdupq_n_f32(0.693359375f)), fx, vdupq_n_f32(-2.12194440e-4f));
-    float32x4_t y  = vdupq_n_f32(1.9875691500e-4f);
-    y = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), y, r);
-    y = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), y, r);
-    y = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), y, r);
-    y = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), y, r);
-    y = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), y, r);
-    y = vfmaq_f32(r, y, vmulq_f32(r, r));
-    y = vaddq_f32(y, vdupq_n_f32(1.0f));
-    int32x4_t emm = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127)), 23);
-    return vmulq_f32(y, vreinterpretq_f32_s32(emm));
+    return tripi_fast_exp_f32x4(x);
 }
 
 /* Transpose [M, NH, HD] FP32 -> head-major [NH, M, HD] FP16 for L2-resident 4-query Flash-Attn */

@@ -6,6 +6,7 @@
 
 #include "tripi_backend_bind.h"
 #include "tripi_gemma4.h"
+#include "tripi_math_neon.h"
 #include "tripi_spec_prefill.h"
 #include "tripi_cix.h"
 #include "tripi_json.h"
@@ -1111,11 +1112,8 @@ static bool g4_id_in_sorted(const int32_t *arr, int n, int32_t key) {
 /* Compute exact full [vocab] FP32 logits on CPU from raw h_out row for stochastic sampling (temp > 0). */
 static int g4_compute_full_logits_row(TriPiGemma4Runner *r, const float *h_raw, float *out_logits) {
     const int H = r->H;
-    double ss = 0.0;
-    for (int i = 0; i < H; i++) ss += (double)h_raw[i] * (double)h_raw[i];
-    float inv = 1.0f / sqrtf((float)(ss / (double)H) + G4_EPS);
     float *hn = r->head_h_norm;
-    for (int i = 0; i < H; i++) hn[i] = h_raw[i] * inv * r->out_norm[i];
+    tripi_rmsnorm_f32(hn, h_raw, r->out_norm, (size_t)H, G4_EPS);
 
     const int V = r->info.vocab;
     if (r->emb_type == 8 && r->fn_q8_0_fp32_logits) {
@@ -1209,11 +1207,8 @@ static int g4_compute_topk_row(TriPiGemma4Runner *r, const float *h_raw, TriPiG4
     }
     const int H = r->H;
     const int V = r->info.vocab;
-    double ss = 0.0;
-    for (int i = 0; i < H; i++) ss += (double)h_raw[i] * (double)h_raw[i];
-    float inv = 1.0f / sqrtf((float)(ss / (double)H) + G4_EPS);
     float *hn = r->head_h_norm;
-    for (int i = 0; i < H; i++) hn[i] = h_raw[i] * inv * r->out_norm[i];
+    tripi_rmsnorm_f32(hn, h_raw, r->out_norm, (size_t)H, G4_EPS);
 
     const float sc = r->final_logit_softcap;
     const float rp = (tk->repeat_penalty > 1.0001f) ? tk->repeat_penalty : 1.0f;

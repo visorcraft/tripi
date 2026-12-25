@@ -1658,6 +1658,255 @@ static void test_edge_cases_and_overflow_checks(void) {
     printf("ok (9) overflow checks, invalid args, S3 ops.load, acquire_ex timeout, manual reap & idempotent shutdown\n");
 }
 
+/* ============================================================================
+ * Test 10: Phase 3A-3 Per-Domain Resolution, Disjoint Coexistence, Per-Domain
+ *          Idle LRU Eviction, AUTO->CPU Fallback, CPU Metric Hygiene & Zero-Leak
+ *          tripi_model_manager_destroy() on Timeout
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t magic;
+    uint32_t domains;
+    char     id[64];
+    atomic_bool runtime_destroyed;
+} P3aDevHandle;
+
+typedef struct {
+    uint64_t magic;
+    char     id[64];
+    uint32_t effective_domains;
+    TriPiDevicePolicy seen_policy;
+    P3aDevHandle *dh;
+} P3aRuntime;
+
+typedef struct {
+    pthread_mutex_t mu;
+    bool            npu_busy;
+    bool            gpu_busy;
+    bool            vpu_busy;
+    bool            npu_quarantined;
+    atomic_int      live_runtimes;
+    atomic_int      live_devices;
+    atomic_int      order_violations;
+    atomic_int      resolve_calls;
+} P3aBackend;
+
+static uint32_t p3a_resolve_domains(const TriPiCatalogModelSpec *spec, void *user) {
+    P3aBackend *b = (P3aBackend *)user;
+    atomic_fetch_add(&b->resolve_calls, 1);
+    if (strcmp(spec->id, "auto_npu") == 0) {
+        return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU;
+    }
+    if (strcmp(spec->id, "auto_gpu") == 0) {
+        return TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_GPU_HEAD;
+    }
+    return tripi_model_spec_default_domains(spec);
+}
+
+static int p3a_device_reserve_domains(const TriPiCatalogModelSpec *spec,
+                                      uint32_t domains, void *user,
+                                      void **out_dev_handle, uint32_t *out_granted,
+                                      char *err_buf, size_t err_cap) {
+    P3aBackend *b = (P3aBackend *)user;
+    uint32_t req = (domains & TRIPI_LEASE_DEV_ALL_MASK) | TRIPI_LEASE_DEV_CPU;
+    bool want_npu = (req & TRIPI_LEASE_DEV_CLASS_NPU_MASK) != 0u;
+    bool want_gpu = (req & TRIPI_LEASE_DEV_CLASS_GPU_MASK) != 0u;
+    bool want_vpu = (req & TRIPI_LEASE_DEV_CLASS_VPU_MASK) != 0u;
+
+    pthread_mutex_lock(&b->mu);
+    if (want_npu && b->npu_quarantined) {
+        pthread_mutex_unlock(&b->mu);
+        snprintf(err_buf, err_cap, "NPU quarantined for %s", spec->id);
+        return TRIPI_MM_ERR_LOAD_FAILED;
+    }
+    if ((want_npu && b->npu_busy) || (want_gpu && b->gpu_busy) || (want_vpu && b->vpu_busy)) {
+        pthread_mutex_unlock(&b->mu);
+        snprintf(err_buf, err_cap, "domain busy for %s", spec->id);
+        return TRIPI_MM_ERR_DEVICE_BUSY;
+    }
+    if (want_npu) b->npu_busy = true;
+    if (want_gpu) b->gpu_busy = true;
+    if (want_vpu) b->vpu_busy = true;
+    pthread_mutex_unlock(&b->mu);
+
+    P3aDevHandle *dh = (P3aDevHandle *)calloc(1, sizeof(*dh));
+    if (!dh) return TRIPI_MM_ERR_OOM;
+    dh->magic   = MOCK_DEV_MAGIC;
+    dh->domains = req;
+    snprintf(dh->id, sizeof(dh->id), "%s", spec->id);
+    atomic_store(&dh->runtime_destroyed, false);
+    atomic_fetch_add(&b->live_devices, 1);
+
+    if (out_granted) *out_granted = req;
+    *out_dev_handle = dh;
+    return 0;
+}
+
+static void p3a_device_release(const TriPiCatalogModelSpec *spec, void *dev_handle, void *user) {
+    (void)spec;
+    P3aBackend *b = (P3aBackend *)user;
+    P3aDevHandle *dh = (P3aDevHandle *)dev_handle;
+    CHECK(dh && dh->magic == MOCK_DEV_MAGIC, "valid P3aDevHandle on release");
+    if (!dh) return;
+    pthread_mutex_lock(&b->mu);
+    if ((dh->domains & TRIPI_LEASE_DEV_CLASS_NPU_MASK) != 0u) b->npu_busy = false;
+    if ((dh->domains & TRIPI_LEASE_DEV_CLASS_GPU_MASK) != 0u) b->gpu_busy = false;
+    if ((dh->domains & TRIPI_LEASE_DEV_CLASS_VPU_MASK) != 0u) b->vpu_busy = false;
+    pthread_mutex_unlock(&b->mu);
+    dh->magic = 0;
+    free(dh);
+    atomic_fetch_sub(&b->live_devices, 1);
+}
+
+static void *p3a_load_with_domains(const TriPiCatalogModelSpec *spec, void *dev_handle,
+                                   uint32_t effective_domains, void *user,
+                                   uint64_t *out_actual_bytes, char *err_buf, size_t err_cap) {
+    (void)err_buf; (void)err_cap;
+    P3aBackend *b = (P3aBackend *)user;
+    P3aRuntime *rt = (P3aRuntime *)calloc(1, sizeof(*rt));
+    if (!rt) return NULL;
+    rt->magic             = MOCK_RT_MAGIC;
+    rt->effective_domains = effective_domains;
+    rt->seen_policy       = spec->device_policy;
+    rt->dh                = (P3aDevHandle *)dev_handle;
+    snprintf(rt->id, sizeof(rt->id), "%s", spec->id);
+    if (out_actual_bytes) *out_actual_bytes = spec->resident_bytes;
+    atomic_fetch_add(&b->live_runtimes, 1);
+    return rt;
+}
+
+static void p3a_destroy(const TriPiCatalogModelSpec *spec, void *runtime, void *user) {
+    (void)spec;
+    P3aBackend *b = (P3aBackend *)user;
+    P3aRuntime *rt = (P3aRuntime *)runtime;
+    CHECK(rt && rt->magic == MOCK_RT_MAGIC, "valid P3aRuntime on destroy");
+    if (!rt) return;
+    if (rt->dh) {
+        if (rt->dh->magic != MOCK_DEV_MAGIC) {
+            atomic_fetch_add(&b->order_violations, 1);
+        } else {
+            atomic_store(&rt->dh->runtime_destroyed, true);
+        }
+    }
+    rt->magic = 0;
+    free(rt);
+    atomic_fetch_sub(&b->live_runtimes, 1);
+}
+
+static void test_p3a_per_domain_eviction_auto_fallback_and_destroy_leak(void) {
+    const char *json =
+        "{"
+        "  \"ram_budget_bytes\": 100000,"
+        "  \"models\": ["
+        "    {\"id\":\"cpu_m\",\"model_path\":\"/m/cpu.gguf\",\"resident_bytes\":1000,\"device_policy\":\"cpu\",\"ttl_seconds\":300},"
+        "    {\"id\":\"gpu_a\",\"model_path\":\"/m/ga.gguf\",\"resident_bytes\":1000,\"device_policy\":\"gpu\",\"ttl_seconds\":300},"
+        "    {\"id\":\"npu_a\",\"model_path\":\"/m/na.gguf\",\"resident_bytes\":1000,\"device_policy\":\"npu\",\"ttl_seconds\":300},"
+        "    {\"id\":\"npu_b\",\"model_path\":\"/m/nb.gguf\",\"resident_bytes\":1000,\"device_policy\":\"npu\",\"ttl_seconds\":300},"
+        "    {\"id\":\"auto_npu\",\"model_path\":\"/m/an.gguf\",\"resident_bytes\":1000,\"device_policy\":\"auto\",\"ttl_seconds\":300},"
+        "    {\"id\":\"accel_ab\",\"model_path\":\"/m/ab.gguf\",\"resident_bytes\":1000,\"device_policy\":\"accel\",\"ttl_seconds\":300}"
+        "  ]"
+        "}";
+    TriPiModelCatalog cat = parse_catalog_or_die(json);
+    P3aBackend b;
+    memset(&b, 0, sizeof(b));
+    pthread_mutex_init(&b.mu, NULL);
+
+    TriPiModelRuntimeOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.load_with_domains      = p3a_load_with_domains;
+    ops.destroy                = p3a_destroy;
+    ops.resolve_domains        = p3a_resolve_domains;
+    ops.device_reserve_domains = p3a_device_reserve_domains;
+    ops.device_release         = p3a_device_release;
+    ops.user                   = &b;
+
+    TriPiModelManagerConfig cfg;
+    tripi_model_manager_config_default(&cfg);
+    cfg.disable_reaper_thread     = true;
+    cfg.shutdown_drain_timeout_ms = 25;
+    char err[256] = {0};
+
+    TriPiModelManager *mgr = tripi_model_manager_create(&cat, &ops, &cfg, err, sizeof(err));
+    tripi_model_catalog_free(&cat);
+    CHECK(mgr != NULL, "create p3a mgr: %s", err);
+
+    /* Verify default heuristic resolves AUTO chat -> CPU|NPU (never falsely CPU-only!) */
+    const TriPiCatalogModelSpec *sp_auto = tripi_model_manager_spec_find(mgr, "auto_npu", NULL);
+    CHECK(sp_auto && (tripi_model_spec_default_domains(sp_auto) & TRIPI_LEASE_DEV_NPU) != 0u,
+          "default heuristic resolves AUTO chat model to include NPU");
+
+    /* 1. Load cpu_m, gpu_a (OLDER in LRU!), and npu_a (NEWER in LRU!): all 3 coexist! */
+    TriPiModelLease l_cpu, l_gpu, l_na, l_nb, l_auto, l_acc;
+    CHECK(tripi_model_manager_acquire(mgr, "cpu_m", &l_cpu, err, sizeof(err)) == TRIPI_MM_OK, "acq cpu_m");
+    CHECK(tripi_model_lease_release(&l_cpu) == TRIPI_MM_OK, "rel cpu_m");
+    CHECK(tripi_model_manager_acquire(mgr, "gpu_a", &l_gpu, err, sizeof(err)) == TRIPI_MM_OK, "acq gpu_a");
+    CHECK(tripi_model_lease_release(&l_gpu) == TRIPI_MM_OK, "rel gpu_a");
+    CHECK(tripi_model_manager_acquire(mgr, "npu_a", &l_na, err, sizeof(err)) == TRIPI_MM_OK, "acq npu_a");
+    CHECK(tripi_model_lease_release(&l_na) == TRIPI_MM_OK, "rel npu_a");
+
+    /* CPU model MUST NOT set has_device_reservation; GPU & NPU MUST set it */
+    TriPiModelSnapshot sn;
+    CHECK(tripi_model_manager_snapshot(mgr, "cpu_m", &sn) == TRIPI_MM_OK &&
+          !sn.has_device_reservation && sn.reserved_domains == TRIPI_LEASE_DEV_CPU,
+          "CPU-only model must report has_device_reservation=false");
+    CHECK(tripi_model_manager_snapshot(mgr, "gpu_a", &sn) == TRIPI_MM_OK &&
+          sn.has_device_reservation && (sn.reserved_domains & TRIPI_LEASE_DEV_GPU_HEAD) != 0u,
+          "gpu_a holds GPU reservation");
+    CHECK(tripi_model_manager_snapshot(mgr, "npu_a", &sn) == TRIPI_MM_OK &&
+          sn.has_device_reservation && (sn.reserved_domains & TRIPI_LEASE_DEV_NPU) != 0u,
+          "npu_a holds NPU reservation");
+
+    /* 2. Per-domain idle LRU eviction: npu_b evicts ONLY idle npu_a, preserving OLDER idle gpu_a & cpu_m! */
+    CHECK(tripi_model_manager_acquire(mgr, "npu_b", &l_nb, err, sizeof(err)) == TRIPI_MM_OK,
+          "npu_b evicts idle npu_a cleanly: %s", err);
+    CHECK(tripi_model_manager_snapshot(mgr, "npu_a", &sn) == TRIPI_MM_OK &&
+          sn.state == TRIPI_MODEL_STATE_EMPTY && sn.lru_evict_count == 1,
+          "npu_a evicted for NPU conflict");
+    CHECK(tripi_model_manager_snapshot(mgr, "gpu_a", &sn) == TRIPI_MM_OK &&
+          sn.state == TRIPI_MODEL_STATE_READY && sn.evict_count == 0,
+          "co-resident older GPU holder gpu_a MUST NOT be evicted by NPU conflict!");
+    CHECK(tripi_model_manager_snapshot(mgr, "cpu_m", &sn) == TRIPI_MM_OK &&
+          sn.state == TRIPI_MODEL_STATE_READY, "cpu_m preserved");
+
+    /* 3. While npu_b is ACTIVELY HELD:
+     *    - mandatory npu_a -> TRIPI_MM_ERR_DEVICE_BUSY (preserving gpu_a!)
+     *    - mandatory accel_ab (NPU|GPU) -> TRIPI_MM_ERR_DEVICE_BUSY WITHOUT evicting idle gpu_a!
+     *    - AUTO auto_npu -> falls back cleanly to TRIPI_LEASE_DEV_CPU! */
+    CHECK(tripi_model_manager_acquire(mgr, "npu_a", &l_na, err, sizeof(err)) == TRIPI_MM_ERR_DEVICE_BUSY,
+          "mandatory npu_a rejected BUSY while npu_b active");
+    CHECK(tripi_model_manager_acquire(mgr, "accel_ab", &l_acc, err, sizeof(err)) == TRIPI_MM_ERR_DEVICE_BUSY,
+          "mandatory accel_ab rejected BUSY while npu_b active");
+    CHECK(tripi_model_manager_snapshot(mgr, "gpu_a", &sn) == TRIPI_MM_OK &&
+          sn.state == TRIPI_MODEL_STATE_READY,
+          "idle gpu_a NOT pointlessly evicted when accel_ab blocked on active npu_b");
+
+    CHECK(tripi_model_manager_acquire(mgr, "auto_npu", &l_auto, err, sizeof(err)) == TRIPI_MM_OK,
+          "AUTO model degrades cleanly to CPU when NPU actively held: %s", err);
+    P3aRuntime *auto_rt = (P3aRuntime *)l_auto.runtime;
+    CHECK(auto_rt != NULL &&
+          auto_rt->effective_domains == TRIPI_LEASE_DEV_CPU &&
+          auto_rt->seen_policy == TRIPI_DEV_POLICY_CPU,
+          "AUTO fallback passed TRIPI_LEASE_DEV_CPU & CPU policy to load (dom=0x%x pol=%d)",
+          auto_rt ? auto_rt->effective_domains : 0u, auto_rt ? (int)auto_rt->seen_policy : -1);
+    CHECK(tripi_model_manager_snapshot(mgr, "auto_npu", &sn) == TRIPI_MM_OK &&
+          !sn.has_device_reservation && sn.reserved_domains == TRIPI_LEASE_DEV_CPU,
+          "AUTO->CPU fallback reports has_device_reservation=false");
+    CHECK(atomic_load(&b.resolve_calls) >= 5, "resolve_domains callback invoked");
+
+    /* 4. Zero-leak tripi_model_manager_destroy() when leases (l_nb + l_auto) are NOT released
+     *    and shutdown_drain_timeout_ms (25 ms) expires! */
+    tripi_model_manager_destroy(mgr);
+    CHECK(atomic_load(&b.live_runtimes) == 0,
+          "destroy() after timeout reclaimed all runtimes (live=%d)", atomic_load(&b.live_runtimes));
+    CHECK(atomic_load(&b.live_devices) == 0,
+          "destroy() after timeout released all device handles (live=%d)", atomic_load(&b.live_devices));
+    CHECK(atomic_load(&b.order_violations) == 0,
+          "destroy() preserved destroy-before-device_release ordering");
+    pthread_mutex_destroy(&b.mu);
+
+    printf("ok (10) Phase 3A-3 per-domain resolution, disjoint coexistence, per-domain LRU, AUTO->CPU fallback, CPU metric hygiene & zero-leak destroy\n");
+}
+
 int main(void) {
     test_preload_and_unwind();
     test_coalesced_thundering_herd();
@@ -1668,6 +1917,7 @@ int main(void) {
     test_shutdown_during_slow_load_and_bounded_drain();
     test_eight_thread_thousand_cycle_stress();
     test_edge_cases_and_overflow_checks();
+    test_p3a_per_domain_eviction_auto_fallback_and_destroy_leak();
 
     int fails = atomic_load(&g_failures);
     if (fails != 0) {

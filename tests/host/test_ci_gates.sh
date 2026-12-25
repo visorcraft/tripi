@@ -3,8 +3,9 @@
 #
 # Proves that the portable CI gates FAIL on:
 #   1. Missing host test target in Makefile / mk/host_tests.mk or missing Section-9 program
-#   2. Unintended symbol export across ALL 8 csrc/exports/*.map files (wildcard in engine map,
-#      bare catch-all '*' in any map, *_for_test, tripi_eng_*, missing local: *;, missing map file)
+#   2. Unintended symbol export across ALL 9 csrc/exports/*.map files (wildcard in engine or
+#      runtime_int map, leaked internal symbol in engine map, empty version node, bare catch-all '*'
+#      in any map, *_for_test, tripi_eng_*, missing local: *;, missing map file)
 #   3. Compiler error & -Werror diagnostic under scripts/ci_crosscheck.sh, plus Makefile
 #      WERROR=1 immediate-expansion wiring into CFLAGS, SAN_FLAGS, PROV_CFLAGS, and stamps
 #   4. Empty board test filter selection in csrc/tripi_test.c (--filter nonexistent)
@@ -85,14 +86,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Explicit 8-map export contract (positive + negative across engine & companion maps)
+# 2. Explicit 9-map export contract (positive + negative across engine, runtime_int & companion maps)
 # ---------------------------------------------------------------------------
 if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports >"$TMP/pos2a.log" 2>&1 \
-    && grep -q "8/8 export maps" "$TMP/pos2a.log"; then
-    pass "2a. Production 8/8 csrc/exports/*.map files pass export contract"
+    && grep -q "9/9 export maps" "$TMP/pos2a.log"; then
+    pass "2a. Production 9/9 csrc/exports/*.map files pass export contract"
 else
     cat "$TMP/pos2a.log" >&2 || true
-    fail "2a. Production 8/8 csrc/exports/*.map files failed export contract"
+    fail "2a. Production 9/9 csrc/exports/*.map files failed export contract"
 fi
 
 sed 's/tripi_abi_free;/tripi_*;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/map.wildcard"
@@ -188,6 +189,39 @@ else
     else
         fail "2k. Failed but did not name missing libtripi_vpu.map"
     fi
+fi
+
+# 2l. Negative: internal runtime symbol leaked into public libtripi_engine.map must be rejected
+sed 's/tripi_abi_free;/tripi_abi_free;\n        tripi_config_runtime_default;/' "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/libtripi_engine.internal_leak.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_engine.internal_leak.map" >"$TMP/neg2l.log" 2>&1; then
+    fail "2l. Internal symbol leaked into libtripi_engine.map was NOT rejected"
+else
+    if grep -q "tripi_config_runtime_default" "$TMP/neg2l.log"; then
+        pass "2l. Internal runtime symbol leaked into libtripi_engine.map cleanly rejected"
+    else
+        fail "2l. Failed without naming leaked symbol tripi_config_runtime_default"
+    fi
+fi
+
+# 2m. Negative: wildcard in libtripi_runtime_int.map must be rejected
+sed 's/tripi_config_runtime_default;/tripi_config_*;/' "$ROOT/csrc/exports/libtripi_runtime_int.map" > "$TMP/libtripi_runtime_int.wildcard.map"
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_runtime_int.wildcard.map" >"$TMP/neg2m.log" 2>&1; then
+    fail "2m. Wildcard in global: of libtripi_runtime_int.map was NOT rejected"
+else
+    pass "2m. Wildcard in global: of libtripi_runtime_int.map rejected"
+fi
+
+# 2n. Negative: empty TRIPI_ENGINE_1.3 version node in libtripi_engine.map must be rejected
+cat "$ROOT/csrc/exports/libtripi_engine.map" > "$TMP/libtripi_engine.empty_v13.map"
+cat >> "$TMP/libtripi_engine.empty_v13.map" <<'EOF'
+TRIPI_ENGINE_1.3 {
+    global:
+} TRIPI_ENGINE_1.2;
+EOF
+if bash "$ROOT/scripts/ci_host_suites.sh" --check-exports "$TMP/libtripi_engine.empty_v13.map" >"$TMP/neg2n.log" 2>&1; then
+    fail "2n. Empty TRIPI_ENGINE_1.3 version node in libtripi_engine.map was NOT rejected"
+else
+    pass "2n. Empty TRIPI_ENGINE_1.3 version node in libtripi_engine.map rejected"
 fi
 
 # ---------------------------------------------------------------------------
@@ -598,8 +632,9 @@ fi
 mkdir -p "$TMP/xlink_objs"
 if bash "$ROOT/scripts/ci_crosscheck.sh" --cross-link-only --reuse-obj-dir "$TMP/xlink_objs" >"$TMP/pos9a.log" 2>&1 \
     && grep -q "CrossLink:" "$TMP/pos9a.log" \
-    && grep -q "libtripi_engine.so.1" "$TMP/pos9a.log"; then
-    pass "9a. --cross-link verifies AArch64 DSOs, export scripts, and binary symbol resolution"
+    && grep -q "libtripi_engine.so.1.*-> 25 exported public dynamic symbols" "$TMP/pos9a.log" \
+    && grep -q "libtripi_runtime_int.so.1" "$TMP/pos9a.log"; then
+    pass "9a. --cross-link verifies AArch64 DSOs (incl. 25-sym libtripi_engine.so.1 + libtripi_runtime_int.so.1), export scripts, and binary symbol resolution"
 else
     cat "$TMP/pos9a.log" >&2 || true
     fail "9a. --cross-link failed on production Makefile targets"

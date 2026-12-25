@@ -57,18 +57,20 @@ render_template() {
 echo "=== TriPi D2 Packaging, C Consumer & Native Service Unit Suite (v${VERSION}) ==="
 
 # ---------------------------------------------------------------------------
-# 1. Build host-native partial-linkage libtripi_engine.so.1 + sibling ELF DSOs
+# 1. Build host-native split libtripi_runtime_int.so.1 + libtripi_engine.so.1 & sibling DSOs
 # ---------------------------------------------------------------------------
-echo "== [1/6] Building partial-linkage libtripi_engine.so.${SOVERSION} and staging two clean prefixes"
+echo "== [1/6] Building split libtripi_runtime_int.so.${SOVERSION} + libtripi_engine.so.${SOVERSION} and staging two clean prefixes"
 
-ENGINE_SRCS=(
+RT_SRCS=(
     "$ROOT/csrc/tripi_config.c"
     "$ROOT/csrc/tripi_registry.c"
     "$ROOT/csrc/tripi_req_opts.c"
     "$ROOT/csrc/tripi_head_select.c"
     "$ROOT/csrc/tripi_spec_prefill.c"
+    "$ROOT/csrc/tripi_generate.c"
+    "$ROOT/csrc/tripi_stop_match.c"
+    "$ROOT/csrc/tripi_pld.c"
     "$ROOT/csrc/tripi_engine_c.c"
-    "$ROOT/csrc/tripi_engine_abi.c"
     "$ROOT/csrc/tripi_sampler.c"
     "$ROOT/csrc/tripi_tokenizer.c"
     "$ROOT/csrc/tripi_gguf.c"
@@ -79,17 +81,17 @@ V2_ABI_VER="$(sed -n 's/^#define[[:space:]]\+TRIPI_V2_ABI_VERSION[[:space:]]\+\(
 V2_ABI_VER="${V2_ABI_VER:-0x00040000u}"
 
 mkdir -p "$WORK/obj" "$WORK/libs" "$WORK/shaders"
-OBJS=()
-for s in "${ENGINE_SRCS[@]}"; do
+RT_OBJS=()
+for s in "${RT_SRCS[@]}"; do
     b="$(basename "$s" .c)"
     "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
         -I"$ROOT/csrc" -c "$s" -o "$WORK/obj/${b}.o"
-    OBJS+=("$WORK/obj/${b}.o")
+    RT_OBJS+=("$WORK/obj/${b}.o")
 done
 
 comm -23 \
-    <(nm -u "${OBJS[@]}" | awk '/ U /{print $2}' | grep '^tripi_' | sort -u) \
-    <(nm -g --defined-only "${OBJS[@]}" | awk 'NF==3 && $2 ~ /^[TDRB]$/{print $3}' | sort -u) \
+    <(nm -u "${RT_OBJS[@]}" | awk '/ U /{print $2}' | grep '^tripi_' | sort -u) \
+    <(nm -g --defined-only "${RT_OBJS[@]}" | awk 'NF==3 && $2 ~ /^[TDRB]$/{print $3}' | sort -u) \
     > "$WORK/undef.txt"
 
 cat > "$WORK/stubs_typed.c" <<EOF
@@ -100,7 +102,7 @@ bool tripi_pixel_is_model_path(const char *p) { (void)p; return false; }
 EOF
 "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
     -c "$WORK/stubs_typed.c" -o "$WORK/obj/stubs_typed.o"
-OBJS+=("$WORK/obj/stubs_typed.o")
+RT_OBJS+=("$WORK/obj/stubs_typed.o")
 
 {
     while IFS= read -r sym; do
@@ -112,15 +114,34 @@ OBJS+=("$WORK/obj/stubs_typed.o")
     done < "$WORK/undef.txt"
 } > "$WORK/stubs.c"
 "$CC" -std=gnu11 -O1 -g -fPIC -c "$WORK/stubs.c" -o "$WORK/obj/stubs.o"
-OBJS+=("$WORK/obj/stubs.o")
+RT_OBJS+=("$WORK/obj/stubs.o")
+
+"$CC" -std=gnu11 -O1 -g -shared \
+    -Wl,-soname,"libtripi_runtime_int.so.${SOVERSION}" \
+    -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' \
+    "${RT_OBJS[@]}" -ldl -lm -pthread \
+    -o "$WORK/libs/libtripi_runtime_int.so.${SOVERSION}"
+ln -sf "libtripi_runtime_int.so.${SOVERSION}" "$WORK/libs/libtripi_runtime_int.so"
+
+"$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter \
+    -I"$ROOT/csrc" -c "$ROOT/csrc/tripi_engine_abi.c" -o "$WORK/obj/tripi_engine_abi.o"
 
 "$CC" -std=gnu11 -O1 -g -shared \
     -Wl,-soname,"libtripi_engine.so.${SOVERSION}" \
     -Wl,--version-script="$MAP" \
     -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' \
-    "${OBJS[@]}" -ldl -lm -pthread \
+    -Wl,--no-undefined \
+    "$WORK/obj/tripi_engine_abi.o" -L"$WORK/libs" -ltripi_runtime_int \
     -o "$WORK/libs/libtripi_engine.so.${SOVERSION}"
 ln -sf "libtripi_engine.so.${SOVERSION}" "$WORK/libs/libtripi_engine.so"
+
+# Verify libtripi_engine.so.1 exports strictly 25 public symbols and pulls libtripi_runtime_int.so.1
+ENG_PUB_CNT="$(nm -D --defined-only "$WORK/libs/libtripi_engine.so.${SOVERSION}" | awk '$2 != "A" { print $3 }' | wc -l)"
+if [[ "$ENG_PUB_CNT" -eq 25 ]] && readelf -d "$WORK/libs/libtripi_engine.so.${SOVERSION}" | grep -q "libtripi_runtime_int\.so\.${SOVERSION}"; then
+    pass "1-pre. Split libtripi_engine.so.${SOVERSION} exports strictly 25 public ABI symbols and links libtripi_runtime_int.so.${SOVERSION}"
+else
+    fail "1-pre. Split libtripi_engine.so.${SOVERSION} check failed (count=$ENG_PUB_CNT)"
+fi
 
 # Build minimal valid ELF shared-library stubs for the 7 sibling runtime DSOs
 # so CMake's 8 imported targets and ELF dependency scanners are exercised fully.
@@ -201,6 +222,8 @@ stage_prefix() {
 
     install -m 0755 "$WORK/libs/libtripi_engine.so.${SOVERSION}" "$dst/lib/"
     ln -sf "libtripi_engine.so.${SOVERSION}" "$dst/lib/libtripi_engine.so"
+    install -m 0755 "$WORK/libs/libtripi_runtime_int.so.${SOVERSION}" "$dst/lib/"
+    ln -sf "libtripi_runtime_int.so.${SOVERSION}" "$dst/lib/libtripi_runtime_int.so"
 
     if [[ "$include_siblings" -eq 1 ]]; then
         for comp in v2 v4 npu cix vision vpu recall; do
@@ -315,10 +338,12 @@ verify_pkgconfig_prefix() {
         $cflags "$ROOT/packaging/example_consumer/main.c" \
         $libs -Wl,-rpath,"$lib_real" -o "$out_bin"
 
-    local resolved_so
+    local resolved_so resolved_rt
     resolved_so="$(env -u LD_LIBRARY_PATH ldd "$out_bin" | awk '/libtripi_engine\.so\.1/{print $3}')"
-    if [[ "$(canon_path "$resolved_so")" != "$pfx_real/lib/libtripi_engine.so.${SOVERSION}" ]]; then
-        fail "${label} pkg-config consumer linked wrong DSO: $resolved_so (expected $pfx_real/lib/libtripi_engine.so.${SOVERSION})"
+    resolved_rt="$(env -u LD_LIBRARY_PATH ldd "$out_bin" | awk '/libtripi_runtime_int\.so\.1/{print $3}')"
+    if [[ "$(canon_path "$resolved_so")" != "$pfx_real/lib/libtripi_engine.so.${SOVERSION}" ]] \
+        || [[ "$(canon_path "$resolved_rt")" != "$pfx_real/lib/libtripi_runtime_int.so.${SOVERSION}" ]]; then
+        fail "${label} pkg-config consumer linked wrong DSO: engine=$resolved_so runtime_int=$resolved_rt (expected inside $pfx_real/lib)"
         return
     fi
 
@@ -373,13 +398,17 @@ verify_cmake_prefix() {
 
     local bin_cm="$bdir/tripi_consumer_cmake"
     local bin_pc="$bdir/tripi_consumer_pkgconfig"
-    local so_cm so_pc
+    local so_cm so_pc rt_cm rt_pc
     so_cm="$(env -u LD_LIBRARY_PATH ldd "$bin_cm" | awk '/libtripi_engine\.so\.1/{print $3}')"
     so_pc="$(env -u LD_LIBRARY_PATH ldd "$bin_pc" | awk '/libtripi_engine\.so\.1/{print $3}')"
+    rt_cm="$(env -u LD_LIBRARY_PATH ldd "$bin_cm" | awk '/libtripi_runtime_int\.so\.1/{print $3}')"
+    rt_pc="$(env -u LD_LIBRARY_PATH ldd "$bin_pc" | awk '/libtripi_runtime_int\.so\.1/{print $3}')"
 
     if [[ "$(canon_path "$so_cm")" != "$pfx_real/lib/libtripi_engine.so.${SOVERSION}" ]] \
-        || [[ "$(canon_path "$so_pc")" != "$pfx_real/lib/libtripi_engine.so.${SOVERSION}" ]]; then
-        fail "${label} CMake consumers linked wrong DSO: cmake=$so_cm pc=$so_pc"
+        || [[ "$(canon_path "$so_pc")" != "$pfx_real/lib/libtripi_engine.so.${SOVERSION}" ]] \
+        || [[ "$(canon_path "$rt_cm")" != "$pfx_real/lib/libtripi_runtime_int.so.${SOVERSION}" ]] \
+        || [[ "$(canon_path "$rt_pc")" != "$pfx_real/lib/libtripi_runtime_int.so.${SOVERSION}" ]]; then
+        fail "${label} CMake consumers linked wrong DSO: cmake=$so_cm/$rt_cm pc=$so_pc/$rt_pc"
         return
     fi
 
@@ -405,8 +434,8 @@ cp -a "$PREFIX1" "$RELOC_PFX"
 verify_pkgconfig_prefix "2e-relocated" "$RELOC_PFX"
 verify_cmake_prefix     "2f-relocated" "$RELOC_PFX"
 
-# Verify all 8 CMake imported targets, version negotiation (exact, compat, reject 2.0/1.99),
-# and minimal engine-only prefix behavior (using real CMake configure mode so IMPORTED targets work).
+# Verify all 9 CMake imported targets, version negotiation (exact, compat, reject 2.0/1.99),
+# and minimal engine+runtime_int prefix behavior (using real CMake configure mode so IMPORTED targets work).
 if command -v cmake >/dev/null 2>&1; then
     MIN_PFX="$WORK/minimal_engine_only"
     stage_prefix "$MIN_PFX" 0
@@ -416,11 +445,11 @@ if command -v cmake >/dev/null 2>&1; then
 cmake_minimum_required(VERSION 3.16)
 project(tripi_target_probe LANGUAGES C)
 
-# 1. All 8 imported targets + shaders/recipes components in PREFIX1
+# 1. All 9 imported targets + shaders/recipes components in PREFIX1
 set(CMAKE_PREFIX_PATH "${PREFIX1}")
 find_package(TriPi ${VERSION} EXACT REQUIRED CONFIG
-    COMPONENTS engine v2 v4 npu cix vision vpu recall shaders recipes)
-foreach(comp IN ITEMS engine v2 v4 npu cix vision vpu recall)
+    COMPONENTS engine runtime_int v2 v4 npu cix vision vpu recall shaders recipes)
+foreach(comp IN ITEMS engine runtime_int v2 v4 npu cix vision vpu recall)
     if(NOT TARGET "TriPi::\${comp}")
         message(FATAL_ERROR "Missing imported target TriPi::\${comp}")
     endif()
@@ -453,33 +482,33 @@ if(TriPi_FOUND)
     message(FATAL_ERROR "Unknown CMake component should have been rejected")
 endif()
 
-# 4. Minimal engine-only staged prefix: default find_package(TriPi) succeeds, COMPONENTS cix fails
+# 4. Minimal engine+runtime_int staged prefix: default find_package(TriPi) succeeds, COMPONENTS cix fails
 set(CMAKE_PREFIX_PATH "${MIN_PFX}")
 unset(TriPi_FOUND)
 unset(TriPi_cix_FOUND)
 unset(TriPi_DIR CACHE)
 find_package(TriPi 1.15 QUIET CONFIG)
 if(NOT TriPi_FOUND)
-    message(FATAL_ERROR "Minimal engine-only prefix failed default find_package(TriPi): \${TriPi_NOT_FOUND_MESSAGE}")
+    message(FATAL_ERROR "Minimal engine+runtime_int prefix failed default find_package(TriPi): \${TriPi_NOT_FOUND_MESSAGE}")
 endif()
 if(TriPi_cix_FOUND)
-    message(FATAL_ERROR "Minimal engine-only prefix unexpectedly reported TriPi_cix_FOUND=TRUE")
+    message(FATAL_ERROR "Minimal engine+runtime_int prefix unexpectedly reported TriPi_cix_FOUND=TRUE")
 endif()
 
 unset(TriPi_FOUND)
 unset(TriPi_DIR CACHE)
 find_package(TriPi QUIET CONFIG COMPONENTS cix)
 if(TriPi_FOUND)
-    message(FATAL_ERROR "Minimal engine-only prefix should reject missing required component cix")
+    message(FATAL_ERROR "Minimal engine+runtime_int prefix should reject missing required component cix")
 endif()
 
-message(STATUS "ALL_8_TARGETS_AND_VERSION_CHECKS_OK")
+message(STATUS "ALL_9_TARGETS_AND_VERSION_CHECKS_OK")
 EOF
     if cmake -S "$WORK/target_probe" -B "$WORK/target_probe_build" \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_IGNORE_PREFIX_PATH="/usr/local" >"$WORK/cmake_targets.log" 2>&1 \
-        && grep -q "ALL_8_TARGETS_AND_VERSION_CHECKS_OK" "$WORK/cmake_targets.log"; then
-        pass "2g. All 8 CMake imported targets (engine,v2,v4,npu,cix,vision,vpu,recall), EXACT/2.0/1.99 version checks, and minimal-prefix gating PASS"
+        && grep -q "ALL_9_TARGETS_AND_VERSION_CHECKS_OK" "$WORK/cmake_targets.log"; then
+        pass "2g. All 9 CMake imported targets (engine,runtime_int,v2,v4,npu,cix,vision,vpu,recall), EXACT/2.0/1.99 version checks, and minimal-prefix gating PASS"
     else
         cat "$WORK/cmake_targets.log" >&2
         fail "2g. CMake imported targets / version checks failed"
@@ -643,7 +672,9 @@ verify_deb_archive() {
         'usr/share/tripi/shaders/' \
         'usr/share/tripi/recipes/' \
         "usr/lib/libtripi_engine.so.${SOVERSION}" \
-        'usr/lib/libtripi_engine.so'; do
+        'usr/lib/libtripi_engine.so' \
+        "usr/lib/libtripi_runtime_int.so.${SOVERSION}" \
+        'usr/lib/libtripi_runtime_int.so'; do
         if ! grep -qF "$req_entry" <<< "$data_list"; then
             echo "missing entry in .deb data archive: $req_entry" >&2
             ok=0
@@ -698,7 +729,8 @@ if [[ -f "$TAR_PATH" && -f "${TAR_PATH}.sha256" ]] \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/recipes/" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/systemd/tripi-server.service" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/systemd/tripi-server.env.example" \
-        "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_engine.so.${SOVERSION}"; do
+        "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_engine.so.${SOVERSION}" \
+        "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_runtime_int.so.${SOVERSION}"; do
         if ! grep -qF "$req_t" <<< "$TAR_LIST"; then
             echo "missing entry in tarball: $req_t" >&2
             TAR_OK=0

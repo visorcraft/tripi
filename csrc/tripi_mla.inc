@@ -4,6 +4,7 @@
 #define TRIPI_MLA_INC
 
 #include "tripi_v4.h"
+#include "tripi_math_neon.h"
 
 #include <arm_neon.h>
 #include <math.h>
@@ -23,27 +24,18 @@ static inline float v4_mla_dot_f32(const float *a, const float *b, uint32_t n) {
 }
 
 static inline void v4_mla_rmsnorm(const float *x, const float *w, uint32_t n, float eps, float *y) {
-    float ss = v4_mla_dot_f32(x, x, n);
-    float inv = 1.0f / sqrtf(ss / (float)n + eps);
-    for (uint32_t i = 0; i < n; i++) y[i] = x[i] * inv * (w ? w[i] : 1.0f);
+    tripi_rmsnorm_f32(y, x, w, (size_t)n, eps);
 }
 
 static inline void v4_mla_rope_apply(
     float *vec, uint32_t n_heads, uint32_t head_stride, uint32_t rope_dim,
     uint32_t pos, const float *rope_cos, const float *rope_sin
 ) {
-    if (!rope_cos || !rope_sin || rope_dim == 0) return;
+    if (!rope_cos || !rope_sin || rope_dim == 0u) return;
     const uint32_t half = rope_dim / 2u;
     const float *c = rope_cos + (size_t)pos * half;
     const float *s = rope_sin + (size_t)pos * half;
-    for (uint32_t h = 0; h < n_heads; h++) {
-        float *vh = vec + (size_t)h * head_stride;
-        for (uint32_t i = 0; i < half; i++) {
-            float x0 = vh[i], x1 = vh[i + half];
-            vh[i]        = x0 * c[i] - x1 * s[i];
-            vh[i + half] = x0 * s[i] + x1 * c[i];
-        }
-    }
+    tripi_rope_f32(vec, (size_t)n_heads, (size_t)head_stride, (size_t)rope_dim, c, s, TRIPI_ROPE_NEOX);
 }
 
 static void v4_mla_matvec(const float *W, uint32_t N, uint32_t K, const float *x, float *y) {

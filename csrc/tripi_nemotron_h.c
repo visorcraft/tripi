@@ -36,7 +36,9 @@
 
 #include "tripi_nemotron_h.h"
 
+#include "tripi_executor.h"
 #include "tripi_hybrid_cache.h"
+#include "tripi_math_neon.h"
 
 #include <ctype.h>
 #include <float.h>
@@ -174,145 +176,67 @@ static inline uint32_t nh_rd_u32(const uint8_t *p) {
 }
 
 /* ============================================================================
- * Persistent Pthread Worker Pool
+ * Owned TriPiExecutor Worker Pool Adapter
  * ============================================================================ */
 
 typedef void (*TriPiNhWorkFn)(void *arg, int32_t start, int32_t end, int32_t tid);
 
 typedef struct {
-    int32_t          n_threads;
-    pthread_t       *threads;
-    pthread_mutex_t  mu;
-    pthread_cond_t   cv_start;
-    pthread_cond_t   cv_done;
-    TriPiNhWorkFn    fn;
-    void            *arg;
-    int32_t          n_items;
-    uint64_t         gen;
-    int32_t          active_workers;
-    bool             stop;
+    int32_t        n_threads;
+    TriPiExecutor *exec;
 } TriPiNhPool;
 
 typedef struct {
-    TriPiNhPool *pool;
-    int32_t      tid;
-} TriPiNhWorkerCtx;
+    TriPiNhWorkFn fn;
+    void         *arg;
+    int32_t       n_items;
+} TriPiNhExecCtx;
 
-static void *nh_pool_worker(void *raw) {
-    TriPiNhWorkerCtx *ctx = (TriPiNhWorkerCtx *)raw;
-    TriPiNhPool *p = ctx->pool;
-    int32_t tid = ctx->tid;
-    free(ctx);
-
-    uint64_t my_gen = 0;
-    for (;;) {
-        pthread_mutex_lock(&p->mu);
-        while (!p->stop && p->gen == my_gen) {
-            pthread_cond_wait(&p->cv_start, &p->mu);
-        }
-        if (p->stop) {
-            pthread_mutex_unlock(&p->mu);
-            break;
-        }
-        my_gen = p->gen;
-        TriPiNhWorkFn fn = p->fn;
-        void *arg = p->arg;
-        int32_t n = p->n_items;
-        int32_t nt = p->n_threads;
-        pthread_mutex_unlock(&p->mu);
-
-        int32_t chunk = (n + nt - 1) / nt;
-        int32_t s = tid * chunk;
-        int32_t e = s + chunk;
-        if (e > n) e = n;
-        if (s < e) {
-            fn(arg, s, e, tid);
-        }
-
-        pthread_mutex_lock(&p->mu);
-        p->active_workers--;
-        if (p->active_workers == 0) {
-            pthread_cond_signal(&p->cv_done);
-        }
-        pthread_mutex_unlock(&p->mu);
+static void nh_pool_exec_adapter(int tid, int nt, void *raw) {
+    const TriPiNhExecCtx *c = (const TriPiNhExecCtx *)raw;
+    int32_t chunk = (c->n_items + nt - 1) / nt;
+    int32_t s = tid * chunk;
+    int32_t e = s + chunk;
+    if (e > c->n_items) e = c->n_items;
+    if (s < e) {
+        c->fn(c->arg, s, e, tid);
     }
-    return NULL;
 }
 
 static TriPiNhPool *nh_pool_create(int32_t n_threads) {
     if (n_threads <= 1) return NULL;
-    if (n_threads > 64) n_threads = 64;
+    if (n_threads > TRIPI_EXEC_MAX_THREADS) n_threads = TRIPI_EXEC_MAX_THREADS;
     TriPiNhPool *p = (TriPiNhPool *)calloc(1, sizeof(*p));
     if (!p) return NULL;
-    p->n_threads = n_threads;
-    p->threads = (pthread_t *)calloc((size_t)(n_threads - 1), sizeof(pthread_t));
-    if (!p->threads) {
+
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = (int)n_threads;
+    cfg.pin_caller = false;
+
+    p->exec = tripi_executor_create(&cfg);
+    if (!p->exec) {
         free(p);
         return NULL;
     }
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv_start, NULL);
-    pthread_cond_init(&p->cv_done, NULL);
-
-    for (int32_t t = 1; t < n_threads; t++) {
-        TriPiNhWorkerCtx *ctx = (TriPiNhWorkerCtx *)malloc(sizeof(*ctx));
-        if (!ctx) {
-            p->n_threads = t;
-            break;
-        }
-        ctx->pool = p;
-        ctx->tid = t;
-        if (pthread_create(&p->threads[t - 1], NULL, nh_pool_worker, ctx) != 0) {
-            free(ctx);
-            p->n_threads = t;
-            break;
-        }
-    }
+    p->n_threads = (int32_t)tripi_executor_get_spawned_threads(p->exec);
     return p;
 }
 
 static void nh_pool_destroy(TriPiNhPool *p) {
     if (!p) return;
-    pthread_mutex_lock(&p->mu);
-    p->stop = true;
-    pthread_cond_broadcast(&p->cv_start);
-    pthread_mutex_unlock(&p->mu);
-    for (int32_t t = 1; t < p->n_threads; t++) {
-        pthread_join(p->threads[t - 1], NULL);
-    }
-    pthread_cond_destroy(&p->cv_done);
-    pthread_cond_destroy(&p->cv_start);
-    pthread_mutex_destroy(&p->mu);
-    free(p->threads);
+    tripi_executor_destroy(p->exec);
     free(p);
 }
 
 static void nh_pool_run(TriPiNhPool *p, TriPiNhWorkFn fn, void *arg, int32_t n_items) {
     if (n_items <= 0) return;
-    if (!p || p->n_threads <= 1 || n_items < p->n_threads * 2) {
+    if (!p || !p->exec || p->n_threads <= 1 || n_items < p->n_threads * 2) {
         fn(arg, 0, n_items, 0);
         return;
     }
-    pthread_mutex_lock(&p->mu);
-    p->fn = fn;
-    p->arg = arg;
-    p->n_items = n_items;
-    p->active_workers = p->n_threads - 1;
-    p->gen++;
-    pthread_cond_broadcast(&p->cv_start);
-    pthread_mutex_unlock(&p->mu);
-
-    int32_t chunk = (n_items + p->n_threads - 1) / p->n_threads;
-    int32_t e0 = chunk < n_items ? chunk : n_items;
-    if (e0 > 0) {
-        fn(arg, 0, e0, 0);
-    }
-
-    pthread_mutex_lock(&p->mu);
-    while (p->active_workers > 0) {
-        pthread_cond_wait(&p->cv_done, &p->mu);
-    }
-    pthread_mutex_unlock(&p->mu);
+    TriPiNhExecCtx ctx = { fn, arg, n_items };
+    tripi_executor_dispatch(p->exec, nh_pool_exec_adapter, &ctx);
 }
 
 /* ============================================================================
@@ -1119,31 +1043,8 @@ static void nh_matvec_expert_act(
  * ============================================================================ */
 
 void tripi_nh_rms_norm(float *out, const float *x, const float *w, int32_t n, float eps) {
-    float ss = 0.0f;
-    int32_t i = 0;
-#if defined(__ARM_NEON)
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    for (; i + 4 <= n; i += 4) {
-        float32x4_t v = vld1q_f32(x + i);
-        acc = vfmaq_f32(acc, v, v);
-    }
-    ss = vaddvq_f32(acc);
-#endif
-    for (; i < n; i++) ss += x[i] * x[i];
-    float inv_rms = 1.0f / sqrtf(ss / (float)n + eps);
-
-    i = 0;
-#if defined(__ARM_NEON)
-    float32x4_t vinv = vdupq_n_f32(inv_rms);
-    for (; i + 4 <= n; i += 4) {
-        float32x4_t vx = vld1q_f32(x + i);
-        float32x4_t vw = w ? vld1q_f32(w + i) : vdupq_n_f32(1.0f);
-        vst1q_f32(out + i, vmulq_f32(vmulq_f32(vx, vinv), vw));
-    }
-#endif
-    for (; i < n; i++) {
-        out[i] = x[i] * inv_rms * (w ? w[i] : 1.0f);
-    }
+    if (n <= 0) return;
+    tripi_rmsnorm_f32(out, x, w, (size_t)n, eps);
 }
 
 void tripi_nh_gated_rms_norm_grouped(
@@ -1373,23 +1274,45 @@ void tripi_nh_apply_partial_rope(
     int32_t pos,
     float rope_theta
 ) {
-    if (rope_dim <= 0) return;
+    if (!vec || n_heads <= 0 || head_dim <= 0 || rope_dim <= 0) return;
     if (rope_dim > head_dim) rope_dim = head_dim;
     const int32_t half = rope_dim / 2;
+    if (half <= 0) return;
     const float fpos = (float)pos;
 
+    float cs_stack[256], sn_stack[256];
+    float *cs = cs_stack;
+    float *sn = sn_stack;
+    if (half > 256) {
+        cs = (float *)malloc((size_t)half * sizeof(float));
+        sn = (float *)malloc((size_t)half * sizeof(float));
+        if (!cs || !sn) {
+            free(cs);
+            free(sn);
+            for (int32_t j = 0; j < half; j++) {
+                float inv_freq = 1.0f / powf(rope_theta, (float)(2 * j) / (float)rope_dim);
+                float angle = fpos * inv_freq;
+                float c = cosf(angle), s = sinf(angle);
+                for (int32_t h = 0; h < n_heads; h++) {
+                    float *vh = vec + (size_t)h * (size_t)head_dim;
+                    float x0 = vh[j], x1 = vh[j + half];
+                    vh[j]        = x0 * c - x1 * s;
+                    vh[j + half] = x0 * s + x1 * c;
+                }
+            }
+            return;
+        }
+    }
     for (int32_t j = 0; j < half; j++) {
         float inv_freq = 1.0f / powf(rope_theta, (float)(2 * j) / (float)rope_dim);
         float angle = fpos * inv_freq;
-        float c = cosf(angle);
-        float s = sinf(angle);
-        for (int32_t h = 0; h < n_heads; h++) {
-            float *vh = vec + (size_t)h * (size_t)head_dim;
-            float x0 = vh[j];
-            float x1 = vh[j + half];
-            vh[j]        = x0 * c - x1 * s;
-            vh[j + half] = x0 * s + x1 * c;
-        }
+        cs[j] = cosf(angle);
+        sn[j] = sinf(angle);
+    }
+    tripi_rope_f32(vec, (size_t)n_heads, (size_t)head_dim, (size_t)rope_dim, cs, sn, TRIPI_ROPE_NEOX);
+    if (cs != cs_stack) {
+        free(cs);
+        free(sn);
     }
 }
 

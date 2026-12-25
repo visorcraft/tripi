@@ -237,8 +237,8 @@ with zipfile.ZipFile(whl_path, "r") as zf:
 print(f"  Verified & unpacked wheel {whl_path.name} -> {site_dir}")
 PYEOF
 
-echo "== [3/6] Compiling ABI v1.2, v1.0-only, v2.0, and corrupt DSO fixtures in /tmp"
-mkdir -p "$TMP/lib_v12" "$TMP/lib_v10" "$TMP/lib_v20" "$TMP/lib_corrupt" "$TMP/lib_missing"
+echo "== [3/6] Compiling ABI v1.3 (split 2-DSO), v1.2-only, v1.0-only, v2.0, and corrupt DSO fixtures in /tmp"
+mkdir -p "$TMP/lib_v12" "$TMP/lib_v12_only" "$TMP/lib_v10" "$TMP/lib_v20" "$TMP/lib_corrupt" "$TMP/lib_missing"
 
 # Generate tiny real GGUF v3 BPE tokenizer fixture for v1.2 DSO
 "$PYTHON" - "$TMP/test_bpe.gguf" <<'PYEOF'
@@ -577,6 +577,7 @@ int tripi_engine_generate_ids(TriPiEngine *eng,
 }
 
 #include "tripi_req_opts.h"
+#include "tripi_engine_abi.h"
 
 int tripi_engine_generate_ids_opts(TriPiEngine *eng,
                                    const int32_t *prompt_ids, int n_prompt,
@@ -585,24 +586,271 @@ int tripi_engine_generate_ids_opts(TriPiEngine *eng,
                                    TriPiTokenCallback cb, void *cb_user,
                                    int32_t **out_ids_opt, int *out_n_ids_opt,
                                    TriPiGenStats *out_stats) {
-    (void)opts;
-    return tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
-                                     cb, cb_user,
-                                     out_ids_opt, out_n_ids_opt, out_stats);
+    if (!eng || !prompt_ids || n_prompt <= 0) return -1;
+    if (!opts || (!tripi_req_opts_has_sampling_extensions(opts) && !opts->logprobs && !opts->logprob_sink)) {
+        return tripi_engine_generate_ids(eng, prompt_ids, n_prompt, params,
+                                         cb, cb_user,
+                                         out_ids_opt, out_n_ids_opt, out_stats);
+    }
+    if (enter_guard(eng) != 0) { leave_guard(eng); return -6; }
+    tiny_sleep_us(200);
+
+    TriPiGenParams gp;
+    if (params) gp = *params;
+    else tripi_gen_params_default(&gp);
+
+    int vocab = eng->info.vocab;
+    if (tripi_req_opts_validate(opts, vocab, NULL, 0) != 0) {
+        leave_guard(eng);
+        return -1;
+    }
+
+    int max_new = (gp.max_new > 0) ? gp.max_new : 4;
+    if (max_new > 32) max_new = 32;
+
+    int32_t *ids = (int32_t *)malloc((size_t)max_new * sizeof(int32_t));
+    float *logits = (float *)malloc((size_t)vocab * sizeof(float));
+    int32_t *hist = (int32_t *)malloc((size_t)(n_prompt + max_new) * sizeof(int32_t));
+    if (!ids || !logits || !hist) {
+        free(ids); free(logits); free(hist);
+        leave_guard(eng);
+        return -1;
+    }
+    memcpy(hist, prompt_ids, (size_t)n_prompt * sizeof(int32_t));
+    int n_hist = n_prompt;
+
+    uint64_t rng = gp.seed ? gp.seed : 42ULL;
+    int emitted = 0;
+    const char *reason = "length";
+    for (int i = 0; i < max_new; i++) {
+        for (int v = 0; v < vocab; v++) {
+            int d = ((v * 17 + i * 31 + n_prompt * 7) % 100);
+            logits[v] = -4.0f + 0.05f * (float)d;
+        }
+        TriPiSampleResult sr;
+        memset(&sr, 0, sizeof(sr));
+        if (tripi_engine_sample_ex(logits, vocab, &gp, opts, &rng, hist, n_hist, NULL, NULL, &sr) != 0) {
+            free(ids); free(logits); free(hist);
+            leave_guard(eng);
+            return -1;
+        }
+        int32_t tok = sr.token_id;
+        ids[emitted++] = tok;
+        hist[n_hist++] = tok;
+
+        char pbuf[64];
+        size_t plen = 0u;
+        if (tripi_abi_engine_decode_piece(eng, tok, pbuf, sizeof(pbuf), &plen) != TRIPI_ABI_OK) {
+            plen = (size_t)snprintf(pbuf, sizeof(pbuf), "t%d", (int)tok);
+        }
+
+        if (opts->logprobs && opts->logprob_sink && sr.has_logprobs) {
+            TriPiLogprobAltInfo alts[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS];
+            char alt_bufs[TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS][64];
+            int32_t n_alt = sr.n_top_logprobs;
+            if (n_alt > TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS) n_alt = TRIPI_REQ_OPTS_MAX_TOP_LOGPROBS;
+            for (int32_t a = 0; a < n_alt; a++) {
+                size_t alen = 0u;
+                if (tripi_abi_engine_decode_piece(eng, sr.top_logprobs[a].token_id,
+                                                  alt_bufs[a], sizeof(alt_bufs[a]), &alen) != TRIPI_ABI_OK) {
+                    alen = (size_t)snprintf(alt_bufs[a], sizeof(alt_bufs[a]), "a%d", (int)sr.top_logprobs[a].token_id);
+                }
+                alts[a].token_id   = sr.top_logprobs[a].token_id;
+                alts[a].utf8_bytes = alt_bufs[a];
+                alts[a].utf8_len   = alen;
+                alts[a].logprob    = sr.top_logprobs[a].logprob;
+            }
+            TriPiTokenLogprob ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.token_id           = tok;
+            ev.utf8_bytes         = pbuf;
+            ev.utf8_len           = plen;
+            ev.logprob            = sr.logprob;
+            ev.draw_prob          = sr.draw_prob;
+            ev.top_alternatives   = (n_alt > 0) ? alts : NULL;
+            ev.n_top_alternatives = n_alt;
+            if (opts->logprob_sink(&ev, opts->logprob_sink_user) != 0) {
+                reason = "cancelled";
+                break;
+            }
+        }
+        if (cb && cb(tok, pbuf, plen, cb_user) != 0) {
+            reason = "cancelled";
+            break;
+        }
+    }
+    free(logits);
+    free(hist);
+
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->prompt_tokens    = n_prompt;
+        out_stats->generated_tokens = emitted;
+        out_stats->prefill_s        = 0.005;
+        out_stats->decode_s         = 0.010;
+        out_stats->pp_tps           = (double)n_prompt / 0.005;
+        out_stats->decode_tps       = (double)emitted / 0.010;
+        out_stats->ttft_ms          = 5.0;
+        snprintf(out_stats->finish_reason, sizeof(out_stats->finish_reason), "%s", reason);
+    }
+    if (out_ids_opt) {
+        *out_ids_opt = ids;
+        if (out_n_ids_opt) *out_n_ids_opt = emitted;
+    } else {
+        if (out_n_ids_opt) *out_n_ids_opt = emitted;
+        free(ids);
+    }
+    leave_guard(eng);
+    return 0;
 }
 EOF
 
+# Build split 2-DSO stack: libtripi_runtime_int.so.1 + libtripi_engine.so.1 ($ORIGIN RPATH, strictly 25 public syms)
 "$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter -I"$ROOT/csrc" \
-    -shared -Wl,-soname,libtripi_engine.so.1 -Wl,--version-script="$ROOT/csrc/exports/libtripi_engine.map" \
-    "$ROOT/csrc/tripi_engine_abi.c" \
+    -shared -Wl,-soname,libtripi_runtime_int.so.1 -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' \
     "$ROOT/csrc/tripi_req_opts.c" \
     "$ROOT/csrc/tripi_config.c" \
+    "$ROOT/csrc/tripi_sampler.c" \
     "$ROOT/csrc/tripi_tokenizer.c" \
     "$ROOT/csrc/tripi_gguf.c" \
     "$ROOT/csrc/tripi_hash.c" \
     "$TMP/v12_harness.c" \
-    -lm -pthread -o "$TMP/lib_v12/libtripi_engine.so.1"
+    -lm -pthread -o "$TMP/lib_v12/libtripi_runtime_int.so.1"
+ln -sf libtripi_runtime_int.so.1 "$TMP/lib_v12/libtripi_runtime_int.so"
+
+"$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -Wno-unused-parameter -I"$ROOT/csrc" \
+    -shared -Wl,-soname,libtripi_engine.so.1 -Wl,--version-script="$ROOT/csrc/exports/libtripi_engine.map" \
+    -Wl,-rpath,'$ORIGIN:$ORIGIN/../lib' -Wl,--no-undefined \
+    "$ROOT/csrc/tripi_engine_abi.c" \
+    -L"$TMP/lib_v12" -ltripi_runtime_int \
+    -o "$TMP/lib_v12/libtripi_engine.so.1"
 ln -sf libtripi_engine.so.1 "$TMP/lib_v12/libtripi_engine.so"
+
+# Verify libtripi_engine.so.1 exports strictly the 25 public symbols
+ENG_PUB_CNT="$(nm -D --defined-only "$TMP/lib_v12/libtripi_engine.so.1" | awk '$2 != "A" { print $3 }' | wc -l)"
+if [[ "$ENG_PUB_CNT" -ne 25 ]]; then
+    echo "FAIL: libtripi_engine.so.1 exported $ENG_PUB_CNT symbols (expected strictly 25)" >&2
+    nm -D --defined-only "$TMP/lib_v12/libtripi_engine.so.1" >&2
+    exit 1
+fi
+
+# 3a2. Pure ABI v1.2-only DSO (proves Python has_abi_v1_3=False & require_abi_v1_3 raises TriPiAbiError)
+cat > "$TMP/v12_only_dso.c" <<'EOF'
+#include "tripi_engine_abi.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct TriPiEngine { int32_t tmax; };
+uint32_t tripi_engine_abi_version(void) { return TRIPI_ENGINE_ABI_V1_2; }
+int tripi_engine_check_abi(uint32_t expected, uint32_t *out_actual) {
+    uint32_t actual = TRIPI_ENGINE_ABI_V1_2;
+    if (out_actual) *out_actual = actual;
+    uint32_t emaj = (expected >> 16) & 0xFFFFu;
+    uint32_t emin = expected & 0xFFFFu;
+    return (emaj == 1u && emin <= 2u) ? 0 : -1;
+}
+const char *tripi_engine_version_string(void) { return "1.17.0"; }
+void tripi_abi_config_default(TriPiAbiEngineConfig *c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->struct_size = (uint32_t)sizeof(*c);
+    c->tmax = 4096; c->kv_type = -1;
+}
+int tripi_abi_config_default_sized(TriPiAbiEngineConfig *c, size_t cap) {
+    if (!c || cap < sizeof(*c)) return -1;
+    tripi_abi_config_default(c);
+    return 0;
+}
+void tripi_abi_gen_params_default(TriPiAbiGenParams *p) {
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
+    p->struct_size = (uint32_t)sizeof(*p);
+    p->max_new = 128; p->top_k = 40; p->top_p = 0.95f; p->repeat_penalty = 1.0f; p->seed = 42ULL;
+}
+int tripi_abi_gen_params_default_sized(TriPiAbiGenParams *p, size_t cap) {
+    if (!p || cap < sizeof(*p)) return -1;
+    tripi_abi_gen_params_default(p);
+    return 0;
+}
+int tripi_abi_gen_options_default_sized(TriPiAbiGenOptions *o, size_t cap) {
+    if (!o || (cap != TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE && cap < TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE)) return -1;
+    size_t n = (cap == TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE) ? TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE : TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE;
+    memset(o, 0, n);
+    o->struct_size = (uint32_t)n;
+    o->abi_version = TRIPI_ENGINE_ABI_V1_2;
+    return 0;
+}
+TriPiEngine *tripi_abi_engine_create(const TriPiAbiEngineConfig *c) {
+    if (!c || c->struct_size != sizeof(*c) || !c->gguf_path) return NULL;
+    TriPiEngine *e = (TriPiEngine *)calloc(1, sizeof(*e));
+    if (e) e->tmax = c->tmax > 0 ? c->tmax : 4096;
+    return e;
+}
+void tripi_abi_engine_destroy(TriPiEngine *e) { free(e); }
+void tripi_abi_engine_reset(TriPiEngine *e) { (void)e; }
+int  tripi_abi_engine_last_error(const TriPiEngine *e) { return e ? 0 : -1; }
+int  tripi_abi_engine_info(const TriPiEngine *e, TriPiAbiEngineInfo *o) {
+    if (!e || !o || o->struct_size != sizeof(*o)) return -1;
+    memset(o, 0, sizeof(*o));
+    o->struct_size = (uint32_t)sizeof(*o);
+    snprintf(o->arch, sizeof(o->arch), "v12-only-mock");
+    o->H = 8; o->vocab = 64; o->tmax = e->tmax;
+    return 0;
+}
+size_t tripi_abi_engine_resolved_config_json(const TriPiEngine *e, char *b, size_t cap) {
+    (void)e; if (b && cap >= 3u) memcpy(b, "{}", 3u); return 2u;
+}
+size_t tripi_abi_registry_count(void) { return 1u; }
+const char *tripi_abi_registry_name(size_t i) { return i == 0u ? "dense" : NULL; }
+int tripi_abi_engine_prefill(TriPiEngine *e, const int32_t *ids, int n, int pos0, bool dh, float *oh, int32_t *ot) {
+    (void)oh;
+    if (!e || !ids || n <= 0 || pos0 < 0) return -1;
+    if (ot) *ot = dh ? ((ids[0] + pos0) & 63) : -1;
+    return 0;
+}
+int tripi_abi_engine_step(TriPiEngine *e, int32_t t, int p, float *oh, int32_t *ot) {
+    (void)oh;
+    if (!e || p < 0) return -1;
+    if (ot) *ot = (t + p + 1) & 63;
+    return 0;
+}
+int tripi_abi_engine_generate_ids(TriPiEngine *e, const int32_t *p, int np, const TriPiAbiGenParams *gp,
+                                  TriPiAbiTokenCallback cb, void *u, int32_t **oi, int *on, TriPiAbiGenStats *st) {
+    if (!e || !p || np <= 0) return -1;
+    int n = (gp && gp->max_new > 0) ? gp->max_new : 2; if (n > 8) n = 8;
+    int32_t *ids = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    if (!ids) return -1;
+    for (int i = 0; i < n; i++) {
+        ids[i] = (p[0] + i + 1) & 63;
+        if (cb && cb(ids[i], "x", 1u, u) != 0) { n = i + 1; break; }
+    }
+    if (st) { memset(st, 0, sizeof(*st)); st->struct_size = (uint32_t)sizeof(*st); st->prompt_tokens = np; st->generated_tokens = n; snprintf(st->finish_reason, sizeof(st->finish_reason), "length"); }
+    if (oi) *oi = ids; else free(ids);
+    if (on) *on = n;
+    return 0;
+}
+int tripi_abi_engine_generate_ids_ex(TriPiEngine *e, const int32_t *p, int np, const TriPiAbiGenParams *gp,
+                                     const TriPiAbiGenOptions *o, TriPiAbiTokenCallback cb, void *u,
+                                     int32_t **oi, int *on, TriPiAbiGenStats *st) {
+    if (o && o->struct_size != TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE && o->struct_size != TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE) return -1;
+    return tripi_abi_engine_generate_ids(e, p, np, gp, cb, u, oi, on, st);
+}
+int32_t tripi_abi_engine_vocab_size(const TriPiEngine *e) { return e ? 64 : -1; }
+int tripi_abi_engine_encode(const TriPiEngine *e, const char *t, size_t l, bool ab, bool ps, int32_t *o, int32_t c, int32_t *on) {
+    (void)e; (void)t; (void)l; (void)ab; (void)ps; (void)o; (void)c; if (on) *on = 0; return TRIPI_ABI_OK;
+}
+int tripi_abi_engine_decode(const TriPiEngine *e, const int32_t *i, int32_t n, bool ss, char *o, size_t c, size_t *ol) {
+    (void)e; (void)i; (void)n; (void)ss; (void)o; (void)c; if (ol) *ol = 0u; return TRIPI_ABI_OK;
+}
+int tripi_abi_engine_decode_piece(const TriPiEngine *e, int32_t t, char *o, size_t c, size_t *ol) {
+    (void)e; (void)t; (void)o; (void)c; if (ol) *ol = 0u; return TRIPI_ABI_OK;
+}
+void tripi_abi_free(void *p) { free(p); }
+EOF
+"$CC" -std=gnu11 -O1 -g -fPIC -Wall -Wextra -Werror -I"$ROOT/csrc" \
+    -shared -Wl,-soname,libtripi_engine.so.1 -Wl,--version-script="$ROOT/csrc/exports/libtripi_engine.map" \
+    "$TMP/v12_only_dso.c" -o "$TMP/lib_v12_only/libtripi_engine.so.1"
 
 # 3b. Pure ABI v1.0-only DSO (exports ONLY TRIPI_ENGINE_1.0 symbols; NO v1.1 or v1.2 symbols!)
 cat > "$TMP/v10.map" <<'EOF'
@@ -776,6 +1024,7 @@ cp "$ROOT/bindings/python/tests/test_tripi_ctypes.py" "$TMP/test_tripi_ctypes.py
         TRIPI_EXPECT_INSTALL_DIR="$TMP/site-packages" \
         TRIPI_LAYOUT_PROBE_JSON="$TMP/layout_probe.json" \
         TRIPI_TEST_LIB_V12="$TMP/lib_v12" \
+        TRIPI_TEST_LIB_V12_ONLY="$TMP/lib_v12_only" \
         TRIPI_TEST_LIB_V10="$TMP/lib_v10" \
         TRIPI_TEST_LIB_V20="$TMP/lib_v20" \
         TRIPI_TEST_LIB_CORRUPT="$TMP/lib_corrupt" \
@@ -784,8 +1033,9 @@ cp "$ROOT/bindings/python/tests/test_tripi_ctypes.py" "$TMP/test_tripi_ctypes.py
         "$PYTHON" -I -c "import sys, unittest; sys.path.insert(0, '$TMP/site-packages'); sys.path.insert(0, '$TMP'); res = unittest.main(module='test_tripi_ctypes', exit=False, verbosity=2); sys.exit(0 if res.result.wasSuccessful() else 1)"
 )
 
-echo "== [5/6] Verifying package-relative lib/ DSO discovery (zero-arg load_library)"
+echo "== [5/6] Verifying package-relative lib/ DSO discovery (zero-arg load_library with split 2-DSO \$ORIGIN)"
 mkdir -p "$TMP/site-packages/tripi/lib"
+cp "$TMP/lib_v12/libtripi_runtime_int.so.1" "$TMP/site-packages/tripi/lib/libtripi_runtime_int.so.1"
 cp "$TMP/lib_v12/libtripi_engine.so.1" "$TMP/site-packages/tripi/lib/libtripi_engine.so.1"
 (
     cd /tmp

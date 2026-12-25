@@ -6,6 +6,7 @@
 
 #include "tripi_anima.h"
 #include "tripi_json.h"
+#include "tripi_math_neon.h"
 #include "tripi_safetensors.h"
 #include "tripi_cpu_topo.h"
 
@@ -1018,23 +1019,8 @@ static void rmsnorm_f32_bf16w(
     int dim,
     float eps
 ) {
-    float ss = 0.0f;
-#if ANIMA_HAS_NEON
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    int i = 0;
-    for (; i + 4 <= dim; i += 4) {
-        float32x4_t v = vld1q_f32(src + i);
-        acc = vfmaq_f32(acc, v, v);
-    }
-    ss = vaddvq_f32(acc);
-    for (; i < dim; i++) ss += src[i] * src[i];
-#else
-    for (int i = 0; i < dim; i++) ss += src[i] * src[i];
-#endif
-    float inv = 1.0f / sqrtf(ss / (float)dim + eps);
-    for (int i = 0; i < dim; i++) {
-        dst[i] = src[i] * inv * bf16_to_f32(w_bf16[i]);
-    }
+    if (dim <= 0) return;
+    tripi_rmsnorm_f32_bf16w(dst, src, w_bf16, (size_t)dim, eps);
 }
 
 static void apply_rope_rotate_half(
@@ -1044,18 +1030,9 @@ static void apply_rope_rotate_half(
     const float *cos_row, /* [head_dim/2] */
     const float *sin_row  /* [head_dim/2] */
 ) {
-    int half = head_dim / 2;
-    for (int h = 0; h < n_heads; h++) {
-        float *v = vec + (size_t)h * (size_t)head_dim;
-        for (int i = 0; i < half; i++) {
-            float x1 = v[i];
-            float x2 = v[i + half];
-            float c = cos_row[i];
-            float s = sin_row[i];
-            v[i]        = x1 * c - x2 * s;
-            v[i + half] = x2 * c + x1 * s;
-        }
-    }
+    if (n_heads <= 0 || head_dim < 2) return;
+    tripi_rope_f32(vec, (size_t)n_heads, (size_t)head_dim, (size_t)head_dim,
+                   cos_row, sin_row, TRIPI_ROPE_NEOX);
 }
 
 static void precompute_rope(
@@ -1065,15 +1042,8 @@ static void precompute_rope(
     int head_dim,
     float theta
 ) {
-    int half = head_dim / 2;
-    for (int i = 0; i < half; i++) {
-        double inv_freq = 1.0 / pow((double)theta, (double)(2 * i) / (double)head_dim);
-        for (int p = 0; p < max_pos; p++) {
-            double ang = (double)p * inv_freq;
-            cos_tbl[(size_t)p * (size_t)half + (size_t)i] = (float)cos(ang);
-            sin_tbl[(size_t)p * (size_t)half + (size_t)i] = (float)sin(ang);
-        }
-    }
+    if (max_pos <= 0 || head_dim < 2) return;
+    tripi_rope_precompute_f32(cos_tbl, sin_tbl, (size_t)max_pos, (size_t)head_dim, (double)theta);
 }
 
 /* Dot product of f32[K] with bf16[K] */

@@ -183,6 +183,7 @@ typedef struct TriPiModelRuntime {
     uint64_t                 sync_qtimeouts;
 
     uint64_t                 observed_bytes;
+    uint32_t                 reserved_domains; /* Granted TRIPI_LEASE_DEV_* mask (Phase 3A-3) */
 } TriPiModelRuntime;
 
 /* ============================================================================
@@ -241,16 +242,21 @@ typedef struct TriPiServerRuntimeFactory {
     /* Optional spec-gate counter reader (NULL when engine C lib is not linked). */
     void (*get_spec_gate_stats)(const TriPiEngine *eng, TriPiSpecGateStats *out, void *user);
 
+    /* Optional hardware domain resolver for device_policy="auto" and explicit policies.
+     * When NULL, falls back to tripi_model_spec_default_domains(spec). */
+    uint32_t (*resolve_domains)(const TriPiCatalogModelSpec *spec, void *user);
+
     void *user;
 } TriPiServerRuntimeFactory;
 
 typedef struct TriPiServerModelsConfig {
-    TriPiModelManagerConfig mgr_cfg;
-    size_t                  mkkv_max_bytes;         /* default TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES */
-    size_t                  mkkv_max_entries;       /* default TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES */
-    uint32_t                acquire_wait_timeout_ms;/* 0 = wait for coalesced load completion */
-    TriPiToolParserMode     default_tool_parser;    /* default TRIPI_TOOL_PARSER_AUTO */
-    bool                    legacy_has_detect_heads;/* true when legacy -m has --detect-heads */
+    TriPiModelManagerConfig   mgr_cfg;
+    size_t                    mkkv_max_bytes;         /* default TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES */
+    size_t                    mkkv_max_entries;       /* default TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES */
+    uint32_t                  acquire_wait_timeout_ms;/* 0 = wait for coalesced load completion */
+    TriPiToolParserMode       default_tool_parser;    /* default TRIPI_TOOL_PARSER_AUTO */
+    bool                      legacy_has_detect_heads;/* true when legacy -m has --detect-heads */
+    TriPiDeviceLeaseRegistry *dev_lease_registry;     /* optional external registry (NULL -> owned) */
 } TriPiServerModelsConfig;
 
 /* Non-forcing aggregate summary for additive /health fields (zero private fields). */
@@ -296,7 +302,8 @@ TriPiModelMgrStatus tripi_server_models_shutdown(TriPiServerModels *sm,
                                                  int32_t drain_timeout_ms);
 void               tripi_server_models_destroy(TriPiServerModels *sm);
 
-TriPiModelManager *tripi_server_models_manager(TriPiServerModels *sm);
+TriPiModelManager        *tripi_server_models_manager(TriPiServerModels *sm);
+TriPiDeviceLeaseRegistry *tripi_server_models_device_registry(TriPiServerModels *sm);
 bool               tripi_server_models_is_legacy_single(const TriPiServerModels *sm);
 size_t             tripi_server_models_count(const TriPiServerModels *sm);
 void               tripi_server_models_set_shutdown_drain_seconds(TriPiServerModels *sm,
