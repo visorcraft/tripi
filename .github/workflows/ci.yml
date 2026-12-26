@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -64,7 +64,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install portable build, liburing & OpenSSL headers
         run: |
@@ -76,7 +76,7 @@ jobs:
 
       - name: Upload host verification report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: host-manifest-report-x86_64
           path: /tmp/ci_host_report.json
@@ -88,7 +88,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Vulkan and liburing headers
         run: |
@@ -97,7 +97,7 @@ jobs:
 
       - name: Cache reproducible pinned Zig toolchain tarball
         id: cache-zig
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/tripi-ci-zig
           key: zig-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_TARBALL_SHA256 }}
@@ -115,7 +115,7 @@ jobs:
 
       - name: Cache reproducible pinned KhronosGroup glslang tarball
         id: cache-glslang
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/tripi-ci-glslang
           key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ env.GLSLANG_VERSION }}-${{ env.GLSLANG_TARBALL_SHA256 }}
@@ -139,7 +139,7 @@ jobs:
 
       - name: Upload cross-check report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aarch64-crosscheck-report
           path: /tmp/ci_crosscheck_report.json

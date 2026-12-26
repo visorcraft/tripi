@@ -877,7 +877,7 @@ static void test_opt_in_recall_corpus_stats(void) {
     /* Cleanup temp directory */
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", db_dir);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
 }
 
 int main(void) {

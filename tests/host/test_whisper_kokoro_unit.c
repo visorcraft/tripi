@@ -1714,7 +1714,7 @@ int main(void) {
     /* Clean up temp dir files cleanly */
     char cmd[640];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", tmp_root);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
 
     printf("test_whisper_kokoro_unit: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
