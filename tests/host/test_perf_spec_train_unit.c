@@ -1702,7 +1702,7 @@ static void test_phase5d_fail_closed_guards(void) {
 static void build_synth_wide_norm_qwen35_gguf(const char *path, int32_t wide_dim, uint64_t seed) {
     /* 2-layer qwen35 Hybrid GDN + GQA with DK = wide_dim (>256) and HD = wide_dim (>256)
      * to verify pre-allocated norm backward scratch (S4-F11) without dynamic malloc! */
-    const int32_t nl = 2, H = 32, NH = 1, NKV = 1, HD = wide_dim, FF = 32, V = 32;
+    const int32_t nl = 2, H = 32, NH = 1, NKV = 1, HD = wide_dim, FF = 32, V = 64;
     const int32_t q_dim = NH * HD, kv_dim = NKV * HD, rope_dim = 16;
     const int32_t NK = 1, NV = 1, DK = wide_dim, DV = 16, dconv = 2;
     const int32_t C = 2 * NK * DK + NV * DV, Z = NV * DV;
@@ -1710,6 +1710,7 @@ static void build_synth_wide_norm_qwen35_gguf(const char *path, int32_t wide_dim
 
     size_t max_elems = (size_t)(2 * q_dim) * (size_t)H;
     if ((size_t)C * (size_t)H > max_elems) max_elems = (size_t)C * (size_t)H;
+    if ((size_t)V * (size_t)H > max_elems) max_elems = (size_t)V * (size_t)H;
     float *tmp = (float *)malloc(max_elems * sizeof(float));
     CHECK(tmp != NULL);
 
