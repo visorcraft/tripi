@@ -44,6 +44,11 @@ done
 PREFIX="${PREFIX%/}"
 [[ -z "$PREFIX" ]] && PREFIX="/usr/local"
 
+if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*([-+.~A-Za-z0-9]+)?$ ]]; then
+    echo "error: invalid release version string: '$VERSION'" >&2
+    exit 1
+fi
+
 VER_MAJOR="$(printf '%s' "$VERSION" | cut -d. -f1)"
 VER_MINOR="$(printf '%s' "$VERSION" | cut -d. -f2)"
 VER_PATCH="$(printf '%s' "$VERSION" | cut -d. -f3 | sed 's/[^0-9].*//')"
@@ -100,17 +105,25 @@ render_template() {
     chmod 0644 "$dst"
 }
 
-if [[ ! -f "$STAGE_TOP/lib/pkgconfig/tripi.pc" ]]; then
+PC_FILE="$STAGE_TOP/lib/pkgconfig/tripi.pc"
+PC_VER="$(sed -n 's/^Version:[[:space:]]*//p' "$PC_FILE" 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$PC_FILE" || "$PC_VER" != "$VERSION" ]]; then
     render_template "$ROOT/packaging/tripi.pc.in" \
-        "$STAGE_TOP/lib/pkgconfig/tripi.pc" '${pcfiledir}/../..'
+        "$PC_FILE" '${pcfiledir}/../..'
 fi
-if [[ ! -f "$STAGE_TOP/lib/cmake/TriPi/TriPiConfig.cmake" ]]; then
+
+CMAKE_CFG_FILE="$STAGE_TOP/lib/cmake/TriPi/TriPiConfig.cmake"
+CMAKE_CFG_VER="$(sed -n 's/^set(TriPi_VERSION[[:space:]]*"\([^"]*\)").*/\1/p' "$CMAKE_CFG_FILE" 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$CMAKE_CFG_FILE" || "$CMAKE_CFG_VER" != "$VERSION" ]]; then
     render_template "$ROOT/packaging/TriPiConfig.cmake.in" \
-        "$STAGE_TOP/lib/cmake/TriPi/TriPiConfig.cmake" ""
+        "$CMAKE_CFG_FILE" ""
 fi
-if [[ ! -f "$STAGE_TOP/lib/cmake/TriPi/TriPiConfigVersion.cmake" ]]; then
+
+CMAKE_VER_FILE="$STAGE_TOP/lib/cmake/TriPi/TriPiConfigVersion.cmake"
+CMAKE_VER_VAL="$(sed -n 's/^set(PACKAGE_VERSION[[:space:]]*"\([^"]*\)").*/\1/p' "$CMAKE_VER_FILE" 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$CMAKE_VER_FILE" || "$CMAKE_VER_VAL" != "$VERSION" ]]; then
     render_template "$ROOT/packaging/TriPiConfigVersion.cmake.in" \
-        "$STAGE_TOP/lib/cmake/TriPi/TriPiConfigVersion.cmake" ""
+        "$CMAKE_VER_FILE" ""
 fi
 
 # Bundle systemd unit templates, example consumer, docs, and release metadata

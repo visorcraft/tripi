@@ -76,6 +76,22 @@ static char *read_entire_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+static int write_file_all(const char *path, const void *buf, size_t len) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    bool write_ok = (len == 0u || fwrite(buf, 1u, len, fp) == len);
+    int saved_err = write_ok ? 0 : errno;
+    if (fclose(fp) != 0) {
+        if (write_ok) saved_err = errno;
+        write_ok = false;
+    }
+    if (!write_ok) {
+        errno = saved_err ? saved_err : EIO;
+        return -1;
+    }
+    return 0;
+}
+
 typedef struct {
     bool   quiet;
     FILE  *stream;
@@ -1508,9 +1524,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         const char *out_wav = (audio_out && audio_out[0]) ? audio_out : "tripi_speech.wav";
-        FILE *fp = fopen(out_wav, "wb");
-        if (!fp || fwrite(wav_buf, 1u, wav_len, fp) != wav_len || fclose(fp) != 0) {
-            if (fp) fclose(fp);
+        if (write_file_all(out_wav, wav_buf, wav_len) != 0) {
             fprintf(stderr, "error: failed to write WAV to '%s': %s\n", out_wav, strerror(errno));
             free(wav_buf);
             tripi_kokoro_free(k);
@@ -1600,9 +1614,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         if ((is_avi || is_mp4) && vout.data && vout.data_len > 0u) {
-            FILE *fp = fopen(video_out, "wb");
-            if (!fp || fwrite(vout.data, 1u, vout.data_len, fp) != vout.data_len || fclose(fp) != 0) {
-                if (fp) fclose(fp);
+            if (write_file_all(video_out, vout.data, vout.data_len) != 0) {
                 fprintf(stderr, "error: failed to write video to '%s': %s\n", video_out, strerror(errno));
                 tripi_video_async_output_free(&vout);
                 return 1;
@@ -1706,9 +1718,7 @@ int main(int argc, char **argv) {
             free(prompt_owned);
             return 1;
         }
-        FILE *fp = fopen(out_path, "wb");
-        if (!fp || fwrite(png_buf, 1, png_len, fp) != png_len || fclose(fp) != 0) {
-            if (fp) fclose(fp);
+        if (write_file_all(out_path, png_buf, png_len) != 0) {
             fprintf(stderr, "error: failed to write PNG to %s: %s\n", out_path, strerror(errno));
             free(png_buf);
             free(prompt_owned);
@@ -1763,9 +1773,7 @@ int main(int argc, char **argv) {
             free(prompt_owned);
             return 1;
         }
-        FILE *fp = fopen(out_path, "wb");
-        if (!fp || fwrite(png_buf, 1, png_len, fp) != png_len || fclose(fp) != 0) {
-            if (fp) fclose(fp);
+        if (write_file_all(out_path, png_buf, png_len) != 0) {
             fprintf(stderr, "error: failed to write PNG to %s: %s\n", out_path, strerror(errno));
             free(png_buf);
             free(prompt_owned);

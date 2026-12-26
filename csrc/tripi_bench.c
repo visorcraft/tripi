@@ -13,6 +13,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -78,6 +79,90 @@ static bool file_exists(const char *p) {
 static bool path_exists(const char *p) {
     struct stat st;
     return (p && p[0] && stat(p, &st) == 0);
+}
+
+static int bench_clamp_runner_runs(const char *target_id, int requested_runs, int max_runs) {
+    int n_runs = (requested_runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS
+                                                         : ((requested_runs > max_runs) ? max_runs : requested_runs);
+    if (requested_runs > max_runs) {
+        fprintf(stderr, "[bench] notice: %-28s clamping --runs %d -> %d (runner cap)\n",
+                target_id, requested_runs, n_runs);
+    }
+    return n_runs;
+}
+
+static int write_file_atomic(const char *path, const void *buf, size_t len) {
+    if (!path || !path[0]) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat st;
+    bool has_existing = (stat(path, &st) == 0);
+    if (has_existing && !S_ISREG(st.st_mode)) {
+        /* Non-regular target (e.g. /dev/null or FIFO): write directly with checked I/O. */
+        FILE *f = fopen(path, "wb");
+        if (!f) return -1;
+        bool ok = (len == 0u || fwrite(buf, 1u, len, f) == len);
+        int saved_err = ok ? 0 : errno;
+        if (fclose(f) != 0) {
+            if (ok) saved_err = errno;
+            ok = false;
+        }
+        if (!ok) {
+            errno = saved_err ? saved_err : EIO;
+            return -1;
+        }
+        return 0;
+    }
+
+    size_t tmp_cap = strlen(path) + 16u;
+    char *tmp_path = (char *)malloc(tmp_cap);
+    if (!tmp_path) {
+        errno = ENOMEM;
+        return -1;
+    }
+    snprintf(tmp_path, tmp_cap, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        int saved_err = errno;
+        free(tmp_path);
+        errno = saved_err;
+        return -1;
+    }
+    mode_t mode = has_existing ? (st.st_mode & 0777) : (mode_t)0644;
+    if (fchmod(fd, mode) != 0) {
+        /* Non-fatal on filesystems that disallow chmod */
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        int saved_err = errno;
+        close(fd);
+        unlink(tmp_path);
+        free(tmp_path);
+        errno = saved_err;
+        return -1;
+    }
+    bool ok = (len == 0u || fwrite(buf, 1u, len, f) == len);
+    int saved_err = ok ? 0 : errno;
+    if (fclose(f) != 0) {
+        if (ok) saved_err = errno;
+        ok = false;
+    }
+    if (!ok) {
+        unlink(tmp_path);
+        free(tmp_path);
+        errno = saved_err ? saved_err : EIO;
+        return -1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        saved_err = errno;
+        unlink(tmp_path);
+        free(tmp_path);
+        errno = saved_err;
+        return -1;
+    }
+    free(tmp_path);
+    return 0;
 }
 
 static void resolve_models_root(char *out, size_t cap) {
@@ -755,6 +840,9 @@ typedef struct {
     bool     seed_explicit;
     bool     prompt_len_explicit;
     bool     max_tokens_explicit;
+    bool     top_k_invalid;
+    bool     prompt_len_invalid;
+    bool     max_tokens_invalid;
     float    temperature;         /* 0.0 greedy default; 0.7 default when --sampled */
     int      top_k;               /* default 40 */
     float    top_p;               /* default 0.95 */
@@ -773,6 +861,17 @@ static void bench_run_opts_default(BenchRunOpts *o) {
     o->max_tokens_cap = 0;
 }
 
+static bool bench_parse_int_checked(const char *s, int min_val, int max_val, int *out) {
+    if (!s || !s[0] || !out) return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno == ERANGE || end == s || !end || *end != '\0') return false;
+    if (v < (long)min_val || v > (long)max_val) return false;
+    *out = (int)v;
+    return true;
+}
+
 static bool env_is_truthy(const char *v) {
     if (!v || !v[0]) return false;
     return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y' ||
@@ -789,7 +888,13 @@ static void bench_run_opts_apply_env(BenchRunOpts *o, int *io_n_prompt) {
         o->temp_explicit = true;
     }
     if ((v = getenv("TRIPI_BENCH_TOP_K")) != NULL && v[0]) {
-        o->top_k          = atoi(v);
+        int val = 0;
+        if (bench_parse_int_checked(v, 0, INT_MAX, &val)) {
+            o->top_k         = val;
+            o->top_k_invalid = false;
+        } else {
+            o->top_k_invalid = true;
+        }
         o->top_k_explicit = true;
     }
     if ((v = getenv("TRIPI_BENCH_TOP_P")) != NULL && v[0]) {
@@ -805,19 +910,50 @@ static void bench_run_opts_apply_env(BenchRunOpts *o, int *io_n_prompt) {
         o->seed_explicit = true;
     }
     if ((v = getenv("TRIPI_BENCH_MAX_TOKENS")) != NULL && v[0]) {
-        o->max_tokens_cap      = atoi(v);
+        int val = 0;
+        if (bench_parse_int_checked(v, 1, INT_MAX, &val)) {
+            o->max_tokens_cap     = val;
+            o->max_tokens_invalid = false;
+        } else {
+            o->max_tokens_invalid = true;
+        }
         o->max_tokens_explicit = true;
     } else if ((v = getenv("TRIPI_BENCH_OUTPUT_CAP")) != NULL && v[0]) {
-        o->max_tokens_cap      = atoi(v);
+        int val = 0;
+        if (bench_parse_int_checked(v, 1, INT_MAX, &val)) {
+            o->max_tokens_cap     = val;
+            o->max_tokens_invalid = false;
+        } else {
+            o->max_tokens_invalid = true;
+        }
         o->max_tokens_explicit = true;
     }
     if (io_n_prompt && (v = getenv("TRIPI_BENCH_PROMPT_LEN")) != NULL && v[0]) {
-        *io_n_prompt           = atoi(v);
+        int val = 0;
+        if (bench_parse_int_checked(v, 1, INT_MAX, &val)) {
+            *io_n_prompt          = val;
+            o->prompt_len_invalid = false;
+        } else {
+            o->prompt_len_invalid = true;
+        }
         o->prompt_len_explicit = true;
     }
 }
 
 static bool bench_run_opts_finalize(BenchRunOpts *o) {
+    if (o->top_k_invalid) {
+        fprintf(stderr, "[bench] ERR invalid TRIPI_BENCH_TOP_K (expected integer in [0, %d])\n", INT_MAX);
+        return false;
+    }
+    if (o->prompt_len_invalid) {
+        fprintf(stderr, "[bench] ERR invalid TRIPI_BENCH_PROMPT_LEN (expected integer in [1, %d])\n", INT_MAX);
+        return false;
+    }
+    if (o->max_tokens_invalid) {
+        fprintf(stderr, "[bench] ERR invalid TRIPI_BENCH_MAX_TOKENS / TRIPI_BENCH_OUTPUT_CAP (expected integer in [1, %d])\n",
+                INT_MAX);
+        return false;
+    }
     if (o->sampled && !o->temp_explicit) {
         o->temperature = 0.7f;
     }
@@ -831,6 +967,10 @@ static bool bench_run_opts_finalize(BenchRunOpts *o) {
     if (o->sampled && o->temperature <= 1e-6f) {
         fprintf(stderr, "[bench] ERR --sampled requires temperature > 1e-6 (got %f); refusing silent greedy fallback\n",
                 (double)o->temperature);
+        return false;
+    }
+    if (o->top_k < 0) {
+        fprintf(stderr, "[bench] ERR invalid --top-k: %d (expected >= 0)\n", o->top_k);
         return false;
     }
     if (!isfinite(o->top_p) || o->top_p <= 0.0f || o->top_p > 1.0f) {
@@ -1270,7 +1410,7 @@ static int run_anima_target_json(const BenchTarget *bt, const char *root, int ru
     double load_ms = (mono_sec() - t_ld0) * 1e3;
 
     double step512[16], step896[16], vae512_arr[16], vae896_arr[16];
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     uint64_t npu_jobs_step = 0, npu_fb_step = 0, gpu_disp_step = 0;
     uint64_t w_bytes = 0, wbuf_bytes = 0;
     float *lat512 = (float *)calloc(16u * 64u * 64u, sizeof(float));
@@ -1490,7 +1630,7 @@ static int run_detect_target_json(const BenchTarget *bt, const char *root, int r
         return -1;
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 64) ? 64 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 64);
     double pp512_arr[64], pp1536_arr[64], h512_arr[64], h1536_arr[64], tot512_arr[64], tot1536_arr[64];
     for (int r = 0; r < n_runs; r++) {
         if (tripi_detect_score_text(eng, det, txt511, len511, bt->config_class, &res512, derr, sizeof(derr)) != 0 ||
@@ -1595,7 +1735,7 @@ static int run_ideogram4_target_json(const BenchTarget *bt, const char *root, in
         return 2;
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     int real_steps = (bt->n_decode >= 4) ? bt->n_decode : 4;
     const char *prompt =
         "A warm sunlit wooden workshop with brass tools and a glowing glass lantern, photorealistic editorial photography";
@@ -1833,7 +1973,7 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         return -1;
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     double enc_arr[16], prep_arr[16], pp_arr[16], ttft_arr[16];
     double dec_arr[16], tau_arr[16], itl50_arr[16], pass50_arr[16], e2e_arr[16], gen_arr[16];
     double sum_enc = 0.0, best_enc = 1e18;
@@ -2041,12 +2181,14 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
 
 static bool resolve_bench_candidate_path(const char *root, const char *rel_primary,
                                          const char *const *extra_rels, size_t n_extra,
-                                         bool require_file, char *out, size_t out_cap) {
+                                         bool require_file, char *out, size_t out_cap,
+                                         char *out_rel, size_t out_rel_cap) {
     char cand[1024];
     if (rel_primary && rel_primary[0]) {
         snprintf(cand, sizeof(cand), "%s/%s", root, rel_primary);
         if (require_file ? file_exists(cand) : path_exists(cand)) {
             snprintf(out, out_cap, "%s", cand);
+            if (out_rel && out_rel_cap > 0u) snprintf(out_rel, out_rel_cap, "%s", rel_primary);
             return true;
         }
     }
@@ -2055,6 +2197,7 @@ static bool resolve_bench_candidate_path(const char *root, const char *rel_prima
         snprintf(cand, sizeof(cand), "%s/%s", root, extra_rels[i]);
         if (require_file ? file_exists(cand) : path_exists(cand)) {
             snprintf(out, out_cap, "%s", cand);
+            if (out_rel && out_rel_cap > 0u) snprintf(out_rel, out_rel_cap, "%s", extra_rels[i]);
             return true;
         }
     }
@@ -2062,26 +2205,27 @@ static bool resolve_bench_candidate_path(const char *root, const char *rel_prima
 }
 
 static bool resolve_optional_staged_target(const BenchTarget *bt, const char *root,
-                                           char *out_path, size_t out_cap) {
+                                           char *out_path, size_t out_cap,
+                                           char *out_rel, size_t out_rel_cap) {
     if (strcmp(bt->id, "whisper-small") == 0) {
         static const char *const ALTS[] = { "bench_models/whisper-small", "audio/whisper-small", "whisper/whisper-small" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "whisper-large-v3-turbo") == 0) {
         static const char *const ALTS[] = { "bench_models/whisper-large-v3-turbo", "audio/whisper-large-v3-turbo", "whisper/whisper-large-v3-turbo" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "kokoro-82m") == 0) {
         static const char *const ALTS[] = { "bench_models/kokoro-82m", "audio/kokoro-82m", "tts/kokoro-82m" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "wan21-1.3b-t2v") == 0) {
         static const char *const ALTS[] = { "bench_models/wan2.1-t2v-1.3b", "video/wan2.1-t2v-1.3b", "Wan2.1-T2V-1.3B-Diffusers" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "anima-edit") == 0) {
         static const char *const ALTS[] = { "bench_models/anima-gem-2.9b" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "bge-small-embed") == 0) {
         static const char *const ALTS[] = {
@@ -2091,7 +2235,7 @@ static bool resolve_optional_staged_target(const BenchTarget *bt, const char *ro
             "embeddings/bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
             "embeddings/bge-small-en-v1.5-f32.gguf"
         };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "minilm-rerank") == 0) {
         static const char *const ALTS[] = {
@@ -2104,22 +2248,23 @@ static bool resolve_optional_staged_target(const BenchTarget *bt, const char *ro
             "bench_models/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
             "bench_models/ms-marco-MiniLM-L-6-v2-f32.gguf"
         };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap, out_rel, out_rel_cap);
     }
     if (strcmp(bt->id, "ernie-0.3b-lora-train") == 0) {
         static const char *const ALTS[] = {
             "ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
             "ERNIE-4.5-0.3B-PT-Q8_0.gguf"
         };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap, out_rel, out_rel_cap);
     }
     snprintf(out_path, out_cap, "%s/%s", root, bt->rel_gguf);
+    if (out_rel && out_rel_cap > 0u) snprintf(out_rel, out_rel_cap, "%s", bt->rel_gguf ? bt->rel_gguf : "");
     return path_exists(out_path);
 }
 
 static int run_whisper_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char model_path[1024];
-    if (!resolve_optional_staged_target(bt, root, model_path, sizeof(model_path))) {
+    char model_path[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, model_path, sizeof(model_path), model_rel, sizeof(model_rel))) {
         fprintf(stderr, "[bench] SKIP %-28s (Whisper checkpoint not found)\n", bt->id);
         return 2;
     }
@@ -2172,7 +2317,7 @@ static int run_whisper_target_json(const BenchTarget *bt, const char *root, int 
         }
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     double ms_arr[16], rtf_arr[16];
     for (int r = 0; r < n_runs; r++) {
         TriPiAsrResult res;
@@ -2213,7 +2358,7 @@ static int run_whisper_target_json(const BenchTarget *bt, const char *root, int 
         "\"load_ms\":%.2f,\"audio_dur_s\":%.2f,\"transcribe_med_ms\":%.2f,"
         "\"rtf_med\":%.4f,\"x_realtime_med\":%.2f,"
         "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
-        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        bt->id, bt->config_class, model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads,
         wcfg ? wcfg->n_mels : 0u, wcfg ? wcfg->d_model : 0u,
         wcfg ? wcfg->n_enc_layers : 0u, wcfg ? wcfg->n_dec_layers : 0u,
@@ -2226,8 +2371,8 @@ static int run_whisper_target_json(const BenchTarget *bt, const char *root, int 
 }
 
 static int run_kokoro_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char model_path[1024];
-    if (!resolve_optional_staged_target(bt, root, model_path, sizeof(model_path))) {
+    char model_path[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, model_path, sizeof(model_path), model_rel, sizeof(model_rel))) {
         fprintf(stderr, "[bench] SKIP %-28s (Kokoro-82M checkpoint not found)\n", bt->id);
         return 2;
     }
@@ -2266,7 +2411,7 @@ static int run_kokoro_target_json(const BenchTarget *bt, const char *root, int r
         }
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     double ms_arr[16], dur_arr[16], rtf_arr[16];
     for (int r = 0; r < n_runs; r++) {
         float *pcm = NULL;
@@ -2306,7 +2451,7 @@ static int run_kokoro_target_json(const BenchTarget *bt, const char *root, int r
         "\"sample_rate\":%u,\"load_ms\":%.2f,\"synth_med_ms\":%.2f,"
         "\"audio_dur_med_s\":%.3f,\"rtf_med\":%.4f,\"x_realtime_med\":%.2f,"
         "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
-        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        bt->id, bt->config_class, model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads, (unsigned)TRIPI_KOKORO_SAMPLE_RATE,
         load_ms, med_ms, med_dur, med_rtf, x_rt,
         rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
@@ -2316,14 +2461,14 @@ static int run_kokoro_target_json(const BenchTarget *bt, const char *root, int r
 }
 
 static int run_wan21_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char model_dir[1024];
-    if (!resolve_optional_staged_target(bt, root, model_dir, sizeof(model_dir)) ||
+    char model_dir[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, model_dir, sizeof(model_dir), model_rel, sizeof(model_rel)) ||
         !tripi_wan21_is_model_dir(model_dir)) {
         fprintf(stderr, "[bench] SKIP %-28s (Wan 2.1 1.3B model dir not found)\n", bt->id);
         return 2;
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 8) ? 8 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 8);
     uint32_t steps = (bt->n_decode >= 4) ? (uint32_t)bt->n_decode : 4u;
     const char *prompt = "A calm mountain lake at sunrise with gentle ripples and warm golden light";
 
@@ -2426,7 +2571,7 @@ static int run_wan21_target_json(const BenchTarget *bt, const char *root, int ru
         "\"peak_rss_stage1_mib\":%.1f,\"peak_rss_stage2_mib\":%.1f,\"peak_rss_stage3_mib\":%.1f,"
         "\"simultaneous_peak_weight_mib\":%.1f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
         "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
-        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        bt->id, bt->config_class, model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads, steps, last_avi_bytes,
         med_txt, med_dit, med_vae, med_mux, med_tot,
         med_s1, med_s2, med_s3,
@@ -2436,8 +2581,8 @@ static int run_wan21_target_json(const BenchTarget *bt, const char *root, int ru
 }
 
 static int run_anima_edit_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char model_dir[1024];
-    if (!resolve_optional_staged_target(bt, root, model_dir, sizeof(model_dir)) ||
+    char model_dir[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, model_dir, sizeof(model_dir), model_rel, sizeof(model_rel)) ||
         !tripi_anima_is_model_dir(model_dir)) {
         fprintf(stderr, "[bench] SKIP %-28s (Anima model dir not found)\n", bt->id);
         return 2;
@@ -2502,7 +2647,7 @@ static int run_anima_edit_target_json(const BenchTarget *bt, const char *root, i
         }
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     double vae_enc_arr[16], dit_arr[16], vae_dec_arr[16], e2e_arr[16];
 
     /* r == -1 is untimed warmup (1 step), r == 0..n_runs-1 measure real acfg.steps */
@@ -2586,7 +2731,7 @@ static int run_anima_edit_target_json(const BenchTarget *bt, const char *root, i
         "\"load_ms\":%.2f,\"vae_encode_med_ms\":%.2f,\"dit_med_ms\":%.2f,\"vae_decode_med_ms\":%.2f,"
         "\"e2e_med_ms\":%.2f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
         "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
-        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        bt->id, bt->config_class, model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads, W, H, acfg.steps,
         load_ms, med_enc, med_dit, med_dec, med_e2e, rss_mib, hwm_mib,
         cpu0_mhz, gpu_mhz, temp_c);
@@ -2620,8 +2765,8 @@ static int bench_load_gguf_f32_tensor(const TriPiGguf *g, const char *name,
 }
 
 static int run_bert_embed_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char gguf_path[1024];
-    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path)) || !file_exists(gguf_path)) {
+    char gguf_path[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path), model_rel, sizeof(model_rel)) || !file_exists(gguf_path)) {
         fprintf(stderr, "[bench] SKIP %-28s (BERT embed GGUF not found)\n", bt->id);
         return 2;
     }
@@ -2663,7 +2808,7 @@ static int run_bert_embed_target_json(const BenchTarget *bt, const char *root, i
         return -1;
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 64) ? 64 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 64);
     double ms_arr[64], tps_arr[64];
     for (int r = 0; r < n_runs; r++) {
         double t0 = mono_sec();
@@ -2700,7 +2845,7 @@ static int run_bert_embed_target_json(const BenchTarget *bt, const char *root, i
         "\"load_ms\":%.2f,\"embed_med_ms\":%.2f,\"embed_med_tps\":%.2f,"
         "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
         bt->id, bt->config_class, bcfg ? tripi_bert_arch_name(bcfg->arch) : "bert",
-        bt->rel_gguf, (unsigned long long)model_bytes,
+        model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads, (int)seq.seq_len, (int)H,
         bcaps.neon_simd ? "true" : "false", bcaps.active_mode,
         load_ms, med_ms, med_tps, rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
@@ -2712,8 +2857,8 @@ static int run_bert_embed_target_json(const BenchTarget *bt, const char *root, i
 }
 
 static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char gguf_path[1024];
-    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path)) || !file_exists(gguf_path)) {
+    char gguf_path[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path), model_rel, sizeof(model_rel)) || !file_exists(gguf_path)) {
         fprintf(stderr, "[bench] SKIP %-28s (MiniLM reranker GGUF not found)\n", bt->id);
         return 2;
     }
@@ -2851,7 +2996,7 @@ static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root
         }
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 64) ? 64 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 64);
     double ms_arr[64];
     double top_score = 0.0;
     for (int r = 0; r < n_runs; r++) {
@@ -2893,7 +3038,7 @@ static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root
         "\"n_docs\":8,\"num_classes\":%d,\"load_ms\":%.2f,"
         "\"rerank_med_ms\":%.2f,\"ms_per_doc_med\":%.2f,\"docs_per_sec_med\":%.2f,\"top_score\":%.4f,"
         "\"rss_mib\":%.1f,\"hwm_mib\":%.1f,\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
-        bt->id, bt->config_class, bt->rel_gguf, (unsigned long long)model_bytes,
+        bt->id, bt->config_class, model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads, (int)n_classes, load_ms,
         med_ms, ms_per_doc, docs_per_s, top_score,
         rss_mib, hwm_mib, cpu0_mhz, gpu_mhz, temp_c);
@@ -2908,13 +3053,13 @@ static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root
 }
 
 static int run_lora_train_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
-    char gguf_path[1024];
-    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path)) || !file_exists(gguf_path)) {
+    char gguf_path[1024], model_rel[512] = {0};
+    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path), model_rel, sizeof(model_rel)) || !file_exists(gguf_path)) {
         fprintf(stderr, "[bench] SKIP %-28s (base GGUF not found)\n", bt->id);
         return 2;
     }
 
-    int n_runs = (runs < TRIPI_BENCH_MIN_RUNS) ? TRIPI_BENCH_MIN_RUNS : ((runs > 16) ? 16 : runs);
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 16);
     TriPiLoraModelConfig lcfg;
     tripi_lora_model_config_default(&lcfg);
     lcfg.model_path       = gguf_path;
@@ -2941,13 +3086,38 @@ static int run_lora_train_target_json(const BenchTarget *bt, const char *root, i
     }
     const TriPiLoraModelInfo *minfo = tripi_lora_model_info(mt);
 
-    /* Write deterministic 1-sample JSONL temp file to exercise real dataset loader */
-    char ds_path[128];
-    snprintf(ds_path, sizeof(ds_path), "/tmp/tripi_bench_lora_%ld.jsonl", (long)getpid());
-    FILE *df = fopen(ds_path, "wb");
-    if (!df) { tripi_lora_model_destroy(mt); return -1; }
-    fprintf(df, "{\"text\":\"Heterogeneous ARM64 inference on Cortex-A720 and Zhouyi V3 NPU uses frozen-backbone LoRA adapters with exact analytic backward gradients, cosine learning rate scheduling, and deterministic AdamW updates in pure C11 without Python.\"}\n");
-    fclose(df);
+    /* Write deterministic 1-sample JSONL temp file securely to exercise real dataset loader */
+    char ds_path[] = "/tmp/tripi_bench_lora_XXXXXX";
+    int ds_fd = mkstemp(ds_path);
+    if (ds_fd < 0) {
+        fprintf(stderr, "[bench] ERR  %-28s mkstemp failed: %s\n", bt->id, strerror(errno));
+        tripi_lora_model_destroy(mt);
+        return -1;
+    }
+    FILE *df = fdopen(ds_fd, "wb");
+    if (!df) {
+        fprintf(stderr, "[bench] ERR  %-28s fdopen failed: %s\n", bt->id, strerror(errno));
+        close(ds_fd);
+        unlink(ds_path);
+        tripi_lora_model_destroy(mt);
+        return -1;
+    }
+    static const char kLoraBenchJsonl[] =
+        "{\"text\":\"Heterogeneous ARM64 inference on Cortex-A720 and Zhouyi V3 NPU uses frozen-backbone LoRA adapters with exact analytic backward gradients, cosine learning rate scheduling, and deterministic AdamW updates in pure C11 without Python.\"}\n";
+    const size_t ds_len = sizeof(kLoraBenchJsonl) - 1u;
+    bool ds_ok = (fwrite(kLoraBenchJsonl, 1u, ds_len, df) == ds_len);
+    int ds_err = ds_ok ? 0 : errno;
+    if (fclose(df) != 0) {
+        if (ds_ok) ds_err = errno;
+        ds_ok = false;
+    }
+    if (!ds_ok) {
+        fprintf(stderr, "[bench] ERR  %-28s failed writing temp dataset '%s': %s\n",
+                bt->id, ds_path, strerror(ds_err ? ds_err : EIO));
+        unlink(ds_path);
+        tripi_lora_model_destroy(mt);
+        return -1;
+    }
 
     TriPiLoraDataset ds;
     memset(&ds, 0, sizeof(ds));
@@ -3028,7 +3198,7 @@ static int run_lora_train_target_json(const BenchTarget *bt, const char *root, i
         "\"working_ram_mib\":%.1f,\"rss_mib\":%.1f,\"hwm_mib\":%.1f,"
         "\"cpu0_mhz\":%d,\"gpu_mhz\":%d,\"soc_temp_c\":%.1f}",
         bt->id, bt->config_class, minfo ? minfo->arch : "ernie4_5",
-        bt->rel_gguf, (unsigned long long)model_bytes,
+        model_rel[0] ? model_rel : bt->rel_gguf, (unsigned long long)model_bytes,
         n_runs, bt->n_threads, (int)samp->n_tokens, (int)lcfg.rank,
         (unsigned long long)(minfo ? minfo->trainable_params : 0u),
         load_ms, med_ms, med_tps, loss_first, loss_last,
@@ -3113,8 +3283,13 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     bool is_pixellm = (strncmp(bt->id, "pixellm-", 8) == 0);
     int eff_max_new = (opts && opts->max_tokens_cap > 0) ? opts->max_tokens_cap : bt->n_decode;
     if (!is_pixellm && opts && (opts->prompt_len_explicit || opts->max_tokens_explicit)) {
-        int need_tmax = n_prompt + eff_max_new + 64;
-        if (need_tmax > cfg.tmax) cfg.tmax = need_tmax;
+        int64_t need_tmax = (int64_t)n_prompt + (int64_t)eff_max_new + 64LL;
+        if (n_prompt <= 0 || eff_max_new <= 0 || need_tmax > (int64_t)INT_MAX) {
+            fprintf(stderr, "[bench] ERR  %-28s prompt_len=%d + output_cap=%d overflows context limit\n",
+                    bt->id, n_prompt, eff_max_new);
+            return -1;
+        }
+        if ((int)need_tmax > cfg.tmax) cfg.tmax = (int)need_tmax;
     }
     int pixel_batch = 1;
     if (is_pixellm) {
@@ -3229,7 +3404,8 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
         if (!(opts && opts->prompt_len_explicit)) eff_prompt = 6;
         prompt_src = PROMPT_PIXELLM;
     }
-    if (eff_prompt <= 0 || eff_prompt + eff_max_new > info.tmax) {
+    int64_t total_tokens = (int64_t)eff_prompt + (int64_t)eff_max_new;
+    if (eff_prompt <= 0 || eff_max_new <= 0 || total_tokens > (int64_t)info.tmax || total_tokens > (int64_t)INT_MAX) {
         fprintf(stderr, "[bench] ERR  %-28s prompt_len=%d + output_cap=%d exceeds effective tmax=%d\n",
                 bt->id, eff_prompt, eff_max_new, info.tmax);
         if (sched) tripi_scheduler_destroy(sched);
@@ -3332,8 +3508,9 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     TriPiPmuSession pmu_sess;
     double pmu_t0 = mono_sec();
     uint64_t pmu_prompt_toks = 0, pmu_dec_toks = 0;
+    int n_runs = bench_clamp_runner_runs(bt->id, runs, 64);
     tripi_pmu_start(&pmu_sess, &pmu_caps);
-    for (int r = 0; r < runs && r < 64; r++) {
+    for (int r = 0; r < n_runs; r++) {
         TriPiGenStats st;
         int rrc;
         if (info.family == TRIPI_FAMILY_PIXELLM && pixel_batch > 1) {
@@ -3831,6 +4008,11 @@ typedef struct {
     double ph_io_ms;
     char   prompt_hash[TRIPI_SHA256_HEX];
     char   sampling_mode[16];
+    bool   has_sampling;
+    double temperature;
+    int    top_k;
+    double top_p;
+    double repeat_penalty;
     uint64_t seed;
     int    eff_prompt_len;
     int    eff_output_cap;
@@ -3838,6 +4020,22 @@ typedef struct {
     int    early_stop_runs;
     bool   ok;
 } PairedSample;
+
+static bool paired_controls_equal(const PairedSample *ref, const PairedSample *cur) {
+    if (ref->has_sampling != cur->has_sampling) return false;
+    if (strcmp(ref->sampling_mode, cur->sampling_mode) != 0) return false;
+    if (ref->seed != cur->seed) return false;
+    if (ref->eff_prompt_len != cur->eff_prompt_len) return false;
+    if (ref->eff_output_cap != cur->eff_output_cap) return false;
+    if (ref->top_k != cur->top_k) return false;
+    if (!isfinite(ref->temperature) || !isfinite(cur->temperature) ||
+        fabs(ref->temperature - cur->temperature) > 1e-6) return false;
+    if (!isfinite(ref->top_p) || !isfinite(cur->top_p) ||
+        fabs(ref->top_p - cur->top_p) > 1e-6) return false;
+    if (!isfinite(ref->repeat_penalty) || !isfinite(cur->repeat_penalty) ||
+        fabs(ref->repeat_penalty - cur->repeat_penalty) > 1e-6) return false;
+    return true;
+}
 
 static bool parse_paired_sample(const char *json_str, PairedSample *out) {
     memset(out, 0, sizeof(*out));
@@ -3851,9 +4049,14 @@ static bool parse_paired_sample(const char *json_str, PairedSample *out) {
     if (phash) snprintf(out->prompt_hash, sizeof(out->prompt_hash), "%s", phash);
     const TriPiJson *es = tripi_json_get(root, "effective_sampling");
     if (es) {
+        out->has_sampling   = true;
         const char *m = tripi_json_get_str(es, "mode", "greedy");
         snprintf(out->sampling_mode, sizeof(out->sampling_mode), "%s", m ? m : "greedy");
-        out->seed = (uint64_t)tripi_json_get_i64(es, "seed", 42);
+        out->temperature    = tripi_json_get_num(es, "temperature", 0.0);
+        out->top_k          = (int)tripi_json_get_i64(es, "top_k", 0);
+        out->top_p          = tripi_json_get_num(es, "top_p", 1.0);
+        out->repeat_penalty = tripi_json_get_num(es, "repeat_penalty", 1.0);
+        out->seed           = (uint64_t)tripi_json_get_i64(es, "seed", 42);
     }
     const TriPiJson *ec = tripi_json_get(root, "effective_controls");
     if (ec) {
@@ -3918,9 +4121,9 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     bool prompt_hash_match = true;
     bool controls_match = true;
     char ref_hash[TRIPI_SHA256_HEX] = { 0 };
-    char ref_mode[16] = { 0 };
-    uint64_t ref_seed = 0;
-    int ref_plen = 0, ref_ocap = 0;
+    PairedSample ref_ctrl;
+    memset(&ref_ctrl, 0, sizeof(ref_ctrl));
+    bool has_ref_ctrl = false;
     for (int b = 0; b < aa_blocks; b++) {
         char *j0 = NULL, *j1 = NULL;
         PairedSample s0, s1;
@@ -3934,21 +4137,18 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
             fprintf(stderr, "[paired-ab] ERR A/A calibration block %d failed for '%s'\n", b, target_a);
             return 1;
         }
+        if (!has_ref_ctrl) {
+            ref_ctrl = s0;
+            has_ref_ctrl = true;
+        }
         if (!s0.prompt_hash[0] || !s1.prompt_hash[0] || strcmp(s0.prompt_hash, s1.prompt_hash) != 0) {
             prompt_hash_match = false;
         } else if (!ref_hash[0]) {
             snprintf(ref_hash, sizeof(ref_hash), "%s", s0.prompt_hash);
-            snprintf(ref_mode, sizeof(ref_mode), "%s", s0.sampling_mode);
-            ref_seed = s0.seed;
-            ref_plen = s0.eff_prompt_len;
-            ref_ocap = s0.eff_output_cap;
         } else if (strcmp(ref_hash, s0.prompt_hash) != 0) {
             prompt_hash_match = false;
         }
-        if (strcmp(ref_mode, s0.sampling_mode) != 0 || strcmp(ref_mode, s1.sampling_mode) != 0 ||
-            s0.seed != ref_seed || s1.seed != ref_seed ||
-            s0.eff_prompt_len != ref_plen || s1.eff_prompt_len != ref_plen ||
-            s0.eff_output_cap != ref_ocap || s1.eff_output_cap != ref_ocap) {
+        if (!paired_controls_equal(&ref_ctrl, &s0) || !paired_controls_equal(&ref_ctrl, &s1)) {
             controls_match = false;
         }
         aa_diffs[n_aa++] = (s1.tg_med_tps - s0.tg_med_tps) / s0.tg_med_tps * 100.0;
@@ -3992,19 +4192,18 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
                 fprintf(stderr, "[paired-ab] ERR block %d slot %d (%s) failed\n", b, s, tid);
                 return 1;
             }
+            if (!has_ref_ctrl) {
+                ref_ctrl = slots[s];
+                has_ref_ctrl = true;
+            }
             if (!slots[s].prompt_hash[0]) {
                 prompt_hash_match = false;
             } else if (!ref_hash[0]) {
                 snprintf(ref_hash, sizeof(ref_hash), "%s", slots[s].prompt_hash);
-                snprintf(ref_mode, sizeof(ref_mode), "%s", slots[s].sampling_mode);
-                ref_seed = slots[s].seed;
-                ref_plen = slots[s].eff_prompt_len;
-                ref_ocap = slots[s].eff_output_cap;
             } else if (strcmp(ref_hash, slots[s].prompt_hash) != 0) {
                 prompt_hash_match = false;
             }
-            if (strcmp(ref_mode, slots[s].sampling_mode) != 0 || slots[s].seed != ref_seed ||
-                slots[s].eff_prompt_len != ref_plen || slots[s].eff_output_cap != ref_ocap) {
+            if (!paired_controls_equal(&ref_ctrl, &slots[s])) {
                 controls_match = false;
             }
         }
@@ -4082,12 +4281,14 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
 
     fprintf(stderr,
             "[paired-ab] A=%s (%.2f tok/s, pp=%.1f, ttft=%.1fms) vs B=%s (%.2f tok/s, pp=%.1f, ttft=%.1fms) | "
-            "mode=%s plen=%d cap=%d | pairs=%d (ABBA/BAAB) | "
+            "mode=%s temp=%.4f top_k=%d top_p=%.4f rp=%.4f plen=%d cap=%d | pairs=%d (ABBA/BAAB) | "
             "diff=%+.2f%% (med=%+.2f%%, 95%% CI [%+.2f%%, %+.2f%%]) | "
             "A/A pairs=%d noise_sd=%.2f%% thresh=%.2f%% | verdict=%s\n",
             target_a, mean_a, mean_a_pp, mean_a_ttft,
             target_b, mean_b, mean_b_pp, mean_b_ttft,
-            ref_mode[0] ? ref_mode : "greedy", ref_plen, ref_ocap,
+            ref_ctrl.sampling_mode[0] ? ref_ctrl.sampling_mode : "greedy",
+            ref_ctrl.temperature, ref_ctrl.top_k, ref_ctrl.top_p, ref_ctrl.repeat_penalty,
+            ref_ctrl.eff_prompt_len, ref_ctrl.eff_output_cap,
             n_ab, mean_pct, med_pct, ci_lo, ci_hi,
             n_aa, aa_sd, noise_thresh_pct, verdict);
 
@@ -4099,9 +4300,11 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
     tripi_jb_puts(&jb, ",\"env_a\":");    tripi_jb_cstr(&jb, env_a ? env_a : "");
     tripi_jb_puts(&jb, ",\"env_b\":");    tripi_jb_cstr(&jb, env_b ? env_b : "");
     tripi_jb_puts(&jb, ",\"prompt_hash\":"); tripi_jb_cstr(&jb, ref_hash);
-    tripi_jb_puts(&jb, ",\"effective_sampling_mode\":"); tripi_jb_cstr(&jb, ref_mode[0] ? ref_mode : "greedy");
+    tripi_jb_puts(&jb, ",\"effective_sampling_mode\":");
+    tripi_jb_cstr(&jb, ref_ctrl.sampling_mode[0] ? ref_ctrl.sampling_mode : "greedy");
     tripi_jb_printf(&jb,
         ",\"prompt_hash_match\":%s,\"controls_match\":%s"
+        ",\"effective_temperature\":%.4f,\"effective_top_k\":%d,\"effective_top_p\":%.4f,\"effective_repeat_penalty\":%.4f"
         ",\"effective_seed\":%llu,\"effective_prompt_len\":%d,\"effective_output_cap\":%d"
         ",\"runs_per_slot\":%d,\"ab_blocks\":%d,\"ab_pairs\":%d,\"aa_pairs\":%d"
         ",\"mean_a_tps\":%.3f,\"mean_b_tps\":%.3f"
@@ -4112,7 +4315,8 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
         ",\"delta_phase_ms_per_tok\":{\"total\":%.3f,\"draft\":%.3f,\"verify\":%.3f,\"rollback\":%.3f,\"exposed_io\":%.3f}"
         ",\"verdict\":",
         prompt_hash_match ? "true" : "false", controls_match ? "true" : "false",
-        (unsigned long long)ref_seed, ref_plen, ref_ocap,
+        ref_ctrl.temperature, ref_ctrl.top_k, ref_ctrl.top_p, ref_ctrl.repeat_penalty,
+        (unsigned long long)ref_ctrl.seed, ref_ctrl.eff_prompt_len, ref_ctrl.eff_output_cap,
         runs, ab_blocks, n_ab, n_aa,
         mean_a, mean_b, mean_a_pp, mean_b_pp, mean_a_ttft, mean_b_ttft,
         mean_pct, med_pct, sd_pct, ci_lo, ci_hi,
@@ -4125,17 +4329,9 @@ static int run_paired_ab(const char *self_exe, const char *paired_arg, const cha
 
     bool write_ok = true;
     if (out_path && out_path[0]) {
-        FILE *f = fopen(out_path, "wb");
-        if (!f) {
-            fprintf(stderr, "[paired-ab] ERR failed to open report '%s': %s\n", out_path, strerror(errno));
+        if (write_file_atomic(out_path, jb.buf, jb.len) != 0) {
+            fprintf(stderr, "[paired-ab] ERR failed writing report '%s': %s\n", out_path, strerror(errno));
             write_ok = false;
-        } else {
-            size_t nw = fwrite(jb.buf, 1, jb.len, f);
-            int fc = fclose(f);
-            if (nw != jb.len || fc != 0) {
-                fprintf(stderr, "[paired-ab] ERR failed writing report '%s'\n", out_path);
-                write_ok = false;
-            }
         }
     }
     if (fwrite(jb.buf, 1, jb.len, stdout) != jb.len || fflush(stdout) != 0) write_ok = false;
@@ -4215,9 +4411,20 @@ static int run_spec_study_cli(const char *input_path, const char *out_path_opt,
         tripi_jb_printf(&jb,
             "],\"default_tree_prune\":{\"min_token_conf\":%.3f,\"min_cum_conf\":%.3f,\"depth_decay\":%.3f}}\n",
             (double)pcfg.min_token_conf, (double)pcfg.min_cum_conf, (double)pcfg.depth_decay);
-        fwrite(jb.buf, 1u, jb.len, stdout);
+        bool info_ok = true;
+        if (out_path_opt && out_path_opt[0]) {
+            if (write_file_atomic(out_path_opt, jb.buf, jb.len) != 0) {
+                fprintf(stderr, "[bench] ERR --spec-study: failed writing report '%s': %s\n",
+                        out_path_opt, strerror(errno));
+                info_ok = false;
+            }
+        }
+        if (fwrite(jb.buf, 1u, jb.len, stdout) != jb.len || fflush(stdout) != 0) {
+            fprintf(stderr, "[bench] ERR --spec-study: failed writing JSON to stdout: %s\n", strerror(errno));
+            info_ok = false;
+        }
         tripi_jb_free(&jb);
-        return 0;
+        return info_ok ? 0 : 1;
     }
 
     TriPiJson *root = tripi_json_parse_file(input_path);
@@ -4364,16 +4571,38 @@ static int run_spec_study_cli(const char *input_path, const char *out_path_opt,
         tripi_jb_putc(&out_jb, '\n');
     }
 
+    bool write_ok = true;
     if (out_path_opt && out_path_opt[0]) {
-        FILE *f = fopen(out_path_opt, "wb");
-        if (f) {
-            fwrite(out_jb.buf, 1u, out_jb.len, f);
-            fclose(f);
+        if (write_file_atomic(out_path_opt, out_jb.buf, out_jb.len) != 0) {
+            fprintf(stderr, "[bench] ERR --spec-study: failed writing report '%s': %s\n",
+                    out_path_opt, strerror(errno));
+            write_ok = false;
         }
     }
-    fwrite(out_jb.buf, 1u, out_jb.len, stdout);
+    if (fwrite(out_jb.buf, 1u, out_jb.len, stdout) != out_jb.len || fflush(stdout) != 0) {
+        fprintf(stderr, "[bench] ERR --spec-study: failed writing JSON to stdout: %s\n", strerror(errno));
+        write_ok = false;
+    }
     tripi_jb_free(&out_jb);
-    return 0;
+    return write_ok ? 0 : 1;
+}
+
+static bool bench_filter_matches(const char *filter, const char *target_id) {
+    if (!filter) return true;
+    const char *p = filter;
+    while (*p) {
+        const char *c = strchr(p, ',');
+        size_t tok_l = c ? (size_t)(c - p) : strlen(p);
+        if (tok_l > 0 && tok_l < 128) {
+            char tok[128];
+            memcpy(tok, p, tok_l);
+            tok[tok_l] = '\0';
+            if (strstr(target_id, tok)) return true;
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    return false;
 }
 
 static void print_bench_usage(const char *prog) {
@@ -4382,7 +4611,7 @@ static void print_bench_usage(const char *prog) {
         "  -o, --out FILE             Output JSON path (default: bench/scoreboard.json)\n"
         "  --filter CSV               Run targets matching comma-separated substrings\n"
         "  --child TARGET             Run one isolated target and emit JSON to stdout\n"
-        "  --runs N                   Warm runs per target (minimum: 3, default: 3)\n"
+        "  --runs N                   Warm runs per target (min: 3, default: 3; per-runner caps: 64 LLM/BERT/detect, 16 vision/diffusion/audio/LoRA, 8 video)\n"
         "  --quick                    [deprecated] Clamped to --runs 3 (medians require runs >= 3)\n"
         "  --prompt-tokens N          Target prompt length in tokens (default: 512)\n"
         "  --prompt-len N             Alias for --prompt-tokens (T1 matched prompt control)\n"
@@ -4462,23 +4691,58 @@ int main(int argc, char **argv) {
             spec_study = true;
             spec_study_input = argv[++i];
         }
-        else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) ab_blocks = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--aa-blocks") == 0 && i + 1 < argc) aa_blocks = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) runs = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--blocks") == 0 && i + 1 < argc) {
+            const char *arg = argv[++i];
+            if (!bench_parse_int_checked(arg, 1, INT_MAX, &ab_blocks)) {
+                fprintf(stderr, "[bench] ERR invalid --blocks: '%s' (expected integer in [1, %d])\n", arg, INT_MAX);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--aa-blocks") == 0 && i + 1 < argc) {
+            const char *arg = argv[++i];
+            if (!bench_parse_int_checked(arg, 0, INT_MAX, &aa_blocks)) {
+                fprintf(stderr, "[bench] ERR invalid --aa-blocks: '%s' (expected integer in [0, %d])\n", arg, INT_MAX);
+                return 2;
+            }
+        }
+        else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) {
+            const char *arg = argv[++i];
+            if (!bench_parse_int_checked(arg, 1, INT_MAX, &runs)) {
+                fprintf(stderr, "[bench] ERR invalid --runs: '%s' (expected integer in [1, %d])\n", arg, INT_MAX);
+                return 2;
+            }
+        }
         else if ((strcmp(argv[i], "--prompt-tokens") == 0 || strcmp(argv[i], "--prompt-len") == 0) && i + 1 < argc) {
-            n_prompt = atoi(argv[++i]);
+            const char *arg = argv[++i];
+            if (!bench_parse_int_checked(arg, 1, INT_MAX, &n_prompt)) {
+                fprintf(stderr, "[bench] ERR invalid --prompt-len / --prompt-tokens: '%s' (expected integer in [1, %d])\n",
+                        arg, INT_MAX);
+                return 2;
+            }
             run_opts.prompt_len_explicit = true;
+            run_opts.prompt_len_invalid  = false;
         } else if ((strcmp(argv[i], "--max-tokens") == 0 || strcmp(argv[i], "--output-cap") == 0) && i + 1 < argc) {
-            run_opts.max_tokens_cap      = atoi(argv[++i]);
+            const char *arg = argv[++i];
+            if (!bench_parse_int_checked(arg, 1, INT_MAX, &run_opts.max_tokens_cap)) {
+                fprintf(stderr, "[bench] ERR invalid --max-tokens / --output-cap: '%s' (expected integer in [1, %d])\n",
+                        arg, INT_MAX);
+                return 2;
+            }
             run_opts.max_tokens_explicit = true;
+            run_opts.max_tokens_invalid  = false;
         } else if (strcmp(argv[i], "--sampled") == 0) {
             run_opts.sampled = true;
         } else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) {
             run_opts.temperature   = strtof(argv[++i], NULL);
             run_opts.temp_explicit = true;
         } else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
-            run_opts.top_k          = atoi(argv[++i]);
+            const char *arg = argv[++i];
+            if (!bench_parse_int_checked(arg, 0, INT_MAX, &run_opts.top_k)) {
+                fprintf(stderr, "[bench] ERR invalid --top-k: '%s' (expected integer in [0, %d])\n", arg, INT_MAX);
+                return 2;
+            }
             run_opts.top_k_explicit = true;
+            run_opts.top_k_invalid  = false;
         } else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
             run_opts.top_p          = strtof(argv[++i], NULL);
             run_opts.top_p_explicit = true;
@@ -4508,6 +4772,10 @@ int main(int argc, char **argv) {
     }
 
     if (spec_study) {
+        if (run_opts.prompt_len_invalid || run_opts.max_tokens_invalid) {
+            (void)bench_run_opts_finalize(&run_opts);
+            return 2;
+        }
         return run_spec_study_cli(spec_study_input, out_explicit ? out_path : NULL,
                                   n_prompt, run_opts.max_tokens_cap);
     }
@@ -4535,6 +4803,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[bench] notice: clamping --runs %d -> %d (minimum %d warm runs required for median reporting)\n",
                 runs, TRIPI_BENCH_MIN_RUNS, TRIPI_BENCH_MIN_RUNS);
         runs = TRIPI_BENCH_MIN_RUNS;
+    } else if (runs > 64) {
+        fprintf(stderr, "[bench] notice: clamping --runs %d -> 64 (maximum supported warm runs is 64)\n", runs);
+        runs = 64;
     }
     if (run_opts.prompt_len_explicit) {
         if (n_prompt < 1) {
@@ -4543,6 +4814,15 @@ int main(int argc, char **argv) {
         }
     } else if (n_prompt < 16) {
         n_prompt = 16;
+    }
+    {
+        int64_t req_span = (int64_t)n_prompt +
+                           (int64_t)(run_opts.max_tokens_cap > 0 ? run_opts.max_tokens_cap : 0) + 64LL;
+        if (req_span > (int64_t)INT_MAX) {
+            fprintf(stderr, "[bench] ERR prompt_len=%d + output_cap=%d overflows INT_MAX\n",
+                    n_prompt, run_opts.max_tokens_cap);
+            return 2;
+        }
     }
 
     char root[512];
@@ -4571,18 +4851,32 @@ int main(int argc, char **argv) {
 
     if (paired_ab) {
         return run_paired_ab(self_exe, paired_ab, env_a, env_b, runs, n_prompt,
-                             geomean, &run_opts, ab_blocks, aa_blocks, out_path);
+                             geomean, &run_opts, ab_blocks, aa_blocks,
+                             out_explicit ? out_path : NULL);
+    }
+
+    if (filter) {
+        size_t n_matched = 0u;
+        for (size_t i = 0; i < sizeof(TARGETS) / sizeof(TARGETS[0]); i++) {
+            if (bench_filter_matches(filter, TARGETS[i].id)) n_matched++;
+        }
+        if (n_matched == 0u) {
+            fprintf(stderr, "[bench] ERR --filter '%s' matched 0 targets (use --list-targets to see registered IDs)\n",
+                    filter);
+            return 2;
+        }
     }
 
     TriPiPmuCaps top_caps;
     tripi_pmu_probe_caps(&top_caps);
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 16384);
-    tripi_jb_printf(&jb, "{\"engine\":\"tripi-pure-c\",\"timestamp\":%ld,\"runs_per_model\":%d,"
+    tripi_jb_printf(&jb, "{\"engine\":\"tripi-pure-c\",\"timestamp\":%ld,\"requested_runs\":%d,\"runs_per_model\":%d,"
+                         "\"runner_max_runs\":{\"llm\":64,\"detect\":64,\"embed\":64,\"rerank\":64,\"vision\":16,\"diffusion\":16,\"audio\":16,\"lora\":16,\"video\":8},"
                          "\"isolated_subprocesses\":%s,"
                          "\"bench_controls\":{\"mode\":\"%s\",\"prompt_len\":%d,\"output_cap\":%d,"
                          "\"temperature\":%.4f,\"top_k\":%d,\"top_p\":%.4f,\"repeat_penalty\":%.4f,\"seed\":%llu},",
-                    (long)time(NULL), runs, in_process ? "false" : "true",
+                    (long)time(NULL), runs, runs, in_process ? "false" : "true",
                     run_opts.sampled ? "sampled" : "greedy", n_prompt, run_opts.max_tokens_cap,
                     (double)run_opts.temperature, run_opts.top_k, (double)run_opts.top_p,
                     (double)run_opts.repeat_penalty, (unsigned long long)run_opts.seed);
@@ -4596,7 +4890,7 @@ int main(int argc, char **argv) {
         if (TARGETS[i].stream_mode && !include_stream && !filter) continue;
         if (TARGETS[i].optional_staged && !filter) {
             char opt_path[1024];
-            bool staged = resolve_optional_staged_target(&TARGETS[i], root, opt_path, sizeof(opt_path));
+            bool staged = resolve_optional_staged_target(&TARGETS[i], root, opt_path, sizeof(opt_path), NULL, 0u);
             if (staged && TARGETS[i].rel_mmproj && TARGETS[i].rel_mmproj[0]) {
                 char mm_path[1024];
                 snprintf(mm_path, sizeof(mm_path), "%s/%s", root, TARGETS[i].rel_mmproj);
@@ -4604,23 +4898,7 @@ int main(int argc, char **argv) {
             }
             if (!staged) continue;
         }
-        if (filter) {
-            bool matched = false;
-            const char *p = filter;
-            while (*p) {
-                const char *c = strchr(p, ',');
-                size_t tok_l = c ? (size_t)(c - p) : strlen(p);
-                if (tok_l > 0 && tok_l < 128) {
-                    char tok[128];
-                    memcpy(tok, p, tok_l);
-                    tok[tok_l] = '\0';
-                    if (strstr(TARGETS[i].id, tok)) { matched = true; break; }
-                }
-                if (!c) break;
-                p = c + 1;
-            }
-            if (!matched) continue;
-        }
+        if (filter && !bench_filter_matches(filter, TARGETS[i].id)) continue;
 
         if (in_process) {
             TriPiJsonBuf item;
@@ -4659,13 +4937,17 @@ int main(int argc, char **argv) {
     if (!filter) bench_recall(&jb);
     tripi_jb_printf(&jb, ",\"skipped_targets\":%d,\"failed_targets\":%d}\n", n_skipped, n_failed);
 
-    FILE *f = fopen(out_path, "wb");
-    if (f) {
-        fwrite(jb.buf, 1, jb.len, f);
-        fclose(f);
+    bool write_ok = true;
+    if (write_file_atomic(out_path, jb.buf, jb.len) != 0) {
+        fprintf(stderr, "[bench] ERR failed to save scoreboard -> %s: %s\n", out_path, strerror(errno));
+        write_ok = false;
+    } else {
         fprintf(stderr, "[bench] Saved scoreboard -> %s (failed=%d)\n", out_path, n_failed);
     }
-    fwrite(jb.buf, 1, jb.len, stdout);
+    if (fwrite(jb.buf, 1u, jb.len, stdout) != jb.len || fflush(stdout) != 0) {
+        fprintf(stderr, "[bench] ERR failed writing scoreboard JSON to stdout: %s\n", strerror(errno));
+        write_ok = false;
+    }
     tripi_jb_free(&jb);
-    return (n_failed == 0) ? 0 : 1;
+    return (n_failed == 0 && write_ok) ? 0 : 1;
 }

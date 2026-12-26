@@ -908,5 +908,404 @@ else
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# 12. CLI, Benchmark Harness & Makefile Stamp Regression Gates (S6-F1..F9, S6-F12)
+# ---------------------------------------------------------------------------
+
+# 12a. S6-F12: Makefile UPDATE_STAMP uses PID-unique temp file and survives concurrent make calls
+if grep -q 'tmp="\$(1)\.tmp\.\$\$\$\$"' "$ROOT/Makefile"; then
+    CONC_B="$TMP/conc_build"
+    CONC_BS="$TMP/conc_build_san"
+    CONC_PIDS=()
+    for _ci in 1 2 3 4; do
+        make -C "$ROOT" -n BUILD="$CONC_B" BUILD_SAN="$CONC_BS" WERROR=1 "$CONC_BS/tripi-test-san" >/dev/null 2>&1 &
+        CONC_PIDS+=($!)
+    done
+    CONC_RC=0
+    for _pid in "${CONC_PIDS[@]}"; do
+        wait "$_pid" || CONC_RC=1
+    done
+    LEFTOVER_TMP="$(find "$CONC_B" "$CONC_BS" -name '*.tmp*' 2>/dev/null || true)"
+    if [[ "$CONC_RC" -eq 0 && -z "$LEFTOVER_TMP" && -s "$CONC_B/obj/.cflags.stamp" && -s "$CONC_BS/obj/.sanflags.stamp" ]]; then
+        pass "12a. Makefile UPDATE_STAMP uses unique PID temp path and survives 4 concurrent make invocations cleanly"
+    else
+        fail "12a. Concurrent Makefile UPDATE_STAMP test failed (rc=$CONC_RC leftover=[$LEFTOVER_TMP])"
+    fi
+else
+    fail "12a. Makefile UPDATE_STAMP missing PID-unique temp filename (\$(1).tmp.\$\$\$\$)"
+fi
+
+# 12b. S6-F1: csrc/tripi_cli.c media output paths close every non-NULL FILE* strictly once
+if python3 - "$ROOT/csrc/tripi_cli.c" <<'PYEOF'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+if re.search(r"fclose\s*\(\s*fp\s*\)\s*!=\s*0\s*\)\s*\{\s*if\s*\(\s*fp\s*\)\s*fclose\s*\(\s*fp\s*\)", src, re.S):
+    sys.stderr.write("found double fclose(fp) pattern in csrc/tripi_cli.c\n")
+    sys.exit(1)
+calls = re.findall(r"\bwrite_file_all\s*\(", src)
+if len(calls) < 5: # 1 definition + 4 media output call sites
+    sys.stderr.write(f"expected >=5 write_file_all occurrences (def + 4 media paths), got {len(calls)}\n")
+    sys.exit(1)
+PYEOF
+then
+    pass "12b. csrc/tripi_cli.c eliminates double fclose(fp) UB across all 4 media output paths"
+else
+    fail "12b. csrc/tripi_cli.c double fclose(fp) check failed"
+fi
+
+# 12c. Real csrc/tripi_bench.c ASan+UBSan gate harness (S6-F2..S6-F9)
+mkdir -p "$TMP/bench_gate_obj"
+BENCH_REAL_SRCS=(
+    "$ROOT/csrc/tripi_bench.c"
+    "$ROOT/csrc/tripi_json.c"
+    "$ROOT/csrc/tripi_spec_study.c"
+    "$ROOT/csrc/tripi_hash.c"
+    "$ROOT/csrc/tripi_sampler.c"
+)
+BENCH_OBJS=()
+for _bs in "${BENCH_REAL_SRCS[@]}"; do
+    _bb="$(basename "$_bs" .c)"
+    "$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+        -fsanitize=address,undefined -fno-omit-frame-pointer \
+        -I"$ROOT/csrc" -c "$_bs" -o "$TMP/bench_gate_obj/${_bb}.o"
+    BENCH_OBJS+=("$TMP/bench_gate_obj/${_bb}.o")
+done
+
+cat > "$TMP/bench_stubs_typed.c" <<'EOF'
+#define _GNU_SOURCE
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "tripi_engine_c.h"
+#include "tripi_phase_stats.h"
+#include "tripi_v4.h"
+#include "tripi_whisper.h"
+
+struct TriPiEngine { int dummy; int tmax; };
+struct TriPiWhisper { TriPiWhisperConfig cfg; };
+
+uint32_t tripi_v4_abi_version(void) { return TRIPI_V4_ABI_VERSION; }
+
+void tripi_proc_mem_mib(double *out_rss_mib, double *out_hwm_mib) {
+    if (out_rss_mib) *out_rss_mib = 128.0;
+    if (out_hwm_mib) *out_hwm_mib = 128.0;
+}
+
+void tripi_engine_config_default(TriPiEngineConfig *cfg) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->tmax = 4096;
+}
+
+void tripi_gen_params_default(TriPiGenParams *gp) {
+    if (!gp) return;
+    memset(gp, 0, sizeof(*gp));
+    gp->max_new = 128;
+    gp->top_k = 40;
+    gp->top_p = 0.95f;
+    gp->repeat_penalty = 1.0f;
+    gp->seed = 42ULL;
+}
+
+TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
+    TriPiEngine *e = (TriPiEngine *)calloc(1, sizeof(TriPiEngine));
+    if (e) e->tmax = (cfg && cfg->tmax > 0) ? cfg->tmax : 2048;
+    return e;
+}
+
+void tripi_engine_destroy(TriPiEngine *eng) { free(eng); }
+
+void tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->arch, sizeof(out->arch), "qwen3_moe");
+    out->family = TRIPI_FAMILY_MOE;
+    out->tmax = eng ? eng->tmax : 2048;
+    out->vocab = 32000;
+    out->H = 2048;
+}
+
+const TriPiTokenizer *tripi_engine_tokenizer(const TriPiEngine *eng) {
+    return (const TriPiTokenizer *)eng;
+}
+
+int32_t tripi_tok_encode(const TriPiTokenizer *tok, const char *text, size_t len,
+                         int32_t max_tokens, bool add_bos, int32_t **out_ids) {
+    (void)tok; (void)text; (void)add_bos;
+    int32_t n = (int32_t)(len > 0u ? (len < 1024u ? len : 1024u) : 16u);
+    if (max_tokens > 0 && n > max_tokens) n = max_tokens;
+    int32_t *ids = (int32_t *)malloc((size_t)n * sizeof(int32_t));
+    if (!ids) return -1;
+    for (int32_t i = 0; i < n; i++) ids[i] = 100 + (i % 97);
+    if (out_ids) *out_ids = ids;
+    else free(ids);
+    return n;
+}
+
+char *tripi_tok_decode(const TriPiTokenizer *tok, const int32_t *ids, int32_t n,
+                       bool skip_special, size_t *out_len) {
+    (void)tok; (void)ids; (void)skip_special;
+    size_t sz = (n > 0) ? (size_t)n : 1u;
+    char *s = (char *)malloc(sz + 1u);
+    if (!s) return NULL;
+    memset(s, 'a', sz);
+    s[sz] = '\0';
+    if (out_len) *out_len = sz;
+    return s;
+}
+
+int tripi_engine_generate_ids(TriPiEngine *eng, const int32_t *prompt_ids, int n_prompt,
+                              const TriPiGenParams *gp, TriPiTokenCallback cb, void *cb_ctx,
+                              int32_t **out_ids, int *out_n, TriPiGenStats *st) {
+    (void)eng; (void)prompt_ids; (void)cb; (void)cb_ctx; (void)out_ids; (void)out_n;
+    if (st) {
+        memset(st, 0, sizeof(*st));
+        st->prompt_tokens = n_prompt;
+        st->generated_tokens = (gp && gp->max_new > 0) ? gp->max_new : 128;
+        st->prefill_s = 0.05;
+        st->decode_s = 0.10;
+        st->pp_tps = 1000.0;
+        st->decode_tps = 50.0;
+        st->ttft_ms = 50.0;
+        st->passes = st->generated_tokens;
+        st->toks_per_pass = 1.0;
+        snprintf(st->finish_reason, sizeof(st->finish_reason), "length");
+    }
+    return 0;
+}
+
+bool tripi_engine_last_phase_stats(const TriPiEngine *eng, TriPiGenPhaseStats *out) {
+    (void)eng;
+    if (out) memset(out, 0, sizeof(*out));
+    return false;
+}
+
+void tripi_whisper_load_options_default(TriPiWhisperLoadOptions *opts) {
+    if (opts) memset(opts, 0, sizeof(*opts));
+}
+void tripi_whisper_decode_options_default(TriPiWhisperDecodeOptions *opts) {
+    if (opts) memset(opts, 0, sizeof(*opts));
+}
+TriPiAudioError tripi_whisper_load(const char *path, const TriPiWhisperLoadOptions *opts,
+                                   TriPiWhisper **out_whisper, char *err, size_t err_cap) {
+    (void)path; (void)opts; (void)err; (void)err_cap;
+    TriPiWhisper *w = (TriPiWhisper *)calloc(1, sizeof(TriPiWhisper));
+    if (!w) return TRIPI_AUDIO_ERR_OOM;
+    w->cfg.n_mels = 80u;
+    w->cfg.d_model = 768u;
+    w->cfg.n_enc_layers = 12u;
+    w->cfg.n_dec_layers = 12u;
+    *out_whisper = w;
+    return TRIPI_AUDIO_OK;
+}
+const TriPiWhisperConfig *tripi_whisper_config(const TriPiWhisper *w) {
+    return w ? &w->cfg : NULL;
+}
+void tripi_whisper_free(TriPiWhisper *w) { free(w); }
+TriPiAudioError tripi_whisper_transcribe_pcm(const TriPiWhisper *w, const float *pcm, size_t n_samples,
+                                             uint32_t sample_rate, const TriPiWhisperDecodeOptions *opts,
+                                             const TriPiAudioCancelToken *cancel, TriPiAsrResult *out_res,
+                                             char *err, size_t err_cap) {
+    (void)w; (void)pcm; (void)n_samples; (void)sample_rate; (void)opts; (void)cancel; (void)err; (void)err_cap;
+    if (out_res) memset(out_res, 0, sizeof(*out_res));
+    return TRIPI_AUDIO_OK;
+}
+void tripi_audio_asr_result_free(TriPiAsrResult *res) { (void)res; }
+EOF
+
+"$CC" -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -I"$ROOT/csrc" -c "$TMP/bench_stubs_typed.c" -o "$TMP/bench_gate_obj/bench_stubs_typed.o"
+BENCH_OBJS+=("$TMP/bench_gate_obj/bench_stubs_typed.o")
+
+comm -23 \
+    <(nm -u "${BENCH_OBJS[@]}" | awk '/ U /{print $2}' | grep '^tripi_' | sort -u) \
+    <(nm -g --defined-only "${BENCH_OBJS[@]}" | awk 'NF==3 && $2 ~ /^[TDRB]$/{print $3}' | sort -u) \
+    > "$TMP/bench_undef.txt"
+
+{
+    while IFS= read -r sym; do
+        [[ -z "$sym" ]] && continue
+        echo "int ${sym}(void) { return -1; }"
+    done < "$TMP/bench_undef.txt"
+} > "$TMP/bench_stubs_auto.c"
+"$CC" -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -c "$TMP/bench_stubs_auto.c" -o "$TMP/bench_gate_obj/bench_stubs_auto.o"
+BENCH_OBJS+=("$TMP/bench_gate_obj/bench_stubs_auto.o")
+
+"$CC" -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "${BENCH_OBJS[@]}" -lm -pthread -o "$TMP/tripi_bench_gate_harness"
+
+# Prepare isolated mock models dir & sentinel bench/scoreboard.json cwd
+MOCK_MODELS="$TMP/mock_models"
+BENCH_CWD="$TMP/bench_cwd"
+mkdir -p "$MOCK_MODELS/bench_models/qwen3-30b-a3b" "$MOCK_MODELS/bench_models/whisper-small" "$BENCH_CWD/bench"
+printf 'MOCK_GGUF' > "$MOCK_MODELS/bench_models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf"
+printf 'MOCK_WHISPER' > "$MOCK_MODELS/bench_models/whisper-small/model.safetensors"
+printf '{"sentinel":"DO_NOT_OVERWRITE"}\n' > "$BENCH_CWD/bench/scoreboard.json"
+
+BENCH_ASAN="detect_leaks=1:abort_on_error=1"
+BENCH_UBSAN="halt_on_error=1"
+
+# 12c1. S6-F2: --paired-ab without --out MUST NOT overwrite bench/scoreboard.json
+if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --paired-ab qwen3-30b-a3b-cpu-plain --blocks 1 --aa-blocks 1 --runs 3 \
+    >"$TMP/paired_noout.json" 2>"$TMP/paired_noout.err") \
+    && grep -q '"mode":"paired_ab"' "$TMP/paired_noout.json" \
+    && grep -q '"controls_match":true' "$TMP/paired_noout.json" \
+    && grep -q '"DO_NOT_OVERWRITE"' "$BENCH_CWD/bench/scoreboard.json"; then
+    pass "12c1. S6-F2: --paired-ab without --out leaves bench/scoreboard.json strictly untouched"
+else
+    cat "$TMP/paired_noout.err" >&2 || true
+    fail "12c1. S6-F2: --paired-ab without --out failed or overwrote bench/scoreboard.json"
+fi
+
+# 12c2. S6-F4: --paired-ab catches temperature, top_k, top_p, and repeat_penalty mismatches as invalid_control_mismatch
+PAIRED_F4_OK=1
+for _case in \
+    "temp|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TEMP=0.7|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TEMP=0.9" \
+    "top_k|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TOP_K=40|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TOP_K=20" \
+    "top_p|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TOP_P=0.95|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TOP_P=0.80" \
+    "repeat_penalty|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_REPEAT_PENALTY=1.0|TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_REPEAT_PENALTY=1.15"; do
+    IFS='|' read -r _cname _enva _envb <<< "$_case"
+    if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+        "$TMP/tripi_bench_gate_harness" --paired-ab qwen3-30b-a3b-cpu-plain --blocks 1 --aa-blocks 0 --runs 3 \
+        --env-a "$_enva" --env-b "$_envb" >"$TMP/paired_f4_${_cname}.json" 2>"$TMP/paired_f4_${_cname}.err"); then
+        echo "paired-ab unexpectedly exited 0 on $_cname mismatch" >&2
+        PAIRED_F4_OK=0
+    else
+        if ! grep -q '"controls_match":false' "$TMP/paired_f4_${_cname}.json" \
+            || ! grep -q '"verdict":"invalid_control_mismatch"' "$TMP/paired_f4_${_cname}.json"; then
+            echo "paired-ab missing invalid_control_mismatch on $_cname:" >&2
+            cat "$TMP/paired_f4_${_cname}.json" >&2 || true
+            PAIRED_F4_OK=0
+        fi
+    fi
+done
+# Verify matched sampled controls still pass cleanly
+if ! (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --paired-ab qwen3-30b-a3b-cpu-plain --blocks 1 --aa-blocks 0 --runs 3 \
+    --env-a "TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TEMP=0.7,TRIPI_BENCH_TOP_K=20,TRIPI_BENCH_TOP_P=0.90,TRIPI_BENCH_REPEAT_PENALTY=1.10" \
+    --env-b "TRIPI_BENCH_SAMPLED=1,TRIPI_BENCH_TEMP=0.7,TRIPI_BENCH_TOP_K=20,TRIPI_BENCH_TOP_P=0.90,TRIPI_BENCH_REPEAT_PENALTY=1.10" \
+    >"$TMP/paired_f4_match.json" 2>"$TMP/paired_f4_match.err") \
+    || ! grep -q '"controls_match":true' "$TMP/paired_f4_match.json"; then
+    echo "paired-ab rejected matched sampled controls" >&2
+    PAIRED_F4_OK=0
+fi
+if [[ "$PAIRED_F4_OK" -eq 1 ]]; then
+    pass "12c2. S6-F4: --paired-ab detects all 4 sampler mismatches (temp/top_k/top_p/repeat_penalty) as invalid_control_mismatch and accepts matched controls"
+else
+    fail "12c2. S6-F4: --paired-ab sampler control comparison test failed"
+fi
+
+# 12c3. S6-F5: Unmatched --filter exits nonzero BEFORE opening/truncating out_path
+if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --filter nonexistent_target_xyz >"$TMP/f5.out" 2>"$TMP/f5.err"); then
+    fail "12c3. S6-F5: Unmatched --filter unexpectedly exited 0"
+else
+    if grep -q "matched 0 targets" "$TMP/f5.err" && grep -q '"DO_NOT_OVERWRITE"' "$BENCH_CWD/bench/scoreboard.json"; then
+        pass "12c3. S6-F5: Unmatched --filter exits nonzero before opening/truncating bench/scoreboard.json"
+    else
+        cat "$TMP/f5.err" >&2 || true
+        fail "12c3. S6-F5: Unmatched --filter did not report error or modified bench/scoreboard.json"
+    fi
+fi
+
+# 12c4. S6-F3: Checked strtol + int64_t overflow rejection for prompt/output token counts
+F3_OK=1
+for _bad in \
+    "--prompt-len 999999999999" \
+    "--prompt-len abc" \
+    "--max-tokens 999999999999" \
+    "--prompt-len 2147483640 --max-tokens 100"; do
+    # shellcheck disable=SC2086
+    if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+        "$TMP/tripi_bench_gate_harness" --filter qwen3-30b-a3b-cpu-plain $_bad >/dev/null 2>"$TMP/f3.err"); then
+        echo "expected failure for args: $_bad" >&2
+        F3_OK=0
+    fi
+done
+if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" TRIPI_BENCH_PROMPT_LEN=999999999999 ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --filter qwen3-30b-a3b-cpu-plain >/dev/null 2>"$TMP/f3_env1.err"); then
+    echo "expected failure for TRIPI_BENCH_PROMPT_LEN overflow" >&2
+    F3_OK=0
+fi
+if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" TRIPI_BENCH_MAX_TOKENS=abc ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --filter qwen3-30b-a3b-cpu-plain >/dev/null 2>"$TMP/f3_env2.err"); then
+    echo "expected failure for TRIPI_BENCH_MAX_TOKENS=abc" >&2
+    F3_OK=0
+fi
+if [[ "$F3_OK" -eq 1 ]]; then
+    pass "12c4. S6-F3: Checked strtol + int64_t bounds reject invalid/overflowing prompt & output token counts without UB"
+else
+    fail "12c4. S6-F3: Integer parsing / overflow rejection check failed"
+fi
+
+# 12c5. S6-F6: Checked I/O errors + atomic temp-file+rename writes in run_spec_study_cli and main
+F6_OK=1
+if ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --spec-study --out "$TMP/nonexistent_dir_xyz/spec.json" >/dev/null 2>"$TMP/f6_spec_bad.err"; then
+    echo "--spec-study unexpectedly exited 0 on unwritable --out path" >&2
+    F6_OK=0
+fi
+if ! ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --spec-study --out "$TMP/spec_ok.json" >/dev/null 2>"$TMP/f6_spec_ok.err" \
+    || ! grep -q '"mode":"spec_study_info"' "$TMP/spec_ok.json" \
+    || [[ -n "$(find "$TMP" -maxdepth 1 -name 'spec_ok.json.tmp.*')" ]]; then
+    echo "--spec-study atomic write to valid path failed" >&2
+    F6_OK=0
+fi
+if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --filter qwen3-30b-a3b-cpu-plain --out "$TMP/nonexistent_dir_xyz/sb.json" >/dev/null 2>"$TMP/f6_sb_bad.err"); then
+    echo "main unexpectedly exited 0 on unwritable scoreboard --out path" >&2
+    F6_OK=0
+fi
+if ! (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --filter qwen3-30b-a3b-cpu-plain --out "$TMP/sb_ok.json" >/dev/null 2>"$TMP/f6_sb_ok.err") \
+    || ! grep -q '"qwen3-30b-a3b-cpu-plain"' "$TMP/sb_ok.json" \
+    || [[ -n "$(find "$TMP" -maxdepth 1 -name 'sb_ok.json.tmp.*')" ]]; then
+    echo "main atomic scoreboard write failed" >&2
+    F6_OK=0
+fi
+if [[ "$F6_OK" -eq 1 ]]; then
+    pass "12c5. S6-F6: run_spec_study_cli and main fail nonzero on I/O error and write reports atomically with zero leftover temps"
+else
+    fail "12c5. S6-F6: Report I/O error checking / atomic write test failed"
+fi
+
+# 12c6. S6-F8 & S6-F9: Fallback checkpoint model_rel_path emission + requested_runs / per-runner clamped runs metadata
+if (cd "$BENCH_CWD" && TRIPI_MODELS_DIR="$MOCK_MODELS" ASAN_OPTIONS="$BENCH_ASAN" UBSAN_OPTIONS="$BENCH_UBSAN" \
+    "$TMP/tripi_bench_gate_harness" --filter whisper-small --runs 20 --out "$TMP/sb_whisper.json" >/dev/null 2>"$TMP/sb_whisper.err") \
+    && python3 - "$TMP/sb_whisper.json" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("requested_runs") == 20, f"expected requested_runs=20, got {d.get('requested_runs')}"
+assert d.get("runs_per_model") == 20, f"expected runs_per_model=20, got {d.get('runs_per_model')}"
+assert d.get("runner_max_runs", {}).get("audio") == 16, f"missing runner_max_runs.audio=16"
+assert d.get("runner_max_runs", {}).get("video") == 8, f"missing runner_max_runs.video=8"
+assert len(d.get("models", [])) == 1, f"expected 1 model, got {len(d.get('models', []))}"
+m = d["models"][0]
+assert m.get("model_rel_path") == "bench_models/whisper-small", f"expected resolved fallback path, got {m.get('model_rel_path')}"
+assert m.get("runs") == 16, f"expected clamped audio runner runs=16, got {m.get('runs')}"
+PYEOF
+then
+    pass "12c6. S6-F8 & S6-F9: Fallback path emitted as model_rel_path ('bench_models/whisper-small') and requested_runs/runner_max_runs/clamped runs align"
+else
+    cat "$TMP/sb_whisper.err" >&2 || true
+    cat "$TMP/sb_whisper.json" >&2 || true
+    fail "12c6. S6-F8 & S6-F9: Fallback model_rel_path or requested_runs metadata verification failed"
+fi
+
+# 12c7. S6-F7: Secure mkstemp()+fdopen() temp file in run_lora_train_target_json (zero predictable /tmp/tripi_bench_lora_%ld)
+if ! grep -q 'tripi_bench_lora_%ld' "$ROOT/csrc/tripi_bench.c" \
+    && grep -q 'mkstemp(ds_path)' "$ROOT/csrc/tripi_bench.c" \
+    && grep -q 'fdopen(ds_fd' "$ROOT/csrc/tripi_bench.c"; then
+    pass "12c7. S6-F7: run_lora_train_target_json uses secure mkstemp()+fdopen()+unlink() instead of predictable PID path"
+else
+    fail "12c7. S6-F7: Secure LoRA temp file check failed"
+fi
+
 echo "=== CI Gate Self-Tests Summary: $PASS passed, $FAIL failed ==="
 exit $([[ "$FAIL" -eq 0 ]] && echo 0 || echo 1)

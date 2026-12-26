@@ -78,8 +78,9 @@ SAN_FLAGS := -std=gnu11 -O1 -g $(ARCH_CFLAGS) -fno-omit-frame-pointer -fsanitize
 
 define UPDATE_STAMP
 mkdir -p "$(dir $(1))"; \
-printf '%s\n' $(call SH_QUOTE,$(2)) > "$(1).tmp"; \
-cmp -s "$(1).tmp" "$(1)" 2>/dev/null && rm -f "$(1).tmp" || mv "$(1).tmp" "$(1)"
+tmp="$(1).tmp.$$$$"; \
+printf '%s\n' $(call SH_QUOTE,$(2)) > "$$tmp"; \
+if cmp -s "$$tmp" "$(1)" 2>/dev/null; then rm -f "$$tmp"; else mv -f "$$tmp" "$(1)"; fi
 endef
 
 ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)

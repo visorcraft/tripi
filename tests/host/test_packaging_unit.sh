@@ -779,6 +779,95 @@ mkdir -p "$TAR_UNPACK"
 tar -xzf "$TAR_PATH" -C "$TAR_UNPACK"
 verify_pkgconfig_prefix "4d-unpacked-tarball" "$TAR_UNPACK/tripi-${VERSION}-${HOST_ARCH}"
 
+# 4e. S6-F10 & S6-F11: SemVer prerelease conversion to Debian tilde (~) AND --version override
+#     re-rendering pre-staged tripi.pc / TriPiConfig*.cmake in build_deb.sh
+OVERRIDE_VER="9.8.7-rc.1"
+OVERRIDE_DEB_VER="9.8.7~rc.1"
+DIST_PRE="$WORK/dist_prerelease"
+mkdir -p "$DIST_PRE"
+bash "$ROOT/packaging/build_deb.sh" \
+    --stage-dir "$PREFIX1" \
+    --out-dir "$DIST_PRE" \
+    --version "$OVERRIDE_VER" \
+    --arch arm64 \
+    --force-posix-ar >/dev/null
+
+PRE_DEB="$DIST_PRE/tripi_${OVERRIDE_DEB_VER}_arm64.deb"
+BAD_RAW_DEB="$DIST_PRE/tripi_${OVERRIDE_VER}_arm64.deb"
+PRE_OK=1
+if [[ ! -f "$PRE_DEB" || ! -f "${PRE_DEB}.sha256" || -e "$BAD_RAW_DEB" ]]; then
+    echo "expected Debian tilde filename $PRE_DEB (and no raw SemVer hyphen filename $BAD_RAW_DEB)" >&2
+    PRE_OK=0
+fi
+if [[ "$PRE_OK" -eq 1 ]] && ! (cd "$DIST_PRE" && sha256sum -c "$(basename "${PRE_DEB}.sha256")" >/dev/null); then
+    echo "SHA-256 verification failed for $PRE_DEB" >&2
+    PRE_OK=0
+fi
+if [[ "$PRE_OK" -eq 1 ]]; then
+    EXT_PRE="$WORK/ext_pre_deb"
+    mkdir -p "$EXT_PRE"
+    (cd "$EXT_PRE" && ar x "$PRE_DEB")
+    PRE_CTRL="$(tar -xOf "$EXT_PRE"/control.tar.* ./control)"
+    PRE_PC="$(tar -xOf "$EXT_PRE"/data.tar.* ./usr/lib/pkgconfig/tripi.pc)"
+    PRE_CM="$(tar -xOf "$EXT_PRE"/data.tar.* ./usr/lib/cmake/TriPi/TriPiConfig.cmake)"
+    PRE_CMV="$(tar -xOf "$EXT_PRE"/data.tar.* ./usr/lib/cmake/TriPi/TriPiConfigVersion.cmake)"
+
+    grep -q "^Version: ${OVERRIDE_DEB_VER}$" <<< "$PRE_CTRL" || { echo "DEBIAN/control Version mismatch: $PRE_CTRL" >&2; PRE_OK=0; }
+    grep -q "^Provides: libtripi-engine${SOVERSION} (= ${OVERRIDE_DEB_VER}), libtripi-dev (= ${OVERRIDE_DEB_VER})$" <<< "$PRE_CTRL" || { echo "DEBIAN/control Provides mismatch: $PRE_CTRL" >&2; PRE_OK=0; }
+    if command -v dpkg >/dev/null 2>&1; then
+        dpkg --compare-versions "${OVERRIDE_DEB_VER}" lt "9.8.7" || { echo "dpkg --compare-versions failed for ${OVERRIDE_DEB_VER} lt 9.8.7" >&2; PRE_OK=0; }
+        dpkg --compare-versions "2.0.0~rc.1" lt "2.0.0" || { echo "dpkg --compare-versions failed for 2.0.0~rc.1 lt 2.0.0" >&2; PRE_OK=0; }
+    fi
+    grep -q "^Version: ${OVERRIDE_VER}$" <<< "$PRE_PC" || { echo ".deb tripi.pc did not re-render to ${OVERRIDE_VER}: $PRE_PC" >&2; PRE_OK=0; }
+    grep -q "set(TriPi_VERSION \"${OVERRIDE_VER}\")" <<< "$PRE_CM" || { echo ".deb TriPiConfig.cmake did not re-render version" >&2; PRE_OK=0; }
+    grep -q "set(TriPi_VERSION_MAJOR 9)" <<< "$PRE_CM" || { echo ".deb TriPiConfig.cmake MAJOR mismatch" >&2; PRE_OK=0; }
+    grep -q "set(TriPi_VERSION_MINOR 8)" <<< "$PRE_CM" || { echo ".deb TriPiConfig.cmake MINOR mismatch" >&2; PRE_OK=0; }
+    grep -q "set(TriPi_VERSION_PATCH 7)" <<< "$PRE_CM" || { echo ".deb TriPiConfig.cmake PATCH mismatch" >&2; PRE_OK=0; }
+    grep -q "set(PACKAGE_VERSION \"${OVERRIDE_VER}\")" <<< "$PRE_CMV" || { echo ".deb TriPiConfigVersion.cmake did not re-render version" >&2; PRE_OK=0; }
+fi
+if [[ "$PRE_OK" -eq 1 ]]; then
+    pass "4e. build_deb.sh converts SemVer prerelease (${OVERRIDE_VER} -> ${OVERRIDE_DEB_VER} < 9.8.7) in filename/Version/Provides and re-renders overridden pkg-config/CMake metadata"
+else
+    fail "4e. build_deb.sh SemVer prerelease conversion or --version override metadata re-render failed"
+fi
+
+# 4f. S6-F11: package_tarball.sh --version override re-renders pre-staged tripi.pc / TriPiConfig*.cmake
+bash "$ROOT/packaging/package_tarball.sh" \
+    --stage-dir "$PREFIX1" \
+    --out-dir "$DIST_PRE" \
+    --version "$OVERRIDE_VER" \
+    --arch "$HOST_ARCH" >/dev/null
+
+PRE_TAR="$DIST_PRE/tripi-${OVERRIDE_VER}-${HOST_ARCH}.tar.gz"
+PRE_TAR_OK=1
+if [[ ! -f "$PRE_TAR" || ! -f "${PRE_TAR}.sha256" ]] \
+    || ! (cd "$DIST_PRE" && sha256sum -c "$(basename "${PRE_TAR}.sha256")" >/dev/null); then
+    echo "missing or corrupt override tarball $PRE_TAR" >&2
+    PRE_TAR_OK=0
+fi
+if [[ "$PRE_TAR_OK" -eq 1 ]]; then
+    TAR_PRE_UNPACK="$WORK/tar_pre_unpack"
+    mkdir -p "$TAR_PRE_UNPACK"
+    tar -xzf "$PRE_TAR" -C "$TAR_PRE_UNPACK"
+    TPFX="$TAR_PRE_UNPACK/tripi-${OVERRIDE_VER}-${HOST_ARCH}"
+    [[ "$(tr -d ' \t\r\n' < "$TPFX/VERSION")" == "$OVERRIDE_VER" ]] || { echo "tarball VERSION mismatch" >&2; PRE_TAR_OK=0; }
+    grep -q "^Version: ${OVERRIDE_VER}$" "$TPFX/lib/pkgconfig/tripi.pc" || { echo "tarball tripi.pc did not re-render" >&2; PRE_TAR_OK=0; }
+    grep -q "set(TriPi_VERSION \"${OVERRIDE_VER}\")" "$TPFX/lib/cmake/TriPi/TriPiConfig.cmake" || { echo "tarball TriPiConfig.cmake did not re-render" >&2; PRE_TAR_OK=0; }
+    grep -q "set(TriPi_VERSION_MAJOR 9)" "$TPFX/lib/cmake/TriPi/TriPiConfig.cmake" || { echo "tarball TriPiConfig.cmake MAJOR mismatch" >&2; PRE_TAR_OK=0; }
+    grep -q "set(PACKAGE_VERSION \"${OVERRIDE_VER}\")" "$TPFX/lib/cmake/TriPi/TriPiConfigVersion.cmake" || { echo "tarball TriPiConfigVersion.cmake did not re-render" >&2; PRE_TAR_OK=0; }
+    if command -v pkg-config >/dev/null 2>&1; then
+        OV_MODVER="$(PKG_CONFIG_PATH="$TPFX/lib/pkgconfig" PKG_CONFIG_LIBDIR="$TPFX/lib/pkgconfig" pkg-config --modversion tripi)"
+        [[ "$OV_MODVER" == "$OVERRIDE_VER" ]] || { echo "unpacked tarball pkg-config --modversion got '$OV_MODVER', expected '$OVERRIDE_VER'" >&2; PRE_TAR_OK=0; }
+    fi
+    # Ensure source --stage-dir metadata was never mutated
+    grep -q "^Version: ${VERSION}$" "$PREFIX1/lib/pkgconfig/tripi.pc" || { echo "source PREFIX1/lib/pkgconfig/tripi.pc was unexpectedly mutated" >&2; PRE_TAR_OK=0; }
+fi
+if [[ "$PRE_TAR_OK" -eq 1 ]]; then
+    pass "4f. package_tarball.sh --version override re-renders pre-staged tripi.pc & TriPiConfig*.cmake cleanly without mutating --stage-dir"
+else
+    fail "4f. package_tarball.sh --version override metadata re-render failed"
+fi
+
 # ---------------------------------------------------------------------------
 # 5. Strict systemd unit & env config CIX P1 board-safety validation
 # ---------------------------------------------------------------------------

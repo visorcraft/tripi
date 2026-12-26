@@ -60,6 +60,30 @@ if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*([-+.~A-Za-z0-9]+)?$ ]]; then
     exit 1
 fi
 
+# Convert SemVer prerelease (-<prerelease>) to Debian tilde (~<prerelease>) so
+# prereleases sort strictly lower than the final release (e.g. 2.0.0~rc.1 < 2.0.0).
+# Keep VERSION for upstream pkg-config/CMake metadata and use DEB_VERSION for
+# Debian control fields (Version:, Provides:), shlibs.local, and .deb filename.
+semver_to_deb_version() {
+    local v="$1"
+    if [[ "$v" == *"~"* ]]; then
+        printf '%s' "$v"
+        return
+    fi
+    if [[ "$v" =~ ^([0-9]+(\.[0-9]+)*)-([0-9A-Za-z.-]+)(\+[0-9A-Za-z.-]+)?$ ]]; then
+        local core="${BASH_REMATCH[1]}"
+        local pre="${BASH_REMATCH[3]}"
+        local meta="${BASH_REMATCH[4]}"
+        pre="${pre//-/.}"
+        meta="${meta//-/.}"
+        printf '%s~%s%s' "$core" "$pre" "$meta"
+    else
+        printf '%s' "$v"
+    fi
+}
+
+DEB_VERSION="$(semver_to_deb_version "$VERSION")"
+
 VER_MAJOR="$(printf '%s' "$VERSION" | cut -d. -f1)"
 VER_MINOR="$(printf '%s' "$VERSION" | cut -d. -f2)"
 VER_PATCH="$(printf '%s' "$VERSION" | cut -d. -f3 | sed 's/[^0-9].*//')"
@@ -114,17 +138,25 @@ render_template() {
     chmod 0644 "$dst"
 }
 
-if [[ ! -f "$PKGROOT${PREFIX}/lib/pkgconfig/tripi.pc" ]]; then
+PC_FILE="$PKGROOT${PREFIX}/lib/pkgconfig/tripi.pc"
+PC_VER="$(sed -n 's/^Version:[[:space:]]*//p' "$PC_FILE" 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$PC_FILE" || "$PC_VER" != "$VERSION" ]]; then
     render_template "$ROOT/packaging/tripi.pc.in" \
-        "$PKGROOT${PREFIX}/lib/pkgconfig/tripi.pc" '${pcfiledir}/../..'
+        "$PC_FILE" '${pcfiledir}/../..'
 fi
-if [[ ! -f "$PKGROOT${PREFIX}/lib/cmake/TriPi/TriPiConfig.cmake" ]]; then
+
+CMAKE_CFG_FILE="$PKGROOT${PREFIX}/lib/cmake/TriPi/TriPiConfig.cmake"
+CMAKE_CFG_VER="$(sed -n 's/^set(TriPi_VERSION[[:space:]]*"\([^"]*\)").*/\1/p' "$CMAKE_CFG_FILE" 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$CMAKE_CFG_FILE" || "$CMAKE_CFG_VER" != "$VERSION" ]]; then
     render_template "$ROOT/packaging/TriPiConfig.cmake.in" \
-        "$PKGROOT${PREFIX}/lib/cmake/TriPi/TriPiConfig.cmake" ""
+        "$CMAKE_CFG_FILE" ""
 fi
-if [[ ! -f "$PKGROOT${PREFIX}/lib/cmake/TriPi/TriPiConfigVersion.cmake" ]]; then
+
+CMAKE_VER_FILE="$PKGROOT${PREFIX}/lib/cmake/TriPi/TriPiConfigVersion.cmake"
+CMAKE_VER_VAL="$(sed -n 's/^set(PACKAGE_VERSION[[:space:]]*"\([^"]*\)").*/\1/p' "$CMAKE_VER_FILE" 2>/dev/null | head -n 1 || true)"
+if [[ ! -f "$CMAKE_VER_FILE" || "$CMAKE_VER_VAL" != "$VERSION" ]]; then
     render_template "$ROOT/packaging/TriPiConfigVersion.cmake.in" \
-        "$PKGROOT${PREFIX}/lib/cmake/TriPi/TriPiConfigVersion.cmake" ""
+        "$CMAKE_VER_FILE" ""
 fi
 
 # Guard against accidental build-tree or /usr/local path leakage inside package metadata
@@ -259,7 +291,7 @@ EOF
         [[ -e "$libf" ]] || continue
         libbase="$(basename "$libf")"
         libname="${libbase%.so."$SOVERSION"}"
-        printf '%s %s tripi (= %s)\n' "$libname" "$SOVERSION" "$VERSION" >> "$shlib_work/debian/shlibs.local"
+        printf '%s %s tripi (= %s)\n' "$libname" "$SOVERSION" "$DEB_VERSION" >> "$shlib_work/debian/shlibs.local"
     done
 
     (
@@ -317,7 +349,7 @@ INSTALLED_KIB="$(du -sk "$PKGROOT" | awk '{print $1}')"
 
 cat > "$PKGROOT/DEBIAN/control" <<EOF
 Package: tripi
-Version: ${VERSION}
+Version: ${DEB_VERSION}
 Section: devel
 Priority: optional
 Architecture: ${DEB_ARCH}
@@ -326,7 +358,7 @@ Installed-Size: ${INSTALLED_KIB}
 Depends: ${DERIVED_DEPENDS}
 Recommends: libvulkan1, mesa-vulkan-drivers
 Suggests: vulkan-tools
-Provides: libtripi-engine${SOVERSION} (= ${VERSION}), libtripi-dev (= ${VERSION})
+Provides: libtripi-engine${SOVERSION} (= ${DEB_VERSION}), libtripi-dev (= ${DEB_VERSION})
 Homepage: https://github.com/visorcraft/tripi
 Description: TriPi C11 and Vulkan SPIR-V heterogeneous inference engine
  TriPi is a C11 and Vulkan SPIR-V 5-complex inference engine for CIX P1
@@ -420,7 +452,7 @@ fi
 
 # 7. Assemble .deb using dpkg-deb OR pure-POSIX ar + tar fallback
 mkdir -p "$OUT_DIR"
-OUT_DEB="$OUT_DIR/tripi_${VERSION}_${DEB_ARCH}.deb"
+OUT_DEB="$OUT_DIR/tripi_${DEB_VERSION}_${DEB_ARCH}.deb"
 rm -f "$OUT_DEB" "${OUT_DEB}.sha256"
 
 BUILD_METHOD=""
