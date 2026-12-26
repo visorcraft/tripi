@@ -5475,6 +5475,7 @@ static TriPiHubError hub_execute_with_redirects(const TriPiOllamaHub *hub,
                                                 TriPiHubWriteCb on_body_chunk, void *on_body_ctx,
                                                 void (*on_redirect_reset)(void *ctx),
                                                 TriPiHubReadCb on_upload_chunk, void *on_upload_ctx,
+                                                TriPiHubRewindCb on_upload_rewind,
                                                 TriPiHubTransportResp *out_resp,
                                                 uint32_t *io_redirects,
                                                 char *err_buf, size_t err_cap) {
@@ -5572,6 +5573,15 @@ static TriPiHubError hub_execute_with_redirects(const TriPiOllamaHub *hub,
 
         if (on_redirect_reset && on_body_ctx) {
             on_redirect_reset(on_body_ctx);
+        }
+        /* Rewind upload readers before replaying PUT/POST bodies across redirects (e.g. 307/308). */
+        if (on_upload_chunk) {
+            if (!on_upload_rewind || on_upload_rewind(on_upload_ctx) != 0) {
+                hub_set_err(err_buf, err_cap,
+                            "failed to rewind upload reader for HTTP %d redirect",
+                            out_resp->http_status);
+                return TRIPI_HUB_ERR_IO;
+            }
         }
 
         snprintf(cur_url, sizeof(cur_url), "%s", next_url);
@@ -5922,7 +5932,7 @@ static TriPiHubError hub_pull_one_blob(TriPiOllamaHub *hub,
         NULL, NULL,
         existing_off > 0u, existing_off, 0u,
         hub_resume_sink_cb, &sink, hub_resume_sink_reset,
-        NULL, NULL,
+        NULL, NULL, NULL,
         &resp, io_redirects, err_buf, err_cap);
 
     if (io_bytes_transferred) *io_bytes_transferred += sink.bytes_this_hop;
@@ -6249,7 +6259,7 @@ TriPiHubError tripi_ollama_hub_pull(TriPiOllamaHub *hub,
     TriPiHubError ferr = hub_execute_with_redirects(
         hub, TRIPI_HUB_HTTP_GET, manifest_url,
         NULL, NULL, false, 0u, 0u,
-        hub_mem_collect_cb, &mc, hub_mem_collect_reset, NULL, NULL,
+        hub_mem_collect_cb, &mc, hub_mem_collect_reset, NULL, NULL, NULL,
         &mresp, &redirects, err_buf, err_cap);
     if (ferr != TRIPI_HUB_OK) {
         free(mc.buf);
@@ -6411,6 +6421,14 @@ static int hub_file_read_cb(uint8_t *buf, size_t cap, size_t *out_n, void *ctx) 
     }
 }
 
+static int hub_file_rewind_cb(void *ctx) {
+    HubFileReader *fr = (HubFileReader *)ctx;
+    if (!fr || fr->fd < 0) return -1;
+    if (lseek(fr->fd, 0, SEEK_SET) != (off_t)0) return -1;
+    fr->bytes_read = 0u;
+    return 0;
+}
+
 typedef struct {
     const uint8_t *data;
     size_t         len;
@@ -6426,6 +6444,13 @@ static int hub_buf_read_cb(uint8_t *buf, size_t cap, size_t *out_n, void *ctx) {
         br->off += take;
     }
     *out_n = take;
+    return 0;
+}
+
+static int hub_buf_rewind_cb(void *ctx) {
+    HubBufReader *br = (HubBufReader *)ctx;
+    if (!br) return -1;
+    br->off = 0u;
     return 0;
 }
 
@@ -6584,7 +6609,7 @@ TriPiHubError tripi_ollama_hub_push(TriPiOllamaHub *hub,
         TriPiHubTransportResp hresp;
         TriPiHubError herr = hub_execute_with_redirects(
             hub, TRIPI_HUB_HTTP_HEAD, burl, NULL, blob_infos[i].digest,
-            false, 0u, 0u, NULL, NULL, NULL, NULL, NULL, &hresp, &redirects, err_buf, err_cap);
+            false, 0u, 0u, NULL, NULL, NULL, NULL, NULL, NULL, &hresp, &redirects, err_buf, err_cap);
         if (herr != TRIPI_HUB_OK) {
             tripi_ollama_hub_manifest_free(&mf);
             return herr;
@@ -6611,7 +6636,7 @@ TriPiHubError tripi_ollama_hub_push(TriPiOllamaHub *hub,
         TriPiHubTransportResp presp;
         TriPiHubError perr = hub_execute_with_redirects(
             hub, TRIPI_HUB_HTTP_PUT, burl, "application/octet-stream", blob_infos[i].digest,
-            false, 0u, fsz, NULL, NULL, NULL, hub_file_read_cb, &fr,
+            false, 0u, fsz, NULL, NULL, NULL, hub_file_read_cb, &fr, hub_file_rewind_cb,
             &presp, &redirects, err_buf, err_cap);
         (void)close(bfd);
         if (perr != TRIPI_HUB_OK) {
@@ -6651,7 +6676,7 @@ TriPiHubError tripi_ollama_hub_push(TriPiOllamaHub *hub,
     TriPiHubTransportResp mresp;
     TriPiHubError merr = hub_execute_with_redirects(
         hub, TRIPI_HUB_HTTP_PUT, murl, "application/vnd.tripi.ollama.manifest.v1+json", mdig,
-        false, 0u, (uint64_t)mjb.len, NULL, NULL, NULL, hub_buf_read_cb, &br,
+        false, 0u, (uint64_t)mjb.len, NULL, NULL, NULL, hub_buf_read_cb, &br, hub_buf_rewind_cb,
         &mresp, &redirects, err_buf, err_cap);
     uint64_t mlen = (uint64_t)mjb.len;
     tripi_jb_free(&mjb);

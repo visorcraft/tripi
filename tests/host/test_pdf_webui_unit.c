@@ -1264,10 +1264,15 @@ static void test_webui_static_security_audit(void) {
           "authToken re-apply preserves token unless input touched/cleared");
 
     CHECK(strstr(js, "MAX_SSE_BUFFER_BYTES") != NULL &&
-          strstr(js, "sseBuffer.length > MAX_SSE_BUFFER_BYTES") != NULL &&
-          strstr(js, "decoder.decode()") != NULL &&
-          strstr(js, "sseBuffer = \"\"") != NULL,
-          "sseBuffer enforces cap and flushes decoder/tail cleanly on stream EOF");
+          strstr(js, "sseLineBytes") != NULL &&
+          strstr(js, "sseLineChunks") != NULL &&
+          strstr(js, "sseLineBytes + segLen > MAX_SSE_BUFFER_BYTES") != NULL &&
+          strstr(js, "bytes.indexOf(0x0a") != NULL &&
+          strstr(js, "decodeSseLine") != NULL &&
+          strstr(js, "sseLineChunks = []") != NULL &&
+          strstr(js, "sseLineBytes = 0") != NULL &&
+          strstr(js, "sseBuffer.length > MAX_SSE_BUFFER_BYTES") == NULL,
+          "SSE stream enforces raw UTF-8 wire-byte cap (not UTF-16 .length) and flushes/clears cleanly on EOF");
 
     free(html);
     free(js);

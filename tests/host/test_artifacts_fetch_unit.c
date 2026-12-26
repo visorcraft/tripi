@@ -1715,6 +1715,15 @@ static int test_d6_redirects_ssrf_and_credentials(void) {
         { "https://cdn.example.com/mid.png",   307, "https://img.cdn.example.com/final.png", NULL, false, 0, NULL, 0, 0, 0.0, false },
         { "https://img.cdn.example.com/final.png", 200, NULL, "image/png", true, png_len, png, png_len, 0, 0.0, false },
 
+        /* Query-only relative redirects (RFC 3986 §5.2.2) preserve full path_only (S3-F7) */
+        { "https://cdn.example.com/assets/img/photo.png", 302, "?v=2&sig=abc", NULL, false, 0, NULL, 0, 0, 0.0, false },
+        { "https://cdn.example.com/assets/img/photo.png?v=2&sig=abc", 307, "?v=3&ref=https://other.example/cb", NULL, false, 0, NULL, 0, 0, 0.0, false },
+        { "https://cdn.example.com/assets/img/photo.png?v=3&ref=https://other.example/cb", 200, NULL, "image/png", true, png_len, png, png_len, 0, 0.0, false },
+
+        /* Sibling relative-path redirect still resolves against parent directory */
+        { "https://cdn.example.com/assets/img/from.png?old=1", 302, "thumb.png", NULL, false, 0, NULL, 0, 0, 0.0, false },
+        { "https://cdn.example.com/assets/img/thumb.png", 200, NULL, "image/png", true, png_len, png, png_len, 0, 0.0, false },
+
         /* Redirect to private/metadata/IPv4-mapped IP */
         { "https://cdn.example.com/redir-meta",   302, "https://meta.cdn.example.com/latest", NULL, false, 0, NULL, 0, 0, 0.0, false },
         { "https://cdn.example.com/redir-lit",    301, "https://127.0.0.1/secret.png", NULL, false, 0, NULL, 0, 0, 0.0, false },
@@ -1780,6 +1789,22 @@ static int test_d6_redirects_ssrf_and_credentials(void) {
     CHECK(strcmp(res.meta.mime, "image/png") == 0);
     CHECK(strcmp(res.final_ip, "2606:2800:220:1:248:1893:25c8:1946") == 0);
     CHECK(!net.saw_forbidden_header && net.saw_accept_lang && net.hops_observed == 3);
+    tripi_media_fetch_result_free(&res);
+
+    /* 1b. Query-only relative redirects preserve full path_only (never stripped to parent dir) */
+    req.url = "https://cdn.example.com/assets/img/photo.png";
+    CHECK(tripi_media_fetch(f, &req, &res, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_OK);
+    CHECK(res.hops_followed == 2u);
+    CHECK(strcmp(res.final_url, "https://cdn.example.com/assets/img/photo.png?v=3&ref=https://other.example/cb") == 0);
+    CHECK(res.len == png_len && memcmp(res.bytes, png, png_len) == 0);
+    tripi_media_fetch_result_free(&res);
+
+    /* 1c. Normal relative-path redirect still resolves against parent directory */
+    req.url = "https://cdn.example.com/assets/img/from.png?old=1";
+    CHECK(tripi_media_fetch(f, &req, &res, ebuf, sizeof(ebuf)) == TRIPI_MFETCH_OK);
+    CHECK(res.hops_followed == 1u);
+    CHECK(strcmp(res.final_url, "https://cdn.example.com/assets/img/thumb.png") == 0);
+    CHECK(res.len == png_len && memcmp(res.bytes, png, png_len) == 0);
     tripi_media_fetch_result_free(&res);
 
     /* 2. Blocked schemes, ports, userinfo, origins, obfuscated IPv4, dual-A DNS */

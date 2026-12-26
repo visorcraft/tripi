@@ -37,9 +37,13 @@
 #include "tripi_embed_static.h"
 #include "tripi_hash.h"
 #include "tripi_json.h"
+#include "tripi_gguf.h"
 #include "tripi_model_manager.h"
 #include "tripi_recall_migrate.h"
 #include "tripi_rerank.h"
+
+#define TRIPI_SERVER_RERANK_HEAD_HELPERS_ONLY 1
+#include "tripi_server_routes_embed_rerank.c"
 
 #include <dirent.h>
 #include <errno.h>
@@ -1045,6 +1049,241 @@ static void test_v4_native_bert_cross_encoder_hook(void) {
     tripi_reranker_destroy(rr);
     tripi_bert_enc_destroy(enc);
     tripi_bert_vocab_destroy(voc);
+}
+
+typedef struct { uint8_t *buf; size_t len, cap; } RrGgufBuf;
+static void rrgb_add(RrGgufBuf *b, const void *p, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t nc = b->cap ? b->cap * 2u : 4096u;
+        while (nc < b->len + n) nc *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(b->buf, nc);
+        if (!nb) return;
+        b->buf = nb; b->cap = nc;
+    }
+    if (n > 0u) memcpy(b->buf + b->len, p, n);
+    b->len += n;
+}
+static void rrgb_u32(RrGgufBuf *b, uint32_t v) { rrgb_add(b, &v, 4u); }
+static void rrgb_u64(RrGgufBuf *b, uint64_t v) { rrgb_add(b, &v, 8u); }
+static void rrgb_pad32(RrGgufBuf *b) { uint8_t z = 0; while ((b->len % 32u) != 0u) rrgb_add(b, &z, 1u); }
+static void rrgb_str(RrGgufBuf *b, const char *s) { uint64_t l = strlen(s); rrgb_u64(b, l); rrgb_add(b, s, (size_t)l); }
+static void rrgb_kv_str(RrGgufBuf *b, const char *k, const char *v) { rrgb_str(b, k); rrgb_u32(b, TRIPI_GGUF_TYPE_STRING); rrgb_str(b, v); }
+static void rrgb_ten2d_f32(RrGgufBuf *ti, RrGgufBuf *td, uint64_t *nt, const char *nm, int32_t rows, int32_t cols, const float *data) {
+    rrgb_str(ti, nm); rrgb_u32(ti, 2u); rrgb_u64(ti, (uint64_t)cols); rrgb_u64(ti, (uint64_t)rows);
+    rrgb_u32(ti, 0u); rrgb_u64(ti, (uint64_t)td->len);
+    rrgb_add(td, data, (size_t)rows * (size_t)cols * sizeof(float)); rrgb_pad32(td); (*nt)++;
+}
+static void rrgb_ten1d_f32(RrGgufBuf *ti, RrGgufBuf *td, uint64_t *nt, const char *nm, int32_t n, const float *data) {
+    rrgb_str(ti, nm); rrgb_u32(ti, 1u); rrgb_u64(ti, (uint64_t)n);
+    rrgb_u32(ti, 0u); rrgb_u64(ti, (uint64_t)td->len);
+    rrgb_add(td, data, (size_t)n * sizeof(float)); rrgb_pad32(td); (*nt)++;
+}
+
+typedef struct {
+    const char  *name;
+    int32_t      rows; /* 0 -> 1D tensor of length cols */
+    int32_t      cols;
+    const float *data;
+} RrTensorSpec;
+
+static TriPiGguf *open_synth_head_gguf(const char *path, const char *arch,
+                                       const RrTensorSpec *specs, size_t n_specs) {
+    RrGgufBuf kv = {0}, ti = {0}, td = {0}, out = {0};
+    uint64_t nkv = 0, nt = 0;
+    rrgb_kv_str(&kv, "general.architecture", arch); nkv++;
+    for (size_t i = 0u; i < n_specs; i++) {
+        if (specs[i].rows > 0) {
+            rrgb_ten2d_f32(&ti, &td, &nt, specs[i].name, specs[i].rows, specs[i].cols, specs[i].data);
+        } else {
+            rrgb_ten1d_f32(&ti, &td, &nt, specs[i].name, specs[i].cols, specs[i].data);
+        }
+    }
+    rrgb_add(&out, "GGUF", 4u); rrgb_u32(&out, 3u); rrgb_u64(&out, nt); rrgb_u64(&out, nkv);
+    rrgb_add(&out, kv.buf, kv.len); rrgb_add(&out, ti.buf, ti.len); rrgb_pad32(&out); rrgb_add(&out, td.buf, td.len);
+    FILE *fp = fopen(path, "wb");
+    if (fp) {
+        size_t wn = fwrite(out.buf, 1u, out.len, fp);
+        (void)wn;
+        fclose(fp);
+    }
+    free(kv.buf); free(ti.buf); free(td.buf); free(out.buf);
+    return tripi_gguf_open(path);
+}
+
+static void test_v4_rerank_head_family_pooler_selection(void) {
+    printf("[V4] Testing head-family-matched rerank pooler selection (S3-F3)...\n");
+    const int32_t H = 8;
+    float backbone_pw[64], backbone_pb[8];
+    float cls_dense_pw[64], cls_dense_pb[8];
+    float head_w[8], head_b[1] = { -0.10f };
+    for (int i = 0; i < 64; i++) {
+        backbone_pw[i]  = -0.90f * cosf((float)(i + 1) * 0.27f);
+        cls_dense_pw[i] =  0.65f * sinf((float)(i + 3) * 0.39f);
+    }
+    for (int i = 0; i < 8; i++) {
+        backbone_pb[i]  = -0.75f;
+        cls_dense_pb[i] =  0.40f * cosf((float)(i + 1) * 0.31f);
+        head_w[i]       =  0.70f * sinf((float)(i + 2) * 0.51f);
+    }
+
+    char path[160];
+    snprintf(path, sizeof(path), "/tmp/tripi_s3f3_rerank_%ld.gguf", (long)getpid());
+
+    /* Case 1: RoBERTa/XLM-R with BOTH backbone pooler.dense.* AND classifier.dense.* + classifier.out_proj.*
+     *         MUST select classifier.dense.{weight,bias} (NOT pooler.dense.*)! */
+    {
+        const RrTensorSpec specs[] = {
+            { "pooler.dense.weight",        H, H, backbone_pw  },
+            { "pooler.dense.bias",          0, H, backbone_pb  },
+            { "classifier.dense.weight",    H, H, cls_dense_pw },
+            { "classifier.dense.bias",      0, H, cls_dense_pb },
+            { "classifier.out_proj.weight", 1, H, head_w       },
+            { "classifier.out_proj.bias",   0, 1, head_b       },
+        };
+        TriPiGguf *g = open_synth_head_gguf(path, "xlm-roberta", specs, sizeof(specs) / sizeof(specs[0]));
+        CHECK(g != NULL, "open S3-F3 case 1 GGUF");
+        if (g) {
+            float *hw = NULL, *hb = NULL, *pw = NULL, *pb = NULL;
+            size_t b_elems = 0u;
+            int32_t nc = 0;
+            const char *hname = NULL, *pname = NULL;
+            CHECK(p4_select_rerank_bert_head_and_pooler(
+                      g, H, &hw, &hb, &b_elems, &nc, &hname, &pw, &pb, &pname) == 0,
+                  "S3-F3 case 1 head/pooler select failed");
+            CHECK(nc == 1 && b_elems == 1u &&
+                  hname && strcmp(hname, "classifier.out_proj.weight") == 0,
+                  "S3-F3 case 1 expected classifier.out_proj.weight (got %s)", hname ? hname : "NULL");
+            CHECK(pname && strcmp(pname, "classifier.dense.weight") == 0 &&
+                  pw != NULL && pb != NULL &&
+                  fabsf(pw[0] - cls_dense_pw[0]) < 1e-6f &&
+                  fabsf(pb[0] - cls_dense_pb[0]) < 1e-6f,
+                  "S3-F3 case 1 must pair classifier.out_proj with classifier.dense (got %s)",
+                  pname ? pname : "NULL");
+            free(hw); free(hb); free(pw); free(pb);
+            tripi_gguf_close(g);
+        }
+        unlink(path);
+    }
+
+    /* Case 2: RoBERTa/XLM-R with backbone pooler.dense.* + classifier.out_proj.* (NO classifier.dense.*)
+     *         MUST NOT fall back to backbone pooler.dense.*! */
+    {
+        const RrTensorSpec specs[] = {
+            { "pooler.dense.weight",        H, H, backbone_pw },
+            { "pooler.dense.bias",          0, H, backbone_pb },
+            { "classifier.out_proj.weight", 1, H, head_w      },
+            { "classifier.out_proj.bias",   0, 1, head_b      },
+        };
+        TriPiGguf *g = open_synth_head_gguf(path, "xlm-roberta", specs, sizeof(specs) / sizeof(specs[0]));
+        CHECK(g != NULL, "open S3-F3 case 2 GGUF");
+        if (g) {
+            float *hw = NULL, *hb = NULL, *pw = NULL, *pb = NULL;
+            size_t b_elems = 0u;
+            int32_t nc = 0;
+            const char *hname = NULL, *pname = NULL;
+            CHECK(p4_select_rerank_bert_head_and_pooler(
+                      g, H, &hw, &hb, &b_elems, &nc, &hname, &pw, &pb, &pname) == 0,
+                  "S3-F3 case 2 head/pooler select failed");
+            CHECK(hname && strcmp(hname, "classifier.out_proj.weight") == 0 &&
+                  pw == NULL && pb == NULL && pname == NULL,
+                  "S3-F3 case 2 must NOT pair classifier.out_proj with backbone pooler.dense (got %s)",
+                  pname ? pname : "NULL");
+            free(hw); free(hb); free(pw); free(pb);
+            tripi_gguf_close(g);
+        }
+        unlink(path);
+    }
+
+    /* Case 3: BERT classifier.weight with pooler.dense.* (even if classifier.dense.* exists)
+     *         MUST pair with pooler.dense.* */
+    {
+        const RrTensorSpec specs[] = {
+            { "pooler.dense.weight",     H, H, backbone_pw  },
+            { "pooler.dense.bias",       0, H, backbone_pb  },
+            { "classifier.dense.weight", H, H, cls_dense_pw },
+            { "classifier.dense.bias",   0, H, cls_dense_pb },
+            { "classifier.weight",       1, H, head_w       },
+            { "classifier.bias",         0, 1, head_b       },
+        };
+        TriPiGguf *g = open_synth_head_gguf(path, "bert", specs, sizeof(specs) / sizeof(specs[0]));
+        CHECK(g != NULL, "open S3-F3 case 3 GGUF");
+        if (g) {
+            float *hw = NULL, *hb = NULL, *pw = NULL, *pb = NULL;
+            size_t b_elems = 0u;
+            int32_t nc = 0;
+            const char *hname = NULL, *pname = NULL;
+            CHECK(p4_select_rerank_bert_head_and_pooler(
+                      g, H, &hw, &hb, &b_elems, &nc, &hname, &pw, &pb, &pname) == 0,
+                  "S3-F3 case 3 head/pooler select failed");
+            CHECK(hname && strcmp(hname, "classifier.weight") == 0 &&
+                  pname && strcmp(pname, "pooler.dense.weight") == 0 &&
+                  pw != NULL && fabsf(pw[0] - backbone_pw[0]) < 1e-6f,
+                  "S3-F3 case 3 BERT classifier.weight must pair with pooler.dense (got %s)",
+                  pname ? pname : "NULL");
+            free(hw); free(hb); free(pw); free(pb);
+            tripi_gguf_close(g);
+        }
+        unlink(path);
+    }
+
+    /* Case 4: BERT cls.weight paired with bert.pooler.dense.* */
+    {
+        const RrTensorSpec specs[] = {
+            { "bert.pooler.dense.weight", H, H, backbone_pw },
+            { "bert.pooler.dense.bias",   0, H, backbone_pb },
+            { "cls.weight",               1, H, head_w      },
+            { "cls.bias",                 0, 1, head_b      },
+        };
+        TriPiGguf *g = open_synth_head_gguf(path, "bert", specs, sizeof(specs) / sizeof(specs[0]));
+        CHECK(g != NULL, "open S3-F3 case 4 GGUF");
+        if (g) {
+            float *hw = NULL, *hb = NULL, *pw = NULL, *pb = NULL;
+            size_t b_elems = 0u;
+            int32_t nc = 0;
+            const char *hname = NULL, *pname = NULL;
+            CHECK(p4_select_rerank_bert_head_and_pooler(
+                      g, H, &hw, &hb, &b_elems, &nc, &hname, &pw, &pb, &pname) == 0,
+                  "S3-F3 case 4 head/pooler select failed");
+            CHECK(hname && strcmp(hname, "cls.weight") == 0 &&
+                  pname && strcmp(pname, "bert.pooler.dense.weight") == 0,
+                  "S3-F3 case 4 BERT cls.weight must pair with bert.pooler.dense (got %s)",
+                  pname ? pname : "NULL");
+            free(hw); free(hb); free(pw); free(pb);
+            tripi_gguf_close(g);
+        }
+        unlink(path);
+    }
+
+    /* Case 5: llama.cpp cls.output.weight with cls.weight [H,H] + pooler.dense.* prefers cls.weight */
+    {
+        const RrTensorSpec specs[] = {
+            { "pooler.dense.weight", H, H, backbone_pw  },
+            { "pooler.dense.bias",   0, H, backbone_pb  },
+            { "cls.weight",          H, H, cls_dense_pw },
+            { "cls.bias",            0, H, cls_dense_pb },
+            { "cls.output.weight",   1, H, head_w       },
+            { "cls.output.bias",     0, 1, head_b       },
+        };
+        TriPiGguf *g = open_synth_head_gguf(path, "xlm-roberta", specs, sizeof(specs) / sizeof(specs[0]));
+        CHECK(g != NULL, "open S3-F3 case 5 GGUF");
+        if (g) {
+            float *hw = NULL, *hb = NULL, *pw = NULL, *pb = NULL;
+            size_t b_elems = 0u;
+            int32_t nc = 0;
+            const char *hname = NULL, *pname = NULL;
+            CHECK(p4_select_rerank_bert_head_and_pooler(
+                      g, H, &hw, &hb, &b_elems, &nc, &hname, &pw, &pb, &pname) == 0,
+                  "S3-F3 case 5 head/pooler select failed");
+            CHECK(hname && strcmp(hname, "cls.output.weight") == 0 &&
+                  pname && strcmp(pname, "cls.weight") == 0 &&
+                  pw != NULL && fabsf(pw[0] - cls_dense_pw[0]) < 1e-6f,
+                  "S3-F3 case 5 cls.output.weight must prefer cls.weight [H,H] (got %s)",
+                  pname ? pname : "NULL");
+            free(hw); free(hb); free(pw); free(pb);
+            tripi_gguf_close(g);
+        }
+        unlink(path);
+    }
 }
 
 static void test_v4_bert_cross_encoder_pooler_dense_tanh(void) {
@@ -2090,6 +2329,7 @@ int main(void) {
     test_v4_pair_formatting_and_reference_math();
     test_v4_native_bert_cross_encoder_hook();
     test_v4_bert_cross_encoder_pooler_dense_tanh();
+    test_v4_rerank_head_family_pooler_selection();
     test_v4_native_causal_label_logit_hook();
     test_v4_ties_topn_json_bounds_cancel_and_embed_rejection();
 

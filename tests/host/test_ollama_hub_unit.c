@@ -900,6 +900,7 @@ typedef enum {
     MOCK_MODE_CORRUPT_MANIFEST,
     MOCK_MODE_CORRUPT_BLOB,
     MOCK_MODE_INTERRUPT_THEN_RESUME,
+    MOCK_MODE_PUSH_REDIRECT_307_308,
 } MockRemoteMode;
 
 typedef struct {
@@ -917,6 +918,11 @@ typedef struct {
     int            put_blob_calls;
     int            put_manifest_calls;
     uint64_t       put_bytes_total;
+    uint64_t       put_blob_final_bytes;
+    uint64_t       put_manifest_final_bytes;
+    char           put_blob_final_sha256[TRIPI_SHA256_HEX];
+    char           put_manifest_final_sha256[TRIPI_SHA256_HEX];
+    bool           saw_push_cross_origin_auth_stripped;
     int            redirect_counter;
 } MockHubRemote;
 
@@ -941,14 +947,52 @@ static int mock_remote_execute(const TriPiHubTransportReq *req,
         return 0;
     }
     if (req->method == TRIPI_HUB_HTTP_PUT) {
+        TriPiSha256 sha;
+        tripi_sha256_init(&sha);
         uint8_t buf[8192];
         size_t got = 0u;
+        uint64_t this_hop_bytes = 0u;
         while (req->on_upload_chunk && req->on_upload_chunk(buf, sizeof(buf), &got, req->on_upload_ctx) == 0) {
             if (got == 0u) break;
+            tripi_sha256_update(&sha, buf, got);
+            this_hop_bytes += (uint64_t)got;
             mr->put_bytes_total += (uint64_t)got;
         }
-        if (strstr(req->url, "/blobs/") != NULL) mr->put_blob_calls++;
-        else if (strstr(req->url, "/manifests/") != NULL) mr->put_manifest_calls++;
+        if (req->content_length > 0u && this_hop_bytes != req->content_length) {
+            snprintf(resp->error_msg, sizeof(resp->error_msg),
+                     "upload stream byte count mismatch (sent %" PRIu64 ", expected %" PRIu64 ")",
+                     this_hop_bytes, req->content_length);
+            return -1;
+        }
+        if (mr->mode == MOCK_MODE_PUSH_REDIRECT_307_308 &&
+            strcmp(req->host, "registry.trusted.example") == 0) {
+            if (strstr(req->url, "/blobs/") != NULL) {
+                resp->http_status = 307;
+                snprintf(resp->location, sizeof(resp->location),
+                         "https://cdn.trusted.example/upload/blobs/target");
+            } else {
+                resp->http_status = 308;
+                snprintf(resp->location, sizeof(resp->location),
+                         "https://cdn.trusted.example/upload/manifests/target");
+            }
+            return 0;
+        }
+        if (strcmp(req->host, "cdn.trusted.example") == 0 && req->auth_bearer_opt == NULL) {
+            mr->saw_push_cross_origin_auth_stripped = true;
+        }
+        uint8_t dig[32];
+        char hex[TRIPI_SHA256_HEX];
+        tripi_sha256_final(&sha, dig);
+        tripi_sha256_hex(dig, hex);
+        if (strstr(req->url, "/blobs/") != NULL) {
+            mr->put_blob_calls++;
+            mr->put_blob_final_bytes = this_hop_bytes;
+            snprintf(mr->put_blob_final_sha256, sizeof(mr->put_blob_final_sha256), "%s", hex);
+        } else if (strstr(req->url, "/manifests/") != NULL) {
+            mr->put_manifest_calls++;
+            mr->put_manifest_final_bytes = this_hop_bytes;
+            snprintf(mr->put_manifest_final_sha256, sizeof(mr->put_manifest_final_sha256), "%s", hex);
+        }
         resp->http_status = 201;
         return 0;
     }
@@ -1245,6 +1289,28 @@ static int test_remote_hub_pull_and_push(void) {
     mr.remote_blob_present = 1;
     CHECK(tripi_ollama_hub_push(hub, &admin, &preq_push, &push_res, err, sizeof(err)) == TRIPI_HUB_OK);
     CHECK(push_res.blobs_pushed == 0u && push_res.blobs_skipped == 1u);
+
+    /* Redirected push (307 on blob PUT + 308 on manifest PUT): readers MUST rewind cleanly! */
+    mr.mode = MOCK_MODE_PUSH_REDIRECT_307_308;
+    mr.remote_blob_present = 0;
+    mr.put_blob_calls = 0;
+    mr.put_manifest_calls = 0;
+    mr.put_blob_final_bytes = 0u;
+    mr.put_manifest_final_bytes = 0u;
+    mr.put_blob_final_sha256[0] = '\0';
+    mr.put_manifest_final_sha256[0] = '\0';
+    mr.saw_push_cross_origin_auth_stripped = false;
+    CHECK_MSG(tripi_ollama_hub_push(hub, &admin, &preq_push, &push_res, err, sizeof(err)) == TRIPI_HUB_OK,
+              "redirected 307/308 push failed: %s", err);
+    CHECK(push_res.blobs_pushed == 1u && push_res.blobs_skipped == 0u);
+    CHECK(push_res.redirects_followed == 2u);
+    CHECK(mr.put_blob_calls == 1 && mr.put_manifest_calls == 1);
+    CHECK(mr.put_blob_final_bytes == blob_sz);
+    CHECK(strcmp(mr.put_blob_final_sha256, blob_dig + 7) == 0);
+    CHECK(mr.put_manifest_final_bytes > 0u);
+    CHECK(strcmp(mr.put_manifest_final_sha256, push_res.manifest_digest + 7) == 0);
+    CHECK(push_res.bytes_pushed == blob_sz + mr.put_manifest_final_bytes);
+    CHECK(mr.saw_push_cross_origin_auth_stripped);
 
     free(blob_buf);
     tripi_ollama_hub_destroy(hub);
@@ -1792,8 +1858,13 @@ typedef struct {
     bool             saw_range_header;
     uint64_t         put_blob_bytes;
     char             put_blob_sha256[TRIPI_SHA256_HEX];
+    uint64_t         put_manifest_bytes;
+    char             put_manifest_sha256[TRIPI_SHA256_HEX];
     int              put_blob_calls;
     int              put_manifest_calls;
+    bool             redirect_puts;
+    int              put_blob_redirects;
+    int              put_manifest_redirects;
 } HubLoopbackServer;
 
 static int send_all_blocking(int fd, const void *buf, size_t len) {
@@ -1914,15 +1985,40 @@ static void handle_loopback_client(HubLoopbackServer *srv, int cfd) {
         char hex[TRIPI_SHA256_HEX];
         tripi_sha256_final(&sha, dig);
         tripi_sha256_hex(dig, hex);
+
+        bool do_redir_put = false;
         pthread_mutex_lock(&srv->mu);
-        if (strstr(target, "/blobs/") != NULL) {
+        do_redir_put = srv->redirect_puts && is_origin;
+        if (do_redir_put) {
+            if (strstr(target, "/blobs/") != NULL) srv->put_blob_redirects++;
+            else if (strstr(target, "/manifests/") != NULL) srv->put_manifest_redirects++;
+        } else if (strstr(target, "/blobs/") != NULL) {
             srv->put_blob_calls++;
             srv->put_blob_bytes = got;
             snprintf(srv->put_blob_sha256, sizeof(srv->put_blob_sha256), "%s", hex);
         } else if (strstr(target, "/manifests/") != NULL) {
             srv->put_manifest_calls++;
+            srv->put_manifest_bytes = got;
+            snprintf(srv->put_manifest_sha256, sizeof(srv->put_manifest_sha256), "%s", hex);
         }
         pthread_mutex_unlock(&srv->mu);
+
+        if (do_redir_put) {
+            if (strstr(target, "/blobs/") != NULL) {
+                int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                                 "HTTP/1.1 307 Temporary Redirect\r\n"
+                                 "Location: https://cdn.trusted.example/cdn-put/blobs/data\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+            } else {
+                int n = snprintf(resp_hdr, sizeof(resp_hdr),
+                                 "HTTP/1.1 308 Permanent Redirect\r\n"
+                                 "Location: https://cdn.trusted.example/cdn-put/manifests/data\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n");
+                (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
+            }
+            return;
+        }
         int n = snprintf(resp_hdr, sizeof(resp_hdr),
                          "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         (void)send_all_blocking(cfd, resp_hdr, (size_t)n);
@@ -2292,6 +2388,35 @@ static int test_builtin_http_tls_sni_streaming_and_quota(void) {
     CHECK(srv.put_blob_calls == 1 && srv.put_manifest_calls == 1);
     CHECK(srv.put_blob_bytes == blob_sz);
     CHECK(strcmp(srv.put_blob_sha256, blob_dig + 7) == 0);
+    /* 3b. Built-in HTTP/1.1 streaming push with 307 (blob) + 308 (manifest) redirects:
+     *     readers MUST rewind cleanly and deliver full Content-Length + exact SHA-256! */
+    srv.redirect_puts = true;
+    srv.put_blob_calls = 0;
+    srv.put_manifest_calls = 0;
+    srv.put_blob_bytes = 0u;
+    srv.put_manifest_bytes = 0u;
+    srv.put_blob_sha256[0] = '\0';
+    srv.put_manifest_sha256[0] = '\0';
+    srv.put_blob_redirects = 0;
+    srv.put_manifest_redirects = 0;
+    srv.saw_cdn_bearer_leaked = false;
+    pthread_mutex_unlock(&srv.mu);
+
+    TriPiHubPushResult redir_push_res;
+    CHECK_MSG(tripi_ollama_hub_push(hub, &admin, &push_req, &redir_push_res, err, sizeof(err)) == TRIPI_HUB_OK,
+              "builtin 307/308 redirected push failed: %s", err);
+    CHECK(redir_push_res.blobs_pushed == 1u && redir_push_res.blobs_skipped == 0u);
+    CHECK(redir_push_res.redirects_followed == 2u);
+    pthread_mutex_lock(&srv.mu);
+    CHECK(srv.put_blob_redirects == 1 && srv.put_manifest_redirects == 1);
+    CHECK(srv.put_blob_calls == 1 && srv.put_manifest_calls == 1);
+    CHECK(srv.put_blob_bytes == blob_sz);
+    CHECK(strcmp(srv.put_blob_sha256, blob_dig + 7) == 0);
+    CHECK(srv.put_manifest_bytes > 0u);
+    CHECK(strcmp(srv.put_manifest_sha256, redir_push_res.manifest_digest + 7) == 0);
+    CHECK(redir_push_res.bytes_pushed == blob_sz + srv.put_manifest_bytes);
+    CHECK(!srv.saw_cdn_bearer_leaked);
+    srv.redirect_puts = false;
     pthread_mutex_unlock(&srv.mu);
 
     /* 4. Built-in HTTP/1.1 interrupted transfer -> atomic rename to resume part -> 206 Range resume! */

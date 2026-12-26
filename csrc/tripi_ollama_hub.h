@@ -235,6 +235,10 @@ typedef int (*TriPiHubWriteCb)(const uint8_t *data, size_t len, void *cb_ctx);
  * Writes up to `cap` bytes into `buf` and sets `*out_n` (0 == EOF). Return 0 on OK. */
 typedef int (*TriPiHubReadCb)(uint8_t *buf, size_t cap, size_t *out_n, void *cb_ctx);
 
+/* Upload-body rewind callback invoked before replaying a PUT/POST body across HTTP
+ * 307/308 redirects. Returns 0 on success, non-zero on failure. */
+typedef int (*TriPiHubRewindCb)(void *cb_ctx);
+
 typedef struct TriPiHubTransportReq {
     TriPiHubHttpMethod method;
     const char        *url;               /* Validated https://... URL */

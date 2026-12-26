@@ -682,8 +682,28 @@
       } else {
         const reader = resp.body.getReader();
         const decoder = new TextDecoder("utf-8");
-        let sseBuffer = "";
+        let sseLineChunks = [];
+        let sseLineBytes = 0;
         let doneFlag = false;
+
+        const decodeSseLine = function (chunks, totalBytes) {
+          if (totalBytes === 0) return "";
+          let buf;
+          if (chunks.length === 1) {
+            buf = chunks[0];
+          } else {
+            buf = new Uint8Array(totalBytes);
+            let offset = 0;
+            for (let ci = 0; ci < chunks.length; ci += 1) {
+              buf.set(chunks[ci], offset);
+              offset += chunks[ci].byteLength;
+            }
+          }
+          const lineEnd = (buf.byteLength > 0 && buf[buf.byteLength - 1] === 0x0d)
+            ? buf.byteLength - 1
+            : buf.byteLength;
+          return lineEnd > 0 ? decoder.decode(buf.subarray(0, lineEnd)) : "";
+        };
 
         const processSseLine = function (rawLine) {
           if (!rawLine || rawLine.startsWith(":")) return false;
@@ -735,7 +755,8 @@
         };
 
         const abortSseOverflow = async function () {
-          sseBuffer = "";
+          sseLineChunks = [];
+          sseLineBytes = 0;
           try {
             await reader.cancel();
           } catch (_cancelErr) {
@@ -754,54 +775,79 @@
           while (!doneFlag) {
             const chunk = await reader.read();
             if (chunk.done) {
-              /* Flush trailing UTF-8 decoder state and any final buffered SSE line on EOF */
-              sseBuffer += decoder.decode();
-              if (sseBuffer.length > MAX_SSE_BUFFER_BYTES) {
+              /* Flush any final buffered raw UTF-8 SSE line on EOF against wire-byte cap */
+              if (sseLineBytes > MAX_SSE_BUFFER_BYTES) {
                 await abortSseOverflow();
                 break;
               }
-              if (sseBuffer.length > 0) {
-                const tailLines = sseBuffer.split("\n");
-                sseBuffer = "";
-                for (let li = 0; li < tailLines.length && !doneFlag; li += 1) {
-                  const rawTail = tailLines[li].replace(/\r$/, "");
-                  if (processSseLine(rawTail)) {
-                    doneFlag = true;
-                    break;
-                  }
+              if (sseLineBytes > 0) {
+                const rawTail = decodeSseLine(sseLineChunks, sseLineBytes);
+                sseLineChunks = [];
+                sseLineBytes = 0;
+                if (processSseLine(rawTail)) {
+                  doneFlag = true;
                 }
               }
               break;
             }
 
-            sseBuffer += decoder.decode(chunk.value, { stream: true });
-            const firstNl = sseBuffer.indexOf("\n");
-            if (sseBuffer.length > MAX_SSE_BUFFER_BYTES &&
-                (firstNl === -1 || firstNl > MAX_SSE_BUFFER_BYTES)) {
-              await abortSseOverflow();
-              break;
+            const bytes = chunk.value instanceof Uint8Array
+              ? chunk.value
+              : (chunk.value ? new Uint8Array(chunk.value) : null);
+            if (!bytes || bytes.byteLength === 0) {
+              continue;
             }
 
-            let nlIdx;
-            while ((nlIdx = sseBuffer.indexOf("\n")) !== -1) {
-              if (nlIdx > MAX_SSE_BUFFER_BYTES) {
-                await abortSseOverflow();
-                break;
+            let start = 0;
+            while (start < bytes.byteLength && !doneFlag) {
+              const nlIdx = bytes.indexOf(0x0a, start);
+              if (nlIdx === -1) {
+                const segLen = bytes.byteLength - start;
+                if (sseLineBytes + segLen > MAX_SSE_BUFFER_BYTES) {
+                  await abortSseOverflow();
+                  break;
+                }
+                if (segLen > 0) {
+                  const seg = (start > 0 || bytes.buffer.byteLength > bytes.byteLength)
+                    ? bytes.slice(start)
+                    : bytes;
+                  sseLineChunks.push(seg);
+                  sseLineBytes += segLen;
+                }
+                start = bytes.byteLength;
+              } else {
+                const segLen = nlIdx - start;
+                if (sseLineBytes + segLen > MAX_SSE_BUFFER_BYTES) {
+                  await abortSseOverflow();
+                  break;
+                }
+                let rawLine;
+                if (sseLineChunks.length === 0) {
+                  let lineEnd = nlIdx;
+                  if (lineEnd > start && bytes[lineEnd - 1] === 0x0d) {
+                    lineEnd -= 1;
+                  }
+                  rawLine = lineEnd > start ? decoder.decode(bytes.subarray(start, lineEnd)) : "";
+                } else {
+                  if (segLen > 0) {
+                    sseLineChunks.push(bytes.subarray(start, nlIdx));
+                    sseLineBytes += segLen;
+                  }
+                  rawLine = decodeSseLine(sseLineChunks, sseLineBytes);
+                  sseLineChunks = [];
+                  sseLineBytes = 0;
+                }
+                start = nlIdx + 1;
+                if (processSseLine(rawLine)) {
+                  doneFlag = true;
+                  break;
+                }
               }
-              const rawLine = sseBuffer.slice(0, nlIdx).replace(/\r$/, "");
-              sseBuffer = sseBuffer.slice(nlIdx + 1);
-              if (processSseLine(rawLine)) {
-                doneFlag = true;
-                break;
-              }
-            }
-            if (!doneFlag && sseBuffer.length > MAX_SSE_BUFFER_BYTES) {
-              await abortSseOverflow();
-              break;
             }
           }
         } finally {
-          sseBuffer = "";
+          sseLineChunks = [];
+          sseLineBytes = 0;
         }
       }
 

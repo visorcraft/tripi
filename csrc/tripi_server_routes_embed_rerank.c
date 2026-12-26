@@ -10,24 +10,206 @@
  */
 #define _GNU_SOURCE
 
+#ifndef TRIPI_SERVER_RERANK_HEAD_HELPERS_ONLY
 #define TRIPI_SERVER_ROUTES_NO_ARTIFACTS_H 1
 #include "tripi_engine_c.h"
 #include "tripi_server_routes_int.h"
+#endif
 
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "tripi_batch_backends.h"
 #include "tripi_gguf.h"
+
+#ifndef TRIPI_SERVER_RERANK_HEAD_HELPERS_ONLY
+#include "tripi_batch_backends.h"
 #include "tripi_ollama.h"
 #include "tripi_rerank.h"
 #include "tripi_strict_cfg.h"
 #include "tripi_time.h"
+#endif
+
+/* ============================================================================
+ * Bidirectional Cross-Encoder Head & Family-Matched Pooler Selection Helpers
+ * ============================================================================ */
+
+static int p4_load_gguf_f32_tensor(const TriPiGguf *g, const char *name,
+                                   float **out_buf, size_t *out_elems) {
+    if (out_buf) *out_buf = NULL;
+    if (out_elems) *out_elems = 0u;
+    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
+    if (!t || !t->ptr) return -1;
+    size_t n = 1u;
+    for (uint32_t d = 0u; d < t->ndims && d < 4u; d++) {
+        if (t->dims[d] == 0u || n > SIZE_MAX / (size_t)t->dims[d]) return -1;
+        n *= (size_t)t->dims[d];
+    }
+    if (n == 0u || n > (64u * 1024u * 1024u)) return -1;
+    float *buf = (float *)malloc(n * sizeof(float));
+    if (!buf) return -1;
+    if (tripi_gguf_dequant_f32(t, buf) != 0) {
+        free(buf);
+        return -1;
+    }
+    if (out_buf) *out_buf = buf;
+    if (out_elems) *out_elems = n;
+    return 0;
+}
+
+typedef struct {
+    const char *weight_name;
+    const char *bias_name;
+} P4TensorPairName;
+
+/* Load classification head (1-class or 2-class) and its family-matched optional
+ * dense pooler projection (tanh(W * h_cls + b)):
+ *   - RoBERTa / XLM-R (`classifier.out_proj.weight`) pairs strictly with
+ *     `classifier.dense.{weight,bias}` (never backbone `pooler.dense.*`).
+ *   - llama.cpp `cls.output.weight` prefers `cls.dense.*` / `cls.weight` [H,H] /
+ *     `cls_pooler.*` before BERT/RoBERTa `pooler.dense.*`.
+ *   - BERT `classifier.weight`, `cls.weight`, `score.weight`, `output.weight`
+ *     pair with `pooler.dense.*` / `bert.pooler.dense.*` (never `classifier.dense.*`). */
+static int p4_select_rerank_bert_head_and_pooler(
+    const TriPiGguf *g,
+    int32_t H,
+    float **out_head_w,
+    float **out_head_b,
+    size_t *out_head_b_elems,
+    int32_t *out_n_classes,
+    const char **out_head_name_opt,
+    float **out_pooler_w,
+    float **out_pooler_b,
+    const char **out_pooler_name_opt
+) {
+    if (out_head_w) *out_head_w = NULL;
+    if (out_head_b) *out_head_b = NULL;
+    if (out_head_b_elems) *out_head_b_elems = 0u;
+    if (out_n_classes) *out_n_classes = 0;
+    if (out_head_name_opt) *out_head_name_opt = NULL;
+    if (out_pooler_w) *out_pooler_w = NULL;
+    if (out_pooler_b) *out_pooler_b = NULL;
+    if (out_pooler_name_opt) *out_pooler_name_opt = NULL;
+    if (!g || H <= 0 || !out_head_w || !out_head_b || !out_n_classes ||
+        !out_pooler_w || !out_pooler_b) {
+        return -1;
+    }
+
+    static const P4TensorPairName kHeads[] = {
+        { "cls.output.weight",          "cls.output.bias"          },
+        { "cls.weight",                 "cls.bias"                 },
+        { "classifier.out_proj.weight", "classifier.out_proj.bias" },
+        { "classifier.weight",          "classifier.bias"          },
+        { "score.weight",               "score.bias"               },
+        { "output.weight",              "output.bias"              },
+    };
+
+    float *head_w = NULL;
+    float *head_b = NULL;
+    size_t b_elems = 0u;
+    const char *matched_head_w = NULL;
+    int32_t n_classes = 0;
+    for (size_t i = 0u; i < sizeof(kHeads) / sizeof(kHeads[0]); i++) {
+        float *cand_w = NULL;
+        size_t cand_elems = 0u;
+        if (p4_load_gguf_f32_tensor(g, kHeads[i].weight_name, &cand_w, &cand_elems) == 0) {
+            int32_t nc = (cand_elems > 0u && (cand_elems % (size_t)H) == 0u)
+                       ? (int32_t)(cand_elems / (size_t)H) : 0;
+            if (nc == 1 || nc == 2) {
+                head_w         = cand_w;
+                n_classes      = nc;
+                matched_head_w = kHeads[i].weight_name;
+                (void)p4_load_gguf_f32_tensor(g, kHeads[i].bias_name, &head_b, &b_elems);
+                break;
+            }
+            free(cand_w);
+        }
+    }
+    if (!head_w || (n_classes != 1 && n_classes != 2)) {
+        free(head_w);
+        free(head_b);
+        return -1;
+    }
+
+    static const P4TensorPairName kRobertaHeadPoolers[] = {
+        { "classifier.dense.weight", "classifier.dense.bias" },
+    };
+    static const P4TensorPairName kClsOutputPoolers[] = {
+        { "cls.dense.weight",           "cls.dense.bias"           },
+        { "cls.weight",                 "cls.bias"                 },
+        { "cls_pooler.weight",          "cls_pooler.bias"          },
+        { "pooler.dense.weight",        "pooler.dense.bias"        },
+        { "bert.pooler.dense.weight",   "bert.pooler.dense.bias"   },
+        { "roberta.pooler.dense.weight","roberta.pooler.dense.bias"},
+    };
+    static const P4TensorPairName kBertPoolers[] = {
+        { "pooler.dense.weight",        "pooler.dense.bias"        },
+        { "bert.pooler.dense.weight",   "bert.pooler.dense.bias"   },
+        { "cls_pooler.weight",          "cls_pooler.bias"          },
+        { "cls.dense.weight",           "cls.dense.bias"           },
+        { "roberta.pooler.dense.weight","roberta.pooler.dense.bias"},
+    };
+
+    const P4TensorPairName *poolers = kBertPoolers;
+    size_t n_poolers = sizeof(kBertPoolers) / sizeof(kBertPoolers[0]);
+    if (strcmp(matched_head_w, "classifier.out_proj.weight") == 0) {
+        poolers   = kRobertaHeadPoolers;
+        n_poolers = sizeof(kRobertaHeadPoolers) / sizeof(kRobertaHeadPoolers[0]);
+    } else if (strcmp(matched_head_w, "cls.output.weight") == 0) {
+        poolers   = kClsOutputPoolers;
+        n_poolers = sizeof(kClsOutputPoolers) / sizeof(kClsOutputPoolers[0]);
+    }
+
+    float *pooler_w = NULL;
+    float *pooler_b = NULL;
+    const char *matched_pooler_w = NULL;
+    size_t pw_elems = 0u, pb_elems = 0u;
+    size_t expected_pw = (size_t)H * (size_t)H;
+    for (size_t i = 0u; i < n_poolers; i++) {
+        if (strcmp(poolers[i].weight_name, matched_head_w) == 0) {
+            continue;
+        }
+        const TriPiGgufTensor *pt = tripi_gguf_find_tensor(g, poolers[i].weight_name);
+        if (!pt || !pt->ptr || pt->ndims != 2u ||
+            (int32_t)pt->dims[0] != H || (int32_t)pt->dims[1] != H) {
+            continue;
+        }
+        if (p4_load_gguf_f32_tensor(g, poolers[i].weight_name, &pooler_w, &pw_elems) == 0) {
+            if (pw_elems == expected_pw) {
+                matched_pooler_w = poolers[i].weight_name;
+                if (p4_load_gguf_f32_tensor(g, poolers[i].bias_name, &pooler_b, &pb_elems) == 0 &&
+                    pb_elems != (size_t)H) {
+                    free(pooler_b);
+                    pooler_b = NULL;
+                    pb_elems = 0u;
+                }
+                break;
+            }
+            free(pooler_w);
+            pooler_w = NULL;
+            pw_elems = 0u;
+        }
+    }
+
+    *out_head_w = head_w;
+    *out_head_b = head_b;
+    if (out_head_b_elems) *out_head_b_elems = b_elems;
+    *out_n_classes = n_classes;
+    if (out_head_name_opt) *out_head_name_opt = matched_head_w;
+    *out_pooler_w = pooler_w;
+    *out_pooler_b = pooler_b;
+    if (out_pooler_name_opt) *out_pooler_name_opt = matched_pooler_w;
+    return 0;
+}
+
+#ifndef TRIPI_SERVER_RERANK_HEAD_HELPERS_ONLY
 
 /* ============================================================================
  * Small Shared Helpers
@@ -263,29 +445,6 @@ int tripi_server_p4_factory_load_embed(const TriPiCatalogModelSpec *spec,
  * 4.2 Production Factory: TRIPI_MODEL_ROLE_RERANK (Cross-Encoder BERT / Causal)
  * ============================================================================ */
 
-static int p4_load_gguf_f32_tensor(const TriPiGguf *g, const char *name,
-                                   float **out_buf, size_t *out_elems) {
-    if (out_buf) *out_buf = NULL;
-    if (out_elems) *out_elems = 0u;
-    const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
-    if (!t || !t->ptr) return -1;
-    size_t n = 1u;
-    for (uint32_t d = 0u; d < t->ndims && d < 4u; d++) {
-        if (t->dims[d] == 0u || n > SIZE_MAX / (size_t)t->dims[d]) return -1;
-        n *= (size_t)t->dims[d];
-    }
-    if (n == 0u || n > (64u * 1024u * 1024u)) return -1;
-    float *buf = (float *)malloc(n * sizeof(float));
-    if (!buf) return -1;
-    if (tripi_gguf_dequant_f32(t, buf) != 0) {
-        free(buf);
-        return -1;
-    }
-    if (out_buf) *out_buf = buf;
-    if (out_elems) *out_elems = n;
-    return 0;
-}
-
 typedef struct {
     TriPiRerankBertCtx ctx; /* MUST remain first member for TriPiRerankScorerFn callback */
     float             *owned_pooler_weight;
@@ -341,46 +500,19 @@ int tripi_server_p4_factory_load_rerank(const TriPiCatalogModelSpec *spec,
             return -1;
         }
 
-        static const char *const kHeadWNames[] = {
-            "cls.output.weight",
-            "cls.weight",
-            "classifier.out_proj.weight",
-            "classifier.weight",
-            "score.weight",
-            "output.weight"
-        };
-        static const char *const kHeadBNames[] = {
-            "cls.output.bias",
-            "cls.bias",
-            "classifier.out_proj.bias",
-            "classifier.bias",
-            "score.bias",
-            "output.bias"
-        };
-        size_t w_elems = 0u, b_elems = 0u;
-        const char *matched_head_w = NULL;
+        size_t b_elems = 0u;
         int32_t n_classes = 0;
-        for (size_t i = 0u; i < sizeof(kHeadWNames) / sizeof(kHeadWNames[0]); i++) {
-            float *cand_w = NULL;
-            size_t cand_elems = 0u;
-            if (p4_load_gguf_f32_tensor(ext->owned_gguf, kHeadWNames[i],
-                                        &cand_w, &cand_elems) == 0) {
-                int32_t nc = (H > 0 && cand_elems > 0u && (cand_elems % (size_t)H) == 0u)
-                           ? (int32_t)(cand_elems / (size_t)H) : 0;
-                if (nc == 1 || nc == 2) {
-                    ext->owned_head_weight = cand_w;
-                    w_elems                = cand_elems;
-                    n_classes              = nc;
-                    matched_head_w         = kHeadWNames[i];
-                    (void)p4_load_gguf_f32_tensor(ext->owned_gguf, kHeadBNames[i],
-                                                  &ext->owned_head_bias, &b_elems);
-                    break;
-                }
-                free(cand_w);
-            }
-        }
-        (void)w_elems;
-        if (!ext->owned_head_weight || (n_classes != 1 && n_classes != 2)) {
+        float *pooler_w = NULL;
+        float *pooler_b = NULL;
+        if (p4_select_rerank_bert_head_and_pooler(ext->owned_gguf, H,
+                                                  &ext->owned_head_weight,
+                                                  &ext->owned_head_bias,
+                                                  &b_elems,
+                                                  &n_classes,
+                                                  NULL,
+                                                  &pooler_w,
+                                                  &pooler_b,
+                                                  NULL) != 0) {
             tripi_bert_enc_destroy(benc);
             tripi_gguf_close(ext->owned_gguf);
             free(ext->owned_head_weight);
@@ -392,58 +524,6 @@ int tripi_server_p4_factory_load_rerank(const TriPiCatalogModelSpec *spec,
                          spec->id);
             }
             return -1;
-        }
-
-        /* Load optional BERT/RoBERTa cross-encoder pooler dense projection (tanh(W*h_cls + b)) */
-        static const char *const kPoolerWNames[] = {
-            "pooler.dense.weight",
-            "bert.pooler.dense.weight",
-            "classifier.dense.weight",
-            "cls_pooler.weight",
-            "cls.dense.weight",
-            "cls.weight",
-            "roberta.pooler.dense.weight"
-        };
-        static const char *const kPoolerBNames[] = {
-            "pooler.dense.bias",
-            "bert.pooler.dense.bias",
-            "classifier.dense.bias",
-            "cls_pooler.bias",
-            "cls.dense.bias",
-            "cls.bias",
-            "roberta.pooler.dense.bias"
-        };
-        float *pooler_w = NULL;
-        float *pooler_b = NULL;
-        size_t pw_elems = 0u, pb_elems = 0u;
-        size_t expected_pw = (H > 0) ? ((size_t)H * (size_t)H) : 0u;
-        if (expected_pw > 0u) {
-            for (size_t i = 0u; i < sizeof(kPoolerWNames) / sizeof(kPoolerWNames[0]); i++) {
-                if (matched_head_w && strcmp(kPoolerWNames[i], matched_head_w) == 0) {
-                    continue;
-                }
-                const TriPiGgufTensor *pt = tripi_gguf_find_tensor(ext->owned_gguf, kPoolerWNames[i]);
-                if (!pt || !pt->ptr || pt->ndims != 2u ||
-                    (int32_t)pt->dims[0] != H || (int32_t)pt->dims[1] != H) {
-                    continue;
-                }
-                if (p4_load_gguf_f32_tensor(ext->owned_gguf, kPoolerWNames[i],
-                                            &pooler_w, &pw_elems) == 0) {
-                    if (pw_elems == expected_pw) {
-                        if (p4_load_gguf_f32_tensor(ext->owned_gguf, kPoolerBNames[i],
-                                                    &pooler_b, &pb_elems) == 0 &&
-                            pb_elems != (size_t)H) {
-                            free(pooler_b);
-                            pooler_b = NULL;
-                            pb_elems = 0u;
-                        }
-                        break;
-                    }
-                    free(pooler_w);
-                    pooler_w = NULL;
-                    pw_elems = 0u;
-                }
-            }
         }
 
         P4OwnedRerankBertCtx *ow = (P4OwnedRerankBertCtx *)calloc(1u, sizeof(P4OwnedRerankBertCtx));
@@ -2509,3 +2589,5 @@ int tripi_server_p4_register_embed_rerank_hub_routes(TriPiHttpRouter *router,
 
     return 0;
 }
+
+#endif /* !TRIPI_SERVER_RERANK_HEAD_HELPERS_ONLY */

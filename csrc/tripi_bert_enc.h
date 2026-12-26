@@ -37,7 +37,7 @@ extern "C" {
 typedef enum {
     TRIPI_BERT_ARCH_UNKNOWN     = 0,
     TRIPI_BERT_ARCH_BERT        = 1, /* BERT: [CLS]/[SEP], WordPiece, pos 0..S-1, type_vocab>=1 */
-    TRIPI_BERT_ARCH_ROBERTA     = 2, /* RoBERTa: <s>/</s>, pos offset pad_id+1 */
+    TRIPI_BERT_ARCH_ROBERTA     = 2, /* RoBERTa: <s>/</s>, pos offset pad_id+1 (byte-level BPE rejected at GGUF open) */
     TRIPI_BERT_ARCH_XLM_ROBERTA = 3, /* XLM-R / bge-m3: <s>/</s>, Unigram, pos offset pad_id+1 */
 } TriPiBertArch;
 
@@ -190,6 +190,8 @@ TriPiBertVocab *tripi_bert_vocab_create(
     size_t err_cap
 );
 
+/* Load a WordPiece or Unigram vocabulary from GGUF. Inspects tokenizer.ggml.model
+ * when present and rejects unsupported byte-level BPE ("gpt2"/"bpe") models. */
 TriPiBertVocab *tripi_bert_vocab_from_gguf(
     const TriPiGguf *g,
     TriPiBertTokKind kind,
@@ -277,7 +279,9 @@ TriPiBertEncoder *tripi_bert_enc_create(
     size_t err_cap
 );
 
-/* Load a real BERT / RoBERTa / XLM-R checkpoint from GGUF (owns GGUF mmap + norm copies). */
+/* Load a real BERT / RoBERTa / XLM-R checkpoint from GGUF (owns GGUF mmap + norm copies).
+ * Inspects tokenizer.ggml.model (when present) and rejects unsupported byte-level BPE
+ * ("gpt2"/"bpe") models cleanly at open time while supporting WordPiece and Unigram/SPM. */
 TriPiBertEncoder *tripi_bert_enc_open_gguf(
     const char *gguf_path,
     char *err_buf,

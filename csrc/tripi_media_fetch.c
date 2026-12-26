@@ -2043,7 +2043,19 @@ static TriPiMediaFetchError mf_resolve_redirect(const TriPiMediaParsedUrl *cur,
         }
     }
 
-    if (strstr(location, "://") != NULL) {
+    const char *scheme_sep = strstr(location, "://");
+    bool has_scheme = false;
+    if (scheme_sep && scheme_sep > location && isalpha((unsigned char)location[0])) {
+        has_scheme = true;
+        for (const char *sp = location + 1; sp < scheme_sep; sp++) {
+            unsigned char sc = (unsigned char)*sp;
+            if (!isalnum(sc) && sc != '+' && sc != '-' && sc != '.') {
+                has_scheme = false;
+                break;
+            }
+        }
+    }
+    if (has_scheme) {
         (void)snprintf(out_url, TRIPI_MFETCH_MAX_URL_LEN, "%s", location);
         return TRIPI_MFETCH_OK;
     }
@@ -2081,9 +2093,23 @@ static TriPiMediaFetchError mf_resolve_redirect(const TriPiMediaParsedUrl *cur,
         return TRIPI_MFETCH_OK;
     }
 
-    /* Relative path against current hop directory */
     const char *q = strchr(cur->path_and_query, '?');
     size_t path_only_len = q ? (size_t)(q - cur->path_and_query) : strlen(cur->path_and_query);
+
+    /* Query-only relative redirect (?foo=bar): preserve full current path (RFC 3986 §5.2.2) */
+    if (location[0] == '?') {
+        int n = (path_only_len > 0u)
+            ? snprintf(out_url, TRIPI_MFETCH_MAX_URL_LEN, "%s%.*s%s",
+                       origin, (int)path_only_len, cur->path_and_query, location)
+            : snprintf(out_url, TRIPI_MFETCH_MAX_URL_LEN, "%s/%s", origin, location);
+        if (n <= 0 || (size_t)n >= TRIPI_MFETCH_MAX_URL_LEN) {
+            mf_set_err(err_buf, err_cap, "resolved redirect URL overflow");
+            return TRIPI_MFETCH_ERR_BAD_REDIRECT;
+        }
+        return TRIPI_MFETCH_OK;
+    }
+
+    /* Relative path against current hop directory */
     size_t dir_len = path_only_len;
     while (dir_len > 0u && cur->path_and_query[dir_len - 1u] != '/') dir_len--;
     if (dir_len == 0u) {

@@ -949,6 +949,217 @@ static void test_bert_open_gguf_roundtrip(void) {
     synth_model_free(&sm);
 }
 
+static void write_synth_encoder_gguf_file(
+    const char *path,
+    const char *arch_s,
+    const char *tok_model_opt,
+    bool add_bpe_merges,
+    const TriPiBertConfig *cfg,
+    const SynthBertModel *sm
+) {
+    GgufBuf kv = {0}, ti = {0}, td = {0}, out = {0};
+    uint64_t nkv = 0, nt = 0;
+    char kbuf[96];
+
+    gb_kv_str(&kv, "general.architecture", arch_s); nkv++;
+    snprintf(kbuf, sizeof(kbuf), "%s.block_count", arch_s);
+    gb_kv_u32(&kv, kbuf, (uint32_t)cfg->n_layers); nkv++;
+    snprintf(kbuf, sizeof(kbuf), "%s.embedding_length", arch_s);
+    gb_kv_u32(&kv, kbuf, (uint32_t)cfg->hidden_dim); nkv++;
+    snprintf(kbuf, sizeof(kbuf), "%s.attention.head_count", arch_s);
+    gb_kv_u32(&kv, kbuf, (uint32_t)cfg->n_heads); nkv++;
+    snprintf(kbuf, sizeof(kbuf), "%s.feed_forward_length", arch_s);
+    gb_kv_u32(&kv, kbuf, (uint32_t)cfg->ffn_dim); nkv++;
+    snprintf(kbuf, sizeof(kbuf), "%s.context_length", arch_s);
+    gb_kv_u32(&kv, kbuf, (uint32_t)cfg->max_position_embeddings); nkv++;
+    snprintf(kbuf, sizeof(kbuf), "%s.attention.layer_norm_epsilon", arch_s);
+    gb_kv_f32(&kv, kbuf, cfg->layer_norm_eps); nkv++;
+
+    if (tok_model_opt) {
+        gb_kv_str(&kv, "tokenizer.ggml.model", tok_model_opt); nkv++;
+    }
+    gb_kv_u32(&kv, "tokenizer.ggml.padding_token_id", (uint32_t)cfg->pad_id); nkv++;
+    gb_kv_u32(&kv, "tokenizer.ggml.unknown_token_id", (uint32_t)cfg->unk_id); nkv++;
+    gb_kv_u32(&kv, "tokenizer.ggml.cls_token_id", (uint32_t)cfg->cls_id); nkv++;
+    gb_kv_u32(&kv, "tokenizer.ggml.sep_token_id", (uint32_t)cfg->sep_id); nkv++;
+
+    const char *toks_unigram[12] = {
+        "<s>", "<pad>", "</s>", "<unk>",
+        "\xE2\x96\x81hello", "\xE2\x96\x81world", "\xE2\x96\x81tri", "pi",
+        "\xE2\x96\x81", "xlm", "test", "!"
+    };
+    const char *toks_wp[12] = {
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]",
+        "hello", "world", "tri", "##pi",
+        "bert", "xlm", "test", "!"
+    };
+    const char *const *toks = (strcmp(arch_s, "bert") == 0) ? toks_wp : toks_unigram;
+    gb_str(&kv, "tokenizer.ggml.tokens");
+    gb_u32(&kv, TRIPI_GGUF_TYPE_ARRAY); gb_u32(&kv, TRIPI_GGUF_TYPE_STRING); gb_u64(&kv, 12u);
+    for (int i = 0; i < 12; i++) gb_str(&kv, toks[i]);
+    nkv++;
+
+    if (add_bpe_merges) {
+        gb_str(&kv, "tokenizer.ggml.merges");
+        gb_u32(&kv, TRIPI_GGUF_TYPE_ARRAY); gb_u32(&kv, TRIPI_GGUF_TYPE_STRING); gb_u64(&kv, 1u);
+        gb_str(&kv, "h e");
+        nkv++;
+    }
+
+    const int32_t H = cfg->hidden_dim, FF = cfg->ffn_dim;
+    gb_ten2d_f32(&ti, &td, &nt, "token_embd.weight", cfg->vocab_size, H, sm->tok_embd);
+    gb_ten2d_f32(&ti, &td, &nt, "position_embd.weight", cfg->max_position_embeddings, H, sm->pos_embd);
+    gb_ten2d_f32(&ti, &td, &nt, "token_types.weight", cfg->type_vocab_size, H, sm->typ_embd);
+    gb_ten1d_f32(&ti, &td, &nt, "token_embd_norm.weight", H, sm->embd_nw);
+    gb_ten1d_f32(&ti, &td, &nt, "token_embd_norm.bias",   H, sm->embd_nb);
+
+    for (int l = 0; l < cfg->n_layers; l++) {
+        char nm[96];
+        const SynthLayerBuf *b = &sm->lbufs[l];
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", l);             gb_ten2d_f32(&ti, &td, &nt, nm, H, H, b->wq);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q.bias", l);               gb_ten1d_f32(&ti, &td, &nt, nm, H, b->bq);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", l);             gb_ten2d_f32(&ti, &td, &nt, nm, H, H, b->wk);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k.bias", l);               gb_ten1d_f32(&ti, &td, &nt, nm, H, b->bk);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", l);             gb_ten2d_f32(&ti, &td, &nt, nm, H, H, b->wv);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v.bias", l);               gb_ten1d_f32(&ti, &td, &nt, nm, H, b->bv);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", l);        gb_ten2d_f32(&ti, &td, &nt, nm, H, H, b->wo);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output.bias", l);          gb_ten1d_f32(&ti, &td, &nt, nm, H, b->bo);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output_norm.weight", l);   gb_ten1d_f32(&ti, &td, &nt, nm, H, b->attn_nw);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output_norm.bias", l);     gb_ten1d_f32(&ti, &td, &nt, nm, H, b->attn_nb);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.weight", l);             gb_ten2d_f32(&ti, &td, &nt, nm, FF, H, b->w_up);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up.bias", l);               gb_ten1d_f32(&ti, &td, &nt, nm, FF, b->b_up);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.weight", l);           gb_ten2d_f32(&ti, &td, &nt, nm, H, FF, b->w_down);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_down.bias", l);             gb_ten1d_f32(&ti, &td, &nt, nm, H, b->b_down);
+        snprintf(nm, sizeof(nm), "blk.%d.layer_output_norm.weight", l);  gb_ten1d_f32(&ti, &td, &nt, nm, H, b->ffn_nw);
+        snprintf(nm, sizeof(nm), "blk.%d.layer_output_norm.bias", l);    gb_ten1d_f32(&ti, &td, &nt, nm, H, b->ffn_nb);
+    }
+
+    gb_add(&out, "GGUF", 4u); gb_u32(&out, 3u); gb_u64(&out, nt); gb_u64(&out, nkv);
+    gb_add(&out, kv.buf, kv.len); gb_add(&out, ti.buf, ti.len); gb_pad32(&out); gb_add(&out, td.buf, td.len);
+
+    FILE *fp = fopen(path, "wb");
+    CHECK(fp != NULL && fwrite(out.buf, 1u, out.len, fp) == out.len, "write synth GGUF %s", path);
+    if (fp) fclose(fp);
+
+    free(kv.buf); free(ti.buf); free(td.buf); free(out.buf);
+}
+
+static void test_bert_gguf_tokenizer_model_gate(void) {
+    char path[160], err[256];
+
+    TriPiBertConfig rcfg;
+    tripi_bert_config_init(&rcfg, TRIPI_BERT_ARCH_XLM_ROBERTA);
+    rcfg.n_layers = 1; rcfg.hidden_dim = 16; rcfg.n_heads = 2; rcfg.ffn_dim = 32;
+    rcfg.vocab_size = 12; rcfg.max_position_embeddings = 16; rcfg.type_vocab_size = 1;
+    rcfg.cls_id = 0; rcfg.pad_id = 1; rcfg.sep_id = 2; rcfg.unk_id = 3; rcfg.pos_offset = 0;
+    SynthBertModel sm_r;
+    synth_model_init(&sm_r, &rcfg, 7001u);
+
+    /* 1. RoBERTa GGUF with tokenizer.ggml.model="gpt2" MUST be rejected cleanly at open time */
+    snprintf(path, sizeof(path), "/tmp/tripi_v7_roberta_gpt2_%d.gguf", (int)getpid());
+    write_synth_encoder_gguf_file(path, "roberta", "gpt2", false, &rcfg, &sm_r);
+    err[0] = '\0';
+    TriPiBertEncoder *enc = tripi_bert_enc_open_gguf(path, err, sizeof(err));
+    CHECK(enc == NULL && strstr(err, "gpt2") != NULL && strstr(err, "BPE") != NULL,
+          "roberta tokenizer.ggml.model=gpt2 must be rejected (err=%s)", err);
+    if (enc) tripi_bert_enc_destroy(enc);
+
+    /* Direct tripi_bert_vocab_from_gguf() must also reject byte-level BPE GGUFs */
+    TriPiGguf *g_bpe = tripi_gguf_open(path);
+    CHECK(g_bpe != NULL, "open raw gpt2 GGUF for vocab gate check");
+    if (g_bpe) {
+        err[0] = '\0';
+        TriPiBertVocab *bad_v = tripi_bert_vocab_from_gguf(g_bpe, TRIPI_BERT_TOK_UNIGRAM, false, err, sizeof(err));
+        CHECK(bad_v == NULL && strstr(err, "gpt2") != NULL,
+              "tripi_bert_vocab_from_gguf must reject gpt2 GGUF (err=%s)", err);
+        if (bad_v) tripi_bert_vocab_destroy(bad_v);
+        tripi_gguf_close(g_bpe);
+    }
+    unlink(path);
+
+    /* 2. RoBERTa GGUF with tokenizer.ggml.model="bpe" MUST be rejected cleanly */
+    snprintf(path, sizeof(path), "/tmp/tripi_v7_roberta_bpe_%d.gguf", (int)getpid());
+    write_synth_encoder_gguf_file(path, "roberta", "bpe", false, &rcfg, &sm_r);
+    err[0] = '\0';
+    enc = tripi_bert_enc_open_gguf(path, err, sizeof(err));
+    CHECK(enc == NULL && strstr(err, "bpe") != NULL,
+          "roberta tokenizer.ggml.model=bpe must be rejected (err=%s)", err);
+    if (enc) tripi_bert_enc_destroy(enc);
+    unlink(path);
+
+    /* 3. RoBERTa GGUF with BPE tokenizer.ggml.merges (even without tokenizer.ggml.model) MUST be rejected */
+    snprintf(path, sizeof(path), "/tmp/tripi_v7_roberta_merges_%d.gguf", (int)getpid());
+    write_synth_encoder_gguf_file(path, "roberta", NULL, true, &rcfg, &sm_r);
+    err[0] = '\0';
+    enc = tripi_bert_enc_open_gguf(path, err, sizeof(err));
+    CHECK(enc == NULL && strstr(err, "merges") != NULL,
+          "roberta with tokenizer.ggml.merges must be rejected (err=%s)", err);
+    if (enc) tripi_bert_enc_destroy(enc);
+    unlink(path);
+
+    /* 4. xlm-roberta GGUF with tokenizer.ggml.model="spm" (Unigram) MUST open & pass forward parity */
+    snprintf(path, sizeof(path), "/tmp/tripi_v7_xlmr_spm_%d.gguf", (int)getpid());
+    write_synth_encoder_gguf_file(path, "xlm-roberta", "spm", false, &rcfg, &sm_r);
+    err[0] = '\0';
+    enc = tripi_bert_enc_open_gguf(path, err, sizeof(err));
+    CHECK(enc != NULL && tripi_bert_enc_vocab(enc) != NULL,
+          "xlm-roberta spm must open cleanly (err=%s)", err);
+    if (enc) {
+        const TriPiBertConfig *ocfg = tripi_bert_enc_config(enc);
+        CHECK(ocfg->arch == TRIPI_BERT_ARCH_XLM_ROBERTA &&
+              ocfg->tok_kind == TRIPI_BERT_TOK_UNIGRAM,
+              "xlm-roberta spm must preserve UNIGRAM tok_kind");
+        TriPiBertPreparedSeq seq;
+        CHECK(tripi_bert_tokenize_and_prepare(ocfg, tripi_bert_enc_vocab(enc),
+                                              "hello tripi!", 12u, NULL, 0u, 16, 8, &seq,
+                                              err, sizeof(err)) == TRIPI_BERT_OK,
+              "xlm-roberta spm tokenize_and_prepare failed: %s", err);
+        float got[16];
+        double ref[16];
+        CHECK(tripi_bert_enc_forward(enc, &seq, TRIPI_BERT_POOL_CLS, true, NULL, NULL, got,
+                                     err, sizeof(err)) == TRIPI_BERT_OK,
+              "xlm-roberta spm forward failed: %s", err);
+        ref_bert_forward_f64(&sm_r, &seq, TRIPI_BERT_POOL_CLS, true, NULL, ref);
+        CHECK(vec_cosine_f32_f64(got, ref, 16u) > 0.999999,
+              "xlm-roberta spm forward parity failed");
+        tripi_bert_prepared_free(&seq);
+        tripi_bert_enc_destroy(enc);
+    }
+    unlink(path);
+
+    /* 5. xlm-roberta GGUF with llama.cpp SentencePiece Unigram model="t5" MUST also open cleanly */
+    snprintf(path, sizeof(path), "/tmp/tripi_v7_xlmr_t5_%d.gguf", (int)getpid());
+    write_synth_encoder_gguf_file(path, "xlm-roberta", "t5", false, &rcfg, &sm_r);
+    err[0] = '\0';
+    enc = tripi_bert_enc_open_gguf(path, err, sizeof(err));
+    CHECK(enc != NULL && tripi_bert_enc_config(enc)->tok_kind == TRIPI_BERT_TOK_UNIGRAM,
+          "xlm-roberta t5 unigram must open cleanly (err=%s)", err);
+    if (enc) tripi_bert_enc_destroy(enc);
+    unlink(path);
+
+    /* 6. BERT GGUF with explicit tokenizer.ggml.model="bert" MUST preserve WordPiece */
+    TriPiBertConfig bcfg;
+    tripi_bert_config_init(&bcfg, TRIPI_BERT_ARCH_BERT);
+    bcfg.n_layers = 1; bcfg.hidden_dim = 16; bcfg.n_heads = 2; bcfg.ffn_dim = 32;
+    bcfg.vocab_size = 12; bcfg.max_position_embeddings = 16; bcfg.type_vocab_size = 2;
+    bcfg.pad_id = 0; bcfg.unk_id = 1; bcfg.cls_id = 2; bcfg.sep_id = 3; bcfg.pos_offset = 0;
+    SynthBertModel sm_b;
+    synth_model_init(&sm_b, &bcfg, 7002u);
+
+    snprintf(path, sizeof(path), "/tmp/tripi_v7_bert_wp_%d.gguf", (int)getpid());
+    write_synth_encoder_gguf_file(path, "bert", "bert", false, &bcfg, &sm_b);
+    err[0] = '\0';
+    enc = tripi_bert_enc_open_gguf(path, err, sizeof(err));
+    CHECK(enc != NULL && tripi_bert_enc_vocab(enc) != NULL &&
+          tripi_bert_enc_config(enc)->tok_kind == TRIPI_BERT_TOK_WORDPIECE,
+          "bert tokenizer.ggml.model=bert must open with WordPiece (err=%s)", err);
+    if (enc) tripi_bert_enc_destroy(enc);
+    unlink(path);
+
+    synth_model_free(&sm_b);
+    synth_model_free(&sm_r);
+}
+
 /* ============================================================================
  * 6. Parallel Row-Split (n_threads > 1) & Larger-Dim F32/F16/Q8_0 Parity Test
  * ============================================================================ */
@@ -1114,6 +1325,7 @@ int main(void) {
     test_f16_q8_parity_and_caps();
     test_concurrent_forward_tsan();
     test_bert_open_gguf_roundtrip();
+    test_bert_gguf_tokenizer_model_gate();
     test_parallel_threads_and_large_dim_parity();
 
     int p = atomic_load(&g_pass);

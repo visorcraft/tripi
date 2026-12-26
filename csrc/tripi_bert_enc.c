@@ -155,6 +155,76 @@ static double bert_kv_f64(const TriPiGgufKv *kv, double def) {
     }
 }
 
+static bool bert_ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+/* Inspect GGUF tokenizer.ggml.model (when present) and tokenizer.ggml.merges so
+ * unsupported byte-level BPE ("gpt2"/"bpe") RoBERTa models are rejected cleanly
+ * at open time instead of silently tokenizing with SentencePiece Unigram. */
+static TriPiBertStatus bert_resolve_gguf_tok_kind(
+    const TriPiGguf *g,
+    TriPiBertTokKind default_kind,
+    const char *arch_s,
+    TriPiBertTokKind *out_kind,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!g || !out_kind) {
+        set_err(err_buf, err_cap, "NULL GGUF or output tok_kind");
+        return TRIPI_BERT_ERR_INVALID_ARG;
+    }
+    TriPiBertTokKind resolved = default_kind;
+    const TriPiGgufKv *kv_m = tripi_gguf_find_kv(g, "tokenizer.ggml.model");
+    if (kv_m) {
+        if (kv_m->vtype != TRIPI_GGUF_TYPE_STRING ||
+            !kv_m->v.str.data || !kv_m->v.str.data[0]) {
+            set_err(err_buf, err_cap,
+                    "invalid non-string or empty tokenizer.ggml.model for arch '%s'",
+                    arch_s ? arch_s : "");
+            return TRIPI_BERT_ERR_UNSUPPORTED;
+        }
+        const char *tm = kv_m->v.str.data;
+        if (bert_ascii_ieq(tm, "gpt2") || bert_ascii_ieq(tm, "bpe")) {
+            set_err(err_buf, err_cap,
+                    "unsupported GGUF tokenizer.ggml.model '%s' for arch '%s' "
+                    "(byte-level BPE is not supported; supported: WordPiece and Unigram/SPM)",
+                    tm, arch_s ? arch_s : "");
+            return TRIPI_BERT_ERR_UNSUPPORTED;
+        } else if (bert_ascii_ieq(tm, "bert") || bert_ascii_ieq(tm, "wordpiece") ||
+                   bert_ascii_ieq(tm, "wpm")) {
+            resolved = TRIPI_BERT_TOK_WORDPIECE;
+        } else if (bert_ascii_ieq(tm, "spm") || bert_ascii_ieq(tm, "unigram") ||
+                   bert_ascii_ieq(tm, "sentencepiece") || bert_ascii_ieq(tm, "t5") ||
+                   bert_ascii_ieq(tm, "llama")) {
+            resolved = TRIPI_BERT_TOK_UNIGRAM;
+        } else {
+            set_err(err_buf, err_cap,
+                    "unsupported GGUF tokenizer.ggml.model '%s' for arch '%s' "
+                    "(supported: bert/wordpiece, spm/t5/unigram)",
+                    tm, arch_s ? arch_s : "");
+            return TRIPI_BERT_ERR_UNSUPPORTED;
+        }
+    }
+    const TriPiGgufKv *kv_merges = tripi_gguf_find_kv(g, "tokenizer.ggml.merges");
+    if (kv_merges && kv_merges->vtype == TRIPI_GGUF_TYPE_ARRAY &&
+        kv_merges->v.arr.count > 0u) {
+        set_err(err_buf, err_cap,
+                "unsupported BPE tokenizer.ggml.merges (%llu merges) for arch '%s' "
+                "(byte-level BPE is not supported; supported: WordPiece and Unigram/SPM)",
+                (unsigned long long)kv_merges->v.arr.count, arch_s ? arch_s : "");
+        return TRIPI_BERT_ERR_UNSUPPORTED;
+    }
+    *out_kind = resolved;
+    return TRIPI_BERT_OK;
+}
+
 static bool bert_kv_bool(const TriPiGgufKv *kv, bool def) {
     if (!kv) return def;
     switch (kv->vtype) {
@@ -373,6 +443,11 @@ TriPiBertStatus tripi_bert_validate_config(const TriPiBertConfig *cfg, char *err
         set_err(err_buf, err_cap, "special token IDs out of vocab range [0, %d)", cfg->vocab_size);
         return TRIPI_BERT_ERR_INVALID_CONFIG;
     }
+    if (cfg->tok_kind != TRIPI_BERT_TOK_WORDPIECE &&
+        cfg->tok_kind != TRIPI_BERT_TOK_UNIGRAM) {
+        set_err(err_buf, err_cap, "unsupported tok_kind=%d", (int)cfg->tok_kind);
+        return TRIPI_BERT_ERR_UNSUPPORTED;
+    }
     if (!isfinite(cfg->layer_norm_eps) || cfg->layer_norm_eps <= 0.0f || cfg->layer_norm_eps >= 1.0f) {
         set_err(err_buf, err_cap, "invalid layer_norm_eps=%.3e", (double)cfg->layer_norm_eps);
         return TRIPI_BERT_ERR_INVALID_CONFIG;
@@ -573,6 +648,11 @@ TriPiBertVocab *tripi_bert_vocab_from_gguf(
     size_t err_cap
 ) {
     if (!g) { set_err(err_buf, err_cap, "NULL GGUF"); return NULL; }
+    TriPiBertTokKind resolved_kind = kind;
+    if (bert_resolve_gguf_tok_kind(g, kind, tripi_gguf_arch(g),
+                                   &resolved_kind, err_buf, err_cap) != TRIPI_BERT_OK) {
+        return NULL;
+    }
     const TriPiGgufKv *kv_t = tripi_gguf_find_kv(g, "tokenizer.ggml.tokens");
     if (!kv_t || kv_t->vtype != TRIPI_GGUF_TYPE_ARRAY ||
         kv_t->v.arr.elem_type != TRIPI_GGUF_TYPE_STRING ||
@@ -582,7 +662,7 @@ TriPiBertVocab *tripi_bert_vocab_from_gguf(
     }
     int32_t vsz = (int32_t)kv_t->v.arr.count;
     int32_t unk = (int32_t)bert_kv_i64(tripi_gguf_find_kv(g, "tokenizer.ggml.unknown_token_id"),
-                                       (kind == TRIPI_BERT_TOK_UNIGRAM) ? 3 : 0);
+                                       (resolved_kind == TRIPI_BERT_TOK_UNIGRAM) ? 3 : 0);
     if (unk < 0 || unk >= vsz) unk = 0;
 
     const char **ptrs = (const char **)calloc((size_t)vsz, sizeof(const char *));
@@ -596,7 +676,7 @@ TriPiBertVocab *tripi_bert_vocab_from_gguf(
         kv_s->v.arr.elem_type == TRIPI_GGUF_TYPE_FLOAT32 && kv_s->v.arr.data.f32) {
         scores = kv_s->v.arr.data.f32;
     }
-    TriPiBertVocab *v = tripi_bert_vocab_create(kind, ptrs, scores, vsz, unk, lowercase, err_buf, err_cap);
+    TriPiBertVocab *v = tripi_bert_vocab_create(resolved_kind, ptrs, scores, vsz, unk, lowercase, err_buf, err_cap);
     free(ptrs);
     return v;
 }
@@ -1722,6 +1802,11 @@ TriPiBertEncoder *tripi_bert_enc_open_gguf(const char *gguf_path, char *err_buf,
 
     TriPiBertConfig cfg;
     tripi_bert_config_init(&cfg, arch);
+    if (bert_resolve_gguf_tok_kind(g, cfg.tok_kind, arch_s,
+                                   &cfg.tok_kind, err_buf, err_cap) != TRIPI_BERT_OK) {
+        tripi_gguf_close(g);
+        return NULL;
+    }
     cfg.n_layers                = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "block_count"), 0);
     cfg.hidden_dim              = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "embedding_length"), 0);
     cfg.n_heads                 = (int32_t)bert_kv_i64(bert_kv_arch(g, arch_s, "attention.head_count"), 0);
