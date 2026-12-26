@@ -4489,6 +4489,40 @@ static bool eval_test_val(Exec *ex, const JVal *v, const char *name, JVal *const
     return false;
 }
 
+static int cmp_u32_asc(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (x < y) ? -1 : ((x > y) ? 1 : 0);
+}
+
+static size_t utf8_decode_strip_cp(const char *s, size_t len, uint32_t *out_cp) {
+    uint32_t cp = 0;
+    size_t adv = utf8_decode_one(s, len, &cp);
+    if (adv == 1u && (unsigned char)s[0] >= 0x80u) {
+        /* Tag malformed lone non-ASCII bytes outside Unicode scalar space so they
+         * never collide with valid U+0080..U+00FF code points. */
+        cp = 0x80000000u | (uint32_t)(unsigned char)s[0];
+    }
+    *out_cp = cp;
+    return adv;
+}
+
+static bool strip_set_contains(uint32_t cp, const uint64_t ascii_lut[2],
+                               const uint32_t *non_ascii, size_t n_non_ascii) {
+    if (cp < 128u) {
+        return (((ascii_lut[cp >> 6] >> (cp & 63u)) & 1ULL) != 0ULL);
+    }
+    size_t lo = 0, hi = n_non_ascii;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        uint32_t v = non_ascii[mid];
+        if (v == cp) return true;
+        if (v < cp) lo = mid + 1u;
+        else hi = mid;
+    }
+    return false;
+}
+
 static JVal *str_strip_impl(Exec *ex, const JVal *sv, const char *chars, size_t chars_len,
                             bool do_left, bool do_right) {
     const char *s = sv->u.str.s;
@@ -4503,23 +4537,90 @@ static JVal *str_strip_impl(Exec *ex, const JVal *sv, const char *chars, size_t 
         }
         if (!exec_charge_bytes(ex, a + (len - b), 0, 0, 0)) return NULL;
     } else {
-        uint64_t lut[4] = { 0, 0, 0, 0 };
+        bool has_non_ascii = false;
         for (size_t i = 0; i < chars_len; i++) {
-            unsigned char ch = (unsigned char)chars[i];
-            lut[ch >> 6] |= (1ULL << (ch & 63u));
+            if ((unsigned char)chars[i] >= 0x80u) { has_non_ascii = true; break; }
         }
-        if (do_left) {
-            while (a < b) {
-                unsigned char ch = (unsigned char)s[a];
-                if (((lut[ch >> 6] >> (ch & 63u)) & 1ULL) == 0ULL) break;
-                a++;
+        if (!has_non_ascii) {
+            uint64_t lut[4] = { 0, 0, 0, 0 };
+            for (size_t i = 0; i < chars_len; i++) {
+                unsigned char ch = (unsigned char)chars[i];
+                lut[ch >> 6] |= (1ULL << (ch & 63u));
             }
-        }
-        if (do_right) {
-            while (b > a) {
-                unsigned char ch = (unsigned char)s[b - 1u];
-                if (((lut[ch >> 6] >> (ch & 63u)) & 1ULL) == 0ULL) break;
-                b--;
+            if (do_left) {
+                while (a < b) {
+                    unsigned char ch = (unsigned char)s[a];
+                    if (((lut[ch >> 6] >> (ch & 63u)) & 1ULL) == 0ULL) break;
+                    a++;
+                }
+            }
+            if (do_right) {
+                while (b > a) {
+                    unsigned char ch = (unsigned char)s[b - 1u];
+                    if (((lut[ch >> 6] >> (ch & 63u)) & 1ULL) == 0ULL) break;
+                    b--;
+                }
+            }
+        } else {
+            uint64_t ascii_lut[2] = { 0, 0 };
+            uint32_t stack_cps[64];
+            uint32_t *non_ascii = stack_cps;
+            if (chars_len > 64u) {
+                if (chars_len > SIZE_MAX / sizeof(uint32_t)) {
+                    exec_fail(ex, TRIPI_JINJA_ERR_BUDGET_EXCEEDED, 0, 0, 0, "strip chars exceeds budget");
+                    return NULL;
+                }
+                non_ascii = (uint32_t *)exec_alloc(ex, chars_len * sizeof(uint32_t), 0, 0, 0);
+                if (!non_ascii) return NULL;
+            }
+            size_t n_non_ascii = 0;
+            for (size_t i = 0; i < chars_len; ) {
+                uint32_t cp = 0;
+                size_t adv = utf8_decode_strip_cp(chars + i, chars_len - i, &cp);
+                if (adv == 0u) break;
+                if (cp < 128u) {
+                    ascii_lut[cp >> 6] |= (1ULL << (cp & 63u));
+                } else {
+                    non_ascii[n_non_ascii++] = cp;
+                }
+                i += adv;
+            }
+            if (n_non_ascii > 1u) {
+                qsort(non_ascii, n_non_ascii, sizeof(uint32_t), cmp_u32_asc);
+                size_t w = 1u;
+                for (size_t i = 1u; i < n_non_ascii; i++) {
+                    if (non_ascii[i] != non_ascii[w - 1u]) non_ascii[w++] = non_ascii[i];
+                }
+                n_non_ascii = w;
+            }
+            if (do_left) {
+                while (a < b) {
+                    uint32_t cp = 0;
+                    size_t adv = utf8_decode_strip_cp(s + a, b - a, &cp);
+                    if (adv == 0u || !strip_set_contains(cp, ascii_lut, non_ascii, n_non_ascii)) break;
+                    a += adv;
+                    if (!exec_tick(ex, 0, 0, 0)) return NULL;
+                }
+            }
+            if (do_right) {
+                while (b > a) {
+                    size_t start = b - 1u;
+                    size_t back = 0;
+                    while (start > a && back < 3u && ((unsigned char)s[start] & 0xC0u) == 0x80u) {
+                        start--;
+                        back++;
+                    }
+                    uint32_t cp = 0;
+                    size_t adv = utf8_decode_strip_cp(s + start, b - start, &cp);
+                    if (adv != b - start) {
+                        start = b - 1u;
+                        unsigned char raw = (unsigned char)s[start];
+                        cp = (raw < 0x80u) ? (uint32_t)raw : (0x80000000u | (uint32_t)raw);
+                    }
+                    if (!strip_set_contains(cp, ascii_lut, non_ascii, n_non_ascii)) break;
+                    b = start;
+                    if (!exec_tick(ex, 0, 0, 0)) return NULL;
+                }
             }
         }
         if (!exec_charge_bytes(ex, chars_len + a + (len - b), 0, 0, 0)) return NULL;
@@ -4534,8 +4635,12 @@ static JVal *str_replace_impl(Exec *ex, const JVal *sv, const char *old_s, size_
     const char *s = sv->u.str.s;
     size_t len = sv->u.str.len;
 
-    if (has_count && count <= 0) {
-        return jval_str_copy(ex, s, len);
+    if (has_count) {
+        if (count < 0) {
+            has_count = false;
+        } else if (count == 0) {
+            return jval_str_copy(ex, s, len);
+        }
     }
 
     int64_t replaced = 0;
@@ -4622,10 +4727,8 @@ static JVal *str_split_impl(Exec *ex, const JVal *sv, bool has_sep, const char *
                 if (i > ws_start && !exec_charge_bytes(ex, i - ws_start, 0, 0, 0)) return NULL;
                 if (i >= len) break;
                 if (maxsplit >= 0 && splits >= maxsplit) {
-                    size_t end = len;
-                    while (end > i && is_ascii_ws(s[end - 1u])) end--;
                     if (!exec_charge_bytes(ex, len - i, 0, 0, 0)) return NULL;
-                    JVal *part = jval_str_copy(ex, s + i, end - i);
+                    JVal *part = jval_str_copy(ex, s + i, len - i);
                     if (!part || !jval_list_push(ex, lst, part)) return NULL;
                     break;
                 }
@@ -4645,10 +4748,8 @@ static JVal *str_split_impl(Exec *ex, const JVal *sv, bool has_sep, const char *
                 if (ws_end > end && !exec_charge_bytes(ex, ws_end - end, 0, 0, 0)) return NULL;
                 if (end == 0) break;
                 if (maxsplit >= 0 && splits >= maxsplit) {
-                    size_t start = 0;
-                    while (start < end && is_ascii_ws(s[start])) start++;
                     if (!exec_charge_bytes(ex, end, 0, 0, 0)) return NULL;
-                    JVal *part = jval_str_copy(ex, s + start, end - start);
+                    JVal *part = jval_str_copy(ex, s, end);
                     if (!part || !jval_list_push(ex, lst, part)) return NULL;
                     break;
                 }
@@ -4957,7 +5058,10 @@ static JVal *eval_method_call(Exec *ex, JVal *obj, const char *mname,
                     exec_fail(ex, TRIPI_JINJA_ERR_RUNTIME, off, line, col, "str.replace() count must be int");
                     return NULL;
                 }
-                has_cnt = true; cnt = cnt_v->u.i;
+                if (cnt_v->u.i >= 0) {
+                    has_cnt = true;
+                    cnt = cnt_v->u.i;
+                }
             }
             return str_replace_impl(ex, obj, old_v->u.str.s, old_v->u.str.len,
                                     new_v->u.str.s, new_v->u.str.len, has_cnt, cnt);

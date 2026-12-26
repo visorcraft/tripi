@@ -973,7 +973,7 @@ typedef struct {
     char            tenant_id[TRIPI_RECALL_TENANT_MAX_LEN + 1u];
     uint64_t        deletion_epoch;
     uint64_t        cache_gen;
-    uint64_t        repo_chunk_count;
+    uint64_t        repo_mutation_gen;
     char            query_sha256[TRIPI_SHA256_HEX];
     int             top_k;
     bool            allow_fm;
@@ -2634,11 +2634,12 @@ int tripi_episodic_query_scoped(
 
     uint64_t cur_epoch = 0u;
     uint64_t cur_gen   = 0u;
-    bool is_priv       = tripi_recall_scope_is_private(scope);
-    bool tracks_repo   = (!is_priv || scope->allow_repo);
-    uint64_t pre_repo_chunks = (tracks_repo && arch->ops.recall_store && !arch->ops.query_scoped)
-                             ? tripi_recall_store_chunk_count(arch->ops.recall_store)
-                             : 0u;
+    bool is_priv          = tripi_recall_scope_is_private(scope);
+    bool tracks_repo      = (!is_priv || scope->allow_repo);
+    bool cacheable        = !tracks_repo || (arch->ops.recall_store && !arch->ops.query_scoped);
+    uint64_t pre_repo_gen = (tracks_repo && arch->ops.recall_store && !arch->ops.query_scoped)
+                          ? tripi_recall_store_mutation_gen(arch->ops.recall_store)
+                          : 0u;
 
     pthread_mutex_lock(&arch->mu);
     EpSession *s = is_priv ? ep_sess_find_by_key_locked(arch, skey) : NULL;
@@ -2652,7 +2653,6 @@ int tripi_episodic_query_scoped(
         }
     }
     /* Probe bounded epoch-checked search cache (skipped for unversioned custom repo callbacks). */
-    bool cacheable = is_priv || (arch->ops.recall_store && !arch->ops.query_scoped);
     if (cacheable) {
         for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
             EpSearchCacheSlot *sl = &arch->search_cache[i];
@@ -2660,7 +2660,7 @@ int tripi_episodic_query_scoped(
             if (strcmp(sl->scope_key, skey) == 0 &&
                 sl->deletion_epoch == cur_epoch &&
                 sl->cache_gen == cur_gen &&
-                sl->repo_chunk_count == pre_repo_chunks &&
+                sl->repo_mutation_gen == pre_repo_gen &&
                 sl->top_k == top_k &&
                 sl->allow_fm == allow_fm &&
                 sl->allow_repo == scope->allow_repo &&
@@ -2696,11 +2696,11 @@ int tripi_episodic_query_scoped(
     }
     if (rc != 0) return rc;
 
-    uint64_t post_repo_chunks = (tracks_repo && arch->ops.recall_store && !arch->ops.query_scoped)
-                              ? tripi_recall_store_chunk_count(arch->ops.recall_store)
-                              : 0u;
+    uint64_t post_repo_gen = (tracks_repo && arch->ops.recall_store && !arch->ops.query_scoped)
+                           ? tripi_recall_store_mutation_gen(arch->ops.recall_store)
+                           : 0u;
 
-    /* Populate search cache ONLY if epoch, cache_gen & repo chunk count did not advance concurrently. */
+    /* Populate search cache ONLY if epoch, cache_gen & repo mutation gen did not advance concurrently. */
     pthread_mutex_lock(&arch->mu);
     EpSession *s2 = is_priv ? ep_sess_find_by_key_locked(arch, skey) : NULL;
     uint64_t post_epoch = s2 ? s2->deletion_epoch : 0u;
@@ -2717,7 +2717,7 @@ int tripi_episodic_query_scoped(
         return 0;
     }
 
-    if (cacheable && post_gen == cur_gen && post_repo_chunks == pre_repo_chunks) {
+    if (cacheable && post_gen == cur_gen && post_repo_gen == pre_repo_gen) {
         size_t victim = 0u;
         uint64_t best_t = UINT64_MAX;
         for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
@@ -2731,12 +2731,12 @@ int tripi_episodic_query_scoped(
         if (n_hits == 0 || cached_copy != NULL) {
             ep_search_cache_slot_clear(&arch->search_cache[victim]);
             EpSearchCacheSlot *sl = &arch->search_cache[victim];
-            sl->valid            = true;
+            sl->valid             = true;
             snprintf(sl->scope_key, sizeof(sl->scope_key), "%s", skey);
             snprintf(sl->tenant_id, sizeof(sl->tenant_id), "%s", scope->tenant_id);
-            sl->deletion_epoch   = post_epoch;
-            sl->cache_gen        = post_gen;
-            sl->repo_chunk_count = post_repo_chunks;
+            sl->deletion_epoch    = post_epoch;
+            sl->cache_gen         = post_gen;
+            sl->repo_mutation_gen = post_repo_gen;
             memcpy(sl->query_sha256, qsha, sizeof(sl->query_sha256));
             sl->top_k            = top_k;
             sl->allow_fm         = allow_fm;

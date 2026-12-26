@@ -142,6 +142,7 @@ TriPiRecallStore *tripi_recall_store_open(
 void tripi_recall_store_close(TriPiRecallStore *rs);
 
 uint64_t tripi_recall_store_chunk_count(TriPiRecallStore *rs);
+uint64_t tripi_recall_store_mutation_gen(TriPiRecallStore *rs);
 int      tripi_recall_store_embed_dim(const TriPiRecallStore *rs);
 int      tripi_recall_store_build_info(TriPiRecallStore *rs, char *out, size_t out_cap);
 int      tripi_recall_store_sync(TriPiRecallStore *rs);

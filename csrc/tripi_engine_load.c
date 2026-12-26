@@ -259,9 +259,22 @@ static int pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
         bool all_alloc_ok = true;
         for (int i = 0; i < pb->n_jobs; i++) {
             PackJob *j = &pb->jobs[i];
+            if (j->ne <= 0 || j->out_stride == 0u || (size_t)j->ne > SIZE_MAX / j->out_stride) {
+                all_alloc_ok = false;
+                break;
+            }
             j->out_buf = (uint8_t *)tripi_eng_aligned64_alloc((size_t)j->ne * j->out_stride);
-            if (!j->out_buf) all_alloc_ok = false;
+            if (!j->out_buf) {
+                all_alloc_ok = false;
+                break;
+            }
             if (save_ptrs) save_ptrs[i] = j->out_buf;
+        }
+        if (!all_alloc_ok) {
+            free(save_ptrs);
+            free(descs);
+            pack_batch_abort(pb);
+            return -1;
         }
         int nt = (n_threads > 0 && n_threads <= 8) ? n_threads : 8;
         if (nt > pb->n_jobs) nt = pb->n_jobs;
@@ -302,7 +315,7 @@ static int pack_batch_run_and_free(PackBatch *pb, KeepList *kl, int n_threads,
         pthread_mutex_destroy(&pb->mu);
         free(pb->jobs);
         memset(pb, 0, sizeof(*pb));
-        return keep_ok ? 0 : -1;
+        return (all_alloc_ok && keep_ok) ? 0 : -1;
     }
     pthread_mutex_destroy(&pb->mu);
     free(pb->jobs);
@@ -1079,7 +1092,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     bool is_explicit_post = (tripi_gguf_get_i64(g, "prism.hadamard.version", 0) > 0 &&
                              strcmp(hdmd_sm, "explicit-post") == 0);
     int32_t post_w[16];
-    int8_t *post_s[16];
+    int8_t *post_s[16] = { 0 };
     int n_post = 0;
     if (is_explicit_post) {
         const TriPiGgufKv *kv_sw = tripi_gguf_find_kv(g, "prism.hadamard.sign_widths");
@@ -1161,7 +1174,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             L->is_conv = 1;
             const TriPiGgufTensor *ti = tripi_gguf_find_tensor_fmt(g, "blk.%d.shortconv.in_proj.weight", l);
             const TriPiGgufTensor *to = tripi_gguf_find_tensor_fmt(g, "blk.%d.shortconv.out_proj.weight", l);
-            if (!ti || !to) { pack_batch_abort(&pbatch); free(nkv_per); return -1; }
+            if (!ti || !to) goto fail_pbatch;
             L->wq = ti->ptr; L->tq = ti->ggml_type;
             L->wo = to->ptr; L->to = to->ggml_type;
             if (do_pack_attn) {
@@ -1183,7 +1196,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             if (((!tqkv || !tgat) && (!tqz || tqz->ndims != 2 || (int)tqz->dims[0] != H || (int)tqz->dims[1] != gdn_c + gdn_z)) ||
                 !tout ||
                 ((!ta || !tb) && (!tba || tba->ndims != 2 || (int)tba->dims[0] != H || (int)tba->dims[1] != 2 * gdn_nv))) {
-                pack_batch_abort(&pbatch); for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]); free(nkv_per); return -1;
+                goto fail_pbatch;
             }
             if (tqkv && tgat) {
                 L->wq = tqkv->ptr; L->tq = tqkv->ggml_type;
@@ -1227,7 +1240,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             const TriPiGgufTensor *tk = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_k.weight", l);
             const TriPiGgufTensor *tv = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_v.weight", l);
             const TriPiGgufTensor *to = tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_output.weight", l);
-            if (!tq || !tk || !tv || !to) { pack_batch_abort(&pbatch); free(nkv_per); return -1; }
+            if (!tq || !tk || !tv || !to) goto fail_pbatch;
             L->wq = tq->ptr; L->tq = tq->ggml_type;
             L->wk = tk->ptr; L->tk = tk->ggml_type;
             L->wv = tv->ptr; L->tv = tv->ggml_type;
@@ -1239,10 +1252,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             const TriPiGgufTensor *tag = (attn_q_gated == 2 || attn_q_gated == 3)
                                        ? tripi_gguf_find_tensor_fmt(g, "blk.%d.attn_gate.weight", l) : NULL;
             if ((attn_q_gated == 2 || attn_q_gated == 3) && !tag) {
-                pack_batch_abort(&pbatch);
-                for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
-                free(nkv_per);
-                return -1;
+                goto fail_pbatch;
             }
             if (tag) { L->wattn_gate = tag->ptr; L->tattn_gate = tag->ggml_type; MAYBE_ADD_TQ1(tag, &L->wattn_gate, &L->tattn_gate); }
             if (is_zaya1) {
@@ -1258,10 +1268,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
                 L->ffn_res_s      = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ffn_resid_scale.weight", l);
                 L->ffn_res_b      = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ffn_resid_scale.bias", l);
                 if (!L->conv_w || !L->cca_conv_grp_w) {
-                    pack_batch_abort(&pbatch);
-                    for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
-                    free(nkv_per);
-                    return -1;
+                    goto fail_pbatch;
                 }
             }
             if (pack_q3k) {
@@ -1284,7 +1291,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             const TriPiGgufTensor *tg = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate.weight", l);
             const TriPiGgufTensor *tu = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_up.weight", l);
             const TriPiGgufTensor *td = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_down.weight", l);
-            if (!tg || !tu || !td) { pack_batch_abort(&pbatch); free(nkv_per); return -1; }
+            if (!tg || !tu || !td) goto fail_pbatch;
             L->wgate_exps = tg->ptr; L->tgate = tg->ggml_type;
             L->wup_exps   = tu->ptr; L->tup   = tu->ggml_type;
             L->wdown_exps = td->ptr; L->tdown = td->ggml_type;
@@ -1311,25 +1318,20 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
                 L->router_fc2_b = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ffn_router_fc2.bias", l);
                 L->router_out_w = keep_f32_tensor_fmt(&eng->keep, g, "blk.%d.ffn_router_out.weight", l);
                 if (!L->router_w || !L->router_norm || !L->router_fc1_w || !L->router_fc2_w || !L->router_out_w) {
-                    pack_batch_abort(&pbatch);
-                    for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
-                    free(nkv_per);
-                    return -1;
+                    goto fail_pbatch;
                 }
             }
             const TriPiGgufTensor *tg  = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate_exps.weight", l);
             const TriPiGgufTensor *tu  = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_up_exps.weight", l);
             const TriPiGgufTensor *tgu = (!tg || !tu) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate_up_exps.weight", l) : NULL;
             const TriPiGgufTensor *td  = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_down_exps.weight", l);
-            if (((!tg || !tu) && !tgu) || !td) { pack_batch_abort(&pbatch); free(nkv_per); return -1; }
+            if (((!tg || !tu) && !tgu) || !td) goto fail_pbatch;
             if (tgu) {
                 if ((int)tgu->dims[0] != H || (int)tgu->dims[1] != 2 * FF || (int)tgu->dims[2] != NE ||
                     (int)td->dims[0] != FF || (int)td->dims[1] != H || (int)td->dims[2] != NE) {
                     fprintf(stderr, "tripi_engine: layer %d fused gate_up expert shape mismatch (expected H=%d 2*FF=%d NE=%d)\n",
                             l, H, 2 * FF, NE);
-                    pack_batch_abort(&pbatch);
-                    free(nkv_per);
-                    return -1;
+                    goto fail_pbatch;
                 }
                 L->tgate = tgu->ggml_type; L->tup = tgu->ggml_type; L->tdown = td->ggml_type;
                 L->gate_stride = tgu->nbytes / (uint64_t)NE;
@@ -1357,9 +1359,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
                     (int)td->dims[0] != FF || (int)td->dims[1] != H || (int)td->dims[2] != NE) {
                     fprintf(stderr, "tripi_engine: layer %d expert tensor shape mismatch (expected H=%d FF=%d NE=%d)\n",
                             l, H, FF, NE);
-                    pack_batch_abort(&pbatch);
-                    free(nkv_per);
-                    return -1;
+                    goto fail_pbatch;
                 }
                 L->tgate = tg->ggml_type; L->tup = tu->ggml_type; L->tdown = td->ggml_type;
                 L->gate_stride = tg->nbytes / (uint64_t)NE;
@@ -1412,9 +1412,7 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
 #undef MAYBE_ADD_IQ1M_RAW
     if (pack_batch_run_and_free(&pbatch, &eng->keep, eng->cfg.n_threads, eng->model_fp,
                                 &eng->cpu_pack_cache, &eng->info.load_timers) != 0) {
-        for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
-        free(nkv_per);
-        return -1;
+        goto fail_post;
     }
     for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
     if (n_tq1_jobs > 0 || n_iq1m_jobs > 0) {
@@ -1553,6 +1551,13 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
         tripi_eng_init_gpu_head(eng, out, eng->cfg.gpu_head_frac);
     }
     return 0;
+
+fail_pbatch:
+    pack_batch_abort(&pbatch);
+fail_post:
+    for (int _pi = 0; _pi < n_post; _pi++) free(post_s[_pi]);
+    free(nkv_per);
+    return -1;
 }
 
 int tripi_eng_load_qwen4(TriPiEngine *eng) {

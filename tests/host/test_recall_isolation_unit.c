@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ============================================================================
@@ -1601,6 +1602,192 @@ static void test_scope_table_exhaustion_returns_enospc(const char *root_dir) {
     if (using_shm) rm_tree(db_dir);
 }
 
+/* 10. Recall indexing hardening: S3-F4 (walk errors disable prune), S3-F5 (deep >127B paths),
+ *     and S3-F6 (nanosecond st_mtim same-second same-size edit detection across reload) */
+static void test_index_walk_errors_deep_paths_and_nsec_mtime(const char *root_dir) {
+    char db_dir[1024], src_dir[1024];
+    snprintf(db_dir,  sizeof(db_dir),  "%s/db_idx_hardening", root_dir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src_idx_hardening", root_dir);
+    CHECK(mkdir(src_dir, 0755) == 0, "mkdir src_idx_hardening");
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "open db_idx_hardening");
+    if (!rs) return;
+
+    /* --- Part A (S3-F4): Failed opendir() disables prune_missing and returns error --- */
+    char sub_dir[1200], f_good[1400], f_inner[1400];
+    snprintf(sub_dir, sizeof(sub_dir), "%s/sub_priv", src_dir);
+    CHECK(mkdir(sub_dir, 0755) == 0, "mkdir sub_priv");
+    snprintf(f_good,  sizeof(f_good),  "%s/good.c", src_dir);
+    snprintf(f_inner, sizeof(f_inner), "%s/inner.c", sub_dir);
+    {
+        FILE *fp = fopen(f_good, "wb");
+        CHECK(fp != NULL, "create good.c");
+        if (fp) { fputs("KEEP_GOOD_MARKER_101 = 1;\n", fp); fclose(fp); }
+        fp = fopen(f_inner, "wb");
+        CHECK(fp != NULL, "create inner.c");
+        if (fp) { fputs("KEEP_INNER_MARKER_202 = 2;\n", fp); fclose(fp); }
+    }
+
+    TriPiRecallIndexStats st;
+    int rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                           true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 2u, "S3-F4: initial index (rc=%d indexed=%llu)",
+          rc, (unsigned long long)st.files_indexed);
+
+    if (geteuid() != 0) {
+        CHECK(chmod(sub_dir, 0000) == 0, "S3-F4: chmod 0000 sub_priv");
+        rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                           true, true, false, &st);
+        CHECK(rc < 0 && st.files_deleted == 0u,
+              "S3-F4: unreadable subdir must fail (%d) and MUST NOT prune valid docs (deleted=%llu)",
+              rc, (unsigned long long)st.files_deleted);
+
+        /* Verify inner.c is STILL indexed and retrievable */
+        TriPiRecallHit *hits = NULL;
+        int nh = 0;
+        CHECK(tripi_recall_store_query(rs, "KEEP_INNER_MARKER_202", 21, 4, true, &hits, &nh) == 0 &&
+              nh >= 1 && strstr(hits[0].text, "KEEP_INNER_MARKER_202") != NULL,
+              "S3-F4: inner.c must survive incomplete walk (nh=%d)", nh);
+        tripi_recall_hits_free(hits, nh);
+
+        /* Restore permissions, genuinely delete inner.c, and confirm prune_missing works cleanly */
+        CHECK(chmod(sub_dir, 0755) == 0, "S3-F4: restore chmod 0755 sub_priv");
+        CHECK(unlink(f_inner) == 0, "S3-F4: unlink inner.c");
+        rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                           true, true, false, &st);
+        CHECK(rc == 0 && st.files_deleted == 1u,
+              "S3-F4: clean walk after unlink must prune 1 doc (rc=%d deleted=%llu)",
+              rc, (unsigned long long)st.files_deleted);
+
+        hits = NULL; nh = 0;
+        CHECK(tripi_recall_store_query(rs, "KEEP_INNER_MARKER_202", 21, 4, true, &hits, &nh) == 0 &&
+              nh == 0, "S3-F4: pruned inner.c no longer returned (nh=%d)", nh);
+        tripi_recall_hits_free(hits, nh);
+    }
+
+    /* --- Part B (S3-F5): Deep relative paths >127 B hash-disambiguate without collision --- */
+    char d1[1200], d2[1280], d3[1360], f_deep_a[1500], f_deep_b[1500];
+    snprintf(d1, sizeof(d1), "%s/deep_segment_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", src_dir);
+    snprintf(d2, sizeof(d2), "%s/deep_segment_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", d1);
+    snprintf(d3, sizeof(d3), "%s/deep_segment_cccccccccccccccccccccccccccccccccccccccccccc", d2);
+    CHECK(mkdir(d1, 0755) == 0 && mkdir(d2, 0755) == 0 && mkdir(d3, 0755) == 0, "S3-F5: mkdir deep dirs");
+    snprintf(f_deep_a, sizeof(f_deep_a), "%s/deep_alpha.c", d3);
+    snprintf(f_deep_b, sizeof(f_deep_b), "%s/deep_beta.c",  d3);
+    {
+        /* Exact same size & identical timestamp to prove no collision or false unchanged skip */
+        FILE *fp = fopen(f_deep_a, "wb");
+        CHECK(fp != NULL, "S3-F5: create deep_alpha.c");
+        if (fp) { fputs("DEEP_ALPHA_UNIQUE_555 = 555;\n", fp); fclose(fp); }
+        fp = fopen(f_deep_b, "wb");
+        CHECK(fp != NULL, "S3-F5: create deep_beta.c");
+        if (fp) { fputs("DEEP_BETA_UNIQUE_6666 = 666;\n", fp); fclose(fp); }
+        struct timespec same_ts[2] = { { 1700000100, 123456789 }, { 1700000100, 123456789 } };
+        CHECK(utimensat(AT_FDCWD, f_deep_a, same_ts, 0) == 0 &&
+              utimensat(AT_FDCWD, f_deep_b, same_ts, 0) == 0, "S3-F5: set identical mtimes");
+    }
+
+    rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                       true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 2u,
+          "S3-F5: both >127B deep files must index without colliding (rc=%d indexed=%llu)",
+          rc, (unsigned long long)st.files_indexed);
+
+    TriPiRecallHit *ha = NULL, *hb = NULL;
+    int nha = 0, nhb = 0;
+    CHECK(tripi_recall_store_query(rs, "DEEP_ALPHA_UNIQUE_555", 21, 4, true, &ha, &nha) == 0 &&
+          nha >= 1 && strstr(ha[0].text, "DEEP_ALPHA_UNIQUE_555") != NULL,
+          "S3-F5: deep_alpha.c must be retrievable (nha=%d)", nha);
+    CHECK(tripi_recall_store_query(rs, "DEEP_BETA_UNIQUE_6666", 21, 4, true, &hb, &nhb) == 0 &&
+          nhb >= 1 && strstr(hb[0].text, "DEEP_BETA_UNIQUE_6666") != NULL,
+          "S3-F5: deep_beta.c must be retrievable (nhb=%d)", nhb);
+    if (nha >= 1 && nhb >= 1) {
+        CHECK(strcmp(ha[0].doc_id, hb[0].doc_id) != 0 &&
+              strlen(ha[0].doc_id) <= 127u && strlen(hb[0].doc_id) <= 127u,
+              "S3-F5: deep doc_ids must be distinct and <=127B ('%s' vs '%s')",
+              ha[0].doc_id, hb[0].doc_id);
+    }
+    tripi_recall_hits_free(ha, nha);
+    tripi_recall_hits_free(hb, nhb);
+
+    /* Re-index incrementally without changes -> both deep files remain unchanged */
+    rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                       true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 0u && st.files_unchanged == 3u && st.files_deleted == 0u,
+          "S3-F5: incremental reindex preserves deep keys (rc=%d idx=%llu unch=%llu del=%llu)",
+          rc, (unsigned long long)st.files_indexed, (unsigned long long)st.files_unchanged,
+          (unsigned long long)st.files_deleted);
+
+    /* Deleting only deep_alpha.c prunes only deep_alpha.c, leaving deep_beta.c intact */
+    CHECK(unlink(f_deep_a) == 0, "S3-F5: unlink deep_alpha.c");
+    rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                       true, true, false, &st);
+    CHECK(rc == 0 && st.files_deleted == 1u, "S3-F5: prune only deep_alpha.c (del=%llu)",
+          (unsigned long long)st.files_deleted);
+    ha = NULL; nha = 0; hb = NULL; nhb = 0;
+    CHECK(tripi_recall_store_query(rs, "DEEP_ALPHA_UNIQUE_555", 21, 4, true, &ha, &nha) == 0 && nha == 0,
+          "S3-F5: deleted deep_alpha.c absent");
+    CHECK(tripi_recall_store_query(rs, "DEEP_BETA_UNIQUE_6666", 21, 4, true, &hb, &nhb) == 0 && nhb >= 1,
+          "S3-F5: surviving deep_beta.c still present");
+    tripi_recall_hits_free(ha, nha);
+    tripi_recall_hits_free(hb, nhb);
+
+    /* --- Part C (S3-F6): Same-second same-size edit detected via st_mtim nanoseconds (and reload) --- */
+    char f_nsec[1400];
+    snprintf(f_nsec, sizeof(f_nsec), "%s/same_sec.c", src_dir);
+    {
+        FILE *fp = fopen(f_nsec, "wb");
+        CHECK(fp != NULL, "S3-F6: create same_sec.c");
+        if (fp) { fputs("SAME_SEC_OLD_V1\n", fp); fclose(fp); }
+        struct timespec ts1[2] = { { 1700000123, 100000000 }, { 1700000123, 100000000 } };
+        CHECK(utimensat(AT_FDCWD, f_nsec, ts1, 0) == 0, "S3-F6: set initial nsec mtime");
+    }
+    rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                       true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 1u, "S3-F6: index initial same_sec.c (idx=%llu)",
+          (unsigned long long)st.files_indexed);
+
+    /* Close and reopen store to confirm nanosecond mtime round-trips via FileManifestDisk */
+    tripi_recall_store_close(rs);
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 0, NULL);
+    CHECK(rs != NULL, "S3-F6: reopen store");
+    if (!rs) return;
+
+    /* Same-size (16 B) overwrite within the SAME tv_sec (1700000123) but different tv_nsec */
+    {
+        FILE *fp = fopen(f_nsec, "wb");
+        CHECK(fp != NULL, "S3-F6: overwrite same_sec.c");
+        if (fp) { fputs("SAME_SEC_NEW_V2\n", fp); fclose(fp); }
+        struct timespec ts2[2] = { { 1700000123, 200000000 }, { 1700000123, 200000000 } };
+        CHECK(utimensat(AT_FDCWD, f_nsec, ts2, 0) == 0, "S3-F6: set same-sec different-nsec mtime");
+    }
+    rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                       true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 1u,
+          "S3-F6: same-second same-size edit MUST be re-indexed (rc=%d idx=%llu unch=%llu)",
+          rc, (unsigned long long)st.files_indexed, (unsigned long long)st.files_unchanged);
+
+    TriPiRecallHit *hn = NULL;
+    int nhn = 0;
+    CHECK(tripi_recall_store_query(rs, "SAME_SEC_NEW_V2", 15, 4, true, &hn, &nhn) == 0 &&
+          nhn >= 1 && strstr(hn[0].text, "SAME_SEC_NEW_V2") != NULL,
+          "S3-F6: updated same-second content retrievable (nhn=%d)", nhn);
+    tripi_recall_hits_free(hn, nhn);
+    hn = NULL; nhn = 0;
+    CHECK(tripi_recall_store_query(rs, "SAME_SEC_OLD_V1", 15, 4, true, &hn, &nhn) == 0 && nhn == 0,
+          "S3-F6: stale same-second content tombstoned (nhn=%d)", nhn);
+    tripi_recall_hits_free(hn, nhn);
+
+    /* Unchanged nanosecond mtime skips cleanly on next incremental pass */
+    rc = tripi_recall_store_index_path(rs, src_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+                                       true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 0u && st.files_unchanged == 3u,
+          "S3-F6: unchanged nsec fast-path skips cleanly (idx=%llu unch=%llu)",
+          (unsigned long long)st.files_indexed, (unsigned long long)st.files_unchanged);
+
+    tripi_recall_store_close(rs);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -1619,6 +1806,7 @@ int main(void) {
     test_dynamic_df_tab_growth_and_reload(tmp_dir);
     test_dual_budget_40_60_and_rollover_and_all_auth_modes(tmp_dir);
     test_scope_table_exhaustion_returns_enospc(tmp_dir);
+    test_index_walk_errors_deep_paths_and_nsec_mtime(tmp_dir);
 
     rm_tree(tmp_dir);
 

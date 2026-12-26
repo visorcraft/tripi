@@ -103,7 +103,7 @@ typedef struct {
 
     /* Immutable while state == EXEC_SLOT_ACTIVE (published via release/acquire on state). */
     int                      n_slices;
-    int                      nt_arg;
+    _Atomic int              nt_arg;
     bool                     is_range;
     TriPiExecTaskFn          fn;
     void                    *ctx;
@@ -297,7 +297,7 @@ static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice,
         return;
     }
 
-    const int nt = slot->nt_arg;
+    const int nt = atomic_load_explicit(&slot->nt_arg, memory_order_relaxed);
     if (slot->items && slot->n_items > 0) {
         for (int k = 0; k < slot->n_items; k++) {
             if (slot->items[k].fn) slot->items[k].fn(slice, nt, slot->items[k].ctx);
@@ -319,6 +319,8 @@ static bool exec_try_steal_slot(TriPiExecutor *ex, int s, int worker_tid) {
     uint64_t st = atomic_load_explicit(&slot->state, memory_order_acquire);
     for (;;) {
         if ((st & EXEC_SLOT_STATUS_MASK) != EXEC_SLOT_ACTIVE) return false;
+        int nt_arg = atomic_load_explicit(&slot->nt_arg, memory_order_relaxed);
+        if (worker_tid < 0 || worker_tid >= nt_arg) return false;
         if (atomic_load_explicit(&slot->hint_unclaimed, memory_order_relaxed) <= 0) return false;
         uint64_t next = st + EXEC_SLOT_REF_INC;
         if (atomic_compare_exchange_weak_explicit(&slot->state, &st, next,
@@ -327,13 +329,16 @@ static bool exec_try_steal_slot(TriPiExecutor *ex, int s, int worker_tid) {
         }
     }
 
-    int slice = atomic_fetch_add_explicit(&slot->next_slice, 1, memory_order_relaxed);
     bool ran = false;
-    if (slice < slot->n_slices) {
-        atomic_fetch_sub_explicit(&slot->hint_unclaimed, 1, memory_order_relaxed);
-        exec_run_slot_slice(ex, slot, slice, worker_tid);
-        atomic_fetch_sub_explicit(&slot->remaining, 1, memory_order_release);
-        ran = true;
+    int nt_arg = atomic_load_explicit(&slot->nt_arg, memory_order_relaxed);
+    if (worker_tid >= 0 && worker_tid < nt_arg) {
+        int slice = atomic_fetch_add_explicit(&slot->next_slice, 1, memory_order_relaxed);
+        if (slice < slot->n_slices) {
+            atomic_fetch_sub_explicit(&slot->hint_unclaimed, 1, memory_order_relaxed);
+            exec_run_slot_slice(ex, slot, slice, worker_tid);
+            atomic_fetch_sub_explicit(&slot->remaining, 1, memory_order_release);
+            ran = true;
+        }
     }
     atomic_fetch_sub_explicit(&slot->state, EXEC_SLOT_REF_INC, memory_order_release);
     return ran;
@@ -356,7 +361,7 @@ static bool exec_worker_try_steal_one(TriPiExecutor *ex, int worker_tid, int *cu
     return false;
 }
 
-static bool exec_has_stealable_work(TriPiExecutor *ex) {
+static bool exec_has_stealable_work(TriPiExecutor *ex, int worker_tid) {
     uint64_t mask = atomic_load_explicit(&ex->active_mask, memory_order_acquire);
     while (mask != 0ULL) {
         int s = __builtin_ctzll(mask);
@@ -364,6 +369,8 @@ static bool exec_has_stealable_work(TriPiExecutor *ex) {
         ExecJobSlot *slot = &ex->slots[s];
         uint64_t st = atomic_load_explicit(&slot->state, memory_order_acquire);
         if ((st & EXEC_SLOT_STATUS_MASK) == EXEC_SLOT_ACTIVE &&
+            worker_tid >= 0 &&
+            worker_tid < atomic_load_explicit(&slot->nt_arg, memory_order_relaxed) &&
             atomic_load_explicit(&slot->hint_unclaimed, memory_order_relaxed) > 0) {
             return true;
         }
@@ -404,7 +411,7 @@ static void *exec_worker_main(void *arg) {
         atomic_fetch_add_explicit(&ex->sleep_events, 1u, memory_order_relaxed);
         while (!atomic_load_explicit(&ex->stop, memory_order_acquire) &&
                atomic_load_explicit(&ex->submit_seq, memory_order_seq_cst) == seen_seq &&
-               !exec_has_stealable_work(ex)) {
+               !exec_has_stealable_work(ex, tid)) {
             pthread_cond_wait(&ex->sleep_cv, &ex->sleep_mu);
         }
         seen_seq = atomic_load_explicit(&ex->submit_seq, memory_order_acquire);
@@ -516,6 +523,7 @@ TriPiExecutor *tripi_executor_create(const TriPiExecutorConfig *cfg) {
         atomic_init(&ex->slots[s].hint_unclaimed, 0);
         atomic_init(&ex->slots[s].next_slice, 0);
         atomic_init(&ex->slots[s].remaining, 0);
+        atomic_init(&ex->slots[s].nt_arg, 0);
         for (int i = 0; i < TRIPI_EXEC_MAX_THREADS; i++) {
             atomic_init(&ex->slots[s].slice_busy_ns[i], 0u);
         }
@@ -722,7 +730,7 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
 
     ExecJobSlot *slot = &ex->slots[slot_idx];
     slot->n_slices    = nt;
-    slot->nt_arg      = nt;
+    atomic_store_explicit(&slot->nt_arg, nt, memory_order_relaxed);
     slot->is_range    = false;
     slot->fn          = fn;
     slot->ctx         = ctx;
@@ -889,7 +897,7 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
 
     ExecJobSlot *slot = &ex->slots[slot_idx];
     slot->n_slices    = n_chunks;
-    slot->nt_arg      = nt;
+    atomic_store_explicit(&slot->nt_arg, nt, memory_order_relaxed);
     slot->is_range    = true;
     slot->fn          = NULL;
     slot->ctx         = ctx;
@@ -898,7 +906,7 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     slot->range_fn    = fn;
     slot->range_total = total;
     slot->range_chunk = chunk;
-    for (int i = 0; i < ex->spawned_threads; i++) {
+    for (int i = 0; i < nt; i++) {
         atomic_store_explicit(&slot->slice_busy_ns[i], 0u, memory_order_relaxed);
     }
     atomic_store_explicit(&slot->next_slice, 0, memory_order_relaxed);
@@ -956,7 +964,7 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
 
     uint64_t max_b = 0u, sum_b = 0u;
     int active_buckets = 0;
-    for (int i = 0; i < ex->spawned_threads; i++) {
+    for (int i = 0; i < nt; i++) {
         uint64_t b = atomic_load_explicit(&slot->slice_busy_ns[i], memory_order_relaxed);
         if (b > 0u) active_buckets++;
         if (b > max_b) max_b = b;

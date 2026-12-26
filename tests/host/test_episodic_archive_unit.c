@@ -2343,6 +2343,186 @@ static void test_dual_scoped_query_auth_modes_and_rollover(void) {
     rm_tree(state_dir);
 }
 
+/* ============================================================================
+ * Test 10: Repo Tombstone/Delete Cache Invalidation (S1-F1) &
+ *          Mixed Private+Repo Custom Callback Non-Cacheability (S1-F2)
+ * ============================================================================ */
+typedef struct {
+    atomic_int version;
+    atomic_int query_calls;
+} CustomRepoQueryCtx;
+
+static int custom_repo_query_cb(void *vctx, const TriPiRecallScope *scope,
+                                const char *query, size_t query_len,
+                                int top_k, bool allow_fm,
+                                TriPiRecallHit **out_hits, int *out_n_hits) {
+    (void)query; (void)query_len; (void)top_k; (void)allow_fm;
+    CustomRepoQueryCtx *c = (CustomRepoQueryCtx *)vctx;
+    atomic_fetch_add(&c->query_calls, 1);
+    int ver = atomic_load(&c->version);
+    TriPiRecallHit *h = (TriPiRecallHit *)calloc(1, sizeof(TriPiRecallHit));
+    if (!h) return -ENOMEM;
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "CUSTOM_REPO_VERSION_%d_ALLOW_REPO_%d",
+                     ver, scope->allow_repo ? 1 : 0);
+    h[0].chunk_id = ver;
+    snprintf(h[0].doc_id, sizeof(h[0].doc_id), "custom_repo.md");
+    h[0].text = strdup(buf);
+    h[0].text_len = (size_t)n;
+    h[0].is_private = false;
+    *out_hits = h;
+    *out_n_hits = 1;
+    return 0;
+}
+
+static void test_repo_delete_cache_invalidation_and_mixed_custom_cacheability(void) {
+    /* Part A (S1-F1): Deleted/tombstoned & replaced repo docs invalidate episodic search cache */
+    char db_dir[256], state_dir[256];
+    make_tmp_dir(db_dir, sizeof(db_dir), "s1f1_db");
+    make_tmp_dir(state_dir, sizeof(state_dir), "s1f1_st");
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    CHECK(rs != NULL, "S1-F1: open recall store");
+
+    TriPiEpisodicConfig cfg;
+    tripi_episodic_config_default(&cfg);
+    cfg.enabled = true;
+    snprintf(cfg.state_dir, sizeof(cfg.state_dir), "%s", state_dir);
+
+    TriPiEpisodicBackendOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.recall_store = rs;
+
+    TriPiEpisodicArchive *arch = tripi_episodic_archive_create(&cfg, &ops, NULL, 0);
+    CHECK(arch != NULL, "S1-F1: create episodic archive");
+
+    TriPiRecallScope sc_repo = tripi_recall_scope_repo();
+    TriPiRecallScope sc_mix;
+    CHECK(tripi_recall_scope_init_conversation(&sc_mix, "tenant_s1", "conv_mix", true) == 0,
+          "S1-F1: init mixed private+repo scope");
+
+    const char *doc_v1 = "REPO_TOMBSTONE_MARKER_777: initial repo knowledge payload.\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_repo, "ephemeral_repo.md", doc_v1, strlen(doc_v1),
+                                          NULL, NULL, 1200, 128) >= 1, "S1-F1: ingest repo doc");
+
+    /* Warm cache for BOTH repo scope and mixed private+repo scope */
+    const char *q = "REPO_TOMBSTONE_MARKER_777";
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "REPO_TOMBSTONE_MARKER_777"), "S1-F1: repo miss populates cache");
+    tripi_recall_hits_free(hits, nh);
+
+    TriPiEpisodicStats st_before, st_after;
+    tripi_episodic_get_stats(arch, &st_before);
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "REPO_TOMBSTONE_MARKER_777"), "S1-F1: repo 2nd query hits cache");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch, &st_after);
+    CHECK(st_after.search_cache_hits == st_before.search_cache_hits + 1u,
+          "S1-F1: repo 2nd query must hit search cache");
+
+    CHECK(tripi_episodic_query_scoped(arch, &sc_mix, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "REPO_TOMBSTONE_MARKER_777"), "S1-F1: mixed 1st query");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch, &st_before);
+    CHECK(tripi_episodic_query_scoped(arch, &sc_mix, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "REPO_TOMBSTONE_MARKER_777"), "S1-F1: mixed 2nd query hits cache");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch, &st_after);
+    CHECK(st_after.search_cache_hits == st_before.search_cache_hits + 1u,
+          "S1-F1: mixed private+repo query with recall_store must hit search cache");
+
+    /* Delete/tombstone repo doc: chunk count stays equal, mutation_gen strictly increments! */
+    uint64_t chunks_before = tripi_recall_store_chunk_count(rs);
+    uint64_t gen_before    = tripi_recall_store_mutation_gen(rs);
+    CHECK(tripi_recall_store_delete_doc(rs, "ephemeral_repo.md") >= 1, "S1-F1: delete repo doc");
+    CHECK(tripi_recall_store_chunk_count(rs) == chunks_before,
+          "S1-F1: tombstone leaves table chunk count unchanged");
+    CHECK(tripi_recall_store_mutation_gen(rs) > gen_before,
+          "S1-F1: delete_doc must increment repo mutation_gen");
+
+    /* Neither repo nor mixed private+repo query may serve the deleted doc from cache! */
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          !hits_contain(hits, nh, "REPO_TOMBSTONE_MARKER_777"),
+          "S1-F1: deleted repo doc must NOT be served from repo search cache");
+    tripi_recall_hits_free(hits, nh);
+
+    CHECK(tripi_episodic_query_scoped(arch, &sc_mix, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          !hits_contain(hits, nh, "REPO_TOMBSTONE_MARKER_777"),
+          "S1-F1: deleted repo doc must NOT be served from mixed search cache");
+    tripi_recall_hits_free(hits, nh);
+
+    /* Re-ingest replacement content under same doc_id -> immediately visible */
+    const char *doc_v2 = "REPO_TOMBSTONE_MARKER_777 REPO_REPLACED_V2_888: updated repo doc.\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_repo, "ephemeral_repo.md", doc_v2, strlen(doc_v2),
+                                          NULL, NULL, 1200, 128) >= 1, "S1-F1: re-ingest repo doc");
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo, q, strlen(q), 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "REPO_REPLACED_V2_888"),
+          "S1-F1: replaced repo doc immediately visible after cache invalidation");
+    tripi_recall_hits_free(hits, nh);
+
+    tripi_episodic_archive_destroy(arch);
+    tripi_recall_store_close(rs);
+    rm_tree(db_dir);
+    rm_tree(state_dir);
+
+    /* Part B (S1-F2): Mixed private+repo query with custom unversioned ops.query_scoped MUST NOT cache */
+    CustomRepoQueryCtx cctx;
+    atomic_init(&cctx.version, 1);
+    atomic_init(&cctx.query_calls, 0);
+
+    TriPiEpisodicConfig cfg2;
+    tripi_episodic_config_default(&cfg2);
+    cfg2.enabled = true;
+
+    TriPiEpisodicBackendOps ops2;
+    memset(&ops2, 0, sizeof(ops2));
+    ops2.ctx          = &cctx;
+    ops2.query_scoped = custom_repo_query_cb;
+
+    TriPiEpisodicArchive *arch2 = tripi_episodic_archive_create(&cfg2, &ops2, NULL, 0);
+    CHECK(arch2 != NULL, "S1-F2: create archive with custom query_scoped");
+
+    TriPiRecallScope sc_priv_repo, sc_priv_only;
+    CHECK(tripi_recall_scope_init_conversation(&sc_priv_repo, "t_custom", "c_mix", true) == 0, "init sc_priv_repo");
+    CHECK(tripi_recall_scope_init_conversation(&sc_priv_only, "t_custom", "c_only", false) == 0, "init sc_priv_only");
+
+    /* Mixed private+repo with custom callback: MUST bypass cache so v1 -> v2 mutation is seen */
+    CHECK(tripi_episodic_query_scoped(arch2, &sc_priv_repo, "alpha", 5, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "CUSTOM_REPO_VERSION_1_ALLOW_REPO_1"),
+          "S1-F2: first mixed custom query sees v1");
+    tripi_recall_hits_free(hits, nh);
+
+    atomic_store(&cctx.version, 2);
+    tripi_episodic_get_stats(arch2, &st_before);
+    CHECK(tripi_episodic_query_scoped(arch2, &sc_priv_repo, "alpha", 5, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "CUSTOM_REPO_VERSION_2_ALLOW_REPO_1"),
+          "S1-F2: second mixed custom query must NOT serve stale v1 from cache");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch2, &st_after);
+    CHECK(st_after.search_cache_hits == st_before.search_cache_hits &&
+          atomic_load(&cctx.query_calls) == 2,
+          "S1-F2: mixed private+repo custom callback must not populate/hit search cache");
+
+    /* Pure private scope (allow_repo=false) with custom callback remains cacheable */
+    CHECK(tripi_episodic_query_scoped(arch2, &sc_priv_only, "beta", 4, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "CUSTOM_REPO_VERSION_2_ALLOW_REPO_0"),
+          "S1-F2: first pure-private custom query");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch2, &st_before);
+    CHECK(tripi_episodic_query_scoped(arch2, &sc_priv_only, "beta", 4, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "CUSTOM_REPO_VERSION_2_ALLOW_REPO_0"),
+          "S1-F2: second pure-private custom query hits cache");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch2, &st_after);
+    CHECK(st_after.search_cache_hits == st_before.search_cache_hits + 1u &&
+          atomic_load(&cctx.query_calls) == 3,
+          "S1-F2: pure-private scope remains cacheable");
+
+    tripi_episodic_archive_destroy(arch2);
+}
+
 int main(void) {
     test_config_defaults_and_pressure();
     test_capture_provenance_and_refusals();
@@ -2353,6 +2533,7 @@ int main(void) {
     test_restart_recovery_caps_compaction_and_http_handler();
     test_12_turn_recovery_2048_budget_and_nonblocking_owner();
     test_dual_scoped_query_auth_modes_and_rollover();
+    test_repo_delete_cache_invalidation_and_mixed_custom_cacheability();
 
     int passed = atomic_load(&g_pass);
     int failed = atomic_load(&g_fail);

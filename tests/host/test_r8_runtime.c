@@ -1089,6 +1089,86 @@ static void test_shared_executor_work_stealing_parallel(void) {
     printf("ok (9) shared work-stealing executor: concurrent dispatch, parallel-for stealing, nested dispatch\n");
 }
 
+typedef struct {
+    int            *hits;
+    uint64_t       *per_worker_sum; /* sized strictly to active_limit */
+    int             active_limit;
+    _Atomic int     oob_tid_seen;
+    _Atomic int     tid_mask;
+} ActiveBoundRangeCtx;
+
+static void active_bound_range_fn(int start, int end, int worker_tid, void *p) {
+    ActiveBoundRangeCtx *c = (ActiveBoundRangeCtx *)p;
+    if (worker_tid < 0 || worker_tid >= c->active_limit) {
+        atomic_fetch_add_explicit(&c->oob_tid_seen, 1, memory_order_relaxed);
+        return;
+    }
+    atomic_fetch_or_explicit(&c->tid_mask, (1 << worker_tid), memory_order_relaxed);
+    uint64_t local = 0u;
+    for (int i = start; i < end; i++) {
+        c->hits[i] += 1;
+        local += (uint64_t)(i + 1);
+    }
+    /* Non-atomic per-worker accumulator: safe ONLY if each worker_tid < active_limit and exclusive.
+     * Note: caller thread uses worker_tid=0 and workers use distinct 1..active_limit-1. */
+    c->per_worker_sum[worker_tid] += local;
+}
+
+static void test_parallel_active_threads_tid_bound(void) {
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 6;
+    cfg.spin_limit = 32;
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    assert(ex != NULL);
+
+    enum { N = 4096 };
+    int hits[N];
+    const uint64_t expected_sum = (uint64_t)N * (uint64_t)(N + 1) / 2ULL;
+    const int active_seq[] = { 2, 3, 1, 4, 2, 6 };
+
+    for (size_t si = 0; si < sizeof(active_seq) / sizeof(active_seq[0]); si++) {
+        int act = active_seq[si];
+        assert(tripi_executor_set_active_threads(ex, act) == act);
+        tripi_executor_reset_stats(ex);
+
+        uint64_t *per_worker = (uint64_t *)calloc((size_t)act, sizeof(uint64_t));
+        assert(per_worker != NULL);
+
+        for (int round = 0; round < 20; round++) {
+            memset(hits, 0, sizeof(hits));
+            memset(per_worker, 0, (size_t)act * sizeof(uint64_t));
+            ActiveBoundRangeCtx ctx;
+            ctx.hits           = hits;
+            ctx.per_worker_sum = per_worker;
+            ctx.active_limit   = act;
+            atomic_init(&ctx.oob_tid_seen, 0);
+            atomic_init(&ctx.tid_mask, 0);
+
+            tripi_executor_dispatch_parallel(ex, N, 16, active_bound_range_fn, &ctx);
+
+            assert(atomic_load(&ctx.oob_tid_seen) == 0);
+            int mask = atomic_load(&ctx.tid_mask);
+            int allowed = (1 << act) - 1;
+            assert((mask & ~allowed) == 0);
+            uint64_t got_sum = 0u;
+            for (int w = 0; w < act; w++) got_sum += per_worker[w];
+            assert(got_sum == expected_sum);
+            for (int i = 0; i < N; i++) assert(hits[i] == 1);
+        }
+
+        TriPiExecutorStats st;
+        tripi_executor_get_stats(ex, &st);
+        for (int w = act; w < 6; w++) {
+            assert(st.worker_busy_ns[w] == 0u);
+        }
+        free(per_worker);
+    }
+
+    tripi_executor_destroy(ex);
+    printf("ok (9b) dispatch_parallel enforces worker_tid < active_threads (S2-F2)\n");
+}
+
 /* ============================================================================
  * 10. 64 Sequential & 16 Simultaneous Executors Affinity Restoration (No TLS Cap)
  * ============================================================================ */
@@ -1301,6 +1381,7 @@ int main(void) {
     test_split_range_width_and_multi_executor_affinity();
     test_two_independent_executors_parallel();
     test_shared_executor_work_stealing_parallel();
+    test_parallel_active_threads_tid_bound();
     test_64_executors_affinity_and_guard();
     test_math_neon_parity();
     test_vk_ctx_cases_all();

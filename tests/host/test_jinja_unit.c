@@ -1195,6 +1195,49 @@ static void test_phase2b_hardening(void) {
     g_pass++;
 }
 
+/* ============================================================================
+ * 12. String Method Edge Cases: UTF-8 strip (S1-F3), split/rsplit maxsplit
+ *     remainder whitespace (S1-F4), negative replace count (S1-F5)
+ * ============================================================================ */
+
+static void test_codex_string_method_fixes(void) {
+    /* S1-F3: UTF-8 code-point aware strip/lstrip/rstrip/trim */
+    render_simple_expect("{{ '\xC3\xA0x'.lstrip('\xC3\xA9') }}", NULL, "\xC3\xA0x", "s1f3_lstrip_shared_lead");
+    render_simple_expect("{{ 'x\xC3\xA0'.rstrip('\xC3\xA9') }}", NULL, "x\xC3\xA0", "s1f3_rstrip_shared_lead");
+    render_simple_expect("{{ '\xC3\xA9\xC3\xA0x\xC3\xA9'.strip('\xC3\xA9') }}", NULL, "\xC3\xA0x", "s1f3_strip_utf8");
+    render_simple_expect("{{ '\xC3\xA9\xC3\xA0x\xC3\xA9' | trim('\xC3\xA9') }}", NULL, "\xC3\xA0x", "s1f3_trim_filter_utf8");
+    render_simple_expect("{{ '\xF0\x9F\x9A\x80\xE4\xB8\xADhi\xE4\xB8\xAD\xF0\x9F\x9A\x80'.strip('\xF0\x9F\x9A\x80\xE4\xB8\xAD') }}",
+                         NULL, "hi", "s1f3_strip_3b_4b_utf8");
+    render_simple_expect("{{ '\xE4\xB8\xADx\xE4\xB8\xAD'.strip('\xE4\xB8\x81') }}",
+                         NULL, "\xE4\xB8\xADx\xE4\xB8\xAD", "s1f3_strip_3b_shared_prefix");
+    render_simple_expect("{{ ' a\xC3\xA9" "hi\xC3\xA9" "b '.strip(' ab\xC3\xA9') }}",
+                         NULL, "hi", "s1f3_strip_mixed_ascii_utf8");
+
+    /* S1-F4: Whitespace split/rsplit preserves untouched remainder whitespace on maxsplit */
+    render_simple_expect("{{ '  a  b  c  '.split(none, 0) | tojson }}", NULL, "[\"a  b  c  \"]", "s1f4_split_max0");
+    render_simple_expect("{{ '  a  b  c  '.split(none, 1) | tojson }}", NULL, "[\"a\", \"b  c  \"]", "s1f4_split_max1");
+    render_simple_expect("{{ '  a  b  c  '.split(none, 2) | tojson }}", NULL, "[\"a\", \"b\", \"c  \"]", "s1f4_split_max2");
+    render_simple_expect("{{ '  a  b  c  '.split(none, 3) | tojson }}", NULL, "[\"a\", \"b\", \"c\"]", "s1f4_split_max3");
+    render_simple_expect("{{ '   '.split(none, 0) | tojson }}", NULL, "[]", "s1f4_split_ws_only");
+    render_simple_expect("{{ '  a  b  c  '.rsplit(none, 0) | tojson }}", NULL, "[\"  a  b  c\"]", "s1f4_rsplit_max0");
+    render_simple_expect("{{ '  a  b  c  '.rsplit(none, 1) | tojson }}", NULL, "[\"  a  b\", \"c\"]", "s1f4_rsplit_max1");
+    render_simple_expect("{{ '  a  b  c  '.rsplit(none, 2) | tojson }}", NULL, "[\"  a\", \"b\", \"c\"]", "s1f4_rsplit_max2");
+    render_simple_expect("{{ '  a  b  c  '.rsplit(none, 3) | tojson }}", NULL, "[\"a\", \"b\", \"c\"]", "s1f4_rsplit_max3");
+    render_simple_expect("{{ '   '.rsplit(none, 0) | tojson }}", NULL, "[]", "s1f4_rsplit_ws_only");
+
+    /* S1-F5: Negative replace count means unlimited; count == 0 performs zero replacements */
+    render_simple_expect("{{ 'aaa'.replace('a', 'b', -1) }}", NULL, "bbb", "s1f5_replace_neg1");
+    render_simple_expect("{{ 'aaa'.replace('a', 'b', -42) }}", NULL, "bbb", "s1f5_replace_neg42");
+    render_simple_expect("{{ 'aaa'.replace('a', 'b', 0) }}", NULL, "aaa", "s1f5_replace_zero");
+    render_simple_expect("{{ 'aaa'.replace('a', 'b', 2) }}", NULL, "bba", "s1f5_replace_pos2");
+    render_simple_expect("{{ 'ab'.replace('', '-', -1) }}", NULL, "-a-b-", "s1f5_replace_empty_neg1");
+    render_simple_expect("{{ 'ab'.replace('', '-', 0) }}", NULL, "ab", "s1f5_replace_empty_zero");
+    render_simple_expect("{{ 'aaa' | replace('a', 'b', -1) }}", NULL, "bbb", "s1f5_filter_replace_neg1");
+    render_simple_expect("{{ 'aaa' | replace('a', 'b', 0) }}", NULL, "aaa", "s1f5_filter_replace_zero");
+
+    g_pass++;
+}
+
 int main(int argc, char **argv) {
     const char *fixture_dir = (argc > 1 && argv[1][0]) ? argv[1] : "tests/host/fixtures/jinja";
 
@@ -1209,6 +1252,7 @@ int main(int argc, char **argv) {
     test_resource_and_budget_limits();
     test_cache_digest_sensitivity();
     test_phase2b_hardening();
+    test_codex_string_method_fixes();
 
     printf("[test_jinja_unit] %d suites passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

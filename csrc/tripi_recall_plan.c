@@ -141,8 +141,10 @@ typedef struct {
 typedef struct {
     char    doc_id[128];
     int64_t mtime_sec;
+    int64_t mtime_nsec;
     int64_t file_size;
     char    sha256_hex[TRIPI_SHA256_HEX];
+    bool    has_mtime_nsec;
 } FileManifestEntry;
 
 /* Open-addressed Corpus Document-Frequency table for real-time IDF distillation */
@@ -176,9 +178,10 @@ struct TriPiRecallStore {
     char    lib_dir[1024];
     char    mdb_lib_path[1280];
     char    embed_gguf_path[1024];
-    int64_t next_cid;
-    int64_t next_pos;
-    int     embed_dim;
+    int64_t  next_cid;
+    int64_t  next_pos;
+    uint64_t mutation_gen;
+    int      embed_dim;
     bool    meta_dirty;
     bool    table_dirty;
     bool    is_partition;
@@ -874,12 +877,16 @@ typedef struct {
     uint32_t val;
 } RecallDfDisk;
 
+#define FILE_MANIFEST_FLAG_HAS_NSEC 1u
+
 typedef struct {
-    int64_t mtime_sec;
-    int64_t file_size;
-    char    doc_id[128];
-    char    sha256_hex[65];
-    uint8_t pad[7];
+    int64_t  mtime_sec;
+    int64_t  file_size;
+    char     doc_id[128];
+    char     sha256_hex[65];
+    uint8_t  flags;
+    uint8_t  pad[2];
+    uint32_t mtime_nsec;
 } FileManifestDisk;
 
 _Static_assert(sizeof(TriPiRecallMetaHdr) == 64u, "TriPiRecallMetaHdr must be 64 bytes");
@@ -1034,6 +1041,12 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
         fm.doc_id[sizeof(fm.doc_id) - 1u] = '\0';
         memcpy(fm.sha256_hex, rs->manifest[i].sha256_hex, sizeof(fm.sha256_hex));
         fm.sha256_hex[sizeof(fm.sha256_hex) - 1u] = '\0';
+        if (rs->manifest[i].has_mtime_nsec &&
+            rs->manifest[i].mtime_nsec >= 0 &&
+            rs->manifest[i].mtime_nsec < 1000000000LL) {
+            fm.flags      = FILE_MANIFEST_FLAG_HAS_NSEC;
+            fm.mtime_nsec = (uint32_t)rs->manifest[i].mtime_nsec;
+        }
         memcpy(payload + off, &fm, sizeof(fm));
         off += sizeof(fm);
     }
@@ -1262,8 +1275,11 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
                 FileManifestDisk dm;
                 memcpy(&dm, payload + off, sizeof(dm));
                 off += sizeof(dm);
-                fm[i].mtime_sec = dm.mtime_sec;
-                fm[i].file_size = dm.file_size;
+                fm[i].mtime_sec      = dm.mtime_sec;
+                fm[i].file_size      = dm.file_size;
+                fm[i].mtime_nsec     = (int64_t)dm.mtime_nsec;
+                fm[i].has_mtime_nsec = ((dm.flags & FILE_MANIFEST_FLAG_HAS_NSEC) != 0u &&
+                                        dm.mtime_nsec < 1000000000u);
                 memcpy(fm[i].doc_id, dm.doc_id, sizeof(fm[i].doc_id));
                 fm[i].doc_id[sizeof(fm[i].doc_id) - 1u] = '\0';
                 memcpy(fm[i].sha256_hex, dm.sha256_hex, sizeof(fm[i].sha256_hex));
@@ -2383,6 +2399,14 @@ uint64_t tripi_recall_store_chunk_count(TriPiRecallStore *rs) {
     return cnt;
 }
 
+uint64_t tripi_recall_store_mutation_gen(TriPiRecallStore *rs) {
+    if (!rs) return 0;
+    pthread_rwlock_rdlock(&rs->lock);
+    uint64_t gen = rs->mutation_gen;
+    pthread_rwlock_unlock(&rs->lock);
+    return gen;
+}
+
 int tripi_recall_store_embed_dim(const TriPiRecallStore *rs) {
     return rs ? rs->embed_dim : 0;
 }
@@ -2602,6 +2626,7 @@ static int tripi_recall_store_ingest_impl(
         rs->next_cid = base_cid + (int64_t)n_rows;
         rs->next_pos = base_pos + rel_pos;
         rs->meta_dirty = true;
+        rs->mutation_gen++;
     }
     pthread_rwlock_unlock(&rs->lock);
 
@@ -2641,6 +2666,7 @@ int tripi_recall_store_delete_doc(TriPiRecallStore *rs, const char *doc_id) {
             deleted_cnt++;
         }
     }
+    bool manifest_removed = false;
     for (size_t i = 0; i < rs->n_manifest; i++) {
         if (strcmp(rs->manifest[i].doc_id, doc_id) == 0) {
             if (i + 1u < rs->n_manifest) {
@@ -2648,10 +2674,14 @@ int tripi_recall_store_delete_doc(TriPiRecallStore *rs, const char *doc_id) {
             }
             rs->n_manifest--;
             rs->meta_dirty = true;
+            manifest_removed = true;
             break;
         }
     }
-    if (deleted_cnt > 0) rs->meta_dirty = true;
+    if (deleted_cnt > 0 || manifest_removed) {
+        rs->meta_dirty = true;
+        rs->mutation_gen++;
+    }
     pthread_rwlock_unlock(&rs->lock);
     return deleted_cnt;
 }
@@ -2709,19 +2739,82 @@ typedef struct {
     char                 **seen;
     size_t                 n_seen;
     size_t                 cap_seen;
+    int                    walk_err;
 } RecallIdxWalk;
+
+static inline int64_t stat_mtime_sec(const struct stat *st) {
+#if defined(__APPLE__)
+    return (int64_t)st->st_mtimespec.tv_sec;
+#else
+    return (int64_t)st->st_mtim.tv_sec;
+#endif
+}
+
+static inline int64_t stat_mtime_nsec(const struct stat *st) {
+#if defined(__APPLE__)
+    return (int64_t)st->st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static void idx_record_walk_err(RecallIdxWalk *w, int err) {
+    if (w && err != 0 && w->walk_err == 0) {
+        w->walk_err = (err < 0) ? err : -err;
+    }
+}
+
+static int idx_format_doc_key(const char *rel_path, char out_key[128]) {
+    if (!rel_path || !rel_path[0]) return -EINVAL;
+    int n = snprintf(out_key, 128u, "%s", rel_path);
+    if (n <= 0) return -EINVAL;
+    if ((size_t)n < 128u) return 0;
+
+    /* Relative path exceeds 127-byte doc_id cap: deterministically hash-disambiguate
+     * with a 32-hex (128-bit) SHA-256 suffix fitting strictly within 127 bytes so
+     * distinct deep paths never collide or overwrite each other. */
+    size_t rel_len = (size_t)n;
+    char path_sha[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(rel_path, rel_len, path_sha);
+
+    const char *slash = strrchr(rel_path, '/');
+    const char *base  = (slash && slash[1]) ? (slash + 1) : NULL;
+    size_t base_len   = base ? strlen(base) : 0u;
+    if (base && base_len > 0u && base_len <= 44u) {
+        /* "<prefix>.../<base>#<32hex>" <= (90 - base_len) + 4 + base_len + 1 + 32 = 127 */
+        size_t prefix_max = 90u - base_len;
+        size_t prefix_len = tripi_utf8_snap_boundary(rel_path, rel_len, prefix_max);
+        n = snprintf(out_key, 128u, "%.*s.../%s#%.32s",
+                     (int)prefix_len, rel_path, base, path_sha);
+    } else {
+        /* "<prefix>#<32hex>" <= 94 + 1 + 32 = 127 */
+        size_t prefix_len = tripi_utf8_snap_boundary(rel_path, rel_len, 94u);
+        n = snprintf(out_key, 128u, "%.*s#%.32s",
+                     (int)prefix_len, rel_path, path_sha);
+    }
+    if (n <= 0 || (size_t)n >= 128u) return -ENAMETOOLONG;
+    if (tripi_recall_doc_id_has_reserved_ep(out_key)) return -EPERM;
+    return 0;
+}
 
 static void idx_seen_add(RecallIdxWalk *w, const char *doc_id) {
     if (!w || !doc_id || !doc_id[0]) return;
     if (w->n_seen >= w->cap_seen) {
         size_t nc = w->cap_seen ? (w->cap_seen * 2u) : 128u;
         char **ns = (char **)realloc(w->seen, nc * sizeof(char *));
-        if (!ns) return;
+        if (!ns) {
+            idx_record_walk_err(w, -ENOMEM);
+            return;
+        }
         w->seen     = ns;
         w->cap_seen = nc;
     }
     char *cp = strdup(doc_id);
-    if (cp) w->seen[w->n_seen++] = cp;
+    if (!cp) {
+        idx_record_walk_err(w, -ENOMEM);
+        return;
+    }
+    w->seen[w->n_seen++] = cp;
 }
 
 static bool idx_manifest_lookup_copy(TriPiRecallStore *rs, const char *doc_id, FileManifestEntry *out) {
@@ -2739,12 +2832,15 @@ static bool idx_manifest_lookup_copy(TriPiRecallStore *rs, const char *doc_id, F
 }
 
 static void idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
-                                int64_t mtime_sec, int64_t file_size, const char sha[TRIPI_SHA256_HEX]) {
+                                int64_t mtime_sec, int64_t mtime_nsec, int64_t file_size,
+                                const char sha[TRIPI_SHA256_HEX]) {
     pthread_rwlock_wrlock(&rs->lock);
     for (size_t i = 0; i < rs->n_manifest; i++) {
         if (strcmp(rs->manifest[i].doc_id, doc_id) == 0) {
-            rs->manifest[i].mtime_sec = mtime_sec;
-            rs->manifest[i].file_size = file_size;
+            rs->manifest[i].mtime_sec      = mtime_sec;
+            rs->manifest[i].mtime_nsec     = mtime_nsec;
+            rs->manifest[i].has_mtime_nsec = (mtime_nsec >= 0 && mtime_nsec < 1000000000LL);
+            rs->manifest[i].file_size      = file_size;
             memcpy(rs->manifest[i].sha256_hex, sha, TRIPI_SHA256_HEX);
             rs->meta_dirty = true;
             pthread_rwlock_unlock(&rs->lock);
@@ -2761,8 +2857,10 @@ static void idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
     FileManifestEntry *e = &rs->manifest[rs->n_manifest++];
     memset(e, 0, sizeof(*e));
     snprintf(e->doc_id, sizeof(e->doc_id), "%s", doc_id);
-    e->mtime_sec = mtime_sec;
-    e->file_size = file_size;
+    e->mtime_sec      = mtime_sec;
+    e->mtime_nsec     = mtime_nsec;
+    e->has_mtime_nsec = (mtime_nsec >= 0 && mtime_nsec < 1000000000LL);
+    e->file_size      = file_size;
     memcpy(e->sha256_hex, sha, TRIPI_SHA256_HEX);
     rs->meta_dirty = true;
     pthread_rwlock_unlock(&rs->lock);
@@ -2778,17 +2876,32 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
     if (idx_ext_is_binary(full_path)) { w->st->files_skipped++; return; }
 
     struct stat st;
-    if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) { w->st->files_skipped++; return; }
+    if (stat(full_path, &st) != 0) {
+        idx_record_walk_err(w, errno ? -errno : -EIO);
+        w->st->files_skipped++;
+        return;
+    }
+    if (!S_ISREG(st.st_mode)) { w->st->files_skipped++; return; }
     if (st.st_size <= 0 || (size_t)st.st_size > w->max_file_bytes) { w->st->files_skipped++; return; }
 
     char doc_key[128];
-    snprintf(doc_key, sizeof(doc_key), "%s", rel_path);
+    int dk_rc = idx_format_doc_key(rel_path, doc_key);
+    if (dk_rc != 0) {
+        idx_record_walk_err(w, dk_rc);
+        w->st->files_skipped++;
+        return;
+    }
     idx_seen_add(w, doc_key);
 
+    int64_t mt_sec  = stat_mtime_sec(&st);
+    int64_t mt_nsec = stat_mtime_nsec(&st);
     FileManifestEntry prev;
     bool had_prev = idx_manifest_lookup_copy(w->rs, doc_key, &prev);
     if (w->incremental && had_prev &&
-        prev.mtime_sec == (int64_t)st.st_mtime && prev.file_size == (int64_t)st.st_size) {
+        prev.has_mtime_nsec &&
+        prev.mtime_sec == mt_sec &&
+        prev.mtime_nsec == mt_nsec &&
+        prev.file_size == (int64_t)st.st_size) {
         w->st->files_unchanged++;
         return;
     }
@@ -2812,7 +2925,7 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
     char sha[TRIPI_SHA256_HEX];
     tripi_sha256_bytes_hex(buf, nr, sha);
     if (w->incremental && had_prev && strcmp(prev.sha256_hex, sha) == 0) {
-        idx_manifest_upsert(w->rs, doc_key, (int64_t)st.st_mtime, (int64_t)st.st_size, sha);
+        idx_manifest_upsert(w->rs, doc_key, mt_sec, mt_nsec, (int64_t)st.st_size, sha);
         free(buf);
         w->st->files_unchanged++;
         return;
@@ -2825,7 +2938,7 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
         w->rs, doc_key, buf, nr, w->tok, w->pld, w->chunk_chars, w->overlap_chars, false, false);
     free(buf);
     if (nc > 0) {
-        idx_manifest_upsert(w->rs, doc_key, (int64_t)st.st_mtime, (int64_t)st.st_size, sha);
+        idx_manifest_upsert(w->rs, doc_key, mt_sec, mt_nsec, (int64_t)st.st_size, sha);
         w->st->files_indexed++;
         w->st->chunks_indexed += (uint64_t)nc;
         w->st->bytes_indexed  += (uint64_t)nr;
@@ -2839,13 +2952,27 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
 
 static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
     char dir_path[2048];
-    if (sub && sub[0]) snprintf(dir_path, sizeof(dir_path), "%s/%s", root, sub);
-    else               snprintf(dir_path, sizeof(dir_path), "%s", root);
+    int dl = (sub && sub[0])
+           ? snprintf(dir_path, sizeof(dir_path), "%s/%s", root, sub)
+           : snprintf(dir_path, sizeof(dir_path), "%s", root);
+    if (dl <= 0 || (size_t)dl >= sizeof(dir_path)) {
+        idx_record_walk_err(w, -ENAMETOOLONG);
+        return;
+    }
 
     DIR *d = opendir(dir_path);
-    if (!d) return;
+    if (!d) {
+        idx_record_walk_err(w, errno ? -errno : -EIO);
+        return;
+    }
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) idx_record_walk_err(w, -errno);
+            break;
+        }
         if (idx_dir_should_skip(ent->d_name)) continue;
         if (tripi_recall_doc_id_has_reserved_ep(ent->d_name)) {
             w->st->files_scanned++;
@@ -2854,12 +2981,18 @@ static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
         }
         char full[2400], rel[1400];
         int fl = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
-        if (fl <= 0 || (size_t)fl >= sizeof(full)) continue;
+        if (fl <= 0 || (size_t)fl >= sizeof(full)) {
+            idx_record_walk_err(w, -ENAMETOOLONG);
+            continue;
+        }
         if (w->rs->db_dir[0] && strcmp(full, w->rs->db_dir) == 0) continue;
         int rl = (sub && sub[0])
                ? snprintf(rel, sizeof(rel), "%s/%s", sub, ent->d_name)
                : snprintf(rel, sizeof(rel), "%s", ent->d_name);
-        if (rl <= 0 || (size_t)rl >= sizeof(rel)) continue;
+        if (rl <= 0 || (size_t)rl >= sizeof(rel)) {
+            idx_record_walk_err(w, -ENAMETOOLONG);
+            continue;
+        }
         if (tripi_recall_doc_id_has_reserved_ep(rel)) {
             w->st->files_scanned++;
             w->st->files_skipped++;
@@ -2867,7 +3000,11 @@ static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
         }
 
         struct stat st;
-        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (lstat(full, &st) != 0) {
+            idx_record_walk_err(w, errno ? -errno : -EIO);
+            continue;
+        }
+        if (S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
             idx_walk_dir(w, root, rel);
         } else if (S_ISREG(st.st_mode)) {
@@ -2927,7 +3064,7 @@ int tripi_recall_store_index_path(
         return -1;
     }
 
-    if (is_dir && incremental && prune_missing) {
+    if (is_dir && incremental && prune_missing && w.walk_err == 0) {
         /* Collect missing manifest entries under rdlock, then delete */
         char **to_del = NULL;
         size_t n_del = 0;
@@ -2963,7 +3100,7 @@ int tripi_recall_store_index_path(
     clock_gettime(CLOCK_MONOTONIC, &ts1);
     local_st.elapsed_ms = ((double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9) * 1e3;
     if (out_stats) *out_stats = local_st;
-    return 0;
+    return (w.walk_err != 0) ? w.walk_err : 0;
 }
 
 static bool mem_contains_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen);

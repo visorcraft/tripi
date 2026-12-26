@@ -767,10 +767,25 @@ static void test_opt_in_recall_corpus_stats(void) {
         "The cobalt scheduler runs cobalt cobalt cobalt with the and for.\n";
     const char *doc2 =
         "amber amber quartz cobalt scheduler scheduler\n";
+    CHECK(tripi_recall_store_mutation_gen(NULL) == 0u, "mutation_gen(NULL) must return 0");
+    uint64_t g0 = tripi_recall_store_mutation_gen(rs);
     CHECK(tripi_recall_store_ingest(rs, "doc1.txt", doc1, strlen(doc1), NULL, NULL, 200, 40) > 0,
           "doc1 ingest failed");
+    uint64_t g1 = tripi_recall_store_mutation_gen(rs);
+    CHECK(g1 > g0, "ingest must increment mutation_gen (%llu -> %llu)",
+          (unsigned long long)g0, (unsigned long long)g1);
     CHECK(tripi_recall_store_ingest(rs, "doc2.txt", doc2, strlen(doc2), NULL, NULL, 200, 40) > 0,
           "doc2 ingest failed");
+    uint64_t g2 = tripi_recall_store_mutation_gen(rs);
+    CHECK(g2 > g1, "second ingest must increment mutation_gen (%llu -> %llu)",
+          (unsigned long long)g1, (unsigned long long)g2);
+    CHECK(tripi_recall_store_ingest(rs, "tmp_del.txt", "ephemeral token\n", 16u, NULL, NULL, 200, 40) > 0,
+          "tmp_del ingest failed");
+    uint64_t g3 = tripi_recall_store_mutation_gen(rs);
+    CHECK(tripi_recall_store_delete_doc(rs, "tmp_del.txt") >= 1, "tmp_del delete failed");
+    uint64_t g4 = tripi_recall_store_mutation_gen(rs);
+    CHECK(g4 > g3, "delete_doc must increment mutation_gen (%llu -> %llu)",
+          (unsigned long long)g3, (unsigned long long)g4);
 
     /* Exact term frequencies (quartz=6, cobalt=5, scheduler=3, amber=2, 12345=5) */
     CHECK(tripi_recall_store_corpus_term_count(rs, NULL, "quartz", 6u) == 6u,
