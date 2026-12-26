@@ -131,6 +131,10 @@ typedef struct {
     /* Optional fault injection */
     bool            skip_write_sentinel;
     int32_t         nan_trigger_token;
+
+    /* Optional deterministic pass-index tracker for a sentinel token (zero wakeup race) */
+    int32_t         watch_token;
+    atomic_int      watch_token_pass;
 } MockBatchBackend;
 
 static void mock_compute_row(int32_t tok, int32_t pos, int32_t H, float *dst) {
@@ -208,6 +212,11 @@ static int mock_forward_batch(
         }
         if (act != slots[s].active_len) {
             atomic_store(&mb->mask_mismatch, true);
+        }
+        if (mb->watch_token > 0 && slots[s].seq_len > 0 &&
+            slots[s].token_ids[0] == mb->watch_token) {
+            int expected = 0;
+            atomic_compare_exchange_strong(&mb->watch_token_pass, &expected, call_no);
         }
         mock_fill_slot(mb, slots[s].token_ids, slots[s].attention_mask,
                        slots[s].seq_len, slots[s].pool_pos, want_all_hidden,
@@ -386,6 +395,8 @@ static void test_v3_fairness_and_cancellation(void) {
     mb.use_gate          = true;
     mb.gate_after_pass   = 1;
     mb.nan_trigger_token = -1;
+    mb.watch_token       = 101;
+    atomic_init(&mb.watch_token_pass, 0);
     pthread_mutex_init(&mb.gate_mu, NULL);
     pthread_cond_init(&mb.gate_cv, NULL);
 
@@ -452,10 +463,10 @@ static void test_v3_fairness_and_cancellation(void) {
     TriPiEmbedCtxDetail d_small = TRIPI_EMBED_CTX_OK;
     CHECK(tripi_embed_batch_wait(job_small, 5000u, &r_small, &d_small, err, sizeof(err))
           == TRIPI_EMBED_OK, "interactive job failed: %s", err);
-    int passes_when_small_done = atomic_load(&mb.batch_calls);
-    CHECK(passes_when_small_done < 8,
-          "single-input tenant starved! passes_when_small_done=%d (expected < 8)",
-          passes_when_small_done);
+    int small_pass = atomic_load(&mb.watch_token_pass);
+    CHECK(small_pass >= 2 && small_pass < 8,
+          "single-input tenant starved! small_pass=%d (expected in [2, 7])",
+          small_pass);
 
     TriPiEmbedResponse r_big;
     TriPiEmbedCtxDetail d_big = TRIPI_EMBED_CTX_OK;
