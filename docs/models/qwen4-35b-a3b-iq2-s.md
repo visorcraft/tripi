@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | CPU plain: `10,334.6 MiB` (`10.09 GiB`) RSS; NPU+Spec (`split160`): `9,623.2 MiB` (`9.40 GiB`) RSS + `12,400.0 MiB` (`12.11 GiB`) WBUF (`24.07-26.47 MiB` `Q8_0` KV) |
 | **NPU / Stream Prep** | Prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split160.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode moe-q4m --split-e 160` |
 | **Drafter / Vision / Tools / Streaming** | Built-in `blk.40` Auto-MTP + `--pld`, Qwen4 JSON/XML tool calling, vision (`--mmproj`), continuous batching (`--max-batch 4`) |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`77.66 tok/s`** (CPU plain, `76.04` NPU) / **`6.59 s`** (`6,592.53 ms`) / `13.37` plain, **`15.02* tok/s`** (`tg128`, NPU + Auto-MTP + PLD, `tau=2.40`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`71.71 tok/s`** (CPU plain, `61.79` NPU) / **`7.14 s`** / **`12.76 tok/s`** plain, `12.52*` NPU+MTP+PLD |
 
 ## Optimal Setup & Commands
 
@@ -57,12 +57,12 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split160.tnpu.gz 
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV, `64 MiB` resident PLE cache, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `Q8_0` KV, `64 MiB` resident PLE cache, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | NPU Jobs | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `qwen4-35b-iq2s-cpu-plain` | `8x A720` CPU | **`77.66`** | **`6.59 s`** | `13.37` | `1.00` | `0` | `243 ms` | `10,334.6 + 0` |
-| `qwen4-35b-iq2s-accel-spec` | NPU (`split160`) + MTP + PLD | `76.04` | `6.73 s` | **`15.02*`** | `2.40` | `40` | `8,083 ms` | `9,623.2 + 12,400.0` |
+| `qwen4-35b-iq2s-cpu-plain` | `8x A720` CPU | **`71.71`** | **`7.14 s`** | **`12.76`** | `1.00` | `0` | `276 ms` | `10,392.3 + 0` |
+| `qwen4-35b-iq2s-accel-spec` | NPU (`split160`) + MTP + PLD | `61.79` | `8.29 s` | `12.52*` | `1.25` | `40` | `6,580 ms` | `10,835.3 + 12,400.0` |
 
 ## Model-Specific Notes & Gotchas
 

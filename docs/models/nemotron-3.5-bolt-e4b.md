@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | Plain: `3,927.5 MiB` (`3.84 GiB`) RSS + `2,442.0 MiB` (`2.38 GiB`) WBUF; DFlash `k=3`: `5,226.6 MiB` RSS + `2,442.0 MiB` WBUF (`55.5 MiB` FP16 KV) |
 | **NPU / Stream Prep** | Local `tripi-pack-npu --mode gemma4-q4t` + `tripi-build-tnpu --mode gemma4 --split` (`TNPU0004`) |
 | **Drafter / Vision / Tools / Streaming** | Official DFlash (`Nemotron-3.5-Bolt-E4B-DFlash-BF16.gguf`, `--drafter-k 3`), vision (`proj_dim=2560` via `--mmproj` + `--image`), no NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`243.24 tok/s`** (plain) / **`2.10 s`** (`2,104.89 ms`) / `16.29` plain, **`20.77* tok/s`** GeoMean (`21.92*` prose, DFlash `k=3`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`234.80 tok/s`** (plain) / **`2.18 s`** / **`15.50 tok/s`** plain (`14.28*` `diverse_512` spec; `20.77*` historical chat GeoMean) |
 
 ## Optimal Setup & Commands
 
@@ -52,12 +52,12 @@
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `7x A720`, `tmax=4096`, `f16` KV `55.5 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `7x A720`, `tmax=4096`, `f16` KV `55.5 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs | RSS + WBUF (MiB) |
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (`diverse_512`) | `tau` | NPU Jobs | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nemotron-bolt-e4b-accel-plain` | `TNPU0004` + GPU Head | **`243.24`** | **`2.10 s`** | `15.86` | `16.29` | `16.35 / 16.24 / 16.27` (`1.00`) | `375` | `3,927.5 + 2,442.0` |
-| `nemotron-bolt-e4b-accel-spec` | `TNPU0004` + GPU + DFlash `k=3` | `198.12` | `2.58 s` | `15.09*` | **`20.77*`** | **`21.92 / 20.90 / 19.57`** (`1.69`) | `247` | `5,226.6 + 2,442.0` |
+| `nemotron-bolt-e4b-accel-plain` | `TNPU0004` + GPU Head | **`234.80`** | **`2.18 s`** | **`15.50`** | `1.00` | `375` | `14.1 s` | `3,228.0 + 2,442.0` |
+| `nemotron-bolt-e4b-accel-spec` | `TNPU0004` + GPU + DFlash `k=3` | `185.54` | `2.76 s` | `14.28*` | `1.01` | `403` | `16.4 s` | `4,882.2 + 2,442.0` |
 
 ## Model-Specific Notes & Gotchas
 

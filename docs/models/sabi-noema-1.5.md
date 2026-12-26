@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | NPU+GPU+DFlash2 (recommended): `12,831.6 MiB` (`12.53 GiB`) RSS + `6,016.0 MiB` (`5.88 GiB`) WBUF (`192.0 MiB` FP16 KV); CPU plain: `15,684.8 MiB` RSS |
 | **NPU / Stream Prep** | Reuses Qwen3.8-27B's weight-free `tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 9984 --attn-npu 6144` |
 | **Drafter / Vision / Tools / Streaming** | Stock `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (zero retraining, `16/16` exact greedy parity), Mali-G720 GPU Head (`--gpu-head-frac 0.25`), Qwen3.5 XML tool calling |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `6.15` CPU -> **`10.12 tok/s`** NPU+GPU (`+64.6%`, `10.00` spec) / **`50.57 s`** (`51.20 s` spec) / `1.79` plain, **`3.91* tok/s`** GeoMean (**`5.05*`** math, NPU+GPU+DF2) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `5.38` CPU -> **`9.22 tok/s`** NPU+GPU (`+71.4%`, `v2.0.0` `runs=3`) / **`55.52 s`** / `1.65` CPU plain (`3.62*` `diverse_512` / `3.91*` historical DFlash2 GeoMean) |
 
 ## Optimal Setup & Commands
 
@@ -55,14 +55,14 @@ gunzip -c tripi_dense27b_q4t_ff9984_attn6144_wo0_hdmd0.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `192.0 MiB`, `tg64` diverse / `tg128` chat GeoMean) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `192.0 MiB`, `diverse_512` `tg64`) from [`bench/scoreboard.json`](../../bench/scoreboard.json) (`2` live `v2.0.0` `runs=3` plain targets + `2` preserved historical DFlash2 targets).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU / GPU | RSS + WBUF (MiB) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `sabi-noema-1.5-cpu-plain` | `8x A720` CPU | `6.15` | `83.21 s` | `1.70` | `1.71` | `1.71 / 1.72 / 1.71` (`1.00`) | `0 / 0` | `15,684.8 + 0` |
-| `sabi-noema-1.5-cpu-spec` | CPU + DFlash2 (`k=3`) | `6.14` | `83.32 s` | `2.55*` | `2.88*` | `2.26 / 2.95 / 3.59` (`2.69`) | `0 / 0` | `17,788.2 + 0` |
-| `sabi-noema-1.5-accel-plain` | 3-Way NPU+GPU (`0.25`) | **`10.12`** (`+64.6%`) | **`50.57 s`** | `1.79` | `1.79` | `1.75 / 1.76 / 1.86` (`1.00`) | `14,400 / 64` | `10,907.5 + 6,016.0` |
-| `sabi-noema-1.5-accel-spec` | NPU+GPU+DFlash2 (`k=3`) | **`10.00`** (`+62.6%`) | `51.20 s` | **`3.62*`** | **`3.91*`** (`+129%`) | **`3.11 / 3.80 / 5.05`** (`2.66`) | `9,408 / 26` | `12,831.6 + 6,016.0` |
+| Target | Mode | Provenance | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tau` | NPU / GPU | RSS + WBUF (MiB) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sabi-noema-1.5-cpu-plain` | `8x A720` CPU | `v2.0.0` (`runs=3`) | `5.38` | `95.12 s` | `1.65` | `1.00` | `0 / 0` | `15,724.1 + 0` |
+| `sabi-noema-1.5-cpu-spec` | CPU + DFlash2 (`k=3`) | v1 hist (`runs=2`, GM `2.88*`) | `6.14` | `83.32 s` | `2.55*` | `2.42` | `0 / 0` | `17,788.2 + 0` |
+| `sabi-noema-1.5-accel-plain` | 3-Way NPU+GPU (`0.25`) | `v2.0.0` (`runs=3`) | `9.22` | `55.52 s` | `1.11` | `1.00` | `14,400 / 64` | `11,025.2 + 6,016.0` |
+| `sabi-noema-1.5-accel-spec` | NPU+GPU+DFlash2 (`k=3`) | v1 hist (`runs=2`, GM `3.91*`) | `10.00` | `51.20 s` | `3.62*` | `2.52` | `9,408 / 26` | `12,831.6 + 6,016.0` |
 
 ## Model-Specific Notes & Gotchas
 

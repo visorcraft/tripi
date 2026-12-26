@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | CPU plain: `14,848.6 MiB` (`14.50 GiB`) RSS (`102.0 MiB` `Q8_0` KV @ `tmax=2048`); CPU+DSpark: `15,421.8 MiB` RSS; `0 MiB` NPU WBUF |
 | **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz` (or `split80.tnpu.gz`) from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode moe-q4m --split-e 64` |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` (adaptive WYN/PLD) or DSpark (`drafters/qwen3-30b-dspark`), continuous batching (`--max-batch 4`), no vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`73.86 tok/s`** (CPU+DSpark, `71.78` CPU plain) / **`6.93 s`** (`6,931.90 ms`) / **`17.45 tok/s`** (`tg128`, CPU plain `Q8_0` KV) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`70.04 tok/s`** (CPU+DSpark, `69.67` CPU plain) / **`7.31 s`** / **`16.69 tok/s`** (`tg128` plain, `15.71*` DSpark) |
 
 ## Optimal Setup & Commands
 
@@ -52,12 +52,12 @@ gunzip -c tripi_moe_qwen3-30b_nl48_H2048_FF768_NE128_K8_split64.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV `102.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `Q8_0` KV `102.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `qwen3-30b-a3b-cpu-plain` | `8x A720` CPU (`Q8_0` KV) | `71.78` | `7.14 s` | **`17.45`** | `1.00` | `233 ms` | `14,848.6 + 0` |
-| `qwen3-30b-a3b-cpu-spec` | CPU + DSpark (`k=2`) | **`73.86`** | **`6.93 s`** | `13.17*` | `1.79` | `6,521 ms` | `15,421.8 + 0` |
+| `qwen3-30b-a3b-cpu-plain` | `8x A720` CPU (`Q8_0` KV) | `69.67` | `7.35 s` | **`16.69`** | `1.00` | `253 ms` | `14,927.8 + 0` |
+| `qwen3-30b-a3b-cpu-spec` | CPU + DSpark (`k=2`) | **`70.04`** | **`7.31 s`** | `15.71*` | `1.19` | `4,949 ms` | `15,035.9 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

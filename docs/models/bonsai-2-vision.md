@@ -10,7 +10,7 @@
 | **Bonsai 2 4B** | `prism-ml/Ternary-Bonsai-2-4B-gguf` | `32` layers (`24` GDN + `8` Full-Attn), `H=2560`, `FF=9216` | `512` (v2, explicit signs, `gdn_v_grouped`) | `24L` ViT (`H=1024`, `FF=4096`, `16` heads, `pdim=2560`, `334M`) |
 | **Bonsai 2 9B** | `prism-ml/Ternary-Bonsai-2-9B-gguf` | `32` layers (`24` GDN + `8` Full-Attn), `H=4096`, `FF=12288` | `4096` (v1, explicit signs, `gdn_v_grouped`) | `27L` ViT (`H=1152`, `FF=4304`, `16` heads, `pdim=4096`, `456M`) |
 
-All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated vision projectors in both **`Q8_0`** (recommended for CIX P1 RAM & bandwidth) and **`BF16`**. Best verified CIX P1 results (`384x384`, `576` vis tokens, Mali ViT `0.24` + built-in MTP): **2B** `8.50 s` ViT / **`326.32 pp`** / **`62.54 tg128`**, **4B** `8.52 s` ViT / **`124.34 pp`** / **`36.40* tg128`**, **9B** `10.31 s` ViT / **`64.91 pp`** / **`25.87* tg128`**.
+All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated vision projectors in both **`Q8_0`** (recommended for CIX P1 RAM & bandwidth) and **`BF16`**. Best verified CIX P1 `runs=3` results (`384x384`, `144` vis tokens / `190` prompt tokens, Mali ViT `0.24` + built-in MTP): **2B** `1.36 s` ViT / **`299.31 pp`** / **`60.79 tg128`**, **4B** `1.40 s` ViT / **`116.18 pp`** / **`35.38* tg128`**, **9B** `1.61 s` ViT / **`57.88 pp`** / **`22.40* tg128`**.
 - `Ternary-Bonsai-2-2B-mmproj-Q8_0.gguf` / `Ternary-Bonsai-2-2B-mmproj-BF16.gguf`
 - `Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf` / `Ternary-Bonsai-2-4B-mmproj-BF16.gguf`
 - `Ternary-Bonsai-2-9B-mmproj-Q8_0.gguf` / `Ternary-Bonsai-2-9B-mmproj-BF16.gguf`
@@ -63,16 +63,16 @@ All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated visio
 
 - **Prefer `mmproj-Q8_0.gguf` on CIX P1:** Cuts ViT memory footprint ~2x vs `BF16` (`~340 MiB` on 2B/4B, `~465 MiB` on 9B) and uses TriPi's native ARMv9.2 `Q8_0 x Q8_0` NEON kernels (`vis_linear`) with optional Mali-G720 GPU row-split offload (`--vision-gpu-frac 0.24`).
 - **Built-in MTP on 4B & 9B:** Use `Ternary-Bonsai-2-{4B,9B}-PQ2_0-MTP-Q8_0.gguf` for zero-extra-RAM greedy speculative decoding alongside vision prefill.
-- **Verified CIX P1 Board Measurements (`32 GB CIX P1`, `8x Cortex-A720`, `./scripts/perf_mode.sh on`, `384x384` geometric-shapes image -> `576` visual tokens / `621–622` total prompt tokens, `mmproj-Q8_0`):**
+- **Verified CIX P1 Board Measurements (`32 GB CIX P1`, `8x Cortex-A720`, `./scripts/perf_mode.sh on`, `warmup_runs=1`, `runs=3`, `384x384` geometric-shapes image -> `144` visual tokens / `190` total prompt tokens, `mmproj-Q8_0`):**
   - **`tripi-bench --runs 3 --filter bonsai-2-` ([`bench/scoreboard.json`](../../bench/scoreboard.json), `LTO=1`, `gen=128`):**
 
     | Target | Mode | ViT Encode | Prefill (`pp`) | Decode (`tg128`) | End-to-End | RSS (MiB) |
     | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-    | `bonsai-2-2b-vision-cpu` | 2B `PQ2_0` + CPU ViT | `9.40 s` | **`326.32 tok/s`** | **`62.54 tok/s`** | `13.36 s` | `1,202` |
-    | `bonsai-2-2b-vision-accel` | 2B `PQ2_0` + Mali ViT (`0.24`) | **`8.50 s` (`-9.6%`)** | `324.41 tok/s` | `62.35 tok/s` | **`12.45 s`** | `1,255` |
-    | `bonsai-2-4b-vision-cpu` | 4B `PQ2_0` + CPU ViT | `9.51 s` | **`124.34 tok/s`** | `27.49 tok/s` | `19.06 s` | `1,970` |
-    | `bonsai-2-4b-vision-accel-spec` | 4B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`8.52 s` (`-10.4%`)** | `124.03 tok/s` | **`36.40* tok/s`** (`+32.4%`, `tau=2.35`) | **`16.99 s` (`-10.9%`)** | `2,257` |
-    | `bonsai-2-9b-vision-cpu` | 9B `PQ2_0` + CPU ViT | `11.27 s` | **`64.91 tok/s`** | `15.85 tok/s` | `28.86 s` | `3,246` |
-    | `bonsai-2-9b-vision-accel-spec` | 9B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`10.31 s` (`-8.6%`)** | `64.08 tok/s` | **`25.87* tok/s`** (`+63.2%`, `tau=2.82`) | **`24.95 s` (`-13.5%`)** | `3,656` |
+    | `bonsai-2-2b-vision-cpu` | 2B `PQ2_0` + CPU ViT | `1.58 s` | **`299.31 tok/s`** | `60.23 tok/s` | `4.35 s` | `1,075.1` |
+    | `bonsai-2-2b-vision-accel` | 2B `PQ2_0` + Mali ViT (`0.24`) | **`1.36 s` (`-13.8%`)** | `285.78 tok/s` | **`60.79 tok/s`** | **`4.14 s`** | `1,129.6` |
+    | `bonsai-2-4b-vision-cpu` | 4B `PQ2_0` + CPU ViT | `1.62 s` | **`116.18 tok/s`** | `27.11 tok/s` | `7.90 s` | `1,805.2` |
+    | `bonsai-2-4b-vision-accel-spec` | 4B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`1.40 s` (`-13.7%`)** | `115.23 tok/s` | **`35.38* tok/s`** (`+30.5%`, `tau=2.40`) | **`6.64 s` (`-16.0%`)** | `2,084.8` |
+    | `bonsai-2-9b-vision-cpu` | 9B `PQ2_0` + CPU ViT | `1.85 s` | **`57.88 tok/s`** | `15.31 tok/s` | `13.45 s` | `3,038.5` |
+    | `bonsai-2-9b-vision-accel-spec` | 9B `PQ2_0` + Mali ViT (`0.24`) + MTP | **`1.61 s` (`-12.7%`)** | `57.29 tok/s` | **`22.40* tok/s`** (`+46.3%`, `tau=2.59`) | **`10.65 s` (`-20.8%`)** | `3,430.2` |
 
   - **Interactive `tripi-cli` & `tripi-server` VQA verification:** 2B (`1,204.7 MiB` RSS) and 4B (`1,921.7 MiB` RSS, `tripi-server /v1/chat/completions` `multimodal_ready=true, has_mtp=true`) accurately identify all 3 shapes (red circle, blue square, green rectangle on white background).

@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | `9,815.9 MiB` (`9.59 GiB`) RSS (`24.0 MiB` FP16 KV @ `tmax=2048`), `0 MiB` NPU WBUF |
 | **NPU / Stream Prep** | None (CPU-only `8x Cortex-A720` with prepacked `Q4_g32`/`Q8_i8mm4` + LPT) |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` (`1.10x-2.34x` lossless on repetitive/edit prompts), continuous batching (`--max-batch 4`), no vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`152.82 tok/s`** warm (`141.49` med) / **`3.35 s`** warm (`3.64 s` med) / **`35.93 tok/s`** warm (`30.88` med, `tg128`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`151.41 tok/s`** (`152.82` best) / **`3.38 s`** / **`35.37 tok/s`** (`35.63` best, `tg128`) |
 
 ## Optimal Setup & Commands
 
@@ -37,11 +37,11 @@ Download `LFM2-8B-A1B-Q4_K_M.gguf`. On first run, TriPi writes a persistent `.tp
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `24.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `f16` KV `24.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Class | `pp512` Med / Best (tok/s) | Warm TTFT | `tg128` Med / Best (tok/s) | `tau` | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lfm2-8b-a1b-cpu-plain` | `cpu-plain` | `141.49` / **`152.82`** | `3.64 s` (`3.35 s` warm) | `30.88` / **`35.93`** | `1.00` | `87 ms` | `9,815.9 + 0` |
+| `lfm2-8b-a1b-cpu-plain` | `cpu-plain` | **`151.41`** / `152.82` | **`3.38 s`** | **`35.37`** / `35.63` | `1.00` | `78 ms` | `9,833.8 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

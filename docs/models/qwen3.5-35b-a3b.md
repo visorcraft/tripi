@@ -8,10 +8,10 @@
 | :--- | :--- |
 | **Quant / Format** | GGUF `UD-IQ2_XXS` (`10.66 GB` on disk; other `qwen35moe` quants such as `Q4_K_M` also supported) |
 | **Architecture / Params** | `qwen35moe` (35B total / 3B active hybrid GDN + Full-Attn MoE: 40 layers, `H=2048`, `FF=512`, `NE=256`, `TOPK=8`) |
-| **RAM + NPU WBUF Footprint** | CPU plain: `9,749.0 MiB` (`9.52 GiB`) RSS; NPU plain: `9,432.8 MiB` (`9.21 GiB`) RSS + `11,200.0 MiB` (`10.94 GiB`) WBUF (`21.25 MiB` `Q8_0` KV) |
+| **RAM + NPU WBUF Footprint** | CPU plain: `9,719.3 MiB` (`9.49 GiB`) RSS; NPU plain: `9,450.4 MiB` (`9.23 GiB`) RSS + `11,200.0 MiB` (`10.94 GiB`) WBUF (`21.25 MiB` `Q8_0` KV) |
 | **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz` (or `split112`/`144`/`160`) from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode moe-q4m --split-e 128` |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` or DSpark (`jinzex/DSpark`), Qwen3.5 XML tool calling, vision (`--mmproj`, `420.7 ms` ViT @ `256x256`), continuous batching (`B=4` reaches `31.16 agg tok/s`) |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`107.71 tok/s`** (CPU+DSpark, `107.17` NPU) / **`4.75 s`** (`4,753.74 ms`) / **`17.34 tok/s`** (CPU plain, `17.05` NPU, `Q8_0` KV) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`106.11 tok/s`** (`gpu-shared-m1`, `105.32` CPU+DSpark, `103.76` CPU plain) / **`4.83 s`** / **`16.63 tok/s`** (NPU plain, `16.58` CPU plain, `Q8_0` KV) |
 
 ## Optimal Setup & Commands
 
@@ -53,14 +53,15 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz 
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV `21.25 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `Q8_0` KV `21.25 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | NPU Jobs | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `qwen3.5-35b-a3b-cpu-plain` | `8x A720` CPU | `104.29` | `4.92 s` | **`17.34`** | `1.00` | `0` | `254 ms` | `9,749.0 + 0` |
-| `qwen3.5-35b-a3b-cpu-spec` | CPU + DSpark | **`107.71`** | **`4.75 s`** | `15.55*` | `1.95` | `0` | `4,863 ms` | `10,535.9 + 0` |
-| `qwen3.5-35b-a3b-accel-plain` | Direct-C NPU | `105.47` | `4.85 s` | `17.05` | `1.00` | `40` | `9,878 ms` | `9,432.8 + 11,200.0` |
-| `qwen3.5-35b-a3b-accel-spec` | NPU + DSpark | `107.17` | `4.78 s` | `14.97*` | `1.87` | `40` | `9,018 ms` | `10,991.3 + 11,200.0` |
+| `qwen3.5-35b-a3b-cpu-plain` | `8x A720` CPU | `103.76` | `4.93 s` | `16.58` | `1.00` | `0` | `291 ms` | `9,719.3 + 0` |
+| `qwen3.5-35b-a3b-cpu-spec` | CPU + DSpark | `105.32` | `4.86 s` | `15.31*` | `1.19` | `0` | `5,896 ms` | `10,269.4 + 0` |
+| `qwen3.5-35b-a3b-accel-plain` | Direct-C NPU | `79.42` | `6.45 s` | **`16.63`** | `1.00` | `40` | `8,899 ms` | `9,450.4 + 11,200.0` |
+| `qwen3.5-35b-a3b-accel-spec` | NPU + DSpark | `77.31` | `6.62 s` | `14.75*` | `1.27` | `40` | `9,767 ms` | `11,127.1 + 11,200.0` |
+| `qwen3.5-35b-a3b-gpu-shared-m1` | Opt-in GPU Shared-Exp `M=1` | **`106.11`** | **`4.83 s`** | `13.42` | `1.00` | `0` | `590 ms` | `10,005.0 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

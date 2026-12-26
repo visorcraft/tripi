@@ -65,7 +65,7 @@ from .engine import (
     TokenLogprob,
 )
 
-__version__ = "2.0.0-rc.1"
+__version__ = "2.0.0"
 
 __all__ = [
     "__version__",

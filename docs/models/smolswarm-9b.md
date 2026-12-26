@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | NPU+GPU+PLD (recommended): `3,984.2 MiB` (`3.89 GiB`) RSS + `1,600.0 MiB` (`1.56 GiB`) WBUF (`34.0 MiB` `Q8_0` KV @ `tmax=2048`, `2.125 GiB` @ 128K); CPU plain: `5,185.5 MiB` RSS |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` |
 | **Drafter / Vision / Tools / Streaming** | Two-Level `--pld`, Mali-G720 GPU Head (`--gpu-head-frac 0.25`), vision (`--mmproj mmproj-BF16.gguf`), Qwen3.5 XML tool calling, continuous batching (`--max-batch 4 --ctx-checkpoints 8` for `pi-swarm` -> `23.20 agg tok/s`) |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `31.78` CPU -> **`45.97 tok/s`** NPU+GPU (`+44.7%`) / **`11.14 s`** (`11,138.78 ms`) / `8.97` plain, **`9.15* tok/s`** GeoMean (`9.54*` code, **`23.20`** `B=4` agg) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `27.53` CPU -> **`40.74 tok/s`** NPU+GPU (`+48.0%`) / **`12.57 s`** / **`7.97* tok/s`** CPU+PLD (`6.37*` NPU+PLD, `23.20 agg` `B=4`) |
 
 ## Optimal Setup & Commands
 
@@ -54,14 +54,14 @@ gunzip -c tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `Q8_0` KV `34.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `tmax=2048`, `Q8_0` KV `34.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU / GPU | RSS + WBUF (MiB) |
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (`diverse_512`) | `tau` | NPU / GPU | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `smolswarm-9b-cpu-plain` | `8x A720` CPU | `31.78` | `16.11 s` | `7.66` | `7.67` | `7.69 / 7.69 / 7.61` (`1.00`) | `0 / 0` | `5,185.5 + 0` |
-| `smolswarm-9b-cpu-spec` | CPU + PLD | `31.79` | `16.10 s` | `8.12*` | `7.71*` | `7.69 / 7.89 / 7.56` (`1.03`) | `0 / 0` | `5,248.3 + 0` |
-| `smolswarm-9b-accel-plain` | 3-Way NPU+GPU | **`45.97`** (`+44.7%`) | **`11.14 s`** | `8.89` (`+16.1%`) | `8.97` (`+16.9%`) | `8.98 / 8.97 / 8.96` (`1.00`) | `8,768 / 128` | `3,911.6 + 1,600.0` |
-| `smolswarm-9b-accel-spec` | 3-Way NPU+GPU+PLD | **`45.91`** (`+44.5%`) | `11.15 s` | **`9.37*`** (`+22.3%`) | **`9.15*`** (`+19.3%`) | `8.90 / 9.54 / 9.01` (`1.04`) | `8,064 / 117` | `3,984.2 + 1,600.0` |
+| `smolswarm-9b-cpu-plain` | `8x A720` CPU | `27.53` | `18.60 s` | `7.20` | `1.00` | `0 / 0` | `158 ms` | `5,189.5 + 0` |
+| `smolswarm-9b-cpu-spec` | CPU + PLD | `27.09` | `18.90 s` | **`7.97*`** (`+10.7%`) | **`1.19`** | `0 / 0` | `107 ms` | `5,250.5 + 0` |
+| `smolswarm-9b-accel-plain` | 3-Way NPU+GPU | **`40.74`** (`+48.0%`) | **`12.57 s`** | `4.95` | `1.00` | `8,768 / 128` | `1,949 ms` | `3,880.5 + 1,600.0` |
+| `smolswarm-9b-accel-spec` | 3-Way NPU+GPU+PLD | `39.28` (`+42.7%`) | `13.04 s` | `6.37*` | `1.12` | `7,872 / 114` | `1,469 ms` | `4,001.2 + 1,600.0` |
 
 ## Model-Specific Notes & Gotchas
 

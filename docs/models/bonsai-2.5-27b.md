@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | NPU+MTP (recommended): `7,532.0 MiB` (`7.36 GiB`) RSS + `3,200.0 MiB` (`3.13 GiB`) WBUF (`128.0 MiB` FP16 KV); CPU+MTP: `7,648.5 MiB` RSS |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-tern --ff-npu 8192 --attn-npu 8064 --wo-npu 2304` |
 | **Drafter / Vision / Tools / Streaming** | Built-in `blk.64` Auto-MTP (auto-enabled on greedy runs, zero extra RAM) or optional `Qwen3.8-27B-DFlash2-Q4_K_M.gguf`, vision (`--mmproj`, `547.1 ms` ViT), Qwen3.5 XML tool calling |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `17.58` CPU -> **`25.58 tok/s`** NPU+MTP (`25.73` peak, `9.06x` `llama.cpp`) / **`20.01 s`** (`19.90 s` peak) / `5.33` plain, **`8.55* tok/s`** GeoMean (**`9.37*`** math, NPU+Auto-MTP) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `15.24` CPU -> **`19.42 tok/s`** NPU (`19.40` NPU+MTP) / **`26.36 s`** / `4.99` plain, **`6.67*`** CPU+MTP / **`6.42*`** NPU+MTP (`8.55*` historical chat GeoMean) |
 
 ## Optimal Setup & Commands
 
@@ -52,16 +52,16 @@ gunzip -c tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `128.0 MiB`, `tg64` diverse / `tg128` chat GeoMean) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `128.0 MiB`, `diverse_512` `tg64`) from [`bench/scoreboard.json`](../../bench/scoreboard.json) (`4` live `v2.0.0` `runs=3` targets + `2` preserved historical DFlash2 targets).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs | RSS + WBUF (MiB) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bonsai-27b-cpu-plain` | `8x A720` CPU | `17.58` | `29.12 s` | `5.28` | `5.33` | `5.33 / 5.33 / 5.33` (`1.00`) | `0` | `7,161.2 + 0` |
-| `bonsai-27b-cpu-spec` | CPU + Auto-MTP | `17.52` | `29.22 s` | `7.37*` | `8.27*` | `7.73 / 8.00 / 9.14` (`2.39`) | `0` | `7,648.5 + 0` |
-| `bonsai-27b-cpu-dflash2` | CPU + DFlash2 | `17.44` | `29.35 s` | **`7.74*`** | `8.41*` | `7.41 / 8.74 / 9.19` (`2.48`) | `0` | `9,530.0 + 0` |
-| `bonsai-27b-accel-plain` | 3-Way NPU | `25.27` | `20.26 s` | `5.19` | `5.32` | `5.33 / 5.32 / 5.32` (`1.00`) | `2,240` | `7,027.7 + 3,200.0` |
-| `bonsai-27b-accel-spec` | 3-Way NPU + Auto-MTP | **`25.58`** | **`20.01 s`** | `7.57*` | **`8.55*`** | **`8.18 / 8.16 / 9.37`** (`2.46`) | `2,240` | `7,532.0 + 3,200.0` |
-| `bonsai-27b-accel-dflash2` | 3-Way NPU + DFlash2 | `25.42` | `20.14 s` | `7.41*` | `8.37*` | `7.38 / 8.73 / 9.10` (`2.48`) | `2,240` | `9,297.3 + 3,200.0` |
+| Target | Mode | Provenance | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tau` | NPU Jobs | RSS + WBUF (MiB) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bonsai-27b-cpu-plain` | `8x A720` CPU | `v2.0.0` (`runs=3`) | `15.24` | `33.60 s` | `4.99` | `1.00` | `0` | `7,179.3 + 0` |
+| `bonsai-27b-cpu-spec` | CPU + Auto-MTP | `v2.0.0` (`runs=3`) | `15.08` | `33.96 s` | `6.67*` | `2.17` | `0` | `7,619.6 + 0` |
+| `bonsai-27b-cpu-dflash2` | CPU + DFlash2 (`k=3`) | v1 hist (`runs=2`, GM `8.41*`) | `17.44` | `29.35 s` | `7.74*` | `2.33` | `0` | `9,530.0 + 0` |
+| `bonsai-27b-accel-plain` | 3-Way NPU | `v2.0.0` (`runs=3`) | `19.42` | `26.36 s` | `4.94` | `1.00` | `2,240` | `7,043.8 + 3,200.0` |
+| `bonsai-27b-accel-spec` | 3-Way NPU + Auto-MTP | `v2.0.0` (`runs=3`) | `19.40` | `26.39 s` | `6.42*` | `2.10` | `2,240` | `7,533.2 + 3,200.0` |
+| `bonsai-27b-accel-dflash2` | 3-Way NPU + DFlash2 (`k=3`) | v1 hist (`runs=2`, GM `8.37*`) | `25.42` | `20.14 s` | `7.41*` | `2.25` | `2,240` | `9,297.3 + 3,200.0` |
 
 ## Model-Specific Notes & Gotchas
 

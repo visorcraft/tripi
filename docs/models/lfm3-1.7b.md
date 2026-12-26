@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | `QAD-Q4_0`: `1,167.0 MiB` plain / `2,111.0 MiB` + DFlash2; `Q4_K_M`: `2,169.0 MiB` plain / `3,110.0 MiB` + DFlash2 (`31.5 MiB` FP16 KV @ `tmax=2048`), `0 MiB` NPU WBUF |
 | **NPU / Stream Prep** | None (CPU-only `8x Cortex-A720` + DFlash2 `B=16` is optimal) |
 | **Drafter / Vision / Tools / Streaming** | Official `LFM3-1.7B-DFlash2` (`B=16`, optimal `k=3`, 100% bit-exact greedy parity) + optional `--pld`; see [LFM3-VL-2B](lfm3-vl-2b.md) for vision |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`236.67 tok/s`** (`QAD-Q4_0`) / **`2.16 s`** / **`67.86* tok/s`** (`+90.4%` w/ DFlash2 `k=3`, `tau=3.63`; **`55.57*`** on `Q4_K_M`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`213.23 tok/s`** (`QAD-Q4_0`) / **`2.40 s`** / **`63.65* tok/s`** (`+83.6%` w/ DFlash2 `k=3`, `tau=3.63`; **`52.69*`** on `Q4_K_M`) |
 
 ## Optimal Setup & Commands
 
@@ -38,14 +38,14 @@ Download `LFM3-1.7B-QAD-Q4_0.gguf` (preferred over `Q4_K_M` for higher speed and
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `31.5 MiB`, `tg128`, `diverse_512`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `f16` KV `31.5 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Quant / Mode | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tau` | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `lfm3-1.7b-qad-cpu-plain` | `QAD-Q4_0` plain | **`236.67`** | **`2.16 s`** | `35.65` | `1.00` | `1,167.0 + 0` |
-| `lfm3-1.7b-qad-cpu-spec` | `QAD-Q4_0` + DFlash2 (`k=3`) | `233.14` | `2.20 s` | **`67.86*`** (**`+90.4%`**) | **`3.63`** | `2,111.0 + 0` |
-| `lfm3-1.7b-q4km-cpu-plain` | `Q4_K_M` plain | `207.03` | `2.47 s` | `33.14` | `1.00` | `2,169.0 + 0` |
-| `lfm3-1.7b-q4km-cpu-spec` | `Q4_K_M` + DFlash2 (`k=3`) | `204.61` | `2.50 s` | **`55.57*`** (**`+67.7%`**) | **`3.02`** | `3,110.0 + 0` |
+| `lfm3-1.7b-qad-cpu-plain` | `QAD-Q4_0` plain | **`213.23`** | **`2.40 s`** | `34.66` | `1.00` | `1,167.6 + 0` |
+| `lfm3-1.7b-qad-cpu-spec` | `QAD-Q4_0` + DFlash2 (`k=3`) | `211.76` | `2.42 s` | **`63.65*`** (**`+83.6%`**) | **`3.63`** | `2,122.2 + 0` |
+| `lfm3-1.7b-q4km-cpu-plain` | `Q4_K_M` plain | `195.08` | `2.62 s` | `31.70` | `1.00` | `2,171.7 + 0` |
+| `lfm3-1.7b-q4km-cpu-spec` | `Q4_K_M` + DFlash2 (`k=3`) | `198.12` | `2.58 s` | **`52.69*`** (**`+66.2%`**) | **`3.02`** | `3,114.9 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

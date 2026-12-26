@@ -9,7 +9,7 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 - `tests/`: Modular hardware verification suite (`tripi-test`, `make strict-test`, `make sanitize`).
 - `tests/host/`: Host-native (x86_64/ARM64) sanitizer test suites (ASan + UBSan + LSan + TSan).
 - `scripts/`: Setup, clock/governor control (`perf_mode.sh`), agentic coding gauntlet (`run_agent_gauntlet.sh`), PanVK Split-K attention crossover probe (`run_panvk_splitk_probe.sh`), and zero-dependency stdio MCP recall server (`tripi_recall_mcp.py`).
-- `docs/` & `docs/models/`: Board-agnostic CIX P1 architecture, quickstart, benchmark, Ollama API, and per-model guides (`32` models / `101` targets in `bench/scoreboard.json`).
+- `docs/` & `docs/models/`: Board-agnostic CIX P1 architecture, quickstart, benchmark, Ollama API, and per-model guides (`37` models / `113` targets in `bench/scoreboard.json`).
 - `bench/`: Verified ARM64 benchmark scoreboards (`scoreboard.json`) and experiment logs (`iterations.jsonl`).
 - `recipes/` & `driver/`: Gemma-4 mixed-precision JSON recipes and `aipu.ko` patches.
 

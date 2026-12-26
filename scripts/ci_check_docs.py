@@ -21,11 +21,14 @@ Verifies:
       Python benchmark tables or pre-Pure-C numbers.
   (f) docs/LONG_CONTEXT_AND_RECALL.md documents opt-in --recall-corpus-stats as
       a programmatic lexical counter, separates no_llm retrieval coverage from
-      live LLM RULER (PENDING Wave 6B), and reports BOTH unseen blind seeds
-      (20261216 and v441) verbatim from bench/ruler_13task_128k_*.json.
+      live Pure-C LLM RULER 128K (verified verbatim against
+      bench/ruler_128k_pure_c_live_v200.json: 0.44% / 77.19% / 89.47%), and
+      reports BOTH unseen blind seeds (20261216 and v441) verbatim from
+      bench/ruler_13task_128k_*.json.
   (g) ZERO internal hostnames (e.g. agent-orange) or private LAN URLs anywhere
-      in README.md, AGENTS.md, CHANGELOG.md, docs/**/*.md; zero active-arch
-      libtripi_v2 / TriPi::v2 claims.
+      in README.md, AGENTS.md, CHANGELOG.md, docs/**/*.md, bench/scoreboard.json,
+      or bench/ruler_128k_pure_c_live_v200.json; zero active-arch libtripi_v2 /
+      TriPi::v2 claims.
   (h) VERSION == csrc/tripi_version.h (TRIPI_VERSION and MAJOR.MINOR.PATCH).
 """
 
@@ -308,7 +311,9 @@ def check_d_scoreboard_sync(root):
     models = sb.get("models", [])
     actual_targets = len(models)
     model_dirs = {
-        os.path.dirname(m.get("model_rel_path", "")) or m.get("model_rel_path", "")
+        "whisper"
+        if m.get("arch") == "whisper"
+        else (os.path.dirname(m.get("model_rel_path", "")) or m.get("model_rel_path", ""))
         for m in models
     }
     actual_model_dirs = len(model_dirs)
@@ -395,10 +400,13 @@ def check_f_recall_dual_seed(root):
     errors = []
     s1_path = os.path.join(root, "bench", "ruler_13task_128k_p1_unseen_20261216.json")
     s2_path = os.path.join(root, "bench", "ruler_13task_128k_v441_unseen_blind.json")
+    live_path = os.path.join(root, "bench", "ruler_128k_pure_c_live_v200.json")
     with open(s1_path, "r", encoding="utf-8") as f:
         s1 = json.load(f)
     with open(s2_path, "r", encoding="utf-8") as f:
         s2 = json.load(f)
+    with open(live_path, "r", encoding="utf-8") as f:
+        live = json.load(f)
 
     s1_b = f"{s1['summary']['macro_track_b_coverage_pct']:.2f}%"
     s1_c = f"{s1['summary']['macro_track_c_coverage_pct']:.2f}%"
@@ -406,6 +414,9 @@ def check_f_recall_dual_seed(root):
     s2_b = f"{s2['summary']['macro_track_b_coverage_pct']:.2f}%"
     s2_c = f"{s2['summary']['macro_track_c_coverage_pct']:.2f}%"
     s2_qa1 = f"{s2['tasks']['qa_1']['track_b_coverage_pct']:.1f}%"
+    live_a = f"{live['summary']['overall_8task_macro_track_a_no_recall_pct']:.2f}%"
+    live_b = f"{live['summary']['overall_8task_macro_track_b_a520_retrieval_pct']:.2f}%"
+    live_c = f"{live['summary']['overall_8task_macro_track_c_a520_plus_stats_pct']:.2f}%"
 
     doc = read_text(os.path.join(root, "docs", "LONG_CONTEXT_AND_RECALL.md"))
     for tok, desc in [
@@ -415,13 +426,16 @@ def check_f_recall_dual_seed(root):
         ("20261216", "unseen blind seed 20261216"),
         ("v441", "unseen blind seed v441"),
         ("ruler_13task_128k_v441_unseen_blind.json", "v441 JSON citation"),
+        ("ruler_128k_pure_c_live_v200.json", "live Pure-C v2.0.0 RULER 128K JSON citation"),
         (s1_b, f"seed 20261216 Track B ({s1_b})"),
         (s1_c, f"seed 20261216 Track C ({s1_c})"),
         (s1_qa1, f"seed 20261216 qa_1 ({s1_qa1})"),
         (s2_b, f"seed v441 Track B ({s2_b})"),
         (s2_c, f"seed v441 Track C ({s2_c})"),
         (s2_qa1, f"seed v441 qa_1 ({s2_qa1})"),
-        ("PENDING", "PENDING live N>=20/task Wave 6B LLM RULER section"),
+        (live_a, f"live Pure-C RULER 128K Track A ({live_a})"),
+        (live_b, f"live Pure-C RULER 128K Track B ({live_b})"),
+        (live_c, f"live Pure-C RULER 128K Track C ({live_c})"),
     ]:
         if tok not in doc:
             errors.append(f"docs/LONG_CONTEXT_AND_RECALL.md missing {desc} ('{tok}')")
@@ -429,6 +443,7 @@ def check_f_recall_dual_seed(root):
     return errors, {
         "seed_20261216": {"track_b": s1_b, "track_c": s1_c, "qa_1": s1_qa1},
         "seed_v441": {"track_b": s2_b, "track_c": s2_c, "qa_1": s2_qa1},
+        "live_v200_ruler_128k": {"track_a": live_a, "track_b": live_b, "track_c": live_c},
     }
 
 
@@ -445,7 +460,12 @@ def check_g_public_docs_hygiene(root):
                 md_files.append(os.path.join(dirpath, fn))
     md_files = sorted(set(md_files))
 
-    for p in md_files:
+    for p in md_files + [
+        os.path.join(root, "bench", "scoreboard.json"),
+        os.path.join(root, "bench", "ruler_128k_pure_c_live_v200.json"),
+    ]:
+        if not os.path.isfile(p):
+            continue
         rel = os.path.relpath(p, root)
         txt = read_text(p)
         for lineno, line in enumerate(txt.splitlines(), 1):

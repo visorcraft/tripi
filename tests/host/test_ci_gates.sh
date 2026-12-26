@@ -861,7 +861,8 @@ setup_doc_gate_copy() {
     cp "$ROOT/csrc/exports/"*.map "$dst/csrc/exports/"
     cp "$ROOT/bench/scoreboard.json" "$ROOT/bench/litert_lm_op6p_results.json" \
        "$ROOT/bench/ruler_13task_128k_p1_unseen_20261216.json" \
-       "$ROOT/bench/ruler_13task_128k_v441_unseen_blind.json" "$dst/bench/"
+       "$ROOT/bench/ruler_13task_128k_v441_unseen_blind.json" \
+       "$ROOT/bench/ruler_128k_pure_c_live_v200.json" "$dst/bench/"
     cp -r "$ROOT/docs/." "$dst/docs/"
 }
 

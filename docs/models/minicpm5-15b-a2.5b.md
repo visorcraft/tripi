@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | CPU plain: `8,923.4 MiB` RSS; NPU (`split112`): `8,798.9 MiB` (`8.59 GiB`) RSS + `5,940.0 MiB` (`5.80 GiB`) WBUF (`56.0 MiB` FP16 KV) |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz` (or `split128.tnpu.gz`) from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode moe-q4m --split-e 112` |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` (two-level prompt lookup), continuous batching (`--max-batch 4`), no vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `101.95` CPU -> **`123.76 tok/s`** NPU (`+21.4%`) / **`4.14 s`** (`4,137.15 ms`) / **`21.83 tok/s`** (`tg128`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`99.55 tok/s`** CPU (`94.23` NPU) / **`5.14 s`** / **`21.53 tok/s`** (`tg128` NPU, `21.46` CPU) |
 
 ## Optimal Setup & Commands
 
@@ -51,13 +51,13 @@ gunzip -c tripi_moe_minicpm5-15b_nl27_H2048_FF512_NE160_K8_split112.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `56.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `f16` KV `56.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | NPU Jobs | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `minicpm5-15b-cpu-plain` | `8x A720` CPU | `101.95` | `5.03 s` | `21.80` | `1.00` | `0` | `155 ms` | `8,923.4 + 0` |
-| `minicpm5-15b-accel-plain` | Direct-C NPU (`split=64`) | **`123.76`** (`+21.4%`) | **`4.14 s`** | **`21.83`** | `1.00` | `54` | `6,104 ms` | `8,798.9 + 5,940.0` |
-| `minicpm5-15b-accel-spec` | Direct-C NPU + PLD | `122.57` | `4.18 s` | `21.61*` | `1.06` | `54` | `3,392 ms` | `8,906.4 + 5,940.0` |
+| `minicpm5-15b-cpu-plain` | `8x A720` CPU | **`99.55`** | **`5.14 s`** | `21.46` | `1.00` | `0` | `181 ms` | `9,056.4 + 0` |
+| `minicpm5-15b-accel-plain` | Direct-C NPU (`split=64`) | `94.23` | `5.43 s` | **`21.53`** | `1.00` | `54` | `5,574 ms` | `8,872.9 + 5,940.0` |
+| `minicpm5-15b-accel-spec` | Direct-C NPU + PLD | `92.42` | `5.54 s` | `21.18*` | `1.05` | `54` | `2,854 ms` | `8,975.5 + 5,940.0` |
 
 ## Model-Specific Notes & Gotchas
 

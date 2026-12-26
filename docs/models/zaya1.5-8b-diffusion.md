@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | CPU plain (recommended): `5,870.7 MiB` (`5.73 GiB`) RSS + `0 MiB` WBUF; NPU+GPU: `5,950.5 MiB` RSS + `2,640.0 MiB` WBUF (`80.0 MiB` FP16 KV) |
 | **NPU / Stream Prep** | Optional `tripi_moe_zaya15-8b_nl40_H2048_FF2048_NE16_K1_split8.tnpu.gz` (`--mode moe-q4m --split-e 8`); CPU-only is faster |
 | **Drafter / Vision / Tools / Streaming** | Opt-in parallel `single_forward` via `--draft-heads /path/to/draft-heads.safetensors` (or `TRIPI_ZAYA_SF=1`); no vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`169.70 tok/s`** (CPU AR) / **`3.02 s`** (`3,017.08 ms`) / **`29.38 tok/s`** GeoMean (`26.86` NPU+GPU, `8.00*` `sf`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`158.92 tok/s`** (CPU AR) / **`3.22 s`** / **`27.42 tok/s`** CPU AR (`19.92` NPU+GPU, `13.30*` `sf`) |
 
 ## Optimal Setup & Commands
 
@@ -51,13 +51,13 @@ gunzip -c tripi_moe_zaya15-8b_nl40_H2048_FF2048_NE16_K1_split8.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `80.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `f16` KV `80.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU / GPU | RSS + WBUF (MiB) |
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (`diverse_512`) | `tau` | NPU / GPU | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `zaya1.5-8b-cpu-plain` | `8x A720` AR | **`169.70`** | **`3.02 s`** | **`28.92`** | **`29.38`** | **`29.52 / 29.33 / 29.29`** (`1.00`) | `0 / 0` | `5,870.7 + 0` |
-| `zaya1.5-8b-accel-plain` | `TNPU0001` + GPU Head (`0.50`) | `108.26` | `4.73 s` | `26.65` | `26.86` | `27.13 / 26.88 / 26.58` (`1.00`) | `40 / 128` | `5,950.5 + 2,640.0` |
-| `zaya1.5-8b-accel-sf` | Opt-in `single_forward` | `108.49` | `4.72 s` | `8.00*` | `7.83*` | `7.41 / 7.82 / 8.30` (`1.77`) | `40 / 66` | `6,024.5 + 2,640.0` |
+| `zaya1.5-8b-cpu-plain` | `8x A720` AR | **`158.92`** | **`3.22 s`** | **`27.42`** | `1.00` | `0 / 0` | `443 ms` | `5,752.8 + 0` |
+| `zaya1.5-8b-accel-plain` | `TNPU0001` + GPU Head (`0.50`) | `43.05` | `11.89 s` | `19.92` | `1.00` | `40 / 128` | `2,127 ms` | `5,673.4 + 2,640.0` |
+| `zaya1.5-8b-accel-sf` | Opt-in `single_forward` | `42.87` | `11.94 s` | `13.30*` | `1.03` | `40 / 124` | `3,221 ms` | `5,846.8 + 2,640.0` |
 
 ## Model-Specific Notes & Gotchas
 

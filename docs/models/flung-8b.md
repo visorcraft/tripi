@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | CPU plain: `6,572.7 MiB` (`6.42 GiB`) RSS; NPU (`flung-q4t`): `6,395.7 MiB` (`6.25 GiB`) RSS (`505.75 MiB` `Q8_0` KV @ `tmax=2048`) |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode flung-q4t --ff-npu 1536 --attn-npu 1536 --wo-npu 0` |
 | **Drafter / Vision / Tools / Streaming** | Native block-diffusion (`--flung-steps 32` default or `64` for higher quality; early stable-stop lifts chat GeoMean); no external drafter/vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `73.40` CPU -> **`76.09 tok/s`** NPU (`+3.7%`) / **`6.73 s`** PF (`73.54 s` to 128-tok block) / **`2.43 tok/s`** CPU GeoMean (`2.29` NPU GeoMean, **`1.92`** `tg128` 32-step) |
+| **Best Verified `pp512` / Block TTFT / `tg` (`runs=3`)** | `66.43` CPU -> **`68.60–69.00 tok/s`** NPU / **`80.95 s`** block TTFT / **`1.74 tok/s`** 32-step NPU (`1.71` CPU, `1.10` 64-step) |
 
 ## Optimal Setup & Commands
 
@@ -51,13 +51,13 @@ gunzip -c tripi_dense27b_flung-8b_q4t_ff1536_attn1536_wo0_hdmd0.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV `505.75 MiB`, `L=128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `Q8_0` KV, `L=128` block-diffusion) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | `pp512` (tok/s) | Prefill / Block TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU Jobs | RSS (MiB) |
+| Target | Mode | `pp512` (tok/s) | Block TTFT | `tg128` Med (`diverse_512`) | `tau` | NPU Jobs | Load | RSS (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `flung-8b-cpu-plain` | CPU 32-step | `73.40` | `6.98 s` PF / `76.09 s` blk | `1.85` | **`2.43`** | `2.24 / 2.20 / 2.91` (`4.40`) | `0` | `6,572.7` |
-| `flung-8b-accel-plain` | `TNPU0002` 32-step | **`76.09`** (`+3.7%`) | **`6.73 s`** PF / **`73.54 s`** blk | **`1.92`** (`+3.8%`) | `2.29` | `2.31 / 2.25 / 2.31` (`4.04`) | `2,448` | `6,395.7` |
-| `flung-8b-accel-64step` | `TNPU0002` 64-step | `75.99` | `6.74 s` PF / `130.05 s` blk | `1.04` | `1.39` | `1.23 / 1.25 / 1.74` (`2.45`) | `4,284` | `6,483.3` |
+| `flung-8b-cpu-plain` | CPU 32-step | `66.43` | `82.76 s` | `1.71` | `4.00` | `0` | `7,805 ms` | `6,410.6` |
+| `flung-8b-accel-plain` | `TNPU0002` 32-step | `68.60` (`+3.3%`) | **`80.95 s`** | **`1.74`** (`+1.8%`) | `4.00` | `2,448` | `6,871 ms` | `6,390.9` |
+| `flung-8b-accel-64step` | `TNPU0002` 64-step | **`69.00`** | `123.95 s` | `1.10` | `2.51` | `3,740` | `5,784 ms` | `6,416.8` |
 
 ## Model-Specific Notes & Gotchas
 

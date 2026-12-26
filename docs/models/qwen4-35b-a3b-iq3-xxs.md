@@ -8,10 +8,10 @@
 | :--- | :--- |
 | **Quant / Format** | 2-shard GGUF `GSQ-RCO-IQ3_XXS` (`15.54 GB` primary shard) |
 | **Architecture / Params** | `qwen4exp` (35B total / 3B active hybrid GDN + Full-Attn MoE + streaming PLE + built-in `blk.40` MTP head: 40 layers, `H=2048`, `FF=512`, `NE=256`, `TOPK=8`) |
-| **RAM + NPU WBUF Footprint** | CPU+Spec (recommended): `11,540.6 MiB` (`11.27 GiB`) RSS + `0 MiB` WBUF; NPU plain: `9,377.8 MiB` (`-1.6 GiB` RSS vs CPU) + `13,600.0 MiB` WBUF (`24.07-26.47 MiB` `Q8_0` KV) |
+| **RAM + NPU WBUF Footprint** | CPU plain: `11,003.3 MiB` (`10.75 GiB`) RSS; CPU+Spec: `11,763.1 MiB` (`11.49 GiB`) RSS + `0 MiB` WBUF; NPU plain: `9,310.9 MiB` (`-1.7 GiB` RSS vs CPU) + `13,600.0 MiB` WBUF (`24.07-26.48 MiB` `Q8_0` KV) |
 | **NPU / Stream Prep** | Optional prebuilt `tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz` (or `split128`) from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode moe-q4m --split-e 176` |
 | **Drafter / Vision / Tools / Streaming** | Built-in `blk.40` Auto-MTP + `--pld` (Hybrid PLD+MTP), Qwen4 JSON/XML tool calling, vision (`--mmproj`, `420.2 ms` ViT), continuous batching (`B=4` reaches `28.52 agg tok/s`), Cortex-A520 MongrelDB recall + L2 Repo-PLD |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`81.25 tok/s`** (CPU plain, `77.19` NPU) / **`6.30 s`** (`6,301.18 ms`) / `12.25` plain, **`17.17* tok/s`** (`tg128`, CPU + Hybrid PLD+MTP, `tau=2.95`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`76.63 tok/s`** (CPU plain, `74.70` CPU+Spec, `58.16` NPU) / **`6.68 s`** (`6,681.59 ms`) / **`12.02 tok/s`** (CPU plain, `11.60*` NPU+MTP `tau=1.84`) |
 
 ## Optimal Setup & Commands
 
@@ -59,14 +59,15 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split176.tnpu.gz 
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `Q8_0` KV, `64 MiB` resident PLE cache, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `Q8_0` KV, `64 MiB` resident PLE cache, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | NPU Jobs | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `qwen4-35b-rco-cpu-plain` | `8x A720` CPU | **`81.25`** | **`6.30 s`** | `12.25` | `1.00` | `0` | `286 ms` | `11,026.8 + 0` |
-| `qwen4-35b-rco-cpu-spec` | CPU + Hybrid PLD+MTP | `79.82` | `6.41 s` | **`17.17*`** | `2.95` | `0` | `177 ms` | `11,540.6 + 0` |
-| `qwen4-35b-rco-accel-plain` | Direct-C NPU | `77.19` | `6.63 s` | `12.23` | `1.00` | `40` | `13,658 ms` | `9,377.8 + 13,600.0` |
-| `qwen4-35b-rco-accel-spec` | NPU + Hybrid PLD+MTP | `76.46` | `6.70 s` | `11.61*` | `1.92` | `40` | `6,869 ms` | `11,012.6 + 13,600.0` |
+| `qwen4-35b-rco-cpu-plain` | `8x A720` CPU | **`76.63`** | **`6.68 s`** | **`12.02`** | `1.00` | `0` | `359 ms` | `11,003.3 + 0` |
+| `qwen4-35b-rco-cpu-spec` | CPU + Hybrid PLD+MTP | `74.70` | `6.85 s` | `11.35*` | `1.37` | `0` | `225 ms` | `11,763.1 + 0` |
+| `qwen4-35b-rco-accel-plain` | Direct-C NPU | `58.16` | `8.80 s` | `11.81` | `1.00` | `40` | `12,113 ms` | `9,310.9 + 13,600.0` |
+| `qwen4-35b-rco-accel-spec` | NPU + Hybrid PLD+MTP | `57.77` | `8.86 s` | `11.60*` | `1.84` | `40` | `7,489 ms` | `11,087.7 + 13,600.0` |
+| `qwen4-35b-rco-gpu-shared-m1` | Opt-in GPU Shared-Exp `M=1` | `74.52` | `6.87 s` | `11.38` | `1.00` | `0` | `596 ms` | `11,086.0 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

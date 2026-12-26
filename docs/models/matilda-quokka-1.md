@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | NPU+GPU (recommended): `19,871.3 MiB` (`19.41 GiB`) RSS + `4,032.0 MiB` (`3.94 GiB`) WBUF (`102.0 MiB` `Q8_0` KV); CPU plain: `23,027.6 MiB` (`22.49 GiB`) RSS |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 5376 --attn-npu 0 --wo-npu 0` |
 | **Drafter / Vision / Tools / Streaming** | Mali-G720 GPU Head (`--gpu-head-frac 0.35`, or `0.25`), optional `--pld`, no vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `6.13` CPU -> **`6.79 tok/s`** NPU+GPU (`+10.8%`) / **`75.44 s`** (`75,436.77 ms`) / `1.67` CPU -> **`1.82 tok/s`** GeoMean (`+9.0%`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `5.30` CPU -> **`5.77 tok/s`** NPU+GPU (`+8.9%`) / **`88.77 s`** / **`1.59 tok/s`** CPU (`1.44` NPU+GPU, `-2.7 GiB` host RSS) |
 
 ## Optimal Setup & Commands
 
@@ -52,12 +52,12 @@ gunzip -c tripi_dense27b_quokka-40b_q4t_ff5376_attn0_wo0_hdmd0.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `Q8_0` KV `102.0 MiB`, `tg64` diverse / `tg128` chat GeoMean) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `tmax=2048`, `Q8_0` KV `102.0 MiB`, `tg64`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg64` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math | NPU / GPU | RSS + WBUF (MiB) |
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg64` Med (`diverse_512`) | `tau` | NPU / GPU | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `quokka-40b-cpu-plain` | `8x A720` CPU (`Q8_0` KV) | `6.13` | `83.50 s` | `1.67` | `1.67` | `1.68 / 1.65 / 1.68` | `0 / 0` | `23,027.6 + 0` |
-| `quokka-40b-accel-plain` | 3-Way NPU+GPU (`0.35`) | **`6.79`** (`+10.8%`) | **`75.44 s`** | **`1.81`** | **`1.82`** (`+9.0%`) | `1.83 / 1.82 / 1.83` | `7,296 / 64` | `19,871.3 + 4,032.0` |
+| `quokka-40b-cpu-plain` | `8x A720` CPU (`Q8_0` KV) | `5.30` | `96.59 s` | **`1.59`** | `1.00` | `0 / 0` | `315 ms` | `23,022.0 + 0` |
+| `quokka-40b-accel-plain` | 3-Way NPU+GPU (`0.35`) | **`5.77`** (`+8.9%`) | **`88.77 s`** | `1.44` | `1.00` | `7,296 / 64` | `4,068 ms` | `20,228.5 + 4,032.0` |
 
 ## Model-Specific Notes & Gotchas
 

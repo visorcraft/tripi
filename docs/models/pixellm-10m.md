@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | `38.2 MiB` RSS (`Q8_0` `B=1`), `38.6 MiB` RSS (`Q8_0` `B=8`), `28.3 MiB` RSS (`BF16`), `5.26 MiB` KV per stream, `0 MiB` NPU WBUF |
 | **NPU / Stream Prep** | None (L3-resident `8x Cortex-A720` NEON beats GPU/NPU dispatch latency across `B=1..64`) |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld` (helps repetitive loops; falls back on non-repetitive prose), continuous batching (`--max-batch 8`), no vision/tool-calling/NVMe streaming |
-| **Best Verified `pp` / Warm TTFT / `tg`** | `4,725.56 B/s` (`pp6`, `14.9 KB/s` `pp512`) / `1.27 ms` / **`7,407.60 B/s`** (`1,851.9 tok-eq/s`, `B=1`) and **`17,883.89 agg B/s`** (`4,471.0 tok-eq/s`, `B=8`) |
+| **Best Verified `pp` / Warm TTFT / `tg` (`runs=3`)** | `3,537.93 B/s` (`pp6`) / `1.70 ms` / **`4,617.18 B/s`** (`1,154.3 tok-eq/s`, `B=1`) and **`13,912.69 agg B/s`** (`B=8`) |
 
 ## Optimal Setup & Commands
 
@@ -41,14 +41,14 @@ No packing or GGUF conversion is needed. Place `model.safetensors` and `config.j
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `768`-byte max context, `tg120`) from [`bench/scoreboard.json`](../../bench/scoreboard.json). Rates for `pixelLM-10M` are in **bytes/s** (`~4 B/tok` for token-equivalent throughput).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `768`-byte max context, `tg120`) from [`bench/scoreboard.json`](../../bench/scoreboard.json). Rates for `pixelLM-10M` are in **bytes/s** (`~4 B/tok` for token-equivalent throughput).
 
 | Target | Class | `pp` (B/s) | Warm TTFT | `tg120` Med (B/s) | `tau` | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pixellm-10m-bf16` | `cpu-bf16` | `3,239.40` | `1.86 ms` | `4,915.80` | `5.50` | `22 ms` | `28.3 + 0` |
-| `pixellm-10m-q8` | `cpu-plain` | `4,725.56` | `1.27 ms` | **`7,407.60`** | `5.71` | `32 ms` | `38.2 + 0` |
-| `pixellm-10m-q8-pld` | `cpu-spec` | `4,992.50` | `1.21 ms` | `5,787.38` | `3.87` | `32 ms` | `40.2 + 0` |
-| `pixellm-10m-q8-batch8` | `cpu-batch8` | `4,747.04` | `1.26 ms` | **`17,883.89`** | `8.00` | `47 ms` | `38.6 + 0` |
+| `pixellm-10m-bf16` | `cpu-bf16` | `2,261.64` | `2.66 ms` | `3,456.76` | `5.50` | `14 ms` | `42.9 + 0` |
+| `pixellm-10m-q8` | `cpu-plain` | **`3,537.93`** | **`1.70 ms`** | **`4,617.18`** | `5.71` | `31 ms` | `52.1 + 0` |
+| `pixellm-10m-q8-pld` | `cpu-spec` | `3,536.51` | `1.70 ms` | `3,773.75` | `3.87` | `32 ms` | `52.0 + 0` |
+| `pixellm-10m-q8-batch8` | `cpu-batch8` | `3,471.95` | `1.73 ms` | **`13,912.69`** | `8.00` | `31 ms` | `53.0 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

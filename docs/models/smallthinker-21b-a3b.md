@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | `9,494.3 MiB` (`9.27 GiB`) RSS (`208.0 MiB` FP16 KV @ `tmax=2048`), `0 MiB` NPU WBUF |
 | **NPU / Stream Prep** | None (CPU-only `8x Cortex-A720` compact 4-row `Q3K_FAST` + LPT + L2 prefetch) |
 | **Drafter / Vision / Tools / Streaming** | Optional `--pld`, continuous batching (`--max-batch 4`), no NPU/vision/NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`78.03 tok/s`** (`8x A720`) / **`6.56 s`** (`6,561.73 ms`) / **`16.58 tok/s`** (`tg128`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`73.90 tok/s`** (`8x A720`) / **`6.93 s`** (`6,928.32 ms`) / **`15.98 tok/s`** (`tg128`) |
 
 ## Optimal Setup & Commands
 
@@ -37,11 +37,11 @@ Download `SmallThinker-21B-A3B-Instruct.Q3_K_S.gguf`. On first run, TriPi builds
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `tmax=2048`, `f16` KV `208.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720`, `tmax=2048`, `f16` KV `208.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Class | Threads | `pp512` (tok/s) | Warm TTFT | `tg128` Med (tok/s) | `tau` | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `smallthinker-21b-cpu-plain` | `cpu-plain` | `8` | **`78.03`** | **`6.56 s`** | **`16.58`** | `1.00` | `212 ms` | `9,494.3 + 0` |
+| `smallthinker-21b-cpu-plain` | `cpu-plain` | `8` | **`73.90`** | **`6.93 s`** | **`15.98`** | `1.00` | `240 ms` | `9,449.2 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

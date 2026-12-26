@@ -11,7 +11,7 @@
 | **RAM + NPU WBUF Footprint** | `5,662.2 MiB` (`5.53 GiB`) RSS in `tripi-bench` (`--cache-gib 14.0`, `28.88 MiB` `Q8_0` KV), up to `24.37 GiB` HWM with full cache warmup; `0 MiB` NPU WBUF |
 | **NPU / Stream Prep** | Required `tripi-pack-stream` -> `.tstream` (`--align 4096`) for Cortex-A520 `io_uring + O_DIRECT` NVMe streaming |
 | **Drafter / Vision / Tools / Streaming** | NVMe streaming (`--stream --tstream <file> --cache-gib 14 --io-backend 0 --prefetch-mode 4`), `64-256 MiB` resident PLE cache, Qwen3.5/Qwen3.8 XML tool calling & chat template (auto-detected from GGUF metadata) |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | **`15.02 tok/s`** (`16.65` best; `20.16` in warmed 24 GiB streaming study) / **`34.51 s`** / **`7.33 tok/s`** (`tg64`, `io_uring`, `-15.6%` p99; `7.50` warmed) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | **`15.01 tok/s`** (`16.23` best) / **`34.11 s`** / **`7.07 tok/s`** (`tg64`, `io_uring`) |
 
 ## Optimal Setup & Commands
 
@@ -48,11 +48,11 @@ Keep both GGUF shards in the same directory and pack routed experts once into a 
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720` + Cortex-A520 `io_uring` NVMe streaming, `tmax=2048`, `Q8_0` KV `28.88 MiB`, `cache=14 GiB`, `prefetch_mode=4`, `64 MiB` PLE cache, `tg64`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A720` + Cortex-A520 `io_uring` NVMe streaming, `tmax=2048`, `Q8_0` KV `28.89 MiB`, `cache=14 GiB`, `prefetch_mode=4`, `64 MiB` PLE cache, `tg64`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` Med / Best (tok/s) | Warm TTFT | `tg64` Med (tok/s) | `tau` | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `qwen3.8-flash-stream-plain` | NVMe `io_uring` (`mode=4`) | `15.02` / **`16.65`** | **`34.51 s`** | **`7.33`** | `1.00` | `415 ms` | `5,662.2 + 0` |
+| `qwen3.8-flash-stream-plain` | NVMe `io_uring` (`mode=4`) | **`15.01`** / `16.23` | **`34.11 s`** | **`7.07`** | `1.00` | `409 ms` | `14,000.0 + 0` |
 
 ## Model-Specific Notes & Gotchas
 

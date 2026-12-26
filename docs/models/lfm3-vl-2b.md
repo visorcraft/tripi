@@ -8,11 +8,11 @@
 | :--- | :--- |
 | **Quant / Format** | GGUF `QAD-Q4_0` (`1.05 GB`) + `mmproj-LFM3-VL-2B-Q8_0.gguf` (`203 MB`) or `BF16` (`405 MB`) + `LFM3-VL-2B-DFlash2-Q4_K_M.gguf` (`206 MB`) |
 | **Architecture / Params** | `lfm3` 24L text backbone (7-tap ShortConv + SWA/Full GQA + scalar `attn_gate`, `128K` vocab) + 14L hybrid vision encoder (`8×` gated 3×3 depthwise Conv2d + `6×` 2:1 GQA 2D RoPE Attention, `H=1024`, `16Q/8KV`, `patch=16`, `2×2` merge -> per-patch `LN(1e-6)` -> `GELU_ERF` MLP) |
-| **RAM + NPU WBUF Footprint** | Plain: `1,405.0 MiB` (`1.37 GiB`) RSS; CPU+DFlash2: `2,349.8 MiB` (`2.29 GiB`) RSS; Mali GPU+DFlash2: `2,413.2 MiB` (`2.36 GiB`) RSS (`55.5 MiB` FP16 KV @ `tmax=4096`), `0 MiB` NPU WBUF |
-| **Vision GPU Offload** | Native Mali-G720 Vulkan co-execution (`--vision-gpu 0.24`, `-17.0%` ViT encode latency: `683.9 -> 567.3 ms` @ `384×384`) |
-| **Speculative Decoding** | Official `LFM3-VL-2B-DFlash2` (`B=16` block-diffusion drafter, optimal `k=3` -> `51.48* tok/s`, `+44.0%`, `tau=2.57`, 100% lossless verification) |
+| **RAM + NPU WBUF Footprint** | Plain: `1,402.1 MiB` (`1.37 GiB`) RSS; CPU+DFlash2: `2,348.5 MiB` (`2.29 GiB`) RSS; Mali GPU+DFlash2: `2,415.8 MiB` (`2.36 GiB`) RSS (`55.5 MiB` FP16 KV @ `tmax=4096`), `0 MiB` NPU WBUF |
+| **Vision GPU Offload** | Native Mali-G720 Vulkan co-execution (`--vision-gpu 0.24`, `-19.3%` ViT encode latency: `760.7 -> 613.6 ms` @ `384×384`) |
+| **Speculative Decoding** | Official `LFM3-VL-2B-DFlash2` (`B=16` block-diffusion drafter, optimal `k=3` -> `46.45* tok/s`, `+39.0%`, `tau=2.49`, 100% lossless verification) |
 | **Serving APIs** | OpenAI `/v1/chat/completions` (`image_url` base64/data URI) and Ollama `/api/chat` (`images` base64), plus `tripi-cli --mmproj --image` |
-| **Best Verified ViT / `pp` / `tg`** | **`567.3 ms`** Mali ViT (`144` vis tok @ `384px`) / **`238.66 tok/s`** `pp` / **`51.48* tok/s`** `tg128` (`+44.0%` vs `35.74` plain) |
+| **Best Verified ViT / `pp` / `tg` (`runs=3`)** | **`613.6 ms`** Mali ViT (`144` vis tok @ `384px`) / **`219.68 tok/s`** `pp` / **`46.45* tok/s`** `tg128` (`+39.0%` vs `33.42` plain) |
 
 ## Optimal Setup & Commands
 
@@ -47,13 +47,13 @@ Download the target GGUF, vision projector (`mmproj`), and optional `B=16` DFlas
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `8x A720`, `384×384` image -> `144` vision tokens / `189` total prompt tokens, `tmax=4096`, `f16` KV `55.5 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `warmup_runs=1`, `runs=3`, `8x A720`, `384×384` image -> `144` vision tokens / `188–189` total prompt tokens, `tmax=4096`, `f16` KV `55.5 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | ViT Encode (`384px`) | `pp` (tok/s) | Warm TTFT | `tg128` (tok/s) | `tau` | E2E (ms) | RSS (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lfm3-vl-2b-vision-cpu` | `8x A720` CPU plain | `683.9 ms` | **`238.66`** | `791.9 ms` | `35.74` | `1.00` | `5,056.0` | `1,405.0` |
-| `lfm3-vl-2b-vision-cpu-spec` | `8x A720` + DFlash2 (`k=3`) | `678.4 ms` | `228.43` | `828.5 ms` | `51.25*` (`+43.4%`) | `2.54` | `3,985.7` | `2,349.8` |
-| `lfm3-vl-2b-vision-accel-spec` | `8x A720` + Mali GPU (`0.24`) + DFlash2 (`k=3`) | **`567.3 ms`** (`-17.0%`) | `229.20` | **`825.5 ms`** | **`51.48*`** (**`+44.0%`**) | **`2.57`** | **`3,860.0`** | `2,413.2` |
+| `lfm3-vl-2b-vision-cpu` | `8x A720` CPU plain | `760.7 ms` | **`219.68`** | **`860.4 ms`** | `33.42` | `1.00` | `5,420.4` | `1,402.1` |
+| `lfm3-vl-2b-vision-cpu-spec` | `8x A720` + DFlash2 (`k=3`) | `744.7 ms` | `210.58` | `897.5 ms` | `45.46*` (`+36.0%`) | `2.49` | `4,439.1` | `2,348.5` |
+| `lfm3-vl-2b-vision-accel-spec` | `8x A720` + Mali GPU (`0.24`) + DFlash2 (`k=3`) | **`613.6 ms`** (`-19.3%`) | `218.15` | `866.4 ms` | **`46.45*`** (**`+39.0%`**) | **`2.49`** | **`4,217.8`** | `2,415.8` |
 
 ## Model-Specific Notes & Gotchas
 

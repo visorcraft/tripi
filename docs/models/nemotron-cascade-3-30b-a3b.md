@@ -66,7 +66,7 @@ Cascade-3-30B-A3B is uniquely well-suited to 32 GB CIX P1 (8× Cortex-A720 + 4×
 ## Recommended `tripi-cli` & `tripi-server`
 
 ```bash
-# Recommended CLI: 8x A720 ARMv9.2 SDOT + Mali-G720 GPU LM Head (10.83 pp512, 9.65 tg128)
+# Recommended CLI: 8x A720 ARMv9.2 SDOT (14.19 pp512, 12.07 tg128) or + Mali-G720 GPU LM Head (14.12 pp512, 11.30 tg128)
 ./build/tripi-cli -m /path/to/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf \
   --gpu-head-frac 0.25 --threads 8 --tmax 8192 --chat \
   -p "Explain Mamba-2 selective state spaces concisely." -n 128
@@ -128,9 +128,9 @@ Use `tripi_nh_format_chat()` to format prompts (with `enable_thinking=true/false
 
 Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`, `./scripts/perf_mode.sh on`) against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` (`24,515,137,440 B`, SHA-256 `b19cc414...`):
 
-- **`tripi-bench --runs 3 --filter nemotron-cascade-3-30b-a3b` (`bench/scoreboard.json`, `LTO=1`, `8x A720` ARMv9.2 SDOT):**
-  - `nemotron-cascade-3-30b-a3b-cpu-plain`: **`pp512 = 10.60 tok/s`** (`best 10.81`; peak single-run `11.77`, `4.82x` vs `v1.9.0` scalar `2.44`), **`tg128 = 9.43 tok/s`** (`best 9.60`; peak single-run `10.20`, `4.42x` vs `v1.9.0` scalar `2.31`), `pass_p50 = 104.27 ms`, `kv = 73.12 MiB`, `rss = 22,361 MiB`.
-  - `nemotron-cascade-3-30b-a3b-accel-plain` (`--gpu-head-frac 0.25`, `gpu_head_dispatches = 128`): **`pp512 = 10.83 tok/s`** (`best 10.96`), **`tg128 = 9.65 tok/s`** (`best 9.80`), `pass_p50 = 102.56 ms`, `kv = 73.12 MiB`, `rss = 22,372 MiB`.
+- **`tripi-bench --runs 3 --filter nemotron-cascade-3-30b-a3b` ([`bench/scoreboard.json`](../../bench/scoreboard.json), `v2.0.0`, `LTO=1`, `8x A720` ARMv9.2 SDOT):**
+  - `nemotron-cascade-3-30b-a3b-cpu-plain`: **`pp512 = 14.19 tok/s`** (`ttft = 36.07 s`), **`tg128 = 12.07 tok/s`**, `kv = 73.12 MiB`, `rss = 22,492.0 MiB` (`load = 98.7 ms`).
+  - `nemotron-cascade-3-30b-a3b-accel-plain` (`--gpu-head-frac 0.25`, `gpu_head_dispatches = 128`): **`pp512 = 14.12 tok/s`** (`ttft = 36.26 s`), **`tg128 = 11.30 tok/s`**, `kv = 73.12 MiB`, `rss = 22,500.9 MiB` (`load = 372.3 ms`).
 - **3-way paired 32-token CLI comparison (same binary & prompt):**
   - Strict FP32 activation reference (`TRIPI_NH_QUANT_ACT=0 --gpu-head-frac 0.0`): `2.19 tok/s`
   - Default SDOT CPU (`gpu_head_policy=OFF`, zero extra flags): **`6.92 tok/s`** (**`3.16x`** vs FP32 ref; agrees on first `17/32` tokens within expected Q8_K/Q8_0 activation quantization tolerance)

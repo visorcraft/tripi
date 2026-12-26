@@ -87,14 +87,14 @@ Every operator in `csrc/tripi_ideogram4.c` is verified directly against `ideogra
 
 Verified end-to-end on a 32 GB CIX P1 (`Sky1`, `8x Cortex-A720`, `32 GB LPDDR5`) against real gated `ideogram-ai/ideogram-4-nf4-diffusers` weights (`16.12 GB`, 27/27 SHA-256 verified files) using native C11 streaming Qwen3-VL-8B NF4 text encoder (36 executed transformer blocks with 13 retained activation taps) + NF4 split-QKV 9.3B DiT + FLUX.2 32-ch KL VAE (`--width 256 --height 256 --steps 4 --seed 42 --threads 8`):
 
-| Metric | Measured (`CIX P1`, `tripi-bench` `v1.12.0+`, `LTO=1`, `8x A720 BFMMLA`) | Notes |
+| Metric | Measured (`CIX P1`, `tripi-bench` `v2.0.0`, `warmup=1`, `runs=3`, `LTO=1`, `8x A720 BFMMLA`) | Notes |
 | :--- | ---: | :--- |
-| **Scoreboard Target** | `ideogram-4-nf4-cpu` | [`bench/scoreboard.json`](../../bench/scoreboard.json) (`./scripts/perf_mode.sh on`) |
+| **Scoreboard Target** | `ideogram-4-nf4-cpu` | [`bench/scoreboard.json`](../../bench/scoreboard.json) (`./scripts/perf_mode.sh on`, real 4-step `extrapolated=false`) |
 | **Output PNG** | `196,947 B` (`256x256` RGB8) | Valid finite non-blank warm-toned RGB (`R=81.7±15.7`, `G=57.4±13.1`, `B=38.8±10.7`), deterministic across runs |
-| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | **`15.74 s`** | 36 executed transformer blocks / 13 retained activation taps; zero-copy `mmap` weight borrow + `MADV_WILLNEED` lookahead (`v1.12.0`, `-14.5%` / `-2.07 GiB` peak HWM vs `v1.11.4`), unmapped before DiT load |
-| **9.3B NF4 DiT (cond+uncond CFG)** | **`22.47 s/step`** (`107.55 s` 4-step / `287.27 s` 12-step / `467.00 s` 20-step) | **`6.08x` faster** vs `v1.10.0` (`136.64 s/step`); persistent `I4ThreadPool` + 4×8 `BFMMLA` GEMM (`11.93 GiB` HWM, zero swap, zero extra weight RAM) |
-| **FLUX.2 32-ch KL VAE Decode** | **`1.94 s`** (`256x256`) | **`29.92x` faster** vs `v1.10.0` (`58.10 s`); L2-blocked threaded `BFMMLA` im2col Conv2D + threaded GroupNorm/Attn |
-| **1-Step End-to-End Wall** | **`40.23 s`** (`PNG 0.65 ms`) | **`5.69x` faster** vs `v1.10.0` (`229.09 s`); zero-dep C11 PNG encoder |
+| **Qwen3-VL-8B NF4 Text Encode + Pipeline Load** | **`9.41 s`** (`9,406.38 ms`) | 36 executed transformer blocks / 13 retained activation taps; zero-copy `mmap` weight borrow + `MADV_WILLNEED` lookahead, unmapped before DiT load |
+| **9.3B NF4 DiT (cond+uncond CFG)** | **`23.72 s/step`** (`23,724.39 ms/step`, 4 real steps measured) | Persistent `I4ThreadPool` + 4×8 `BFMMLA` GEMM (`10,285.1 MiB` weights, `3,662.6 MiB` steady RSS / `14,887.3 MiB` peak HWM, zero swap) |
+| **FLUX.2 32-ch KL VAE Decode** | **`2.36 s`** (`2,355.75 ms`, `256x256`) | L2-blocked threaded `BFMMLA` im2col Conv2D + threaded GroupNorm/Attn; FLUX.2 VAE encoder verified on CIX P1 Gate 4 (`cos=0.999982`) |
+| **Real 4-Step End-to-End Wall** | **`109.09 s`** (`109,089.73 ms`, `PNG 0.65 ms`) | Real measured 4-step median across `runs=3` with zero linear step extrapolation (`extrapolated=false`) |
 
 ## Host Unit Tests
 

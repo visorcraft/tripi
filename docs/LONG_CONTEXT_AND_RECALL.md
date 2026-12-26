@@ -126,15 +126,34 @@ The historical [3-track evaluation](../bench/ruler_128k_results_v2.json) (and [v
 
 Historical 128K evaluation JSONs are archived in [`bench/ruler_128k_results_v2.json`](../bench/ruler_128k_results_v2.json).
 
-### PENDING (Wave 6B): Live Pure-C LLM RULER 128K Evaluation (`N >= 20` / Task)
+### Live Pure-C LLM RULER 128K Evaluation (`v2.0.0`, `N=20` / Task, `160` Samples × 3 Tracks)
 
-Because the historical `bench/ruler_128k_results_v2.json` run above used `N=1` sample per task, a statistically powered **live Pure-C LLM RULER 128K** run (`N >= 20` samples per task across NVIDIA RULER categories on CIX P1 hardware) is scheduled for **Wave 6B**:
+To replace the historical `N=1` pilot with statistically powered end-to-end Pure-C LLM measurements, TriPi `v2.0.0` (`26bde22`) ran **live Pure-C `tripi-server` RULER 128K** across `N=20` fresh `131,072`-token samples per task (`160` samples × `3` tracks = `480` live end-to-end generations, `base_seed=20261226`, `temperature=0.0`, `thinking=false`, `max_recall_tokens=768`) on CIX P1 silicon using `Gemma-4-E2B-it-Q4_K_M` + Zhouyi V3 NPU `q4t-hgsq0` + `DSpark-Q8_0` + Cortex-A520 `MongrelDB v0.70.4` with constant **`19.12 MiB`** resident FP16 KV (`global_kv_window=2048`, `global_kv_sinks=64`). Full per-sample JSON is recorded in [`bench/ruler_128k_pure_c_live_v200.json`](../bench/ruler_128k_pure_c_live_v200.json):
 
-| Wave 6B Track | Configuration | Scope & Reporting Rule | Status |
-| :--- | :--- | :--- | :--- |
-| **Track A (Bounded-KV Only)** | Pure-C `tripi-cli` / `tripi-server`, `19.12 MiB` KV, no recall | `N >= 20` samples/task, live LLM generation | **`PENDING` (Wave 6B CIX P1)** |
-| **Track B (Retrieval-Only A520)** | Pure-C + MongrelDB `v0.70.4`, `--recall-corpus-stats` **OFF** | `N >= 20` samples/task, live LLM generation | **`PENDING` (Wave 6B CIX P1)** |
-| **Track C (+ Opt-In Programmatic Counter)** | Track B + `--recall-corpus-stats` **ON** | Reported strictly separately as `programmatic_lexical_counter` (distinct from LLM-only aggregation) | **`PENDING` (Wave 6B CIX P1)** |
+| Task (`N=20`, `131,072` tok) | Category | Track A (`no_recall`) | Track B (`a520_retrieval`) | Track B Avg Ingest / Query | Track C (`+corpus-stats`) | Track C Stats Fired |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `niah_single_1` | `retrieval` | `0.0%` | **`100.0%`** | `761.2 ms` / `4.87 ms` | **`100.0%`** | `0.0%` |
+| `niah_single_2` | `retrieval` | `0.0%` | **`100.0%`** | `2,096.3 ms` / `6.11 ms` | **`100.0%`** | `0.0%` |
+| `niah_multikey_2` | `retrieval` | `0.0%` | **`100.0%`** | `2,104.2 ms` / `10.36 ms` | **`100.0%`** | `0.0%` |
+| `niah_multivalue` | `retrieval` | `0.0%` | **`100.0%`** | `2,099.7 ms` / `6.72 ms` | **`100.0%`** | `0.0%` |
+| `niah_multiquery` | `retrieval` | `0.0%` | **`100.0%`** | `2,093.3 ms` / `6.68 ms` | **`98.75%`** | `0.0%` |
+| `vt_multihop` | `multihop_tracing` | `0.0%` | **`52.5%`** (`25.0%` 1-rd) | `2,044.6 ms` / `17.05 ms` | **`52.5%`** | `0.0%` |
+| `cwe_aggregation` | `aggregation` | `3.5%` | `0.0%` | `440.5 ms` / `5.17 ms` | **`99.5%`** (`programmatic_lexical_counter`) | **`100.0%`** |
+| `qa_multihop` | `qa` | `0.0%` | **`65.0%`** (`20.0%` 1-rd) | `2,031.6 ms` / `17.11 ms` | **`65.0%`** | `0.0%` |
+| **8-Task Macro Average** | **all 4 categories** | **`0.44%`** | **`77.19%`** | — | **`89.47%`** | `100%` CWE / `0%` other 7 |
+
+#### Category Breakdown (`bench/ruler_128k_pure_c_live_v200.json`, `N=20` / Task)
+
+| RULER 128K Category | Track A (`no_recall`) | Track B (`a520_retrieval`, LLM-only) | Track C (`+corpus-stats`, `programmatic_lexical_counter`) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **Retrieval (5 NIAH tasks)** | `0.0%` | **`100.0%`** | **`99.75%`** | `100/100` Track B samples exact (`4.87–10.36 ms` A520 query) |
+| **Multi-Hop Tracing (`vt_multihop`)** | `0.0%` | **`52.5%`** | **`52.5%`** | `+27.5 pts` over 1-round retrieval (`25.0%`) |
+| **Aggregation (`cwe_aggregation`)** | `3.5%` | `0.0%` | **`99.5%`** | Opt-in `--recall-corpus-stats` (`mode="programmatic_lexical_counter"`, `distinct_from_llm_aggregation=true`) |
+| **Multi-Hop QA (`qa_multihop`)** | `0.0%` | **`65.0%`** | **`65.0%`** | `+45.0 pts` over 1-round retrieval (`20.0%`) |
+| **Overall 8-Task Macro Average** | **`0.44%`** | **`77.19%`** | **`89.47%`** | Constant **`19.12 MiB`** FP16 KV across all `131,072`-token prompts |
+
+> [!NOTE]
+> Track C explicitly reports `mode="programmatic_lexical_counter"` and `distinct_from_llm_aggregation=true` in both prompt blocks and JSON telemetry, firing on `100.0%` of `cwe_aggregation` prompts and `0.0%` of the other 7 tasks. Track B (`77.19%`) is the pure retrieval + LLM-only baseline with `--no-recall-corpus-stats`.
 
 ## Retrieval-Only Coverage (`no_llm`, No LLM Generation) — Unseen Blind 13-Task 128K Seeds
 

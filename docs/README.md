@@ -2,7 +2,7 @@
 
 [TriPi Documentation](../README.md)
 
-Complete guide index for **TriPi** (`v1.17.1`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi** (`v2.0.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Getting Started, Packaging & Hardware Setup
 
@@ -12,7 +12,7 @@ Complete guide index for **TriPi** (`v1.17.1`), a C11 and Vulkan SPIR-V 5-comple
 | [CIX P1 (Sky1) OS, Driver & Hardware Setup](ORANGEPI6PLUS_SETUP.md) | Kernel/driver verification, mandatory board safety rules, udev permissions, CPU/GPU clock configuration, 12-core topology, and troubleshooting. |
 | [Installation, C Consumer Packaging & Native Service](INSTALLATION.md) | Relocatable `pkg-config` and CMake imported targets, `make install`/`uninstall`, `.deb` & tarball packaging (`make deb`, `make package`), and non-`SIGKILL` `systemd` service configuration (D2). |
 | [ARM64 Container Packaging & Non-SIGKILL Safety](CONTAINERS.md) | Optional ARM64 container image (`packaging/Dockerfile.arm64`), Mesa/PanVK & `/dev/aipu` compatibility, PID 1 `SIGTERM` forwarder, GPU-free fallback, and orchestrator non-`SIGKILL` checklist (D3). |
-| [Model Guides Catalog (32 Models)](models/README.md) | Per-model setup, NPU/NVMe prep, verified [`bench/scoreboard.json`](../bench/scoreboard.json) speed/RAM trade-offs, and gotchas for all 32 supported models. |
+| [Model Guides Catalog (37 Models)](models/README.md) | Per-model setup, NPU/NVMe prep, verified [`bench/scoreboard.json`](../bench/scoreboard.json) speed/RAM trade-offs, and gotchas for all 37 supported models. |
 | [HuggingFace SafeTensors Conversion & Quantization](HF_CONVERSION_AND_QUANTIZE.md) | Zero-code-execution SafeTensors validation, direct HF-to-GGUF v3 conversion, `tripi-quantize` (`Q8_0`/`Q4_K`), importance-matrix calibration, and mixed-precision recipes (V6). |
 
 ## Core Inference, Generation & Multimodal Serving
@@ -72,11 +72,11 @@ Complete guide index for **TriPi** (`v1.17.1`), a C11 and Vulkan SPIR-V 5-comple
 | [Engine Isolation, Device Ownership & Teardown](ENGINE_ISOLATION.md) | Complete TLS/global state inventory, pre-attach device lease enforcement (`csrc/tripi_device_lease.{h,c}`), architecture layout validation (E1), model catalog/leases (S3–S4), and timeout quarantine matrix (S2). |
 | [C ABI Contract & Evolution Policy](C_ABI.md) | Frozen v1.0 LP64 layouts, `sizeof(TriPiStreamStats) == 312`, explicit `libtripi_engine.map` hygiene, v1.1 sized options, v1.2 tokenizer wrappers, and v1.3 sampler/logprob options (A3, E2, E4, D1). |
 | [Python Binding & Wheel Packaging](PYTHON.md) | Zero-dependency `ctypes` binding (`bindings/python`), `make wheel` PEP 427 packaging, `libtripi_engine.so.1` discovery, ABI negotiation, and C-parity layout verification (D1). |
-| [CI, Testing & CIX P1 Hardware Gate](CI_AND_TESTING.md) | 90-entry portable host manifest (`make ci-host`), 12 fuzz corpora, 150-TU AArch64 cross-check (`make ci-crosscheck`), 33 SPIR-V shaders, CI gate self-tests (`make test-ci-gates`), safe board teardown, configuration precedence, and hardware gate record template (A1–A7). |
-| [Benchmarks](BENCHMARKS.md) | Verified 32-model / 101-target CIX P1 scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / LiteRT-LM reference comparisons. |
-| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v1.17.1` engineering record, delivered Waves 1–8 & KV-Page Scoring Wave 7A/7B summary, and hardware qualification gates. |
-| [Changelog](../CHANGELOG.md) | Version-by-version release notes and Unreleased Waves 1–8 / KV-Page Scoring summary. |
-| [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 90-entry portable host manifest, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
+| [CI, Testing & CIX P1 Hardware Gate](CI_AND_TESTING.md) | 98-entry portable host manifest (`make ci-host`), 12 fuzz corpora, 170-TU AArch64 cross-check (`make ci-crosscheck`), 33 SPIR-V shaders, CI gate self-tests (`make test-ci-gates`), safe board teardown, configuration precedence, and hardware gate record template (A1–A7). |
+| [Benchmarks](BENCHMARKS.md) | Verified 37-model / 113-target CIX P1 scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / LiteRT-LM reference comparisons. |
+| [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v2.0.0` engineering record, delivered Phases 0–6B & Waves 1–8 summary, and hardware qualification gates. |
+| [Changelog](../CHANGELOG.md) | Version-by-version release notes including the complete `v2.0.0` Phases 0–6B release summary. |
+| [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 98-entry portable host manifest, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
 
 ## Archived Research Audits & Field Reports
 

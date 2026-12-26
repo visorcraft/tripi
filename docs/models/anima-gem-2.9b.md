@@ -8,10 +8,10 @@
 | :--- | :--- |
 | **Quant / Format** | SafeTensors (`Anima-Gem-2.9B-v3.safetensors` `5.84 GB`, drop-in upgrade over `v2`; `Qwen3-0.6B` `1.19 GB`, Wan 2.1 16-ch VAE `254 MB`, HF `tokenizer.json`), runtime `Q8_0` (`--anima-quant q8`), `Q4_t` (`--anima-quant q4`, recommended with NPU), or `BF16` (`--anima-quant bf16`) |
 | **Architecture / Params** | `anima-cosmos-2.9b` (40-layer `CosmosTransformer3DModel` DiT, `H=2048`, `FF=8192`, `NH=16`, `HD=128`, 3D spatial-temporal RoPE `rope_scale=[1,4,4]`, AdaLN-LoRA; `Qwen3-0.6B` + 6-layer `AnimaLLMAdapter` text encoder; Wan 2.1 `AutoencoderKLWan` `T=1` 2D-collapsed `BFMMLA` VAE decoder) |
-| **RAM + NPU WBUF Footprint** | NPU+CPU `Q4_t` (recommended): `1,158.7 MiB` CPU weights + `166.9 MiB` WBUF (`3,543.9 MiB` peak HWM, `-62%` vs CPU `Q8_0`); NPU+CPU `Q8_0`: `2,207.3 + 342.8 MiB` (`4,565.1 MiB` HWM); CPU `Q8_0`: `2,550.0 + 0 MiB` (`9,370.4 MiB` HWM) |
+| **RAM + NPU WBUF Footprint** | NPU+CPU `Q4_t` (recommended): `1,158.7 MiB` CPU weights + `166.9 MiB` WBUF (`3,560.1 MiB` peak HWM, `-58%` vs CPU `Q8_0`); NPU+CPU `Q8_0`: `2,207.3 + 342.8 MiB` (`4,578.8 MiB` HWM); CPU `Q8_0`: `2,550.0 + 0 MiB` (`8,495.1 MiB` HWM); Masked img2img (`anima-edit`): `4,395.2 MiB` RSS / `9,530.3 MiB` HWM |
 | **NPU / Stream Prep** | Optional Zhouyi V3 `TNPU0005` (`tripi-pack-npu --mode anima-q4t` or `anima-q8` + prebuilt weight-free `tripi_anima_q4t_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` / `tripi_anima_q8_nl40_H2048_FF8192_r15_g48_144_288.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0), or build locally with `tripi-build-tnpu --mode anima --geoms 48,144,288`); runs out of the box on `8x Cortex-A720` CPU without packing |
-| **Samplers / API / Features** | `FlowMatchEulerDiscreteScheduler` (`--sampler euler`, `shift=3.0`, 28 steps default), 2nd-order `--sampler dpmpp2m` (16-step fast mode), opt-in `--teacache <thresh>`, optional `--vae-tiling`, OpenAI `POST /v1/images/generations` (`b64_json` PNG), zero-dep C11 PNG encoder |
-| **Best Verified Latency** | `512x512`: **`19.96 s/step`** (`580.5 s` 28-step, `~340 s` 16-step `dpmpp2m`), **`7.51 s`** untiled `BFMMLA` VAE (`20.13 s` tiled), `1.39 s` text encode; `896x1152`: **`144.11 s/step`**, `79.26 s` tiled VAE; `53,760` NPU jobs / `0` fallbacks |
+| **Samplers / API / Features** | `FlowMatchEulerDiscreteScheduler` (`--sampler euler`, `shift=3.0`, 28 steps default), 2nd-order `--sampler dpmpp2m` (16-step fast mode), opt-in `--teacache <thresh>`, optional `--vae-tiling`, OpenAI `POST /v1/images/generations`, `POST /v1/images/edits`, and `POST /v1/images/variations` (`b64_json` PNG + Wan 2.1 VAE encoder `cos=0.999998`), zero-dep C11 PNG encoder |
+| **Best Verified Latency (`runs=3`)** | `512x512`: **`19.45 s/step`** CPU `Q8_0` (`553.50 s` 28-step) / **`20.19 s/step`** NPU+CPU `Q4_t` (`573.01 s` 28-step, `6.36 s` VAE, `3.48 GiB` HWM); `896x1152`: **`140.45 s/step`** CPU / **`143.51 s/step`** NPU `Q4_t` (`19.40 s` real non-extrapolated VAE); `anima-edit` (`512x512` 4-step real): **`86.90 s`** (`vae_enc=2.82 s, dit=77.78 s, vae_dec=6.29 s`); `53,760` NPU jobs / `0` fallbacks |
 
 ## Optimal Setup & Commands
 
@@ -78,13 +78,19 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `--runs 3`, `8x Cortex-A720` + A520 async NPU submitter + Zhouyi V3 `TNPU0005`, `shift=3.0`, `cfg=4.5`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `warmup_runs=1`, `--runs 3`, `8x Cortex-A720` + A520 async NPU submitter + Zhouyi V3 `TNPU0005`, `shift=3.0`, `cfg=4.5`, real non-extrapolated `896x1152` VAE `vae_896_extrapolated=false`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | Load (ms) | Text (ms) | `512x512` Step | `512x512` 28-Step | `512x512` VAE (tiled) | `896x1152` Step | `896x1152` 28-Step | NPU Jobs / Fallbacks | Weights + WBUF (MiB) | Peak HWM (MiB) |
+| Target | Mode | Load (ms) | Text (ms) | `512x512` Step | `512x512` 28-Step | `512x512` VAE | `896x1152` Step | `896x1152` 28-Step (`VAE`) | NPU Jobs / Fallbacks | Weights + WBUF (MiB) | Peak HWM (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `anima-gem-2.9b-cpu-q8` | `8x A720` CPU `Q8_0` | `1,978.2` | `1,963.9` | `26.05 s` | `752.7 s` | `21.40 s` | `152.85 s` | `4,365.9 s` | `0 / 0` | `2,550.0 + 0` | `9,370.4` |
-| `anima-gem-2.9b-accel-q8` | NPU+CPU `Q8_0` | `917.3` | `1,422.5` | `22.41 s` | `648.6 s` | `19.86 s` | `152.35 s` | `4,345.6 s` | `53,760 / 0` | `2,207.3 + 342.8` | `4,565.1` |
-| `anima-gem-2.9b-accel-q4` | NPU+CPU `Q4_t` | **`468.9`** | **`1,386.7`** | **`19.96 s`** | **`580.5 s`** | **`20.13 s`** | **`144.11 s`** | **`4,115.8 s`** | **`53,760 / 0`** | **`1,158.7 + 166.9`** | **`3,543.9`** |
+| `anima-gem-2.9b-cpu-q8` | `8x A720` CPU `Q8_0` | `2,054.7` | `1,756.9` | **`19.45 s`** | **`553.50 s`** | `7.21 s` | **`140.45 s`** | **`3,954.37 s`** (`20.08 s`) | `0 / 0` | `2,550.0 + 0` | `8,495.1` |
+| `anima-gem-2.9b-accel-q8` | NPU+CPU `Q8_0` | `860.7` | `1,466.3` | `22.54 s` | `638.93 s` | **`6.31 s`** | `154.57 s` | `4,348.50 s` (`19.15 s`) | `53,760 / 0` | `2,207.3 + 342.8` | `4,578.8` |
+| `anima-gem-2.9b-accel-q4` | NPU+CPU `Q4_t` | **`499.6`** | **`1,437.8`** | `20.19 s` | `573.01 s` | `6.36 s` | `143.51 s` | `4,039.19 s` (`19.40 s`) | **`53,760 / 0`** | **`1,158.7 + 166.9`** | **`3,560.1`** |
+
+Masked img2img image editing (`anima-edit`, `512x512`, `4` real steps, `extrapolated=false`, `warmup_runs=1`, `runs=3`):
+
+| Target | Mode | Load (ms) | VAE Encode | DiT (4-Step) | VAE Decode | E2E Med | RSS / Peak HWM (MiB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `anima-edit` | `8x A720` `512px` 4-step img2img | `3,401.0` | `2.82 s` | `77.78 s` | `6.29 s` | **`86.90 s`** | `4,395.2 / 9,530.3` |
 
 ## Model-Specific Notes & Gotchas
 

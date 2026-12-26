@@ -8,10 +8,10 @@
 | :--- | :--- |
 | **Quant / Format** | GGUF `INT4-Q4_K` (`15.69 GB` / `14.61 GiB` on disk) + optional `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (`1.88 GB` / `1.75 GiB`) |
 | **Architecture / Params** | `muse-glimmer` (30B dense hybrid: 52 layers, repeating 3:1 sliding-window `W=2048` RoPE `theta=500000` + full-attention NoPE, separate gated attention, sandwich post-norms, `H=6656`, `FF=19968`, `NH=32`, `NKV=2`, `HD=128`, `V=202048` untied, `inkling2` BPE) |
-| **RAM + NPU WBUF Footprint** | NPU+GPU+DFlash2 (recommended): `15,089.9 MiB` (`14.74 GiB`) RSS + `6,968.0 MiB` (`6.80 GiB`) WBUF (`55.25 MiB` `Q8_0` KV @ `tmax=2048`); CPU plain: `14,432.4 MiB` RSS; NPU plain: `9,402.0 + 6,968.0 MiB` |
+| **RAM + NPU WBUF Footprint** | NPU+GPU+DFlash2 (recommended): `14,666.4 MiB` (`14.32 GiB`) RSS + `6,968.0 MiB` (`6.80 GiB`) WBUF (`55.25 MiB` `Q8_0` KV @ `tmax=2048`, zero swap); CPU plain: `14,423.3 MiB` RSS; NPU plain: `9,504.2 + 6,968.0 MiB` |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 11264 --attn-npu 4096 --wo-npu 3328` (or build locally with `tripi-build-tnpu --mode dense27b`, auto-discovered as `muse-glimmer-1.5-npu-q4t`) |
 | **Drafter / Vision / Tools / Streaming** | Official DFlash-2 (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 100% lossless greedy parity), native `TRIPI_VIS_ARCH_MUSE_GLIMMER` 50L ViT vision (`--mmproj mmproj-*.gguf`, see also [SuperMuse Glimmer 1.5](supermuse-glimmer-1.5.md)), Mali-G720 GPU Head (`--gpu-head-frac 0.12`), ATEM XML tool calling (`<atem:function_calls>`) + `reasoning_effort` (`low`/`medium`/`high`/`xhigh`), no NVMe streaming |
-| **Best Verified `pp512` / Warm TTFT / `tg`** | `8.54` CPU -> **`13.27 tok/s`** NPU+GPU (`+55.4%`, `13.23` spec) / **`38.57 s`** (`38.70 s` spec) / `2.64` plain, **`5.61* tok/s`** GeoMean (**`6.57*`** math, `5.46*` code, `4.92*` prose, `tau_gm=2.95`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `7.63` CPU -> **`13.30 tok/s`** NPU+GPU+DF2 (`+74.3%`, `13.28` plain) / **`38.49 s`** (`38.55 s` plain) / `2.59` plain, **`3.31* tok/s`** CPU+DF2 / **`3.21* tok/s`** NPU+GPU+DF2 (`diverse_512`; `5.61*` historical chat GeoMean) |
 
 ## Optimal Setup & Commands
 
@@ -65,14 +65,14 @@ gunzip -c tripi_dense27b_muse-glimmer-1.5_q4t_ff11264_attn4096_wo3328_hdmd0.tnpu
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `--runs 3 --geomean`, `tmax=2048`, `Q8_0` KV `55.25 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `diverse_512`, `tmax=2048`, `Q8_0` KV `55.25 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
-| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` (`diverse_512`) | `tg128` GeoMean | Prose / Code / Math (`tau_gm`) | NPU / GPU | RSS + WBUF (MiB) |
+| Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (`diverse_512`) | `tau` | NPU / GPU | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `muse-glimmer-1.5-cpu-plain` | `8x A720` CPU | `8.54` | `59.97 s` | `2.62` | `2.64` | `2.64 / 2.64 / 2.64` (`1.00`) | `0 / 0` | `14,432.4 + 0` |
-| `muse-glimmer-1.5-cpu-spec` | CPU + DFlash-2 | `8.45` | `60.58 s` | `3.76*` | `4.34*` | `3.51 / 4.31 / 5.39` (`2.84`) | `0 / 0` | `20,070.0 + 0` |
-| `muse-glimmer-1.5-accel-plain` | 3-Way NPU+GPU (`0.12`) | **`13.27`** (`+55.4%`) | **`38.57 s`** | `2.42` | `2.53` | `2.43 / 2.58 / 2.58` (`1.00`) | `15,028 / 128` | `9,402.0 + 6,968.0` |
-| `muse-glimmer-1.5-accel-spec` | NPU+GPU+DFlash-2 | **`13.23`** (`+54.9%`) | `38.70 s` | **`4.67*`** | **`5.61*`** (`+112.5%`) | **`4.92 / 5.46 / 6.57`** (`2.95`) | `7,020 / 51` | `15,089.9 + 6,968.0` |
+| `muse-glimmer-1.5-cpu-plain` | `8x A720` CPU | `7.63` | `67.14 s` | `2.51` | `1.00` | `0 / 0` | `158 ms` | `14,423.3 + 0` |
+| `muse-glimmer-1.5-cpu-spec` | CPU + DFlash-2 | `7.45` | `68.73 s` | **`3.31*`** | `2.23` | `0 / 0` | `20.0 s` | `17,392.8 + 0` |
+| `muse-glimmer-1.5-accel-plain` | 3-Way NPU+GPU (`0.12`) | `13.28` (`+74.0%`) | `38.55 s` | `2.59` | `1.00` | `15,028 / 128` | `3.22 s` | `9,504.2 + 6,968.0` |
+| `muse-glimmer-1.5-accel-spec` | NPU+GPU+DFlash-2 | **`13.30`** (`+74.3%`) | **`38.49 s`** | `3.21*` | `1.79` | `9,204 / 72` | `25.1 s` | `14,666.4 + 6,968.0` |
 
 ## Model-Specific Notes & Gotchas
 
