@@ -55,6 +55,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 ROUTER_VERSION = "1.0.0"
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,63}$")
+CKPT_HANDLE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 SAFE_REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -768,6 +769,27 @@ def sign_ckpt_transfer_header_hmac(
     return hmac.new(peer_secret, msg, hashlib.sha256).hexdigest()
 
 
+def derive_ckpt_page_id(tenant_id: str, handle: str = "", prefix_digest: str = "") -> int:
+    """
+    Derive deterministic per-checkpoint page_id matching
+    tripi_ckpt_transfer_derive_page_id() in csrc/tripi_ckpt_transfer.c bit-for-bit.
+    """
+    h = hashlib.sha256()
+    h.update(b"tripi.ckpt.page_id.v1\x00")
+    tid_b = (tenant_id or "default").encode("utf-8")[:64]
+    h.update(struct.pack("<I", len(tid_b)) + tid_b)
+    if handle:
+        kb = handle.encode("utf-8")[:65]
+        h.update(b"h" + struct.pack("<I", len(kb)) + kb)
+    elif prefix_digest:
+        kb = prefix_digest.encode("utf-8")[:129]
+        h.update(b"p" + struct.pack("<I", len(kb)) + kb)
+    else:
+        h.update(b"d" + struct.pack("<I", 0))
+    val = struct.unpack("<Q", h.digest()[:8])[0] & 0x001FFFFFFFFFFFFF
+    return val if val != 0 else 1
+
+
 @dataclass
 class CheckpointMigrationOutcome:
     status: str  # "transferred" | "skipped_economics" | "fallback_recompute" | "not_needed"
@@ -779,6 +801,7 @@ class CheckpointMigrationOutcome:
     elapsed_ms: float = 0.0
     decision: str = ""
     reason: str = ""
+    effective_handle: str = ""
 
 
 class CheckpointMigrator:
@@ -881,12 +904,15 @@ class CheckpointMigrator:
         Validate exported TCXT0001 response (either JSON envelope or binary frame).
         Returns (manifest_dict, raw_payload_bytes, is_binary_frame).
         """
+        env_handle = ""
         if len(raw_body) >= 20 and raw_body[:8] == CKPT_MAGIC:
             mlen = struct.unpack("<I", raw_body[8:12])[0]
             plen = struct.unpack("<Q", raw_body[12:20])[0]
             if mlen == 0 or plen == 0 or 20 + mlen + plen != len(raw_body):
                 raise ValueError("malformed binary TCXT0001 frame lengths")
             manifest = json.loads(raw_body[20 : 20 + mlen].decode("utf-8"))
+            if not isinstance(manifest, dict):
+                raise ValueError("binary export manifest must be a JSON object")
             payload = raw_body[20 + mlen :]
             is_bin = True
         else:
@@ -898,6 +924,11 @@ class CheckpointMigrator:
             if not isinstance(b64, str) or not b64:
                 raise ValueError("export JSON missing payload_b64")
             payload = base64.b64decode(b64.encode("ascii"), validate=True)
+            raw_eh = obj.get("handle")
+            if raw_eh is not None:
+                if not isinstance(raw_eh, str) or (raw_eh != "" and not CKPT_HANDLE_RE.match(raw_eh)):
+                    raise ValueError("invalid handle in export JSON envelope")
+                env_handle = raw_eh
             is_bin = False
 
         if manifest.get("magic") != "TCXT0001" or manifest.get("format_version") != 1:
@@ -911,6 +942,15 @@ class CheckpointMigrator:
             raise ValueError("exported payload SHA-256 mismatch")
         if not HEX64_RE.match(str(manifest.get("hmac_sha256") or "")):
             raise ValueError("missing or malformed manifest hmac_sha256")
+        raw_gen = manifest.get("generation")
+        if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 1:
+            raise ValueError("missing or invalid manifest generation")
+        raw_mh = manifest.get("handle")
+        if raw_mh is not None:
+            if not isinstance(raw_mh, str) or (raw_mh != "" and not CKPT_HANDLE_RE.match(raw_mh)):
+                raise ValueError("invalid handle in checkpoint manifest")
+            if env_handle and raw_mh and env_handle != raw_mh:
+                raise ValueError("export envelope handle conflicts with manifest handle")
         return manifest, payload, is_bin
 
     def migrate_checkpoint(
@@ -962,6 +1002,7 @@ class CheckpointMigrator:
             "model": model_s,
             "tenant_id": tenant,
             "prefix_digest": prefix_digest,
+            "page_id": derive_ckpt_page_id(tenant, handle, prefix_digest),
             "requester_peer_id": self._cfg.ckpt_peer_id,
             "encoding": self._cfg.ckpt_encoding,
             "timestamp_ms": ts_ms,
@@ -988,7 +1029,7 @@ class CheckpointMigrator:
 
         # Step 1: POST /v1/internal/checkpoints/export on source replica
         try:
-            exp_status, _exp_rh, exp_raw = self._http_post_raw(
+            exp_status, exp_rh, exp_raw = self._http_post_raw(
                 source, CKPT_EXPORT_PATH, export_req_bytes, export_hdrs
             )
         except Exception as exc:
@@ -1040,9 +1081,16 @@ class CheckpointMigrator:
             )
 
         state_fmt = str(manifest.get("state_format") or "raw_kv_v1")
-        generation = int(manifest.get("generation") or 0)
+        generation = int(manifest["generation"])
         manifest_hmac = str(manifest["hmac_sha256"])
         payload_sha = str(manifest["payload_sha256"])
+        exp_handle = str(manifest.get("handle") or "").strip()
+        if not exp_handle:
+            hdr_h = (exp_rh.get("x-tripi-ckpt-handle") or "").strip()
+            if hdr_h and CKPT_HANDLE_RE.match(hdr_h):
+                exp_handle = hdr_h
+        if not exp_handle and handle and CKPT_HANDLE_RE.match(handle):
+            exp_handle = handle
         xfer_hdr_hmac = sign_ckpt_transfer_header_hmac(
             self._secret_bytes,
             source.replica_id,
@@ -1061,9 +1109,11 @@ class CheckpointMigrator:
         import_hdrs["X-TriPi-Ckpt-Generation"] = str(generation)
         import_hdrs["X-TriPi-Ckpt-HMAC"] = manifest_hmac
         import_hdrs["X-TriPi-Ckpt-Transfer-HMAC"] = xfer_hdr_hmac
+        if exp_handle:
+            import_hdrs["X-TriPi-Ckpt-Handle"] = exp_handle
 
         try:
-            imp_status, _imp_rh, _imp_raw = self._http_post_raw(
+            imp_status, imp_rh, imp_raw = self._http_post_raw(
                 dest, CKPT_IMPORT_PATH, exp_raw, import_hdrs
             )
         except Exception as exc:
@@ -1102,9 +1152,35 @@ class CheckpointMigrator:
                 reason=f"import_http_{imp_status}",
             )
 
+        effective_handle = ""
+        if imp_raw:
+            try:
+                imp_obj = json.loads(imp_raw.decode("utf-8"))
+                if isinstance(imp_obj, dict):
+                    raw_h = imp_obj.get("page_handle") or imp_obj.get("handle") or ""
+                    if isinstance(raw_h, str):
+                        cand_h = raw_h.strip()
+                        if cand_h and CKPT_HANDLE_RE.match(cand_h):
+                            effective_handle = cand_h
+            except Exception:
+                pass
+        if not effective_handle:
+            imp_hdr_h = (imp_rh.get("x-tripi-ckpt-handle") or "").strip()
+            if imp_hdr_h and CKPT_HANDLE_RE.match(imp_hdr_h):
+                effective_handle = imp_hdr_h
+        if not effective_handle:
+            effective_handle = exp_handle
+
         self._log.info(
-            "req_id=%s ckpt_migration=transferred src=%s dst=%s fmt=%s gen=%d bytes=%d elapsed_ms=%.2f",
-            req_id, source.replica_id, dest.replica_id, state_fmt, generation, len(payload_bytes), elapsed,
+            "req_id=%s ckpt_migration=transferred src=%s dst=%s fmt=%s gen=%d bytes=%d handle=%s elapsed_ms=%.2f",
+            req_id,
+            source.replica_id,
+            dest.replica_id,
+            state_fmt,
+            generation,
+            len(payload_bytes),
+            effective_handle or "-",
+            elapsed,
         )
         return CheckpointMigrationOutcome(
             status="transferred",
@@ -1116,6 +1192,7 @@ class CheckpointMigrator:
             elapsed_ms=elapsed,
             decision=econ.decision,
             reason=econ.reason,
+            effective_handle=effective_handle,
         )
 
 
@@ -1413,6 +1490,7 @@ class ReplicaPool:
                     "prefix_tokens": max(0, int(prefix_tokens)),
                     "kv_bytes": max(0, int(kv_bytes)),
                     "handle": handle,
+                    "handles": {},
                 }
                 self._warm_prefixes[key] = rec
             rec["replicas"].add(replica_id)
@@ -1422,6 +1500,7 @@ class ReplicaPool:
                 rec["kv_bytes"] = int(kv_bytes)
             if handle:
                 rec["handle"] = handle
+                rec["handles"][replica_id] = handle
 
     def lookup_warm_source(
         self,
@@ -1444,11 +1523,14 @@ class ReplicaPool:
                 if st is not None and st.healthy and st.circuit_state != "OPEN":
                     if rec is not None and dest_replica_id in rec["replicas"]:
                         return None
+                    src_h = ""
+                    if rec:
+                        src_h = str(rec["handles"].get(explicit_source_id) or rec["handle"] or "")
                     return (
                         st.config,
                         int(rec["prefix_tokens"]) if rec else 0,
                         int(rec["kv_bytes"]) if rec else 0,
-                        str(rec["handle"]) if rec else "",
+                        src_h,
                     )
             if rec is None:
                 return None
@@ -1459,11 +1541,12 @@ class ReplicaPool:
                     continue
                 st = self._replicas.get(rid)
                 if st is not None and st.healthy and st.circuit_state != "OPEN":
+                    src_h = str(rec["handles"].get(rid) or rec["handle"] or "")
                     return (
                         st.config,
                         int(rec["prefix_tokens"]),
                         int(rec["kv_bytes"]),
-                        str(rec["handle"]),
+                        src_h,
                     )
             return None
 
@@ -2063,7 +2146,13 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
         last_err_status = 503
         last_err_msg = "no healthy ready replica available"
         explicit_ckpt_src = (self.headers.get("X-TriPi-Ckpt-Source-Replica") or "").strip() or None
-        explicit_ckpt_handle = (self.headers.get("X-TriPi-Ckpt-Handle") or "").strip()
+        raw_ckpt_handle = (self.headers.get("X-TriPi-Ckpt-Handle") or "").strip()
+        if raw_ckpt_handle and not CKPT_HANDLE_RE.match(raw_ckpt_handle):
+            self._send_error_json(
+                400, "invalid_request_error", "invalid_handle", "invalid X-TriPi-Ckpt-Handle header", req_id
+            )
+            return
+        explicit_ckpt_handle = raw_ckpt_handle
         req_est_tokens = estimate_prefix_tokens(self.headers, body)
         ckpt_outcome: Optional[CheckpointMigrationOutcome] = None
 
@@ -2082,260 +2171,275 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                     last_err_msg = sel_err
                     break
 
-                # Phase 5B (X5): Live cross-replica checkpoint migration before forwarding
-                # when opt-in enabled and another healthy replica holds this prefix warm.
-                req_fwd_headers = dict(fwd_headers)
-                if (
-                    cfg.enable_ckpt_transfer
-                    and self.command == "POST"
-                    and not clean_path.startswith("/v1/internal/checkpoints/")
-                ):
-                    warm_info = pool.lookup_warm_source(
-                        model,
-                        tenant,
-                        prefix_digest,
-                        replica.replica_id,
-                        explicit_source_id=explicit_ckpt_src,
-                    )
-                    if warm_info is not None:
-                        src_rep, warm_toks, warm_kv_bytes, warm_handle = warm_info
-                        eff_tokens = req_est_tokens if req_est_tokens > 0 else warm_toks
-                        if eff_tokens > 0:
-                            ckpt_outcome = srv.ckpt_migrator.migrate_checkpoint(
-                                source=src_rep,
-                                dest=replica,
-                                model=model,
-                                tenant=tenant,
-                                prefix_digest=prefix_digest,
-                                prefix_tokens=eff_tokens,
-                                req_id=req_id,
-                                auth_headers=fwd_headers,
-                                kv_bytes=warm_kv_bytes,
-                                handle=explicit_ckpt_handle or warm_handle,
-                            )
-                            pool.record_ckpt_migration(ckpt_outcome)
-                            if ckpt_outcome.status == "transferred":
-                                pool.record_warm_prefix(
-                                    model,
-                                    tenant,
-                                    prefix_digest,
-                                    replica.replica_id,
-                                    prefix_tokens=eff_tokens,
-                                    kv_bytes=ckpt_outcome.payload_bytes,
-                                    handle=explicit_ckpt_handle or warm_handle,
-                                )
-                                req_fwd_headers["X-TriPi-Ckpt-Migrated"] = "1"
-                                req_fwd_headers["X-TriPi-Ckpt-Source-Peer"] = src_rep.replica_id
-                                req_fwd_headers["X-TriPi-Ckpt-Format"] = ckpt_outcome.state_format
-
                 conn: Optional[http.client.HTTPConnection] = None
                 resp: Optional[http.client.HTTPResponse] = None
                 try:
-                    if replica.scheme == "https":
-                        conn = http.client.HTTPSConnection(
-                            replica.host, replica.port, timeout=cfg.connect_timeout_s
-                        )
-                    else:
-                        conn = http.client.HTTPConnection(
-                            replica.host, replica.port, timeout=cfg.connect_timeout_s
-                        )
-                    conn.connect()
-                    upstream_sock = conn.sock
-                    watcher.attach_upstream(conn, upstream_sock)
-                    if upstream_sock is not None:
-                        upstream_sock.settimeout(cfg.request_timeout_s)
-
-                    target_path = replica.base_path + self.path
-                    conn.putrequest(self.command, target_path, skip_accept_encoding=True)
-                    for hk, hv in req_fwd_headers.items():
-                        conn.putheader(hk, hv)
-                    conn.endheaders(message_body=body if body else None)
-
-                    resp = conn.getresponse()
-
-                    if watcher.disconnected.is_set():
-                        pool.inc_client_disconnects()
-                        self.close_connection = True
-                        return
-
-                    # Bounded retry ONLY BEFORE first response byte is emitted!
-                    if (
-                        resp.status in (502, 503, 504)
-                        and not first_byte_sent
-                        and (attempt + 1) < max_attempts
-                    ):
-                        try:
-                            _ = resp.read(1024)
-                        except Exception:
-                            pass
-                        pool.record_request_failure(
-                            replica.replica_id, f"upstream HTTP {resp.status}", immediate_open=False
-                        )
-                        pool.inc_pre_byte_retries()
-                        excluded.add(replica.replica_id)
-                        last_err_status = resp.status
-                        last_err_msg = f"upstream replica {replica.replica_id} returned {resp.status}"
-                        continue
-
-                    pool.record_request_success(replica.replica_id)
+                    # Phase 5B (X5): Live cross-replica checkpoint migration before forwarding
+                    # when opt-in enabled and another healthy replica holds this prefix warm.
+                    req_fwd_headers = dict(fwd_headers)
                     if (
                         cfg.enable_ckpt_transfer
-                        and resp.status == 200
                         and self.command == "POST"
                         and not clean_path.startswith("/v1/internal/checkpoints/")
                     ):
-                        pool.record_warm_prefix(
+                        warm_info = pool.lookup_warm_source(
                             model,
                             tenant,
                             prefix_digest,
                             replica.replica_id,
-                            prefix_tokens=req_est_tokens,
-                            handle=explicit_ckpt_handle,
+                            explicit_source_id=explicit_ckpt_src,
                         )
+                        if warm_info is not None:
+                            src_rep, warm_toks, warm_kv_bytes, warm_handle = warm_info
+                            eff_tokens = req_est_tokens if req_est_tokens > 0 else warm_toks
+                            if eff_tokens > 0:
+                                ckpt_outcome = srv.ckpt_migrator.migrate_checkpoint(
+                                    source=src_rep,
+                                    dest=replica,
+                                    model=model,
+                                    tenant=tenant,
+                                    prefix_digest=prefix_digest,
+                                    prefix_tokens=eff_tokens,
+                                    req_id=req_id,
+                                    auth_headers=fwd_headers,
+                                    kv_bytes=warm_kv_bytes,
+                                    handle=explicit_ckpt_handle or warm_handle,
+                                )
+                                pool.record_ckpt_migration(ckpt_outcome)
+                                if ckpt_outcome.status == "transferred":
+                                    eff_handle = (
+                                        ckpt_outcome.effective_handle
+                                        or explicit_ckpt_handle
+                                        or warm_handle
+                                    )
+                                    pool.record_warm_prefix(
+                                        model,
+                                        tenant,
+                                        prefix_digest,
+                                        replica.replica_id,
+                                        prefix_tokens=eff_tokens,
+                                        kv_bytes=ckpt_outcome.payload_bytes,
+                                        handle=eff_handle,
+                                    )
+                                    req_fwd_headers["X-TriPi-Ckpt-Migrated"] = "1"
+                                    req_fwd_headers["X-TriPi-Ckpt-Source-Peer"] = src_rep.replica_id
+                                    req_fwd_headers["X-TriPi-Ckpt-Format"] = ckpt_outcome.state_format
+                                    if eff_handle:
+                                        req_fwd_headers["X-TriPi-Ckpt-Handle"] = eff_handle
 
-                    # Prepare response headers; mark first_byte_sent BEFORE touching client socket!
-                    upstream_cl_hdr = resp.getheader("Content-Length")
-                    upstream_te_hdr = (resp.getheader("Transfer-Encoding") or "").lower()
-                    upstream_ct_hdr = (resp.getheader("Content-Type") or "").lower()
-                    is_sse = "text/event-stream" in upstream_ct_hdr
-                    use_chunked_out = (
-                        is_sse
-                        or ("chunked" in upstream_te_hdr)
-                        or (upstream_cl_hdr is None and self.command != "HEAD" and resp.status not in (204, 304))
-                    )
-                    # Always parse expected_cl whenever Content-Length is present (and not chunked)
-                    # so SSE responses carrying Content-Length still enforce exact byte truncation detection!
-                    expected_cl: Optional[int] = None
-                    if upstream_cl_hdr is not None and "chunked" not in upstream_te_hdr:
-                        cl_s = upstream_cl_hdr.strip()
-                        if re.fullmatch(r"[0-9]{1,20}", cl_s):
-                            expected_cl = int(cl_s)
-                        else:
-                            expected_cl = None
-                            use_chunked_out = True
-
-                    # CRITICAL INVARIANT: Mark first_byte_sent BEFORE writing response headers to client.
-                    # Any client write failure during header flush must abort upstream without retrying
-                    # or tripping the healthy replica's circuit breaker.
-                    first_byte_sent = True
-                    self.close_connection = True
                     try:
-                        self.send_response(resp.status, resp.reason)
-                        for rk, rv in resp.getheaders():
-                            lrk = rk.lower()
-                            if lrk in HOP_BY_HOP_HEADERS:
-                                continue
-                            if lrk in ("x-request-id", "x-tripi-replica-id"):
-                                continue
-                            self.send_header(rk, rv)
-                        self.send_header("X-Request-ID", req_id)
-                        self.send_header("X-TriPi-Replica-ID", replica.replica_id)
-                        if ckpt_outcome is not None and ckpt_outcome.status != "not_needed":
-                            if ckpt_outcome.status == "transferred":
-                                mig_hdr = (
-                                    f"transferred;src={ckpt_outcome.source_replica_id};"
-                                    f"dst={ckpt_outcome.dest_replica_id};"
-                                    f"fmt={ckpt_outcome.state_format};"
-                                    f"bytes={ckpt_outcome.payload_bytes}"
-                                )
-                            elif ckpt_outcome.status == "skipped_economics":
-                                mig_hdr = (
-                                    f"skipped;decision={ckpt_outcome.decision};"
-                                    f"reason={ckpt_outcome.reason}"
-                                )
-                            else:
-                                mig_hdr = f"fallback-recompute;reason={ckpt_outcome.reason}"
-                            self.send_header("X-TriPi-Ckpt-Migration", mig_hdr)
-                        if use_chunked_out:
-                            self.send_header("Transfer-Encoding", "chunked")
-                        elif expected_cl is not None:
-                            self.send_header("Content-Length", str(expected_cl))
-                        self.send_header("Connection", "close")
-                        self.end_headers()
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        watcher.disconnected.set()
-                        watcher.abort_upstream()
-                        pool.inc_client_disconnects()
-                        return
+                        if replica.scheme == "https":
+                            conn = http.client.HTTPSConnection(
+                                replica.host, replica.port, timeout=cfg.connect_timeout_s
+                            )
+                        else:
+                            conn = http.client.HTTPConnection(
+                                replica.host, replica.port, timeout=cfg.connect_timeout_s
+                            )
+                        conn.connect()
+                        upstream_sock = conn.sock
+                        watcher.attach_upstream(conn, upstream_sock)
+                        if upstream_sock is not None:
+                            upstream_sock.settimeout(cfg.request_timeout_s)
 
-                    if self.command == "HEAD" or resp.status in (204, 304):
-                        return
+                        target_path = replica.base_path + self.path
+                        conn.putrequest(self.command, target_path, skip_accept_encoding=True)
+                        for hk, hv in req_fwd_headers.items():
+                            conn.putheader(hk, hv)
+                        conn.endheaders(message_body=body if body else None)
 
-                    # Stream body chunks directly to client without buffering entire SSE stream.
-                    total_forwarded = 0
-                    aborted = False
-                    while True:
+                        resp = conn.getresponse()
+
                         if watcher.disconnected.is_set():
                             pool.inc_client_disconnects()
-                            aborted = True
-                            break
-                        try:
-                            chunk = resp.read1(4096)
-                        except (http.client.IncompleteRead, OSError, http.client.HTTPException) as exc:
-                            # Upstream failed mid-stream AFTER first byte: strictly ZERO retries!
-                            if watcher.disconnected.is_set():
-                                pool.inc_client_disconnects()
+                            self.close_connection = True
+                            return
+
+                        # Bounded retry ONLY BEFORE first response byte is emitted!
+                        if (
+                            resp.status in (502, 503, 504)
+                            and not first_byte_sent
+                            and (attempt + 1) < max_attempts
+                        ):
+                            try:
+                                _ = resp.read(1024)
+                            except Exception:
+                                pass
+                            pool.record_request_failure(
+                                replica.replica_id, f"upstream HTTP {resp.status}", immediate_open=False
+                            )
+                            pool.inc_pre_byte_retries()
+                            excluded.add(replica.replica_id)
+                            last_err_status = resp.status
+                            last_err_msg = f"upstream replica {replica.replica_id} returned {resp.status}"
+                            continue
+
+                        pool.record_request_success(replica.replica_id)
+                        if (
+                            cfg.enable_ckpt_transfer
+                            and resp.status == 200
+                            and self.command == "POST"
+                            and not clean_path.startswith("/v1/internal/checkpoints/")
+                        ):
+                            warm_h = (
+                                ckpt_outcome.effective_handle
+                                if (ckpt_outcome is not None and ckpt_outcome.status == "transferred")
+                                else ""
+                            ) or explicit_ckpt_handle
+                            pool.record_warm_prefix(
+                                model,
+                                tenant,
+                                prefix_digest,
+                                replica.replica_id,
+                                prefix_tokens=req_est_tokens,
+                                handle=warm_h,
+                            )
+
+                        # Prepare response headers; mark first_byte_sent BEFORE touching client socket!
+                        upstream_cl_hdr = resp.getheader("Content-Length")
+                        upstream_te_hdr = (resp.getheader("Transfer-Encoding") or "").lower()
+                        upstream_ct_hdr = (resp.getheader("Content-Type") or "").lower()
+                        is_sse = "text/event-stream" in upstream_ct_hdr
+                        use_chunked_out = (
+                            is_sse
+                            or ("chunked" in upstream_te_hdr)
+                            or (upstream_cl_hdr is None and self.command != "HEAD" and resp.status not in (204, 304))
+                        )
+                        # Always parse expected_cl whenever Content-Length is present (and not chunked)
+                        # so SSE responses carrying Content-Length still enforce exact byte truncation detection!
+                        expected_cl: Optional[int] = None
+                        if upstream_cl_hdr is not None and "chunked" not in upstream_te_hdr:
+                            cl_s = upstream_cl_hdr.strip()
+                            if re.fullmatch(r"[0-9]{1,20}", cl_s):
+                                expected_cl = int(cl_s)
                             else:
-                                pool.inc_mid_stream_aborts()
-                                srv.logger.warning(
-                                    "req_id=%s replica=%s mid_stream_abort=true err=%s",
-                                    req_id, replica.replica_id, type(exc).__name__,
-                                )
-                            aborted = True
-                            break
-                        if not chunk:
-                            if expected_cl is not None and total_forwarded < expected_cl:
-                                pool.inc_mid_stream_aborts()
-                                srv.logger.warning(
-                                    "req_id=%s replica=%s mid_stream_short_read=%d/%d",
-                                    req_id, replica.replica_id, total_forwarded, expected_cl,
-                                )
-                                aborted = True
-                            break
-                        total_forwarded += len(chunk)
+                                expected_cl = None
+                                use_chunked_out = True
+
+                        # CRITICAL INVARIANT: Mark first_byte_sent BEFORE writing response headers to client.
+                        # Any client write failure during header flush must abort upstream without retrying
+                        # or tripping the healthy replica's circuit breaker.
+                        first_byte_sent = True
+                        self.close_connection = True
                         try:
+                            self.send_response(resp.status, resp.reason)
+                            for rk, rv in resp.getheaders():
+                                lrk = rk.lower()
+                                if lrk in HOP_BY_HOP_HEADERS:
+                                    continue
+                                if lrk in ("x-request-id", "x-tripi-replica-id"):
+                                    continue
+                                self.send_header(rk, rv)
+                            self.send_header("X-Request-ID", req_id)
+                            self.send_header("X-TriPi-Replica-ID", replica.replica_id)
+                            if ckpt_outcome is not None and ckpt_outcome.status != "not_needed":
+                                if ckpt_outcome.status == "transferred":
+                                    mig_hdr = (
+                                        f"transferred;src={ckpt_outcome.source_replica_id};"
+                                        f"dst={ckpt_outcome.dest_replica_id};"
+                                        f"fmt={ckpt_outcome.state_format};"
+                                        f"bytes={ckpt_outcome.payload_bytes}"
+                                    )
+                                    if ckpt_outcome.effective_handle:
+                                        self.send_header("X-TriPi-Ckpt-Handle", ckpt_outcome.effective_handle)
+                                elif ckpt_outcome.status == "skipped_economics":
+                                    mig_hdr = (
+                                        f"skipped;decision={ckpt_outcome.decision};"
+                                        f"reason={ckpt_outcome.reason}"
+                                    )
+                                else:
+                                    mig_hdr = f"fallback-recompute;reason={ckpt_outcome.reason}"
+                                self.send_header("X-TriPi-Ckpt-Migration", mig_hdr)
                             if use_chunked_out:
-                                frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
-                                self.wfile.write(frame)
-                            else:
-                                self.wfile.write(chunk)
+                                self.send_header("Transfer-Encoding", "chunked")
+                            elif expected_cl is not None:
+                                self.send_header("Content-Length", str(expected_cl))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
                             self.wfile.flush()
                         except (BrokenPipeError, ConnectionResetError, OSError):
                             watcher.disconnected.set()
                             watcher.abort_upstream()
                             pool.inc_client_disconnects()
-                            aborted = True
-                            break
+                            return
 
-                    if use_chunked_out and not aborted:
-                        try:
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
-                        except OSError:
-                            pass
-                    return
+                        if self.command == "HEAD" or resp.status in (204, 304):
+                            return
 
-                except (ConnectionError, TimeoutError, OSError, http.client.HTTPException) as exc:
-                    if watcher.disconnected.is_set():
-                        pool.inc_client_disconnects()
-                        self.close_connection = True
+                        # Stream body chunks directly to client without buffering entire SSE stream.
+                        total_forwarded = 0
+                        aborted = False
+                        while True:
+                            if watcher.disconnected.is_set():
+                                pool.inc_client_disconnects()
+                                aborted = True
+                                break
+                            try:
+                                chunk = resp.read1(4096)
+                            except (http.client.IncompleteRead, OSError, http.client.HTTPException) as exc:
+                                # Upstream failed mid-stream AFTER first byte: strictly ZERO retries!
+                                if watcher.disconnected.is_set():
+                                    pool.inc_client_disconnects()
+                                else:
+                                    pool.inc_mid_stream_aborts()
+                                    srv.logger.warning(
+                                        "req_id=%s replica=%s mid_stream_abort=true err=%s",
+                                        req_id, replica.replica_id, type(exc).__name__,
+                                    )
+                                aborted = True
+                                break
+                            if not chunk:
+                                if expected_cl is not None and total_forwarded < expected_cl:
+                                    pool.inc_mid_stream_aborts()
+                                    srv.logger.warning(
+                                        "req_id=%s replica=%s mid_stream_short_read=%d/%d",
+                                        req_id, replica.replica_id, total_forwarded, expected_cl,
+                                    )
+                                    aborted = True
+                                break
+                            total_forwarded += len(chunk)
+                            try:
+                                if use_chunked_out:
+                                    frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                                    self.wfile.write(frame)
+                                else:
+                                    self.wfile.write(chunk)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                watcher.disconnected.set()
+                                watcher.abort_upstream()
+                                pool.inc_client_disconnects()
+                                aborted = True
+                                break
+
+                        if use_chunked_out and not aborted:
+                            try:
+                                self.wfile.write(b"0\r\n\r\n")
+                                self.wfile.flush()
+                            except OSError:
+                                pass
                         return
-                    if first_byte_sent:
-                        # Strictly zero retries after first response byte emitted!
-                        pool.inc_mid_stream_aborts()
-                        self.close_connection = True
-                        return
-                    pool.record_request_failure(
-                        replica.replica_id, f"{type(exc).__name__}: {exc}", immediate_open=True
-                    )
-                    excluded.add(replica.replica_id)
-                    last_err_status = 503
-                    last_err_msg = f"upstream replica {replica.replica_id} failed before first byte"
-                    if (attempt + 1) < max_attempts:
-                        pool.inc_pre_byte_retries()
-                        continue
-                    break
+
+                    except (ConnectionError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                        if watcher.disconnected.is_set():
+                            pool.inc_client_disconnects()
+                            self.close_connection = True
+                            return
+                        if first_byte_sent:
+                            # Strictly zero retries after first response byte emitted!
+                            pool.inc_mid_stream_aborts()
+                            self.close_connection = True
+                            return
+                        pool.record_request_failure(
+                            replica.replica_id, f"{type(exc).__name__}: {exc}", immediate_open=True
+                        )
+                        excluded.add(replica.replica_id)
+                        last_err_status = 503
+                        last_err_msg = f"upstream replica {replica.replica_id} failed before first byte"
+                        if (attempt + 1) < max_attempts:
+                            pool.inc_pre_byte_retries()
+                            continue
+                        break
                 finally:
                     watcher.attach_upstream(None, None)
                     if resp is not None:

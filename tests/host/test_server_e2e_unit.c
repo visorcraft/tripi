@@ -3495,8 +3495,11 @@ static uint8_t *p5_make_hybrid_page(const char magic[4],
 typedef struct {
     _Atomic int export_calls;
     _Atomic int import_calls;
+    _Atomic int fail_next_imports;
+    uint64_t    force_generation;
     uint8_t    *stored_blob;
     size_t      stored_len;
+    char        last_handle[TRIPI_CKPT_XFER_HANDLE_MAX];
     pthread_mutex_t mu;
 } P5CkptHookCtx;
 
@@ -3529,6 +3532,7 @@ static int p5_ckpt_hook_export(void *user_ctx,
     (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, m->adapter_sha256);
     tripi_sha256_bytes_hex("hook-pfx", 8u, m->prefix_tokens_sha256);
     m->page_id = req->page_id ? req->page_id : 77ULL;
+    if (h->force_generation > 0ULL) m->generation = h->force_generation;
     (void)tripi_ckpt_transfer_seal_v4_snapshot(m, blob, blen, NULL, err_buf, err_cap);
     TriPiKvAllocConfig alloc; memset(&alloc, 0, sizeof(alloc));
     alloc.n_layers = 1u; alloc.kv_heads = 1u; alloc.head_dim = 8u; alloc.max_tmax = 1024u;
@@ -3548,9 +3552,17 @@ static int p5_ckpt_hook_import(void *user_ctx,
                                const uint8_t *payload_data, size_t payload_len,
                                const char *handle_opt,
                                int *out_http_status, char *err_buf, size_t err_cap) {
-    (void)manifest; (void)handle_opt; (void)out_http_status; (void)err_buf; (void)err_cap;
+    (void)manifest;
     P5CkptHookCtx *h = (P5CkptHookCtx *)user_ctx;
     atomic_fetch_add(&h->import_calls, 1);
+    int prev_fail = atomic_load(&h->fail_next_imports);
+    while (prev_fail > 0) {
+        if (atomic_compare_exchange_weak(&h->fail_next_imports, &prev_fail, prev_fail - 1)) {
+            if (out_http_status) *out_http_status = 503;
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "simulated transient import backend failure");
+            return -1;
+        }
+    }
     pthread_mutex_lock(&h->mu);
     free(h->stored_blob);
     h->stored_blob = (uint8_t *)malloc(payload_len);
@@ -3558,6 +3570,7 @@ static int p5_ckpt_hook_import(void *user_ctx,
         memcpy(h->stored_blob, payload_data, payload_len);
         h->stored_len = payload_len;
     }
+    snprintf(h->last_handle, sizeof(h->last_handle), "%.64s", handle_opt ? handle_opt : "");
     pthread_mutex_unlock(&h->mu);
     return 0;
 }
@@ -3786,21 +3799,23 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
                  "\"page_id\":202,\"state_format\":\"mkkv_v2\",\"encoding\":\"binary\","
                  "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", req_hmac);
         CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
-              ra.status == 200 && header_contains_ci(ra.headers, "X-TriPi-Ckpt-Format: mkkv_v2"),
-              "M3 export MKKV v2 A -> 200 (got %d)", ra.status);
+              ra.status == 200 && header_contains_ci(ra.headers, "X-TriPi-Ckpt-Format: mkkv_v2") &&
+              header_contains_ci(ra.headers, "X-TriPi-Ckpt-Handle: page_mkkv_live_1"),
+              "M3 export MKKV v2 A -> 200 + handle hdr (got %d)", ra.status);
         CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
                                       "application/octet-stream", NULL,
                                       (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
-              rb.status == 200 && rb.body && strstr(rb.body, msha) != NULL,
-              "M3 import MKKV v2 B -> 200 (got %d body=%s)", rb.status, rb.body ? rb.body : "");
+              rb.status == 200 && rb.body && strstr(rb.body, msha) != NULL &&
+              strstr(rb.body, "\"page_handle\":\"page_mkkv_live_1\"") != NULL &&
+              strstr(rb.body, "\"handle\":\"page_mkkv_live_1\"") != NULL,
+              "M3 import MKKV v2 B -> 200 + custom handle receipt (got %d body=%s)", rb.status, rb.body ? rb.body : "");
         http_resp_free(&ra);
         http_resp_free(&rb);
-        char m_del_path[128];
-        snprintf(m_del_path, sizeof(m_del_path), "/v1/mongrelkv/pages/%s", m_auto_h);
-        CHECK(e2e_http_request(portb, false, NULL, "DELETE", m_del_path,
+        (void)m_auto_h;
+        CHECK(e2e_http_request(portb, false, NULL, "DELETE", "/v1/mongrelkv/pages/page_mkkv_live_1",
                                "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: gemma4-ckpt\r\n", NULL, &rb) == 0 &&
               rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
-              "M3 migrated MKKV v2 live in Replica B cache (got %d body=%s)", rb.status, rb.body ? rb.body : "");
+              "M3 migrated MKKV v2 live under custom handle in Replica B cache (got %d body=%s)", rb.status, rb.body ? rb.body : "");
         http_resp_free(&rb);
     }
 
@@ -3841,16 +3856,17 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
             CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
                                           "application/octet-stream", NULL,
                                           (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
-                  rb.status == 200 && rb.body && strstr(rb.body, hsha) != NULL,
-                  "M4 import %s B -> 200 (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
+                  rb.status == 200 && rb.body && strstr(rb.body, hsha) != NULL &&
+                  strstr(rb.body, fams[fi][4]) != NULL,
+                  "M4 import %s B -> 200 + custom handle receipt (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
             http_resp_free(&ra);
             http_resp_free(&rb);
             char del_path[128];
-            snprintf(del_path, sizeof(del_path), "%s%s_%.24s", fams[fi][2], fams[fi][6], hsha);
+            snprintf(del_path, sizeof(del_path), "%s%s", fams[fi][2], fams[fi][4]);
             CHECK(e2e_http_request(portb, false, NULL, "DELETE", del_path,
                                    "X-Tenant-Id: tenant-alpha\r\n", NULL, &rb) == 0 &&
                   rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
-                  "M4 migrated %s live in Replica B hybrid cache (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
+                  "M4 migrated %s live under custom handle in Replica B hybrid cache (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
             http_resp_free(&rb);
         }
     }
@@ -3867,49 +3883,170 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         http_resp_free(&ra);
     }
 
+    /* M5e. S4-F6: Omitted page_id derives distinct per-checkpoint page_ids (zero collision!) */
+    {
+        float kb[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, vb[8] = { 8, 7, 6, 5, 4, 3, 2, 1 };
+        TriPiCkptV4LayerView lv; memset(&lv, 0, sizeof(lv));
+        lv.k_data = kb; lv.k_bytes = sizeof(kb); lv.v_data = vb; lv.v_bytes = sizeof(vb);
+        TriPiCkptV4SnapshotView sv; memset(&sv, 0, sizeof(sv));
+        sv.position = 10u; sv.n_layers = 1u; sv.hidden = 8u;
+        sv.k_fmt = TRIPI_KV_F16; sv.v_fmt = TRIPI_KV_F16; sv.layers = &lv;
+        uint8_t *tv4s = NULL; size_t tv4s_len = 0u;
+        REQUIRE(tripi_ckpt_v4_snapshot_encode(&sv, &tv4s, &tv4s_len, NULL, err, sizeof(err)) == TRIPI_CKPT_XFER_OK,
+                "M5e encode TV4S");
+        REQUIRE(tripi_server_app_ckpt_seed_v4(appa, "tenant-alpha", "v4_nopid_a", NULL, 0ULL,
+                                              NULL, tv4s, tv4s_len, err, sizeof(err)) == 0, "M5e seed a");
+        REQUIRE(tripi_server_app_ckpt_seed_v4(appa, "tenant-alpha", "v4_nopid_b", NULL, 0ULL,
+                                              NULL, tv4s, tv4s_len, err, sizeof(err)) == 0, "M5e seed b");
+        free(tv4s);
+
+        uint64_t pid_a = 0ULL, pid_b = 0ULL;
+        const char *hdls[2] = { "v4_nopid_a", "v4_nopid_b" };
+        for (int hi = 0; hi < 2; hi++) {
+            REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                        (const uint8_t *)k_secret, strlen(k_secret),
+                        "replica-b", "gemma4-ckpt", "tenant-alpha", "", hdls[hi], 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                    "M5e sign %s", hdls[hi]);
+            snprintf(req_json, sizeof(req_json),
+                     "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"%s\","
+                     "\"state_format\":\"v4_snapshot\",\"encoding\":\"binary\","
+                     "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", hdls[hi], req_hmac);
+            CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                  ra.status == 200, "M5e export %s -> 200 (got %d)", hdls[hi], ra.status);
+            CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
+                                          "application/octet-stream", NULL,
+                                          (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
+                  rb.status == 200 && rb.body && strstr(rb.body, hdls[hi]) != NULL,
+                  "M5e import %s -> 200 (got %d body=%s)", hdls[hi], rb.status, rb.body ? rb.body : "");
+            if (rb.body) {
+                TriPiJson *jr = tripi_json_parse_ex(rb.body, rb.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                uint64_t pid = 0ULL;
+                const TriPiJson *jp = jr ? tripi_json_get(jr, "page_id") : NULL;
+                if (jp && tripi_json_as_u64_exact(jp, &pid)) {
+                    if (hi == 0) pid_a = pid; else pid_b = pid;
+                }
+                tripi_json_free(jr);
+            }
+            http_resp_free(&ra);
+            http_resp_free(&rb);
+        }
+        CHECK(pid_a != 0ULL && pid_b != 0ULL && pid_a != pid_b,
+              "M5e derived page_ids distinct & nonzero (a=%llu b=%llu)",
+              (unsigned long long)pid_a, (unsigned long long)pid_b);
+    }
+
     CHECK(tripi_server_app_shutdown(appa) == 0, "Suite M shutdown A");
     CHECK(tripi_server_app_shutdown(appb) == 0, "Suite M shutdown B");
 
-    /* M6. Injectable export/import override hooks on TriPiServerAppConfig */
+    /* M6. S4-F6 + S4-F7: Injectable hooks — transient import 503 does NOT advance replay guard,
+     *     retry succeeds 200, replay returns 409, AND independent second peer with SAME
+     *     (tenant_id, page_id, generation=1) succeeds 200 without false 409! */
     {
         P5CkptHookCtx hctx; memset(&hctx, 0, sizeof(hctx));
         pthread_mutex_init(&hctx.mu, NULL);
+        atomic_store(&hctx.fail_next_imports, 1);
+        hctx.force_generation = 1ULL;
+
+        P5CkptHookCtx hctx2; memset(&hctx2, 0, sizeof(hctx2));
+        pthread_mutex_init(&hctx2.mu, NULL);
+        hctx2.force_generation = 1ULL;
+
         E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
         snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
-        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        E2eFactoryCtx fc2; memset(&fc2, 0, sizeof(fc2));
+        snprintf(fc2.gguf_path, sizeof(fc2.gguf_path), "%s", gguf_path);
+
+        TriPiModelCatalog cat, cat2;
+        tripi_model_catalog_init(&cat);
+        tripi_model_catalog_init(&cat2);
         TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
         lo.model_path = gguf_path; lo.alias = "m6-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
         REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "M6 cat");
-        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat2, err, sizeof(err)) == 0, "M6 cat2");
+
+        TriPiServerBackendFactory bf  = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerBackendFactory bf2 = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc2 };
+
         TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
         cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
-        cfg.enable_ckpt_transfer = true; cfg.ckpt_peer_id = "hook-peer";
+        cfg.enable_ckpt_transfer = true; cfg.ckpt_peer_id = "hook-peer-1";
         cfg.ckpt_hmac_secret = (const uint8_t *)k_secret; cfg.ckpt_hmac_secret_len = strlen(k_secret);
         cfg.ckpt_export_override = p5_ckpt_hook_export;
         cfg.ckpt_import_override = p5_ckpt_hook_import;
         cfg.ckpt_override_user   = &hctx;
-        TriPiServerApp *apph = NULL; uint16_t porth = 0u;
+
+        TriPiServerAppConfig cfg2; tripi_server_app_config_default(&cfg2);
+        cfg2.catalog = &cat2; cfg2.backend_factory = &bf2; cfg2.ignore_env_auth = true;
+        cfg2.enable_ckpt_transfer = true; cfg2.ckpt_peer_id = "hook-peer-2";
+        cfg2.ckpt_hmac_secret = (const uint8_t *)k_secret; cfg2.ckpt_hmac_secret_len = strlen(k_secret);
+        cfg2.ckpt_export_override = p5_ckpt_hook_export;
+        cfg2.ckpt_import_override = p5_ckpt_hook_import;
+        cfg2.ckpt_override_user   = &hctx2;
+
+        TriPiServerApp *apph = NULL, *apph2 = NULL;
+        uint16_t porth = 0u, porth2 = 0u;
         REQUIRE(tripi_server_app_init(&apph, &cfg, err, sizeof(err)) == 0, "M6 init: %s", err);
+        REQUIRE(tripi_server_app_init(&apph2, &cfg2, err, sizeof(err)) == 0, "M6 init2: %s", err);
         tripi_model_catalog_free(&cat);
+        tripi_model_catalog_free(&cat2);
         REQUIRE(tripi_server_app_start_loopback(apph, &porth, err, sizeof(err)) == 0, "M6 start: %s", err);
+        REQUIRE(tripi_server_app_start_loopback(apph2, &porth2, err, sizeof(err)) == 0, "M6 start2: %s", err);
+
         REQUIRE(tripi_ckpt_transfer_sign_export_req(
                     (const uint8_t *)k_secret, strlen(k_secret),
-                    "hook-peer", "m6-chat", "t1", "", "h1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK, "M6 sign");
+                    "hook-peer-1", "m6-chat", "t1", "", "h1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK, "M6 sign");
         snprintf(req_json, sizeof(req_json),
                  "{\"model\":\"m6-chat\",\"tenant_id\":\"t1\",\"handle\":\"h1\",\"page_id\":77,"
-                 "\"requester_peer_id\":\"hook-peer\",\"request_hmac\":\"%s\"}", req_hmac);
+                 "\"requester_peer_id\":\"hook-peer-1\",\"request_hmac\":\"%s\"}", req_hmac);
         CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
               ra.status == 200 && atomic_load(&hctx.export_calls) == 1,
               "M6 hook export -> 200 (got %d calls=%d)", ra.status, atomic_load(&hctx.export_calls));
+
+        /* S4-F7a: First import hits transient 503 -> must NOT permanently advance replay guard */
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 503,
+              "M6 S4-F7 transient import failure -> 503 (got %d)", rb.status);
+        http_resp_free(&rb);
+
+        /* S4-F7b: Retry exact same envelope -> MUST succeed 200 OK & preserve handle h1! */
         CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
                                ra.body ? ra.body : "{}", &rb) == 0 &&
-              rb.status == 200 && atomic_load(&hctx.import_calls) == 1 && hctx.stored_len > 0u,
-              "M6 hook import -> 200 (got %d calls=%d)", rb.status, atomic_load(&hctx.import_calls));
-        http_resp_free(&ra);
+              rb.status == 200 && atomic_load(&hctx.import_calls) == 2 && hctx.stored_len > 0u &&
+              rb.body && strstr(rb.body, "\"page_handle\":\"h1\"") != NULL &&
+              strcmp(hctx.last_handle, "h1") == 0,
+              "M6 S4-F7 retry after 503 -> 200 + handle h1 (got %d calls=%d body=%s)",
+              rb.status, atomic_load(&hctx.import_calls), rb.body ? rb.body : "");
         http_resp_free(&rb);
+
+        /* S4-F7c: Replay AFTER committed 200 -> 409 Conflict */
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 409,
+              "M6 S4-F7 replay after commit -> 409 (got %d)", rb.status);
+        http_resp_free(&rb);
+        http_resp_free(&ra);
+
+        /* S4-F6: Independent hook-peer-2 exports SAME (tenant="t1", page_id=77, generation=1)
+         * and imports into apph -> MUST succeed 200 OK (scoped by source_peer_id)! */
+        CHECK(e2e_http_request(porth2, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+              ra.status == 200, "M6 peer-2 export -> 200 (got %d)", ra.status);
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 200,
+              "M6 S4-F6 independent peer-2 same (t1, page_id=77, gen=1) -> 200 (got %d body=%s)",
+              rb.status, rb.body ? rb.body : "");
+        http_resp_free(&rb);
+        /* Replaying peer-2's frame -> 409 Conflict */
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+                               ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 409,
+              "M6 S4-F6 peer-2 replay -> 409 (got %d)", rb.status);
+        http_resp_free(&rb);
+        http_resp_free(&ra);
+
         CHECK(tripi_server_app_shutdown(apph) == 0, "M6 shutdown");
+        CHECK(tripi_server_app_shutdown(apph2) == 0, "M6 shutdown2");
         free(hctx.stored_blob);
+        free(hctx2.stored_blob);
         pthread_mutex_destroy(&hctx.mu);
+        pthread_mutex_destroy(&hctx2.mu);
     }
     printf("  [PASS] Suite M Phase 5B live 2-replica checkpoint transfer (TV4S + MKKV v2 + CHSP/MHSP v1 + HMAC/replay)\n");
 }
@@ -3944,6 +4081,67 @@ static int p5_img_mock_vae_decode(const float *lat, int32_t lw, int32_t lh,
         out_rgb[2u * hw + i] =  0.3f;
     }
     return 0;
+}
+
+static bool p5_img_mock_has_enc(const void *vae) { (void)vae; return true; }
+static int p5_img_mock_an_enc(void *vae, const float *rgb, int h, int w, bool norm, bool tile,
+                              float *out, char *err, size_t err_cap) {
+    (void)vae; (void)rgb; (void)norm; (void)tile; (void)err; (void)err_cap;
+    size_t n = 16u * (size_t)(h / 8) * (size_t)(w / 8);
+    for (size_t i = 0u; i < n; i++) out[i] = 0.25f;
+    return 0;
+}
+static int p5_img_mock_an_dec(void *vae, const float *lat, int lh, int lw, bool unscale, bool tile,
+                              float *out_f32, uint8_t *out_u8, char *err, size_t err_cap) {
+    (void)vae; (void)lat; (void)unscale; (void)tile; (void)out_u8; (void)err; (void)err_cap;
+    size_t hw = (size_t)(lh * 8) * (size_t)(lw * 8);
+    for (size_t i = 0u; i < hw; i++) {
+        out_f32[i] = 0.25f; out_f32[hw + i] = 0.0f; out_f32[2u * hw + i] = -0.25f;
+    }
+    return 0;
+}
+static int p5_img_mock_an_dit(void *dit, const float *lat, int bs, int lh, int lw, float sigma,
+                              const float *ce, int cl, float *vo) {
+    (void)dit; (void)lat; (void)sigma; (void)ce; (void)cl;
+    memset(vo, 0, (size_t)bs * 16u * (size_t)lh * (size_t)lw * sizeof(float));
+    return 0;
+}
+static int p5_img_mock_i4_enc(const void *vae, const float *rgb, int h, int w,
+                              float *out, char *err, size_t err_cap) {
+    (void)vae; (void)rgb; (void)err; (void)err_cap;
+    size_t n = 32u * (size_t)(h / 8) * (size_t)(w / 8);
+    for (size_t i = 0u; i < n; i++) out[i] = 0.125f;
+    return 0;
+}
+static int p5_img_mock_i4_dec(const void *vae, const float *lat, int lh, int lw,
+                              float *out_f32, uint8_t *out_u8, char *err, size_t err_cap) {
+    (void)vae; (void)lat; (void)out_u8; (void)err; (void)err_cap;
+    size_t hw = (size_t)(lh * 8) * (size_t)(lw * 8);
+    for (size_t i = 0u; i < hw; i++) {
+        out_f32[i] = 0.1f; out_f32[hw + i] = 0.2f; out_f32[2u * hw + i] = 0.3f;
+    }
+    return 0;
+}
+static int p5_img_mock_i4_dit(const void *dit, const float *llm, const float *x, int seq_len,
+                              float t_s, const int32_t *pos, const int32_t *seg,
+                              const int32_t *ind, float *vo) {
+    (void)dit; (void)llm; (void)x; (void)t_s; (void)pos; (void)seg; (void)ind;
+    memset(vo, 0, (size_t)seq_len * 128u * sizeof(float));
+    return 0;
+}
+static int p5_img_i4_role_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle,
+                                       TriPiModelRuntime *rt, uint64_t *out_actual_bytes,
+                                       char *err_buf, size_t err_cap, void *user) {
+    if (spec && spec->role == TRIPI_MODEL_ROLE_IMAGE) {
+        memset(rt, 0, sizeof(*rt));
+        snprintf(rt->model_id, sizeof(rt->model_id), "%s", spec->id);
+        rt->role         = TRIPI_MODEL_ROLE_IMAGE;
+        rt->is_ideogram4 = true;
+        snprintf(rt->image_dir, sizeof(rt->image_dir), "/nonexistent/i4");
+        if (out_actual_bytes) *out_actual_bytes = 64u * 1024u * 1024u;
+        return 0;
+    }
+    return e2e_load_backend(spec, dev_handle, rt, out_actual_bytes, err_buf, err_cap, user);
 }
 
 static uint8_t *p5_build_multipart_img(const char *boundary,
@@ -4173,6 +4371,120 @@ static void run_p5_imgedit_e2e_suite(const char *workdir, const char *gguf_path)
         }
 
         CHECK(tripi_server_app_shutdown(app) == 0, "N2 shutdown");
+        tripi_image_edit_registry_destroy(reg);
+    }
+
+    /* N4. S4-F8 & S4-F9: Unconditioned Ideogram 4 & Anima edits fail closed with HTTP 501
+     *     while unprompted /v1/images/variations keeps working! */
+    {
+        TriPiImageEditIdeogram4Ctx i4_uncond;
+        tripi_image_edit_ideogram4_ctx_init(&i4_uncond);
+        i4_uncond.vae             = (void *)(uintptr_t)1u;
+        i4_uncond.cond_dit        = (void *)(uintptr_t)1u;
+        i4_uncond.vae_has_encoder = p5_img_mock_has_enc;
+        i4_uncond.vae_encode      = p5_img_mock_i4_enc;
+        i4_uncond.vae_decode      = p5_img_mock_i4_dec;
+        i4_uncond.dit_forward     = p5_img_mock_i4_dit;
+        i4_uncond.patchify        = tripi_i4_latent_patchify;
+        i4_uncond.unpatchify      = tripi_i4_latent_unpatchify;
+        i4_uncond.build_meta      = tripi_i4_build_sequence_meta;
+        i4_uncond.text_features   = NULL;
+        i4_uncond.num_text_tokens = 0;
+
+        TriPiImageEditAnimaCtx an_notext;
+        tripi_image_edit_anima_ctx_init(&an_notext);
+        an_notext.vae             = (void *)(uintptr_t)1u;
+        an_notext.dit             = (void *)(uintptr_t)1u;
+        an_notext.vae_has_encoder = p5_img_mock_has_enc;
+        an_notext.vae_encode      = p5_img_mock_an_enc;
+        an_notext.vae_decode      = p5_img_mock_an_dec;
+        an_notext.dit_forward     = p5_img_mock_an_dit;
+        an_notext.ctx_len         = 4;
+        an_notext.ctx_dim         = 8;
+        an_notext.cfg_scale       = 1.0f;
+
+        char err[256] = {0};
+        TriPiImageEditBackend be_i4_nt, be_an_nt;
+        REQUIRE(tripi_image_edit_backend_init_ideogram4(&i4_uncond, &be_i4_nt, err, sizeof(err)) == TRIPI_IMGEDIT_OK, "N4 init i4");
+        REQUIRE(tripi_image_edit_backend_init_anima(&an_notext, &be_an_nt, err, sizeof(err)) == TRIPI_IMGEDIT_OK, "N4 init anima");
+
+        TriPiImageEditRegistry *reg = tripi_image_edit_registry_create();
+        REQUIRE(reg != NULL, "N4 create reg");
+        REQUIRE(tripi_image_edit_registry_register(reg, "ideogram4-uncond", &be_i4_nt, false) == TRIPI_IMGEDIT_OK, "N4 reg i4");
+        REQUIRE(tripi_image_edit_registry_register(reg, "anima-notext", &be_an_nt, false) == TRIPI_IMGEDIT_OK, "N4 reg anima");
+
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        char cjson[1024];
+        snprintf(cjson, sizeof(cjson),
+                 "{\"ram_budget_bytes\":1073741824,\"models\":["
+                 "{\"id\":\"n4-chat\",\"model_path\":\"%s\",\"role\":\"chat\","
+                 "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+                 "{\"id\":\"i4-model-role\",\"model_path\":\"%s\",\"role\":\"image\","
+                 "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}",
+                 gguf_path, gguf_path);
+        REQUIRE(tripi_model_catalog_parse_json(cjson, strlen(cjson), &cat, err, sizeof(err)) == 0, "N4 cat: %s", err);
+        TriPiServerBackendFactory bf = { .load_backend = p5_img_i4_role_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
+        cfg.imgedit_registry = reg;
+
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "N4 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "N4 start: %s", err);
+
+        HttpResp r;
+        size_t mlen = 0u;
+        uint8_t *mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                             "make it blue", "i4-model-role", "b64_json", &mlen);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 501 && r.body &&
+              strstr(r.body, "Ideogram 4 prompt-conditioned edits require text encoder features") != NULL,
+              "N4 S4-F8 server_imgedit_resolve_backend Ideogram 4 /edits -> 501 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        free(mp);
+
+        mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                    "make it red", "ideogram4-uncond", "b64_json", &mlen);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 501 && r.body &&
+              strstr(r.body, "Ideogram 4 prompt-conditioned edits require text encoder features") != NULL,
+              "N4 S4-F8 registry Ideogram 4 without text_features /edits -> 501 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        free(mp);
+
+        mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                    NULL, "ideogram4-uncond", "b64_json", &mlen);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/variations", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 200 && r.body && strstr(r.body, "\"b64_json\"") != NULL,
+              "N4 S4-F8 Ideogram 4 unprompted /variations -> 200 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        free(mp);
+
+        mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                    "make it sunny", "anima-notext", "b64_json", &mlen);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/edits", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 501 && r.body && strstr(r.body, "text encoder") != NULL,
+              "N4 S4-F9 Anima without text encoder /edits -> 501 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        free(mp);
+
+        mp = p5_build_multipart_img(bnd, img_png, img_png_len, NULL, 0u,
+                                    NULL, "anima-notext", "b64_json", &mlen);
+        CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/images/variations", ct, NULL, mp, mlen, false, &r) == 0 &&
+              r.status == 200 && r.body && strstr(r.body, "\"b64_json\"") != NULL,
+              "N4 S4-F9 Anima unprompted /variations -> 200 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        free(mp);
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "N4 shutdown");
         tripi_image_edit_registry_destroy(reg);
     }
 

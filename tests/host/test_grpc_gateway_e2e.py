@@ -165,6 +165,27 @@ def make_upstream_handler(st: MockUpstreamState):
                         pass
                     return
 
+                if prompt == "UNARY_SLOW_BODY":
+                    # Send HTTP 200 headers immediately with Connection: close, then stall body!
+                    body_raw = json.dumps({
+                        "id": "cmpl-slow-body",
+                        "model": body.get("model", "qwen4"),
+                        "choices": [{"message": {"content": "late-body"}, "finish_reason": "stop"}],
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body_raw)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()
+                    time.sleep(1.5)
+                    try:
+                        self.wfile.write(body_raw)
+                        self.wfile.flush()
+                    except OSError:
+                        st.stream_cancel_observed.set()
+                    return
+
                 if prompt == "HOLD_INFLIGHT":
                     st.inflight_entered.set()
                     st.inflight_release.wait(timeout=3.0)
@@ -243,6 +264,71 @@ def make_upstream_handler(st: MockUpstreamState):
                                 self.wfile.flush()
                         except OSError:
                             st.stream_cancel_observed.set()
+                        return
+
+                    if prompt == "SILENT_BLOCK_STREAM":
+                        # Emit one chunk then silently stall (no writes!) so only socket shutdown/timeout wakes reader.
+                        ev1 = {
+                            "id": "cmpl-silent",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [{"delta": {"content": "silent-first"}, "finish_reason": None}],
+                        }
+                        try:
+                            self.wfile.write(f"data: {json.dumps(ev1)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            st.stream_first_sent.set()
+                            # Poll socket EOF without writing anything
+                            import select as _sel
+                            deadline = time.monotonic() + 3.0
+                            while time.monotonic() < deadline:
+                                rlist, _, xlist = _sel.select([self.connection], [], [self.connection], 0.02)
+                                if rlist or xlist:
+                                    data = self.connection.recv(1)
+                                    if data == b"":
+                                        st.stream_cancel_observed.set()
+                                        return
+                        except OSError:
+                            st.stream_cancel_observed.set()
+                        return
+
+                    if prompt == "TRUNCATED_SSE_NO_DONE":
+                        ev1 = {
+                            "id": "cmpl-trunc",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [{"delta": {"content": "partial"}, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(ev1)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        # Close cleanly WITHOUT data: [DONE]
+                        return
+
+                    if prompt == "TRUNCATED_SSE_EMPTY":
+                        # Close immediately with 0 body bytes and NO [DONE]
+                        return
+
+                    if prompt in ("FINISH_LENGTH", "FINISH_TOOL_CALLS"):
+                        reason = "length" if prompt == "FINISH_LENGTH" else "tool_calls"
+                        ev1 = {
+                            "id": "cmpl-fin",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [{"delta": {"content": "hi"}, "finish_reason": None}],
+                        }
+                        ev2 = {
+                            "id": "cmpl-fin",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [{"delta": {"content": "!"}, "finish_reason": reason}],
+                        }
+                        # Trailing usage-only chunk with empty choices must NOT clobber finish_reason
+                        ev3 = {
+                            "id": "cmpl-fin",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [],
+                            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+                        }
+                        for ev in (ev1, ev2, ev3):
+                            self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
                         return
 
                 self._send_json(
@@ -737,6 +823,115 @@ class TestGrpcGatewayE2E(unittest.TestCase):
                     )
             finally:
                 h.stop()
+
+    def test_6_silent_cancel_deadline_truncated_sse_and_finish_reason(self) -> None:
+        """Regression tests for S4-F1, S4-F2, and S4-F3."""
+        h = GrpcGatewayHarness(default_timeout_s=5.0)
+        h.start()
+        try:
+            with grpc.insecure_channel(h.target) as ch:
+                stub = pb2_grpc.TriPiInferenceServiceStub(ch)
+                auth_meta = (("authorization", "Bearer valid-secret"),)
+
+                # S4-F1a: Silent-blocking upstream SSE with Connection: close -> cancel() aborts immediately!
+                h.state.reset_events()
+                s_cancel = stub.GenerateStream(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="SILENT_BLOCK_STREAM")],
+                    ),
+                    metadata=auth_meta,
+                    timeout=5.0,
+                )
+                self.assertEqual(next(s_cancel).delta_content, "silent-first")
+                t0 = time.monotonic()
+                s_cancel.cancel()
+                observed = h.state.stream_cancel_observed.wait(timeout=1.0)
+                cancel_ms = (time.monotonic() - t0) * 1000.0
+                self.assertTrue(observed, "S4-F1: captured sock must abort silent-blocking SSE on cancel")
+                self.assertLess(cancel_ms, 800.0)
+
+                # S4-F1b: Silent-blocking upstream SSE with tight deadline -> DEADLINE_EXCEEDED promptly!
+                h.state.reset_events()
+                t0 = time.monotonic()
+                s_dl = stub.GenerateStream(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="SILENT_BLOCK_STREAM")],
+                    ),
+                    metadata=auth_meta,
+                    timeout=0.18,
+                )
+                self.assertEqual(next(s_dl).delta_content, "silent-first")
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    list(s_dl)
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertLess(elapsed_ms, 1000.0)
+                self.assertTrue(h.state.stream_cancel_observed.wait(timeout=1.0))
+
+                # S4-F1c: Unary slow body AFTER HTTP 200 headers (Connection: close) respects deadline!
+                h.state.reset_events()
+                t0 = time.monotonic()
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    stub.Generate(
+                        pb2.GenerateRequest(
+                            model="qwen4",
+                            messages=[pb2.ChatMessage(role="user", content="UNARY_SLOW_BODY")],
+                        ),
+                        metadata=auth_meta,
+                        timeout=0.18,
+                    )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.DEADLINE_EXCEEDED)
+                self.assertLess(elapsed_ms, 1000.0)
+
+                # S4-F2a: Truncated SSE stream (EOF before [DONE]) -> UNAVAILABLE (not OK!)
+                s_trunc = stub.GenerateStream(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="TRUNCATED_SSE_NO_DONE")],
+                    ),
+                    metadata=auth_meta,
+                    timeout=3.0,
+                )
+                self.assertEqual(next(s_trunc).delta_content, "partial")
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    list(s_trunc)
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.UNAVAILABLE)
+
+                # S4-F2b: Empty SSE stream (0 bytes, no [DONE]) -> UNAVAILABLE
+                s_empty = stub.GenerateStream(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="TRUNCATED_SSE_EMPTY")],
+                    ),
+                    metadata=auth_meta,
+                    timeout=3.0,
+                )
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    list(s_empty)
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.UNAVAILABLE)
+
+                # S4-F3: Final [DONE] frame preserves upstream finish_reason ("length" & "tool_calls")
+                for prompt_tag, expected_reason in (
+                    ("FINISH_LENGTH", "length"),
+                    ("FINISH_TOOL_CALLS", "tool_calls"),
+                ):
+                    chunks = list(
+                        stub.GenerateStream(
+                            pb2.GenerateRequest(
+                                model="qwen4",
+                                messages=[pb2.ChatMessage(role="user", content=prompt_tag)],
+                            ),
+                            metadata=auth_meta,
+                            timeout=3.0,
+                        )
+                    )
+                    self.assertTrue(chunks[-1].is_final)
+                    self.assertEqual(chunks[-1].finish_reason, expected_reason)
+        finally:
+            h.stop()
 
 
 if __name__ == "__main__":

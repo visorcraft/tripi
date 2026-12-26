@@ -95,15 +95,19 @@ class MockReplicaControl:
         self.ckpt_export_status: int = 200
         self.ckpt_import_status: int = 200
         self.ckpt_corrupt_export_payload: bool = False
+        self.ckpt_bad_export_generation: Any = None
+        self.ckpt_import_override_handle: str = ""
         self.ckpt_state_format: str = "v4_snapshot"
         self.ckpt_payload_bytes: bytes = b"TV4S" + b"\x01\x00\x00\x00" + (b"\xAB" * 512)
         self.ckpt_export_gen: int = 0
         self.ckpt_export_count: int = 0
         self.ckpt_import_count: int = 0
         self.ckpt_last_export_headers: Dict[str, str] = {}
+        self.ckpt_last_export_req: Dict[str, Any] = {}
         self.ckpt_last_import_headers: Dict[str, str] = {}
         self.ckpt_last_imported_payload: bytes = b""
         self.ckpt_last_imported_manifest: Dict[str, Any] = {}
+        self.ckpt_last_imported_handle: str = ""
 
     def reset_modes(self) -> None:
         with self.lock:
@@ -341,9 +345,11 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
         with ctrl.lock:
             ctrl.ckpt_export_count += 1
             ctrl.ckpt_last_export_headers = hdrs
+            ctrl.ckpt_last_export_req = req_obj
             secret = ctrl.ckpt_secret
             status = ctrl.ckpt_export_status
             corrupt = ctrl.ckpt_corrupt_export_payload
+            bad_gen = ctrl.ckpt_bad_export_generation
             sfmt = ctrl.ckpt_state_format
             payload = ctrl.ckpt_payload_bytes
             ctrl.ckpt_export_gen += 1
@@ -390,7 +396,9 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
             f"TCXT0001|{ctrl.replica_id}|{sfmt}|{gen}|{payload_sha}".encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        manifest = {
+        req_handle = str(req_obj.get("handle") or "")
+        req_page_id = int(req_obj.get("page_id") or 42)
+        manifest: Dict[str, Any] = {
             "magic": "TCXT0001",
             "format_version": 1,
             "flags": 0,
@@ -400,22 +408,26 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
             "tenant_id": str(req_obj.get("tenant_id", "")),
             "source_peer_id": ctrl.replica_id,
             "created_unix_ms": int(time.time() * 1000),
-            "generation": gen,
-            "page_id": 42,
+            "generation": bad_gen if bad_gen is not None else gen,
+            "page_id": req_page_id,
             "hmac_sha256": manifest_hmac,
         }
+        if req_handle:
+            manifest["handle"] = req_handle
         want_bin = req_obj.get("encoding") == "binary"
         if want_bin:
             mbytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
             out_raw = b"TCXT0001" + struct.pack("<IQ", len(mbytes), len(send_payload)) + mbytes + send_payload
             ctype = "application/octet-stream"
         else:
-            out_obj = {
+            out_obj: Dict[str, Any] = {
                 "manifest": manifest,
                 "payload_b64": base64.b64encode(send_payload).decode("ascii"),
                 "payload_bytes": len(send_payload),
                 "state_format": sfmt,
             }
+            if req_handle:
+                out_obj["handle"] = req_handle
             out_raw = json.dumps(out_obj, separators=(",", ":")).encode("utf-8")
             ctype = "application/json"
 
@@ -426,6 +438,8 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-TriPi-Ckpt-Format", sfmt)
         self.send_header("X-TriPi-Ckpt-HMAC", manifest_hmac)
         self.send_header("X-TriPi-Ckpt-Generation", str(gen))
+        if req_handle:
+            self.send_header("X-TriPi-Ckpt-Handle", req_handle)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(out_raw)
@@ -483,17 +497,24 @@ class MockReplicaHandler(http.server.BaseHTTPRequestHandler):
         with ctrl.lock:
             ctrl.ckpt_last_imported_manifest = manifest
             ctrl.ckpt_last_imported_payload = payload
+            override_h = ctrl.ckpt_import_override_handle
+        eff_h = override_h or str(manifest.get("handle") or "") or hdrs.get("x-tripi-ckpt-handle", "") or f"auto_{hashlib.sha256(payload).hexdigest()[:24]}"
+        with ctrl.lock:
+            ctrl.ckpt_last_imported_handle = eff_h
 
         resp_b = json.dumps({
             "status": "imported",
             "state_format": manifest.get("state_format", ""),
             "generation": manifest.get("generation", 0),
             "payload_bytes": len(payload),
+            "page_handle": eff_h,
+            "handle": eff_h,
         }).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(resp_b)))
         self.send_header("X-TriPi-Ckpt-Status", "imported")
+        self.send_header("X-TriPi-Ckpt-Handle", eff_h)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(resp_b)
@@ -1625,6 +1646,164 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertNotIn(peer_secret, h.log_handler.all_text())
         finally:
             h.stop()
+
+    def test_12_ckpt_inflight_no_leak_custom_handle_and_derived_page_id(self) -> None:
+        """Regression tests for S4-F4, S4-F5, and S4-F6."""
+        peer_secret = "x5-f456-peer-secret-0123456789abcdef"
+
+        # S4-F6: Deterministic per-checkpoint page_id distinctness
+        pid_a = rr.derive_ckpt_page_id("tenant-1", handle="handle_a")
+        pid_b = rr.derive_ckpt_page_id("tenant-1", handle="handle_b")
+        pid_t2 = rr.derive_ckpt_page_id("tenant-2", handle="handle_a")
+        pid_p1 = rr.derive_ckpt_page_id("tenant-1", prefix_digest="pfx-1")
+        pid_p2 = rr.derive_ckpt_page_id("tenant-1", prefix_digest="pfx-2")
+        self.assertGreater(pid_a, 0)
+        self.assertEqual(pid_a, rr.derive_ckpt_page_id("tenant-1", handle="handle_a"))
+        self.assertNotEqual(pid_a, pid_b)
+        self.assertNotEqual(pid_a, pid_t2)
+        self.assertNotEqual(pid_p1, pid_p2)
+
+        for encoding in ("json", "binary"):
+            h = RouterHarness(
+                max_inflight=1,
+                enable_ckpt_transfer=True,
+                ckpt_peer_secret=peer_secret,
+                ckpt_encoding=encoding,
+            )
+            h.cfg.ckpt_target_prefill_tps = 200.0
+            h.start()
+            try:
+                # S4-F4a: Malformed generation in export manifest -> caught inside
+                # _parse_and_validate_export() as fallback_recompute, NEVER leaks inflight!
+                for bad_gen in ("not-an-int", 0, True):
+                    with h.ctrl1.lock:
+                        h.ctrl1.ckpt_bad_export_generation = bad_gen
+                    st_bg, rh_bg, _ = h.request_json(
+                        "POST",
+                        "/v1/chat/completions",
+                        payload={"model": "model-b"},
+                        headers={
+                            "X-Tenant-ID": "tenant-f4",
+                            "X-TriPi-Prefix-Digest": f"pfx-badgen-{encoding}-{bad_gen}",
+                            "X-TriPi-Prefix-Tokens": "2048",
+                            "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                        },
+                    )
+                    self.assertEqual(st_bg, 200)
+                    self.assertIn(
+                        "fallback-recompute;reason=export_invalid_payload",
+                        rh_bg.get("x-tripi-ckpt-migration", ""),
+                    )
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        snap = h.pool.snapshot_status()
+                        if all(r["inflight"] == 0 for r in snap["replicas"]):
+                            break
+                        time.sleep(0.01)
+                    snap = h.pool.snapshot_status()
+                    for rep in snap["replicas"]:
+                        self.assertEqual(rep["inflight"], 0)
+
+                with h.ctrl1.lock:
+                    h.ctrl1.ckpt_bad_export_generation = None
+
+                # S4-F4b: Unexpected exception inside migrate_checkpoint() MUST release inflight!
+                orig_mig = h.router_srv.ckpt_migrator.migrate_checkpoint
+
+                def _boom(*_a: Any, **_kw: Any) -> Any:
+                    raise RuntimeError("injected migration crash")
+
+                h.router_srv.ckpt_migrator.migrate_checkpoint = _boom  # type: ignore[method-assign]
+                try:
+                    try:
+                        h.request_json(
+                            "POST",
+                            "/v1/chat/completions",
+                            payload={"model": "model-b"},
+                            headers={
+                                "X-Tenant-ID": "tenant-f4",
+                                "X-TriPi-Prefix-Digest": f"pfx-boom-{encoding}",
+                                "X-TriPi-Prefix-Tokens": "2048",
+                                "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                            },
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    h.router_srv.ckpt_migrator.migrate_checkpoint = orig_mig  # type: ignore[method-assign]
+
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    snap = h.pool.snapshot_status()
+                    if all(r["inflight"] == 0 for r in snap["replicas"]):
+                        break
+                    time.sleep(0.02)
+                snap = h.pool.snapshot_status()
+                for rep in snap["replicas"]:
+                    self.assertEqual(rep["inflight"], 0, "S4-F4: replica inflight leaked on exception!")
+
+                # Follow-up request to replica-2 (max_inflight=1) MUST succeed immediately!
+                st_ok, _, _ = h.request_json("POST", "/v1/chat/completions", payload={"model": "model-b"})
+                self.assertEqual(st_ok, 200)
+
+                # S4-F5a: Custom X-TriPi-Ckpt-Handle preserved across BOTH JSON and binary
+                # export/import, plus deterministic page_id sent in export request!
+                custom_h = f"custom_ckpt_handle_{encoding}_01"
+                st_h, rh_h, _ = h.request_json(
+                    "POST",
+                    "/v1/chat/completions",
+                    payload={"model": "model-b"},
+                    headers={
+                        "X-Tenant-ID": "tenant-f5",
+                        "X-TriPi-Prefix-Digest": f"pfx-handle-{encoding}",
+                        "X-TriPi-Prefix-Tokens": "2048",
+                        "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                        "X-TriPi-Ckpt-Handle": custom_h,
+                    },
+                )
+                self.assertEqual(st_h, 200)
+                self.assertEqual(rh_h.get("x-tripi-ckpt-handle"), custom_h)
+                self.assertEqual(h.ctrl1.ckpt_last_export_req.get("handle"), custom_h)
+                self.assertEqual(
+                    h.ctrl1.ckpt_last_export_req.get("page_id"),
+                    rr.derive_ckpt_page_id("tenant-f5", handle=custom_h, prefix_digest=f"pfx-handle-{encoding}"),
+                )
+                self.assertEqual(h.ctrl2.ckpt_last_imported_manifest.get("handle"), custom_h)
+                self.assertEqual(h.ctrl2.ckpt_last_imported_handle, custom_h)
+                self.assertEqual(h.ctrl2.last_headers.get("x-tripi-ckpt-handle"), custom_h)
+
+                # S4-F5b: Effective handle returned by destination import receipt is recorded in router!
+                with h.ctrl2.lock:
+                    h.ctrl2.ckpt_import_override_handle = f"dest_eff_handle_{encoding}"
+                st_eff, rh_eff, _ = h.request_json(
+                    "POST",
+                    "/v1/chat/completions",
+                    payload={"model": "model-b"},
+                    headers={
+                        "X-Tenant-ID": "tenant-f5",
+                        "X-TriPi-Prefix-Digest": f"pfx-eff-{encoding}",
+                        "X-TriPi-Prefix-Tokens": "2048",
+                        "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                    },
+                )
+                self.assertEqual(st_eff, 200)
+                self.assertEqual(rh_eff.get("x-tripi-ckpt-handle"), f"dest_eff_handle_{encoding}")
+                self.assertEqual(h.ctrl2.last_headers.get("x-tripi-ckpt-handle"), f"dest_eff_handle_{encoding}")
+                warm = h.pool.lookup_warm_source("model-b", "tenant-f5", f"pfx-eff-{encoding}", "replica-1")
+                self.assertIsNotNone(warm)
+                assert warm is not None
+                self.assertEqual(warm[3], f"dest_eff_handle_{encoding}")
+
+                # S4-F5c: Invalid X-TriPi-Ckpt-Handle header rejected with 400
+                st_bad, _, _ = h.request_json(
+                    "POST",
+                    "/v1/chat/completions",
+                    payload={"model": "model-b"},
+                    headers={"X-TriPi-Ckpt-Handle": "../evil"},
+                )
+                self.assertEqual(st_bad, 400)
+            finally:
+                h.stop()
 
 
 if __name__ == "__main__":

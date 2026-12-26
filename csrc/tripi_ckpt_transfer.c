@@ -377,6 +377,94 @@ void tripi_ckpt_transfer_empty_state_digest(char out_hex[TRIPI_SHA256_HEX]) {
     tripi_sha256_bytes_hex(tag, sizeof(tag) - 1u, out_hex);
 }
 
+uint64_t tripi_ckpt_transfer_derive_page_id(
+    const char *tenant_id,
+    const char *handle_opt,
+    const char *prefix_digest_opt,
+    const char *payload_sha256_opt
+) {
+    TriPiSha256 ctx;
+    tripi_sha256_init(&ctx);
+    static const char tag[] = "tripi.ckpt.page_id.v1";
+    tripi_sha256_update(&ctx, tag, sizeof(tag)); /* includes NUL delimiter */
+    const char *tid = (tenant_id && tenant_id[0] != '\0') ? tenant_id : "default";
+    sha256_feed_len_str(&ctx, tid, TRIPI_CKPT_XFER_TENANT_MAX);
+    if (handle_opt && handle_opt[0] != '\0') {
+        sha256_feed_u8(&ctx, (uint8_t)'h');
+        sha256_feed_len_str(&ctx, handle_opt, TRIPI_CKPT_XFER_HANDLE_MAX);
+    } else if (prefix_digest_opt && prefix_digest_opt[0] != '\0') {
+        sha256_feed_u8(&ctx, (uint8_t)'p');
+        sha256_feed_len_str(&ctx, prefix_digest_opt, 129u);
+    } else if (payload_sha256_opt && payload_sha256_opt[0] != '\0') {
+        sha256_feed_u8(&ctx, (uint8_t)'s');
+        sha256_feed_len_str(&ctx, payload_sha256_opt, TRIPI_SHA256_HEX);
+    } else {
+        sha256_feed_u8(&ctx, (uint8_t)'d');
+        sha256_feed_u32_le(&ctx, 0u);
+    }
+    uint8_t dig[TRIPI_SHA256_BYTES];
+    tripi_sha256_final(&ctx, dig);
+    uint64_t id = rd_u64_le(dig) & 0x001FFFFFFFFFFFFFULL;
+    return (id != 0ULL) ? id : 1ULL;
+}
+
+int tripi_ckpt_transfer_effective_handle(
+    const TriPiCkptTransferManifest *m,
+    const char *handle_opt,
+    char *out_handle,
+    size_t out_cap
+) {
+    if (!m || !out_handle || out_cap < TRIPI_CKPT_XFER_HANDLE_MAX) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    out_handle[0] = '\0';
+
+    const char *custom = NULL;
+    if (handle_opt && handle_opt[0] != '\0') {
+        if (!is_safe_ascii_id(handle_opt, TRIPI_CKPT_XFER_HANDLE_MAX, false, NULL)) {
+            return TRIPI_CKPT_XFER_ERR_INVALID;
+        }
+        if (m->handle[0] != '\0' && strcmp(handle_opt, m->handle) != 0) {
+            return TRIPI_CKPT_XFER_ERR_INVALID;
+        }
+        custom = handle_opt;
+    } else if (m->handle[0] != '\0') {
+        if (!is_safe_ascii_id(m->handle, TRIPI_CKPT_XFER_HANDLE_MAX, false, NULL)) {
+            return TRIPI_CKPT_XFER_ERR_INVALID;
+        }
+        custom = m->handle;
+    }
+
+    if (custom) {
+        snprintf(out_handle, out_cap, "%s", custom);
+        return TRIPI_CKPT_XFER_OK;
+    }
+
+    if (!is_valid_hex64(m->payload_sha256)) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    switch (m->state_format) {
+        case TRIPI_CKPT_FMT_MKKV_V2:
+            snprintf(out_handle, out_cap, "mkkv_%.32s", m->payload_sha256);
+            break;
+        case TRIPI_CKPT_FMT_HYBRID_CHSP_V1:
+            snprintf(out_handle, out_cap, "chsp_%.24s", m->payload_sha256);
+            break;
+        case TRIPI_CKPT_FMT_HYBRID_MHSP_V1:
+            snprintf(out_handle, out_cap, "mhsp_%.24s", m->payload_sha256);
+            break;
+        case TRIPI_CKPT_FMT_V4_SNAPSHOT:
+            snprintf(out_handle, out_cap, "v4_%.24s", m->payload_sha256);
+            break;
+        case TRIPI_CKPT_FMT_RAW_KV_V1:
+        default:
+            snprintf(out_handle, out_cap, "raw_%.24s", m->payload_sha256);
+            break;
+    }
+    return TRIPI_CKPT_XFER_OK;
+}
+
 void tripi_ckpt_transfer_manifest_init(TriPiCkptTransferManifest *m) {
     if (!m) return;
     memset(m, 0, sizeof(*m));
@@ -1449,13 +1537,17 @@ static int validate_manifest_structure(
         return TRIPI_CKPT_XFER_ERR_INVALID;
     }
 
-    /* 8. Provenance, tenant & generation fields */
+    /* 8. Provenance, tenant, optional handle & generation fields */
     if (!is_safe_ascii_id(m->tenant_id, sizeof(m->tenant_id), true, NULL)) {
         set_err(err_buf, err_cap, "invalid characters in tenant_id");
         return TRIPI_CKPT_XFER_ERR_INVALID;
     }
     if (!is_safe_ascii_id(m->source_peer_id, sizeof(m->source_peer_id), false, NULL)) {
         set_err(err_buf, err_cap, "missing or invalid source_peer_id");
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    if (!is_safe_ascii_id(m->handle, sizeof(m->handle), true, NULL)) {
+        set_err(err_buf, err_cap, "invalid characters or length in manifest handle");
         return TRIPI_CKPT_XFER_ERR_INVALID;
     }
     if (m->generation == 0u) {
@@ -1526,6 +1618,11 @@ static int compute_manifest_hmac_hex(
     sha256_feed_u64_le(&h, m->created_unix_ms);
     sha256_feed_u64_le(&h, m->generation);
     sha256_feed_u64_le(&h, m->page_id);
+    if (m->handle[0] != '\0') {
+        static const char htag[] = "tripi.ckpt.handle.v1";
+        tripi_sha256_update(&h, htag, sizeof(htag));
+        sha256_feed_len_str(&h, m->handle, sizeof(m->handle));
+    }
 
     uint8_t transcript_digest[TRIPI_SHA256_BYTES];
     tripi_sha256_final(&h, transcript_digest);
@@ -1869,6 +1966,10 @@ int tripi_ckpt_transfer_to_json(
     tripi_jb_cstr(&jb, m->tenant_id);
     tripi_jb_puts(&jb, ",\"source_peer_id\":");
     tripi_jb_cstr(&jb, m->source_peer_id);
+    if (m->handle[0] != '\0') {
+        tripi_jb_puts(&jb, ",\"handle\":");
+        tripi_jb_cstr(&jb, m->handle);
+    }
     tripi_jb_printf(&jb, ",\"created_unix_ms\":%llu,\"generation\":%llu,\"page_id\":%llu",
                     (unsigned long long)m->created_unix_ms,
                     (unsigned long long)m->generation,
@@ -1975,7 +2076,7 @@ int tripi_ckpt_transfer_from_json(
         "kv_layout", "n_tokens", "prefix_tokens_sha256",
         "aux_state_sha256", "recurrent_state_sha256",
         "kv_payload_bytes", "aux_state_bytes", "recurrent_state_bytes",
-        "payload_sha256", "tenant_id", "source_peer_id",
+        "payload_sha256", "tenant_id", "source_peer_id", "handle",
         "created_unix_ms", "generation", "page_id", "hmac_sha256"
     };
     for (size_t i = 0u; i < root->v.obj.len; i++) {
@@ -2058,6 +2159,15 @@ int tripi_ckpt_transfer_from_json(
         tripi_json_free(root);
         set_err(err_buf, err_cap, "missing or invalid required top-level manifest field");
         return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    out_m->handle[0] = '\0';
+    if (tripi_json_get(root, "handle") != NULL) {
+        if (!json_req_str(root, "handle", out_m->handle, sizeof(out_m->handle))) {
+            tripi_json_free(root);
+            set_err(err_buf, err_cap, "invalid handle in manifest JSON");
+            return TRIPI_CKPT_XFER_ERR_INVALID;
+        }
     }
 
     const TriPiJson *kv = tripi_json_get(root, "kv_layout");
@@ -2244,9 +2354,12 @@ int tripi_ckpt_transfer_eval_economics(
 
 typedef struct {
     bool     used;
+    char     source_peer_id[TRIPI_CKPT_XFER_PEER_ID_MAX];
     char     tenant_id[TRIPI_CKPT_XFER_TENANT_MAX];
     uint64_t page_id;
-    uint64_t generation;
+    uint64_t generation;      /* Last committed generation (0 while initial reservation is uncommitted) */
+    bool     in_flight;       /* Active two-phase reservation prevents concurrent replay races */
+    uint64_t in_flight_gen;
     uint64_t access_seq;
 } TriPiCkptGenSlot;
 
@@ -2285,8 +2398,19 @@ void tripi_ckpt_gen_guard_destroy(TriPiCkptGenerationGuard *guard) {
     free(guard);
 }
 
-int tripi_ckpt_gen_guard_check_and_advance(
+static bool gen_slot_matches(const TriPiCkptGenSlot *s,
+                             const char *pid,
+                             const char *tid,
+                             uint64_t page_id) {
+    return s->used &&
+           s->page_id == page_id &&
+           strcmp(s->source_peer_id, pid) == 0 &&
+           strcmp(s->tenant_id, tid) == 0;
+}
+
+int tripi_ckpt_gen_guard_check_and_advance_peer(
     TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
     const char *tenant_id,
     uint64_t page_id,
     uint64_t generation
@@ -2294,15 +2418,17 @@ int tripi_ckpt_gen_guard_check_and_advance(
     if (!guard || generation == 0u) {
         return TRIPI_CKPT_XFER_ERR_INVALID;
     }
+    const char *pid = source_peer_id ? source_peer_id : "";
     const char *tid = tenant_id ? tenant_id : "";
-    if (!is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
+    if (!is_safe_ascii_id(pid, TRIPI_CKPT_XFER_PEER_ID_MAX, true, NULL) ||
+        !is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
         return TRIPI_CKPT_XFER_ERR_INVALID;
     }
 
     pthread_mutex_lock(&guard->mu);
 
     size_t free_idx = guard->cap;
-    size_t lru_idx = 0u;
+    size_t lru_idx = guard->cap;
     uint64_t lru_seq = UINT64_MAX;
 
     for (size_t i = 0u; i < guard->cap; i++) {
@@ -2311,8 +2437,9 @@ int tripi_ckpt_gen_guard_check_and_advance(
             if (free_idx == guard->cap) free_idx = i;
             continue;
         }
-        if (s->page_id == page_id && strcmp(s->tenant_id, tid) == 0) {
-            if (generation <= s->generation) {
+        if (gen_slot_matches(s, pid, tid, page_id)) {
+            if (generation <= s->generation ||
+                (s->in_flight && generation <= s->in_flight_gen)) {
                 pthread_mutex_unlock(&guard->mu);
                 return TRIPI_CKPT_XFER_ERR_STALE_GENERATION;
             }
@@ -2321,16 +2448,21 @@ int tripi_ckpt_gen_guard_check_and_advance(
             pthread_mutex_unlock(&guard->mu);
             return TRIPI_CKPT_XFER_OK;
         }
-        if (s->access_seq < lru_seq) {
+        if (!s->in_flight && s->access_seq < lru_seq) {
             lru_seq = s->access_seq;
             lru_idx = i;
         }
     }
 
     size_t target = (free_idx < guard->cap) ? free_idx : lru_idx;
+    if (target >= guard->cap) {
+        pthread_mutex_unlock(&guard->mu);
+        return TRIPI_CKPT_XFER_ERR_STALE_GENERATION;
+    }
     TriPiCkptGenSlot *dst = &guard->slots[target];
     memset(dst, 0, sizeof(*dst));
     dst->used = true;
+    snprintf(dst->source_peer_id, sizeof(dst->source_peer_id), "%s", pid);
     snprintf(dst->tenant_id, sizeof(dst->tenant_id), "%s", tid);
     dst->page_id = page_id;
     dst->generation = generation;
@@ -2340,21 +2472,160 @@ int tripi_ckpt_gen_guard_check_and_advance(
     return TRIPI_CKPT_XFER_OK;
 }
 
-bool tripi_ckpt_gen_guard_peek(
+int tripi_ckpt_gen_guard_reserve_peer(
     TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+) {
+    if (!guard || generation == 0u) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    const char *pid = source_peer_id ? source_peer_id : "";
+    const char *tid = tenant_id ? tenant_id : "";
+    if (!is_safe_ascii_id(pid, TRIPI_CKPT_XFER_PEER_ID_MAX, true, NULL) ||
+        !is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    pthread_mutex_lock(&guard->mu);
+
+    size_t free_idx = guard->cap;
+    size_t lru_idx = guard->cap;
+    uint64_t lru_seq = UINT64_MAX;
+
+    for (size_t i = 0u; i < guard->cap; i++) {
+        TriPiCkptGenSlot *s = &guard->slots[i];
+        if (!s->used) {
+            if (free_idx == guard->cap) free_idx = i;
+            continue;
+        }
+        if (gen_slot_matches(s, pid, tid, page_id)) {
+            if (s->in_flight || generation <= s->generation) {
+                pthread_mutex_unlock(&guard->mu);
+                return TRIPI_CKPT_XFER_ERR_STALE_GENERATION;
+            }
+            s->in_flight = true;
+            s->in_flight_gen = generation;
+            s->access_seq = ++guard->access_clock;
+            pthread_mutex_unlock(&guard->mu);
+            return TRIPI_CKPT_XFER_OK;
+        }
+        if (!s->in_flight && s->access_seq < lru_seq) {
+            lru_seq = s->access_seq;
+            lru_idx = i;
+        }
+    }
+
+    size_t target = (free_idx < guard->cap) ? free_idx : lru_idx;
+    if (target >= guard->cap) {
+        pthread_mutex_unlock(&guard->mu);
+        return TRIPI_CKPT_XFER_ERR_STALE_GENERATION;
+    }
+    TriPiCkptGenSlot *dst = &guard->slots[target];
+    memset(dst, 0, sizeof(*dst));
+    dst->used = true;
+    snprintf(dst->source_peer_id, sizeof(dst->source_peer_id), "%s", pid);
+    snprintf(dst->tenant_id, sizeof(dst->tenant_id), "%s", tid);
+    dst->page_id = page_id;
+    dst->generation = 0ULL;
+    dst->in_flight = true;
+    dst->in_flight_gen = generation;
+    dst->access_seq = ++guard->access_clock;
+
+    pthread_mutex_unlock(&guard->mu);
+    return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_gen_guard_commit_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+) {
+    if (!guard || generation == 0u) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+    const char *pid = source_peer_id ? source_peer_id : "";
+    const char *tid = tenant_id ? tenant_id : "";
+    if (!is_safe_ascii_id(pid, TRIPI_CKPT_XFER_PEER_ID_MAX, true, NULL) ||
+        !is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
+        return TRIPI_CKPT_XFER_ERR_INVALID;
+    }
+
+    pthread_mutex_lock(&guard->mu);
+    for (size_t i = 0u; i < guard->cap; i++) {
+        TriPiCkptGenSlot *s = &guard->slots[i];
+        if (gen_slot_matches(s, pid, tid, page_id)) {
+            if (s->in_flight && s->in_flight_gen == generation) {
+                if (generation > s->generation) {
+                    s->generation = generation;
+                }
+                s->in_flight = false;
+                s->in_flight_gen = 0ULL;
+                s->access_seq = ++guard->access_clock;
+                pthread_mutex_unlock(&guard->mu);
+                return TRIPI_CKPT_XFER_OK;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&guard->mu);
+    return TRIPI_CKPT_XFER_ERR_STALE_GENERATION;
+}
+
+void tripi_ckpt_gen_guard_abort_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+) {
+    if (!guard || generation == 0u) return;
+    const char *pid = source_peer_id ? source_peer_id : "";
+    const char *tid = tenant_id ? tenant_id : "";
+    if (!is_safe_ascii_id(pid, TRIPI_CKPT_XFER_PEER_ID_MAX, true, NULL) ||
+        !is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
+        return;
+    }
+
+    pthread_mutex_lock(&guard->mu);
+    for (size_t i = 0u; i < guard->cap; i++) {
+        TriPiCkptGenSlot *s = &guard->slots[i];
+        if (gen_slot_matches(s, pid, tid, page_id)) {
+            if (s->in_flight && s->in_flight_gen == generation) {
+                s->in_flight = false;
+                s->in_flight_gen = 0ULL;
+                if (s->generation == 0ULL) {
+                    memset(s, 0, sizeof(*s));
+                }
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&guard->mu);
+}
+
+bool tripi_ckpt_gen_guard_peek_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
     const char *tenant_id,
     uint64_t page_id,
     uint64_t *out_generation
 ) {
     if (!guard) return false;
+    const char *pid = source_peer_id ? source_peer_id : "";
     const char *tid = tenant_id ? tenant_id : "";
-    if (!is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
+    if (!is_safe_ascii_id(pid, TRIPI_CKPT_XFER_PEER_ID_MAX, true, NULL) ||
+        !is_safe_ascii_id(tid, TRIPI_CKPT_XFER_TENANT_MAX, true, NULL)) {
         return false;
     }
     pthread_mutex_lock(&guard->mu);
     for (size_t i = 0u; i < guard->cap; i++) {
         const TriPiCkptGenSlot *s = &guard->slots[i];
-        if (s->used && s->page_id == page_id && strcmp(s->tenant_id, tid) == 0) {
+        if (gen_slot_matches(s, pid, tid, page_id) && s->generation > 0ULL) {
             if (out_generation) *out_generation = s->generation;
             pthread_mutex_unlock(&guard->mu);
             return true;
@@ -2362,4 +2633,24 @@ bool tripi_ckpt_gen_guard_peek(
     }
     pthread_mutex_unlock(&guard->mu);
     return false;
+}
+
+int tripi_ckpt_gen_guard_check_and_advance(
+    TriPiCkptGenerationGuard *guard,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+) {
+    return tripi_ckpt_gen_guard_check_and_advance_peer(
+        guard, "", tenant_id, page_id, generation);
+}
+
+bool tripi_ckpt_gen_guard_peek(
+    TriPiCkptGenerationGuard *guard,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t *out_generation
+) {
+    return tripi_ckpt_gen_guard_peek_peer(
+        guard, "", tenant_id, page_id, out_generation);
 }

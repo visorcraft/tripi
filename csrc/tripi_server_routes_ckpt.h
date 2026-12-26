@@ -86,7 +86,7 @@ typedef struct {
     char                 model[128];
     char                 tenant_id[TRIPI_CKPT_XFER_TENANT_MAX];
     char                 prefix_digest[129];
-    char                 handle[68];
+    char                 handle[TRIPI_CKPT_XFER_HANDLE_MAX];
     char                 requester_peer_id[TRIPI_CKPT_XFER_PEER_ID_MAX];
     uint64_t             page_id;
     uint64_t             timestamp_ms;
@@ -145,7 +145,9 @@ typedef void (*TriPiCkptReleaseExpectFn)(void *user_ctx, void *expect_ctx);
  * Import verified live checkpoint state.
  * Invoked ONLY AFTER TCXT0001 parse, constant-time HMAC-SHA256 verification,
  * payload SHA-256 + live format wire validation (TV4S / MKKV v2 / CHSP / MHSP),
- * destination expectation checks, and atomic replay-guard advancement succeed!
+ * destination expectation checks, and per-(source_peer_id, tenant_id, page_id)
+ * replay-guard reservation succeed. The replay guard commits the new generation
+ * watermark ONLY AFTER this callback returns 0 (aborted on transient failure).
  * Return 0 on success; on failure return negative and set *out_http_status and err_buf.
  */
 typedef int (*TriPiCkptImportStateFn)(

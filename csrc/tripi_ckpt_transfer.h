@@ -40,6 +40,7 @@ extern "C" {
 #define TRIPI_CKPT_XFER_VERSION            1u
 #define TRIPI_CKPT_XFER_TENANT_MAX         64u
 #define TRIPI_CKPT_XFER_PEER_ID_MAX        64u
+#define TRIPI_CKPT_XFER_HANDLE_MAX         65u /* 64 ASCII chars + NUL (matches MKKV/Hybrid) */
 #define TRIPI_CKPT_XFER_MIN_SECRET_BYTES   16u
 #define TRIPI_CKPT_XFER_MAX_JSON_BYTES     (64u * 1024u)
 #define TRIPI_CKPT_XFER_DEFAULT_MARGIN     0.15
@@ -245,6 +246,7 @@ typedef struct {
     /* Isolation, provenance, monotonicity, and freshness metadata. */
     char                   tenant_id[TRIPI_CKPT_XFER_TENANT_MAX];
     char                   source_peer_id[TRIPI_CKPT_XFER_PEER_ID_MAX];
+    char                   handle[TRIPI_CKPT_XFER_HANDLE_MAX];
     uint64_t               created_unix_ms;
     uint64_t               generation;
     uint64_t               page_id;
@@ -319,7 +321,7 @@ typedef struct {
     const char               *reason;                      /* Stable static machine-readable reason tag */
 } TriPiCkptEconomicsResult;
 
-/* Opaque thread-safe per-(tenant, page_id) monotonic generation replay guard. */
+/* Opaque thread-safe per-(source_peer_id, tenant, page_id) monotonic generation replay guard. */
 typedef struct TriPiCkptGenerationGuard TriPiCkptGenerationGuard;
 
 /* ---- Status & Enum Helpers ---- */
@@ -364,6 +366,22 @@ int tripi_ckpt_transfer_adapter_digest(
 );
 
 void tripi_ckpt_transfer_empty_state_digest(char out_hex[TRIPI_SHA256_HEX]);
+
+/* Derive deterministic non-zero per-checkpoint page_id from tenant + handle/prefix/payload. */
+uint64_t tripi_ckpt_transfer_derive_page_id(
+    const char *tenant_id,
+    const char *handle_opt,
+    const char *prefix_digest_opt,
+    const char *payload_sha256_opt
+);
+
+/* Compute and validate the effective cache handle for an imported checkpoint. */
+int tripi_ckpt_transfer_effective_handle(
+    const TriPiCkptTransferManifest *m,
+    const char *handle_opt,
+    char *out_handle,
+    size_t out_cap
+);
 
 void tripi_ckpt_transfer_manifest_init(TriPiCkptTransferManifest *m);
 
@@ -531,7 +549,7 @@ void tripi_ckpt_gen_guard_destroy(TriPiCkptGenerationGuard *guard);
 
 /*
  * Atomically checks that `generation` strictly advances past the last accepted
- * generation for `(tenant_id, page_id)` (or creates a new entry if unseen).
+ * generation for `(tenant_id, page_id)` (empty peer scope, backwards-compatible).
  * Returns TRIPI_CKPT_XFER_OK on accept, TRIPI_CKPT_XFER_ERR_STALE_GENERATION
  * on stale/duplicate replay, or TRIPI_CKPT_XFER_ERR_INVALID on bad args.
  */
@@ -544,6 +562,54 @@ int tripi_ckpt_gen_guard_check_and_advance(
 
 bool tripi_ckpt_gen_guard_peek(
     TriPiCkptGenerationGuard *guard,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t *out_generation
+);
+
+/*
+ * Peer-scoped replay guard keyed by `(source_peer_id, tenant_id, page_id)` so
+ * independent exporters never collide on monotonic generation tracking.
+ */
+int tripi_ckpt_gen_guard_check_and_advance_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+);
+
+/*
+ * Two-phase reserve / commit / abort so transient backend import failures
+ * release the reservation without permanently blocking retries of the same generation.
+ */
+int tripi_ckpt_gen_guard_reserve_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+);
+
+int tripi_ckpt_gen_guard_commit_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+);
+
+void tripi_ckpt_gen_guard_abort_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
+    const char *tenant_id,
+    uint64_t page_id,
+    uint64_t generation
+);
+
+bool tripi_ckpt_gen_guard_peek_peer(
+    TriPiCkptGenerationGuard *guard,
+    const char *source_peer_id,
     const char *tenant_id,
     uint64_t page_id,
     uint64_t *out_generation

@@ -158,6 +158,7 @@ class RpcCancelToken:
         self._ev = threading.Event()
         self._lock = threading.Lock()
         self._conn: Optional[http.client.HTTPConnection] = None
+        self._sock: Optional[socket.socket] = None
 
     def is_set(self) -> bool:
         return self._ev.is_set()
@@ -165,39 +166,57 @@ class RpcCancelToken:
     def set(self) -> None:
         self.cancel()
 
-    def attach(self, conn: Optional[http.client.HTTPConnection]) -> None:
+    def attach(
+        self,
+        conn: Optional[http.client.HTTPConnection],
+        sock: Optional[socket.socket] = None,
+    ) -> None:
+        eff_sock = (
+            sock
+            if sock is not None
+            else (getattr(conn, "sock", None) if conn is not None else None)
+        )
         should_abort = False
         with self._lock:
             self._conn = conn
-            should_abort = self._ev.is_set() and conn is not None
+            self._sock = eff_sock
+            should_abort = self._ev.is_set() and (conn is not None or eff_sock is not None)
         if should_abort:
-            self._abort_conn(conn)
+            self._abort_conn(conn, eff_sock)
 
     def cancel(self) -> None:
         self._ev.set()
         with self._lock:
             conn = self._conn
-        if conn is not None:
-            self._abort_conn(conn)
+            sock = self._sock
+        if conn is not None or sock is not None:
+            self._abort_conn(conn, sock)
 
     @staticmethod
-    def _abort_conn(conn: Optional[http.client.HTTPConnection]) -> None:
-        if conn is None:
-            return
-        sock = getattr(conn, "sock", None)
+    def _abort_conn(
+        conn: Optional[http.client.HTTPConnection],
+        sock: Optional[socket.socket] = None,
+    ) -> None:
+        conn_sock = getattr(conn, "sock", None) if conn is not None else None
+        socks: List[socket.socket] = []
         if sock is not None:
+            socks.append(sock)
+        if conn_sock is not None and conn_sock is not sock:
+            socks.append(conn_sock)
+        for s in socks:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
+                s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             try:
-                sock.close()
+                s.close()
             except OSError:
                 pass
-        try:
-            conn.close()
-        except OSError:
-            pass
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
 
 def http_status_to_grpc(status: int) -> int:
@@ -524,13 +543,15 @@ class TriPiGrpcGateway:
 
         acquired = self._acquire_slot(is_probe)
         conn: Optional[http.client.HTTPConnection] = None
+        sock: Optional[socket.socket] = None
+        resp: Optional[http.client.HTTPResponse] = None
         watcher_stop = threading.Event()
         use_token = isinstance(cancel_event, RpcCancelToken)
 
         def _cancel_watcher() -> None:
             while not watcher_stop.wait(0.005):
                 if cancel_event is not None and cancel_event.is_set():
-                    RpcCancelToken._abort_conn(conn)
+                    RpcCancelToken._abort_conn(conn, sock)
                     return
 
         watcher: Optional[threading.Thread] = None
@@ -541,11 +562,38 @@ class TriPiGrpcGateway:
             elif cancel_event is not None:
                 watcher = threading.Thread(target=_cancel_watcher, daemon=True)
                 watcher.start()
+            conn.connect()
+            sock = conn.sock
+            if use_token:
+                cancel_event.attach(conn, sock)  # type: ignore[union-attr]
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayError(GRPC_CANCELLED, "RPC cancelled by client")
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise GatewayError(GRPC_DEADLINE_EXCEEDED, "upstream request timed out")
+            if sock is not None:
+                sock.settimeout(rem)
             conn.request(method, path, body=payload_bytes, headers=headers)
+            if conn.sock is not None and conn.sock is not sock:
+                sock = conn.sock
+                if use_token:
+                    cancel_event.attach(conn, sock)  # type: ignore[union-attr]
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise GatewayError(GRPC_DEADLINE_EXCEEDED, "upstream request timed out")
+            if sock is not None:
+                sock.settimeout(rem)
             resp = conn.getresponse()
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise GatewayError(GRPC_DEADLINE_EXCEEDED, "upstream request timed out")
+            if sock is not None:
+                sock.settimeout(rem)
             raw = resp.read()
             resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
             status = resp.status
+        except GatewayError:
+            raise
         except (socket.timeout, TimeoutError) as exc:
             if cancel_event is not None and cancel_event.is_set():
                 raise GatewayError(GRPC_CANCELLED, "RPC cancelled by client") from exc
@@ -563,10 +611,20 @@ class TriPiGrpcGateway:
             if watcher is not None:
                 watcher.join(timeout=0.5)
             if use_token:
-                cancel_event.attach(None)  # type: ignore[union-attr]
+                cancel_event.attach(None, None)  # type: ignore[union-attr]
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if conn is not None:
                 try:
                     conn.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
                 except OSError:
                     pass
             if acquired:
@@ -734,13 +792,15 @@ class TriPiGrpcGateway:
 
         acquired = self._acquire_slot(is_probe=False)
         conn: Optional[http.client.HTTPConnection] = None
+        sock: Optional[socket.socket] = None
+        resp: Optional[http.client.HTTPResponse] = None
         watcher_stop = threading.Event()
         use_token = isinstance(cancel_event, RpcCancelToken)
 
         def _cancel_watcher() -> None:
             while not watcher_stop.wait(0.005):
                 if cancel_event is not None and cancel_event.is_set():
-                    RpcCancelToken._abort_conn(conn)
+                    RpcCancelToken._abort_conn(conn, sock)
                     return
 
         watcher: Optional[threading.Thread] = None
@@ -751,10 +811,35 @@ class TriPiGrpcGateway:
             elif cancel_event is not None:
                 watcher = threading.Thread(target=_cancel_watcher, daemon=True)
                 watcher.start()
+            conn.connect()
+            sock = conn.sock
+            if use_token:
+                cancel_event.attach(conn, sock)  # type: ignore[union-attr]
+            if cancel_event is not None and cancel_event.is_set():
+                raise GatewayError(GRPC_CANCELLED, "stream cancelled by client")
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
+            if sock is not None:
+                sock.settimeout(rem)
             conn.request("POST", "/v1/chat/completions", body=body_bytes, headers=headers)
+            if conn.sock is not None and conn.sock is not sock:
+                sock = conn.sock
+                if use_token:
+                    cancel_event.attach(conn, sock)  # type: ignore[union-attr]
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
+            if sock is not None:
+                sock.settimeout(rem)
             resp = conn.getresponse()
             resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
             if resp.status != 200:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
+                if sock is not None:
+                    sock.settimeout(rem)
                 raw = resp.read()
                 retry_s = parse_retry_after(resp_hdrs.get("retry-after"))
                 err_msg = ""
@@ -778,21 +863,25 @@ class TriPiGrpcGateway:
             req_id = resp_hdrs.get("x-request-id", req.get("request_id", ""))
             seq = 0
             current_event = ""
+            last_finish_reason = ""
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise GatewayError(GRPC_CANCELLED, "stream cancelled by client")
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
                     raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
-                if conn.sock is not None:
-                    conn.sock.settimeout(rem)
+                if sock is not None:
+                    sock.settimeout(rem)
                 raw_line = resp.readline()
                 if cancel_event is not None and cancel_event.is_set():
                     raise GatewayError(GRPC_CANCELLED, "stream cancelled by client")
                 if not raw_line:
                     if time.monotonic() >= deadline:
                         raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
-                    break
+                    raise GatewayError(
+                        GRPC_UNAVAILABLE,
+                        "upstream SSE stream ended before [DONE]",
+                    )
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     current_event = ""
@@ -814,7 +903,7 @@ class TriPiGrpcGateway:
                         "delta_content": "",
                         "delta_reasoning": "",
                         "delta_tool_calls": [],
-                        "finish_reason": "stop",
+                        "finish_reason": last_finish_reason or "stop",
                         "usage": {},
                         "is_final": True,
                     }
@@ -829,6 +918,8 @@ class TriPiGrpcGateway:
                 c0 = choices[0] if choices else {}
                 delta = c0.get("delta") or {}
                 fin = str(c0.get("finish_reason") or "")
+                if fin:
+                    last_finish_reason = fin
                 yield {
                     "id": str(ev.get("id", "")),
                     "model": str(ev.get("model", "")),
@@ -857,10 +948,20 @@ class TriPiGrpcGateway:
             if watcher is not None:
                 watcher.join(timeout=0.5)
             if use_token:
-                cancel_event.attach(None)  # type: ignore[union-attr]
+                cancel_event.attach(None, None)  # type: ignore[union-attr]
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
             if conn is not None:
                 try:
                     conn.close()
+                except Exception:
+                    pass
+            if sock is not None:
+                try:
+                    sock.close()
                 except OSError:
                     pass
             if acquired:

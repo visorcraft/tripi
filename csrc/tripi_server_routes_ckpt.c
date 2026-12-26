@@ -587,6 +587,15 @@ void tripi_server_ckpt_handle_export(TriPiHttpConn *conn, const TriPiHttpReq *re
     }
     tripi_json_free(root);
 
+    if (ereq.handle[0] != '\0' && !ckpt_safe_id(ereq.handle, TRIPI_CKPT_XFER_HANDLE_MAX, false)) {
+        pthread_mutex_lock(&st->stats_mu);
+        st->stats.exports_err++;
+        pthread_mutex_unlock(&st->stats_mu);
+        (void)tripi_http_conn_send_openai_error(
+            conn, 400, "Bad Request", "invalid handle in export request");
+        return;
+    }
+
     if (has_fmt) {
         if (tripi_ckpt_state_format_parse(fmt_str, &ereq.preferred_format) != TRIPI_CKPT_XFER_OK) {
             pthread_mutex_lock(&st->stats_mu);
@@ -759,11 +768,36 @@ void tripi_server_ckpt_handle_export(TriPiHttpConn *conn, const TriPiHttpReq *re
     if (m->tenant_id[0] == '\0' && ereq.tenant_id[0] != '\0') {
         snprintf(m->tenant_id, sizeof(m->tenant_id), "%s", ereq.tenant_id);
     }
+    if (m->handle[0] == '\0' && ereq.handle[0] != '\0') {
+        snprintf(m->handle, sizeof(m->handle), "%s", ereq.handle);
+    }
+    if (!ckpt_safe_id(m->handle, sizeof(m->handle), true)) {
+        ckpt_free_bundle(&bundle);
+        pthread_mutex_lock(&st->stats_mu);
+        st->stats.exports_err++;
+        pthread_mutex_unlock(&st->stats_mu);
+        (void)tripi_http_conn_send_openai_error(
+            conn, 400, "Bad Request", "invalid checkpoint handle in export manifest");
+        return;
+    }
+    if (m->page_id == 0ULL) {
+        m->page_id = (ereq.page_id > 0ULL)
+            ? ereq.page_id
+            : tripi_ckpt_transfer_derive_page_id(m->tenant_id, m->handle,
+                                                 m->prefix_tokens_sha256,
+                                                 m->payload_sha256);
+    }
+    uint64_t now_ms = ckpt_now_unix_ms(st);
     if (m->created_unix_ms == 0ULL) {
-        m->created_unix_ms = ckpt_now_unix_ms(st);
+        m->created_unix_ms = now_ms;
     }
     if (m->generation == 0ULL) {
+        uint64_t floor_gen = (now_ms > 0ULL && now_ms <= (UINT64_MAX >> 10))
+                           ? (now_ms << 10) : 1ULL;
         pthread_mutex_lock(&st->stats_mu);
+        if (st->next_generation < floor_gen) {
+            st->next_generation = floor_gen;
+        }
         m->generation = st->next_generation++;
         pthread_mutex_unlock(&st->stats_mu);
     }
@@ -811,15 +845,29 @@ void tripi_server_ckpt_handle_export(TriPiHttpConn *conn, const TriPiHttpReq *re
     }
 
     char extra_hdrs[512];
-    snprintf(extra_hdrs, sizeof(extra_hdrs),
-             "X-TriPi-Ckpt-Magic: %s\r\n"
-             "X-TriPi-Ckpt-Format: %s\r\n"
-             "X-TriPi-Ckpt-HMAC: %s\r\n"
-             "X-TriPi-Ckpt-Generation: %llu\r\n",
-             TRIPI_CKPT_XFER_MAGIC,
-             tripi_ckpt_state_format_name(m->state_format),
-             m->hmac_sha256,
-             (unsigned long long)m->generation);
+    if (m->handle[0] != '\0') {
+        snprintf(extra_hdrs, sizeof(extra_hdrs),
+                 "X-TriPi-Ckpt-Magic: %s\r\n"
+                 "X-TriPi-Ckpt-Format: %s\r\n"
+                 "X-TriPi-Ckpt-HMAC: %s\r\n"
+                 "X-TriPi-Ckpt-Generation: %llu\r\n"
+                 "X-TriPi-Ckpt-Handle: %s\r\n",
+                 TRIPI_CKPT_XFER_MAGIC,
+                 tripi_ckpt_state_format_name(m->state_format),
+                 m->hmac_sha256,
+                 (unsigned long long)m->generation,
+                 m->handle);
+    } else {
+        snprintf(extra_hdrs, sizeof(extra_hdrs),
+                 "X-TriPi-Ckpt-Magic: %s\r\n"
+                 "X-TriPi-Ckpt-Format: %s\r\n"
+                 "X-TriPi-Ckpt-HMAC: %s\r\n"
+                 "X-TriPi-Ckpt-Generation: %llu\r\n",
+                 TRIPI_CKPT_XFER_MAGIC,
+                 tripi_ckpt_state_format_name(m->state_format),
+                 m->hmac_sha256,
+                 (unsigned long long)m->generation);
+    }
 
     int send_rc = TRIPI_HTTP_SEND_OK;
     if (ereq.want_binary_encoding) {
@@ -862,6 +910,10 @@ void tripi_server_ckpt_handle_export(TriPiHttpConn *conn, const TriPiHttpReq *re
             tripi_jb_raw(&jb, b64, b64_len);
             tripi_jb_printf(&jb, "\",\"payload_bytes\":%zu,\"state_format\":", bundle.payload_len);
             tripi_jb_cstr(&jb, tripi_ckpt_state_format_name(m->state_format));
+            if (m->handle[0] != '\0') {
+                tripi_jb_puts(&jb, ",\"handle\":");
+                tripi_jb_cstr(&jb, m->handle);
+            }
             tripi_jb_putc(&jb, '}');
         }
         free(b64);
@@ -953,7 +1005,7 @@ void tripi_server_ckpt_handle_import(TriPiHttpConn *conn, const TriPiHttpReq *re
     const uint8_t *payload_ptr = NULL;
     uint8_t *owned_payload = NULL;
     size_t payload_len = 0u;
-    char handle_buf[68];
+    char handle_buf[TRIPI_CKPT_XFER_HANDLE_MAX];
     handle_buf[0] = '\0';
 
     bool is_binary = (req->body_len >= TRIPI_CKPT_XFER_MAGIC_LEN &&
@@ -1037,7 +1089,8 @@ void tripi_server_ckpt_handle_import(TriPiHttpConn *conn, const TriPiHttpReq *re
                 conn, 400, "Bad Request", "import JSON requires object 'manifest' and string 'payload_b64'");
             return;
         }
-        if (!ckpt_json_opt_str(root, "handle", handle_buf, sizeof(handle_buf), NULL)) {
+        if (!ckpt_json_opt_str(root, "handle", handle_buf, sizeof(handle_buf), NULL) ||
+            (handle_buf[0] != '\0' && !ckpt_safe_id(handle_buf, TRIPI_CKPT_XFER_HANDLE_MAX, false))) {
             tripi_json_free(root);
             pthread_mutex_lock(&st->stats_mu);
             st->stats.imports_err++;
@@ -1155,9 +1208,37 @@ void tripi_server_ckpt_handle_import(TriPiHttpConn *conn, const TriPiHttpReq *re
         return;
     }
 
-    /* 5. Atomic per-(tenant_id, page_id) monotonic generation replay guard */
-    int grc = tripi_ckpt_gen_guard_check_and_advance(
-        st->replay_guard, manifest.tenant_id, manifest.page_id, manifest.generation);
+    /* 4b. Validate & resolve effective handle before reserving generation or invoking backend */
+    if (handle_buf[0] != '\0' && manifest.handle[0] != '\0' &&
+        strcmp(handle_buf, manifest.handle) != 0) {
+        free(owned_payload);
+        pthread_mutex_lock(&st->stats_mu);
+        st->stats.imports_err++;
+        pthread_mutex_unlock(&st->stats_mu);
+        (void)tripi_http_conn_send_openai_error(
+            conn, 400, "Bad Request", "import envelope handle conflicts with manifest handle");
+        return;
+    }
+    const char *hdl_opt = (handle_buf[0] != '\0')
+                        ? handle_buf
+                        : ((manifest.handle[0] != '\0') ? manifest.handle : NULL);
+    char eff_handle[TRIPI_CKPT_XFER_HANDLE_MAX];
+    if (tripi_ckpt_transfer_effective_handle(&manifest, hdl_opt,
+                                             eff_handle, sizeof(eff_handle)) != TRIPI_CKPT_XFER_OK) {
+        free(owned_payload);
+        pthread_mutex_lock(&st->stats_mu);
+        st->stats.imports_err++;
+        pthread_mutex_unlock(&st->stats_mu);
+        (void)tripi_http_conn_send_openai_error(
+            conn, 400, "Bad Request", "invalid checkpoint handle");
+        return;
+    }
+
+    /* 5. Two-phase per-(source_peer_id, tenant_id, page_id) generation replay guard:
+     *    reserve now to prevent concurrent replays, commit ONLY after import_state_fn == 0. */
+    int grc = tripi_ckpt_gen_guard_reserve_peer(
+        st->replay_guard, manifest.source_peer_id, manifest.tenant_id,
+        manifest.page_id, manifest.generation);
     if (grc != TRIPI_CKPT_XFER_OK) {
         free(owned_payload);
         pthread_mutex_lock(&st->stats_mu);
@@ -1171,11 +1252,13 @@ void tripi_server_ckpt_handle_import(TriPiHttpConn *conn, const TriPiHttpReq *re
 
     /* 6. Commit verified live checkpoint bytes via host backend callback */
     int imp_http = 500;
-    const char *hdl_opt = (handle_buf[0] != '\0') ? handle_buf : NULL;
     int irc = st->import_state_fn(st->user_ctx, &manifest, payload_ptr, payload_len,
                                   hdl_opt, &imp_http, err, sizeof(err));
     free(owned_payload);
     if (irc != 0) {
+        tripi_ckpt_gen_guard_abort_peer(
+            st->replay_guard, manifest.source_peer_id, manifest.tenant_id,
+            manifest.page_id, manifest.generation);
         int hs = (imp_http >= 400 && imp_http <= 599) ? imp_http : 500;
         pthread_mutex_lock(&st->stats_mu);
         st->stats.imports_err++;
@@ -1185,7 +1268,12 @@ void tripi_server_ckpt_handle_import(TriPiHttpConn *conn, const TriPiHttpReq *re
         return;
     }
 
-    /* 7. Respond 200 OK with verified transfer receipt */
+    /* 6b. Backend import succeeded -> commit generation watermark permanently */
+    (void)tripi_ckpt_gen_guard_commit_peer(
+        st->replay_guard, manifest.source_peer_id, manifest.tenant_id,
+        manifest.page_id, manifest.generation);
+
+    /* 7. Respond 200 OK with verified transfer receipt including effective handle */
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 512u);
     if (!jb.buf) {
@@ -1199,19 +1287,25 @@ void tripi_server_ckpt_handle_import(TriPiHttpConn *conn, const TriPiHttpReq *re
                     (unsigned long long)manifest.generation,
                     manifest.n_tokens,
                     payload_len);
+    tripi_jb_puts(&jb, ",\"page_handle\":");
+    tripi_jb_cstr(&jb, eff_handle);
+    tripi_jb_puts(&jb, ",\"handle\":");
+    tripi_jb_cstr(&jb, eff_handle);
     tripi_jb_puts(&jb, ",\"payload_sha256\":");
     tripi_jb_cstr(&jb, manifest.payload_sha256);
     tripi_jb_puts(&jb, ",\"source_peer_id\":");
     tripi_jb_cstr(&jb, manifest.source_peer_id);
     tripi_jb_putc(&jb, '}');
 
-    char extra_hdrs[256];
+    char extra_hdrs[384];
     snprintf(extra_hdrs, sizeof(extra_hdrs),
              "X-TriPi-Ckpt-Status: imported\r\n"
              "X-TriPi-Ckpt-Format: %s\r\n"
-             "X-TriPi-Ckpt-Generation: %llu\r\n",
+             "X-TriPi-Ckpt-Generation: %llu\r\n"
+             "X-TriPi-Ckpt-Handle: %s\r\n",
              tripi_ckpt_state_format_name(manifest.state_format),
-             (unsigned long long)manifest.generation);
+             (unsigned long long)manifest.generation,
+             eff_handle);
 
     int send_rc = tripi_http_conn_send_json_ex(conn, 200, "OK", extra_hdrs, jb.buf, jb.len);
     tripi_jb_free(&jb);

@@ -1226,6 +1226,113 @@ static void test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection(vo
     CHECK(strcmp(h1, h2) == 0 && strcmp(h1, h3) != 0);
 }
 
+/* ---- 13. S4-F5/F6/F7: Manifest Handle Auth, Derived page_id, Peer-Scoped & Two-Phase Replay Guard ---- */
+
+static void test_handle_page_id_peer_scoped_and_two_phase_guard(void) {
+    TransferFixture fx;
+    build_valid_fixture(&fx);
+    char err[256];
+
+    /* S4-F5: Handle round-trip, HMAC binding, invalid handle rejection, effective_handle */
+    snprintf(fx.manifest.handle, sizeof(fx.manifest.handle), "custom_page_01:v2");
+    CHECK(tripi_ckpt_transfer_sign(&fx.manifest, k_peer_secret, sizeof(k_peer_secret),
+                                   err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+    char json_buf[8192];
+    size_t jlen = 0u;
+    CHECK(tripi_ckpt_transfer_to_json(&fx.manifest, json_buf, sizeof(json_buf), &jlen,
+                                      err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strstr(json_buf, "\"handle\":\"custom_page_01:v2\"") != NULL);
+
+    TriPiCkptTransferManifest dec;
+    CHECK(tripi_ckpt_transfer_from_json(json_buf, jlen, &dec, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strcmp(dec.handle, "custom_page_01:v2") == 0);
+    CHECK(tripi_ckpt_transfer_verify(&dec, k_peer_secret, sizeof(k_peer_secret),
+                                     &fx.expect, fx.payload, sizeof(fx.payload),
+                                     err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+
+    /* Tampering or stripping manifest handle MUST fail HMAC verification */
+    TriPiCkptTransferManifest tam = dec;
+    snprintf(tam.handle, sizeof(tam.handle), "custom_page_02:v2");
+    CHECK(tripi_ckpt_transfer_verify(&tam, k_peer_secret, sizeof(k_peer_secret),
+                                     NULL, fx.payload, sizeof(fx.payload),
+                                     err, sizeof(err)) == TRIPI_CKPT_XFER_ERR_AUTH_FAILED);
+    tam.handle[0] = '\0';
+    CHECK(tripi_ckpt_transfer_verify(&tam, k_peer_secret, sizeof(k_peer_secret),
+                                     NULL, fx.payload, sizeof(fx.payload),
+                                     err, sizeof(err)) == TRIPI_CKPT_XFER_ERR_AUTH_FAILED);
+
+    /* Invalid handle characters rejected */
+    TriPiCkptTransferManifest badh = fx.manifest;
+    snprintf(badh.handle, sizeof(badh.handle), "../bad_handle");
+    CHECK(tripi_ckpt_transfer_sign(&badh, k_peer_secret, sizeof(k_peer_secret),
+                                   err, sizeof(err)) == TRIPI_CKPT_XFER_ERR_INVALID);
+
+    /* Effective handle helper: custom, conflict rejection, and auto-derived fallbacks */
+    char eff_h[TRIPI_CKPT_XFER_HANDLE_MAX];
+    CHECK(tripi_ckpt_transfer_effective_handle(&dec, NULL, eff_h, sizeof(eff_h)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strcmp(eff_h, "custom_page_01:v2") == 0);
+    CHECK(tripi_ckpt_transfer_effective_handle(&dec, "other_handle", eff_h, sizeof(eff_h)) ==
+          TRIPI_CKPT_XFER_ERR_INVALID);
+    dec.handle[0] = '\0';
+    dec.state_format = TRIPI_CKPT_FMT_MKKV_V2;
+    CHECK(tripi_ckpt_transfer_effective_handle(&dec, NULL, eff_h, sizeof(eff_h)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strncmp(eff_h, "mkkv_", 5u) == 0 && strlen(eff_h) == 37u);
+    dec.state_format = TRIPI_CKPT_FMT_HYBRID_CHSP_V1;
+    CHECK(tripi_ckpt_transfer_effective_handle(&dec, NULL, eff_h, sizeof(eff_h)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strncmp(eff_h, "chsp_", 5u) == 0 && strlen(eff_h) == 29u);
+    dec.state_format = TRIPI_CKPT_FMT_HYBRID_MHSP_V1;
+    CHECK(tripi_ckpt_transfer_effective_handle(&dec, NULL, eff_h, sizeof(eff_h)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strncmp(eff_h, "mhsp_", 5u) == 0 && strlen(eff_h) == 29u);
+    dec.state_format = TRIPI_CKPT_FMT_V4_SNAPSHOT;
+    CHECK(tripi_ckpt_transfer_effective_handle(&dec, NULL, eff_h, sizeof(eff_h)) == TRIPI_CKPT_XFER_OK);
+    CHECK(strncmp(eff_h, "v4_", 3u) == 0 && strlen(eff_h) == 27u);
+
+    /* S4-F6: Deterministic non-zero page_id derivation */
+    uint64_t p1 = tripi_ckpt_transfer_derive_page_id("tenant-a", "handle-1", NULL, NULL);
+    uint64_t p2 = tripi_ckpt_transfer_derive_page_id("tenant-a", "handle-2", NULL, NULL);
+    uint64_t p3 = tripi_ckpt_transfer_derive_page_id("tenant-b", "handle-1", NULL, NULL);
+    uint64_t p4 = tripi_ckpt_transfer_derive_page_id("tenant-a", NULL, "prefix-aaa", NULL);
+    uint64_t p5 = tripi_ckpt_transfer_derive_page_id("tenant-a", NULL, "prefix-bbb", NULL);
+    CHECK(p1 != 0ULL && p1 == tripi_ckpt_transfer_derive_page_id("tenant-a", "handle-1", NULL, NULL));
+    CHECK(p1 != p2 && p1 != p3 && p4 != p5 && p1 != p4);
+
+    /* S4-F6 + S4-F7: Peer-scoped & two-phase reserve/abort/commit replay guard */
+    TriPiCkptGenerationGuard *g = tripi_ckpt_gen_guard_create(16u);
+    CHECK(g != NULL);
+
+    /* Reserve peer-a gen=1, reject concurrent duplicate reserve, abort -> retry succeeds! */
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-a", "tenant-a", 42ULL, 1ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-a", "tenant-a", 42ULL, 1ULL) ==
+          TRIPI_CKPT_XFER_ERR_STALE_GENERATION);
+    uint64_t peeked = 0ULL;
+    CHECK(!tripi_ckpt_gen_guard_peek_peer(g, "peer-a", "tenant-a", 42ULL, &peeked));
+
+    /* Abort transient failure -> exact same (peer-a, tenant-a, 42, gen=1) retry MUST succeed */
+    tripi_ckpt_gen_guard_abort_peer(g, "peer-a", "tenant-a", 42ULL, 1ULL);
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-a", "tenant-a", 42ULL, 1ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_commit_peer(g, "peer-a", "tenant-a", 42ULL, 1ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_peek_peer(g, "peer-a", "tenant-a", 42ULL, &peeked) && peeked == 1ULL);
+
+    /* Replay of peer-a gen=1 is rejected */
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-a", "tenant-a", 42ULL, 1ULL) ==
+          TRIPI_CKPT_XFER_ERR_STALE_GENERATION);
+
+    /* Independent peer-b exporting exact same (tenant-a, page_id=42, gen=1) MUST NOT collide! */
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-b", "tenant-a", 42ULL, 1ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_commit_peer(g, "peer-b", "tenant-a", 42ULL, 1ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_peek_peer(g, "peer-b", "tenant-a", 42ULL, &peeked) && peeked == 1ULL);
+
+    /* Abort on a higher generation preserves previous committed watermark (1) */
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-a", "tenant-a", 42ULL, 2ULL) == TRIPI_CKPT_XFER_OK);
+    tripi_ckpt_gen_guard_abort_peer(g, "peer-a", "tenant-a", 42ULL, 2ULL);
+    CHECK(tripi_ckpt_gen_guard_peek_peer(g, "peer-a", "tenant-a", 42ULL, &peeked) && peeked == 1ULL);
+    CHECK(tripi_ckpt_gen_guard_reserve_peer(g, "peer-a", "tenant-a", 42ULL, 2ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_commit_peer(g, "peer-a", "tenant-a", 42ULL, 2ULL) == TRIPI_CKPT_XFER_OK);
+    CHECK(tripi_ckpt_gen_guard_peek_peer(g, "peer-a", "tenant-a", 42ULL, &peeked) && peeked == 2ULL);
+
+    tripi_ckpt_gen_guard_destroy(g);
+}
+
 int main(void) {
     printf("=== TriPi X5 Distributed Checkpoint Transfer Unit Suite ===\n");
     RUN_TEST(test_hmac_sha256_rfc4231);
@@ -1240,6 +1347,7 @@ int main(void) {
     RUN_TEST(test_v4_snapshot_tv4s_roundtrip_and_rejections);
     RUN_TEST(test_mkkv_v2_manifest_seal_verify_and_rejections);
     RUN_TEST(test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection);
+    RUN_TEST(test_handle_page_id_peer_scoped_and_two_phase_guard);
 
     printf("Result: %d/%d tests passed (%d failed)\n",
            g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

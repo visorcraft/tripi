@@ -3823,6 +3823,20 @@ void tripi_image_edit_result_free(TriPiImageEditResult *res) {
     memset(res, 0, sizeof(*res));
 }
 
+static int ie_anima_denoise_step_cb(const float *z_curr, int32_t channels,
+                                    int32_t lat_h, int32_t lat_w,
+                                    float sigma, int32_t step_idx, int32_t total_steps,
+                                    const char *prompt,
+                                    float *out_pred, void *vctx,
+                                    char *err_buf, size_t err_cap);
+
+static int ie_i4_denoise_step_cb(const float *z_curr, int32_t channels,
+                                 int32_t lat_h, int32_t lat_w,
+                                 float sigma, int32_t step_idx, int32_t total_steps,
+                                 const char *prompt,
+                                 float *out_pred, void *vctx,
+                                 char *err_buf, size_t err_cap);
+
 TriPiImageEditError tripi_image_edit_execute(const TriPiImageEditRequest *req,
                                              const TriPiImageEditBackend *backend,
                                              const TriPiImageEditExecOpts *opts_in,
@@ -3868,6 +3882,32 @@ TriPiImageEditError tripi_image_edit_execute(const TriPiImageEditRequest *req,
     if (!backend->vae_encode || !backend->denoise_step || !backend->vae_decode) {
         ie_set_err(err_buf, err_cap, "image edit backend callbacks are incomplete");
         return TRIPI_IMGEDIT_ERR_MISSING_ENCODER;
+    }
+
+    /* Fail closed on prompt-conditioned edits when text conditioning is unavailable,
+     * while preserving unprompted /v1/images/variations. */
+    if (req->op == TRIPI_IMG_OP_EDIT) {
+        if (backend->denoise_step == ie_i4_denoise_step_cb) {
+            const TriPiImageEditIdeogram4Ctx *ictx =
+                (const TriPiImageEditIdeogram4Ctx *)backend->ctx;
+            if (!ictx || !ictx->text_features ||
+                ictx->num_text_tokens <= 0 || ictx->llm_features_dim <= 0) {
+                ie_set_err(err_buf, err_cap,
+                           "Ideogram 4 prompt-conditioned edits require text encoder features");
+                return TRIPI_IMGEDIT_ERR_MISSING_ENCODER;
+            }
+        } else if (backend->denoise_step == ie_anima_denoise_step_cb) {
+            const TriPiImageEditAnimaCtx *actx =
+                (const TriPiImageEditAnimaCtx *)backend->ctx;
+            bool has_cond = (actx != NULL) &&
+                            (actx->cond_embeds != NULL ||
+                             (actx->text_enc != NULL && actx->text_encode != NULL));
+            if (!has_cond) {
+                ie_set_err(err_buf, err_cap,
+                           "Anima prompt-conditioned edits require text encoder or conditioning embeddings");
+                return TRIPI_IMGEDIT_ERR_MISSING_ENCODER;
+            }
+        }
     }
 
     TriPiImageFamilyCaps caps;
@@ -4429,6 +4469,12 @@ static int ie_anima_denoise_step_cb(const float *z_curr, int32_t channels,
         cond_ptr = ctx->cached_cond;
     }
 
+    if (!cond_ptr && prompt && prompt[0] != '\0') {
+        ie_set_err(err_buf, err_cap,
+                   "Anima prompt-conditioned edits require text encoder or conditioning embeddings");
+        return -1;
+    }
+
     bool do_cfg = (ctx->cfg_scale > 1.0f);
     int B = do_cfg ? 2 : 1;
     size_t lat_elems = (size_t)channels * (size_t)lat_h * (size_t)lat_w;
@@ -4559,7 +4605,7 @@ static int ie_i4_denoise_step_cb(const float *z_curr, int32_t channels,
                                  const char *prompt,
                                  float *out_pred, void *vctx,
                                  char *err_buf, size_t err_cap) {
-    (void)step_idx; (void)total_steps; (void)prompt;
+    (void)step_idx; (void)total_steps;
     TriPiImageEditIdeogram4Ctx *ctx = (TriPiImageEditIdeogram4Ctx *)vctx;
     if (!ctx || !ctx->cond_dit || !ctx->dit_forward || !ctx->patchify || !ctx->unpatchify || !ctx->build_meta) {
         ie_set_err(err_buf, err_cap, "Ideogram 4 DiT forward callbacks not bound");
@@ -4578,6 +4624,11 @@ static int ie_i4_denoise_step_cb(const float *z_curr, int32_t channels,
     int IC = channels * ps * ps;
     int n_txt = (ctx->text_features && ctx->num_text_tokens > 0 && ctx->llm_features_dim > 0)
                 ? ctx->num_text_tokens : 0;
+    if (prompt && prompt[0] != '\0' && n_txt == 0) {
+        ie_set_err(err_buf, err_cap,
+                   "Ideogram 4 prompt-conditioned edits require text encoder features");
+        return -1;
+    }
     int total_seq = n_txt + num_img;
 
     int32_t *pos_ids = (int32_t *)calloc((size_t)total_seq * 3u, sizeof(int32_t));

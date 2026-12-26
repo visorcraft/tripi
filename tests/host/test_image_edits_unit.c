@@ -2931,10 +2931,14 @@ static int test_wan21_real_vae_encoder_safetensors(void) {
         }
         CHECK(tripi_png_encode_mem(m_rgba, W, H, 4, &mask_png, &mask_len) == 0);
 
+        float anima_cond[4 * 8];
+        for (int i = 0; i < 4 * 8; i++) anima_cond[i] = 0.05f * (float)(i + 1);
+
         TriPiImageEditAnimaCtx actx;
         tripi_image_edit_anima_ctx_init(&actx);
         actx.vae             = vae_f32;
         actx.dit             = (void *)(uintptr_t)1u;
+        actx.cond_embeds     = anima_cond;
         actx.ctx_len         = 4;
         actx.ctx_dim         = 8;
         actx.cfg_scale       = 2.0f;
@@ -2983,6 +2987,28 @@ static int test_wan21_real_vae_encoder_safetensors(void) {
         CHECK(right_diff > 64);
 
         tripi_image_edit_result_free(&res);
+
+        /* S4-F9: Without text encoder or precomputed cond_embeds, prompt-dependent EDIT
+         * MUST fail closed (HTTP 501 / MISSING_ENCODER), while unprompted VARIATION succeeds! */
+        actx.cond_embeds = NULL;
+        actx.text_enc    = NULL;
+        actx.text_encode = NULL;
+        TriPiImageEditResult res_fail;
+        CHECK(tripi_image_edit_execute(&req, &be, &eopts, &res_fail, err, sizeof(err)) ==
+              TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
+        CHECK(tripi_image_edit_error_http_status(TRIPI_IMGEDIT_ERR_MISSING_ENCODER) == 501);
+        tripi_image_edit_result_free(&res_fail);
+
+        TriPiImageEditRequest vreq;
+        memset(&vreq, 0, sizeof(vreq));
+        vreq.op = TRIPI_IMG_OP_VARIATION;
+        vreq.image_bytes = img_png; vreq.image_len = img_len;
+        vreq.n = 1; vreq.strength = 0.5f; vreq.seed = 1234ULL; vreq.has_seed = true;
+        TriPiImageEditResult res_var;
+        CHECK(tripi_image_edit_execute(&vreq, &be, &eopts, &res_var, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(res_var.variants_completed == 1);
+        tripi_image_edit_result_free(&res_var);
+
         tripi_image_edit_anima_ctx_free_cache(&actx);
         free(img_png);
         free(mask_png);
@@ -3217,6 +3243,27 @@ static int test_flux2_real_vae_encoder_safetensors(void) {
         CHECK(right_changed > 64);
 
         tripi_image_edit_result_free(&res);
+
+        /* S4-F8: Ideogram 4 without text_features MUST fail closed on prompt-dependent EDIT
+         * with MISSING_ENCODER (HTTP 501), while unprompted VARIATION still succeeds! */
+        ictx.text_features   = NULL;
+        ictx.num_text_tokens = 0;
+        TriPiImageEditResult res_notxt;
+        CHECK(tripi_image_edit_execute(&req, &be, &eopts, &res_notxt, err, sizeof(err)) ==
+              TRIPI_IMGEDIT_ERR_MISSING_ENCODER);
+        CHECK(strstr(err, "Ideogram 4 prompt-conditioned edits require text encoder features") != NULL);
+        tripi_image_edit_result_free(&res_notxt);
+
+        TriPiImageEditRequest vreq;
+        memset(&vreq, 0, sizeof(vreq));
+        vreq.op = TRIPI_IMG_OP_VARIATION;
+        vreq.image_bytes = img_png; vreq.image_len = img_len;
+        vreq.n = 1; vreq.strength = 0.5f; vreq.seed = 5555ULL; vreq.has_seed = true;
+        TriPiImageEditResult res_var;
+        CHECK(tripi_image_edit_execute(&vreq, &be, &eopts, &res_var, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+        CHECK(res_var.variants_completed == 1);
+        tripi_image_edit_result_free(&res_var);
+
         free(img_png);
         free(mask_png);
     }
@@ -3476,10 +3523,16 @@ static int test_server_routes_imgedit_e2e(void) {
     TriPiIdeogram4Dit *i4_dit   = tripi_i4_dit_create_synthetic(&i4cfg, 777ULL, 1, err, sizeof(err));
     CHECK(flux_vae != NULL && flux_dec != NULL && i4_dit != NULL);
 
-    TriPiImageEditAnimaCtx actx;
+    float route_anima_cond[4 * 8];
+    for (int i = 0; i < 4 * 8; i++) route_anima_cond[i] = 0.05f * (float)(i + 1);
+    float route_i4_text[2 * 32];
+    for (int i = 0; i < 2 * 32; i++) route_i4_text[i] = 0.1f * (float)((i % 7) - 3);
+
+    TriPiImageEditAnimaCtx actx, actx_notext;
     tripi_image_edit_anima_ctx_init(&actx);
     actx.vae             = wan_vae;
     actx.dit             = (void *)(uintptr_t)1u;
+    actx.cond_embeds     = route_anima_cond;
     actx.ctx_len         = 4;
     actx.ctx_dim         = 8;
     actx.cfg_scale       = 1.5f;
@@ -3488,7 +3541,12 @@ static int test_server_routes_imgedit_e2e(void) {
     actx.vae_decode      = test_anima_vae_decode_wrap;
     actx.dit_forward     = test_anima_dit_forward_cb;
 
-    TriPiImageEditIdeogram4Ctx ictx, ictx_dec;
+    actx_notext = actx;
+    actx_notext.cond_embeds = NULL;
+    actx_notext.text_enc    = NULL;
+    actx_notext.text_encode = NULL;
+
+    TriPiImageEditIdeogram4Ctx ictx, ictx_dec, ictx_notext;
     tripi_image_edit_ideogram4_ctx_init(&ictx);
     ictx.vae              = flux_vae;
     ictx.cond_dit         = i4_dit;
@@ -3501,22 +3559,33 @@ static int test_server_routes_imgedit_e2e(void) {
     ictx.patchify         = tripi_i4_latent_patchify;
     ictx.unpatchify       = tripi_i4_latent_unpatchify;
     ictx.build_meta       = tripi_i4_build_sequence_meta;
+    ictx.text_features    = route_i4_text;
+    ictx.num_text_tokens  = 2;
+    ictx.llm_features_dim = i4cfg.llm_features_dim;
     ictx.guidance_scale   = 1.0f;
 
     ictx_dec = ictx;
     ictx_dec.vae = flux_dec;
 
-    TriPiImageEditBackend be_anima, be_i4, be_i4_dec;
+    ictx_notext = ictx;
+    ictx_notext.text_features   = NULL;
+    ictx_notext.num_text_tokens = 0;
+
+    TriPiImageEditBackend be_anima, be_anima_notext, be_i4, be_i4_dec, be_i4_notext;
     CHECK(tripi_image_edit_backend_init_anima(&actx, &be_anima, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_backend_init_anima(&actx_notext, &be_anima_notext, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
     CHECK(tripi_image_edit_backend_init_ideogram4(&ictx, &be_i4, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
     CHECK(tripi_image_edit_backend_init_ideogram4(&ictx_dec, &be_i4_dec, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_backend_init_ideogram4(&ictx_notext, &be_i4_notext, err, sizeof(err)) == TRIPI_IMGEDIT_OK);
 
     TriPiImageEditRegistry *reg = tripi_image_edit_registry_create();
     CHECK(reg != NULL);
     CHECK(tripi_image_edit_registry_register(reg, "anima-gem-2.9b", &be_anima, true) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_registry_register(reg, "anima-no-text", &be_anima_notext, false) == TRIPI_IMGEDIT_OK);
     CHECK(tripi_image_edit_registry_register(reg, "ideogram-4", &be_i4, false) == TRIPI_IMGEDIT_OK);
     CHECK(tripi_image_edit_registry_register(reg, "ideogram-4-dec-only", &be_i4_dec, false) == TRIPI_IMGEDIT_OK);
-    CHECK(tripi_image_edit_registry_count(reg) == 3u);
+    CHECK(tripi_image_edit_registry_register(reg, "ideogram-4-no-text", &be_i4_notext, false) == TRIPI_IMGEDIT_OK);
+    CHECK(tripi_image_edit_registry_count(reg) == 5u);
 
     /* Open D4 artifact store for response_format="url" */
     TriPiArtifactStoreConfig acfg;
@@ -3599,6 +3668,50 @@ static int test_server_routes_imgedit_e2e(void) {
         CHECK(st == 501 && body != NULL && strstr(body, "\"error\"") != NULL);
         free(body);
         free(mp_dec.buf);
+    }
+
+    /* 2c2. S4-F8 & S4-F9: Unconditioned Ideogram 4 & Anima fail closed 501 on /edits,
+     *      while unprompted /variations continues returning 200 OK! */
+    {
+        DynBuf mp_i4_nt = {0};
+        CHECK(mp_add_file(&mp_i4_nt, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_field(&mp_i4_nt, bnd, "prompt", "needs text features") == 0);
+        CHECK(mp_add_field(&mp_i4_nt, bnd, "model", "ideogram-4-no-text") == 0);
+        CHECK(mp_close(&mp_i4_nt, bnd) == 0);
+        int st = 0; char *body = NULL;
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp_i4_nt.buf, mp_i4_nt.len, false, &st, &body) == 0);
+        CHECK(st == 501 && body != NULL &&
+              strstr(body, "Ideogram 4 prompt-conditioned edits require text encoder features") != NULL);
+        free(body);
+        free(mp_i4_nt.buf);
+
+        DynBuf mp_i4_var = {0};
+        CHECK(mp_add_file(&mp_i4_var, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_field(&mp_i4_var, bnd, "model", "ideogram-4-no-text") == 0);
+        CHECK(mp_close(&mp_i4_var, bnd) == 0);
+        CHECK(http_post_multipart(&router, "/v1/images/variations", ct, mp_i4_var.buf, mp_i4_var.len, false, &st, &body) == 0);
+        CHECK(st == 200 && body != NULL && strstr(body, "\"b64_json\"") != NULL);
+        free(body);
+        free(mp_i4_var.buf);
+
+        DynBuf mp_an_nt = {0};
+        CHECK(mp_add_file(&mp_an_nt, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_field(&mp_an_nt, bnd, "prompt", "needs anima text") == 0);
+        CHECK(mp_add_field(&mp_an_nt, bnd, "model", "anima-no-text") == 0);
+        CHECK(mp_close(&mp_an_nt, bnd) == 0);
+        CHECK(http_post_multipart(&router, "/v1/images/edits", ct, mp_an_nt.buf, mp_an_nt.len, false, &st, &body) == 0);
+        CHECK(st == 501 && body != NULL && strstr(body, "text encoder") != NULL);
+        free(body);
+        free(mp_an_nt.buf);
+
+        DynBuf mp_an_var = {0};
+        CHECK(mp_add_file(&mp_an_var, bnd, "image", "src.png", "image/png", img_png, img_len) == 0);
+        CHECK(mp_add_field(&mp_an_var, bnd, "model", "anima-no-text") == 0);
+        CHECK(mp_close(&mp_an_var, bnd) == 0);
+        CHECK(http_post_multipart(&router, "/v1/images/variations", ct, mp_an_var.buf, mp_an_var.len, false, &st, &body) == 0);
+        CHECK(st == 200 && body != NULL && strstr(body, "\"b64_json\"") != NULL);
+        free(body);
+        free(mp_an_var.buf);
     }
 
     /* 2d. POST /v1/images/variations with response_format=url -> D4 artifact stored & readable */
