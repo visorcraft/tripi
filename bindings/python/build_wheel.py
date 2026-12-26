@@ -108,7 +108,7 @@ def _render_metadata(meta: Dict[str, str]) -> bytes:
         f"Name: {meta['name']}",
         f"Version: {meta['pep440_version']}",
         f"Summary: {meta['description']}",
-        "License: MIT",
+        "License: Apache-2.0",
         f"Requires-Python: {meta['requires-python']}",
         "Description-Content-Type: text/markdown",
         "",

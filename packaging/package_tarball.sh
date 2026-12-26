@@ -126,8 +126,13 @@ if [[ ! -f "$CMAKE_VER_FILE" || "$CMAKE_VER_VAL" != "$VERSION" ]]; then
         "$CMAKE_VER_FILE" ""
 fi
 
-# Bundle systemd unit templates, example consumer, docs, and release metadata
-install -d "$STAGE_TOP/share/tripi/systemd" "$STAGE_TOP/share/doc/tripi"
+# Bundle static Web UI assets, systemd unit templates, example consumer, docs, and release metadata
+install -d "$STAGE_TOP/share/tripi/webui" "$STAGE_TOP/share/tripi/systemd" "$STAGE_TOP/share/doc/tripi"
+install -m 0644 \
+    "$ROOT/webui/index.html" \
+    "$ROOT/webui/app.js" \
+    "$ROOT/webui/style.css" \
+    "$STAGE_TOP/share/tripi/webui/"
 install -m 0644 "$ROOT/packaging/tripi-server.service" \
     "$STAGE_TOP/share/tripi/systemd/tripi-server.service"
 install -m 0644 "$ROOT/packaging/tripi-server.env.example" \

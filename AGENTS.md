@@ -4,7 +4,7 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 
 ## Repository Layout
 
-- `csrc/`: Core C11 inference engine, shared runtime services (`tripi_executor`, `tripi_arena`, `tripi_vk_common`, `tripi_placement`, `tripi_spec_econ`, `tripi_spec_moe_mask.h`, `tripi_moe_prune.h`, `tripi_stream_policy`, `tripi_kv_hadamard`, `tripi_mkkv`), GGUF/SafeTensors loaders, model backends (`tripi_v4_*`, `tripi_gemma4`, `tripi_nemotron_h`, `tripi_nh_quant.inc`, `tripi_flung`, `tripi_pixellm`, `tripi_anima`, `tripi_ideogram4`, `tripi_lora`, `tripi_detect`), Direct-C `/dev/aipu` NPU runtime (`tripi_npu_core`, `tripi_npu_moe`, `tripi_npu_dense27b`, `tripi_npu_gemma4`, `tripi_npu_anima`), Vulkan Mali-G720 runtime (`tripi_cix`, `tripi_gpu_v4.inc`, `tripi_vision`), HTTP/1.1 + SSE/NDJSON server (`tripi_server`, `tripi_server_http`, `tripi_ollama`), CLI (`tripi_cli`), packers (`tripi_pack_npu`, `tripi_pack_stream`, `tripi_build_tnpu`), and benchmark runner (`tripi_bench`).
+- `csrc/`: Core C11 inference engine, shared runtime services (`tripi_executor`, `tripi_arena`, `tripi_vk_common`, `tripi_placement`, `tripi_spec_econ`, `tripi_spec_moe_mask.h`, `tripi_moe_prune.h`, `tripi_stream_policy`, `tripi_kv_hadamard`, `tripi_mkkv`), GGUF/SafeTensors loaders, model backends (`tripi_v4_*`, `tripi_gemma4`, `tripi_nemotron_h`, `tripi_nh_quant.inc`, `tripi_flung`, `tripi_pixel.c`, `tripi_anima_dit`, `tripi_anima_vae`, `tripi_anima_text`, `tripi_ideogram4`, `tripi_lora`, `tripi_detect`), Direct-C `/dev/aipu` NPU runtime (`tripi_npu.c`, `tripi_npu_core.c`, `tripi_anima_npu.c`), Vulkan Mali-G720 runtime (`tripi_cix`, `tripi_gpu_v4.inc`, `tripi_vision`), HTTP/1.1 + SSE/NDJSON server (`tripi_server`, `tripi_server_app`, `tripi_server_http`, `tripi_ollama`), CLI (`tripi_cli`), packers (`tripi_pack_npu`, `tripi_pack_stream`, `tripi_build_tnpu`), and benchmark runner (`tripi_bench`).
 - `shaders/`: Valhall Mali-G720 GLSL compute shaders compiled to SPIR-V (`glslc`).
 - `tests/`: Modular hardware verification suite (`tripi-test`, `make strict-test`, `make sanitize`).
 - `tests/host/`: Host-native (x86_64/ARM64) sanitizer test suites (ASan + UBSan + LSan + TSan).
@@ -98,12 +98,12 @@ make bench               # Fleet benchmark scoreboard
    - Keep `csrc/exports/libtripi_engine.map` strictly at the `25` explicit public `tripi_engine_abi.h` symbols: never add wildcards (`*`) or internal/test symbols (`for_test`, `tripi_eng_*`). Verify via `make test-abi-smoke` and `make check-docs`.
 2. **Runtime Services & Concurrency:**
    - Prefer shared `TriPiExecutor`, `TriPiArena`, and `TriPiVkCommon` services; never call `abort()` or `exit()` from library code.
-   - Preserve lock and TLS contracts: `g_cix_pool_mu` (held across `tripi_head_launch()` -> `tripi_head_wait()`), `g_shb_mu` (shared-expert GPU bank lifecycle), and per-executor TLS affinity table (`g_exec_tls_aff`) in `csrc/tripi_executor.c`.
-   - Callback-supplied `nt` is authoritative in `v2_split_range(tid, nt, ...)`; `nt <= 1` must short-circuit to `[0, total)` without consulting global pool state.
+   - Preserve lock and affinity contracts: per-context `TriPiCixCtx` mutexes `ctx->pool_mu` (held across `tripi_head_launch()` -> `tripi_head_wait()`) and `ctx->shb_mu` (shared-expert GPU bank lifecycle) in `csrc/tripi_cix.c`, plus per-executor affinity table (`ex->aff_mu` / `ex->aff_entries`) in `csrc/tripi_executor.c`.
+   - Callback-supplied `nt` is authoritative in `tripi_executor_split_range(ex, tid, nt, ...)` / `tripi_v4_split_range_nt(rt, tid, nt, ...)`; `nt <= 1` must short-circuit to `[0, total)` without consulting global pool state.
 3. **Fault Isolation & Timeout Quarantine:**
    - GPU head failure (`gid[i] < 0`) must fall back to full-vocab CPU scan (`0..vocab`), never a partial CPU slice.
-   - Mid-chain GPU errors/timeouts (bounded at `4.0 s`, strictly below the `10 s` default NPU deadline) must set `S.gc_faulted = 1` and drain remaining NPU doorbells without scattering or reusing uncertain GPU buffers.
-   - GPU head timeouts (`5.0 s`) must set `S.gpu_head_faulted = 1` and check quarantine before writing `S.b_xq.map`/`S.b_xs.map`.
+   - Mid-chain GPU errors/timeouts (bounded at `4.0 s`, strictly below the `10 s` default NPU deadline) must set `ctx->gc_faulted = 1` on `TriPiCixCtx` and drain remaining NPU doorbells without scattering or reusing uncertain GPU buffers.
+   - GPU head timeouts (`5.0 s`) must set `ctx->gpu_head_faulted = 1` on `TriPiCixCtx` and check quarantine before writing `ctx->b_xq.map`/`ctx->b_xs.map`.
    - Vision GPU fence/reset/timeout failures (`5.0 s`) must set `gpu->faulted = 1`, skip GPU mirroring/submission on subsequent calls, and fall back to full CPU projection.
 4. **CIX P1 Board Safety Rules:**
    - **Never** write to `/sys/class/devfreq/*aipu*` (causes kernel lockup).

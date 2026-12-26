@@ -170,8 +170,13 @@ for meta in \
     fi
 done
 
-# 3. Install systemd unit, /etc/tripi/server.env conffile, and docs
-install -d "$PKGROOT/usr/lib/systemd/system" "$PKGROOT/etc/tripi" "$PKGROOT/usr/share/doc/tripi"
+# 3. Install static Web UI assets, systemd unit, /etc/tripi/server.env conffile, and docs
+install -d "$PKGROOT${PREFIX}/share/tripi/webui" "$PKGROOT/usr/lib/systemd/system" "$PKGROOT/etc/tripi" "$PKGROOT/usr/share/doc/tripi"
+install -m 0644 \
+    "$ROOT/webui/index.html" \
+    "$ROOT/webui/app.js" \
+    "$ROOT/webui/style.css" \
+    "$PKGROOT${PREFIX}/share/tripi/webui/"
 sed "s|ExecStart=/usr/bin/tripi-server|ExecStart=${PREFIX}/bin/tripi-server|" \
     "$ROOT/packaging/tripi-server.service" \
     > "$PKGROOT/usr/lib/systemd/system/tripi-server.service"
@@ -367,8 +372,9 @@ Description: TriPi C11 and Vulkan SPIR-V heterogeneous inference engine
  .
  Installs TriPi binaries, versioned shared libraries (libtripi_engine.so.${SOVERSION},
  libtripi_runtime_int.so.${SOVERSION}, and sibling runtime libraries), public C11 headers,
- SPIR-V shaders, quantization recipes, relocatable pkg-config and CMake package files,
- and a least-privileged systemd service (tripi-server.service) with SendSIGKILL=no.
+ SPIR-V shaders, quantization recipes, static Web UI assets, relocatable pkg-config and
+ CMake package files, and a least-privileged systemd service (tripi-server.service) with
+ SendSIGKILL=no.
  .
  Optional hardware acceleration uses the CIX Sky1 Zhouyi V3 NPU kernel driver
  (/dev/aipu), Mali-G720 PanVK Vulkan driver (libvulkan1 + mesa-vulkan-drivers),

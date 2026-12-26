@@ -21,7 +21,8 @@ Run the complete portable host manifest from the repository root:
 
 ```bash
 make ci-host
-# equivalent to:
+# equivalent to (runs min(4, nproc) jobs in parallel with deterministic manifest ordering;
+# override via --jobs N or TRIPI_CI_JOBS=N, or use --jobs 1 for serial execution):
 bash scripts/ci_host_suites.sh
 ```
 
@@ -33,7 +34,7 @@ bash scripts/ci_host_suites.sh
 |---:|---|---|
 | 1 | `test-cascade-hybrid-unit` | ASan + UBSan + LSan (Cascade 3 `CHSP` v1 hybrid-state codec, validation, restore & attention-only zeroing) |
 | 2 | `test-qwen4-hybrid-unit` | ASan + UBSan + LSan (Qwen4 `MHSP` v1 hybrid-state codec, validation, restore & `qsa_only` zeroing) |
-| 3 | `test-hybridstate-route-unit` | ASan + UBSan + LSan (bounded tenant-scoped hybrid page cache, `256 MiB` load cap, admission & shutdown guards) |
+| 3 | `test-hybridstate-route-unit` | ASan + UBSan + LSan, TSan (bounded tenant-scoped hybrid page cache, `256 MiB` load cap, admission, lease & shutdown guards) |
 | 4 | `test-cascade-server-renderer` | ASan + UBSan + LSan (Cascade server renderer contract, unique prefix locator, token SHA-256 & cache copy isolation) |
 | 5 | `test-r8-unit` | ASan + UBSan + LSan, TSan |
 | 6 | `test-wire-models` | ASan + UBSan + LSan |

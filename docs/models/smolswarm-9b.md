@@ -30,7 +30,7 @@ gunzip -c tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz \
 ### Recommended `tripi-cli`
 
 ```bash
-# Recommended: 3-Way NPU + Mali-G720 GPU Head + Q8_0 KV + PLD (45.91 pp512, 9.15* GeoMean)
+# Recommended: 3-Way NPU + Mali-G720 GPU Head + Q8_0 KV + PLD (40.74 pp512 plain / 39.28 pp512 + 6.37* tg128 NPU+PLD; 7.97* tg128 CPU+PLD)
 ./build/tripi-cli -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
   --npu-cache /path/to/smolswarm-9b/npu-q4t \
   --gpu-head-frac 0.25 --kv-type q8_0 --pld --threads 7 --tmax 32768 --chat \

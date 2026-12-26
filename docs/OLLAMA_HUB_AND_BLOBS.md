@@ -109,6 +109,13 @@ Remote hub access is **strictly OFF by default** (`remote.enabled = false` -> `5
 6. **Explicit `/api/push` publishing controls:** Requires `remote.enabled == true`, `remote.allow_push == true`, explicit `admin` scope, optional `push_allowed_tenants` and `push_allowed_hosts` allowlists, and optional `publish_authorize_fn()` policy approval. Existing remote blobs (`HEAD` -> `200`) are skipped cleanly while missing blobs stream in `O(1)` 64 KiB chunks.
 7. **Injectable transport (`TriPiHubTransportOps`):** Separates policy, redirect validation, resume state, and SHA-256 verification from socket/TLS I/O so all hub workflows are deterministically verified offline under sanitizers.
 
+### Protocol Scope & Registry Interoperability
+
+TriPi's remote hub client speaks **TriPi's own strict manifest and direct-PUT blob protocol** rather than the full multi-step OCI Distribution Spec:
+
+- **Manifest media type & schema:** Pulls and pushes strict TriPi JSON manifests (`Content-Type: application/vnd.tripi.ollama.manifest.v1+json` at `/v2/<repo>/manifests/<digest>`, validated by `tripi_ollama_hub_parse_manifest_json()`) rather than OCI Image Manifest (`application/vnd.oci.image.manifest.v1+json`) or Docker v2 schema 2 manifests.
+- **Direct blob `PUT` vs. OCI upload sessions:** `/api/push` checks existence with `HEAD /v2/<repo>/blobs/<digest>` and uploads missing blobs via direct single-request `PUT /v2/<repo>/blobs/<digest>` (`application/octet-stream`), rather than the multi-step OCI chunked upload session flow (`POST /v2/<repo>/blobs/uploads/` -> `PATCH` -> final `PUT ?digest=...`). This works cleanly with TriPi-compatible hubs/mirrors; standard Docker/OCI registries that mandate multi-step upload sessions or OCI manifest schemas are out of scope.
+
 ---
 
 ## 6. Verification Commands

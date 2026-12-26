@@ -57,6 +57,7 @@ COPY mk/ ./mk/
 COPY csrc/ ./csrc/
 COPY shaders/ ./shaders/
 COPY recipes/ ./recipes/
+COPY webui/ ./webui/
 COPY packaging/ ./packaging/
 
 RUN set -eux; \
@@ -77,8 +78,12 @@ RUN set -eux; \
     test -f "/stage${TRIPI_PREFIX}/lib/libtripi_v4.so.1"; \
     test ! -e "/stage${TRIPI_PREFIX}/lib/libtripi_v2.so.1"; \
     test -f "/stage${TRIPI_PREFIX}/include/tripi/tripi_v4.h"; \
+    test -f "/stage${TRIPI_PREFIX}/include/tripi/tripi_v4_families.h"; \
     test -f "/stage${TRIPI_PREFIX}/include/tripi/tripi_recall.h"; \
     test -f "/stage${TRIPI_PREFIX}/share/tripi/shaders/valhall_head_reduce.spv"; \
+    test -f "/stage${TRIPI_PREFIX}/share/tripi/webui/index.html"; \
+    test -f "/stage${TRIPI_PREFIX}/share/tripi/webui/app.js"; \
+    test -f "/stage${TRIPI_PREFIX}/share/tripi/webui/style.css"; \
     ldd "/stage${TRIPI_PREFIX}/bin/tripi-server"
 
 # =============================================================================
@@ -160,7 +165,7 @@ RUN set -eux; \
         fi; \
     fi
 
-# Copy staged TriPi binaries, shared libraries, headers, SPIR-V shaders, and recipes
+# Copy staged TriPi binaries, shared libraries, headers, SPIR-V shaders, recipes, and static Web UI
 COPY --from=builder /stage/ /
 COPY packaging/container-entrypoint.sh /usr/local/bin/container-entrypoint.sh
 

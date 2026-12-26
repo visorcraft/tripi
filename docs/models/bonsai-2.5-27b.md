@@ -30,13 +30,13 @@ gunzip -c tripi_dense27b_tern_ff8192_attn8064_wo2304_hdmd1024.tnpu.gz \
 ### Recommended `tripi-cli`
 
 ```bash
-# Recommended: 3-Way NPU + Built-in Auto-MTP (25.58 pp512, 8.55* GeoMean, 9.37* math)
+# Recommended: 3-Way NPU + Built-in Auto-MTP (19.40 pp512, 6.42* diverse_512 tg64; 8.55* v1.1.0 chat GeoMean)
 ./build/tripi-cli -m /path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
   --npu-cache /path/to/bonsai25-27b-npu-tern \
   --mtp --threads 7 --tmax 4096 --chat \
   -p "Prove that sqrt(2) is irrational." -n 128
 
-# Low-RAM CPU-only + Built-in Auto-MTP (0 MiB WBUF, 0.14 s load, 8.27* GeoMean)
+# Low-RAM CPU-only + Built-in Auto-MTP (0 MiB WBUF, 15.08 pp512, 6.67* diverse_512 tg64)
 ./build/tripi-cli -m /path/to/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf \
   --mtp --threads 8 --tmax 4096 --chat \
   -p "Prove that sqrt(2) is irrational." -n 128
@@ -65,8 +65,8 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `tmax=2048`, `f16` KV `12
 
 ## Model-Specific Notes & Gotchas
 
-- **Built-in `blk.64` Auto-MTP wins overall:** Greedy `tripi-cli` / `tripi-server` runs automatically enable the built-in `blk.64` MTP head (`8.55*` GeoMean, `9.37*` math, `7.36 + 3.13 GiB` RAM+WBUF) with zero extra drafter download or RAM (`--no-spec` disables it).
-- **Phase-adaptive `7T <-> 8T` threading:** TriPi automatically runs 7 CPU threads during NPU prefill (`25.58 tok/s`) and switches to 8-core ARMv9.2 `USMMLA` ternary verify during decode (`8.55* tok/s`), eliminating the old NPU-vs-decode trade-off.
+- **Built-in `blk.64` Auto-MTP wins overall:** Greedy `tripi-cli` / `tripi-server` runs automatically enable the built-in `blk.64` MTP head (`6.67*` CPU / `6.42*` NPU on `v2.0.0` `runs=3` `diverse_512` `tg64`, `8.55*` historical `v1.1.0` chat GeoMean, `7.36 + 3.13 GiB` RAM+WBUF) with zero extra drafter download or RAM (`--no-spec` disables it).
+- **Phase-adaptive `7T <-> 8T` threading:** TriPi automatically runs 7 CPU threads during NPU prefill (`19.40–19.42 tok/s` in `v2.0.0` `runs=3`) and switches to 8-core ARMv9.2 `USMMLA` ternary verify during decode, avoiding NPU-vs-decode contention.
 - **Always keep `--tscale f16`:** The Zhouyi V3 VLIW GEMM kernels require `f16` scale tables (the default in `tripi-pack-npu`).
 - **Comparison with [Loyal AI Loyal 6GB](loyal-6gb.md):** Bonsai 2.5 (`7.49 GB`) wins overall speculative GeoMean via its built-in MTP head (`8.55*` vs `8.47*`), while Loyal 6GB (`6.16 GB`) saves `18%` disk and reaches `10.23* tok/s` on math with external `Qwen3.8-27B-DFlash2`.
 - **Single-stream serving:** Dense-27B runs cleanly serialized at `B=1` in `tripi-server`.

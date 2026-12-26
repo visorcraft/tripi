@@ -2429,7 +2429,7 @@ This illustrates exactly why optimizing acceptance alone is insufficient.
 
 ### Why TriPi is unusually well positioned
 
-Inspect [csrc/tripi_v2.c](../csrc/tripi_v2.c#L1830).
+Inspect historical pre-`v2.0.0` `csrc/tripi_v2.c:1830`.
 
 `v2_moe_route_task()` already:
 
@@ -2439,7 +2439,7 @@ Inspect [csrc/tripi_v2.c](../csrc/tripi_v2.c#L1830).
 4. Extracts token-specific top-k experts.
 5. Optionally normalizes their weights.
 
-Then [tripi_v2_moe_run_experts_batch()](../csrc/tripi_v2.c#L2337) already groups tokens by expert using:
+Then `tripi_v2_moe_run_experts_batch()` (pre-`v2.0.0` `csrc/tripi_v2.c:2337`) already groups tokens by expert using:
 
 ```c
 int32_t counts[512] = {0};
@@ -3195,7 +3195,7 @@ The existing v2 engine provides:
 - Partial NPU offloading for Qwen3.
 - Mali GPU head support.
 
-However, [tripi_v2_moe_prefill()](../csrc/tripi_v2.c#L2797) currently computes the LM head only for the final row.
+However, `tripi_v2_moe_prefill()` (pre-`v2.0.0` `csrc/tripi_v2.c:2797`) currently computes the LM head only for the final row.
 
 That is insufficient for speculative verification.
 
@@ -3228,7 +3228,7 @@ This establishes the actual hardware ceiling before investing in LoRA training.
 
 The existing v2 engine uses different execution paths for M=1 and M>1.
 
-At [csrc/tripi_v2.c](../csrc/tripi_v2.c#L2727):
+At pre-`v2.0.0` `csrc/tripi_v2.c:2727`:
 
 - M=1 uses specialized work-stealing expert kernels.
 - M>1 uses grouped batched kernels.
@@ -3272,7 +3272,7 @@ head_ms
 
 Use the actual gate, up and down strides to calculate bytes. This matters because Q4_K, Q6_K, Q3_K and IQ2 weights have different per-expert footprints.
 
-The current [v2_moe_batch_task()](../csrc/tripi_v2.c#L2157) also processes expert assignments in groups of four or eight rows. Consequently, an expert with more assigned rows can require multiple passes through its kernel. Counting unique experts alone may underestimate real traffic.
+The current `v2_moe_batch_task()` (pre-`v2.0.0` `csrc/tripi_v2.c:2157`) also processes expert assignments in groups of four or eight rows. Consequently, an expert with more assigned rows can require multiple passes through its kernel. Counting unique experts alone may underestimate real traffic.
 
 I would measure both the unique union and effective weight reads.
 
@@ -3424,7 +3424,7 @@ This is insufficient for recurrent architectures.
 
 ## LFM2 ShortConv
 
-At [csrc/tripi_v2.c](../csrc/tripi_v2.c#L2562), LFM2 updates the two previous convolution states in-place.
+At pre-`v2.0.0` `csrc/tripi_v2.c:2562`, LFM2 updates the two previous convolution states in-place.
 
 If eight tokens are verified and only three are committed, the resulting convolution state corresponds to eight processed positions.
 
@@ -3440,7 +3440,7 @@ For trees, each node must inherit the appropriate convolution history from its a
 
 ## Qwen3.5 Gated DeltaNet
 
-At [csrc/tripi_v2.c](../csrc/tripi_v2.c#L2590), the engine maintains both:
+At pre-`v2.0.0` `csrc/tripi_v2.c:2590`, the engine maintains both:
 
 ```c
 M.conv_state[l]
@@ -3617,4 +3617,4 @@ The decisive experiment is measuring how cheaply TriPi can verify four to eight 
 
 ---
 
-*Sources reviewed: SoloSpec §§2–8 and Appendices A–E, including Tables 1–14, both supplied SoloSpec JSON configurations, [ARCHITECTURE.md](ARCHITECTURE.md), `tripi/engine.py`, `tripi/dflash2.py`, [tripi_dflash2.inc](../csrc/tripi_dflash2.inc), [tripi_v2.c](../csrc/tripi_v2.c), the v2 model registry and implementations, and both benchmark snapshots. All proposed P1 SoloSpec performance figures are analytical estimates or engineering targets. No new hardware benchmarks were run and no repository files were modified.*
+*Sources reviewed: SoloSpec §§2–8 and Appendices A–E, including Tables 1–14, both supplied SoloSpec JSON configurations, [ARCHITECTURE.md](ARCHITECTURE.md), `tripi/engine.py`, `tripi/dflash2.py`, [tripi_dflash2.inc](../csrc/tripi_dflash2.inc), pre-`v2.0.0` `csrc/tripi_v2.c`, the v2 model registry and implementations, and both benchmark snapshots. All proposed P1 SoloSpec performance figures are analytical estimates or engineering targets. No new hardware benchmarks were run and no repository files were modified.*

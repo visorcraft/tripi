@@ -21,7 +21,7 @@ TriPi explicitly distinguishes **masked latent blending** from a **trained inpai
 | Family (`TriPiImageFamily`) | Edit Mode | `/v1/images/edits` | `/v1/images/variations` | `is_trained_inpaint` | Latent Geometry | Schedule | Notes |
 |---|---|---|---|---|---|---|---|
 | `anima` (`Anima-Gem-2.9B`) | `MASKED_LATENT_BLEND` | Yes (when Wan 2.1 VAE encoder is loaded) | Yes (when Wan 2.1 VAE encoder is loaded) | `false` | 16 ch, 8x VAE scale, stride 16 | Rectified Flow (`shift=3.0`) | Requires full Wan 2.1 VAE checkpoint with `encoder.*` and `quant_conv.*` weights. |
-| `ideogram4` (`Ideogram 4`) | `UNSUPPORTED` | No | No | `false` | 32 ch, 8x VAE scale, stride 16 | — | Decoder-only FLUX.2 VAE path in TriPi; fails closed. |
+| `ideogram4` (`Ideogram 4`) | `UNSUPPORTED` | No (`HTTP 501`) | No (`HTTP 501`) | `false` | 32 ch, 8x VAE scale, stride 16 | — | Decoder-only FLUX.2 VAE path in TriPi (no image-edit backend registered); `POST /v1/images/edits` and `POST /v1/images/variations` fail closed with **`HTTP 501 Not Implemented`** (`csrc/tripi_server_routes_imgedit.c`). |
 | `text_llm`, `vision_vlm`, `detector`, `unknown` | `UNSUPPORTED` | No | No | `false` | — | — | Non-image-editing families; fail closed. |
 
 ### Fail-Closed VAE Encoder Weight Verification

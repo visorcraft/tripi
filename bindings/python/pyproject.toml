@@ -9,7 +9,7 @@ version = "2.0.0"
 description = "Thin pure-Python ctypes binding for the TriPi C11 inference engine (libtripi_engine.so.1)"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 authors = [
     { name = "TriPi Contributors" },
 ]

@@ -24,10 +24,11 @@ The narrow ABI version is packed into a `uint32_t` as `(MAJOR << 16) | MINOR`:
 | Constant | Value | Meaning |
 | :--- | :--- | :--- |
 | `TRIPI_ENGINE_ABI_MAJOR` | `1u` | Breaking ABI generation (matches SONAME `libtripi_engine.so.1`) |
-| `TRIPI_ENGINE_ABI_MINOR` | `2u` | Backward-compatible minor revision (`v1.0` frozen, `v1.1` sized defaults & `TriPiAbiGenOptions`, `v1.2` narrow tokenizer wrappers) |
+| `TRIPI_ENGINE_ABI_MINOR` | `3u` | Backward-compatible minor revision (`v1.0` frozen, `v1.1` sized defaults & `TriPiAbiGenOptions`, `v1.2` narrow tokenizer wrappers, `v1.3` E4 sampler controls & exact logprobs) |
 | `TRIPI_ENGINE_ABI_V1_0` | `0x00010000u` | Initial frozen R4a narrow ABI |
 | `TRIPI_ENGINE_ABI_V1_1` | `0x00010001u` | A3 sized default initializers & `tripi_abi_engine_generate_ids_ex()` |
 | `TRIPI_ENGINE_ABI_V1_2` | `0x00010002u` | D1 narrow tokenizer wrappers (`vocab_size`, `encode`, `decode`, `decode_piece`) & status codes |
+| `TRIPI_ENGINE_ABI_V1_3` | `0x00010003u` | E4 sampler controls (`min_p`, `typical_p`, presence/frequency penalties, `logit_biases`) & exact logprob reporting (`128 B` `TriPiAbiGenOptions`; no new ELF symbol exports) |
 
 Callers verify runtime compatibility immediately after load:
 
@@ -43,8 +44,8 @@ if (tripi_engine_check_abi(TRIPI_ENGINE_ABI_VERSION, &runtime_abi) != 0) {
 **Compatibility rule in `tripi_engine_check_abi(expected, &actual)`:**
 1. Always writes the runtime ABI version to `*out_actual` (if non-NULL), even on error.
 2. Succeeds (`0`) if and only if `runtime_major == expected_major` **and** `runtime_minor >= expected_minor`.
-3. A binary compiled against **v1.0** (`0x00010000u`) or **v1.1** (`0x00010001u`) runs unmodified against a **v1.2** (`0x00010002u`) DSO (`TRIPI_ENGINE_1.0` and `TRIPI_ENGINE_1.1` symbol nodes are preserved).
-4. A binary compiled against **v1.3** (`0x00010003u`) or **v2.0** (`0x00020000u`) is rejected (`-1`) by a **v1.2** runtime.
+3. A binary compiled against **v1.0** (`0x00010000u`), **v1.1** (`0x00010001u`), or **v1.2** (`0x00010002u`) runs unmodified against a **v1.3** (`0x00010003u`) DSO (`TRIPI_ENGINE_1.0`, `TRIPI_ENGINE_1.1`, and `TRIPI_ENGINE_1.2` symbol nodes are preserved).
+4. A binary compiled against **v1.4** (`0x00010004u`) or **v2.0** (`0x00020000u`) is rejected (`-1`) by a **v1.3** runtime.
 
 ---
 
@@ -105,18 +106,63 @@ int tripi_abi_gen_options_default_sized(TriPiAbiGenOptions *opts, size_t capacit
 - **Capacity check before any write:** If the pointer is `NULL` or `capacity` is smaller than the minimum valid struct size (or is not a recognized prefix milestone for `TriPiAbiGenOptions`), the function returns `-1` and writes **zero bytes**.
 - **Bounded write:** When `capacity` exceeds the runtime's supported struct size (e.g., a newer caller running on an older minor runtime), only the runtime's defined bytes are written, `struct_size` is stamped with the actual written size, and trailing caller bytes `[supported_size..capacity)` are never touched.
 
-### 4.2 `TriPiAbiGenOptions` & `tripi_abi_engine_generate_ids_ex()`
+### 4.2 `TriPiAbiGenOptions` (v1.1 / v1.3) & `tripi_abi_engine_generate_ids_ex()`
 
 ```c
 #define TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE  16u
 #define TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE    64u
+#define TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE    128u
+
+/* ABI v1.3 logit bias entry (8 B, align 4, zero padding). */
+typedef struct {
+    int32_t token_id;              /* in-vocabulary token ID [0, vocab) */
+    float   bias;                  /* finite additive bias in [-100.0, 100.0] */
+} TriPiAbiLogitBias;
+
+/* ABI v1.3 top-alternative logprob entry (24 B on LP64, align 8, zero padding). */
+typedef struct {
+    int32_t     token_id;
+    float       logprob;           /* unit-temp post-mask/transform pre-truncation log-softmax */
+    const char *utf8_bytes;        /* borrowed piece bytes valid during callback invocation */
+    size_t      utf8_len;
+} TriPiAbiLogprobAlt;
+
+/* ABI v1.3 per-token logprob event delivered to TriPiAbiLogprobCallback (48 B on LP64, align 8). */
+typedef struct {
+    uint32_t                  struct_size;        /* sizeof(TriPiAbiTokenLogprob) */
+    int32_t                   token_id;
+    const char               *utf8_bytes;         /* borrowed piece bytes valid during callback */
+    size_t                    utf8_len;
+    float                     logprob;            /* chosen-token logprob (unit-temp, pre-truncation) */
+    float                     draw_prob;          /* actual sampling draw prob (distinct from exp(logprob)) */
+    const TriPiAbiLogprobAlt *top_alternatives;   /* [n_top_alternatives], desc by (logprob, -token_id) */
+    int32_t                   n_top_alternatives;
+    uint32_t                  reserved;           /* always 0 in v1.3 */
+} TriPiAbiTokenLogprob;
+
+typedef int (*TriPiAbiLogprobCallback)(const TriPiAbiTokenLogprob *entry, void *user);
 
 typedef struct {
-    uint32_t struct_size;   /* offset 0  (4 B): 16 (header) or 64 (v1.1 full) */
-    uint32_t abi_version;   /* offset 4  (4 B): caller ABI version (v1.1: 0x00010001u) */
-    uint64_t flags;         /* offset 8  (8 B): feature bitmask (must be 0 in v1.1) */
-    uint64_t reserved[6];   /* offset 16 (48 B): must be zero in v1.1 */
-} TriPiAbiGenOptions;       /* total 64 B, align 8, zero padding */
+    /* Header milestone (16 B, offsets 0..15) */
+    uint32_t                 struct_size;       /* 16, 64, or 128 (sizeof(TriPiAbiGenOptions)) */
+    uint32_t                 abi_version;       /* caller ABI version (TRIPI_ENGINE_ABI_VERSION) */
+    uint64_t                 flags;             /* bitmask of TRIPI_ABI_GEN_OPT_FLAG_* (must be 0) */
+    /* ABI v1.1/v1.2 frozen prefix (48 B, offsets 16..63; total 64 B) */
+    uint64_t                 reserved[6];       /* must be zero in v1.1..v1.3 */
+    /* ABI v1.3 E4 sampler & logprob extensions (64 B, offsets 64..127; total 128 B) */
+    float                    min_p;             /* 0.0 = off, valid [0.0, 1.0] */
+    float                    typical_p;         /* 0.0 or 1.0 = off, valid [0.0, 1.0] */
+    float                    presence_penalty;  /* 0.0 = off, valid [-2.0, 2.0] */
+    float                    frequency_penalty; /* 0.0 = off, valid [-2.0, 2.0] */
+    int32_t                  penalty_window;    /* 0 = default (64), valid [0, 131072] */
+    int32_t                  top_logprobs;      /* 0..20 (requires logprobs == 1) */
+    uint32_t                 logprobs;          /* 0 = off, 1 = on */
+    uint32_t                 n_logit_biases;    /* 0..300 unique in-vocab entries */
+    const TriPiAbiLogitBias *logit_biases;      /* borrowed array [n_logit_biases] */
+    TriPiAbiLogprobCallback  logprob_cb;        /* optional per-token logprob callback */
+    void                    *logprob_user;      /* optional opaque user pointer for logprob_cb */
+    uint64_t                 reserved_v1_3;     /* must be zero in v1.3 */
+} TriPiAbiGenOptions;       /* total 128 B, align 8, zero padding */
 ```
 
 ```c
@@ -131,10 +177,10 @@ int tripi_abi_engine_generate_ids_ex(TriPiEngine *eng,
 
 **Strict validation & forward-compatibility semantics:**
 1. **`opts == NULL`:** Executes with exact `tripi_abi_engine_generate_ids()` behavior.
-2. **Recognized sizes only:** Reads only the 4-byte `struct_size` header first. In ABI v1.1, accepted sizes are `16` (`TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE`) and `64` (`TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE`). Any undersized, unrecognized intermediate, or oversized `struct_size` returns `-1` without invoking the backend or modifying `out_stats` / `out_ids_opt`.
-3. **Omitted fields default cleanly:** Only `opts->struct_size` bytes are copied into a default-initialized local `TriPiAbiGenOptions`; omitted trailing fields take their documented defaults without reading past the caller's allocation.
-4. **Supported versions only:** `opts->abi_version` must have `major == TRIPI_ENGINE_ABI_MAJOR` and `1 <= minor <= runtime_minor` (e.g., `v1.1` and `v1.2` are both accepted on a `v1.2` runtime). Version `0`, `v1.0` (predating `TriPiAbiGenOptions`), future minors (`v1.3+`), or wrong majors (`v2.0+`) return `-1`.
-5. **Fail-closed flags & reserved fields:** Unknown bits in `opts->flags` or non-zero entries in `opts->reserved[]` return `-1` cleanly so newer callers cannot have requested options silently ignored on an older runtime.
+2. **Recognized sizes only:** Reads only the 4-byte `struct_size` header first. In ABI v1.3, accepted sizes are `16` (`TRIPI_ABI_GEN_OPTIONS_HEADER_SIZE`), `64` (`TRIPI_ABI_GEN_OPTIONS_V1_1_SIZE`), and `128` (`TRIPI_ABI_GEN_OPTIONS_V1_3_SIZE`, `== sizeof(TriPiAbiGenOptions)`). Any undersized, unrecognized intermediate, or oversized `struct_size` returns `-1` without invoking the backend or modifying `out_stats` / `out_ids_opt`.
+3. **Omitted fields default cleanly:** Only `opts->struct_size` bytes are copied into a default-initialized local `TriPiAbiGenOptions`; omitted trailing fields (e.g., v1.3 sampler/logprob fields when a v1.1/v1.2 caller passes a 64-byte struct) take their documented defaults without reading past the caller's allocation.
+4. **Supported versions only:** `opts->abi_version` must have `major == TRIPI_ENGINE_ABI_MAJOR` and `1 <= minor <= runtime_minor` (e.g., `v1.1`, `v1.2`, and `v1.3` are all accepted on a `v1.3` runtime). Version `0`, `v1.0` (predating `TriPiAbiGenOptions`), future minors (`v1.4+`), or wrong majors (`v2.0+`) return `-1`.
+5. **Fail-closed flags & reserved fields:** Unknown bits in `opts->flags`, non-zero entries in `opts->reserved[]`, or non-zero `opts->reserved_v1_3` return `-1` cleanly so newer callers cannot have requested options silently ignored on an older runtime.
 
 ### 4.3 Example Usage (ABI v1.1 Consumer)
 
@@ -244,13 +290,13 @@ Required for any incompatible change: removing or renaming exported symbols, cha
 ### Host-Native Verification (x86_64 & AArch64 Cross-Check)
 
 ```bash
-# External client, partial linkage, SONAME/RPATH, symbol versions, and unmodified v1.0 binary vs v1.2 DSO:
+# External client, partial linkage, SONAME/RPATH, symbol versions, and unmodified v1.0 binary vs v1.3 DSO:
 make test-abi-smoke
 
-# Full LP64 layout assertions, guard bytes, tail padding, sized defaults, generate_ids_ex, and v1.2 tokenizer matrix (ASan+UBSan+LSan):
+# Full LP64 layout assertions, guard bytes, tail padding, sized defaults, v1.1/v1.3 generate_ids_ex, and v1.2 tokenizer matrix (ASan+UBSan+LSan):
 make test-abi-compat
 
-# Pure-Python ctypes binding layout parity (host + AArch64), wheel build/install, v1.0/v1.2 DSO negotiation, cancellation & exceptions:
+# Pure-Python ctypes binding layout parity (host + AArch64), wheel build/install, v1.0/v1.2/v1.3 DSO negotiation, cancellation & exceptions:
 make test-python-abi-unit
 
 # Compile-time AArch64 layout & offset verification for Cortex-A720:
@@ -262,4 +308,4 @@ zig cc -target aarch64-linux-gnu -mcpu=cortex_a720 -std=gnu11 -O2 \
 
 ### CIX P1 Hardware Verification (Live Model)
 
-On a CIX P1 board with a built `libtripi_engine.so.1`, build a v1.0 client against [`tests/host/abi_v1_0_snapshot.h`](../tests/host/abi_v1_0_snapshot.h) (`-DTRIPI_ABI_V1_0_STANDALONE_CLIENT`) and the v1.2 client [`tests/test_abi_client.c`](../tests/test_abi_client.c), then run with `TRIPI_ABI_TEST_MODEL=/path/to/model.gguf` to compare `create`, `info`, `vocab_size`, `encode`, `decode`, `decode_piece`, `generate_ids`, `generate_ids_ex`, and `stats` end-to-end against the new DSO. See [`docs/PYTHON.md`](PYTHON.md) for the matching Python wheel parity command.
+On a CIX P1 board with a built `libtripi_engine.so.1`, build a v1.0 client against [`tests/host/abi_v1_0_snapshot.h`](../tests/host/abi_v1_0_snapshot.h) (`-DTRIPI_ABI_V1_0_STANDALONE_CLIENT`) and the v1.3 client [`tests/test_abi_client.c`](../tests/test_abi_client.c), then run with `TRIPI_ABI_TEST_MODEL=/path/to/model.gguf` to compare `create`, `info`, `vocab_size`, `encode`, `decode`, `decode_piece`, `generate_ids`, `generate_ids_ex`, and `stats` end-to-end against the new DSO. See [`docs/PYTHON.md`](PYTHON.md) for the matching Python wheel parity command.

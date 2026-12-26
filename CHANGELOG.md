@@ -2,6 +2,28 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Parallel Host CI Execution (`scripts/ci_host_suites.sh`):** Added `--jobs N` / `-j N` CLI flag and `TRIPI_CI_JOBS` environment override (default `min(4, os.cpu_count() or 1)`, `--jobs 1` for serial) using `concurrent.futures.ThreadPoolExecutor` with per-entry isolated `TMPDIR`s, serialized `/tmp/tripi_deploy_val.*` lock guard, heavy-pole-first scheduling, and 100% deterministic manifest-ordered stdout and JSON reporting across all `98` entries.
+- **Post-`v2.0.0` Memory, Hybrid-State & Recall Foundations (`b0aa93d`, `ddadf9d`, `d32dee2`):** Added Hadamard 4-in-1 KV compression, lazy anonymous KV `mmap`, Bolt `FA_5_11_17_23` global-only zero-offset MKKV auto-routing (`TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO`), server-owned leased persistent hybrid handles (`X-TriPi-Hybrid-Lease` / `X-TriPi-Hybrid-Revoke`, zero-copy `TriPiHybridPageRef`), and Stage-0 typed recall pointer stubs with ephemeral vs. persistent invalidation.
+
+### Fixed
+- **Packaging & License Hygiene (`Makefile`, `packaging/build_deb.sh`, `packaging/package_tarball.sh`, `packaging/Dockerfile.arm64`, `bindings/python/`):**
+  - Installed static Web UI assets (`webui/{index.html,app.js,style.css}`) into `$(DESTDIR)$(DATADIR)/webui` (`$(PREFIX)/share/tripi/webui`, matching `TRIPI_INSTALL_DATADIR/webui` in `csrc/tripi_server_routes_files.c`) across `make install`/`uninstall`, `.deb`, release tarballs, and `packaging/Dockerfile.arm64`, with full staging and uninstall verification in `tests/host/test_packaging_unit.sh`.
+  - Resolved Python wheel license conflict in `bindings/python/pyproject.toml` and `bindings/python/build_wheel.py` (`MIT` -> `Apache-2.0`, matching root `LICENSE`).
+- **Build Hygiene (`Makefile`, `tests/host/test_ci_gates.sh`):**
+  - Guarded parse-time `$(shell $(call UPDATE_STAMP,...))` writes in `Makefile` against `make -n` dry-runs (`MAKE_DRY_RUN`) and non-build goals so `make -n` creates zero files or directories (verified by `test_ci_gates.sh`).
+  - Added `csrc/tripi_v4_families.h` to installed `PUB_HDRS` so all exported `TriPi::v4` family APIs ship with an installed standalone header.
+  - Added `-Wl,--no-undefined` to `LINK_SHLIB` for release DSOs (gated off for `-fsanitize=` builds).
+  - Synced `test-hybridstate-route-unit` TSan coverage in `scripts/ci_host_suites.sh` and `docs/CI_AND_TESTING.md`.
+- **Benchmark Truth & Documentation Sync (`README.md`, `AGENTS.md`, `docs/`):**
+  - Split mixed highlight rows in `README.md` (separating Gemma-4 `fast` plain vs. spec, Qwen3.5 `accel-plain` vs. Qwen4 `UD-IQ4_NL` CPU-only), tagged `gpt-oss-120b` as `(hist)`, specified `256x256` 4-step on Ideogram 4, and clarified `0 skipped` applies to the `96` staged targets alongside `17` preserved historical and `5` unstaged registry entries.
+  - Reconciled `docs/BENCHMARKS.md` prose bullets and `docs/models/{bonsai-2.5-27b,smolswarm-9b,qwen3.5-35b-a3b}.md` CLI comments with live `v2.0.0` `runs=3` medians in `bench/scoreboard.json`, noted the unrecorded `npu_jobs: 0` scheduler-batch telemetry counter on `gemma4-*-accel-batch4`, and added an honest `v2.0.0` vs. historical `v1.x` delta summary.
+  - Updated `docs/C_ABI.md` to live ABI **v1.3** (`128 B` `TriPiAbiGenOptions` and E4 sampler/logprob types), updated `docs/LONG_CONTEXT_AND_RECALL.md` for `FA_5_11_17_23` auto-routing and `vt_multihop` strict `all_match` (`5.0%`, `1/20`) alongside partial credit (`52.5%`), converted 8 broken pre-`v2.0.0` `../csrc/tripi_v2.c` links in `docs/RESEARCH_SGF_AND_SOLOSPEC.md` to backticked historical references, updated stale layout filenames/symbols in `AGENTS.md`, and documented explicit scope boundaries for PDF (`docs/DOCUMENT_INPUT_AND_WEBUI.md`), Ollama Hub (`docs/OLLAMA_HUB_AND_BLOBS.md`), Audio WAV/PCM (`docs/AUDIO_AND_VIDEO_PROTOTYPES.md`), and Ideogram 4 `HTTP 501` (`docs/IMAGE_EDITS_AND_VARIATIONS.md`).
+
+---
+
 ## [2.0.0]
 
 TriPi `v2.0.0` completes Phases 0–6 of the `v2.0` architectural unification, security hardening, multimodal/audio/video expansion, and live CIX P1 (Sky1 / CD8180) hardware verification (`37` models / `113` targets in `bench/scoreboard.json`, `98` portable host manifest entries, `170` AArch64 cross-check TUs, `33` Valhall SPIR-V shaders, strictly `25` public ABI symbols in `libtripi_engine.so.1`, and `0` allowlisted reachability items).

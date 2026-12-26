@@ -45,6 +45,13 @@ Every input buffer is treated as hostile, untrusted data:
 6. **UTF-8 Integrity & Clean Truncation:** Extracted text handles PDF literal escapes, octal escapes, hex strings, UTF-16BE BOM (`FE FF`), valid UTF-8, and PDFDocEncoding fallback, strips embedded NULs and non-whitespace control characters, and snaps character-budget clipping strictly on UTF-8 codepoint boundaries (`page.truncated = true`, or `TRIPI_PDF_ERR_CHAR_BUDGET` when `reject_on_char_truncation = true`).
 7. **Library Safety & Concurrency:** Zero `abort()`/`exit()` calls and zero mutable global state — `csrc/tripi_pdf.c` is fully reentrant and TSan-clean under concurrent worker threads.
 
+### Supported PDF Subset & Known Scope Boundaries
+
+`csrc/tripi_pdf.c` intentionally implements a bounded, zero-dependency text-extraction subset rather than a full PDF renderer:
+
+- **Supported:** Uncompressed streams, `/ASCIIHexDecode`, `/ASCII85Decode`, `/FlateDecode` with `/DecodeParms /Predictor <= 1` (no PNG/TIFF predictor post-processing), classic `xref` tables and basic `/Type /XRef` streams, and text encoded with PDF literal/octal/hex strings, UTF-16BE BOM, UTF-8, or PDFDocEncoding.
+- **Out of scope / fail closed:** Compressed object streams (`/ObjStm` — rejected with `TRIPI_PDF_ERR_UNSUPPORTED_FILTER`, HTTP `415`), `/DecodeParms /Predictor > 1` (`415`), custom `/ToUnicode` or CMap font glyph remapping (PDFs relying on custom CMap tables or scanned image-only pages are not OCR'd or CMap-decoded), encrypted PDFs (`/Encrypt` / `/Crypt`, HTTP `422`), and `/LZWDecode`, `/JBIG2Decode`, `/CCITTFaxDecode`, `/DCTDecode`, or `/JPXDecode` filters (`415`).
+
 ### Page Provenance & Non-Executable Document Framing
 
 Each extracted page is represented by `TriPiPdfPage`:

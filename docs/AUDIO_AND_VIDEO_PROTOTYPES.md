@@ -40,6 +40,12 @@ Both modules are standalone pure-C11 libraries with C++17-compatible headers, ze
 - **Strict `/v1/audio/speech` Validation (`tripi_audio_tts_parse_speech_request`):** Uses `TRIPI_JSON_PARSE_STRICT` (rejecting duplicate keys, embedded NULs, invalid UTF-8, and non-finite numbers), enforces a strict top-level key allowlist (`model`, `input`, `voice`, `response_format`, `speed`), validates `speed in [0.25, 4.0]`, checks `voice` against the verified `TriPiTtsVoiceAsset` registry, rejects unsupported output codecs (currently `wav` and raw `pcm` only; no unverified MP3/Opus claims), and runs bounded UTF-8 whitespace normalization (`tripi_audio_tts_normalize_text`, default `<= 4096` bytes, hard cap `16384`).
 - **Two-Stage Injectable Pipeline (`tripi_audio_tts_run`):** Separates acoustic generation (`TriPiTtsAcousticFn`) from waveform decoding (`TriPiTtsVocoderFn`), checking atomic cancellation (`TriPiAudioCancelToken`) between stages and during PCM16/WAV encoding (`tripi_audio_wav_encode_pcm16`), enforcing both `max_duration_s` (`<= 300 s`) and `max_output_bytes` before allocation, and recording `RTF` and `output_sha256`.
 
+### 1.4 Supported Audio Formats & Scope Boundaries
+
+- **ASR input (`/v1/audio/transcriptions`, `/v1/audio/translations`):** Supports **uncompressed RIFF/WAVE (`WAV`) input only** (PCM16, IEEE float32, or `WAVE_FORMAT_EXTENSIBLE`, up to 8 channels downmixed to mono 16 kHz). Compressed audio containers (`mp3`, `opus`, `ogg`, `flac`, `m4a`, `webm`) are not decoded and fail closed; clients should transcode to WAV beforehand. Supported response formats: `json`, `text`, `verbose_json`, `srt`, and `vtt`.
+- **TTS output (`/v1/audio/speech`):** Supports **`wav` and raw `pcm` (`PCM16`) output only** (`response_format`: `"wav"` or `"pcm"`). Compressed codecs (`mp3`, `opus`, `aac`, `flac`) are unsupported and rejected with HTTP `400`.
+- **Shipped `v2.0.0` CIX P1 audio backends:** Live Pure-C `Whisper` (`small` and `large-v3-turbo`) ASR and `Kokoro-82M` `24 kHz` TTS benchmarks and usage are documented in [Whisper](models/whisper.md) and [Kokoro-82M](models/kokoro-82m.md); the codec scope boundaries above apply equally to the live HTTP routes in `csrc/tripi_server_routes_audio.c`.
+
 ---
 
 ## 2. X8 — Short Video Generation Memory Budgeter & Linlon Guard

@@ -22,6 +22,7 @@ EXPORTS_DIR="${ROOT}/csrc/exports"
 EXPORT_MAP=""
 JSON_OUT=""
 FILTER=""
+JOBS="${TRIPI_CI_JOBS:-}"
 CHECK_MANIFEST_ONLY=0
 CHECK_EXPORTS_ONLY=0
 REQUIRE_URING=0
@@ -32,6 +33,7 @@ usage() {
 Usage: scripts/ci_host_suites.sh [options]
   --json FILE             Write machine-readable JSON report to FILE
   --filter SUBSTR         Run only manifest entries whose ID contains SUBSTR (must match >= 1)
+  --jobs N, -j N          Run up to N manifest entries in parallel (default: TRIPI_CI_JOBS or min(4, nproc); 1 = serial)
   --check-manifest-only   Validate manifest, Makefile (+ mk/*.mk) sync, all export maps, and inventory only
   --check-exports [PATH]  Validate export map contract (all csrc/exports/*.map by default, or single map/dir PATH)
   --exports-dir DIR       Override csrc/exports directory (for export-gate testing)
@@ -47,6 +49,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --json)                JSON_OUT="$2"; shift 2 ;;
         --filter)              FILTER="$2"; shift 2 ;;
+        --jobs|-j)             JOBS="$2"; shift 2 ;;
+        --jobs=*)              JOBS="${1#--jobs=}"; shift ;;
         --check-manifest-only) CHECK_MANIFEST_ONLY=1; shift ;;
         --check-exports)
             CHECK_EXPORTS_ONLY=1
@@ -72,10 +76,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-export ROOT MAKEFILE_PATH SECTION9_SCRIPT EXPORTS_DIR EXPORT_MAP JSON_OUT FILTER
+export ROOT MAKEFILE_PATH SECTION9_SCRIPT EXPORTS_DIR EXPORT_MAP JSON_OUT FILTER JOBS
 export CHECK_MANIFEST_ONLY CHECK_EXPORTS_ONLY REQUIRE_URING CC_BIN
 
 python3 - <<'PYEOF'
+import concurrent.futures
 import json
 import os
 import platform
@@ -84,6 +89,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.environ["ROOT"]
@@ -93,6 +99,18 @@ EXPORTS_DIR = os.environ["EXPORTS_DIR"]
 EXPORT_MAP = os.environ["EXPORT_MAP"]
 JSON_OUT = os.environ["JSON_OUT"]
 FILTER = os.environ["FILTER"]
+JOBS_RAW = os.environ.get("JOBS", "").strip()
+if JOBS_RAW:
+    try:
+        JOBS = int(JOBS_RAW)
+    except ValueError:
+        sys.stderr.write(f"error: invalid --jobs / TRIPI_CI_JOBS value: {JOBS_RAW!r} (expected positive integer)\n")
+        sys.exit(2)
+    if JOBS < 1:
+        sys.stderr.write(f"error: --jobs / TRIPI_CI_JOBS must be >= 1 (got {JOBS})\n")
+        sys.exit(2)
+else:
+    JOBS = min(4, os.cpu_count() or 1)
 CHECK_MANIFEST_ONLY = os.environ["CHECK_MANIFEST_ONLY"] == "1"
 CHECK_EXPORTS_ONLY = os.environ["CHECK_EXPORTS_ONLY"] == "1"
 REQUIRE_URING = os.environ["REQUIRE_URING"] == "1"
@@ -105,7 +123,7 @@ META_TEST_TARGETS = {"test-ci-gates"}
 MAKE_MANIFEST = [
     ("test-cascade-hybrid-unit",        "ASan+UBSan+LSan"),
     ("test-qwen4-hybrid-unit",          "ASan+UBSan+LSan"),
-    ("test-hybridstate-route-unit",     "ASan+UBSan+LSan"),
+    ("test-hybridstate-route-unit",     "ASan+UBSan+LSan, TSan"),
     ("test-cascade-server-renderer",    "ASan+UBSan+LSan"),
     ("test-r8-unit",                   "ASan+UBSan+LSan, TSan"),
     ("test-wire-models",               "ASan+UBSan+LSan"),
@@ -623,6 +641,7 @@ def collect_provenance(makefile_text, loaded_makefiles):
         "git_dirty": git_dirty,
         "host_os": f"{platform.system()} {platform.release()} {platform.machine()}",
         "cpus": os.cpu_count(),
+        "jobs": JOBS,
         "cc": cmd_out([CC_BIN, "--version"]).splitlines()[0] if shutil.which(CC_BIN) else f"missing:{CC_BIN}",
         "clang": cmd_out(["clang", "--version"]).splitlines()[0] if shutil.which("clang") else "unavailable",
         "zig": cmd_out(["zig", "version"]) if shutil.which("zig") else "unavailable",
@@ -690,7 +709,7 @@ print("=== TriPi Portable Host Verification Manifest ===")
 print(f"Revision : {prov['git_short']} ({prov['git_head']}) branch={prov['git_branch']} dirty={prov['git_dirty']}")
 print(f"Worktree : {prov['worktree']} (makefiles: {', '.join(prov['makefiles_loaded'])})")
 print(f"Version  : VERSION={ver['version_file']} header={ver['header_str']} ({'OK' if ver['ok'] else 'MISMATCH'})")
-print(f"Host     : {prov['host_os']} ({prov['cpus']} CPUs)")
+print(f"Host     : {prov['host_os']} ({prov['cpus']} CPUs, jobs={JOBS})")
 print(f"Toolchain: CC={prov['cc']} | zig={prov['zig']} | glslc={prov['glslc']} | glslangValidator={prov['glslangValidator']} | python3={prov['python3']}")
 print(
     f"Devices  : /dev/aipu={prov['devices']['dev_aipu']} renderD128={prov['devices']['dev_dri_renderD128']} "
@@ -755,7 +774,28 @@ n_pass = 0
 n_fail = 0
 n_unexp_skip = 0
 
+# Long-running targets dispatched first under parallel execution so they never
+# create an idle tail at the end while stdout and JSON remain 100% deterministic
+# in strict manifest order (1..len(entries)).
+HEAVY_FIRST = {
+    "test-server-e2e-unit",
+    "test-abi-smoke",
+    "test-v4-families-unit",
+    "test-sched-unit",
+    "test-deploy-validation-unit",
+    "test-packaging-unit",
+    "test-python-abi-unit",
+    "test-multi-instance",
+    "test-fuzz-corpus",
+}
+# test-deploy-validation-unit snapshots /tmp/tripi_deploy_val.* before/after its run,
+# which dry-run:deploy-validation (scripts/run_deploy_validation.sh) also creates.
+# Serialize only those two entries against each other when running concurrently.
+DEPLOY_VAL_LOCK_IDS = {"test-deploy-validation-unit", "dry-run:deploy-validation"}
+deploy_val_lock = threading.Lock()
+
 tmpdir = tempfile.mkdtemp(prefix="tripi_ci_host_")
+wall_t0 = time.monotonic()
 try:
     base_env = os.environ.copy()
     base_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -763,98 +803,109 @@ try:
     base_env.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
     base_env.setdefault("TSAN_OPTIONS", "halt_on_error=1")
 
-    print(f"\nRunning {len(entries)} host manifest entries...")
-    for idx, entry in enumerate(entries, 1):
+    def run_single_entry(idx, entry):
         eid = entry["id"]
-        t0 = time.monotonic()
-        rc = 0
-        out = ""
-        err_note = ""
+        safe_id = re.sub(r"[^A-Za-z0-9_]", "_", eid)
+        entry_tmp = os.path.join(tmpdir, f"e{idx:03d}_{safe_id}")
+        os.makedirs(entry_tmp, exist_ok=True)
+        entry_env = dict(base_env)
+        entry_env["TMPDIR"] = entry_tmp
 
-        if entry["kind"] == "make":
-            cmd = ["make", "--no-print-directory", "-C", ROOT, "-f", MAKEFILE_PATH, f"CC={CC_BIN}", entry["target"]]
-            p = subprocess.run(cmd, cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            rc = p.returncode
-            out = p.stdout
-        elif entry["kind"] == "c_build":
-            bin_path = os.path.join(tmpdir, re.sub(r"[^A-Za-z0-9_]", "_", eid))
-            c_cmd = [
-                CC_BIN,
-                f"-std={entry['std']}",
-                entry["opt"],
-                "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined",
-                *entry.get("extra", []),
-                f"-I{os.path.join(ROOT, 'csrc')}",
-                *[os.path.join(ROOT, s) for s in entry["srcs"]],
-                *entry["libs"],
-                "-o", bin_path,
-            ]
-            pc = subprocess.run(c_cmd, cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            out = pc.stdout
-            if pc.returncode != 0:
-                rc = pc.returncode
-                err_note = "compile failed"
-            else:
-                pr = subprocess.run([bin_path], cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                rc = pr.returncode
-                out += pr.stdout
-        elif entry["kind"] == "dry_run":
-            p = subprocess.run(entry["cmd"], cwd=ROOT, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            rc = p.returncode
-            out = p.stdout
-            if rc == 0:
-                try:
-                    if eid == "dry-run:deploy-validation":
-                        j_start = out.find("\n{")
-                        j_end = out.rfind("\n}")
-                        if j_start < 0 or j_end <= j_start:
-                            raise ValueError("missing JSON manifest block")
-                        parsed = json.loads(out[j_start + 1 : j_end + 2])
-                        safety = parsed.get("safety_invariants") or {}
-                        if (
-                            parsed.get("overall_status") != "DRY_RUN_PASS"
-                            or parsed.get("dry_run") is not True
-                            or safety.get("forced_kill_used") is not False
-                            or safety.get("board_unsafe") is not False
-                            or safety.get("aipu_devfreq_touched") is not False
-                            or safety.get("secret_redaction_verified") is not True
-                        ):
-                            rc = 1
-                            err_note = "deploy-validation dry-run manifest contract failed"
-                    elif eid == "dry-run:replica-router-economics":
-                        parsed = json.loads(out)
-                        if (
-                            parsed.get("schema") != "tripi.x5.economics_probe.v1"
-                            or not isinstance(parsed.get("curves"), list)
-                            or len(parsed["curves"]) == 0
-                        ):
-                            rc = 1
-                            err_note = "replica-router economics probe JSON contract failed"
-                    else:
-                        parsed = json.loads(out)
-                        if parsed.get("pass") is not True:
-                            rc = 1
-                            err_note = "dry-run JSON pass != true"
-                except Exception as ex:
-                    rc = 1
-                    err_note = f"invalid dry-run JSON: {ex}"
+        def _execute():
+            t0 = time.monotonic()
+            rc = 0
+            out = ""
+            err_note = ""
 
-        dt = round(time.monotonic() - t0, 2)
+            if entry["kind"] == "make":
+                cmd = ["make", "--no-print-directory", "-C", ROOT, "-f", MAKEFILE_PATH, f"CC={CC_BIN}", entry["target"]]
+                p = subprocess.run(cmd, cwd=ROOT, env=entry_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                rc = p.returncode
+                out = p.stdout
+            elif entry["kind"] == "c_build":
+                bin_path = os.path.join(entry_tmp, safe_id)
+                c_cmd = [
+                    CC_BIN,
+                    f"-std={entry['std']}",
+                    entry["opt"],
+                    "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined",
+                    *entry.get("extra", []),
+                    f"-I{os.path.join(ROOT, 'csrc')}",
+                    *[os.path.join(ROOT, s) for s in entry["srcs"]],
+                    *entry["libs"],
+                    "-o", bin_path,
+                ]
+                pc = subprocess.run(c_cmd, cwd=ROOT, env=entry_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                out = pc.stdout
+                if pc.returncode != 0:
+                    rc = pc.returncode
+                    err_note = "compile failed"
+                else:
+                    pr = subprocess.run([bin_path], cwd=ROOT, env=entry_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    rc = pr.returncode
+                    out += pr.stdout
+            elif entry["kind"] == "dry_run":
+                p = subprocess.run(entry["cmd"], cwd=ROOT, env=entry_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                rc = p.returncode
+                out = p.stdout
+                if rc == 0:
+                    try:
+                        if eid == "dry-run:deploy-validation":
+                            j_start = out.find("\n{")
+                            j_end = out.rfind("\n}")
+                            if j_start < 0 or j_end <= j_start:
+                                raise ValueError("missing JSON manifest block")
+                            parsed = json.loads(out[j_start + 1 : j_end + 2])
+                            safety = parsed.get("safety_invariants") or {}
+                            if (
+                                parsed.get("overall_status") != "DRY_RUN_PASS"
+                                or parsed.get("dry_run") is not True
+                                or safety.get("forced_kill_used") is not False
+                                or safety.get("board_unsafe") is not False
+                                or safety.get("aipu_devfreq_touched") is not False
+                                or safety.get("secret_redaction_verified") is not True
+                            ):
+                                rc = 1
+                                err_note = "deploy-validation dry-run manifest contract failed"
+                        elif eid == "dry-run:replica-router-economics":
+                            parsed = json.loads(out)
+                            if (
+                                parsed.get("schema") != "tripi.x5.economics_probe.v1"
+                                or not isinstance(parsed.get("curves"), list)
+                                or len(parsed["curves"]) == 0
+                            ):
+                                rc = 1
+                                err_note = "replica-router economics probe JSON contract failed"
+                        else:
+                            parsed = json.loads(out)
+                            if parsed.get("pass") is not True:
+                                rc = 1
+                                err_note = "dry-run JSON pass != true"
+                    except Exception as ex:
+                        rc = 1
+                        err_note = f"invalid dry-run JSON: {ex}"
+
+            dt = round(time.monotonic() - t0, 2)
+            return rc, out, err_note, dt
+
+        if eid in DEPLOY_VAL_LOCK_IDS:
+            with deploy_val_lock:
+                rc, out, err_note, dt = _execute()
+        else:
+            rc, out, err_note, dt = _execute()
+
+        shutil.rmtree(entry_tmp, ignore_errors=True)
         unexp_skips, exp_skips = detect_skips(eid, out, has_uring_hdr)
 
         if rc != 0:
             status = "FAIL"
-            n_fail += 1
         elif unexp_skips:
             status = "FAIL_SKIP"
-            n_fail += 1
-            n_unexp_skip += len(unexp_skips)
         else:
             status = "PASS"
-            n_pass += 1
 
-        results.append({
+        rec = {
             "index": idx,
             "group": entry["group"],
             "id": eid,
@@ -865,7 +916,7 @@ try:
             "unexpected_skips": unexp_skips,
             "expected_notes": exp_skips,
             "error_note": err_note,
-        })
+        }
 
         note_s = ""
         if exp_skips:
@@ -874,12 +925,53 @@ try:
             note_s = f" (UNEXPECTED SKIP: {unexp_skips[0]})"
         elif err_note:
             note_s = f" ({err_note})"
-        print(f"  [{status:9s}] {idx:2d}/{len(entries):2d} {eid:36s} | {entry['sanitizer']:48s} | {dt:6.2f}s{note_s}", flush=True)
-        if status != "PASS":
+        return idx, rec, out, note_s
+
+    def emit_entry(idx, rec, out, note_s):
+        global n_pass, n_fail, n_unexp_skip
+        if rec["status"] == "PASS":
+            n_pass += 1
+        else:
+            n_fail += 1
+            if rec["status"] == "FAIL_SKIP":
+                n_unexp_skip += len(rec["unexpected_skips"])
+        results.append(rec)
+        print(
+            f"  [{rec['status']:9s}] {idx:2d}/{len(entries):2d} {rec['id']:36s} | "
+            f"{rec['sanitizer']:48s} | {rec['duration_s']:6.2f}s{note_s}",
+            flush=True,
+        )
+        if rec["status"] != "PASS":
             tail = "\n".join(out.splitlines()[-30:])
-            print(f"--- output tail for {eid} ---\n{tail}\n--- end {eid} ---", file=sys.stderr, flush=True)
+            print(f"--- output tail for {rec['id']} ---\n{tail}\n--- end {rec['id']} ---", file=sys.stderr, flush=True)
+
+    effective_jobs = min(JOBS, len(entries)) if entries else 1
+    print(f"\nRunning {len(entries)} host manifest entries (jobs={effective_jobs})...")
+    if effective_jobs <= 1:
+        for idx, entry in enumerate(entries, 1):
+            emit_entry(*run_single_entry(idx, entry))
+    else:
+        indexed = list(enumerate(entries, 1))
+        # Submit heaviest poles first (up to effective_jobs - 1 if possible so index 1..k start
+        # streaming immediately alongside the long-running e2e/smoke targets).
+        heavy = [(i, e) for i, e in indexed if e["id"] in HEAVY_FIRST]
+        normal = [(i, e) for i, e in indexed if e["id"] not in HEAVY_FIRST]
+        submit_order = heavy[:1] + normal[: max(1, effective_jobs - 1)] + heavy[1:] + normal[max(1, effective_jobs - 1) :]
+
+        completed = {}
+        next_emit = 1
+        with concurrent.futures.ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+            futs = [pool.submit(run_single_entry, idx, entry) for idx, entry in submit_order]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, rec, out, note_s = fut.result()
+                completed[idx] = (rec, out, note_s)
+                while next_emit in completed:
+                    c_rec, c_out, c_note = completed.pop(next_emit)
+                    emit_entry(next_emit, c_rec, c_out, c_note)
+                    next_emit += 1
 finally:
     shutil.rmtree(tmpdir, ignore_errors=True)
+wall_dt = round(time.monotonic() - wall_t0, 2)
 
 by_group = {}
 for r in results:
@@ -896,7 +988,7 @@ for g in ("make", "section9", "standalone", "dry_run"):
     if g in by_group:
         st = by_group[g]
         print(f"  {g:12s}: {st['pass']}/{st['total']} passed, {st['fail']} failed")
-print(f"  TOTAL       : {n_pass}/{len(results)} passed, {n_fail} failed, {n_unexp_skip} unexpected skips")
+print(f"  TOTAL       : {n_pass}/{len(results)} passed, {n_fail} failed, {n_unexp_skip} unexpected skips (wall={wall_dt:.2f}s, jobs={effective_jobs})")
 print(f"  BOARD GATE  : PENDING (live csrc/tripi_test.c has {inv['registered_total']} registered cases; run make strict-test on CIX P1)")
 
 report = {
@@ -908,6 +1000,8 @@ report = {
         "passed": n_pass,
         "failed": n_fail,
         "unexpected_skips": n_unexp_skip,
+        "wall_duration_s": wall_dt,
+        "jobs": effective_jobs,
         "by_group": by_group,
     },
     "entries": results,

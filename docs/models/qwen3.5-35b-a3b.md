@@ -31,7 +31,7 @@ gunzip -c tripi_moe_qwen35-qwen4-35b_nl40_H2048_FF512_NE256_K8_split128.tnpu.gz 
 ### Recommended `tripi-cli`
 
 ```bash
-# Recommended: 8x A720 CPU + Q8_0 KV + PLD (104-108 pp512, 17.34+ tg128, 9.5 GiB RSS)
+# Recommended: 8x A720 CPU + Q8_0 KV + PLD (103.76 pp512, 16.58 tg128 CPU plain, 9.49 GiB RSS)
 ./build/tripi-cli -m /path/to/Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf \
   --kv-type q8_0 --pld --threads 8 --tmax 8192 --chat \
   -p "Explain cache locality on ARMv9 CPUs." -n 128
@@ -65,8 +65,8 @@ Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `8x A
 
 ## Model-Specific Notes & Gotchas
 
-- **CPU vs NPU trade-off:** Pure `8x A720` CPU matches or slightly beats NPU+CPU on `UD-IQ2_XXS` (`17.34` vs `17.05 tok/s` `tg128`, `104.29` vs `105.47 tok/s` `pp512`) while saving `10.94 GiB` of NPU WBUF RAM and `~9.6 s` of NPU open time.
-- **Drafter choice:** DSpark (`k=2`) shines on math/structured prompts (up to `22.21 tok/s` math), but on `diverse_512` prose (`tau=1.95`) plain CPU (`17.34 tok/s`) or `--pld` (`21.94* tok/s` on structured text) is faster and uses zero extra drafter RAM.
+- **CPU vs NPU trade-off:** Pure `8x A720` CPU (`qwen3.5-35b-a3b-cpu-plain`) beats NPU+CPU on `pp512` (`103.76` vs `79.42 tok/s`) and virtually ties `tg128` (`16.58` vs `16.63 tok/s`) on `UD-IQ2_XXS` while saving `10.94 GiB` of NPU WBUF RAM and `~8.6 s` of NPU open time.
+- **Drafter choice:** DSpark (`k=2`) shines on math/structured prompts (up to `22.21 tok/s` math in historical `v1.x` runs), but on `v2.0.0` `diverse_512` prose (`tau=1.19`, `15.31*` CPU / `14.75*` NPU) plain CPU (`16.58 tok/s`) or `--pld` is faster and uses zero extra drafter RAM.
 - **Always use `--kv-type q8_0`:** Cuts 32K KV RAM to `26.56 MiB` bounded (`KL 0.000112`) and keeps `tmax=2048` KV at `21.25 MiB`.
 - **Tool calling & vision:** Supports Qwen3.5 XML tool calling in `tripi-server` and multimodal vision (`--mmproj`, `420.7 ms` ViT @ `256x256`).
 - **Continuous batching:** `B=4` NEON decode reaches `31.16 agg tok/s` (`2.21x` scaling). Static `--max-batch 8` scales monotonically to `28.42 agg tok/s` greedy (`25.25` sampled), so `TRIPI_SCHED_ADAPTIVE_B=0` and `TRIPI_GPU_SHARED=0` stay default OFF (`8x A720` CPU shared-expert beats M=1 GPU offload).

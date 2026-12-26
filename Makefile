@@ -57,9 +57,10 @@ SAN_PIC      := $(BUILD_SAN)/obj_pic
 SAN_ENG      := $(BUILD_SAN)/obj_eng
 SAN_TEST_OBJ := $(BUILD_SAN)/obj_tests
 
-SHADERS   := $(wildcard shaders/*.comp)
-SPVS      := $(patsubst shaders/%.comp,$(BUILD)/%.spv,$(SHADERS))
-RECIPES   := $(wildcard recipes/*.json)
+SHADERS     := $(wildcard shaders/*.comp)
+SPVS        := $(patsubst shaders/%.comp,$(BUILD)/%.spv,$(SHADERS))
+RECIPES     := $(wildcard recipes/*.json)
+WEBUI_FILES := webui/index.html webui/app.js webui/style.css
 SQ          := '
 SQ_ESC      := '\''
 SH_QUOTE     = '$(subst $(SQ),$(SQ_ESC),$(1))'
@@ -83,13 +84,18 @@ printf '%s\n' $(call SH_QUOTE,$(2)) > "$$tmp"; \
 if cmp -s "$$tmp" "$(1)" 2>/dev/null; then rm -f "$$tmp"; else mv -f "$$tmp" "$(1)"; fi
 endef
 
-ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)
+MAKE_DRY_RUN    := $(findstring n,$(firstword -$(MAKEFLAGS)))
+NON_BUILD_GOALS := clean uninstall check-version check-docs ci-host ci-crosscheck test-ci-gates test-% fuzz fuzz-smoke wheel
+
+ifeq ($(MAKE_DRY_RUN),)
+ifneq ($(if $(MAKECMDGOALS),$(filter-out $(NON_BUILD_GOALS),$(MAKECMDGOALS)),all),)
 $(shell $(call UPDATE_STAMP,$(CFLAGS_STAMP),$(CC_CMD) $(CFLAGS)))
 $(shell $(call UPDATE_STAMP,$(PICFLAGS_STAMP),$(CC_CMD) $(CFLAGS) $(PIC_CFLAGS) -DTRIPI_QUANT_USE_COMMON))
 $(shell $(call UPDATE_STAMP,$(PROV_STAMP),$(GIT_REV) $(CFLAGS)))
 ifneq ($(filter sanitize $(BUILD_SAN)/%,$(MAKECMDGOALS)),)
 $(shell $(call UPDATE_STAMP,$(SANFLAGS_STAMP),$(CC_CMD) $(SAN_FLAGS)))
 $(shell $(call UPDATE_STAMP,$(SANPIC_STAMP),$(CC_CMD) $(SAN_FLAGS) $(PIC_CFLAGS) -DTRIPI_QUANT_USE_COMMON))
+endif
 endif
 endif
 
@@ -153,7 +159,7 @@ BENCHES := $(BUILD)/arch_bench \
 
 # Installed public headers matching the installed shared libraries (all self-contained in INCLUDEDIR)
 PUB_HDRS := csrc/tripi_version.h csrc/tripi_engine_abi.h csrc/tripi_lora_types.h csrc/tripi_stream.h csrc/tripi_stream_policy.h csrc/tripi_v4.h \
-            csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
+            csrc/tripi_v4_families.h csrc/tripi_kv.h csrc/tripi_kv_hadamard.h csrc/tripi_npu.h csrc/tripi_cix.h csrc/tripi_vision.h \
             csrc/tripi_vpu.h csrc/tripi_recall.h
 
 .PHONY: all clean check-version check-docs test strict-test bench install install-tools uninstall \
@@ -213,7 +219,7 @@ $(TEST_OBJ)/%.o: tests/%.c $(CFLAGS_STAMP) | $(TEST_OBJ)
 
 # ---- Shared libraries (explicit .so.$(SOVERSION) real targets + .so symlink rules) ----
 define LINK_SHLIB
-	$(CC) $(1) -shared -Wl,-soname,$(notdir $@) -Wl,--version-script=$(2) $(3) -o $@ $(4)
+	$(CC) $(1) -shared -Wl,-soname,$(notdir $@) -Wl,--version-script=$(2) $(if $(findstring -fsanitize=,$(1)),,-Wl,--no-undefined) $(3) -o $@ $(4)
 endef
 
 $(BUILD)/libtripi_%.so: $(BUILD)/libtripi_%.so.$(SOVERSION)
@@ -346,7 +352,7 @@ install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
 	vmaj=$$(printf '%s' "$$ver" | cut -d. -f1); \
 	vmin=$$(printf '%s' "$$ver" | cut -d. -f2); \
 	vpat=$$(printf '%s' "$$ver" | cut -d. -f3 | sed 's/[^0-9].*//'); \
-	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(CMAKEDIR)" "$(DESTDIR)$(DATADIR)/shaders" "$(DESTDIR)$(DATADIR)/recipes" "$(DESTDIR)$(INCLUDEDIR)"; \
+	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(LIBDIR)" "$(DESTDIR)$(PKGCONFIGDIR)" "$(DESTDIR)$(CMAKEDIR)" "$(DESTDIR)$(DATADIR)/shaders" "$(DESTDIR)$(DATADIR)/recipes" "$(DESTDIR)$(DATADIR)/webui" "$(DESTDIR)$(INCLUDEDIR)"; \
 	install -m 0755 $(BINS) "$(DESTDIR)$(BINDIR)/"; \
 	for name in $(LIB_NAMES); do \
 	  install -m 0755 "$(BUILD)/libtripi_$$name.so.$(SOVERSION)" "$(DESTDIR)$(LIBDIR)/"; \
@@ -354,6 +360,7 @@ install: check-version $(SPVS) $(LIBS_SO) $(LIBS) $(BINS)
 	done; \
 	install -m 0644 $(SPVS) "$(DESTDIR)$(DATADIR)/shaders/"; \
 	install -m 0644 $(RECIPES) "$(DESTDIR)$(DATADIR)/recipes/"; \
+	install -m 0644 $(WEBUI_FILES) "$(DESTDIR)$(DATADIR)/webui/"; \
 	install -m 0644 $(PUB_HDRS) "$(DESTDIR)$(INCLUDEDIR)/"; \
 	sed -e 's|@PREFIX@|$(PC_PREFIX)|g' -e "s|@VERSION@|$$ver|g" -e "s|@SOVERSION@|$(SOVERSION)|g" packaging/tripi.pc.in > "$(DESTDIR)$(PKGCONFIGDIR)/tripi.pc"; \
 	sed -e "s|@VERSION@|$$ver|g" -e "s|@VERSION_MAJOR@|$$vmaj|g" -e "s|@VERSION_MINOR@|$$vmin|g" -e "s|@VERSION_PATCH@|$$vpat|g" -e "s|@SOVERSION@|$(SOVERSION)|g" packaging/TriPiConfig.cmake.in > "$(DESTDIR)$(CMAKEDIR)/TriPiConfig.cmake"; \
@@ -371,6 +378,7 @@ uninstall:
 	for name in $(LIB_NAMES); do rm -f "$(DESTDIR)$(LIBDIR)/libtripi_$$name.so.$(SOVERSION)" "$(DESTDIR)$(LIBDIR)/libtripi_$$name.so"; done; \
 	for s in $(notdir $(SPVS)); do rm -f "$(DESTDIR)$(DATADIR)/shaders/$$s"; done; \
 	for r in $(notdir $(RECIPES)); do rm -f "$(DESTDIR)$(DATADIR)/recipes/$$r"; done; \
+	for w in $(notdir $(WEBUI_FILES)); do rm -f "$(DESTDIR)$(DATADIR)/webui/$$w"; done; \
 	for h in $(notdir $(PUB_HDRS)); do rm -f "$(DESTDIR)$(INCLUDEDIR)/$$h"; done; \
 	rm -f "$(DESTDIR)$(PKGCONFIGDIR)/tripi.pc" "$(DESTDIR)$(CMAKEDIR)/TriPiConfig.cmake" "$(DESTDIR)$(CMAKEDIR)/TriPiConfigVersion.cmake"; \
 	rmdir "$(DESTDIR)$(PKGCONFIGDIR)" 2>/dev/null || true; \
@@ -378,6 +386,7 @@ uninstall:
 	rmdir "$(DESTDIR)$(LIBDIR)/cmake" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(DATADIR)/shaders" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(DATADIR)/recipes" 2>/dev/null || true; \
+	rmdir "$(DESTDIR)$(DATADIR)/webui" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(DATADIR)" 2>/dev/null || true; \
 	rmdir "$(DESTDIR)$(INCLUDEDIR)" 2>/dev/null || true
 

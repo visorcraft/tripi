@@ -218,7 +218,8 @@ stage_prefix() {
         "$dst/lib/cmake/TriPi" \
         "$dst/include/tripi" \
         "$dst/share/tripi/shaders" \
-        "$dst/share/tripi/recipes"
+        "$dst/share/tripi/recipes" \
+        "$dst/share/tripi/webui"
 
     install -m 0755 "$WORK/libs/libtripi_engine.so.${SOVERSION}" "$dst/lib/"
     ln -sf "libtripi_engine.so.${SOVERSION}" "$dst/lib/libtripi_engine.so"
@@ -237,6 +238,11 @@ stage_prefix() {
     done
     install -m 0644 "$WORK/shaders/"*.spv "$dst/share/tripi/shaders/"
     install -m 0644 "$ROOT"/recipes/*.json "$dst/share/tripi/recipes/"
+    install -m 0644 \
+        "$ROOT/webui/index.html" \
+        "$ROOT/webui/app.js" \
+        "$ROOT/webui/style.css" \
+        "$dst/share/tripi/webui/"
 
     render_template "$ROOT/packaging/tripi.pc.in" \
         "$dst/lib/pkgconfig/tripi.pc" '${pcfiledir}/../..'
@@ -684,9 +690,13 @@ verify_deb_archive() {
         'usr/lib/cmake/TriPi/TriPiConfigVersion.cmake' \
         'usr/include/tripi/tripi_engine_abi.h' \
         'usr/include/tripi/tripi_v4.h' \
+        'usr/include/tripi/tripi_v4_families.h' \
         'usr/include/tripi/tripi_version.h' \
         'usr/share/tripi/shaders/' \
         'usr/share/tripi/recipes/' \
+        'usr/share/tripi/webui/index.html' \
+        'usr/share/tripi/webui/app.js' \
+        'usr/share/tripi/webui/style.css' \
         "usr/lib/libtripi_engine.so.${SOVERSION}" \
         'usr/lib/libtripi_engine.so' \
         "usr/lib/libtripi_runtime_int.so.${SOVERSION}" \
@@ -704,7 +714,7 @@ verify_deb_archive() {
     fi
 
     if [[ "$ok" -eq 1 ]]; then
-        pass "${label} valid .deb (${exp_arch}) with control, conffiles, service, pkg-config, CMake, headers, shaders, recipes & DSOs"
+        pass "${label} valid .deb (${exp_arch}) with control, conffiles, service, pkg-config, CMake, headers, shaders, recipes, webui & DSOs"
     else
         fail "${label} .deb validation failed"
     fi
@@ -748,8 +758,12 @@ if [[ -f "$TAR_PATH" && -f "${TAR_PATH}.sha256" ]] \
         "tripi-${VERSION}-${HOST_ARCH}/lib/cmake/TriPi/TriPiConfigVersion.cmake" \
         "tripi-${VERSION}-${HOST_ARCH}/include/tripi/tripi_engine_abi.h" \
         "tripi-${VERSION}-${HOST_ARCH}/include/tripi/tripi_v4.h" \
+        "tripi-${VERSION}-${HOST_ARCH}/include/tripi/tripi_v4_families.h" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/shaders/" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/recipes/" \
+        "tripi-${VERSION}-${HOST_ARCH}/share/tripi/webui/index.html" \
+        "tripi-${VERSION}-${HOST_ARCH}/share/tripi/webui/app.js" \
+        "tripi-${VERSION}-${HOST_ARCH}/share/tripi/webui/style.css" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/systemd/tripi-server.service" \
         "tripi-${VERSION}-${HOST_ARCH}/share/tripi/systemd/tripi-server.env.example" \
         "tripi-${VERSION}-${HOST_ARCH}/lib/libtripi_engine.so.${SOVERSION}" \
@@ -1051,6 +1065,16 @@ if [[ -f "$ROOT/docs/INSTALLATION.md" ]] \
     pass "6b. docs/INSTALLATION.md present and documents pkg-config, CMake, safe service, and PENDING hardware stop gate"
 else
     fail "6b. docs/INSTALLATION.md missing required sections"
+fi
+
+if grep -q 'COPY webui/ \./webui/' "$ROOT/packaging/Dockerfile.arm64" \
+    && grep -q 'share/tripi/webui/index\.html' "$ROOT/packaging/Dockerfile.arm64" \
+    && grep -q 'share/tripi/webui/app\.js' "$ROOT/packaging/Dockerfile.arm64" \
+    && grep -q 'share/tripi/webui/style\.css' "$ROOT/packaging/Dockerfile.arm64" \
+    && grep -q 'tripi_v4_families\.h' "$ROOT/Makefile"; then
+    pass "6c. Dockerfile.arm64 stages & verifies webui/{index.html,app.js,style.css} and Makefile PUB_HDRS includes tripi_v4_families.h"
+else
+    fail "6c. Dockerfile.arm64 webui staging or Makefile PUB_HDRS tripi_v4_families.h check failed"
 fi
 
 echo "=== TriPi D2 Packaging Unit Suite Summary: $PASS passed, $FAIL failed ==="

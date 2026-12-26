@@ -273,9 +273,22 @@ else
     fail "3c2. ci_crosscheck.sh --changed .inc expansion check failed"
 fi
 
-# Verify Makefile WERROR=1 immediate expansion BEFORE stamps (using isolated BUILD/BUILD_SAN in $TMP)
-make -C "$ROOT" -n BUILD="$TMP/b0" BUILD_SAN="$TMP/bs0" WERROR=0 "$TMP/bs0/tripi-test-san" >/dev/null 2>&1 || true
-make -C "$ROOT" -n BUILD="$TMP/b1" BUILD_SAN="$TMP/bs1" WERROR=1 "$TMP/bs1/tripi-test-san" >/dev/null 2>&1 || true
+# Verify `make -n` dry-run writes ZERO stamp files or build directories
+DRY_B="$TMP/dry_b"
+DRY_BS="$TMP/dry_bs"
+make -C "$ROOT" -n BUILD="$DRY_B" BUILD_SAN="$DRY_BS" WERROR=1 "$DRY_BS/tripi-test-san" >/dev/null 2>&1 || true
+if [[ -e "$DRY_B" || -e "$DRY_BS" ]]; then
+    fail "3d0. make -n dry-run unexpectedly created files/directories under BUILD/BUILD_SAN"
+else
+    pass "3d0. make -n dry-run creates zero stamp files or build directories"
+fi
+
+# Verify Makefile WERROR=1 immediate expansion BEFORE stamps (building stamp targets directly in isolated $TMP)
+make -C "$ROOT" BUILD="$TMP/b0" BUILD_SAN="$TMP/bs0" WERROR=0 \
+    "$TMP/b0/obj/.cflags.stamp" "$TMP/bs0/obj/.sanflags.stamp" >/dev/null 2>&1
+make -C "$ROOT" BUILD="$TMP/b1" BUILD_SAN="$TMP/bs1" WERROR=1 \
+    "$TMP/b1/obj/.cflags.stamp" "$TMP/b1/obj_pic/.picflags.stamp" "$TMP/b1/obj/.prov.stamp" \
+    "$TMP/bs1/obj/.sanflags.stamp" "$TMP/bs1/obj_pic/.sanpicflags.stamp" >/dev/null 2>&1
 
 W0_OK=1
 grep -q -- '-Werror' "$TMP/b0/obj/.cflags.stamp" 2>/dev/null && W0_OK=0
@@ -918,7 +931,8 @@ if grep -q 'tmp="\$(1)\.tmp\.\$\$\$\$"' "$ROOT/Makefile"; then
     CONC_BS="$TMP/conc_build_san"
     CONC_PIDS=()
     for _ci in 1 2 3 4; do
-        make -C "$ROOT" -n BUILD="$CONC_B" BUILD_SAN="$CONC_BS" WERROR=1 "$CONC_BS/tripi-test-san" >/dev/null 2>&1 &
+        make -C "$ROOT" BUILD="$CONC_B" BUILD_SAN="$CONC_BS" WERROR=1 \
+            "$CONC_B/obj/.cflags.stamp" "$CONC_BS/obj/.sanflags.stamp" >/dev/null 2>&1 &
         CONC_PIDS+=($!)
     done
     CONC_RC=0
