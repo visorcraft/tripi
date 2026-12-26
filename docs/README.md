@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Quick Start](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Model Guides (37 Models)](models/README.md)
 
-Complete guide index for **TriPi** (`v2.0.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi** (`v2.0.1`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Benchmarks, Models & Telemetry
 
@@ -83,7 +83,7 @@ Complete guide index for **TriPi** (`v2.0.0`), a C11 and Vulkan SPIR-V 5-complex
 | [Python Binding & Wheel Packaging](PYTHON.md) | Zero-dependency `ctypes` binding (`bindings/python`), `make wheel` PEP 427 packaging, `libtripi_engine.so.1` discovery, ABI negotiation, and C-parity layout verification. |
 | [CI, Testing & CIX P1 Hardware Gate](CI_AND_TESTING.md) | 98-entry portable host manifest (`make ci-host`), 12 fuzz corpora, 170-TU AArch64 cross-check (`make ci-crosscheck`), 33 SPIR-V shaders, CI gate self-tests (`make test-ci-gates`), safe board teardown, configuration precedence, and hardware gate record template. |
 | [Release History & Roadmap](ROADMAP.md) | Complete `v1.0.0`–`v2.0.0` engineering record, delivered milestones, and hardware qualification gates. |
-| [Changelog](../CHANGELOG.md) | Version-by-version release notes including the complete `v2.0.0` release summary. |
+| [Changelog](../CHANGELOG.md) | Version-by-version release notes including `v2.0.1` hardening fixes and the `v2.0.0` release summary. |
 | [Contributing](../CONTRIBUTING.md) · [Agent Guide](../AGENTS.md) · [Security](../SECURITY.md) | Contributor standards, 98-entry portable host manifest, CIX P1 hardware gate, ABI invariants, and security/hardware safety policy. |
 
 ## Archived Research Audits & Field Reports
