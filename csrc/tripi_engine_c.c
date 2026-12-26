@@ -291,13 +291,10 @@ static int eng_resolve_and_acquire_device_lease(TriPiEngine *eng,
         }
     }
 
-    /* 4. Auxiliary GPU/CIX drafter & ZAYA1.5 requirements (suppressed on explicit CPU-only) */
+    /* 4. Auxiliary ZAYA1.5 single-forward draft-head requirements (suppressed on explicit CPU-only).
+     * Note: DFlash2 / DSpark drafters (cfg.drafter_path) run 100% on CPU NEON (zero Vulkan/GPU
+     * or NPU calls) and therefore attach under the CPU lease without requiring GPU_AUX. */
     if (!explicit_cpu_only) {
-        if (eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
-            (target_fam == TRIPI_FAMILY_MOE || target_fam == TRIPI_FAMILY_QWEN4 ||
-             target_fam == TRIPI_FAMILY_GEMMA4)) {
-            optional_accel |= TRIPI_LEASE_DEV_GPU_AUX;
-        }
         if (strcmp(arch, "zaya1") == 0) {
             const char *zenv = getenv("TRIPI_ZAYA_SF");
             if ((eng->cfg.draft_heads_path && eng->cfg.draft_heads_path[0]) ||
@@ -2581,8 +2578,10 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                 eng->cfg.npu_cache_dir, eng->info.arch, eng->info.has_stream ? 1 : 0);
     }
 
-    if (!eng->unreserved_cpu_only && (eng->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_AUX) != 0u &&
-        eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
+    /* DFlash2 / DSpark drafters run 100% on CPU NEON (zero Vulkan/GPU or NPU calls),
+     * so attach whenever cfg.drafter_path is configured — including explicit CPU-only
+     * and vision-accel (CPU LLM + GPU mmproj) modes — without requiring GPU_AUX. */
+    if (eng->cfg.drafter_path && eng->cfg.drafter_path[0] &&
         (eng->info.family == TRIPI_FAMILY_MOE || eng->info.family == TRIPI_FAMILY_QWEN4 ||
          eng->info.family == TRIPI_FAMILY_GEMMA4)) {
         char derr[256];
@@ -2611,7 +2610,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
                                           eng->cfg.spv_dir, dr_tmax, 1, 1,
                                           eng->cfg.drafter_head_vocab, derr, sizeof(derr));
         if (eng->cix_dflash2_ctx && eng->cix_df_bind) {
-            (void)eng->cix_df_bind(prev_df);
+            (void)eng->cix_df_bind(prev_df == eng->cix_dflash2_ctx ? NULL : prev_df);
         }
         eng->info.load_timers.drafter_open_ms += (tripi_eng_now_sec() - t_dr0) * 1e3;
         if (eng->drafter) {
@@ -2625,6 +2624,12 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
             }
             eng->info.has_drafter = true;
         } else {
+            if (eng->cix_dflash2_ctx) {
+                if (tripi_ctx_handle_mark_destroying) (void)tripi_ctx_handle_mark_destroying(&eng->ctx_cix_df);
+                if (tripi_ctx_handle_destroy) (void)tripi_ctx_handle_destroy(&eng->ctx_cix_df);
+                if (eng->cix_df_destroy) eng->cix_df_destroy(eng->cix_dflash2_ctx);
+                eng->cix_dflash2_ctx = NULL;
+            }
             fprintf(stderr, "tripi_engine: warning: drafter load failed (%s)\n", derr);
         }
     }
@@ -2821,7 +2826,7 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         bool holds_hw = eng->info.has_npu || eng->info.has_gpu_head || eng->info.has_gpu_shared ||
                         eng->npu_lazy_pending || eng->dense27b_lazy_pending ||
                         (eng->gemma4_runner != NULL) ||
-                        (eng->cix_dflash2_ctx != NULL) || (eng->cix_zaya_ctx != NULL);
+                        (eng->cix_zaya_ctx != NULL);
         if (!holds_hw && tripi_dev_lease_downgrade_to_cpu) {
             if (tripi_dev_lease_downgrade_to_cpu(&eng->dev_lease) == TRIPI_DEV_LEASE_OK) {
                 eng_force_cpu_only(eng);

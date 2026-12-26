@@ -1830,10 +1830,49 @@ static void test_p3a_per_domain_eviction_auto_fallback_and_destroy_leak(void) {
     tripi_model_catalog_free(&cat);
     CHECK(mgr != NULL, "create p3a mgr: %s", err);
 
-    /* Verify default heuristic resolves AUTO chat -> CPU|NPU (never falsely CPU-only!) */
+    /* Verify default heuristic resolves AUTO chat -> CPU|NPU (never falsely CPU-only!)
+     * and never demands TRIPI_LEASE_DEV_GPU_AUX for CPU NEON DFlash2/DSpark drafter_path. */
     const TriPiCatalogModelSpec *sp_auto = tripi_model_manager_spec_find(mgr, "auto_npu", NULL);
     CHECK(sp_auto && (tripi_model_spec_default_domains(sp_auto) & TRIPI_LEASE_DEV_NPU) != 0u,
           "default heuristic resolves AUTO chat model to include NPU");
+    {
+        TriPiCatalogModelSpec sp;
+        tripi_catalog_spec_init(&sp);
+        sp.drafter_path = (char *)"/opt/models/dflash2.gguf";
+
+        sp.device_policy   = TRIPI_DEV_POLICY_CPU;
+        sp.npu_policy      = TRIPI_POLICY_OFF;
+        sp.gpu_head_policy = TRIPI_POLICY_OFF;
+        CHECK(tripi_model_spec_default_domains(&sp) == TRIPI_LEASE_DEV_CPU,
+              "CPU policy + drafter_path must require only TRIPI_LEASE_DEV_CPU");
+
+        sp.device_policy   = TRIPI_DEV_POLICY_NPU;
+        CHECK(tripi_model_spec_default_domains(&sp) == (TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU),
+              "NPU policy + drafter_path must not require TRIPI_LEASE_DEV_GPU_AUX");
+
+        sp.device_policy   = TRIPI_DEV_POLICY_AUTO;
+        sp.npu_policy      = TRIPI_POLICY_OFF;
+        sp.gpu_head_policy = TRIPI_POLICY_OFF;
+        CHECK(tripi_model_spec_default_domains(&sp) == TRIPI_LEASE_DEV_CPU,
+              "AUTO policy with explicit OFF policies + drafter_path must require only CPU");
+
+        sp.gpu_head_policy = TRIPI_POLICY_AUTO;
+        CHECK((tripi_model_spec_default_domains(&sp) & TRIPI_LEASE_DEV_GPU_AUX) == 0u &&
+              (tripi_model_spec_default_domains(&sp) & TRIPI_LEASE_DEV_GPU_HEAD) != 0u,
+              "AUTO policy + gpu_head=AUTO + drafter_path requests GPU_HEAD without GPU_AUX");
+
+        /* Actual GPU aux paths (image role, vision mmproj) retain their GPU domains */
+        sp.role            = TRIPI_MODEL_ROLE_IMAGE;
+        sp.device_policy   = TRIPI_DEV_POLICY_GPU;
+        CHECK((tripi_model_spec_default_domains(&sp) & TRIPI_LEASE_DEV_GPU_AUX) != 0u,
+              "IMAGE role with GPU policy still requests TRIPI_LEASE_DEV_GPU_AUX");
+
+        sp.role            = TRIPI_MODEL_ROLE_VISION;
+        sp.mmproj_path     = (char *)"/opt/models/mmproj.gguf";
+        CHECK((tripi_model_spec_default_domains(&sp) & TRIPI_LEASE_DEV_GPU_VISION) != 0u &&
+              (tripi_model_spec_default_domains(&sp) & TRIPI_LEASE_DEV_GPU_AUX) == 0u,
+              "VISION role with drafter_path requests GPU_VISION without GPU_AUX");
+    }
 
     /* 1. Load cpu_m, gpu_a (OLDER in LRU!), and npu_a (NEWER in LRU!): all 3 coexist! */
     TriPiModelLease l_cpu, l_gpu, l_na, l_nb, l_auto, l_acc;

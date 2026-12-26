@@ -66,13 +66,15 @@ static _Atomic int g_next_mock_ctx_id   = 1;
 static _Atomic int g_fail_next_load     = 0;
 static _Atomic int g_load_calls         = 0;
 static _Atomic int g_gemma4_open_calls  = 0;
-static _Atomic int g_npu_probe_calls    = 0;
-static _Atomic int g_drafter_open_calls = 0;
-static _Atomic int g_zaya_open_calls    = 0;
-static _Atomic int g_solospec_detaches  = 0;
-static _Atomic int g_rt_creates         = 0;
-static _Atomic int g_rt_active_threads  = 4;
-static _Atomic int g_mock_moe_bias_next = 3;
+static _Atomic int g_npu_probe_calls     = 0;
+static _Atomic int g_drafter_open_calls  = 0;
+static _Atomic int g_drafter_open_succeed = 0;
+static _Atomic int g_moe_set_aux_calls   = 0;
+static _Atomic int g_zaya_open_calls     = 0;
+static _Atomic int g_solospec_detaches   = 0;
+static _Atomic int g_rt_creates          = 0;
+static _Atomic int g_rt_active_threads   = 4;
+static _Atomic int g_mock_moe_bias_next  = 3;
 
 static void reset_mock_counters(void) {
     atomic_store(&g_fail_next_load, 0);
@@ -80,6 +82,7 @@ static void reset_mock_counters(void) {
     atomic_store(&g_gemma4_open_calls, 0);
     atomic_store(&g_npu_probe_calls, 0);
     atomic_store(&g_drafter_open_calls, 0);
+    atomic_store(&g_moe_set_aux_calls, 0);
     atomic_store(&g_zaya_open_calls, 0);
     atomic_store(&g_solospec_detaches, 0);
 }
@@ -259,16 +262,42 @@ void tripi_v4_q4_set_gpu_shexp(TriPiV4Q4 *q, TriPiV4GpuShexpSubmitFn submit_fn, 
     (void)q; (void)submit_fn; (void)wait_add_fn; (void)min_m; (void)max_m;
 }
 
+struct TriPiDrafter {
+    TriPiDrafterInfo info;
+};
+
+void tripi_v4_moe_set_aux_layers(TriPiV4Moe *m, const int32_t *layer_ids, int n_aux) {
+    (void)m; (void)layer_ids;
+    if (n_aux > 0) atomic_fetch_add(&g_moe_set_aux_calls, 1);
+}
+
 void tripi_solospec_close(TriPiSoloSpecAdapter *ss) { (void)ss; }
 TriPiDrafter *tripi_drafter_open(const char *path, const TriPiGguf *g, const TriPiTokenizer *tok,
                                  const char *spv, int tmax, int u1, int u2, int hv,
                                  char *err, size_t err_cap) {
     (void)path; (void)g; (void)tok; (void)spv; (void)tmax; (void)u1; (void)u2; (void)hv;
     atomic_fetch_add(&g_drafter_open_calls, 1);
+    if (atomic_load(&g_drafter_open_succeed) != 0) {
+        TriPiDrafter *dr = (TriPiDrafter *)calloc(1, sizeof(*dr));
+        if (dr) {
+            dr->info.kind       = TRIPI_DRAFTER_DFLASH2;
+            dr->info.nl         = 1;
+            dr->info.H          = 32;
+            dr->info.B          = 8;
+            dr->info.n_aux      = 2;
+            dr->info.pack_bytes = 4096u;
+            dr->info.capture_layers[0] = 0;
+            dr->info.capture_layers[1] = 1;
+            return dr;
+        }
+    }
     if (err && err_cap) snprintf(err, err_cap, "mock drafter unavailable");
     return NULL;
 }
-void tripi_drafter_close(TriPiDrafter *dr) { (void)dr; }
+void tripi_drafter_info(const TriPiDrafter *dr, TriPiDrafterInfo *out) {
+    if (dr && out) *out = dr->info;
+}
+void tripi_drafter_close(TriPiDrafter *dr) { free(dr); }
 TriPiZayaHeads *tripi_zaya_heads_open(const char *path, const TriPiTokenizer *tok, int vocab, int H,
                                       int qfmt, int hv, char *err, size_t err_cap) {
     (void)path; (void)tok; (void)vocab; (void)H; (void)qfmt; (void)hv;
@@ -1350,11 +1379,13 @@ static int test_s2_unreserved_cpu_suppresses_overrides(const char *moe_gguf, con
               "plan NPU disabled (i=%d)", i);
         CHECK(!info.has_npu && !info.has_gpu_head && !info.has_gpu_shared &&
               !info.has_drafter && !info.has_zaya_heads,
-              "all hardware/aux flags must remain false (i=%d)", i);
+              "all hardware/aux flags must remain false when mock drafter fails (i=%d)", i);
         CHECK(atomic_load(&g_npu_probe_calls) == 0 &&
-              atomic_load(&g_drafter_open_calls) == 0 &&
               atomic_load(&g_zaya_open_calls) == 0,
-              "zero NPU/cache/drafter/zaya probes on unreserved CPU model (i=%d)", i);
+              "zero NPU/cache/zaya probes on unreserved CPU model (i=%d)", i);
+        CHECK(atomic_load(&g_drafter_open_calls) == 1,
+              "CPU NEON drafter_path must still invoke tripi_drafter_open on explicit CPU-only without GPU_AUX (i=%d, got=%d)",
+              i, atomic_load(&g_drafter_open_calls));
 
         /* Direct backend helpers must ALSO refuse to attach or probe on unreserved CPU engine */
         char ddir[1024] = {0};
@@ -1372,6 +1403,111 @@ static int test_s2_unreserved_cpu_suppresses_overrides(const char *moe_gguf, con
     unsetenv("TRIPI_PLACEMENT_POLICY");
     unsetenv("TRIPI_PLACEMENT_AUTOTUNE");
     unsetenv("TRIPI_ZAYA_SF");
+    return 0;
+}
+
+/* Phase 6B regression: CPU NEON DFlash2/DSpark drafters (cfg.drafter_path) attach cleanly
+ * in explicit_cpu_only, vision-accel (CPU LLM + GPU mmproj), NPU-only + CPU drafter, and
+ * opportunistic AUTO downgrade modes WITHOUT requesting or requiring TRIPI_LEASE_DEV_GPU_AUX. */
+static int test_p6b_cpu_drafter_no_gpu_aux_lease(const char *moe_gguf, const char *qwen35_gguf) {
+    atomic_store(&g_drafter_open_succeed, 1);
+
+    /* (a) Explicit CPU-only + drafter_path attaches CPU drafter with CPU-only lease (0 accel owners) */
+    reset_mock_counters();
+    TriPiEngineConfig cfg_cpu;
+    tripi_engine_config_default(&cfg_cpu);
+    cfg_cpu.gguf_path         = moe_gguf;
+    cfg_cpu.npu_policy        = TRIPI_POLICY_OFF;
+    cfg_cpu.gpu_head_policy   = TRIPI_POLICY_OFF;
+    cfg_cpu.gpu_shared_policy = TRIPI_POLICY_OFF;
+    cfg_cpu.drafter_path      = "/tmp/mock_dflash2.gguf";
+
+    TriPiEngine *eng_cpu = tripi_engine_create(&cfg_cpu);
+    CHECK(eng_cpu != NULL, "explicit_cpu_only + drafter_path create");
+    TriPiEngineInfo info_cpu;
+    tripi_engine_info(eng_cpu, &info_cpu);
+    CHECK(eng_cpu->unreserved_cpu_only && eng_cpu->reserved_dev_mask == TRIPI_LEASE_DEV_CPU,
+          "explicit_cpu_only + drafter_path keeps CPU-only lease (mask=0x%x)", eng_cpu->reserved_dev_mask);
+    CHECK(info_cpu.has_drafter && eng_cpu->drafter != NULL &&
+          atomic_load(&g_drafter_open_calls) == 1 && atomic_load(&g_moe_set_aux_calls) == 1,
+          "explicit_cpu_only + drafter_path attached CPU drafter and wired aux layers");
+    TriPiDevLeaseSnapshot snap;
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.gpu_owner_id == 0ULL && snap.active_cpu_owners == 1,
+          "CPU drafter must NOT hold GPU_AUX or any accel lease (accel=%u gpu=%llu cpu=%u)",
+          snap.active_accel_owners, (unsigned long long)snap.gpu_owner_id, snap.active_cpu_owners);
+
+    /* (b) Vision-accel coexistence (lfm3-vl-2b-vision-accel-spec pattern):
+     *     While GPU_VISION is actively held by mmproj, an explicit CPU-only LLM engine with
+     *     drafter_path MUST still attach cleanly without GPU class conflict! */
+    TriPiDeviceLease vis_lease;
+    char lerr[256] = {0};
+    CHECK(tripi_dev_lease_acquire(TRIPI_LEASE_DEV_GPU_VISION, "vision-mmproj", &vis_lease,
+                                  lerr, sizeof(lerr)) == TRIPI_DEV_LEASE_OK,
+          "acquire GPU_VISION lease: %s", lerr);
+
+    reset_mock_counters();
+    TriPiEngine *eng_vis_llm = tripi_engine_create(&cfg_cpu);
+    CHECK(eng_vis_llm != NULL, "vision-accel CPU LLM + drafter_path must coexist with active GPU_VISION");
+    TriPiEngineInfo info_vis;
+    tripi_engine_info(eng_vis_llm, &info_vis);
+    CHECK(eng_vis_llm->unreserved_cpu_only && eng_vis_llm->reserved_dev_mask == TRIPI_LEASE_DEV_CPU,
+          "vision-accel LLM keeps CPU-only lease alongside active GPU_VISION");
+    CHECK(info_vis.has_drafter && atomic_load(&g_drafter_open_calls) == 1,
+          "vision-accel LLM attached CPU drafter alongside active GPU_VISION");
+
+    /* (c) Disjoint NPU + CPU drafter while GPU_VISION is actively held:
+     *     Must acquire ONLY CPU|NPU (NOT GPU_AUX) and still attach CPU drafter! */
+    reset_mock_counters();
+    TriPiEngineConfig cfg_npu_dr;
+    tripi_engine_config_default(&cfg_npu_dr);
+    cfg_npu_dr.gguf_path         = qwen35_gguf;
+    cfg_npu_dr.npu_policy        = TRIPI_POLICY_ON;
+    cfg_npu_dr.gpu_head_policy   = TRIPI_POLICY_OFF;
+    cfg_npu_dr.gpu_shared_policy = TRIPI_POLICY_OFF;
+    cfg_npu_dr.drafter_path      = "/tmp/mock_dflash2.gguf";
+
+    TriPiEngine *eng_npu = tripi_engine_create(&cfg_npu_dr);
+    CHECK(eng_npu != NULL, "NPU + CPU drafter must coexist with active GPU_VISION (no GPU_AUX claim)");
+    TriPiEngineInfo info_npu;
+    tripi_engine_info(eng_npu, &info_npu);
+    CHECK((eng_npu->reserved_dev_mask & TRIPI_LEASE_DEV_NPU) != 0u &&
+          (eng_npu->reserved_dev_mask & TRIPI_LEASE_DEV_GPU_AUX) == 0u,
+          "NPU + CPU drafter holds NPU without GPU_AUX (mask=0x%x)", eng_npu->reserved_dev_mask);
+    CHECK(info_npu.has_drafter && atomic_load(&g_drafter_open_calls) == 1,
+          "NPU + CPU drafter attached CPU drafter cleanly");
+
+    tripi_engine_destroy(eng_npu);
+    tripi_engine_destroy(eng_vis_llm);
+    CHECK(tripi_dev_lease_release(&vis_lease) == TRIPI_DEV_LEASE_OK, "release GPU_VISION lease");
+    tripi_engine_destroy(eng_cpu);
+
+    /* (d) Opportunistic AUTO + drafter_path with no NPU bundle present:
+     *     Unused NPU lease downgrades cleanly back to CPU-only while keeping CPU drafter attached! */
+    reset_mock_counters();
+    TriPiEngineConfig cfg_auto_dr;
+    tripi_engine_config_default(&cfg_auto_dr);
+    cfg_auto_dr.gguf_path         = qwen35_gguf;
+    cfg_auto_dr.npu_policy        = TRIPI_POLICY_AUTO;
+    cfg_auto_dr.gpu_head_policy   = TRIPI_POLICY_OFF;
+    cfg_auto_dr.gpu_shared_policy = TRIPI_POLICY_OFF;
+    cfg_auto_dr.drafter_path      = "/tmp/mock_dflash2.gguf";
+
+    TriPiEngine *eng_auto = tripi_engine_create(&cfg_auto_dr);
+    CHECK(eng_auto != NULL, "AUTO + drafter_path create");
+    TriPiEngineInfo info_auto;
+    tripi_engine_info(eng_auto, &info_auto);
+    CHECK(eng_auto->unreserved_cpu_only && eng_auto->reserved_dev_mask == TRIPI_LEASE_DEV_CPU,
+          "AUTO + CPU drafter with no NPU bundle downgrades unused NPU lease to CPU-only (mask=0x%x)",
+          eng_auto->reserved_dev_mask);
+    CHECK(info_auto.has_drafter && atomic_load(&g_drafter_open_calls) == 1,
+          "AUTO + CPU drafter keeps drafter attached after CPU-only lease downgrade");
+    tripi_dev_lease_snapshot(&snap);
+    CHECK(snap.active_accel_owners == 0 && snap.active_cpu_owners == 1,
+          "downgraded AUTO + CPU drafter holds 0 accel owners");
+    tripi_engine_destroy(eng_auto);
+
+    atomic_store(&g_drafter_open_succeed, 0);
     return 0;
 }
 
@@ -1558,7 +1694,10 @@ static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const
     CHECK(atomic_load(&g_gemma4_open_calls) == 0 && atomic_load(&g_npu_probe_calls) == 0,
           "quarantined Gemma-4 touched zero hardware/cache paths");
 
-    /* CPU-only engine MUST still succeed even when NPU and GPU head are quarantined! */
+    /* CPU-only engine (including with CPU NEON drafter_path) MUST still succeed even when
+     * NPU, GPU_HEAD, and GPU_AUX are permanently quarantined! */
+    tripi_dev_lease_quarantine(TRIPI_LEASE_DEV_GPU_AUX, TRIPI_DEV_FAULT_GPU_AUX_TIMEOUT,
+                               "simulated GPU aux fault");
     TriPiEngineConfig cpu_cfg;
     tripi_engine_config_default(&cpu_cfg);
     cpu_cfg.gguf_path       = dense_gguf;
@@ -1568,6 +1707,26 @@ static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const
     CHECK(cpu_ok != NULL && cpu_ok->unreserved_cpu_only,
           "CPU-only engine still succeeds after accelerator quarantine");
     tripi_engine_destroy(cpu_ok);
+
+    reset_mock_counters();
+    atomic_store(&g_drafter_open_succeed, 1);
+    TriPiEngineConfig cpu_dr_cfg;
+    tripi_engine_config_default(&cpu_dr_cfg);
+    cpu_dr_cfg.gguf_path         = moe_gguf;
+    cpu_dr_cfg.npu_policy        = TRIPI_POLICY_OFF;
+    cpu_dr_cfg.gpu_head_policy   = TRIPI_POLICY_OFF;
+    cpu_dr_cfg.gpu_shared_policy = TRIPI_POLICY_OFF;
+    cpu_dr_cfg.drafter_path      = "/tmp/mock_dflash2.gguf";
+    TriPiEngine *cpu_dr_ok = tripi_engine_create(&cpu_dr_cfg);
+    CHECK(cpu_dr_ok != NULL && cpu_dr_ok->unreserved_cpu_only &&
+          cpu_dr_ok->reserved_dev_mask == TRIPI_LEASE_DEV_CPU,
+          "CPU-only + drafter_path succeeds even when GPU_AUX is quarantined");
+    TriPiEngineInfo cpu_dr_info;
+    tripi_engine_info(cpu_dr_ok, &cpu_dr_info);
+    CHECK(cpu_dr_info.has_drafter && atomic_load(&g_drafter_open_calls) == 1,
+          "CPU NEON drafter attaches even when GPU_AUX is quarantined");
+    tripi_engine_destroy(cpu_dr_ok);
+    atomic_store(&g_drafter_open_succeed, 0);
 
     /* Batched GPU head argmax must bypass GPU immediately when GPU_HEAD is quarantined! */
     {
@@ -1634,6 +1793,7 @@ int main(void) {
     if (rc == 0) rc = test_s2_clean_teardown_and_reacquire(dense_p);
     if (rc == 0) rc = test_p3a_per_domain_coexistence_and_quarantine();
     if (rc == 0) rc = test_s2_unreserved_cpu_suppresses_overrides(moe_p, qwen35_p);
+    if (rc == 0) rc = test_p6b_cpu_drafter_no_gpu_aux_lease(moe_p, qwen35_p);
     if (rc == 0) rc = test_s2_ctx_ownership_and_uaf_safety();
     if (rc == 0) rc = test_s2_quarantine_blocks_reacquisition(dense_p, moe_p, gemma4_p);
 

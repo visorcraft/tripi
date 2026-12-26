@@ -74,7 +74,7 @@ This document is the authoritative audit of thread-local (TLS) and process-globa
 | `csrc/tripi_cix.c` | `g_tls_head_{locked,M,run_cpu,run_gpu,gpu_err}` | `__thread` | Per-thread across launch->wait | Pairs `tripi_head_launch()` and `tripi_head_wait()` on the same thread while holding `g_cix_pool_mu`. |
 | `csrc/tripi_cix.c` | `g_vk_shutdown_deferred` | Process-global | Protected by `g_shb_mu` | Defers `tripi_shutdown()` while a shared-expert GPU bank owner is active. |
 | `csrc/tripi_gpu_v4.inc` | `G_ATTN`, `G_SH`, `G_SHB`, `G_ANIMA_ATTN`, `g_shb_mu`, `g_shb_next_owner`, `g_vk_shutting_down` | Process-global singletons | `g_shb_mu` (shared-bank lifecycle & atomic `init_owned`/`free_owned`/`begin_shutdown`/`end_shutdown`) | **Single accelerated owner only.** Shares `S.dev` in `libtripi_cix.so`; coordinated with `tripi_dev_lease_shared_bank_*` and `tripi_dev_lease_request_vk_shutdown`. |
-| `csrc/tripi_dflash2.inc` | `g_default_DF`, `g_cur_DF`; `g_default_ZD`, `g_cur_ZD` | Default global + `_Thread_local` ptr | Per-instance `tripi_cix_{dflash2,zaya}_ctx_*` | Per-engine auxiliary drafter contexts; tracked by `eng->ctx_cix_df` / `eng->ctx_cix_zd` with save/restore on create & destroy. Still shares `S` worker pool inside `libtripi_cix.so`, so suppressed on unreserved CPU-only models. |
+| `csrc/tripi_dflash2.inc` | `g_default_DF`, `g_cur_DF`; `g_default_ZD`, `g_cur_ZD` | Default global + `_Thread_local` ptr | Per-instance `tripi_cix_{dflash2,zaya}_ctx_*` | Per-engine auxiliary drafter contexts; tracked by `eng->ctx_cix_df` / `eng->ctx_cix_zd` with save/restore on create & destroy. DFlash2/DSpark run 100% on CPU NEON (zero Vulkan/GPU calls) and attach under the CPU lease without requiring `GPU_AUX`; ZAYA1.5 draft-heads (`TRIPI_ZAYA_SF`) remain gated behind `GPU_AUX` and suppressed on unreserved CPU-only models. |
 
 ### 2.6 Direct-C `/dev/aipu` Zhouyi V3 NPU Runtime (`csrc/tripi_npu*.c`, `tripi_gemma4.c`, `tripi_dense27b.c`, `tripi_anima_npu.c`)
 
@@ -116,7 +116,7 @@ Before opening any tokenizer, placement table/cache, worker pool, or hardware de
 3. **Unreserved CPU-only suppression list:**
    - `TRIPI_GPU_SHARED=1` -> suppressed.
    - `TRIPI_PLACEMENT_POLICY` / `TRIPI_PLACEMENT_AUTOTUNE=1` -> forced `OFF` (zero cache I/O, zero probes, zero accel hints).
-   - `TRIPI_ZAYA_SF=1` and `drafter_path` auxiliary `libtripi_cix.so` context attachment -> suppressed.
+   - `TRIPI_ZAYA_SF=1` auxiliary ZAYA1.5 draft-head attachment -> suppressed. (CPU NEON DFlash2/DSpark `drafter_path` attaches under `TRIPI_LEASE_DEV_CPU` without requiring `TRIPI_LEASE_DEV_GPU_AUX`.)
    - `eager_npu=1`, `npu_cache_dir`, `tripi_eng_discover_*_cache()`, `tripi_eng_try_lazy_*_init()`, `tripi_eng_attach_npu_internal()`, `tripi_eng_init_gpu_head()`, `tripi_eng_init_gpu_shared()` -> all return clean no-op / refusal with zero device or cache probes.
 4. **Opportunistic (`AUTO`) downgrade:**
    - If an `AUTO` engine requests an opportunistic accelerator lease while another accelerated engine is active (or while the domain is quarantined), it logs a diagnostic note, acquires a `TRIPI_LEASE_DEV_CPU` lease, and enters full unreserved CPU-only isolation.

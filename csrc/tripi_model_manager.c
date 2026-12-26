@@ -137,9 +137,6 @@ uint32_t tripi_model_spec_default_domains(const TriPiCatalogModelSpec *spec) {
             } else {
                 d |= TRIPI_LEASE_DEV_GPU_HEAD;
             }
-            if (spec->drafter_path && spec->drafter_path[0]) {
-                d |= TRIPI_LEASE_DEV_GPU_AUX;
-            }
             return d;
         }
         case TRIPI_DEV_POLICY_ACCEL: {
@@ -147,9 +144,6 @@ uint32_t tripi_model_spec_default_domains(const TriPiCatalogModelSpec *spec) {
             if (spec->role == TRIPI_MODEL_ROLE_VISION ||
                 (spec->mmproj_path && spec->mmproj_path[0])) {
                 d |= TRIPI_LEASE_DEV_GPU_VISION;
-            }
-            if (spec->drafter_path && spec->drafter_path[0]) {
-                d |= TRIPI_LEASE_DEV_GPU_AUX;
             }
             return d;
         }
@@ -182,10 +176,6 @@ uint32_t tripi_model_spec_default_domains(const TriPiCatalogModelSpec *spec) {
                 d |= TRIPI_LEASE_DEV_GPU_VISION;
             }
             if (spec->role == TRIPI_MODEL_ROLE_IMAGE &&
-                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
-                d |= TRIPI_LEASE_DEV_GPU_AUX;
-            }
-            if (spec->drafter_path && spec->drafter_path[0] &&
                 spec->gpu_head_policy != TRIPI_POLICY_OFF) {
                 d |= TRIPI_LEASE_DEV_GPU_AUX;
             }

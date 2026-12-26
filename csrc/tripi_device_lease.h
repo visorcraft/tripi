@@ -44,7 +44,7 @@ typedef enum {
     TRIPI_LEASE_DEV_GPU_SHARED = (1u << 3),
     TRIPI_LEASE_DEV_GPU_CHAIN  = (1u << 4),
     TRIPI_LEASE_DEV_GPU_VISION = (1u << 5),
-    TRIPI_LEASE_DEV_GPU_AUX    = (1u << 6), /* Auxiliary GPU compute (DFlash2 / ZAYA / Anima) */
+    TRIPI_LEASE_DEV_GPU_AUX    = (1u << 6), /* Auxiliary GPU compute (ZAYA / Anima / Ideogram4) */
     TRIPI_LEASE_DEV_VPU        = (1u << 7),
 } TriPiLeaseDeviceDomain;
 
