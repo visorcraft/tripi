@@ -2131,6 +2131,10 @@ static void handle_recall_ingest(ServerState *srv, TriPiHttpConn *conn, const Ht
         (void)send_http_error(conn, 403, "Forbidden", "forged or forbidden recall doc_id");
         return;
     }
+    if (n_chunks == -ENOSPC) {
+        (void)send_http_error(conn, 507, "Insufficient Storage", "recall scope partition table full");
+        return;
+    }
     if (n_chunks < 0) {
         (void)send_http_error(conn, 500, "Internal Server Error", "recall ingest failed");
         return;

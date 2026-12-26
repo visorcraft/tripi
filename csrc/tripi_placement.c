@@ -208,9 +208,10 @@ static const StaticPolicyRow kStaticPolicyTable[] = {
     { "nanbeige",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  false, 0.00f, 8 },
     { "nanbeige",     TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  true,  0.00f, 7 },
 
-    /* Muse-Glimmer / SuperMuse: NPU prefill +55..57%; decode falls back to CPU 8t unless GPU head wins probe */
+    /* Muse-Glimmer / SuperMuse (30B 52L): NPU prefill +55..57%; keep NPU+GPU at M=1 decode
+     * (matching legacy_m1_cpu=false) so NPU-owned FFN weights are not faulted +6 GiB into RAM */
     { "muse-glimmer", TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_PREFILL, true,  0.25f, 7 },
-    { "muse-glimmer", TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  false, 0.00f, 8 },
+    { "muse-glimmer", TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_DECODE,  true,  0.25f, 7 },
     { "muse-glimmer", TRIPI_WFMT_ANY,  0,  TRIPI_PHASE_VERIFY,  true,  0.25f, 7 },
 
     /* Gemma-4 / Gemma-3n (E2B 35L, Nemotron-3.5-Bolt-E4B 42L, etc.): NPU prefill + decode + verify ON */

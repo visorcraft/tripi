@@ -71,6 +71,23 @@ static void test_static_policy_table(void) {
     CHECK(hit && c.use_npu && fabsf(c.gpu_head_frac - 0.35f) < 0.01f && c.n_threads == 7,
           "quokka nl>=80 stays on NPU+GPU at M=1");
 
+    /* Muse/SuperMuse Glimmer 1.5 (52L): decode must stay on NPU+GPU 7t to avoid +6 GiB CPU weight faults */
+    hit = tripi_placement_static_lookup("muse-glimmer", TRIPI_WFMT_Q4, 52, true, true, TRIPI_PHASE_PREFILL, &c);
+    CHECK(hit && c.use_npu && fabsf(c.gpu_head_frac - 0.25f) < 0.01f && c.n_threads == 7,
+          "muse-glimmer prefill uses NPU+GPU 0.25 7t");
+    hit = tripi_placement_static_lookup("muse-glimmer", TRIPI_WFMT_Q4, 52, true, true, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && c.use_npu && fabsf(c.gpu_head_frac - 0.25f) < 0.01f && c.n_threads == 7,
+          "muse-glimmer decode stays on NPU+GPU 0.25 7t");
+    hit = tripi_placement_static_lookup("muse-glimmer", TRIPI_WFMT_Q4, 52, true, true, TRIPI_PHASE_VERIFY, &c);
+    CHECK(hit && c.use_npu && fabsf(c.gpu_head_frac - 0.25f) < 0.01f && c.n_threads == 7,
+          "muse-glimmer verify uses NPU+GPU 0.25 7t");
+    hit = tripi_placement_static_lookup("muse-glimmer", TRIPI_WFMT_Q4, 52, true, false, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && c.use_npu && c.gpu_head_frac == 0.0f && c.n_threads == 7,
+          "muse-glimmer dense27b decode lookup (has_gpu_head=false) keeps use_npu=true 7t");
+    hit = tripi_placement_static_lookup("muse-glimmer", TRIPI_WFMT_Q4, 52, false, false, TRIPI_PHASE_DECODE, &c);
+    CHECK(hit && !c.use_npu && c.gpu_head_frac == 0.0f && c.n_threads == 8,
+          "muse-glimmer without NPU/GPU capabilities falls back to CPU 8t");
+
     /* Finding #1b: Gemma-4 E2B (35L) and Nemotron-3.5-Bolt-E4B (42L) keep NPU enabled under AUTO */
     hit = tripi_placement_static_lookup("gemma4", TRIPI_WFMT_Q4, 35, true, true, TRIPI_PHASE_PREFILL, &c);
     CHECK(hit && c.use_npu, "gemma4 E2B (35L) prefill must keep NPU ON");
@@ -312,6 +329,14 @@ static void test_w2_mode_and_edge_semantics(void) {
           "nemotron_h_moe static select succeeds");
     CHECK(dec.decode_static_known && !dec.decode_m1.use_npu && fabsf(dec.decode_m1.gpu_head_frac - 0.25f) < 0.01f,
           "nemotron_h_moe must select Mali 0.25 GPU head on AUTO");
+
+    /* 2c. Muse/SuperMuse Glimmer 1.5 static policy keeps NPU+GPU 0.25 7t on decode */
+    CHECK(tripi_placement_select("muse-glimmer", TRIPI_WFMT_Q4, 52, true, true, &bw,
+                                 0.0, 0.0, 0.0, 0.25f, NULL, dir, 0, 0.0, 2500.0, NULL, NULL, &dec) == 0,
+          "muse-glimmer static select succeeds");
+    CHECK(dec.decode_static_known && dec.decode_m1.use_npu &&
+          fabsf(dec.decode_m1.gpu_head_frac - 0.25f) < 0.01f && dec.decode_m1.n_threads == 7,
+          "muse-glimmer decode must stay on NPU+GPU 0.25 7t on AUTO");
 
     /* 3. Baseline succeeds while all alternatives skip -> NOT probed, NOT persisted */
     CHECK(tripi_placement_select("qwen35", TRIPI_WFMT_Q4, 64, true, true, &bw,

@@ -1520,6 +1520,87 @@ static void test_dual_budget_40_60_and_rollover_and_all_auth_modes(const char *r
     tripi_recall_store_close(rs);
 }
 
+/* 9. Exhausting TRIPI_RECALL_MAX_SCOPES returns -ENOSPC (never -EPERM / -1) */
+static void test_scope_table_exhaustion_returns_enospc(const char *root_dir) {
+    char db_dir[1024];
+    bool using_shm = (access("/dev/shm", W_OK | X_OK) == 0);
+    if (using_shm) {
+        snprintf(db_dir, sizeof(db_dir), "/dev/shm/tripi_recall_maxscopes_%ld", (long)getpid());
+        rm_tree(db_dir);
+    } else {
+        snprintf(db_dir, sizeof(db_dir), "%s/db_max_scopes", root_dir);
+    }
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "open db_max_scopes");
+    if (!rs) {
+        if (using_shm) rm_tree(db_dir);
+        return;
+    }
+
+    const char *payload = "SCOPE_CAP_DOC_MARKER_1234\n";
+    size_t plen = strlen(payload);
+    size_t ok_scopes = 0u;
+    for (size_t i = 0u; i < TRIPI_RECALL_MAX_SCOPES; i++) {
+        TriPiRecallScope sc;
+        char cid[32];
+        snprintf(cid, sizeof(cid), "conv_%zu", i);
+        if (tripi_recall_scope_init_conversation(&sc, "cap_tenant", cid, false) != 0) break;
+        int nc = tripi_recall_plan_ingest_scoped(rs, &sc, "cap.txt", payload, plen,
+                                                 NULL, NULL, 1200, 128);
+        if (nc == 1) ok_scopes++;
+        else break;
+    }
+    CHECK(ok_scopes == TRIPI_RECALL_MAX_SCOPES,
+          "all %u private scopes must ingest cleanly (got %zu)",
+          (unsigned)TRIPI_RECALL_MAX_SCOPES, ok_scopes);
+
+    /* Existing scope must continue accepting new docs even when scope table is full */
+    TriPiRecallScope sc0;
+    CHECK(tripi_recall_scope_init_conversation(&sc0, "cap_tenant", "conv_0", false) == 0, "sc0 init");
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc0, "cap_extra.txt", payload, plen,
+                                          NULL, NULL, 1200, 128) == 1,
+          "existing scope ingest must succeed when table is at TRIPI_RECALL_MAX_SCOPES");
+
+    /* Creating scope #1025 via scoped or episodic ingest MUST return -ENOSPC, NEVER -EPERM! */
+    TriPiRecallScope sc_over;
+    CHECK(tripi_recall_scope_init_conversation(&sc_over, "cap_tenant", "conv_overflow", false) == 0,
+          "sc_over init");
+    int rc_scoped = tripi_recall_plan_ingest_scoped(rs, &sc_over, "over.txt", payload, plen,
+                                                    NULL, NULL, 1200, 128);
+    CHECK(rc_scoped == -ENOSPC && rc_scoped != -EPERM,
+          "exhausted scope table scoped ingest must return -ENOSPC (%d), got %d (-EPERM=%d)",
+          -ENOSPC, rc_scoped, -EPERM);
+
+    int rc_ep = tripi_recall_plan_ingest_episodic(rs, &sc_over, "turn_over", payload, plen,
+                                                  NULL, 1200, 128);
+    CHECK(rc_ep == -ENOSPC && rc_ep != -EPERM,
+          "exhausted scope table episodic ingest must return -ENOSPC (%d), got %d (-EPERM=%d)",
+          -ENOSPC, rc_ep, -EPERM);
+
+    /* Forged ep:: doc_id must still fail closed with -EPERM even when scope table is full */
+    int rc_forged = tripi_recall_plan_ingest_scoped(rs, &sc_over, "ep::forged_full", payload, plen,
+                                                    NULL, NULL, 1200, 128);
+    CHECK(rc_forged == -EPERM,
+          "forged ep:: doc_id must still return -EPERM (%d), got %d", -EPERM, rc_forged);
+
+    /* Deleting one scope frees a partition slot so sc_over succeeds and a subsequent new scope returns -ENOSPC */
+    CHECK(tripi_recall_plan_delete_scope(rs, &sc0) == 1, "delete sc0 frees 1 scope slot");
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_over, "over.txt", payload, plen,
+                                          NULL, NULL, 1200, 128) == 1,
+          "new scope ingest succeeds after freeing 1 slot");
+
+    TriPiRecallScope sc_over2;
+    CHECK(tripi_recall_scope_init_conversation(&sc_over2, "cap_tenant", "conv_overflow_2", false) == 0,
+          "sc_over2 init");
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_over2, "over2.txt", payload, plen,
+                                          NULL, NULL, 1200, 128) == -ENOSPC,
+          "table full again must return -ENOSPC");
+
+    tripi_recall_store_close(rs);
+    if (using_shm) rm_tree(db_dir);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -1537,6 +1618,7 @@ int main(void) {
     test_concurrent_four_tenants_tsan(tmp_dir);
     test_dynamic_df_tab_growth_and_reload(tmp_dir);
     test_dual_budget_40_60_and_rollover_and_all_auth_modes(tmp_dir);
+    test_scope_table_exhaustion_returns_enospc(tmp_dir);
 
     rm_tree(tmp_dir);
 

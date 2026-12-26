@@ -21,6 +21,7 @@ extern "C" {
 #define TRIPI_RECALL_CONV_MAX_LEN      127u
 #define TRIPI_RECALL_SCOPE_KEY_LEN     33u /* 32 lowercase hex chars + NUL */
 #define TRIPI_RECALL_EP_PREFIX         "ep::"
+#define TRIPI_RECALL_MAX_SCOPES        1024u
 
 typedef enum {
     TRIPI_RECALL_SCOPE_REPO         = 0, /* Trusted repository index only */
@@ -296,7 +297,8 @@ void tripi_recall_hits_free(TriPiRecallHit *hits, int n_hits);
  * R2: Scoped Partitioned Recall Operations (Pre-Candidate Isolation)
  * ============================================================================ */
 
-/* Ingest into the server-derived partition for `scope`. Rejects forged `ep::` doc_ids.
+/* Ingest into the server-derived partition for `scope`. Rejects forged `ep::` doc_ids (-EPERM)
+ * and returns -ENOSPC if the private scope partition table (TRIPI_RECALL_MAX_SCOPES) is full.
  * Private scopes NEVER insert tokens into shared `pld_opt`. */
 int tripi_recall_plan_ingest_scoped(
     TriPiRecallStore *rs,
@@ -311,7 +313,8 @@ int tripi_recall_plan_ingest_scoped(
 );
 
 /* Server-internal episodic archival ingest (binds server-derived "ep::<key>::<turn_key>" inside
- * the private scope partition; rejects REPO scope and NEVER inserts into shared PLD). */
+ * the private scope partition; rejects REPO scope, returns -ENOSPC when TRIPI_RECALL_MAX_SCOPES
+ * is exhausted, and NEVER inserts into shared PLD). */
 int tripi_recall_plan_ingest_episodic(
     TriPiRecallStore *rs,
     const TriPiRecallScope *scope,

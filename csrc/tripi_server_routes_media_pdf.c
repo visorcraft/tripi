@@ -1000,8 +1000,12 @@ int tripi_server_p4_ingest_pdf_recall(TriPiServerP4State *p4,
             tok_opt, NULL, (int)eff_cc, (int)eff_ov);
         if (n < 0) {
             tripi_pdf_scoped_chunks_free(&batch);
-            if (out_http_status) *out_http_status = (n == -EPERM) ? 403 : 500;
-            snprintf(err_buf, err_cap, "failed ingesting private PDF recall chunk");
+            if (out_http_status) {
+                *out_http_status = (n == -EPERM) ? 403 : (n == -ENOSPC ? 507 : 500);
+            }
+            snprintf(err_buf, err_cap, "%s",
+                     (n == -ENOSPC) ? "recall scope partition table full"
+                                    : "failed ingesting private PDF recall chunk");
             return -1;
         }
         total_ingested += n;
