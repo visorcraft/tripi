@@ -417,27 +417,11 @@ static void test_hybrid_cache_3000_tokens(void) {
             }
         }
         CHECK(cache.len == T, "%s len == %u (got %u)", modes[m].name, T, cache.len);
-        CHECK(cache.sink_cap == TRIPI_KV_HYBRID_DEFAULT_SINK_CAP,
-              "%s default sink_cap == %u (got %u)", modes[m].name,
-              TRIPI_KV_HYBRID_DEFAULT_SINK_CAP, cache.sink_cap);
-        CHECK(cache.cold_len == T - cache.sink_cap - recent_cap, "%s cold_len == %u (got %u)",
-              modes[m].name, T - cache.sink_cap - recent_cap, cache.cold_len);
-
-        // Verify pinned BF16 attention-sink tokens [0..sink_cap) survived 3000 appends unquantized
-        for (uint32_t s = 0u; s < cache.sink_cap; s++) {
-            float rk[256], rv[256];
-            CHECK(tripi_kv_hybrid_read_row(&cache, s, rk, rv) == 0, "%s read sink %u", modes[m].name, s);
-            const float *ek = k_all + (size_t)s * kv_heads * D;
-            const float *ev = v_all + (size_t)s * kv_heads * D;
-            float max_err = 0.0f;
-            for (uint32_t j = 0u; j < kv_heads * D; j++) {
-                float e1 = fabsf(rk[j] - ek[j]);
-                float e2 = fabsf(rv[j] - ev[j]);
-                if (e1 > max_err) max_err = e1;
-                if (e2 > max_err) max_err = e2;
-            }
-            CHECK(max_err < 0.02f, "%s sink %u stayed exact BF16 (max_err=%.4f)", modes[m].name, s, max_err);
-        }
+        CHECK(cache.cold_cap == (T + 16u) - recent_cap,
+              "%s legacy init preserves sink_cap=0 cold_cap=%u (got %u)",
+              modes[m].name, (T + 16u) - recent_cap, cache.cold_cap);
+        CHECK(cache.cold_len == T - recent_cap, "%s cold_len == %u (got %u)",
+              modes[m].name, T - recent_cap, cache.cold_len);
 
         float out0[128], out1[128];
         CHECK(tripi_kv_hybrid_attn_head(&cache, 0u, q, scale, out0) == 0, "%s attn head 0", modes[m].name);
@@ -452,7 +436,7 @@ static void test_hybrid_cache_3000_tokens(void) {
 
         // Speculative rollback inside hot ring: 3000 -> 2990
         CHECK(tripi_kv_hybrid_rollback(&cache, 2990u) == 0, "%s rollback 3000->2990", modes[m].name);
-        CHECK(cache.len == 2990u && cache.cold_len == T - cache.sink_cap - recent_cap,
+        CHECK(cache.len == 2990u && cache.cold_len == T - recent_cap,
               "%s rollback hot state ok", modes[m].name);
         float ref_2990[128], out_2990[128];
         ref_attn_head(k_all, v_all, 2990u, kv_heads, 0u, D, q, scale, ref_2990);
@@ -488,11 +472,11 @@ static void test_hybrid_cache_3000_tokens(void) {
                   "%s compacted row %d exact bit-for-bit BF16 match", modes[m].name, i);
         }
 
-        // Rollback across hot/cold boundary: 2996 -> 1500 (strictly inside cold archive, keeping sinks pinned)
+        // Rollback across hot/cold boundary: 2996 -> 1500 (strictly inside cold archive)
         CHECK(tripi_kv_hybrid_rollback(&cache, 1500u) == 0, "%s rollback 2996->1500", modes[m].name);
-        CHECK(cache.len == 1500u && cache.cold_len == 1500u - cache.sink_cap,
-              "%s rollback across boundary cold_len==%u (got %u)",
-              modes[m].name, 1500u - cache.sink_cap, cache.cold_len);
+        CHECK(cache.len == 1500u && cache.cold_len == 1500u,
+              "%s rollback across boundary cold_len==1500 (got %u)",
+              modes[m].name, cache.cold_len);
         float ref_1500[128], out_1500[128];
         ref_attn_head(k_all, v_all, 1500u, kv_heads, 0u, D, q, scale, ref_1500);
         CHECK(tripi_kv_hybrid_attn_head(&cache, 0u, q, scale, out_1500) == 0, "%s attn at 1500", modes[m].name);
@@ -738,8 +722,12 @@ static void test_hybrid_pinned_sinks(void) {
     TriPiKvHybridCache cache;
     CHECK(tripi_kv_hybrid_init_ex(&cache, kv_heads, D, T, sink_cap, recent_cap,
                                   TRIPI_KV_HAD3, TRIPI_KV_HAD3) == 0, "init_ex sink=32");
-    CHECK(cache.sink_cap == sink_cap && cache.recent_cap == recent_cap &&
+    CHECK(cache.recent_cap == recent_cap &&
           cache.cold_cap == T - sink_cap - recent_cap, "init_ex partition ok");
+    const size_t expected_sink_bytes = (size_t)sink_cap * kv_heads * D * sizeof(uint16_t) * 2u;
+    CHECK(tripi_kv_hybrid_memory_bytes(&cache) ==
+          expected_sink_bytes + cache.k_cold_bytes + cache.v_cold_bytes + cache.k_hot_bytes + cache.v_hot_bytes,
+          "memory_bytes includes side-state sink storage");
 
     for (uint32_t t = 0u; t < T; t++) {
         CHECK(tripi_kv_hybrid_write_row(&cache, t,
@@ -749,6 +737,22 @@ static void test_hybrid_pinned_sinks(void) {
     }
     CHECK(cache.len == T && cache.cold_len == T - sink_cap - recent_cap,
           "sink test counts: len=%u cold_len=%u", cache.len, cache.cold_len);
+
+    // Verify pinned BF16 attention-sink tokens [0..sink_cap) survived T appends unquantized
+    for (uint32_t s = 0u; s < sink_cap; s++) {
+        float rk[128], rv[128];
+        CHECK(tripi_kv_hybrid_read_row(&cache, s, rk, rv) == 0, "read pinned sink %u", s);
+        const float *ek = k_all + (size_t)s * kv_heads * D;
+        const float *ev = v_all + (size_t)s * kv_heads * D;
+        float max_err = 0.0f;
+        for (uint32_t j = 0u; j < kv_heads * D; j++) {
+            float e1 = fabsf(rk[j] - ek[j]);
+            float e2 = fabsf(rv[j] - ev[j]);
+            if (e1 > max_err) max_err = e1;
+            if (e2 > max_err) max_err = e2;
+        }
+        CHECK(max_err < 0.06f, "pinned sink %u stayed exact BF16 (max_err=%.4f)", s, max_err);
+    }
 
     // Query aligned with sink token 0 -> attention dominated by pinned BF16 sink must be near-exact!
     float q[64], ref_out[64], out[64];
@@ -834,6 +838,130 @@ static void test_lazy_anon_kv_rss_and_dontneed(void) {
     tripi_anon_kv_free(buf, map_bytes);
 }
 
+static void test_abi_layout_and_legacy_no_sink_theft(void) {
+#if defined(__LP64__) || defined(_LP64)
+    CHECK(sizeof(TriPiKvHybridCache) == 152u,
+          "TriPiKvHybridCache ABI size must be 152 bytes on LP64 (got %zu)",
+          sizeof(TriPiKvHybridCache));
+#endif
+
+    /* R2 canary guard: verify init/write/read/attn/reset/free never write past 152-byte v2.0 struct! */
+    struct {
+        TriPiKvHybridCache cache;
+        uint8_t            canary[128];
+    } guarded;
+    memset(&guarded, 0xA5, sizeof(guarded));
+
+    /* R7(b): legacy tripi_kv_hybrid_init(cap=16, recent=4) must preserve sink_cap=0
+     * (recent_cap=4, cold_cap=12) and never silently steal 16 tokens as sinks! */
+    CHECK(tripi_kv_hybrid_init(&guarded.cache, 1u, 64u, 16u, 4u,
+                               TRIPI_KV_HAD4, TRIPI_KV_HAD4) == 0,
+          "legacy init(cap=16, recent=4) succeeds");
+    CHECK(guarded.cache.recent_cap == 4u && guarded.cache.cold_cap == 12u,
+          "R7(b): legacy init did not steal 16 tokens (recent=%u cold=%u)",
+          guarded.cache.recent_cap, guarded.cache.cold_cap);
+
+    float row[64], out[64];
+    for (int i = 0; i < 64; i++) row[i] = 0.25f * sinf((float)(i + 1));
+    for (uint32_t t = 0u; t < 16u; t++) {
+        CHECK(tripi_kv_hybrid_write_row(&guarded.cache, t, row, row) == 0, "guarded write %u", t);
+    }
+    CHECK(guarded.cache.len == 16u && guarded.cache.cold_len == 12u,
+          "legacy init filled 12 cold + 4 hot (len=%u cold=%u)",
+          guarded.cache.len, guarded.cache.cold_len);
+    CHECK(tripi_kv_hybrid_read_row(&guarded.cache, 0u, out, NULL) == 0, "guarded read");
+    CHECK(tripi_kv_hybrid_attn_head(&guarded.cache, 0u, row, 0.125f, out) == 0, "guarded attn");
+    tripi_kv_hybrid_reset(&guarded.cache);
+    tripi_kv_hybrid_free(&guarded.cache);
+
+    int canary_corrupt = 0;
+    for (size_t i = 0u; i < sizeof(guarded.canary); i++) {
+        if (guarded.canary[i] != 0xA5u) canary_corrupt++;
+    }
+    CHECK(canary_corrupt == 0,
+          "v2.0 152-byte TriPiKvHybridCache tail canary corrupted (%d bytes)", canary_corrupt);
+
+    /* Exercise internal side-state open-addressed hash table growth, rehash, and backward-shift delete */
+    enum { N_CHURN = 200 };
+    TriPiKvHybridCache *arr = (TriPiKvHybridCache *)calloc(N_CHURN, sizeof(*arr));
+    CHECK(arr != NULL, "alloc side-state churn array");
+    if (arr) {
+        for (int i = 0; i < N_CHURN; i++) {
+            uint32_t sc = (uint32_t)(i % 5);
+            CHECK(tripi_kv_hybrid_init_ex(&arr[i], 1u, 32u, 16u, sc, 4u,
+                                          TRIPI_KV_HAD4, TRIPI_KV_HAD4) == 0,
+                  "churn init_ex %d", i);
+            CHECK(tripi_kv_hybrid_write_row(&arr[i], 0u, row, row) == 0, "churn write %d", i);
+        }
+        /* Free in scrambled stride order (coprime to 200) to stress backward-shift probing */
+        for (int k = 0; k < N_CHURN; k++) {
+            int idx = (k * 73) % N_CHURN;
+            CHECK(tripi_kv_hybrid_read_row(&arr[idx], 0u, out, NULL) == 0, "churn read %d", idx);
+            tripi_kv_hybrid_free(&arr[idx]);
+        }
+        free(arr);
+    }
+}
+
+static void test_had4_fp16_clamp_nonfinite_and_subnormal_rounding(void) {
+    const int D = 128;
+    float x[128], dq[128];
+    uint8_t buf[256];
+
+    /* 1. R5: HAD4 large finite rotated-domain spikes (> 7 * 65504 = 458528 and 1e30f):
+     *    scale must clamp cleanly to <= 65504.0f and saturate before lrintf() with zero NaN/Inf/UB! */
+    const float spikes[2] = { 500000.0f, 1.0e30f };
+    for (int s = 0; s < 2; s++) {
+        memset(x, 0, sizeof(x));
+        x[0] = spikes[s];
+        x[17] = -spikes[s] * 0.5f;
+        CHECK(tripi_kv_had_rot_inv(x, D) == 0, "HAD4 spike %d rot_inv", s);
+        CHECK(tripi_kv_had_quant_head(x, D, TRIPI_KV_HAD4, buf) == 0, "HAD4 spike %d quant", s);
+        CHECK(tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD4, dq) == 0, "HAD4 spike %d dequant", s);
+        float max_abs = 0.0f;
+        for (int i = 0; i < D; i++) {
+            CHECK(isfinite(dq[i]), "HAD4 spike %d produced nonfinite dq[%d]=%g", s, i, dq[i]);
+            if (fabsf(dq[i]) > max_abs) max_abs = fabsf(dq[i]);
+        }
+        CHECK(max_abs > 1000.0f, "HAD4 spike %d collapsed unexpectedly (max_abs=%g)", s, max_abs);
+    }
+
+    /* 2. R5: HAD4 nonfinite inputs (NaN, +Inf, -Inf) must produce identical finite zero output */
+    const float bad_vals[3] = { NAN, INFINITY, -INFINITY };
+    for (int b = 0; b < 3; b++) {
+        for (int i = 0; i < D; i++) x[i] = (float)(i + 1) * 0.01f;
+        x[5] = bad_vals[b];
+        CHECK(tripi_kv_had_quant_head(x, D, TRIPI_KV_HAD4, buf) == 0, "HAD4 nonfinite %d quant", b);
+        CHECK(tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD4, dq) == 0, "HAD4 nonfinite %d dequant", b);
+        for (int i = 0; i < D; i++) {
+            CHECK(isfinite(dq[i]) && dq[i] == 0.0f,
+                  "HAD4 nonfinite %d expected finite 0.0 at [%d], got %g", b, i, dq[i]);
+        }
+    }
+
+    /* 3. Codex New #2: kv_fp32_to_fp16 IEEE-754 subnormal rounding at unbiased exponent -25 */
+    const float min_sub = ldexpf(1.0f, -24); /* 2^-24 == FP16 0x0001 */
+    float f_in[8] = {
+        0.75f * min_sub,                     /* > 0.5*2^-24 -> 0x0001 */
+        -0.75f * min_sub,                    /* < -0.5*2^-24 -> 0x8001 */
+        nextafterf(0.5f * min_sub, 1.0f),    /* smallest float strictly > 2^-25 -> 0x0001 */
+        0.5f * min_sub,                      /* exact halfway tie to even 0 -> 0x0000 */
+        -0.5f * min_sub,                     /* exact negative tie to even -0 -> 0x8000 */
+        0.25f * min_sub,                     /* unbiased -26 < -25 -> 0x0000 */
+        1.0f * min_sub,                      /* exact min subnormal -> 0x0001 */
+        1.5f * min_sub                       /* tie between 1 (odd) and 2 (even) -> 0x0002 */
+    };
+    const uint16_t expected_h[8] = {
+        0x0001u, 0x8001u, 0x0001u, 0x0000u, 0x8000u, 0x0000u, 0x0001u, 0x0002u
+    };
+    uint16_t h_out[8];
+    CHECK(tripi_kv_had_quant_head(f_in, 8, TRIPI_KV_F16, h_out) == 0, "F16 subnormal quant");
+    for (int i = 0; i < 8; i++) {
+        CHECK(h_out[i] == expected_h[i],
+              "FP16 subnormal case %d: got 0x%04x want 0x%04x", i, h_out[i], expected_h[i]);
+    }
+}
+
 int main(void) {
     test_enums_and_sizes();
     test_fwht_properties();
@@ -844,6 +972,8 @@ int main(void) {
     test_sign_flip_and_walsh_outliers();
     test_hybrid_cache_3000_tokens();
     test_hybrid_pinned_sinks();
+    test_abi_layout_and_legacy_no_sink_theft();
+    test_had4_fp16_clamp_nonfinite_and_subnormal_rounding();
     test_lazy_anon_kv_rss_and_dontneed();
     test_error_handling();
 

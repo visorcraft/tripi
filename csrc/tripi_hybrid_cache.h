@@ -33,6 +33,7 @@ extern "C" {
 #define TRIPI_HYBRID_TENANT_MAX_LEN        63u
 #define TRIPI_HYBRID_CACHE_DEFAULT_MAX_BYTES   (128u * 1024u * 1024u)
 #define TRIPI_HYBRID_CACHE_DEFAULT_MAX_ENTRIES 64u
+#define TRIPI_HYBRID_MAX_TENANT_GENS           1024u
 
 typedef enum {
     TRIPI_HYBRID_FAMILY_CASCADE = 0, /* magic "CHSP" */
@@ -197,6 +198,13 @@ void              tripi_hybrid_cache_set_tenant_limits(TriPiHybridCache *cache,
                                                        size_t max_bytes_per_tenant,
                                                        size_t max_entries_per_tenant);
 
+/* Configure optional persistent-lease TTL in milliseconds (0 = disabled / no expiry, default).
+ * When > 0, explicit leases that have not been renewed within lease_ttl_ms expire automatically
+ * (lease_count cleared to 0) on put, lookup, release, eviction, and stats sweeps so abandoned
+ * leases cannot permanently starve cache capacity. */
+void              tripi_hybrid_cache_set_lease_ttl_ms(TriPiHybridCache *cache,
+                                                      uint64_t lease_ttl_ms);
+
 /* Validate (tenant, handle, envelope, family, fingerprints) then store a private copy.
  * Identical re-put is idempotent; same key with different bytes is a conflict.
  * Does not acquire a persistent lease and never evicts existing entries (507 on full). */
@@ -285,6 +293,18 @@ bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
                                           const char *handle,
                                           bool force_revoke,
                                           TriPiHybridDeleteResult *out_res);
+
+/* Family-checked lease-aware release / delete or forced revocation for (tenant_id, handle).
+ * Under cache->mu, verifies the resident entry's family equals expected_family before mutating
+ * lease_count or unlinking. Returns TRIPI_HYBRID_ERR_CROSS_FAMILY without modifying the handle
+ * when the resident entry belongs to another family, TRIPI_HYBRID_ERR_NOT_FOUND when absent,
+ * or TRIPI_HYBRID_OK on success (inspect out_res->deleted / out_res->remaining_leases). */
+TriPiHybridStatus tripi_hybrid_cache_release_or_delete_family(TriPiHybridCache *cache,
+                                                              const char *tenant_id,
+                                                              const char *handle,
+                                                              TriPiHybridFamily expected_family,
+                                                              bool force_revoke,
+                                                              TriPiHybridDeleteResult *out_res);
 
 /* Forced logical revocation of (tenant_id, handle) regardless of lease_count. */
 bool tripi_hybrid_cache_revoke(TriPiHybridCache *cache,

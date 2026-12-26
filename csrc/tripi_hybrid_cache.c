@@ -1,9 +1,38 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "tripi_hybrid_cache.h"
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static uint64_t hs_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline bool hs_add_size_overflow(size_t a, size_t b, size_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, out);
+#else
+    if (b > SIZE_MAX - a) return true;
+    *out = a + b;
+    return false;
+#endif
+}
+
+static inline bool hs_exceeds_byte_cap2(size_t used_a, size_t used_b, size_t add, size_t cap) {
+    if (cap == 0u) return false;
+    size_t sum1 = 0u, sum2 = 0u;
+    if (hs_add_size_overflow(used_a, used_b, &sum1)) return true;
+    if (hs_add_size_overflow(sum1, add, &sum2)) return true;
+    return sum2 > cap;
+}
 
 static void hs_set_err(char *err, size_t cap, const char *msg) {
     if (!err || cap == 0u) return;
@@ -300,6 +329,7 @@ typedef struct TriPiHybridEntry {
     /* Mutable bookkeeping (access strictly under cache->mu) */
     uint64_t            lru_seq;
     uint64_t            revoked_gen;
+    uint64_t            lease_touched_ms;
     int32_t             refcount;
     uint32_t            lease_count;
     bool                in_cache;
@@ -319,6 +349,9 @@ struct TriPiHybridCache {
     TriPiHybridEntry     *head;
     TriPiHybridEntry     *retired_head;
     TriPiHybridTenantGen *tenant_gens;
+    size_t                tenant_gen_count;
+    uint64_t              global_evicted_gen;
+    uint64_t              lease_ttl_ms;
     size_t                entries;
     size_t                bytes;
     size_t                max_bytes;
@@ -361,22 +394,64 @@ static uint64_t hs_get_tenant_rev_gen_locked(const TriPiHybridCache *cache, cons
     for (const TriPiHybridTenantGen *tg = cache->tenant_gens; tg; tg = tg->next) {
         if (strcmp(tg->tenant_id, tenant_id) == 0) return tg->revocation_gen;
     }
-    return 0u;
+    return cache->global_evicted_gen;
 }
 
 static void hs_set_tenant_rev_gen_locked(TriPiHybridCache *cache, const char *tenant_id, uint64_t gen) {
-    for (TriPiHybridTenantGen *tg = cache->tenant_gens; tg; tg = tg->next) {
+    TriPiHybridTenantGen **tail_pp = NULL;
+    for (TriPiHybridTenantGen **pp = &cache->tenant_gens; *pp; pp = &(*pp)->next) {
+        TriPiHybridTenantGen *tg = *pp;
+        if (!tg->next) tail_pp = pp;
         if (strcmp(tg->tenant_id, tenant_id) == 0) {
             if (gen > tg->revocation_gen) tg->revocation_gen = gen;
+            /* Move to head (LRU recency) */
+            if (pp != &cache->tenant_gens) {
+                *pp = tg->next;
+                tg->next = cache->tenant_gens;
+                cache->tenant_gens = tg;
+            }
             return;
         }
     }
+    if (cache->tenant_gen_count >= TRIPI_HYBRID_MAX_TENANT_GENS && tail_pp && *tail_pp) {
+        /* Evict LRU tail and fold its revocation floor into global_evicted_gen. */
+        TriPiHybridTenantGen *victim = *tail_pp;
+        *tail_pp = NULL;
+        if (victim->revocation_gen > cache->global_evicted_gen) {
+            cache->global_evicted_gen = victim->revocation_gen;
+        }
+        snprintf(victim->tenant_id, sizeof(victim->tenant_id), "%s", tenant_id);
+        victim->revocation_gen = (gen > cache->global_evicted_gen) ? gen : cache->global_evicted_gen;
+        victim->next = cache->tenant_gens;
+        cache->tenant_gens = victim;
+        return;
+    }
     TriPiHybridTenantGen *tg = (TriPiHybridTenantGen *)calloc(1u, sizeof(*tg));
-    if (!tg) return; /* best-effort per-tenant bookkeeping; global revocation_gen still monotonic */
+    if (!tg) {
+        /* Best-effort OOM fallback: fold gen into monotonic global floor */
+        if (gen > cache->global_evicted_gen) cache->global_evicted_gen = gen;
+        return;
+    }
     snprintf(tg->tenant_id, sizeof(tg->tenant_id), "%s", tenant_id);
-    tg->revocation_gen = gen;
+    tg->revocation_gen = (gen > cache->global_evicted_gen) ? gen : cache->global_evicted_gen;
     tg->next = cache->tenant_gens;
     cache->tenant_gens = tg;
+    cache->tenant_gen_count += 1u;
+}
+
+static void hs_sweep_expired_leases_locked(TriPiHybridCache *cache) {
+    if (!cache || cache->lease_ttl_ms == 0u || cache->total_leases == 0u) return;
+    uint64_t now_ms = hs_now_ms();
+    uint64_t ttl    = cache->lease_ttl_ms;
+    for (TriPiHybridEntry *e = cache->head; e; e = e->next) {
+        if (e->lease_count == 0u) continue;
+        if (now_ms >= e->lease_touched_ms && (now_ms - e->lease_touched_ms) >= ttl) {
+            if (cache->total_leases >= e->lease_count) cache->total_leases -= e->lease_count;
+            else                                       cache->total_leases = 0u;
+            e->lease_count      = 0u;
+            e->lease_touched_ms = 0u;
+        }
+    }
 }
 
 TriPiHybridCache *tripi_hybrid_cache_create(size_t max_bytes, size_t max_entries) {
@@ -400,6 +475,14 @@ void tripi_hybrid_cache_set_tenant_limits(TriPiHybridCache *cache,
     pthread_mutex_lock(&cache->mu);
     cache->max_bytes_per_tenant   = max_bytes_per_tenant;
     cache->max_entries_per_tenant = max_entries_per_tenant;
+    pthread_mutex_unlock(&cache->mu);
+}
+
+void tripi_hybrid_cache_set_lease_ttl_ms(TriPiHybridCache *cache, uint64_t lease_ttl_ms) {
+    if (!cache) return;
+    pthread_mutex_lock(&cache->mu);
+    cache->lease_ttl_ms = lease_ttl_ms;
+    hs_sweep_expired_leases_locked(cache);
     pthread_mutex_unlock(&cache->mu);
 }
 
@@ -471,17 +554,14 @@ static void hs_fill_info_locked(const TriPiHybridCache *cache,
     out->active_refs    = (e->refcount > 0) ? (uint32_t)e->refcount : 0u;
 }
 
-static inline bool hs_exceeds_byte_cap(size_t used, size_t add, size_t cap) {
-    return cap > 0u && (used > cap || add > cap - used);
-}
-
 static void hs_count_tenant_locked(const TriPiHybridCache *cache,
                                    const char *tenant_id,
                                    size_t *out_entries,
                                    size_t *out_bytes,
+                                   size_t *out_retired_bytes,
                                    size_t *out_evict_entries,
                                    size_t *out_evict_bytes) {
-    size_t te = 0u, tb = 0u, ee = 0u, eb = 0u;
+    size_t te = 0u, tb = 0u, trb = 0u, ee = 0u, eb = 0u;
     for (const TriPiHybridEntry *e = cache->head; e; e = e->next) {
         if (strcmp(e->tenant_id, tenant_id) != 0) continue;
         te += 1u;
@@ -491,8 +571,13 @@ static void hs_count_tenant_locked(const TriPiHybridCache *cache,
             eb += e->len;
         }
     }
+    for (const TriPiHybridEntry *e = cache->retired_head; e; e = e->retired_next) {
+        if (strcmp(e->tenant_id, tenant_id) != 0) continue;
+        trb += e->len;
+    }
     if (out_entries)       *out_entries       = te;
     if (out_bytes)         *out_bytes         = tb;
+    if (out_retired_bytes) *out_retired_bytes = trb;
     if (out_evict_entries) *out_evict_entries = ee;
     if (out_evict_bytes)   *out_evict_bytes   = eb;
 }
@@ -573,6 +658,7 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
         pthread_mutex_unlock(&cache->mu);
         return TRIPI_HYBRID_ERR_NOT_CONFIGURED;
     }
+    hs_sweep_expired_leases_locked(cache);
 
     TriPiHybridEntry *existing = hs_find(cache, tenant_id, handle);
     if (existing) {
@@ -583,8 +669,9 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
                     hs_set_err(err, err_cap, "hybrid handle lease count overflow");
                     return TRIPI_HYBRID_ERR_FULL;
                 }
-                existing->lease_count += 1u;
-                cache->total_leases   += 1u;
+                existing->lease_count      += 1u;
+                existing->lease_touched_ms  = hs_now_ms();
+                cache->total_leases        += 1u;
             }
             existing->lru_seq = ++cache->lru_clock;
             cache->idempotent_reuses += 1u;
@@ -606,13 +693,13 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
         return TRIPI_HYBRID_ERR_FULL;
     }
 
-    size_t te = 0u, tb = 0u, t_ev_e = 0u, t_ev_b = 0u;
-    hs_count_tenant_locked(cache, tenant_id, &te, &tb, &t_ev_e, &t_ev_b);
+    size_t te = 0u, tb = 0u, t_ret_b = 0u, t_ev_e = 0u, t_ev_b = 0u;
+    hs_count_tenant_locked(cache, tenant_id, &te, &tb, &t_ret_b, &t_ev_e, &t_ev_b);
 
     bool need_t_evict = (cache->max_entries_per_tenant > 0u && te >= cache->max_entries_per_tenant) ||
-                        hs_exceeds_byte_cap(tb, body_len, cache->max_bytes_per_tenant);
+                        hs_exceeds_byte_cap2(tb, t_ret_b, body_len, cache->max_bytes_per_tenant);
     bool need_g_evict = (cache->entries >= cache->max_entries) ||
-                        hs_exceeds_byte_cap(cache->bytes, body_len, cache->max_bytes);
+                        hs_exceeds_byte_cap2(cache->bytes, cache->retired_bytes, body_len, cache->max_bytes);
 
     if (need_t_evict || need_g_evict) {
         if (!allow_lru_evict) {
@@ -621,16 +708,17 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
             return TRIPI_HYBRID_ERR_FULL;
         }
         /* All-or-nothing feasibility check: NEVER disturb existing entries unless evicting
-         * unleased/unreferenced entries is guaranteed to make room! */
+         * unleased/unreferenced entries is guaranteed to make room (retired_bytes remain pinned
+         * until in-flight refs release and cannot be evicted)! */
         if (cache->max_entries_per_tenant > 0u &&
             (te - t_ev_e) + 1u > cache->max_entries_per_tenant) {
             pthread_mutex_unlock(&cache->mu);
             hs_set_err(err, err_cap, "per-tenant hybrid entry cap reached (all entries leased/active)");
             return TRIPI_HYBRID_ERR_FULL;
         }
-        if (hs_exceeds_byte_cap(tb - t_ev_b, body_len, cache->max_bytes_per_tenant)) {
+        if (hs_exceeds_byte_cap2(tb - t_ev_b, t_ret_b, body_len, cache->max_bytes_per_tenant)) {
             pthread_mutex_unlock(&cache->mu);
-            hs_set_err(err, err_cap, "per-tenant hybrid byte cap reached (entries leased/active)");
+            hs_set_err(err, err_cap, "per-tenant hybrid byte cap reached (entries leased/active/retired)");
             return TRIPI_HYBRID_ERR_FULL;
         }
         size_t g_ev_e = 0u, g_ev_b = 0u;
@@ -641,9 +729,9 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
             }
         }
         if ((cache->entries - g_ev_e) + 1u > cache->max_entries ||
-            hs_exceeds_byte_cap(cache->bytes - g_ev_b, body_len, cache->max_bytes)) {
+            hs_exceeds_byte_cap2(cache->bytes - g_ev_b, cache->retired_bytes, body_len, cache->max_bytes)) {
             pthread_mutex_unlock(&cache->mu);
-            hs_set_err(err, err_cap, "hybrid cache byte or entry cap reached (entries leased/active)");
+            hs_set_err(err, err_cap, "hybrid cache byte or entry cap reached (entries leased/active/retired)");
             return TRIPI_HYBRID_ERR_FULL;
         }
     }
@@ -661,23 +749,34 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
     memcpy(copy, body, body_len);
 
     if (need_t_evict || need_g_evict) {
-        /* 1. Satisfy per-tenant caps first by evicting this tenant's LRU unleased entries. */
+        /* 1. Satisfy per-tenant caps first by evicting ONLY this tenant's own unleased LRU entries. */
         while ((cache->max_entries_per_tenant > 0u && te >= cache->max_entries_per_tenant) ||
-               hs_exceeds_byte_cap(tb, body_len, cache->max_bytes_per_tenant)) {
+               hs_exceeds_byte_cap2(tb, t_ret_b, body_len, cache->max_bytes_per_tenant)) {
             size_t before_b = cache->bytes;
             if (!hs_evict_one_lru_locked(cache, tenant_id, &evicted)) break;
             te -= 1u;
             tb -= (before_b - cache->bytes);
         }
-        /* 2. Satisfy global caps by evicting global LRU unleased entries. */
+        /* 2a. When acquiring a lease, evict requesting tenant's OWN unleased entries first
+         *     before considering cross-tenant unleased eviction. */
+        if (acquire_lease) {
+            while (cache->entries >= cache->max_entries ||
+                   hs_exceeds_byte_cap2(cache->bytes, cache->retired_bytes, body_len, cache->max_bytes)) {
+                size_t before_b = cache->bytes;
+                if (!hs_evict_one_lru_locked(cache, tenant_id, &evicted)) break;
+                te -= 1u;
+                tb -= (before_b - cache->bytes);
+            }
+        }
+        /* 2b. Satisfy remaining global cap pressure via global LRU unleased eviction. */
         while (cache->entries >= cache->max_entries ||
-               hs_exceeds_byte_cap(cache->bytes, body_len, cache->max_bytes)) {
+               hs_exceeds_byte_cap2(cache->bytes, cache->retired_bytes, body_len, cache->max_bytes)) {
             if (!hs_evict_one_lru_locked(cache, NULL, &evicted)) break;
         }
         if (cache->entries >= cache->max_entries ||
-            hs_exceeds_byte_cap(cache->bytes, body_len, cache->max_bytes) ||
+            hs_exceeds_byte_cap2(cache->bytes, cache->retired_bytes, body_len, cache->max_bytes) ||
             (cache->max_entries_per_tenant > 0u && te >= cache->max_entries_per_tenant) ||
-            hs_exceeds_byte_cap(tb, body_len, cache->max_bytes_per_tenant)) {
+            hs_exceeds_byte_cap2(tb, t_ret_b, body_len, cache->max_bytes_per_tenant)) {
             free(e);
             free(copy);
             pthread_mutex_unlock(&cache->mu);
@@ -690,21 +789,22 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
     snprintf(e->tenant_id, sizeof(e->tenant_id), "%s", tenant_id);
     snprintf(e->handle, sizeof(e->handle), "%s", handle);
     snprintf(e->sha256_hex, sizeof(e->sha256_hex), "%s", sha_hex);
-    e->blob        = copy;
-    e->len         = body_len;
-    e->n_pos       = env.n_pos;
-    e->tmax        = env.tmax;
-    e->version     = env.version;
-    e->family      = env.family;
-    e->env         = env;
-    e->generation  = ++cache->generation;
-    e->lru_seq     = ++cache->lru_clock;
-    e->lease_count = acquire_lease ? 1u : 0u;
-    e->in_cache    = true;
-    e->next        = cache->head;
-    cache->head    = e;
-    cache->entries += 1u;
-    cache->bytes   += body_len;
+    e->blob             = copy;
+    e->len              = body_len;
+    e->n_pos            = env.n_pos;
+    e->tmax             = env.tmax;
+    e->version          = env.version;
+    e->family           = env.family;
+    e->env              = env;
+    e->generation       = ++cache->generation;
+    e->lru_seq          = ++cache->lru_clock;
+    e->lease_count      = acquire_lease ? 1u : 0u;
+    e->lease_touched_ms = acquire_lease ? hs_now_ms() : 0u;
+    e->in_cache         = true;
+    e->next             = cache->head;
+    cache->head         = e;
+    cache->entries     += 1u;
+    cache->bytes       += body_len;
     if (acquire_lease) cache->total_leases += 1u;
 
     hs_fill_info_locked(cache, e, out_info);
@@ -777,6 +877,7 @@ TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
         pthread_mutex_unlock(&cache->mu);
         return TRIPI_HYBRID_ERR_NOT_CONFIGURED;
     }
+    hs_sweep_expired_leases_locked(cache);
     TriPiHybridEntry *e = hs_find(cache, tenant_id, handle);
     if (!e) {
         cache->misses += 1u;
@@ -802,6 +903,7 @@ TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
         return TRIPI_HYBRID_ERR_FULL;
     }
     e->lease_count          += 1u;
+    e->lease_touched_ms      = hs_now_ms();
     e->lru_seq               = ++cache->lru_clock;
     cache->total_leases     += 1u;
     cache->hits             += 1u;
@@ -831,6 +933,7 @@ bool tripi_hybrid_cache_get_envelope(TriPiHybridCache *cache,
         pthread_mutex_unlock(&cache->mu);
         return false;
     }
+    hs_sweep_expired_leases_locked(cache);
     TriPiHybridEntry *e = hs_find(cache, tenant_id, handle);
     bool found = (e != NULL);
     if (found) {
@@ -858,6 +961,7 @@ TriPiHybridPageRef *tripi_hybrid_cache_acquire(TriPiHybridCache *cache,
         pthread_mutex_unlock(&cache->mu);
         return NULL;
     }
+    hs_sweep_expired_leases_locked(cache);
     TriPiHybridEntry *e = hs_find(cache, tenant_id, handle);
     if (!e || e->refcount == INT32_MAX) {
         cache->misses += 1u;
@@ -937,24 +1041,33 @@ bool tripi_hybrid_ref_is_revoked(TriPiHybridCache *cache, const TriPiHybridPageR
     return rev;
 }
 
-bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
-                                          const char *tenant_id,
-                                          const char *handle,
-                                          bool force_revoke,
-                                          TriPiHybridDeleteResult *out_res) {
+static TriPiHybridStatus hs_release_or_delete_core(TriPiHybridCache *cache,
+                                                   const char *tenant_id,
+                                                   const char *handle,
+                                                   bool check_family,
+                                                   TriPiHybridFamily expected_family,
+                                                   bool force_revoke,
+                                                   TriPiHybridDeleteResult *out_res) {
     if (out_res) memset(out_res, 0, sizeof(*out_res));
-    if (!cache || !tripi_hybrid_tenant_valid(tenant_id) || !tripi_hybrid_handle_valid(handle)) {
-        return false;
+    if (!cache) return TRIPI_HYBRID_ERR_INVALID;
+    if (!tripi_hybrid_tenant_valid(tenant_id)) return TRIPI_HYBRID_ERR_TENANT;
+    if (!tripi_hybrid_handle_valid(handle)) return TRIPI_HYBRID_ERR_HANDLE;
+    if (check_family &&
+        expected_family != TRIPI_HYBRID_FAMILY_CASCADE &&
+        expected_family != TRIPI_HYBRID_FAMILY_QWEN4) {
+        return TRIPI_HYBRID_ERR_INVALID;
     }
 
     TriPiHybridEntry *to_free = NULL;
-    bool removed = false;
+    TriPiHybridStatus st = TRIPI_HYBRID_ERR_NOT_FOUND;
 
     pthread_mutex_lock(&cache->mu);
     if (cache->shutting_down) {
         pthread_mutex_unlock(&cache->mu);
-        return false;
+        return TRIPI_HYBRID_ERR_NOT_CONFIGURED;
     }
+    hs_sweep_expired_leases_locked(cache);
+
     TriPiHybridEntry **pp = &cache->head;
     while (*pp) {
         TriPiHybridEntry *e = *pp;
@@ -962,6 +1075,16 @@ bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
             if (out_res) {
                 out_res->found      = true;
                 out_res->generation = e->generation;
+            }
+            if (check_family && e->family != expected_family) {
+                if (out_res) {
+                    out_res->deleted          = false;
+                    out_res->deferred_free    = false;
+                    out_res->remaining_leases = e->lease_count;
+                    out_res->revocation_gen   = cache->revocation_gen;
+                }
+                pthread_mutex_unlock(&cache->mu);
+                return TRIPI_HYBRID_ERR_CROSS_FAMILY;
             }
             if (!force_revoke && e->lease_count > 1u) {
                 e->lease_count -= 1u;
@@ -973,12 +1096,13 @@ bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
                     out_res->revocation_gen   = cache->revocation_gen;
                 }
                 pthread_mutex_unlock(&cache->mu);
-                return false;
+                return TRIPI_HYBRID_OK;
             }
             if (e->lease_count > 0u) {
                 if (cache->total_leases >= e->lease_count) cache->total_leases -= e->lease_count;
                 else                                       cache->total_leases = 0u;
-                e->lease_count = 0u;
+                e->lease_count      = 0u;
+                e->lease_touched_ms = 0u;
             }
             *pp = e->next;
             e->next = NULL;
@@ -1005,12 +1129,12 @@ bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
                 out_res->remaining_leases = 0u;
                 out_res->revocation_gen   = cache->revocation_gen;
             }
-            removed = true;
+            st = TRIPI_HYBRID_OK;
             break;
         }
         pp = &e->next;
     }
-    if (!removed && out_res && !out_res->found) {
+    if (st == TRIPI_HYBRID_ERR_NOT_FOUND && out_res) {
         out_res->revocation_gen = cache->revocation_gen;
     }
     pthread_mutex_unlock(&cache->mu);
@@ -1019,7 +1143,29 @@ bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
         free(to_free->blob);
         free(to_free);
     }
-    return removed;
+    return st;
+}
+
+bool tripi_hybrid_cache_release_or_delete(TriPiHybridCache *cache,
+                                          const char *tenant_id,
+                                          const char *handle,
+                                          bool force_revoke,
+                                          TriPiHybridDeleteResult *out_res) {
+    TriPiHybridDeleteResult local_res;
+    TriPiHybridStatus st = hs_release_or_delete_core(
+        cache, tenant_id, handle, false, TRIPI_HYBRID_FAMILY_CASCADE, force_revoke, &local_res);
+    if (out_res) *out_res = local_res;
+    return (st == TRIPI_HYBRID_OK && local_res.deleted);
+}
+
+TriPiHybridStatus tripi_hybrid_cache_release_or_delete_family(TriPiHybridCache *cache,
+                                                              const char *tenant_id,
+                                                              const char *handle,
+                                                              TriPiHybridFamily expected_family,
+                                                              bool force_revoke,
+                                                              TriPiHybridDeleteResult *out_res) {
+    return hs_release_or_delete_core(
+        cache, tenant_id, handle, true, expected_family, force_revoke, out_res);
 }
 
 bool tripi_hybrid_cache_revoke(TriPiHybridCache *cache,
@@ -1146,6 +1292,7 @@ void tripi_hybrid_cache_stats(TriPiHybridCache *cache, TriPiHybridCacheStats *ou
     memset(out, 0, sizeof(*out));
     if (!cache) return;
     pthread_mutex_lock(&cache->mu);
+    hs_sweep_expired_leases_locked(cache);
     out->entries           = cache->entries;
     out->bytes             = cache->bytes;
     out->max_bytes         = cache->max_bytes;
@@ -1170,6 +1317,7 @@ bool tripi_hybrid_cache_tenant_stats(TriPiHybridCache *cache,
     if (out) memset(out, 0, sizeof(*out));
     if (!cache || !out || !tripi_hybrid_tenant_valid(tenant_id)) return false;
     pthread_mutex_lock(&cache->mu);
+    hs_sweep_expired_leases_locked(cache);
     for (const TriPiHybridEntry *e = cache->head; e; e = e->next) {
         if (strcmp(e->tenant_id, tenant_id) != 0) continue;
         out->entries       += 1u;
@@ -1358,6 +1506,7 @@ bool tripi_hybrid_cache_copy(TriPiHybridCache *cache,
         pthread_mutex_unlock(&cache->mu);
         return false;
     }
+    hs_sweep_expired_leases_locked(cache);
     TriPiHybridEntry *e = hs_find(cache, tenant_id, handle);
     if (e) {
         found = true;

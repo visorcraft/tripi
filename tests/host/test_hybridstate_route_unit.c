@@ -5,11 +5,15 @@
  * idempotent re-put, handle conflict, cache-full, cross-family rejection, fingerprint
  * fail-closed behavior, DELETE clear, and B=1 hybrid-state batch eligibility.
  */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "tripi_batch_backends.h"
 #include "tripi_hybrid_cache.h"
@@ -784,6 +788,273 @@ static void test_leased_handles_revocation_and_tsan(void) {
     tripi_hybrid_cache_destroy(c);
 }
 
+typedef struct {
+    TriPiHybridCache            *cache;
+    TriPiHybridFingerprintPolicy pol;
+    uint8_t                      page_c[512];
+    size_t                       len_c;
+    uint8_t                      page_q[512];
+    size_t                       len_q;
+    int                          tid;
+    atomic_int                   ok_ops;
+} TtlFamilyStressCtx;
+
+static void *ttl_family_stress_worker(void *arg) {
+    TtlFamilyStressCtx *s = (TtlFamilyStressCtx *)arg;
+    char err[128];
+    TriPiHybridPageInfo info;
+    TriPiHybridDeleteResult dres;
+    bool reused = false;
+    char tenant[32], handle[32];
+    snprintf(tenant, sizeof(tenant), "ts_t%d", s->tid % 3);
+    for (int iter = 0; iter < 80; iter++) {
+        snprintf(handle, sizeof(handle), "h_%d_%d", s->tid % 2, iter % 4);
+        bool is_q = ((iter & 1) == 0);
+        (void)tripi_hybrid_cache_put_ex(
+            s->cache, tenant, handle,
+            is_q ? s->page_q : s->page_c,
+            is_q ? s->len_q  : s->len_c,
+            is_q ? TRIPI_HYBRID_FAMILY_QWEN4 : TRIPI_HYBRID_FAMILY_CASCADE,
+            &s->pol, true, true, &info, &reused, err, sizeof(err));
+        /* Cross-family release_or_delete_family must fail safely under concurrency */
+        (void)tripi_hybrid_cache_release_or_delete_family(
+            s->cache, tenant, handle,
+            is_q ? TRIPI_HYBRID_FAMILY_CASCADE : TRIPI_HYBRID_FAMILY_QWEN4,
+            true, &dres);
+        TriPiHybridPageRef *ref = tripi_hybrid_cache_acquire(s->cache, tenant, handle, &info, NULL);
+        if (ref) {
+            if ((iter % 5) == 0) {
+                (void)tripi_hybrid_cache_release_or_delete_family(
+                    s->cache, tenant, handle,
+                    is_q ? TRIPI_HYBRID_FAMILY_QWEN4 : TRIPI_HYBRID_FAMILY_CASCADE,
+                    true, &dres);
+            }
+            tripi_hybrid_cache_release(s->cache, ref);
+            atomic_fetch_add(&s->ok_ops, 1);
+        }
+        if ((iter % 15) == 0) usleep(1000);
+    }
+    return NULL;
+}
+
+static void test_remediation_caps_ttl_family_and_tenant_gens(void) {
+    uint8_t mfp[32], tfp[32];
+    fill_fp(mfp, 0x33);
+    fill_fp(tfp, 0x66);
+    char mhex[TRIPI_SHA256_HEX], thex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(mfp, mhex);
+    tripi_sha256_hex(tfp, thex);
+    TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
+
+    uint8_t page_c[512], page_q[512], page_q2[512];
+    size_t len_c  = make_page(page_c,  "CHSP", 64u, 128u, 8192u, mfp, tfp);
+    size_t len_q  = make_page(page_q,  "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    size_t len_q2 = make_page(page_q2, "MHSP", 64u, 160u, 8192u, mfp, tfp);
+    CHECK(len_c == len_q && len_q == len_q2);
+
+    char err[256];
+    TriPiHybridPageInfo info;
+    TriPiHybridDeleteResult dres;
+    bool reused = false;
+
+    /* 1. R3(a): retired_bytes MUST count against global and per-tenant byte caps */
+    {
+        TriPiHybridCache *c = tripi_hybrid_cache_create(len_q, 4u);
+        CHECK(c != NULL);
+        CHECK(tripi_hybrid_cache_put_ex(c, "t1", "h1", page_q, len_q,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        TriPiHybridPageRef *ref = tripi_hybrid_cache_acquire(c, "t1", "h1", &info, NULL);
+        CHECK(ref != NULL);
+        CHECK(tripi_hybrid_cache_revoke(c, "t1", "h1", &dres) && dres.deferred_free);
+        TriPiHybridCacheStats st;
+        tripi_hybrid_cache_stats(c, &st);
+        CHECK(st.bytes == 0u && st.retired_bytes == len_q);
+
+        /* Inserting another page while retired_bytes == max_bytes MUST fail closed (507)! */
+        CHECK(tripi_hybrid_cache_put_ex(c, "t1", "h2", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+        CHECK(tripi_hybrid_cache_put_ex(c, "t2", "h2", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, false,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+        tripi_hybrid_cache_release(c, ref);
+        /* Once in-flight ref drains, retired_bytes == 0 and put succeeds! */
+        CHECK(tripi_hybrid_cache_put_ex(c, "t1", "h2", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        tripi_hybrid_cache_destroy(c);
+
+        /* Per-tenant retired_bytes enforcement */
+        TriPiHybridCache *ct = tripi_hybrid_cache_create(len_q * 4u, 8u);
+        CHECK(ct != NULL);
+        tripi_hybrid_cache_set_tenant_limits(ct, len_q, 4u);
+        CHECK(tripi_hybrid_cache_put_ex(ct, "t1", "h1", page_q, len_q,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        TriPiHybridPageRef *tref = tripi_hybrid_cache_acquire(ct, "t1", "h1", &info, NULL);
+        CHECK(tref != NULL);
+        CHECK(tripi_hybrid_cache_revoke(ct, "t1", "h1", &dres) && dres.deferred_free);
+        /* t1 cannot bypass its per-tenant byte cap while its retired page is still in-flight! */
+        CHECK(tripi_hybrid_cache_put_ex(ct, "t1", "h2", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+        /* Meanwhile t2 is unaffected and fits cleanly */
+        CHECK(tripi_hybrid_cache_put_ex(ct, "t2", "h2", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        tripi_hybrid_cache_release(ct, tref);
+        tripi_hybrid_cache_destroy(ct);
+    }
+
+    /* 2. R3(b): Tenant-own-first eviction when acquire_lease=true && allow_lru_evict=true */
+    {
+        TriPiHybridCache *c = tripi_hybrid_cache_create(len_q * 2u, 4u);
+        CHECK(c != NULL);
+        /* Tenant B inserts older unleased entry; Tenant A inserts newer unleased entry */
+        CHECK(tripi_hybrid_cache_put_ex(c, "tb", "b_old", page_q, len_q,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(tripi_hybrid_cache_put_ex(c, "ta", "a_new", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        /* Tenant A requests a leased insert -> MUST evict ta's OWN a_new first, keeping tb's b_old! */
+        CHECK(tripi_hybrid_cache_put_ex(c, "ta", "a_leased", page_q, len_q,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(tripi_hybrid_cache_get(c, "tb", "b_old", &info));
+        CHECK(!tripi_hybrid_cache_get(c, "ta", "a_new", &info));
+        CHECK(tripi_hybrid_cache_get(c, "ta", "a_leased", &info));
+
+        /* Per-tenant cap failure must NEVER evict another tenant's entry */
+        tripi_hybrid_cache_set_tenant_limits(c, len_q, 1u);
+        CHECK(tripi_hybrid_cache_put_ex(c, "ta", "a_over_cap", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+        CHECK(tripi_hybrid_cache_get(c, "tb", "b_old", &info));
+        CHECK(tripi_hybrid_cache_get(c, "ta", "a_leased", &info));
+        tripi_hybrid_cache_destroy(c);
+    }
+
+    /* 3. R3(b): Optional lease_ttl_ms expiry sweep prevents permanent starvation */
+    {
+        TriPiHybridCache *c = tripi_hybrid_cache_create(len_q, 4u);
+        CHECK(c != NULL);
+        tripi_hybrid_cache_set_lease_ttl_ms(c, 35u);
+        CHECK(tripi_hybrid_cache_put_ex(c, "t1", "ttl_h", page_q, len_q,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(info.lease_count == 1u);
+        /* Before expiry, cache is pinned and refuses eviction */
+        CHECK(tripi_hybrid_cache_put_ex(c, "t2", "evictor", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+        usleep(55000); /* > 35 ms TTL */
+        /* Lookup sweeps expired lease -> lease_count == 0, still readable until evicted */
+        CHECK(tripi_hybrid_cache_get(c, "t1", "ttl_h", &info));
+        CHECK(info.lease_count == 0u);
+        TriPiHybridCacheStats st;
+        tripi_hybrid_cache_stats(c, &st);
+        CHECK(st.total_leases == 0u);
+        /* Now t2 can cleanly evict the abandoned expired-lease entry! */
+        CHECK(tripi_hybrid_cache_put_ex(c, "t2", "evictor", page_q2, len_q2,
+                                        TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(!tripi_hybrid_cache_get(c, "t1", "ttl_h", &info));
+        CHECK(tripi_hybrid_cache_get(c, "t2", "evictor", &info) && info.lease_count == 1u);
+        tripi_hybrid_cache_destroy(c);
+    }
+
+    /* 4. R8.3: tripi_hybrid_cache_release_or_delete_family enforces expected family under lock */
+    {
+        TriPiHybridCache *c = tripi_hybrid_cache_create(len_c * 4u, 8u);
+        CHECK(c != NULL);
+        CHECK(tripi_hybrid_cache_put_ex(c, "t1", "h_cas", page_c, len_c,
+                                        TRIPI_HYBRID_FAMILY_CASCADE, &pol, true, true,
+                                        &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(tripi_hybrid_cache_lease_acquire(c, "t1", "h_cas", TRIPI_HYBRID_FAMILY_CASCADE,
+                                               &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(info.lease_count == 2u);
+
+        /* Wrong family -> TRIPI_HYBRID_ERR_CROSS_FAMILY, handle and lease_count untouched! */
+        CHECK(tripi_hybrid_cache_release_or_delete_family(
+                  c, "t1", "h_cas", TRIPI_HYBRID_FAMILY_QWEN4, true, &dres) == TRIPI_HYBRID_ERR_CROSS_FAMILY);
+        CHECK(dres.found && !dres.deleted && dres.remaining_leases == 2u);
+        CHECK(tripi_hybrid_cache_get(c, "t1", "h_cas", &info) && info.lease_count == 2u);
+
+        /* Matching family (non-forced) decrements lease_count 2 -> 1 */
+        CHECK(tripi_hybrid_cache_release_or_delete_family(
+                  c, "t1", "h_cas", TRIPI_HYBRID_FAMILY_CASCADE, false, &dres) == TRIPI_HYBRID_OK);
+        CHECK(dres.found && !dres.deleted && dres.remaining_leases == 1u);
+
+        /* Matching family (second release) deletes handle */
+        CHECK(tripi_hybrid_cache_release_or_delete_family(
+                  c, "t1", "h_cas", TRIPI_HYBRID_FAMILY_CASCADE, false, &dres) == TRIPI_HYBRID_OK);
+        CHECK(dres.found && dres.deleted && dres.remaining_leases == 0u);
+        CHECK(!tripi_hybrid_cache_get(c, "t1", "h_cas", &info));
+
+        /* Missing handle -> TRIPI_HYBRID_ERR_NOT_FOUND */
+        CHECK(tripi_hybrid_cache_release_or_delete_family(
+                  c, "t1", "h_cas", TRIPI_HYBRID_FAMILY_CASCADE, false, &dres) == TRIPI_HYBRID_ERR_NOT_FOUND);
+        CHECK(!dres.found && !dres.deleted);
+        tripi_hybrid_cache_destroy(c);
+    }
+
+    /* 5. R8.4: Bounded tenant_gens (<= 1024 entries) + monotonic global_evicted_gen floor */
+    {
+        TriPiHybridCache *c = tripi_hybrid_cache_create(len_q * 4u, 8u);
+        CHECK(c != NULL);
+        uint64_t gen_t0 = 0u, gen_last = 0u;
+        for (int i = 0; i < 1500; i++) {
+            char tid[32];
+            snprintf(tid, sizeof(tid), "uniq_t_%d", i);
+            CHECK(tripi_hybrid_cache_put_ex(c, tid, "h", page_q, len_q,
+                                            TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                            &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+            CHECK(tripi_hybrid_cache_revoke(c, tid, "h", &dres) && dres.deleted);
+            if (i == 0)    gen_t0   = dres.revocation_gen;
+            if (i == 1499) gen_last = dres.revocation_gen;
+        }
+        TriPiHybridTenantStats tst0, tst_last;
+        CHECK(tripi_hybrid_cache_tenant_stats(c, "uniq_t_0", &tst0));
+        CHECK(tripi_hybrid_cache_tenant_stats(c, "uniq_t_1499", &tst_last));
+        /* Evicted uniq_t_0 falls back to monotonic global_evicted_gen >= gen_t0 */
+        CHECK(tst0.revocation_gen >= gen_t0 && tst0.revocation_gen > 0u);
+        /* Most recent tenant retains exact revocation_gen */
+        CHECK(tst_last.revocation_gen == gen_last);
+        tripi_hybrid_cache_destroy(c);
+    }
+
+    /* 6. TSan stress: concurrent lease_ttl_ms + release_or_delete_family + retired_bytes */
+    {
+        TriPiHybridCache *c = tripi_hybrid_cache_create(len_q * 3u, 8u);
+        CHECK(c != NULL);
+        tripi_hybrid_cache_set_lease_ttl_ms(c, 5u);
+        enum { N_TH = 6 };
+        pthread_t th[N_TH];
+        TtlFamilyStressCtx sctx[N_TH];
+        for (int i = 0; i < N_TH; i++) {
+            memset(&sctx[i], 0, sizeof(sctx[i]));
+            sctx[i].cache = c;
+            sctx[i].pol   = pol;
+            memcpy(sctx[i].page_c, page_c, len_c);
+            sctx[i].len_c = len_c;
+            memcpy(sctx[i].page_q, page_q, len_q);
+            sctx[i].len_q = len_q;
+            sctx[i].tid   = i;
+            CHECK(pthread_create(&th[i], NULL, ttl_family_stress_worker, &sctx[i]) == 0);
+        }
+        int tot = 0;
+        for (int i = 0; i < N_TH; i++) {
+            CHECK(pthread_join(th[i], NULL) == 0);
+            tot += atomic_load(&sctx[i].ok_ops);
+        }
+        CHECK(tot > 0);
+        CHECK(tripi_hybrid_cache_active_refs(c) == 0u);
+        tripi_hybrid_cache_destroy(c);
+    }
+}
+
 int main(void) {
     test_envelope();
     test_handle_alphabet();
@@ -794,6 +1065,7 @@ int main(void) {
     test_route_body_cap();
     test_capture_guards();
     test_leased_handles_revocation_and_tsan();
+    test_remediation_caps_ttl_family_and_tenant_gens();
     printf("hybridstate_route_unit: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

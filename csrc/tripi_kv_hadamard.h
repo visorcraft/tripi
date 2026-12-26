@@ -73,9 +73,9 @@ void tripi_kv_had_axpy_v(
     float *o_rot, float weight, const void *v_comp, int D, TriPiKvFormat fmt
 );
 
-// Hybrid KV Cache: pinned exact BF16 attention-sink region [0..sink_cap) +
-// compressed cold archive [sink_cap..sink_cap+cold_len) +
-// exact BF16 recent-token ring [sink_cap+cold_len..len).
+// Hybrid KV Cache: exact BF16 recent-token ring + compressed cold archive.
+// Layout is frozen to the TriPi v2.0 ABI (152 bytes on LP64); optional pinned
+// attention-sink and lazy anon-mmap metadata are kept in internal side-state.
 typedef struct {
     uint32_t      kv_heads;
     uint32_t      head_dim;
@@ -108,23 +108,17 @@ typedef struct {
 
     uint32_t      len;
     uint32_t      cold_len;
-
-    // Pinned exact BF16 attention-sink region: logical [0 .. min(len, sink_cap) - 1].
-    // Tokens in [0 .. sink_cap) are never evicted into cold quantization.
-    uint32_t      sink_cap;
-    uint16_t     *k_sink_data;
-    uint16_t     *v_sink_data;
-    size_t        k_sink_bytes;
-    size_t        v_sink_bytes;
-
-    // Page-rounded anonymous mmap sizes for lazy backing + MADV_DONTNEED on reset.
-    size_t        k_cold_map_bytes;
-    size_t        v_cold_map_bytes;
-    size_t        k_hot_map_bytes;
-    size_t        v_hot_map_bytes;
-    size_t        k_sink_map_bytes;
-    size_t        v_sink_map_bytes;
 } TriPiKvHybridCache;
+
+#if defined(__LP64__) || defined(_LP64)
+#if defined(__cplusplus)
+static_assert(sizeof(TriPiKvHybridCache) == 152u,
+              "TriPiKvHybridCache must preserve v2.0 152-byte ABI layout on LP64");
+#else
+_Static_assert(sizeof(TriPiKvHybridCache) == 152u,
+               "TriPiKvHybridCache must preserve v2.0 152-byte ABI layout on LP64");
+#endif
+#endif
 
 // Initialize hybrid KV cache with explicit pinned BF16 attention-sink capacity sink_cap.
 // Logical positions partition as:
@@ -145,9 +139,10 @@ int tripi_kv_hybrid_init_ex(
     TriPiKvFormat       v_cold_fmt
 );
 
-// Initialize hybrid KV cache with default pinned BF16 attention sinks:
-//   - recent_cap > 0: pins TRIPI_KV_HYBRID_DEFAULT_SINK_CAP (16) BF16 sink tokens [0..16)
-//   - recent_cap == 0: pure cold archive (sink_cap = 0, all tokens stored directly in cold)
+// Initialize hybrid KV cache preserving v2.0.0 default behavior (sink_cap = 0):
+//   - recent_cap == 0 stores all tokens directly in the cold archive
+//   - recent_cap > 0 keeps exact BF16 recent_cap ring + (capacity_tokens - recent_cap) cold archive
+// Use tripi_kv_hybrid_init_ex() to opt in to pinned BF16 attention sinks (e.g. TRIPI_KV_HYBRID_DEFAULT_SINK_CAP).
 // Returns 0 on success, -1 on invalid args, -2 on OOM.
 int tripi_kv_hybrid_init(
     TriPiKvHybridCache *cache,

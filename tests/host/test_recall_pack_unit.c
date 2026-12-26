@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <math.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Real tripi_recall.c symbols linked directly into this ASan+UBSan host test binary */
@@ -880,6 +881,133 @@ static void test_opt_in_recall_corpus_stats(void) {
     if (system(cmd) != 0) {}
 }
 
+/* 13. ToolArchive R1 long tool_name (4096B), R8.6 classifier, R8.8 path norm & S1 path_within_root */
+static void test_tool_archive_remediation_and_path_confinement(void) {
+    /* 13a. R1: 4096-byte tool_name in SUMMARY and STAGE0_STUB must never overflow heap buffer */
+    TriPiToolArchive *arc = tripi_tool_archive_create(16u, 65536u, 32u, 256u);
+    CHECK(arc != NULL, "create archive for R1");
+    if (arc) {
+        char long_tool[4097];
+        memset(long_tool, 't', 4096u);
+        long_tool[4096] = '\0';
+
+        char payload[256];
+        snprintf(payload, sizeof(payload),
+                 "line1_alpha\nERROR: long tool name sentinel\nline3_beta\nline4_gamma\nline5_delta\n");
+
+        TriPiRecallScope sc = tripi_recall_scope_repo();
+        TriPiToolCompressResult cr;
+        int rc = tripi_tool_archive_compress_scoped_ex(
+            arc, &sc, NULL, NULL, NULL, long_tool, "ERROR", payload, strlen(payload), NULL, &cr);
+        CHECK(rc == 0, "R1: SUMMARY compress with 4096B tool_name failed rc=%d", rc);
+        CHECK(cr.was_compressed && cr.compressed_text != NULL, "R1: SUMMARY compressed");
+        CHECK(cr.compressed_bytes == strlen(cr.compressed_text) && cr.compressed_bytes < 256u + 512u,
+              "R1: SUMMARY comp_bytes=%zu strictly bounded < scap (%u)",
+              cr.compressed_bytes, 256u + 512u);
+        CHECK(strlen(cr.tool_name) == 63u, "R1: tool_name bounded to 63B (got %zu)", strlen(cr.tool_name));
+        tripi_tool_compress_free(&cr);
+
+        TriPiToolCompressOptions s0;
+        memset(&s0, 0, sizeof(s0));
+        s0.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+        s0.force_stub_below_threshold = true;
+        s0.source_path_opt = "./src//sub/../mod.c";
+        rc = tripi_tool_archive_compress_scoped_ex(
+            arc, &sc, NULL, NULL, NULL, long_tool, NULL, payload, strlen(payload), &s0, &cr);
+        CHECK(rc == 0, "R1: STAGE0_STUB compress with 4096B tool_name failed rc=%d", rc);
+        CHECK(cr.was_compressed && cr.compressed_text != NULL &&
+              cr.compressed_bytes == strlen(cr.compressed_text) && cr.compressed_bytes < 512u,
+              "R1: STAGE0_STUB comp_bytes=%zu strictly bounded < 512", cr.compressed_bytes);
+        CHECK(strcmp(cr.source_path, "src/mod.c") == 0,
+              "R8.8: source_path lexically normalized to 'src/mod.c' (got '%s')", cr.source_path);
+        tripi_tool_compress_free(&cr);
+        tripi_tool_archive_destroy(arc);
+    }
+
+    /* 13b. R8.6: Token-boundary tool-name classifier (no false substring matches!) */
+    CHECK(tripi_tool_obs_type_infer("latest_file") == TRIPI_TOOL_OBS_EXEC,
+          "R8.6: latest_file must NOT match 'test'");
+    CHECK(tripi_tool_obs_type_infer("credit_check") == TRIPI_TOOL_OBS_EXEC,
+          "R8.6: credit_check must NOT match 'edit'");
+    CHECK(tripi_tool_obs_type_infer("thread_dump") == TRIPI_TOOL_OBS_EXEC,
+          "R8.6: thread_dump must NOT match 'read'");
+    CHECK(tripi_tool_obs_type_infer("contest_runner") == TRIPI_TOOL_OBS_EXEC,
+          "R8.6: contest_runner must NOT match 'test'");
+    CHECK(tripi_tool_obs_type_infer("mindfall_get") == TRIPI_TOOL_OBS_READ,
+          "R8.6: mindfall_get preserved as READ");
+    CHECK(tripi_tool_obs_type_infer("mcp__mindfall_get") == TRIPI_TOOL_OBS_READ,
+          "R8.6: mcp__mindfall_get preserved as READ");
+    CHECK(tripi_tool_obs_type_infer("open_file") == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_obs_type_infer("get_file") == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_obs_type_infer("read_file") == TRIPI_TOOL_OBS_READ,
+          "R8.6: read aliases preserved");
+    CHECK(tripi_tool_obs_type_infer("run_test") == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_obs_type_infer("pytest") == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_obs_type_infer("cargo-clippy") == TRIPI_TOOL_OBS_TEST,
+          "R8.6: test aliases preserved");
+    CHECK(tripi_tool_obs_type_infer("edit_file") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_infer("apply_patch") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_infer("file.write") == TRIPI_TOOL_OBS_EDIT,
+          "R8.6: edit aliases preserved");
+    CHECK(tripi_tool_obs_type_infer("ripgrep") == TRIPI_TOOL_OBS_SEARCH &&
+          tripi_tool_obs_type_infer("rg") == TRIPI_TOOL_OBS_SEARCH &&
+          tripi_tool_obs_type_infer("code:search") == TRIPI_TOOL_OBS_SEARCH,
+          "R8.6: search aliases preserved");
+
+    /* 13c. S1 helper: tripi_recall_path_within_root (realpath + strict '/' containment) */
+    char base[128];
+    snprintf(base, sizeof(base), "/tmp/tripi_s1_root_%ld", (long)getpid());
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf %s %s2", base, base);
+    if (system(cmd) != 0) {}
+
+    char root_dir[160], sib_dir[160], sub_dir[192], in_file[224], out_file[224];
+    char link_in[224], link_out[224];
+    snprintf(root_dir, sizeof(root_dir), "%s", base);
+    snprintf(sib_dir,  sizeof(sib_dir),  "%s2", base);
+    snprintf(sub_dir,  sizeof(sub_dir),  "%s/sub", root_dir);
+    snprintf(in_file,  sizeof(in_file),  "%s/ok.txt", sub_dir);
+    snprintf(out_file, sizeof(out_file), "%s/secret.txt", sib_dir);
+    snprintf(link_in,  sizeof(link_in),  "%s/link_in", root_dir);
+    snprintf(link_out, sizeof(link_out), "%s/link_out", root_dir);
+
+    CHECK(mkdir(root_dir, 0755) == 0 && mkdir(sib_dir, 0755) == 0 && mkdir(sub_dir, 0755) == 0,
+          "S1: mkdir test dirs");
+    FILE *f1 = fopen(in_file, "wb");
+    if (f1) { fputs("ok\n", f1); fclose(f1); }
+    FILE *f2 = fopen(out_file, "wb");
+    if (f2) { fputs("secret\n", f2); fclose(f2); }
+    CHECK(symlink(in_file, link_in) == 0 && symlink(out_file, link_out) == 0,
+          "S1: create inside/outside symlinks");
+
+    char resolved[512];
+    CHECK(tripi_recall_path_within_root(NULL, ".", resolved, sizeof(resolved)) == -EINVAL,
+          "S1: NULL root rejected");
+    CHECK(tripi_recall_path_within_root(root_dir, NULL, resolved, sizeof(resolved)) == 0,
+          "S1: NULL cand resolves to root");
+    CHECK(tripi_recall_path_within_root(root_dir, ".", resolved, sizeof(resolved)) == 0,
+          "S1: '.' resolves to root");
+    CHECK(tripi_recall_path_within_root(root_dir, "./sub//ok.txt", resolved, sizeof(resolved)) == 0 &&
+          strstr(resolved, "/sub/ok.txt") != NULL,
+          "S1: relative nested file contained (got '%s')", resolved);
+    CHECK(tripi_recall_path_within_root(root_dir, in_file, resolved, sizeof(resolved)) == 0,
+          "S1: absolute path inside root contained");
+    CHECK(tripi_recall_path_within_root(root_dir, "link_in", resolved, sizeof(resolved)) == 0,
+          "S1: symlink pointing inside root contained");
+    CHECK(tripi_recall_path_within_root(root_dir, "link_out", resolved, sizeof(resolved)) == -EACCES,
+          "S1: symlink escaping root rejected -EACCES");
+    CHECK(tripi_recall_path_within_root(root_dir, out_file, resolved, sizeof(resolved)) == -EACCES,
+          "S1: sibling prefix /tmp/...2 rejected -EACCES");
+    CHECK(tripi_recall_path_within_root(root_dir, "../", resolved, sizeof(resolved)) == -EACCES,
+          "S1: parent '..' escape rejected -EACCES");
+    CHECK(tripi_recall_path_within_root(root_dir, "does_not_exist.txt", resolved, sizeof(resolved)) == -ENOENT,
+          "S1: missing target rejected -ENOENT");
+    CHECK(tripi_recall_path_within_root(root_dir, "sub/ok.txt", resolved, 4u) == -ENAMETOOLONG,
+          "S1: tiny output buffer rejected -ENAMETOOLONG");
+
+    if (system(cmd) != 0) {}
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
@@ -893,6 +1021,7 @@ int main(void) {
     test_scope_stitch_isolation_and_ep_guard();
     test_rerank_per_file_diversity();
     test_opt_in_recall_corpus_stats();
+    test_tool_archive_remediation_and_path_confinement();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);

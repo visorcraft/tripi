@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -5565,18 +5566,78 @@ int tripi_recall_pack_corpus_stats_turn(
     return 0;
 }
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+int tripi_recall_path_within_root(
+    const char *root_dir,
+    const char *cand_path,
+    char *out_real,
+    size_t out_cap
+) {
+    if (out_real && out_cap > 0u) out_real[0] = '\0';
+    if (!root_dir || !root_dir[0]) return -EINVAL;
+
+    char real_root[PATH_MAX];
+    if (!realpath(root_dir, real_root)) {
+        return (errno == ENOENT || errno == ENOTDIR) ? -ENOENT : -EACCES;
+    }
+
+    char joined[PATH_MAX];
+    const char *target = real_root;
+    if (cand_path && cand_path[0]) {
+        if (cand_path[0] == '/') {
+            target = cand_path;
+        } else {
+            int n;
+            if (real_root[0] == '/' && real_root[1] == '\0') {
+                n = snprintf(joined, sizeof(joined), "/%s", cand_path);
+            } else {
+                n = snprintf(joined, sizeof(joined), "%s/%s", real_root, cand_path);
+            }
+            if (n < 0 || (size_t)n >= sizeof(joined)) return -ENAMETOOLONG;
+            target = joined;
+        }
+    }
+
+    char real_cand[PATH_MAX];
+    if (!realpath(target, real_cand)) {
+        return (errno == ENOENT || errno == ENOTDIR) ? -ENOENT : -EACCES;
+    }
+
+    size_t rlen = strlen(real_root);
+    bool contained = false;
+    if (rlen == 1u && real_root[0] == '/') {
+        contained = (real_cand[0] == '/');
+    } else {
+        contained = (strncmp(real_cand, real_root, rlen) == 0 &&
+                     (real_cand[rlen] == '\0' || real_cand[rlen] == '/'));
+    }
+    if (!contained) return -EACCES;
+
+    if (out_real) {
+        size_t clen = strlen(real_cand);
+        if (out_cap == 0u || clen + 1u > out_cap) return -ENAMETOOLONG;
+        memcpy(out_real, real_cand, clen + 1u);
+    }
+    return 0;
+}
+
 /* ============================================================================
  * 6. Pure-C ToolOutputArchive (/v1/recall/compress & /v1/recall/range)
  * ============================================================================ */
 typedef struct {
     bool                       valid;
     bool                       is_private;
+    bool                       ingested_to_recall;
     TriPiRecallScopeMode       scope_mode;
     char                       scope_key[TRIPI_RECALL_SCOPE_KEY_LEN];
     char                       tenant_id[TRIPI_RECALL_TENANT_MAX_LEN + 1u];
     char                       conv_id[TRIPI_RECALL_CONV_MAX_LEN + 1u];
     char                       archive_id[40];
     char                       tool_name[64];
+    char                       doc_tag[128];
     TriPiToolObsType           obs_type;
     TriPiToolInvalidationClass invalidation_class;
     uint64_t                   repo_gen;
@@ -5588,17 +5649,34 @@ typedef struct {
     uint64_t                   lru_tick;
 } ArchiveEntry;
 
+/* Durable record for persistent workspace entries evicted from arc->entries[] via LRU
+ * while still present in MongrelDB so subsequent invalidation still tombstones them. */
+typedef struct {
+    bool                 is_private;
+    TriPiRecallScopeMode scope_mode;
+    char                 scope_key[TRIPI_RECALL_SCOPE_KEY_LEN];
+    char                 tenant_id[TRIPI_RECALL_TENANT_MAX_LEN + 1u];
+    char                 conv_id[TRIPI_RECALL_CONV_MAX_LEN + 1u];
+    char                 archive_id[40];
+    char                 doc_tag[128];
+    char                 source_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    uint64_t             repo_gen;
+} PersistentDocRec;
+
 struct TriPiToolArchive {
-    pthread_mutex_t mu;
-    ArchiveEntry   *entries;
-    size_t          max_entries;
-    size_t          max_bytes;
-    size_t          cur_bytes;
-    size_t          compress_threshold;
-    size_t          max_summary_chars;
-    uint64_t        clock;
-    uint64_t        seq;
-    uint64_t        repo_inval_gen;
+    pthread_mutex_t   mu;
+    ArchiveEntry     *entries;
+    size_t            max_entries;
+    size_t            max_bytes;
+    size_t            cur_bytes;
+    size_t            compress_threshold;
+    size_t            max_summary_chars;
+    uint64_t          clock;
+    uint64_t          seq;
+    uint64_t          repo_inval_gen;
+    PersistentDocRec *evicted_docs;
+    size_t            n_evicted_docs;
+    size_t            cap_evicted_docs;
 };
 
 char tripi_tool_obs_type_tag(TriPiToolObsType t) {
@@ -5634,40 +5712,71 @@ int tripi_tool_obs_type_parse(const char *s, TriPiToolObsType *out) {
     return -EINVAL;
 }
 
+static bool tool_name_is_delim(char c) {
+    return c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == ' ' || c == '\t';
+}
+
+/* Case-insensitive token-boundary alias matcher: prevents substring false positives such as
+ * "latest_file" matching "test" or "credit_check" matching "edit", while supporting both
+ * single-token ("read", "pytest", "patch") and multi-token ("mindfall_get", "open_file") aliases. */
+static bool tool_name_has_token(const char *name, const char *alias) {
+    if (!name || !alias || !alias[0]) return false;
+    size_t nlen = strlen(name);
+    size_t alen = strlen(alias);
+    if (alen > nlen) return false;
+    for (size_t i = 0u; i + alen <= nlen; i++) {
+        bool left_ok  = (i == 0u) || tool_name_is_delim(name[i - 1u]);
+        bool right_ok = (i + alen == nlen) || tool_name_is_delim(name[i + alen]);
+        if (!left_ok || !right_ok) continue;
+        bool eq = true;
+        for (size_t j = 0u; j < alen; j++) {
+            if (tolower((unsigned char)name[i + j]) != tolower((unsigned char)alias[j])) {
+                eq = false;
+                break;
+            }
+        }
+        if (eq) return true;
+    }
+    return false;
+}
+
 TriPiToolObsType tripi_tool_obs_type_infer(const char *tool_name) {
     if (!tool_name || !tool_name[0]) return TRIPI_TOOL_OBS_EXEC;
-    if (strcasestr(tool_name, "test") != NULL ||
-        strcasestr(tool_name, "pytest") != NULL ||
-        strcasestr(tool_name, "ctest") != NULL ||
-        strcasestr(tool_name, "jest") != NULL ||
-        strcasestr(tool_name, "vitest") != NULL ||
-        strcasestr(tool_name, "clippy") != NULL ||
-        strcasestr(tool_name, "lint") != NULL) {
+    if (tool_name_has_token(tool_name, "test") ||
+        tool_name_has_token(tool_name, "tests") ||
+        tool_name_has_token(tool_name, "pytest") ||
+        tool_name_has_token(tool_name, "ctest") ||
+        tool_name_has_token(tool_name, "jest") ||
+        tool_name_has_token(tool_name, "vitest") ||
+        tool_name_has_token(tool_name, "unittest") ||
+        tool_name_has_token(tool_name, "clippy") ||
+        tool_name_has_token(tool_name, "lint") ||
+        tool_name_has_token(tool_name, "linter")) {
         return TRIPI_TOOL_OBS_TEST;
     }
-    if (strcasestr(tool_name, "search") != NULL ||
-        strcasestr(tool_name, "grep") != NULL ||
-        strcasestr(tool_name, "ripgrep") != NULL ||
-        strcasecmp(tool_name, "rg") == 0 ||
-        strcasestr(tool_name, "find") != NULL ||
-        strcasestr(tool_name, "glob") != NULL ||
-        strcasestr(tool_name, "query") != NULL ||
-        strcasestr(tool_name, "recall") != NULL ||
-        strcasestr(tool_name, "explore") != NULL) {
+    if (tool_name_has_token(tool_name, "search") ||
+        tool_name_has_token(tool_name, "grep") ||
+        tool_name_has_token(tool_name, "ripgrep") ||
+        tool_name_has_token(tool_name, "rg") ||
+        tool_name_has_token(tool_name, "find") ||
+        tool_name_has_token(tool_name, "glob") ||
+        tool_name_has_token(tool_name, "query") ||
+        tool_name_has_token(tool_name, "recall") ||
+        tool_name_has_token(tool_name, "explore")) {
         return TRIPI_TOOL_OBS_SEARCH;
     }
-    if (strcasestr(tool_name, "edit") != NULL ||
-        strcasestr(tool_name, "write") != NULL ||
-        strcasestr(tool_name, "patch") != NULL ||
-        strcasestr(tool_name, "replace") != NULL) {
+    if (tool_name_has_token(tool_name, "edit") ||
+        tool_name_has_token(tool_name, "write") ||
+        tool_name_has_token(tool_name, "patch") ||
+        tool_name_has_token(tool_name, "replace")) {
         return TRIPI_TOOL_OBS_EDIT;
     }
-    if (strcasestr(tool_name, "read") != NULL ||
-        strcasestr(tool_name, "view") != NULL ||
-        strcasecmp(tool_name, "cat") == 0 ||
-        strcasestr(tool_name, "open_file") != NULL ||
-        strcasestr(tool_name, "get_file") != NULL ||
-        strcasestr(tool_name, "mindfall_get") != NULL) {
+    if (tool_name_has_token(tool_name, "read") ||
+        tool_name_has_token(tool_name, "view") ||
+        tool_name_has_token(tool_name, "cat") ||
+        tool_name_has_token(tool_name, "open_file") ||
+        tool_name_has_token(tool_name, "get_file") ||
+        tool_name_has_token(tool_name, "mindfall_get")) {
         return TRIPI_TOOL_OBS_READ;
     }
     return TRIPI_TOOL_OBS_EXEC;
@@ -5751,14 +5860,74 @@ static void archive_sanitize_stub_token(const char *src, char *dst, size_t cap) 
     dst[j] = '\0';
 }
 
+/* Lexical path normalizer ("./src//a/" -> "src/a", "src/x/../a" -> "src/a", "." -> ""). */
+static bool archive_normalize_path(const char *raw, char *out, size_t out_cap) {
+    if (!out || out_cap == 0u) return false;
+    out[0] = '\0';
+    if (!raw || !raw[0]) return true;
+    if (!archive_source_path_valid(raw)) return false;
+
+    bool is_abs = (raw[0] == '/');
+    const char *seg_ptr[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    size_t      seg_len[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    size_t      n_seg = 0u;
+
+    const char *p = raw;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1u && start[0] == '.') continue;
+        if (len == 2u && start[0] == '.' && start[1] == '.') {
+            if (n_seg > 0u && !(seg_len[n_seg - 1u] == 2u &&
+                                seg_ptr[n_seg - 1u][0] == '.' &&
+                                seg_ptr[n_seg - 1u][1] == '.')) {
+                n_seg--;
+            } else if (!is_abs) {
+                seg_ptr[n_seg] = start;
+                seg_len[n_seg] = len;
+                n_seg++;
+            }
+            continue;
+        }
+        seg_ptr[n_seg] = start;
+        seg_len[n_seg] = len;
+        n_seg++;
+    }
+
+    size_t pos = 0u;
+    if (is_abs) {
+        if (pos + 1u >= out_cap) return false;
+        out[pos++] = '/';
+    }
+    for (size_t i = 0u; i < n_seg; i++) {
+        if (i > 0u) {
+            if (pos + 1u >= out_cap) return false;
+            out[pos++] = '/';
+        }
+        if (pos + seg_len[i] >= out_cap) return false;
+        memcpy(out + pos, seg_ptr[i], seg_len[i]);
+        pos += seg_len[i];
+    }
+    out[pos] = '\0';
+    return true;
+}
+
 static bool archive_path_matches_prefix(const char *entry_path, const char *prefix) {
-    if (!prefix || !prefix[0]) return true;
+    char norm_pref[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    char norm_ent[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    if (!archive_normalize_path(prefix, norm_pref, sizeof(norm_pref))) return false;
+    if (!norm_pref[0]) return true;
     /* Fail closed on unknown/empty source_path for persistent workspace entries. */
     if (!entry_path || !entry_path[0]) return true;
-    size_t plen = strlen(prefix);
-    if (strncmp(entry_path, prefix, plen) != 0) return false;
-    if (entry_path[plen] == '\0') return true;
-    if (prefix[plen - 1u] == '/' || entry_path[plen] == '/') return true;
+    if (!archive_normalize_path(entry_path, norm_ent, sizeof(norm_ent))) return true;
+    if (!norm_ent[0]) return true;
+    size_t plen = strlen(norm_pref);
+    if (strncmp(norm_ent, norm_pref, plen) != 0) return false;
+    if (norm_ent[plen] == '\0') return true;
+    if (norm_pref[plen - 1u] == '/' || norm_ent[plen] == '/') return true;
     return false;
 }
 
@@ -5766,14 +5935,48 @@ TriPiToolArchive *tripi_tool_archive_create(size_t max_entries, size_t max_bytes
                                             size_t compress_threshold_chars, size_t max_summary_chars) {
     TriPiToolArchive *arc = (TriPiToolArchive *)calloc(1, sizeof(TriPiToolArchive));
     if (!arc) return NULL;
-    pthread_mutex_init(&arc->mu, NULL);
+    if (pthread_mutex_init(&arc->mu, NULL) != 0) {
+        free(arc);
+        return NULL;
+    }
     arc->max_entries        = max_entries ? max_entries : 256u;
     arc->max_bytes          = max_bytes   ? max_bytes   : (32u * 1024u * 1024u);
     arc->compress_threshold = compress_threshold_chars ? compress_threshold_chars : 2400u;
     arc->max_summary_chars  = max_summary_chars ? max_summary_chars : 1200u;
     arc->entries            = (ArchiveEntry *)calloc(arc->max_entries, sizeof(ArchiveEntry));
-    if (!arc->entries) { free(arc); return NULL; }
+    if (!arc->entries) {
+        pthread_mutex_destroy(&arc->mu);
+        free(arc);
+        return NULL;
+    }
     return arc;
+}
+
+static void archive_stash_evicted_persistent_locked(TriPiToolArchive *arc, const ArchiveEntry *e) {
+    if (!arc || !e || !e->valid || !e->ingested_to_recall || !e->doc_tag[0] ||
+        e->invalidation_class != TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) {
+        return;
+    }
+    if (arc->n_evicted_docs >= arc->cap_evicted_docs) {
+        size_t ncap = arc->cap_evicted_docs ? (arc->cap_evicted_docs * 2u) : 32u;
+        if (ncap > 8192u) ncap = 8192u;
+        if (arc->n_evicted_docs >= ncap) return; /* bounded cap */
+        PersistentDocRec *nr = (PersistentDocRec *)realloc(arc->evicted_docs, ncap * sizeof(*nr));
+        if (!nr) return;
+        arc->evicted_docs = nr;
+        arc->cap_evicted_docs = ncap;
+    }
+    PersistentDocRec *rec = &arc->evicted_docs[arc->n_evicted_docs++];
+    memset(rec, 0, sizeof(*rec));
+    rec->is_private = e->is_private;
+    rec->scope_mode = e->scope_mode;
+    rec->repo_gen   = e->repo_gen;
+    snprintf(rec->scope_key,   sizeof(rec->scope_key),   "%s", e->scope_key);
+    snprintf(rec->tenant_id,   sizeof(rec->tenant_id),   "%s", e->tenant_id);
+    snprintf(rec->conv_id,     sizeof(rec->conv_id),     "%s", e->conv_id);
+    snprintf(rec->archive_id,  sizeof(rec->archive_id),  "%s", e->archive_id);
+    snprintf(rec->doc_tag,     sizeof(rec->doc_tag),     "%s", e->doc_tag);
+    snprintf(rec->source_path, sizeof(rec->source_path), "%s", e->source_path);
 }
 
 static void archive_entry_clear(TriPiToolArchive *arc, ArchiveEntry *e) {
@@ -5793,6 +5996,7 @@ void tripi_tool_archive_destroy(TriPiToolArchive *arc) {
     if (!arc) return;
     for (size_t i = 0; i < arc->max_entries; i++) archive_entry_clear(arc, &arc->entries[i]);
     free(arc->entries);
+    free(arc->evicted_docs);
     pthread_mutex_destroy(&arc->mu);
     free(arc);
 }
@@ -5853,6 +6057,8 @@ int tripi_tool_archive_compress_scoped_ex(
     TriPiToolObsType req_obs = TRIPI_TOOL_OBS_AUTO;
     TriPiToolInvalidationClass req_inval = TRIPI_TOOL_INVAL_AUTO;
     bool force_stub = false;
+    char norm_src_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    norm_src_path[0] = '\0';
     const char *src_path = NULL;
     if (opts_opt) {
         if (opts_opt->mode != TRIPI_TOOL_COMPRESS_SUMMARY &&
@@ -5867,15 +6073,14 @@ int tripi_tool_archive_compress_scoped_ex(
             (int)opts_opt->invalidation_class > (int)TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) {
             return -EINVAL;
         }
-        if (!archive_source_path_valid(opts_opt->source_path_opt)) {
+        if (!archive_normalize_path(opts_opt->source_path_opt, norm_src_path, sizeof(norm_src_path))) {
             return -EINVAL;
         }
         eff_mode   = opts_opt->mode;
         req_obs    = opts_opt->obs_type;
         req_inval  = opts_opt->invalidation_class;
         force_stub = opts_opt->force_stub_below_threshold;
-        src_path   = (opts_opt->source_path_opt && opts_opt->source_path_opt[0])
-                   ? opts_opt->source_path_opt : NULL;
+        src_path   = norm_src_path[0] ? norm_src_path : NULL;
     }
 
     TriPiToolObsType eff_obs = (req_obs == TRIPI_TOOL_OBS_AUTO)
@@ -5959,7 +6164,7 @@ int tripi_tool_archive_compress_scoped_ex(
         archive_sanitize_stub_token(tname, safe_tool, sizeof(safe_tool));
         const char *cls_short = (eff_inval == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE)
                               ? "persistent" : "ephemeral";
-        size_t stub_cap = 384u;
+        size_t stub_cap = 512u;
         char *stub = (char *)malloc(stub_cap);
         if (!stub) { free(raw_cp); free(loffs); return -ENOMEM; }
         int n = 0;
@@ -5974,28 +6179,37 @@ int tripi_tool_archive_compress_scoped_ex(
                          out->obs_type_tag, out->archive_id, nl, text_len,
                          cls_short, safe_tool);
         }
-        if (n < 0 || (size_t)n >= stub_cap) {
+        if (n < 0) {
             free(stub);
             free(raw_cp);
             free(loffs);
-            return -ENOMEM;
+            return -EIO;
         }
+        size_t slen = ((size_t)n >= stub_cap) ? (stub_cap - 1u) : (size_t)n;
+        stub[slen] = '\0';
         comp_text = stub;
-        comp_bytes = (size_t)n;
+        comp_bytes = slen;
         was_compressed = true;
     } else {
         /* Build salient summary: head(4) + salient failure/error lines (up to 24) + tail(6) + range handle */
         size_t scap = arc->max_summary_chars + 512u;
         char *sum = (char *)malloc(scap);
         if (!sum) { free(raw_cp); free(loffs); return -ENOMEM; }
-        size_t slen = 0;
-        slen += (size_t)snprintf(sum + slen, scap - slen,
+        int hn = snprintf(sum, scap,
             "[tool:%s archive_id=%s lines=%d bytes=%zu | recover via /v1/recall/range]\n",
-            tname, out->archive_id, nl, text_len);
+            out->tool_name, out->archive_id, nl, text_len);
+        if (hn < 0) {
+            free(sum);
+            free(raw_cp);
+            free(loffs);
+            return -EIO;
+        }
+        size_t slen = ((size_t)hn >= scap) ? (scap - 1u) : (size_t)hn;
+        sum[slen] = '\0';
 
         bool *emitted = (bool *)calloc((size_t)nl, sizeof(bool));
         int sal_cnt = 0;
-        for (int32_t i = 0; i < nl && slen + 80u < arc->max_summary_chars; i++) {
+        for (int32_t i = 0; i < nl && slen + 80u < arc->max_summary_chars && slen + 1u < scap; i++) {
             size_t s0 = loffs[i], s1 = loffs[i + 1];
             size_t ll = s1 - s0;
             while (ll > 0 && (text[s0 + ll - 1u] == '\n' || text[s0 + ll - 1u] == '\r')) ll--;
@@ -6007,22 +6221,41 @@ int tripi_tool_archive_compress_scoped_ex(
             if (!want || (emitted && emitted[i])) continue;
             if (emitted) emitted[i] = true;
             size_t clip = (ll > 180u) ? tripi_utf8_snap_boundary(text + s0, ll, 180u) : ll;
-            if (slen + clip + 24u >= scap) break;
-            slen += (size_t)snprintf(sum + slen, scap - slen, "L%d: ", i + 1);
-            memcpy(sum + slen, text + s0, clip);
-            slen += clip;
-            sum[slen++] = '\n';
+            size_t rem = scap - slen;
+            if (rem <= clip + 24u) break;
+            int ln = snprintf(sum + slen, rem, "L%d: ", i + 1);
+            if (ln < 0) break;
+            size_t lused = ((size_t)ln >= rem) ? (rem - 1u) : (size_t)ln;
+            slen += lused;
+            if (slen + clip + 2u > scap) {
+                size_t avail = (scap > slen + 2u) ? (scap - slen - 2u) : 0u;
+                clip = (avail > 0u) ? tripi_utf8_snap_boundary(text + s0, clip, avail) : 0u;
+            }
+            if (clip > 0u) {
+                memcpy(sum + slen, text + s0, clip);
+                slen += clip;
+            }
+            if (slen + 1u < scap) sum[slen++] = '\n';
+            if (slen + 1u >= scap) break;
         }
         free(emitted);
+        if (slen >= scap) slen = scap - 1u;
         sum[slen] = '\0';
         comp_text = sum;
         comp_bytes = slen;
         was_compressed = true;
     }
 
+    char doc_tag[128];
+    doc_tag[0] = '\0';
+    if (recall_opt && text_len > 0) {
+        /* Use bounded out->tool_name (<=63B) so out->archive_id (<=39B) is never truncated off doc_tag. */
+        snprintf(doc_tag, sizeof(doc_tag), "tool:%s:%s", out->tool_name, out->archive_id);
+    }
+
     pthread_mutex_lock(&arc->mu);
-    uint64_t rgen = arc->repo_inval_gen;
-    out->repo_gen = rgen;
+    uint64_t gen_before = arc->repo_inval_gen;
+    out->repo_gen = gen_before;
 
     /* Store raw text in bounded LRU archive (overflow-safe; prefer evicting same-scope oldest first) */
     while (arc->cur_bytes > arc->max_bytes || text_len > arc->max_bytes - arc->cur_bytes) {
@@ -6045,6 +6278,7 @@ int tripi_tool_archive_compress_scoped_ex(
         }
         if (victim_same != arc->max_entries) victim = victim_same;
         if (victim == arc->max_entries) break;
+        archive_stash_evicted_persistent_locked(arc, &arc->entries[victim]);
         archive_entry_clear(arc, &arc->entries[victim]);
     }
     size_t slot = 0;
@@ -6053,20 +6287,23 @@ int tripi_tool_archive_compress_scoped_ex(
         if (!arc->entries[i].valid) { slot = i; break; }
         if (arc->entries[i].lru_tick < best_t) { best_t = arc->entries[i].lru_tick; slot = i; }
     }
+    archive_stash_evicted_persistent_locked(arc, &arc->entries[slot]);
     archive_entry_clear(arc, &arc->entries[slot]);
 
     ArchiveEntry *e = &arc->entries[slot];
     e->valid              = true;
     e->is_private         = is_priv;
+    e->ingested_to_recall = (doc_tag[0] != '\0');
     e->scope_mode         = scope->mode;
     e->obs_type           = eff_obs;
     e->invalidation_class = eff_inval;
-    e->repo_gen           = rgen;
+    e->repo_gen           = gen_before;
     snprintf(e->scope_key,   sizeof(e->scope_key),   "%s", skey);
     snprintf(e->tenant_id,   sizeof(e->tenant_id),   "%s", scope->tenant_id);
     snprintf(e->conv_id,     sizeof(e->conv_id),     "%s", scope->conv_id);
     snprintf(e->archive_id,  sizeof(e->archive_id),  "%s", out->archive_id);
-    snprintf(e->tool_name,   sizeof(e->tool_name),   "%s", tname);
+    snprintf(e->tool_name,   sizeof(e->tool_name),   "%s", out->tool_name);
+    snprintf(e->doc_tag,     sizeof(e->doc_tag),     "%s", doc_tag);
     if (src_path) {
         snprintf(e->source_path, sizeof(e->source_path), "%s", src_path);
     } else {
@@ -6080,13 +6317,44 @@ int tripi_tool_archive_compress_scoped_ex(
     arc->cur_bytes += text_len;
     pthread_mutex_unlock(&arc->mu);
 
-    /* Optional ingest into authorized scope partition of MongrelDB Recall store */
-    if (recall_opt && text_len > 0) {
-        char doc_tag[128];
-        snprintf(doc_tag, sizeof(doc_tag), "tool:%s:%s", tname, out->archive_id);
+    /* Optional ingest into authorized scope partition of MongrelDB Recall store (outside arc->mu). */
+    if (recall_opt && text_len > 0 && doc_tag[0]) {
         int nc = tripi_recall_plan_ingest_scoped(
             recall_opt, scope, doc_tag, text, text_len, tok_opt,
             is_priv ? NULL : pld_opt, 1200, 128);
+        if (nc > 0 && eff_inval == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) {
+            /* Close publish/ingest vs invalidation race: if repo_inval_gen advanced while
+             * ingesting outside arc->mu and our entry was invalidated, immediately tombstone
+             * the just-ingested doc from recall_opt so no stale chunks survive! */
+            bool invalidated_concurrently = false;
+            pthread_mutex_lock(&arc->mu);
+            if (arc->repo_inval_gen != gen_before) {
+                bool still_present = false;
+                for (size_t i = 0; i < arc->max_entries; i++) {
+                    if (arc->entries[i].valid &&
+                        arc->entries[i].repo_gen == gen_before &&
+                        strcmp(arc->entries[i].archive_id, out->archive_id) == 0) {
+                        still_present = true;
+                        break;
+                    }
+                }
+                if (!still_present) {
+                    for (size_t i = 0; i < arc->n_evicted_docs; i++) {
+                        if (arc->evicted_docs[i].repo_gen == gen_before &&
+                            strcmp(arc->evicted_docs[i].archive_id, out->archive_id) == 0) {
+                            still_present = true;
+                            break;
+                        }
+                    }
+                }
+                if (!still_present) invalidated_concurrently = true;
+            }
+            pthread_mutex_unlock(&arc->mu);
+            if (invalidated_concurrently) {
+                (void)tripi_recall_plan_delete_doc_scoped(recall_opt, scope, doc_tag);
+                nc = 0;
+            }
+        }
         if (nc > 0) out->ingested_chunks = nc;
     }
 
@@ -6112,29 +6380,98 @@ int tripi_tool_archive_compress_scoped(
         arc, scope, recall_opt, tok_opt, pld_opt, tool_name, query_opt, text, text_len, NULL, out);
 }
 
-int tripi_tool_archive_invalidate_persistent(TriPiToolArchive *arc,
-                                             const char *path_prefix_opt,
-                                             uint64_t *out_repo_gen) {
+typedef struct {
+    TriPiRecallScope scope;
+    char             doc_tag[128];
+} ArchiveDeleteItem;
+
+int tripi_tool_archive_invalidate_persistent_ex(TriPiToolArchive *arc,
+                                                const char *path_prefix_opt,
+                                                TriPiRecallStore *recall_opt,
+                                                uint64_t *out_repo_gen) {
     if (out_repo_gen) *out_repo_gen = 0u;
     if (!arc) return -EINVAL;
-    if (!archive_source_path_valid(path_prefix_opt)) return -EINVAL;
 
+    char norm_prefix[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    if (!archive_normalize_path(path_prefix_opt, norm_prefix, sizeof(norm_prefix))) {
+        return -EINVAL;
+    }
+    const char *eff_prefix = norm_prefix[0] ? norm_prefix : NULL;
+
+    ArchiveDeleteItem *to_del = NULL;
+    size_t n_del = 0u;
     int invalidated = 0;
+
     pthread_mutex_lock(&arc->mu);
+    if (recall_opt) {
+        size_t max_del = arc->max_entries + arc->n_evicted_docs;
+        if (max_del > 0u) {
+            to_del = (ArchiveDeleteItem *)calloc(max_del, sizeof(*to_del));
+            if (!to_del) {
+                pthread_mutex_unlock(&arc->mu);
+                return -ENOMEM;
+            }
+        }
+    }
+
     uint64_t new_gen = ++arc->repo_inval_gen;
     for (size_t i = 0; i < arc->max_entries; i++) {
         ArchiveEntry *e = &arc->entries[i];
         if (!e->valid) continue;
         /* Strictly preserve immutable EPHEMERAL_SNAPSHOT observations across repo reindex! */
         if (e->invalidation_class != TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) continue;
-        if (archive_path_matches_prefix(e->source_path, path_prefix_opt)) {
+        if (archive_path_matches_prefix(e->source_path, eff_prefix)) {
+            if (to_del && e->ingested_to_recall && e->doc_tag[0]) {
+                ArchiveDeleteItem *it = &to_del[n_del++];
+                memset(&it->scope, 0, sizeof(it->scope));
+                it->scope.mode = e->scope_mode;
+                snprintf(it->scope.tenant_id, sizeof(it->scope.tenant_id), "%s", e->tenant_id);
+                snprintf(it->scope.conv_id,   sizeof(it->scope.conv_id),   "%s", e->conv_id);
+                it->scope.allow_repo = false;
+                snprintf(it->doc_tag, sizeof(it->doc_tag), "%s", e->doc_tag);
+            }
             archive_entry_clear(arc, e);
             invalidated++;
         }
     }
+    if (arc->n_evicted_docs > 0u) {
+        size_t keep = 0u;
+        for (size_t i = 0; i < arc->n_evicted_docs; i++) {
+            PersistentDocRec *rec = &arc->evicted_docs[i];
+            if (archive_path_matches_prefix(rec->source_path, eff_prefix)) {
+                if (to_del && rec->doc_tag[0]) {
+                    ArchiveDeleteItem *it = &to_del[n_del++];
+                    memset(&it->scope, 0, sizeof(it->scope));
+                    it->scope.mode = rec->scope_mode;
+                    snprintf(it->scope.tenant_id, sizeof(it->scope.tenant_id), "%s", rec->tenant_id);
+                    snprintf(it->scope.conv_id,   sizeof(it->scope.conv_id),   "%s", rec->conv_id);
+                    it->scope.allow_repo = false;
+                    snprintf(it->doc_tag, sizeof(it->doc_tag), "%s", rec->doc_tag);
+                }
+                continue; /* remove invalidated record */
+            }
+            if (keep != i) arc->evicted_docs[keep] = *rec;
+            keep++;
+        }
+        arc->n_evicted_docs = keep;
+    }
     if (out_repo_gen) *out_repo_gen = new_gen;
     pthread_mutex_unlock(&arc->mu);
+
+    /* Delete/tombstone invalidated persistent docs from MongrelDB outside arc->mu. */
+    if (recall_opt && to_del) {
+        for (size_t i = 0; i < n_del; i++) {
+            (void)tripi_recall_plan_delete_doc_scoped(recall_opt, &to_del[i].scope, to_del[i].doc_tag);
+        }
+    }
+    free(to_del);
     return invalidated;
+}
+
+int tripi_tool_archive_invalidate_persistent(TriPiToolArchive *arc,
+                                             const char *path_prefix_opt,
+                                             uint64_t *out_repo_gen) {
+    return tripi_tool_archive_invalidate_persistent_ex(arc, path_prefix_opt, NULL, out_repo_gen);
 }
 
 uint64_t tripi_tool_archive_repo_gen(TriPiToolArchive *arc) {
@@ -6285,6 +6622,28 @@ int tripi_tool_archive_delete_scope(
             archive_entry_clear(arc, e);
             deleted++;
         }
+    }
+    if (arc->n_evicted_docs > 0u) {
+        size_t keep = 0u;
+        for (size_t i = 0; i < arc->n_evicted_docs; i++) {
+            PersistentDocRec *rec = &arc->evicted_docs[i];
+            bool match = false;
+            if (rec->is_private) {
+                if (scope->mode == TRIPI_RECALL_SCOPE_CONVERSATION) {
+                    match = (strcmp(rec->scope_key, skey) == 0 &&
+                             rec->scope_mode == TRIPI_RECALL_SCOPE_CONVERSATION &&
+                             strcmp(rec->tenant_id, scope->tenant_id) == 0 &&
+                             strcmp(rec->conv_id, scope->conv_id) == 0);
+                } else {
+                    match = (strcmp(rec->tenant_id, scope->tenant_id) == 0);
+                }
+            }
+            if (!match) {
+                if (keep != i) arc->evicted_docs[keep] = *rec;
+                keep++;
+            }
+        }
+        arc->n_evicted_docs = keep;
     }
     pthread_mutex_unlock(&arc->mu);
     return deleted;

@@ -1,11 +1,13 @@
 /*
- * Public versioned export map for libtripi_v4.so.1 (TriPi v2.0).
+ * Public versioned export map for libtripi_v4.so.1 (TriPi v2.0 / v2.1).
  *
  * Explicit non-wildcard symbol table covering strictly the public v4 runtime,
  * quantized KV, Hadamard KV, tiered NVMe stream store/policy, and explicit
  * handle-based model family APIs declared in tripi_v4.h, tripi_kv.h,
  * tripi_kv_hadamard.h, tripi_stream.h, tripi_stream_policy.h, and
- * tripi_v4_families.h. Zero wildcards, zero test hooks, zero internal helpers.
+ * tripi_v4_families.h. Zero wildcards and zero internal test hooks; legacy
+ * public GEMM/GEMV helpers (tripi_v4_test_matmul, used by tripi_anima_dit.c,
+ * and tripi_v4_test_matvec) remain in TRIPI_V4_2.0 for ABI stability.
  */
 TRIPI_V4_2.0 {
     global:
@@ -60,7 +62,7 @@ TRIPI_V4_2.0 {
         tripi_kv_cache_write_row;
         tripi_kv_head_bytes;
 
-        /* Hadamard-rotated & hybrid KV cache API (csrc/tripi_kv_hadamard.h) (20 symbols) */
+        /* Hadamard-rotated & hybrid KV cache API (csrc/tripi_kv_hadamard.h) (16 symbols) */
         tripi_fwht_inplace;
         tripi_kv_had_axpy_v;
         tripi_kv_had_dequant_head;
@@ -68,14 +70,10 @@ TRIPI_V4_2.0 {
         tripi_kv_had_head_bytes;
         tripi_kv_had_quant_head;
         tripi_kv_had_resolve_formats;
-        tripi_kv_had_rot_fwd;
-        tripi_kv_had_rot_inv;
-        tripi_kv_had_sign_flip_inplace;
         tripi_kv_hybrid_attn_head;
         tripi_kv_hybrid_compact_rows;
         tripi_kv_hybrid_free;
         tripi_kv_hybrid_init;
-        tripi_kv_hybrid_init_ex;
         tripi_kv_hybrid_memory_bytes;
         tripi_kv_hybrid_read_row;
         tripi_kv_hybrid_reset;
@@ -381,3 +379,12 @@ TRIPI_V4_2.0 {
     local:
         *;
 };
+
+TRIPI_V4_2.1 {
+    global:
+        /* Post-v2.0 randomized Hadamard rotations & explicit-sink hybrid KV init (4 symbols) */
+        tripi_kv_had_rot_fwd;
+        tripi_kv_had_rot_inv;
+        tripi_kv_had_sign_flip_inplace;
+        tripi_kv_hybrid_init_ex;
+} TRIPI_V4_2.0;

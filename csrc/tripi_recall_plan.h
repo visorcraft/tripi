@@ -673,11 +673,31 @@ int tripi_tool_archive_compress_scoped_ex(
     TriPiToolCompressResult *out
 );
 
+/* Canonicalize `root_dir` and `cand_path` via realpath() and enforce strict `/` directory
+ * boundary containment (resolved target == real_root OR begins with real_root + "/").
+ * Relative `cand_path` values are resolved against `real_root`; NULL/empty resolves to `real_root`.
+ * Writes the canonical path into `out_real` when non-NULL and `out_cap > 0`.
+ * Returns 0 if safely contained, -EINVAL on bad args, -ENOENT if unresolvable,
+ * -EACCES if target escapes `root_dir`, or -ENAMETOOLONG if buffer is too small. */
+int tripi_recall_path_within_root(
+    const char *root_dir,
+    const char *cand_path,
+    char *out_real,
+    size_t out_cap
+);
+
 /* Invalidate PERSISTENT_WORKSPACE archive entries on repo reindex / workspace edit while
  * strictly preserving immutable EPHEMERAL_SNAPSHOT observations (search/test/exec).
- * When path_prefix_opt is non-empty, invalidates persistent entries matching path_prefix_opt
- * (exact or directory boundary) plus persistent entries with unknown/empty source_path.
+ * When path_prefix_opt is non-empty, normalizes it lexically (e.g. "./src//a/" -> "src/a")
+ * and invalidates persistent entries matching that path or directory boundary, plus
+ * persistent entries with unknown/empty source_path.
+ * When recall_opt is non-NULL, also deletes/tombstones invalidated persistent `doc_tag`s
+ * from their authorized scope partitions in `recall_opt` outside `arc->mu`.
  * Bumps monotonic repo_inval_gen and returns count invalidated >= 0, or < 0 on error. */
+int      tripi_tool_archive_invalidate_persistent_ex(TriPiToolArchive *arc,
+                                                     const char *path_prefix_opt,
+                                                     TriPiRecallStore *recall_opt,
+                                                     uint64_t *out_repo_gen);
 int      tripi_tool_archive_invalidate_persistent(TriPiToolArchive *arc,
                                                   const char *path_prefix_opt,
                                                   uint64_t *out_repo_gen);

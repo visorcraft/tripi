@@ -2131,6 +2131,204 @@ static void test_stage0_stubs_and_ephemeral_vs_persistent_invalidation(void) {
     tripi_tool_archive_destroy(arc);
 }
 
+/* 12. R4 + Codex New #1 + R8.8: Post-invalidation MongrelDB absence, LRU-evicted cleanup & race TSan */
+typedef struct {
+    TriPiToolArchive *arc;
+    TriPiRecallStore *rs;
+    int               tid;
+    atomic_int       *stop_inval;
+    atomic_int       *errors;
+} InvalRaceArg;
+
+static void *inval_race_writer(void *varg) {
+    InvalRaceArg *a = (InvalRaceArg *)varg;
+    TriPiRecallScope sc;
+    char tbuf[32];
+    snprintf(tbuf, sizeof(tbuf), "race_t_%d", a->tid);
+    if (tripi_recall_scope_init_conversation(&sc, tbuf, "c_race", false) != 0) {
+        atomic_fetch_add(a->errors, 1);
+        return NULL;
+    }
+    TriPiToolCompressOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+    opts.obs_type = TRIPI_TOOL_OBS_READ;
+    opts.force_stub_below_threshold = true;
+    opts.source_path_opt = "./src//race_mod.c";
+
+    char payload[256];
+    for (int i = 0; i < 30; i++) {
+        int n = snprintf(payload, sizeof(payload),
+                         "stale_race_sentinel_7741 worker=%d iter=%d\n", a->tid, i);
+        TriPiToolCompressResult cr;
+        int rc = tripi_tool_archive_compress_scoped_ex(
+            a->arc, &sc, a->rs, NULL, NULL, "read_file", NULL,
+            payload, (size_t)n, &opts, &cr);
+        if (rc != 0) {
+            atomic_fetch_add(a->errors, 1);
+        } else {
+            tripi_tool_compress_free(&cr);
+        }
+    }
+    return NULL;
+}
+
+static void *inval_race_invalidator(void *varg) {
+    InvalRaceArg *a = (InvalRaceArg *)varg;
+    while (atomic_load(a->stop_inval) == 0) {
+        uint64_t rgen = 0u;
+        if (tripi_tool_archive_invalidate_persistent_ex(a->arc, "./src//", a->rs, &rgen) < 0) {
+            atomic_fetch_add(a->errors, 1);
+        }
+        usleep(200);
+    }
+    return NULL;
+}
+
+static void test_invalidation_mongreldb_cleanup_and_race_tsan(const char *tmp_dir) {
+    char db_dir[320];
+    snprintf(db_dir, sizeof(db_dir), "%s/r4_inval_db", tmp_dir);
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "R4: open recall store");
+    if (!rs) return;
+
+    TriPiToolArchive *arc = tripi_tool_archive_create(32u, 65536u, 80u, 512u);
+    CHECK(arc != NULL, "R4: create archive");
+    if (!arc) { tripi_recall_store_close(rs); return; }
+
+    TriPiRecallScope sc_repo = tripi_recall_scope_repo();
+    TriPiRecallScope sc_priv;
+    CHECK(tripi_recall_scope_init_conversation(&sc_priv, "t_r4", "c_r4", false) == 0, "R4: priv scope");
+
+    /* 12a. Ingest persistent (with unnormalized "./src//mod.c" & "./src//priv.c") AND ephemeral into MongrelDB */
+    TriPiToolCompressOptions opt;
+    TriPiToolCompressResult cr;
+
+    memset(&opt, 0, sizeof(opt));
+    opt.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+    opt.obs_type = TRIPI_TOOL_OBS_READ;
+    opt.force_stub_below_threshold = true;
+    opt.source_path_opt = "./src//mod.c";
+    const char *p_repo = "unique_persistent_repo_alpha_8811\n";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, rs, NULL, NULL, "read_file", NULL,
+                                                p_repo, strlen(p_repo), &opt, &cr) == 0 &&
+          cr.ingested_chunks > 0 && strcmp(cr.source_path, "src/mod.c") == 0,
+          "R4+R8.8: ingest persistent repo doc with normalized path");
+    tripi_tool_compress_free(&cr);
+
+    opt.obs_type = TRIPI_TOOL_OBS_EDIT;
+    opt.source_path_opt = "./src//priv.c";
+    const char *p_priv = "unique_persistent_priv_beta_8822\n";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_priv, rs, NULL, NULL, "edit_file", NULL,
+                                                p_priv, strlen(p_priv), &opt, &cr) == 0 &&
+          cr.ingested_chunks > 0 && strcmp(cr.source_path, "src/priv.c") == 0,
+          "R4+R8.8: ingest persistent private doc");
+    tripi_tool_compress_free(&cr);
+
+    opt.obs_type = TRIPI_TOOL_OBS_TEST;
+    opt.source_path_opt = "./src//mod.c";
+    const char *e_repo = "unique_ephemeral_test_gamma_8833\n";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, rs, NULL, NULL, "pytest", NULL,
+                                                e_repo, strlen(e_repo), &opt, &cr) == 0 &&
+          cr.ingested_chunks > 0,
+          "R4: ingest ephemeral test doc");
+    tripi_tool_compress_free(&cr);
+
+    /* Confirm all 3 are queryable in MongrelDB BEFORE invalidation */
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_repo, "unique_persistent_repo_alpha_8811", 33u, 5, true, &hits, &nh) == 0 &&
+          nh > 0, "R4: persistent repo doc present before invalidation");
+    tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_priv, "unique_persistent_priv_beta_8822", 32u, 5, true, &hits, &nh) == 0 &&
+          nh > 0, "R4: persistent private doc present before invalidation");
+    tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+
+    /* Invalidate with unnormalized prefix "./src//" + recall_opt=rs */
+    uint64_t rgen = 0u;
+    int inv = tripi_tool_archive_invalidate_persistent_ex(arc, "./src//", rs, &rgen);
+    CHECK(inv == 2 && rgen == 1u,
+          "R4+R8.8: './src//' invalidated 2 persistent entries (got %d gen=%llu)",
+          inv, (unsigned long long)rgen);
+
+    /* Post-invalidation MongrelDB query absence for BOTH persistent repo and persistent private docs! */
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_repo, "unique_persistent_repo_alpha_8811", 33u, 5, true, &hits, &nh) == 0 &&
+          nh == 0, "R4: persistent repo doc ABSENT from MongrelDB after invalidation (got %d hits)", nh);
+    tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_priv, "unique_persistent_priv_beta_8822", 32u, 5, true, &hits, &nh) == 0 &&
+          nh == 0, "R4: persistent private doc ABSENT from MongrelDB after invalidation (got %d hits)", nh);
+    tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+
+    /* Ephemeral test observation MUST remain queryable in MongrelDB! */
+    CHECK(tripi_recall_plan_query_scoped(rs, &sc_repo, "unique_ephemeral_test_gamma_8833", 32u, 5, true, &hits, &nh) == 0 &&
+          nh > 0, "R4: ephemeral doc SURVIVED MongrelDB persistent invalidation");
+    tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+
+    /* 12b. LRU-evicted persistent doc MUST still be tombstoned in MongrelDB on invalidation */
+    TriPiToolArchive *tiny = tripi_tool_archive_create(2u, 4096u, 80u, 256u);
+    CHECK(tiny != NULL, "R4: create tiny archive");
+    if (tiny) {
+        opt.obs_type = TRIPI_TOOL_OBS_READ;
+        opt.source_path_opt = "src/evicted.c";
+        const char *ev_txt = "unique_lru_evicted_persistent_8844\n";
+        CHECK(tripi_tool_archive_compress_scoped_ex(tiny, &sc_repo, rs, NULL, NULL, "read_file", NULL,
+                                                    ev_txt, strlen(ev_txt), &opt, &cr) == 0 &&
+              cr.ingested_chunks > 0, "R4: ingest evicted persistent doc");
+        tripi_tool_compress_free(&cr);
+        /* Push 3 unrelated ephemeral entries to force LRU eviction from tiny->entries[] */
+        opt.obs_type = TRIPI_TOOL_OBS_EXEC;
+        opt.source_path_opt = NULL;
+        for (int k = 0; k < 3; k++) {
+            CHECK(tripi_tool_archive_compress_scoped_ex(tiny, &sc_repo, NULL, NULL, NULL, "bash", NULL,
+                                                        "filler\n", 7u, &opt, &cr) == 0, "R4: filler %d", k);
+            tripi_tool_compress_free(&cr);
+        }
+        CHECK(tripi_tool_archive_invalidate_persistent_ex(tiny, "src", rs, &rgen) >= 0,
+              "R4: invalidate after LRU eviction");
+        CHECK(tripi_recall_plan_query_scoped(rs, &sc_repo, "unique_lru_evicted_persistent_8844", 34u, 5, true, &hits, &nh) == 0 &&
+              nh == 0, "R4: LRU-evicted persistent doc tombstoned from MongrelDB (got %d hits)", nh);
+        tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+        tripi_tool_archive_destroy(tiny);
+    }
+
+    /* 12c. Codex New #1: Concurrent ingest vs invalidation TSan race (zero stale docs survive!) */
+    atomic_int stop_inval = 0;
+    atomic_int race_errs = 0;
+    pthread_t writers[3], inval_th;
+    InvalRaceArg wargs[3], iarg;
+    memset(&iarg, 0, sizeof(iarg));
+    iarg.arc = arc; iarg.rs = rs; iarg.stop_inval = &stop_inval; iarg.errors = &race_errs;
+    CHECK(pthread_create(&inval_th, NULL, inval_race_invalidator, &iarg) == 0, "R4 race: spawn invalidator");
+    for (int i = 0; i < 3; i++) {
+        memset(&wargs[i], 0, sizeof(wargs[i]));
+        wargs[i].arc = arc; wargs[i].rs = rs; wargs[i].tid = i;
+        wargs[i].stop_inval = &stop_inval; wargs[i].errors = &race_errs;
+        CHECK(pthread_create(&writers[i], NULL, inval_race_writer, &wargs[i]) == 0, "R4 race: spawn writer %d", i);
+    }
+    for (int i = 0; i < 3; i++) pthread_join(writers[i], NULL);
+    atomic_store(&stop_inval, 1);
+    pthread_join(inval_th, NULL);
+    CHECK(atomic_load(&race_errs) == 0, "R4 race: zero errors during concurrent ingest/inval (got %d)",
+          atomic_load(&race_errs));
+
+    /* Final invalidation after writers quiesce -> EVERY writer's private partition must have 0 stale hits */
+    CHECK(tripi_tool_archive_invalidate_persistent_ex(arc, "src", rs, &rgen) >= 0, "R4 race: final invalidate");
+    for (int i = 0; i < 3; i++) {
+        TriPiRecallScope wsc;
+        char tbuf[32];
+        snprintf(tbuf, sizeof(tbuf), "race_t_%d", i);
+        CHECK(tripi_recall_scope_init_conversation(&wsc, tbuf, "c_race", false) == 0, "R4 race: init wsc %d", i);
+        CHECK(tripi_recall_plan_query_scoped(rs, &wsc, "stale_race_sentinel_7741", 24u, 5, true, &hits, &nh) == 0 &&
+              nh == 0, "R4 race: zero stale hits for writer %d after final invalidate (got %d)", i, nh);
+        tripi_recall_hits_free(hits, nh); hits = NULL; nh = 0;
+    }
+
+    tripi_tool_archive_destroy(arc);
+    tripi_recall_store_close(rs);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -2151,6 +2349,7 @@ int main(void) {
     test_scope_table_exhaustion_returns_enospc(tmp_dir);
     test_index_walk_errors_deep_paths_and_nsec_mtime(tmp_dir);
     test_stage0_stubs_and_ephemeral_vs_persistent_invalidation();
+    test_invalidation_mongreldb_cleanup_and_race_tsan(tmp_dir);
 
     rm_tree(tmp_dir);
 

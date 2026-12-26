@@ -11,6 +11,7 @@
 
 #include <limits.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -136,8 +137,13 @@ static inline uint16_t kv_fp32_to_fp16(float f) {
     if (unbiased > 15) {
         return (uint16_t)(sign | 0x7C00u);
     }
-    if (unbiased < -24) {
+    if (unbiased < -25) {
         return (uint16_t)sign;
+    }
+    if (unbiased == -25) {
+        /* Halfway between 0 and min FP16 subnormal (2^-24) is 2^-25 (mant == 0):
+         * ties round to even (0); any mant > 0 is strictly above halfway -> 0x0001. */
+        return (mant != 0u) ? (uint16_t)(sign | 0x0001u) : (uint16_t)sign;
     }
     if (unbiased < -14) {
         uint32_t sig = mant | 0x00800000u;
@@ -495,38 +501,69 @@ static void kv_quant_q4_0_raw(const float *src, int D, void *dst) {
     }
 }
 
+static inline int kv_had4_round_clamp(float v) {
+    if (!isfinite(v)) return 0;
+    if (v < -7.0f) return -7;
+    if (v >  7.0f) return  7;
+    int q = (int)lrintf(v);
+    if (q < -7) q = -7;
+    else if (q > 7) q = 7;
+    return q;
+}
+
 // Symmetric Q4_0-compatible quantizer for rotated HAD4 vectors:
-// Uses d = amax / 7.0f and clamps q in [-7, +7] (nibbles [1..15], dequant (nibble - 8) * d),
-// eliminating asymmetric +7 tail clipping on zero-mean Hadamard-rotated distributions.
+// Uses d = amax / 7.0f (clamped to FP16 max 65504.0f) and clamps q in [-7, +7]
+// (nibbles [1..15], dequant (nibble - 8) * d), eliminating asymmetric +7 tail
+// clipping on zero-mean Hadamard-rotated distributions and matching NEON/scalar
+// nonfinite handling identically.
 static void kv_quant_had4_rotated(const float *y, int D, void *dst) {
     uint8_t *out = (uint8_t *)dst;
     const int nb = D / 32;
     for (int b = 0; b < nb; b++) {
         const float *x = y + (size_t)b * 32u;
         float amax = 0.0f;
+        int has_nonfinite = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
         float32x4_t vmax = vdupq_n_f32(0.0f);
+        uint32x4_t vexp_mask = vdupq_n_u32(0x7F800000u);
+        uint32x4_t vnonfin = vdupq_n_u32(0u);
         for (int i = 0; i < 32; i += 4) {
-            vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(x + i)));
+            float32x4_t v = vld1q_f32(x + i);
+            uint32x4_t u = vreinterpretq_u32_f32(v);
+            vnonfin = vorrq_u32(vnonfin, vceqq_u32(vandq_u32(u, vexp_mask), vexp_mask));
+            vmax = vmaxq_f32(vmax, vabsq_f32(v));
         }
+        has_nonfinite = (vmaxvq_u32(vnonfin) != 0u);
         amax = vmaxvq_f32(vmax);
 #else
         for (int i = 0; i < 32; i++) {
             float ax = fabsf(x[i]);
+            if (!isfinite(ax)) {
+                has_nonfinite = 1;
+                break;
+            }
             if (ax > amax) amax = ax;
         }
 #endif
+        if (has_nonfinite || !isfinite(amax) || !(amax > 0.0f)) {
+            out[0] = 0u;
+            out[1] = 0u;
+            memset(out + 2, 0x88, 16u);
+            out += 18u;
+            continue;
+        }
         float d = amax / 7.0f;
+        if (!isfinite(d) || d > 65504.0f) {
+            d = 65504.0f;
+        }
         uint16_t dh = kv_fp32_to_fp16(d);
         float dq = kv_fp16_to_fp32(dh);
-        float id = (dq > 0.0f) ? (1.0f / dq) : 0.0f;
+        float id = (isfinite(dq) && dq > 0.0f) ? (1.0f / dq) : 0.0f;
         memcpy(out, &dh, 2);
         uint8_t *qs = out + 2;
         for (int j = 0; j < 16; j++) {
-            int q0 = (int)lrintf(x[j]      * id);
-            int q1 = (int)lrintf(x[j + 16] * id);
-            if (q0 < -7) q0 = -7; else if (q0 > 7) q0 = 7;
-            if (q1 < -7) q1 = -7; else if (q1 > 7) q1 = 7;
+            int q0 = kv_had4_round_clamp(x[j]      * id);
+            int q1 = kv_had4_round_clamp(x[j + 16] * id);
             qs[j] = (uint8_t)(((q0 + 8) & 0x0F) | (((q1 + 8) & 0x0F) << 4));
         }
         out += 18u;
@@ -1013,8 +1050,154 @@ static void kv_axpy_bf16(float *o, float weight, const uint16_t *v_bf16, uint32_
 }
 
 // ---------------------------------------------------------------------------
-// Hybrid KV Cache (TriPiKvHybridCache)
+// Hybrid KV Cache (TriPiKvHybridCache) — v2.0 152-byte ABI + Internal Side-State
 // ---------------------------------------------------------------------------
+
+typedef struct {
+    const TriPiKvHybridCache *key;
+    uint32_t                  sink_cap;
+    uint16_t                 *k_sink_data;
+    uint16_t                 *v_sink_data;
+    size_t                    k_sink_bytes;
+    size_t                    v_sink_bytes;
+    size_t                    k_cold_map_bytes;
+    size_t                    v_cold_map_bytes;
+    size_t                    k_hot_map_bytes;
+    size_t                    v_hot_map_bytes;
+    size_t                    k_sink_map_bytes;
+    size_t                    v_sink_map_bytes;
+} KvHybridExt;
+
+static atomic_flag  g_hybrid_ext_lock = ATOMIC_FLAG_INIT;
+static KvHybridExt *g_hybrid_ext_tab  = NULL;
+static size_t       g_hybrid_ext_len  = 0u;
+static size_t       g_hybrid_ext_cap  = 0u;
+
+static inline void kv_ext_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&g_hybrid_ext_lock, memory_order_acquire)) {
+        /* spin */
+    }
+}
+
+static inline void kv_ext_unlock(void) {
+    atomic_flag_clear_explicit(&g_hybrid_ext_lock, memory_order_release);
+}
+
+static inline size_t kv_ext_hash_idx(const TriPiKvHybridCache *key, size_t cap) {
+    uint64_t h = (uint64_t)(uintptr_t)key;
+    h ^= h >> 16;
+    h *= 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 16;
+    return (size_t)h & (cap - 1u);
+}
+
+static int kv_ext_rehash_locked(size_t new_cap) {
+    KvHybridExt *ntab = (KvHybridExt *)calloc(new_cap, sizeof(*ntab));
+    if (!ntab) return -2;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0u; i < g_hybrid_ext_cap; i++) {
+        if (!g_hybrid_ext_tab[i].key) continue;
+        size_t pos = kv_ext_hash_idx(g_hybrid_ext_tab[i].key, new_cap);
+        while (ntab[pos].key != NULL) {
+            pos = (pos + 1u) & mask;
+        }
+        ntab[pos] = g_hybrid_ext_tab[i];
+    }
+    free(g_hybrid_ext_tab);
+    g_hybrid_ext_tab = ntab;
+    g_hybrid_ext_cap = new_cap;
+    return 0;
+}
+
+static int kv_ext_put(const TriPiKvHybridCache *key, const KvHybridExt *val,
+                      KvHybridExt *out_old, int *out_replaced) {
+    if (out_replaced) *out_replaced = 0;
+    kv_ext_lock();
+    if (g_hybrid_ext_cap == 0u || (g_hybrid_ext_len + 1u) * 2u > g_hybrid_ext_cap) {
+        size_t new_cap = (g_hybrid_ext_cap == 0u) ? 16u : (g_hybrid_ext_cap * 2u);
+        if (new_cap < g_hybrid_ext_cap || kv_ext_rehash_locked(new_cap) != 0) {
+            kv_ext_unlock();
+            return -2;
+        }
+    }
+    size_t mask = g_hybrid_ext_cap - 1u;
+    size_t pos = kv_ext_hash_idx(key, g_hybrid_ext_cap);
+    while (g_hybrid_ext_tab[pos].key != NULL) {
+        if (g_hybrid_ext_tab[pos].key == key) {
+            if (out_old) *out_old = g_hybrid_ext_tab[pos];
+            if (out_replaced) *out_replaced = 1;
+            g_hybrid_ext_tab[pos] = *val;
+            g_hybrid_ext_tab[pos].key = key;
+            kv_ext_unlock();
+            return 0;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    g_hybrid_ext_tab[pos] = *val;
+    g_hybrid_ext_tab[pos].key = key;
+    g_hybrid_ext_len++;
+    kv_ext_unlock();
+    return 0;
+}
+
+static int kv_ext_snapshot(const TriPiKvHybridCache *key, KvHybridExt *out) {
+    memset(out, 0, sizeof(*out));
+    if (!key) return 0;
+    kv_ext_lock();
+    if (g_hybrid_ext_cap > 0u) {
+        size_t mask = g_hybrid_ext_cap - 1u;
+        size_t pos = kv_ext_hash_idx(key, g_hybrid_ext_cap);
+        while (g_hybrid_ext_tab[pos].key != NULL) {
+            if (g_hybrid_ext_tab[pos].key == key) {
+                *out = g_hybrid_ext_tab[pos];
+                kv_ext_unlock();
+                return 1;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    }
+    kv_ext_unlock();
+    return 0;
+}
+
+static int kv_ext_remove(const TriPiKvHybridCache *key, KvHybridExt *out) {
+    memset(out, 0, sizeof(*out));
+    if (!key) return 0;
+    kv_ext_lock();
+    if (g_hybrid_ext_cap == 0u) {
+        kv_ext_unlock();
+        return 0;
+    }
+    size_t mask = g_hybrid_ext_cap - 1u;
+    size_t pos = kv_ext_hash_idx(key, g_hybrid_ext_cap);
+    while (g_hybrid_ext_tab[pos].key != NULL) {
+        if (g_hybrid_ext_tab[pos].key == key) {
+            *out = g_hybrid_ext_tab[pos];
+            size_t hole = pos;
+            size_t cur = (hole + 1u) & mask;
+            while (g_hybrid_ext_tab[cur].key != NULL) {
+                size_t ideal = kv_ext_hash_idx(g_hybrid_ext_tab[cur].key, g_hybrid_ext_cap);
+                if (((cur - ideal) & mask) >= ((cur - hole) & mask)) {
+                    g_hybrid_ext_tab[hole] = g_hybrid_ext_tab[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1u) & mask;
+            }
+            memset(&g_hybrid_ext_tab[hole], 0, sizeof(g_hybrid_ext_tab[hole]));
+            g_hybrid_ext_len--;
+            if (g_hybrid_ext_len == 0u) {
+                free(g_hybrid_ext_tab);
+                g_hybrid_ext_tab = NULL;
+                g_hybrid_ext_cap = 0u;
+            }
+            kv_ext_unlock();
+            return 1;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    kv_ext_unlock();
+    return 0;
+}
 
 int tripi_kv_hybrid_init_ex(
     TriPiKvHybridCache *cache,
@@ -1081,53 +1264,71 @@ int tripi_kv_hybrid_init_ex(
         sink_bytes = (size_t)eff_sink * bf16_tok_bytes;
     }
 
+    uint8_t  *k_cold_data = NULL, *v_cold_data = NULL;
+    uint16_t *k_hot_data  = NULL, *v_hot_data  = NULL;
+    KvHybridExt ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.sink_cap     = eff_sink;
+    ext.k_sink_bytes = sink_bytes;
+    ext.v_sink_bytes = sink_bytes;
+
+    if (cold_cap > 0u) {
+        k_cold_data = (uint8_t *)tripi_anon_kv_alloc(k_cold_bytes, &ext.k_cold_map_bytes);
+        v_cold_data = (uint8_t *)tripi_anon_kv_alloc(v_cold_bytes, &ext.v_cold_map_bytes);
+        if (!k_cold_data || !v_cold_data) goto oom;
+    }
+    if (eff_recent > 0u) {
+        k_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &ext.k_hot_map_bytes);
+        v_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &ext.v_hot_map_bytes);
+        if (!k_hot_data || !v_hot_data) goto oom;
+    }
+    if (eff_sink > 0u) {
+        ext.k_sink_data = (uint16_t *)tripi_anon_kv_alloc(sink_bytes, &ext.k_sink_map_bytes);
+        ext.v_sink_data = (uint16_t *)tripi_anon_kv_alloc(sink_bytes, &ext.v_sink_map_bytes);
+        if (!ext.k_sink_data || !ext.v_sink_data) goto oom;
+    }
+
+    KvHybridExt old_ext;
+    int replaced = 0;
+    if (kv_ext_put(cache, &ext, &old_ext, &replaced) != 0) goto oom;
+    if (replaced) {
+        tripi_anon_kv_free(old_ext.k_sink_data, old_ext.k_sink_map_bytes);
+        tripi_anon_kv_free(old_ext.v_sink_data, old_ext.v_sink_map_bytes);
+    }
+
     memset(cache, 0, sizeof(*cache));
     cache->kv_heads            = kv_heads;
     cache->head_dim            = head_dim;
     cache->capacity_tokens     = capacity_tokens;
     cache->recent_cap          = eff_recent;
     cache->cold_cap            = cold_cap;
-    cache->sink_cap            = eff_sink;
     cache->k_cold_fmt          = k_cold_fmt;
     cache->v_cold_fmt          = v_cold_fmt;
+    cache->k_cold_data         = k_cold_data;
+    cache->v_cold_data         = v_cold_data;
     cache->k_cold_head_stride  = kh_b;
     cache->k_cold_token_stride = k_cold_tok_stride;
     cache->k_cold_bytes        = k_cold_bytes;
     cache->v_cold_head_stride  = vh_b;
     cache->v_cold_token_stride = v_cold_tok_stride;
     cache->v_cold_bytes        = v_cold_bytes;
+    cache->k_hot_data          = k_hot_data;
+    cache->v_hot_data          = v_hot_data;
     cache->hot_head_stride     = (size_t)head_dim;
     cache->hot_token_stride    = hot_tok_elems;
     cache->k_hot_bytes         = hot_bytes;
     cache->v_hot_bytes         = hot_bytes;
-    cache->k_sink_bytes        = sink_bytes;
-    cache->v_sink_bytes        = sink_bytes;
-
-    if (cold_cap > 0u) {
-        cache->k_cold_data = (uint8_t *)tripi_anon_kv_alloc(k_cold_bytes, &cache->k_cold_map_bytes);
-        cache->v_cold_data = (uint8_t *)tripi_anon_kv_alloc(v_cold_bytes, &cache->v_cold_map_bytes);
-        if (!cache->k_cold_data || !cache->v_cold_data) {
-            tripi_kv_hybrid_free(cache);
-            return -2;
-        }
-    }
-    if (eff_recent > 0u) {
-        cache->k_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &cache->k_hot_map_bytes);
-        cache->v_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &cache->v_hot_map_bytes);
-        if (!cache->k_hot_data || !cache->v_hot_data) {
-            tripi_kv_hybrid_free(cache);
-            return -2;
-        }
-    }
-    if (eff_sink > 0u) {
-        cache->k_sink_data = (uint16_t *)tripi_anon_kv_alloc(sink_bytes, &cache->k_sink_map_bytes);
-        cache->v_sink_data = (uint16_t *)tripi_anon_kv_alloc(sink_bytes, &cache->v_sink_map_bytes);
-        if (!cache->k_sink_data || !cache->v_sink_data) {
-            tripi_kv_hybrid_free(cache);
-            return -2;
-        }
-    }
     return 0;
+
+oom:
+    tripi_anon_kv_free(k_cold_data,     ext.k_cold_map_bytes);
+    tripi_anon_kv_free(v_cold_data,     ext.v_cold_map_bytes);
+    tripi_anon_kv_free(k_hot_data,      ext.k_hot_map_bytes);
+    tripi_anon_kv_free(v_hot_data,      ext.v_hot_map_bytes);
+    tripi_anon_kv_free(ext.k_sink_data, ext.k_sink_map_bytes);
+    tripi_anon_kv_free(ext.v_sink_data, ext.v_sink_map_bytes);
+    memset(cache, 0, sizeof(*cache));
+    return -2;
 }
 
 int tripi_kv_hybrid_init(
@@ -1139,43 +1340,47 @@ int tripi_kv_hybrid_init(
     TriPiKvFormat       k_cold_fmt,
     TriPiKvFormat       v_cold_fmt
 ) {
-    uint32_t default_sink = (recent_cap > 0u) ? TRIPI_KV_HYBRID_DEFAULT_SINK_CAP : 0u;
+    /* Preserve exact v2.0.0 behavior (sink_cap = 0, no silent sink reservation). */
     return tripi_kv_hybrid_init_ex(
         cache, kv_heads, head_dim, capacity_tokens,
-        default_sink, recent_cap, k_cold_fmt, v_cold_fmt
+        0u, recent_cap, k_cold_fmt, v_cold_fmt
     );
 }
 
 void tripi_kv_hybrid_free(TriPiKvHybridCache *cache) {
     if (!cache) return;
-    tripi_anon_kv_free(cache->k_cold_data, cache->k_cold_map_bytes);
-    tripi_anon_kv_free(cache->v_cold_data, cache->v_cold_map_bytes);
-    tripi_anon_kv_free(cache->k_hot_data,  cache->k_hot_map_bytes);
-    tripi_anon_kv_free(cache->v_hot_data,  cache->v_hot_map_bytes);
-    tripi_anon_kv_free(cache->k_sink_data, cache->k_sink_map_bytes);
-    tripi_anon_kv_free(cache->v_sink_data, cache->v_sink_map_bytes);
+    KvHybridExt ext;
+    (void)kv_ext_remove(cache, &ext);
+    tripi_anon_kv_free(cache->k_cold_data, ext.k_cold_map_bytes);
+    tripi_anon_kv_free(cache->v_cold_data, ext.v_cold_map_bytes);
+    tripi_anon_kv_free(cache->k_hot_data,  ext.k_hot_map_bytes);
+    tripi_anon_kv_free(cache->v_hot_data,  ext.v_hot_map_bytes);
+    tripi_anon_kv_free(ext.k_sink_data,    ext.k_sink_map_bytes);
+    tripi_anon_kv_free(ext.v_sink_data,    ext.v_sink_map_bytes);
     memset(cache, 0, sizeof(*cache));
 }
 
 void tripi_kv_hybrid_reset(TriPiKvHybridCache *cache) {
     if (!cache) return;
-    tripi_anon_kv_dontneed(cache->k_cold_data, cache->k_cold_map_bytes);
-    tripi_anon_kv_dontneed(cache->v_cold_data, cache->v_cold_map_bytes);
-    tripi_anon_kv_dontneed(cache->k_hot_data,  cache->k_hot_map_bytes);
-    tripi_anon_kv_dontneed(cache->v_hot_data,  cache->v_hot_map_bytes);
-    tripi_anon_kv_dontneed(cache->k_sink_data, cache->k_sink_map_bytes);
-    tripi_anon_kv_dontneed(cache->v_sink_data, cache->v_sink_map_bytes);
+    KvHybridExt ext;
+    (void)kv_ext_snapshot(cache, &ext);
+    tripi_anon_kv_dontneed(cache->k_cold_data, ext.k_cold_map_bytes);
+    tripi_anon_kv_dontneed(cache->v_cold_data, ext.v_cold_map_bytes);
+    tripi_anon_kv_dontneed(cache->k_hot_data,  ext.k_hot_map_bytes);
+    tripi_anon_kv_dontneed(cache->v_hot_data,  ext.v_hot_map_bytes);
+    tripi_anon_kv_dontneed(ext.k_sink_data,    ext.k_sink_map_bytes);
+    tripi_anon_kv_dontneed(ext.v_sink_data,    ext.v_sink_map_bytes);
     cache->len = 0u;
     cache->cold_len = 0u;
 }
 
 static void kv_hybrid_write_sink_slot(
-    TriPiKvHybridCache *cache, uint32_t slot, const float *k_f32, const float *v_f32
+    const KvHybridExt *ext, size_t hot_token_stride, uint32_t slot,
+    const float *k_f32, const float *v_f32
 ) {
-    uint16_t *kp = cache->k_sink_data + (size_t)slot * cache->hot_token_stride;
-    uint16_t *vp = cache->v_sink_data + (size_t)slot * cache->hot_token_stride;
-    const size_t n = cache->hot_token_stride;
-    for (size_t i = 0u; i < n; i++) {
+    uint16_t *kp = ext->k_sink_data + (size_t)slot * hot_token_stride;
+    uint16_t *vp = ext->v_sink_data + (size_t)slot * hot_token_stride;
+    for (size_t i = 0u; i < hot_token_stride; i++) {
         kp[i] = kv_fp32_to_bf16(k_f32[i]);
         vp[i] = kv_fp32_to_bf16(v_f32[i]);
     }
@@ -1273,16 +1478,19 @@ int tripi_kv_hybrid_write_row(
     if (!cache || !k_f32 || !v_f32) return -1;
     if (pos >= cache->capacity_tokens || pos > cache->len) return -1;
 
+    KvHybridExt ext;
+    (void)kv_ext_snapshot(cache, &ext);
+
     // Pinned exact BF16 attention-sink region [0 .. sink_cap - 1]: never evicted to cold
-    if (pos < cache->sink_cap) {
-        kv_hybrid_write_sink_slot(cache, pos, k_f32, v_f32);
+    if (pos < ext.sink_cap) {
+        kv_hybrid_write_sink_slot(&ext, cache->hot_token_stride, pos, k_f32, v_f32);
         if (pos == cache->len) {
             cache->len = pos + 1u;
         }
         return 0;
     }
 
-    const uint32_t rel = pos - cache->sink_cap;
+    const uint32_t rel = pos - ext.sink_cap;
 
     // Overwriting an existing non-sink row
     if (pos < cache->len) {
@@ -1320,13 +1528,16 @@ int tripi_kv_hybrid_read_row(
 ) {
     if (!cache || pos >= cache->len) return -1;
 
+    KvHybridExt ext;
+    (void)kv_ext_snapshot(cache, &ext);
+
     const uint32_t nkv = cache->kv_heads;
     const uint32_t hd  = cache->head_dim;
 
     // Pinned exact BF16 attention sinks [0 .. sink_cap - 1]
-    if (pos < cache->sink_cap) {
-        const uint16_t *kp = cache->k_sink_data + (size_t)pos * cache->hot_token_stride;
-        const uint16_t *vp = cache->v_sink_data + (size_t)pos * cache->hot_token_stride;
+    if (pos < ext.sink_cap) {
+        const uint16_t *kp = ext.k_sink_data + (size_t)pos * cache->hot_token_stride;
+        const uint16_t *vp = ext.v_sink_data + (size_t)pos * cache->hot_token_stride;
         const size_t n = cache->hot_token_stride;
         if (k_out) {
             for (size_t i = 0u; i < n; i++) k_out[i] = kv_bf16_to_fp32(kp[i]);
@@ -1337,7 +1548,7 @@ int tripi_kv_hybrid_read_row(
         return 0;
     }
 
-    const uint32_t rel = pos - cache->sink_cap;
+    const uint32_t rel = pos - ext.sink_cap;
     if (rel < cache->cold_len) {
         const uint8_t *kp = cache->k_cold_data + (size_t)rel * cache->k_cold_token_stride;
         const uint8_t *vp = cache->v_cold_data + (size_t)rel * cache->v_cold_token_stride;
@@ -1390,6 +1601,9 @@ int tripi_kv_hybrid_attn_head(
         memset(out_f32, 0, (size_t)D * sizeof(float));
         return 0;
     }
+
+    KvHybridExt ext;
+    (void)kv_ext_snapshot(cache, &ext);
 
     float stack_qrot[TRIPI_KV_STACK_DIM_MAX];
     float stack_acc[TRIPI_KV_STACK_DIM_MAX];
@@ -1452,11 +1666,11 @@ int tripi_kv_hybrid_attn_head(
     const size_t bf16_head_off = (size_t)kv_head * cache->hot_head_stride;
 
     // 2. Pinned exact BF16 attention sinks: logical [0 .. min(len, sink_cap) - 1]
-    const uint32_t sink_len = (cache->len < cache->sink_cap) ? cache->len : cache->sink_cap;
+    const uint32_t sink_len = (cache->len < ext.sink_cap) ? cache->len : ext.sink_cap;
     if (sink_len > 0u) {
         for (uint32_t t = 0u; t < sink_len; t++) {
-            const uint16_t *kp = cache->k_sink_data + (size_t)t * cache->hot_token_stride + bf16_head_off;
-            const uint16_t *vp = cache->v_sink_data + (size_t)t * cache->hot_token_stride + bf16_head_off;
+            const uint16_t *kp = ext.k_sink_data + (size_t)t * cache->hot_token_stride + bf16_head_off;
+            const uint16_t *vp = ext.v_sink_data + (size_t)t * cache->hot_token_stride + bf16_head_off;
             float s = scale * kv_dot_bf16(q_f32, kp, D);
             float w;
             if (s > m) {
@@ -1474,7 +1688,7 @@ int tripi_kv_hybrid_attn_head(
     }
 
     // 3. Hot exact BF16 recent ring: logical [sink_cap + cold_len .. len - 1]
-    const uint32_t non_sink_len = (cache->len > cache->sink_cap) ? (cache->len - cache->sink_cap) : 0u;
+    const uint32_t non_sink_len = (cache->len > ext.sink_cap) ? (cache->len - ext.sink_cap) : 0u;
     if (non_sink_len > cache->cold_len) {
         for (uint32_t rel = cache->cold_len; rel < non_sink_len; rel++) {
             const uint32_t slot = rel % cache->recent_cap;
@@ -1508,8 +1722,10 @@ int tripi_kv_hybrid_attn_head(
 
 int tripi_kv_hybrid_rollback(TriPiKvHybridCache *cache, uint32_t new_len) {
     if (!cache || new_len > cache->len) return -1;
+    KvHybridExt ext;
+    (void)kv_ext_snapshot(cache, &ext);
     cache->len = new_len;
-    uint32_t non_sink = (new_len > cache->sink_cap) ? (new_len - cache->sink_cap) : 0u;
+    uint32_t non_sink = (new_len > ext.sink_cap) ? (new_len - ext.sink_cap) : 0u;
     if (cache->cold_len > non_sink) {
         cache->cold_len = non_sink;
     }
@@ -1581,7 +1797,9 @@ int tripi_kv_hybrid_compact_rows(
 
 size_t tripi_kv_hybrid_memory_bytes(const TriPiKvHybridCache *cache) {
     if (!cache) return 0u;
-    return cache->k_sink_bytes + cache->v_sink_bytes
+    KvHybridExt ext;
+    (void)kv_ext_snapshot(cache, &ext);
+    return ext.k_sink_bytes + ext.v_sink_bytes
          + cache->k_cold_bytes + cache->v_cold_bytes
          + cache->k_hot_bytes  + cache->v_hot_bytes;
 }

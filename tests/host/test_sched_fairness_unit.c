@@ -136,6 +136,8 @@ typedef struct {
     _Atomic int      batch_calls;
     _Atomic int      single_calls;
     _Atomic int      slot_resets;
+    _Atomic int      fail_lora_scale;
+    _Atomic int      lora_scale_calls;
 } SynBackend;
 
 static SynBackend *g_syn = NULL;
@@ -276,6 +278,14 @@ void tripi_engine_reset(TriPiEngine *eng) {
 
 void tripi_eng_clear_backend_err(TriPiEngine *eng) { if (eng) eng->last_error = 0; }
 int  tripi_eng_check_backend_err(TriPiEngine *eng) { return eng ? eng->last_error : -1; }
+
+int tripi_engine_set_lora_scale_mult(TriPiEngine *eng, float scale_mult) {
+    (void)scale_mult;
+    if (!eng || !eng->ops_ctx) return -EINVAL;
+    SynBackend *sb = (SynBackend *)eng->ops_ctx;
+    atomic_fetch_add(&sb->lora_scale_calls, 1);
+    return atomic_load(&sb->fail_lora_scale) ? -EINVAL : 0;
+}
 
 int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                                    int n, int pos0, bool do_head, float *out_h, int32_t *out_tok) {
@@ -689,6 +699,8 @@ static TriPiEngine *syn_engine_create(bool can_batch) {
     atomic_init(&sb->batch_calls, 0);
     atomic_init(&sb->single_calls, 0);
     atomic_init(&sb->slot_resets, 0);
+    atomic_init(&sb->fail_lora_scale, 0);
+    atomic_init(&sb->lora_scale_calls, 0);
     g_syn = sb;
     eng->ops_ctx = sb;
 
@@ -2123,6 +2135,105 @@ static void test_group9_submit_stop_destroy_race(void) {
            "ok=%d rej_sd=%d\n", total_ok, total_sd);
 }
 
+/* ============================================================================
+ * Group 10 (R7(a)): LoRA Scale Sync Failure Preserves slot_needs_release[sid]
+ *
+ * When sched_sync_lora_scale_for_req() fails during idle-batch admission,
+ * sched_admit_batch_ex_locked() must free the slot via sched_free_active_slot_locked()
+ * so slot_needs_release[sid] stays true and the inference thread reclaims the slot
+ * via backend_slot_reset() (MADV_DONTNEED) without leaking or stranding dirty pages.
+ * ============================================================================ */
+static void test_group10_lora_scale_error_slot_release(void) {
+    TriPiEngine *eng = syn_engine_create(true /* can_batch = true (TRIPI_FAMILY_MOE) */);
+    SynBackend *sb = (SynBackend *)eng->ops_ctx;
+    eng->info.has_lora = true;
+
+    TriPiSchedulerConfig cfg;
+    tripi_scheduler_config_default(&cfg);
+    cfg.max_batch        = 2;
+    cfg.max_total_slots  = 1; /* Single slot: forces prefix eviction before LoRA scale check! */
+    cfg.force_batch_path = true;
+    TriPiScheduler *sched = tripi_scheduler_create(eng, &cfg);
+    CHECK(sched != NULL, "create sched 10");
+
+    /* 10a. Seed slot 0 with a cached prefix (succeeds with fail_lora_scale=0). */
+    int32_t p1[24];
+    for (int i = 0; i < 24; i++) p1[i] = 100 + i;
+    TriPiSchedSubmit s1;
+    init_basic_submit(&s1, p1, 24, "t_lora", TRIPI_PRIO_NORMAL, 0u, 2);
+    s1.prefix_len = 16;
+    snprintf(s1.prefix_id.conversation_id, sizeof(s1.prefix_id.conversation_id), "conv_lora_pfx");
+    TriPiSchedReq *r1 = tripi_scheduler_submit(sched, &s1);
+    CHECK(r1 != NULL, "submit r1");
+    CHECK(tripi_sched_req_wait_done(r1, NULL, NULL, NULL) == 0, "r1 completes");
+    tripi_sched_req_release(r1);
+
+    /* Wait briefly for any initial idle-slot cleanup to quiesce before recording baseline. */
+    usleep(10000);
+    int resets_before = atomic_load(&sb->slot_resets);
+
+    /* 10b. Arm LoRA scale sync failure and submit a request with a distinct adapter scale.
+     *      Because max_total_slots==1, admission allocates/evicts slot 0 (clearing slot_needs_release),
+     *      then fails sched_sync_lora_scale_for_req(). sched_free_active_slot_locked() MUST re-arm
+     *      slot_needs_release[0]=true so the idle loop runs backend_slot_reset(0)! */
+    atomic_store(&sb->fail_lora_scale, 1);
+
+    TriPiReqOptions opts;
+    tripi_req_opts_init_default(&opts);
+    CHECK(tripi_req_opts_add_adapter(&opts, "demo_lora", 0.5f) == 0, "add demo_lora adapter");
+
+    int32_t p2[4] = { 201, 202, 203, 204 };
+    TriPiSchedSubmit s2;
+    init_basic_submit(&s2, p2, 4, "t_lora", TRIPI_PRIO_NORMAL, 0u, 2);
+    s2.opts = &opts;
+    TriPiSchedReq *r2 = tripi_scheduler_submit(sched, &s2);
+    tripi_req_opts_destroy(&opts);
+    CHECK(r2 != NULL, "submit r2");
+
+    TriPiGenStats st2;
+    int rc2 = tripi_sched_req_wait_done(r2, NULL, NULL, &st2);
+    CHECK(rc2 == -EINVAL && tripi_sched_req_finish_reason(r2) == TRIPI_FINISH_ERROR &&
+          strcmp(st2.finish_reason, "error") == 0,
+          "r2 expected -EINVAL/TRIPI_FINISH_ERROR on LoRA scale fail (rc=%d fr=%d reason=%s)",
+          rc2, (int)tripi_sched_req_finish_reason(r2), st2.finish_reason);
+    tripi_sched_req_release(r2);
+
+    /* Poll up to 500ms for scheduler_main's idle-slot release loop to call backend_slot_reset(0). */
+    int resets_after = resets_before;
+    for (int i = 0; i < 100; i++) {
+        resets_after = atomic_load(&sb->slot_resets);
+        if (resets_after > resets_before) break;
+        usleep(5000);
+    }
+    CHECK(resets_after > resets_before,
+          "R7(a): LoRA scale error must preserve slot_needs_release[sid] and trigger slot_reset "
+          "(before=%d after=%d)", resets_before, resets_after);
+
+    /* 10c. Disarm failure and confirm slot 0 is cleanly reusable with zero leaks. */
+    atomic_store(&sb->fail_lora_scale, 0);
+    int32_t p3[4] = { 301, 302, 303, 304 };
+    TriPiSchedSubmit s3;
+    init_basic_submit(&s3, p3, 4, "t_lora", TRIPI_PRIO_NORMAL, 0u, 2);
+    TriPiSchedReq *r3 = tripi_scheduler_submit(sched, &s3);
+    CHECK(r3 != NULL, "submit r3");
+    CHECK(tripi_sched_req_wait_done(r3, NULL, NULL, NULL) == 0, "r3 succeeds cleanly on reused slot");
+    tripi_sched_req_release(r3);
+
+    tripi_scheduler_stop(sched);
+
+    TriPiSchedStats sst;
+    tripi_scheduler_stats(sched, &sst);
+    CHECK(sst.pending_requests == 0 && sst.queued_requests == 0 && sst.active_requests == 0,
+          "group 10 leak: p=%d q=%d a=%d", sst.pending_requests, sst.queued_requests, sst.active_requests);
+    CHECK(sst.total_submitted == sst.total_completed + sst.total_cancelled + sst.total_expired,
+          "group 10 accounting drift");
+
+    tripi_scheduler_destroy(sched);
+    syn_engine_destroy(eng);
+    printf("ok (10) R7(a) LoRA scale error preserves slot_needs_release & triggers idle slot_reset "
+           "(resets %d -> %d)\n", resets_before, resets_after);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     test_group1_equal_priority_tenant_alternation();
@@ -2134,6 +2245,7 @@ int main(void) {
     test_group7_tsan_race_torture();
     test_group8_pixellm_batch_stop_race();
     test_group9_submit_stop_destroy_race();
-    printf("test_sched_fairness_unit: ALL PASS (9 groups)\n");
+    test_group10_lora_scale_error_slot_release();
+    printf("test_sched_fairness_unit: ALL PASS (10 groups)\n");
     return 0;
 }

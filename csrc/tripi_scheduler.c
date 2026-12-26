@@ -4083,10 +4083,7 @@ static void sched_admit_batch_ex_locked(TriPiScheduler *s,
         }
         if (s->n_active == 0) {
             if (sched_sync_lora_scale_for_req(s, r) != 0) {
-                if (sid >= 0 && sid < TRIPI_SCHED_MAX_SLOTS) {
-                    s->slot_state[sid] = 0;
-                    s->slot_gen[sid]   = 0;
-                }
+                sched_free_active_slot_locked(s, sid, r->req_gen);
                 sched_q_mark_finished_locked(s, r);
                 if (out_scale_failed) {
                     *out_scale_failed = r;
