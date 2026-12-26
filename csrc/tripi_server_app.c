@@ -1683,7 +1683,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
                           hs.primary_info.family == TRIPI_FAMILY_QWEN4;
         tripi_jb_printf(&jb,
                         ",\"supports_cascade_hybrid_state\":%s,\"supports_qwen4_hybrid_state\":%s"
-                        ",\"reports_hybrid_state_restored\":true",
+                        ",\"reports_hybrid_state_restored\":true,\"supports_hybrid_state_leases\":true",
                         cascade_ok ? "true" : "false", qwen4_ok ? "true" : "false");
     }
     if (srv->has_model_fingerprint) {
@@ -5283,7 +5283,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             }
             TriPiHybridPageInfo hs_info;
             memset(&hs_info, 0, sizeof(hs_info));
-            if (!tripi_hybrid_cache_get(srv->hybrid_cache, eff_tenant, hs_handle, &hs_info)) {
+            if (!tripi_hybrid_cache_get_envelope(srv->hybrid_cache, eff_tenant, hs_handle,
+                                                 &hs_info, &hs_env)) {
                 tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
                 (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
@@ -5302,14 +5303,6 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             hybrid_state_req = true;
             snprintf(hs_hdl, sizeof(hs_hdl), "%s", hs_handle);
             hs_page_info = hs_info;
-            if (!tripi_hybrid_cache_copy(srv->hybrid_cache, eff_tenant, hs_hdl,
-                                         NULL, &hs_env, NULL, NULL)) {
-                tripi_fim_request_free(&fim_req);
-                tripi_json_free(j);
-                (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
-                                            "hybrid-state page envelope could not be read for tenant");
-                return;
-            }
         }
     }
 
@@ -6236,50 +6229,71 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     sub.queue_timeout_ms     = sched_timeout_ms;
     sub.tenant_id            = eff_tenant;
 
-    uint8_t *hs_blob = NULL;
-    size_t   hs_len  = 0u;
+    TriPiHybridPageRef *hs_ref = NULL;
     if (hybrid_state_req) {
-        if (!tripi_hybrid_cache_copy(srv->hybrid_cache, eff_tenant, hs_hdl, NULL, NULL,
-                                     &hs_blob, &hs_len) || hs_len == 0u) {
+        const char *hs_fail_msg = NULL;
+        TriPiHybridPageInfo hs_now_info;
+        TriPiHybridEnvelope hs_now_env;
+        memset(&hs_now_info, 0, sizeof(hs_now_info));
+        memset(&hs_now_env, 0, sizeof(hs_now_env));
+        hs_ref = tripi_hybrid_cache_acquire(srv->hybrid_cache, eff_tenant, hs_hdl,
+                                            &hs_now_info, &hs_now_env);
+        if (!hs_ref || tripi_hybrid_ref_len(hs_ref) == 0u ||
+            hs_now_info.generation != hs_page_info.generation) {
+            hs_fail_msg = "hybrid-state page handle was revoked or replaced for tenant";
+        } else {
+            /* Enforce the loaded adapter fingerprint on restore too: all-zero when no adapter
+             * is loaded, so a page captured against a different adapter can never be replayed. */
+            uint8_t hs_want_adapter[TRIPI_SHA256_BYTES];
+            memset(hs_want_adapter, 0, sizeof(hs_want_adapter));
+            if (rt->adapter_digest[0] && !tripi_hybrid_fp_from_hex(rt->adapter_digest, hs_want_adapter)) {
+                hs_fail_msg = "loaded adapter fingerprint is not a 64-hex SHA-256";
+            } else if (memcmp(hs_want_adapter, hs_now_env.adapter_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+                hs_fail_msg = "hybrid-state page adapter fingerprint does not match the loaded adapter";
+            } else {
+                sub.hybrid_state_blob        = tripi_hybrid_ref_blob(hs_ref);
+                sub.hybrid_state_len         = tripi_hybrid_ref_len(hs_ref);
+                sub.hybrid_state_n_pos       = (int32_t)hs_now_env.n_pos;
+                sub.hybrid_state_family      = (hs_now_info.family == TRIPI_HYBRID_FAMILY_CASCADE) ? 1 : 2;
+                sub.hybrid_state_ref         = hs_ref;
+                sub.hybrid_state_ref_ctx     = srv->hybrid_cache;
+                sub.hybrid_state_ref_release = tripi_hybrid_cache_release_cb;
+                (void)tripi_hybrid_fp_from_hex(srv->model_fingerprint, sub.hybrid_expected_model_fp);
+                (void)tripi_hybrid_fp_from_hex(srv->tokenizer_fingerprint, sub.hybrid_expected_tok_fp);
+                memcpy(sub.hybrid_expected_adapter_fp, hs_want_adapter, TRIPI_SHA256_BYTES);
+                sub.prefix_len           = 0;
+                sub.pin_checkpoint       = false;
+                sub.save_turn_checkpoint = false;
+            }
+        }
+        if (hs_fail_msg) {
+            if (hs_ref) tripi_hybrid_cache_release(srv->hybrid_cache, hs_ref);
+            if (has_auto_mkkv) tripi_mkkv_route_binding_release(&mkkv_auto_bind);
+            else if (mkkv_ref) tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+            if (rctx && tripi_auth_quota_lease_is_active(&rctx->quota_lease)) {
+                (void)tripi_auth_quota_reconcile(&rctx->quota_lease, 0u, 0u);
+                (void)tripi_auth_quota_release(&rctx->quota_lease);
+            }
+            if (mguard) {
+                TriPiMetricsInferResult rej = { .outcome = TRIPI_METRICS_INFER_REJECTED };
+                (void)tripi_metrics_guard_on_infer_complete(mguard, &rej);
+            }
+            if (has_single_lp) tripi_fanout_lp_destroy(&single_lp);
             tripi_req_opts_destroy(&req_opts);
             tripi_gen_compat_result_free(&compat_res);
             free(mkkv_blob);
-            (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
-                                        "hybrid-state page bytes could not be read for tenant");
+            tripi_ctx_policy_result_free(&shift_res);
+            tripi_fim_prepared_free(&fim_prep);
+            tripi_prompt_prepared_free(&prep);
+            tripi_mm_prepared_free(&mprep);
+            tripi_json_free(ctx_mod_jmsgs);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle", hs_fail_msg);
             return;
         }
-        sub.hybrid_state_blob   = hs_blob;
-        sub.hybrid_state_len    = hs_len;
-        sub.hybrid_state_n_pos  = (int32_t)hs_env.n_pos;
-        sub.hybrid_state_family = (hs_page_info.family == TRIPI_HYBRID_FAMILY_CASCADE) ? 1 : 2;
-        (void)tripi_hybrid_fp_from_hex(srv->model_fingerprint, sub.hybrid_expected_model_fp);
-        (void)tripi_hybrid_fp_from_hex(srv->tokenizer_fingerprint, sub.hybrid_expected_tok_fp);
-        /* Enforce the loaded adapter fingerprint on restore too: all-zero when no adapter
-         * is loaded, so a page captured against a different adapter can never be replayed. */
-        uint8_t hs_want_adapter[TRIPI_SHA256_BYTES];
-        memset(hs_want_adapter, 0, sizeof(hs_want_adapter));
-        if (rt->adapter_digest[0] && !tripi_hybrid_fp_from_hex(rt->adapter_digest, hs_want_adapter)) {
-            free(hs_blob);
-            tripi_req_opts_destroy(&req_opts);
-            tripi_gen_compat_result_free(&compat_res);
-            free(mkkv_blob);
-            (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
-                                        "loaded adapter fingerprint is not a 64-hex SHA-256");
-            return;
-        }
-        if (memcmp(hs_want_adapter, hs_env.adapter_fingerprint, TRIPI_SHA256_BYTES) != 0) {
-            free(hs_blob);
-            tripi_req_opts_destroy(&req_opts);
-            tripi_gen_compat_result_free(&compat_res);
-            free(mkkv_blob);
-            (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
-                                        "hybrid-state page adapter fingerprint does not match the loaded adapter");
-            return;
-        }
-        memcpy(sub.hybrid_expected_adapter_fp, hs_want_adapter, TRIPI_SHA256_BYTES);
-        sub.prefix_len           = 0;
-        sub.pin_checkpoint       = false;
-        sub.save_turn_checkpoint = false;
     }
     if (mkkv_ref) {
         sub.mkkv_v2_ref         = mkkv_ref;
@@ -6317,10 +6331,12 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     } else if (!sreq && mkkv_ref) {
         tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
     }
+    if (!sreq && hs_ref) {
+        tripi_hybrid_cache_release(srv->hybrid_cache, hs_ref);
+    }
     tripi_req_opts_destroy(&req_opts);
     tripi_gen_compat_result_free(&compat_res);
     free(mkkv_blob);
-    free(hs_blob);
 
     if (!sreq) {
         int retry_after = 0;
@@ -8553,6 +8569,7 @@ static void server_hybrid_policy(const ServerState *srv, TriPiHybridFingerprintP
 
 static const char *server_hybrid_status_text(int http) {
     switch (http) {
+        case 404: return "Not Found";
         case 409: return "Conflict";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
@@ -8560,6 +8577,29 @@ static const char *server_hybrid_status_text(int http) {
         case 507: return "Insufficient Storage";
         default:  return "Bad Request";
     }
+}
+
+static bool server_hybrid_parse_bool_hdr(bool has, bool dup, bool trunc,
+                                         const char *val, const char *hdr_name,
+                                         bool *out, char *err, size_t err_cap) {
+    if (out) *out = false;
+    if (!has) return true;
+    if (dup || trunc || !val || !val[0]) {
+        snprintf(err, err_cap, "%s header must be a single boolean value ('1'/'true' or '0'/'false')",
+                 hdr_name ? hdr_name : "header");
+        return false;
+    }
+    if (strcmp(val, "1") == 0 || strcasecmp(val, "true") == 0) {
+        if (out) *out = true;
+        return true;
+    }
+    if (strcmp(val, "0") == 0 || strcasecmp(val, "false") == 0) {
+        if (out) *out = false;
+        return true;
+    }
+    snprintf(err, err_cap, "%s header must be '1', 'true', '0', or 'false'",
+             hdr_name ? hdr_name : "header");
+    return false;
 }
 
 static void server_hybrid_send_status(TriPiHttpConn *conn, TriPiHybridStatus st, const char *err) {
@@ -8662,13 +8702,22 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
                                     err[0] ? err : "invalid hybrid-state request");
         return;
     }
-    if (!req->body || req->body_len < (size_t)TRIPI_HYBRID_ENVELOPE_BYTES) {
+    bool want_lease = false;
+    if (!server_hybrid_parse_bool_hdr(req->has_hybrid_lease_hdr, req->hybrid_lease_hdr_dup,
+                                      req->hybrid_lease_hdr_truncated, req->hybrid_lease_hdr,
+                                      "X-TriPi-Hybrid-Lease", &want_lease, err, sizeof(err))) {
+        (void)send_http_error_param(conn, 400, "Bad Request", "X-TriPi-Hybrid-Lease",
+                                    err[0] ? err : "invalid X-TriPi-Hybrid-Lease header");
+        return;
+    }
+    const bool lease_probe = (want_lease && req->body_len == 0u);
+    if (!lease_probe && (!req->body || req->body_len < (size_t)TRIPI_HYBRID_ENVELOPE_BYTES)) {
         (void)send_http_error_param(conn, 400, "Bad Request", "body",
                                     "page body must carry a complete hybrid-state envelope");
         return;
     }
 
-    /* The page must be admitted against the SERVED model before it can enter the cache:
+    /* The page must be admitted against the SERVED model before it can enter or renew a lease:
      * family codec, served geometry, page tmax, and model/tokenizer/adapter fingerprints. */
     if (req->model_hdr_dup || req->model_hdr_truncated) {
         (void)send_http_error_param(conn, 400, "Bad Request", "model",
@@ -8701,52 +8750,76 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
     server_hybrid_policy(srv, &pol);
     pol.adapter_fingerprint_hex = rt->adapter_digest[0] ? rt->adapter_digest : NULL;
 
-    ServerHybridValidateCtx vctx;
-    memset(&vctx, 0, sizeof(vctx));
-    vctx.eng    = rt->eng;
-    vctx.sched  = rt->sched;
-    vctx.family = family;
-    if (!tripi_hybrid_fp_from_hex(srv->model_fingerprint, vctx.model_fp) ||
-        !tripi_hybrid_fp_from_hex(srv->tokenizer_fingerprint, vctx.tok_fp) ||
-        (rt->adapter_digest[0] && !tripi_hybrid_fp_from_hex(rt->adapter_digest, vctx.adapter_fp))) {
-        (void)tripi_server_models_release_lease(srv->models, &mlease);
-        (void)send_http_error_param(conn, 400, "Bad Request", "fingerprint",
-                                    "configured fingerprints must be 64-hex SHA-256 values");
-        return;
-    }
-
-    TriPiHybridPageValidator validator;
-    validator.validate = server_hybrid_admit_validator;
-    validator.user     = &vctx;
-
-    TriPiHybridEnvelope env;
-    memset(&env, 0, sizeof(env));
-    TriPiHybridStatus st = tripi_hybrid_admit_page((const uint8_t *)req->body, req->body_len,
-                                                   family, &pol, &validator, &env, err, sizeof(err));
-    if (st != TRIPI_HYBRID_OK) {
-        (void)tripi_server_models_release_lease(srv->models, &mlease);
-        server_hybrid_send_status(conn, st, err);
-        return;
-    }
-
     TriPiHybridPageInfo info;
     memset(&info, 0, sizeof(info));
-    st = tripi_hybrid_cache_put(srv->hybrid_cache, tenant, handle,
-                                (const uint8_t *)req->body, req->body_len,
-                                family, &pol, &info, err, sizeof(err));
-    (void)tripi_server_models_release_lease(srv->models, &mlease);
-    if (st != TRIPI_HYBRID_OK) {
-        server_hybrid_send_status(conn, st, err);
-        return;
+    bool reused = false;
+
+    if (lease_probe) {
+        TriPiHybridStatus st = tripi_hybrid_cache_lease_acquire(
+            srv->hybrid_cache, tenant, handle, family, &pol, &info, err, sizeof(err));
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        if (st == TRIPI_HYBRID_ERR_NOT_FOUND) {
+            (void)send_http_error(conn, 404, "Not Found",
+                                  err[0] ? err : "hybrid-state page handle not resident for tenant");
+            return;
+        }
+        if (st != TRIPI_HYBRID_OK) {
+            server_hybrid_send_status(conn, st, err);
+            return;
+        }
+        reused = true;
+    } else {
+        ServerHybridValidateCtx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.eng    = rt->eng;
+        vctx.sched  = rt->sched;
+        vctx.family = family;
+        if (!tripi_hybrid_fp_from_hex(srv->model_fingerprint, vctx.model_fp) ||
+            !tripi_hybrid_fp_from_hex(srv->tokenizer_fingerprint, vctx.tok_fp) ||
+            (rt->adapter_digest[0] && !tripi_hybrid_fp_from_hex(rt->adapter_digest, vctx.adapter_fp))) {
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            (void)send_http_error_param(conn, 400, "Bad Request", "fingerprint",
+                                        "configured fingerprints must be 64-hex SHA-256 values");
+            return;
+        }
+
+        TriPiHybridPageValidator validator;
+        validator.validate = server_hybrid_admit_validator;
+        validator.user     = &vctx;
+
+        TriPiHybridEnvelope env;
+        memset(&env, 0, sizeof(env));
+        TriPiHybridStatus st = tripi_hybrid_admit_page((const uint8_t *)req->body, req->body_len,
+                                                       family, &pol, &validator, &env, err, sizeof(err));
+        if (st != TRIPI_HYBRID_OK) {
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            server_hybrid_send_status(conn, st, err);
+            return;
+        }
+
+        st = tripi_hybrid_cache_put_ex(srv->hybrid_cache, tenant, handle,
+                                       (const uint8_t *)req->body, req->body_len,
+                                       family, &pol, want_lease, want_lease,
+                                       &info, &reused, err, sizeof(err));
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        if (st != TRIPI_HYBRID_OK) {
+            server_hybrid_send_status(conn, st, err);
+            return;
+        }
     }
 
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 256u);
-    tripi_jb_puts(&jb, "{\"stored\":true,\"page_handle\":");
+    tripi_jb_init(&jb, 320u);
+    tripi_jb_printf(&jb, "{\"stored\":true,\"reused\":%s,\"page_handle\":", reused ? "true" : "false");
     tripi_jb_cstr(&jb, info.handle);
     tripi_jb_puts(&jb, ",\"sha256\":");
     tripi_jb_cstr(&jb, info.sha256_hex);
-    tripi_jb_printf(&jb, ",\"n_pos\":%u}", (unsigned)info.n_pos);
+    tripi_jb_printf(&jb,
+                    ",\"n_pos\":%u,\"generation\":%llu,\"lease_count\":%u,\"revocation_gen\":%llu}",
+                    (unsigned)info.n_pos,
+                    (unsigned long long)info.generation,
+                    (unsigned)info.lease_count,
+                    (unsigned long long)info.revocation_gen);
     (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -9245,15 +9318,31 @@ static void handle_hybrid_state_delete(ServerState *srv, TriPiHttpConn *conn, co
                                     "delete target must be a valid page handle in the path");
         return;
     }
+    bool force_revoke = false;
+    if (!server_hybrid_parse_bool_hdr(req->has_hybrid_revoke_hdr, req->hybrid_revoke_hdr_dup,
+                                      req->hybrid_revoke_hdr_truncated, req->hybrid_revoke_hdr,
+                                      "X-TriPi-Hybrid-Revoke", &force_revoke, err, sizeof(err))) {
+        (void)send_http_error_param(conn, 400, "Bad Request", "X-TriPi-Hybrid-Revoke",
+                                    err[0] ? err : "invalid X-TriPi-Hybrid-Revoke header");
+        return;
+    }
     snprintf(handle, sizeof(handle), "%s", req->path + plen);
 
-    bool deleted = tripi_hybrid_cache_delete(srv->hybrid_cache, tenant, handle);
+    TriPiHybridDeleteResult dres;
+    memset(&dres, 0, sizeof(dres));
+    bool deleted = tripi_hybrid_cache_release_or_delete(srv->hybrid_cache, tenant, handle,
+                                                        force_revoke, &dres);
 
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 192u);
+    tripi_jb_init(&jb, 256u);
     tripi_jb_printf(&jb, "{\"deleted\":%s,\"page_handle\":", deleted ? "true" : "false");
     tripi_jb_cstr(&jb, handle);
-    tripi_jb_putc(&jb, '}');
+    tripi_jb_printf(&jb,
+                    ",\"remaining_leases\":%u,\"generation\":%llu,\"revocation_gen\":%llu,\"deferred_free\":%s}",
+                    (unsigned)dres.remaining_leases,
+                    (unsigned long long)dres.generation,
+                    (unsigned long long)dres.revocation_gen,
+                    dres.deferred_free ? "true" : "false");
     (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }

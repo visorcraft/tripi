@@ -5,6 +5,8 @@
  * idempotent re-put, handle conflict, cache-full, cross-family rejection, fingerprint
  * fail-closed behavior, DELETE clear, and B=1 hybrid-state batch eligibility.
  */
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -559,6 +561,229 @@ static void test_capture_guards(void) {
     CHECK(tripi_hybrid_budget_fits(100, 0, 0) != 0);
 }
 
+typedef struct {
+    TriPiHybridCache           *cache;
+    TriPiHybridFingerprintPolicy pol;
+    uint8_t                     page[512];
+    size_t                      page_len;
+    int                         tid;
+    atomic_int                  acquires;
+    atomic_int                  revokes;
+} HybridStressCtx;
+
+static void *hybrid_stress_worker(void *arg) {
+    HybridStressCtx *s = (HybridStressCtx *)arg;
+    char err[128];
+    TriPiHybridPageInfo info;
+    TriPiHybridEnvelope env;
+    TriPiHybridDeleteResult dres;
+    for (int iter = 0; iter < 120; iter++) {
+        bool reused = false;
+        if ((s->tid & 3) == 0 && (iter % 10) == 0) {
+            (void)tripi_hybrid_cache_revoke(s->cache, "mf_t1", "shared_h", &dres);
+            atomic_fetch_add(&s->revokes, 1);
+            (void)tripi_hybrid_cache_put_ex(s->cache, "mf_t1", "shared_h",
+                                            s->page, s->page_len, TRIPI_HYBRID_FAMILY_QWEN4,
+                                            &s->pol, true, true, &info, &reused, err, sizeof(err));
+        } else if ((iter % 3) == 0) {
+            if (tripi_hybrid_cache_lease_acquire(s->cache, "mf_t1", "shared_h",
+                                                 TRIPI_HYBRID_FAMILY_QWEN4, &s->pol,
+                                                 &info, err, sizeof(err)) == TRIPI_HYBRID_OK) {
+                (void)tripi_hybrid_cache_release_or_delete(s->cache, "mf_t1", "shared_h", false, &dres);
+            }
+        }
+        TriPiHybridPageRef *ref = tripi_hybrid_cache_acquire(s->cache, "mf_t1", "shared_h", &info, &env);
+        if (ref) {
+            const uint8_t *b = tripi_hybrid_ref_blob(ref);
+            size_t bl = tripi_hybrid_ref_len(ref);
+            if (b && bl == s->page_len && memcmp(b, "MHSP", 4u) == 0 && env.n_pos == 128u) {
+                atomic_fetch_add(&s->acquires, 1);
+            }
+            (void)tripi_hybrid_ref_is_revoked(s->cache, ref);
+            tripi_hybrid_cache_release(s->cache, ref);
+        }
+        if ((iter % 20) == 0) {
+            TriPiHybridCacheStats st;
+            TriPiHybridTenantStats tst;
+            tripi_hybrid_cache_stats(s->cache, &st);
+            (void)tripi_hybrid_cache_tenant_stats(s->cache, "mf_t1", &tst);
+        }
+    }
+    return NULL;
+}
+
+static void test_leased_handles_revocation_and_tsan(void) {
+    uint8_t mfp[32], tfp[32], afp[32];
+    fill_fp(mfp, 0x21);
+    fill_fp(tfp, 0x51);
+    fill_fp(afp, 0x81);
+    char mhex[TRIPI_SHA256_HEX], thex[TRIPI_SHA256_HEX], ahex[TRIPI_SHA256_HEX];
+    tripi_sha256_hex(mfp, mhex);
+    tripi_sha256_hex(tfp, thex);
+    tripi_sha256_hex(afp, ahex);
+    TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
+    TriPiHybridFingerprintPolicy pol_ad = { mhex, thex, ahex };
+
+    uint8_t page1[512], page2[512], page3[512];
+    size_t len1 = make_page(page1, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    size_t len2 = make_page(page2, "MHSP", 80u, 192u, 8192u, mfp, tfp);
+    size_t len3 = make_page(page3, "MHSP", 96u, 256u, 8192u, mfp, tfp);
+
+    TriPiHybridCache *c = tripi_hybrid_cache_create(len1 + len2, 4u);
+    CHECK(c != NULL);
+    if (!c) return;
+
+    char err[256];
+    TriPiHybridPageInfo info;
+    TriPiHybridEnvelope env;
+    TriPiHybridDeleteResult dres;
+    bool reused = false;
+
+    /* 1. Leased put + idempotent shared-handle lease attach + zero-body lease_acquire */
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "shared_h", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(!reused && info.generation == 1u && info.lease_count == 1u);
+    uint64_t gen1 = info.generation;
+
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "shared_h", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(reused && info.generation == gen1 && info.lease_count == 2u);
+
+    CHECK(tripi_hybrid_cache_lease_acquire(c, "mf_t1", "shared_h",
+                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol,
+                                           &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(info.generation == gen1 && info.lease_count == 3u);
+
+    /* Fail-closed checks on zero-body lease_acquire (tenant, family, adapter fp) */
+    CHECK(tripi_hybrid_cache_lease_acquire(c, "mf_t2", "shared_h",
+                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol,
+                                           &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_NOT_FOUND);
+    CHECK(tripi_hybrid_cache_lease_acquire(c, "mf_t1", "shared_h",
+                                           TRIPI_HYBRID_FAMILY_CASCADE, &pol,
+                                           &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_CROSS_FAMILY);
+    CHECK(tripi_hybrid_cache_lease_acquire(c, "mf_t1", "shared_h",
+                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol_ad,
+                                           &info, err, sizeof(err)) == TRIPI_HYBRID_ERR_FINGERPRINT);
+
+    /* 2. Lease-aware DELETE prevents races on shared content-addressed handles */
+    CHECK(!tripi_hybrid_cache_release_or_delete(c, "mf_t1", "shared_h", false, &dres));
+    CHECK(dres.found && !dres.deleted && dres.remaining_leases == 2u && dres.generation == gen1);
+    CHECK(tripi_hybrid_cache_get_envelope(c, "mf_t1", "shared_h", &info, &env));
+    CHECK(info.lease_count == 2u && env.n_pos == 128u);
+
+    /* 3. Zero-copy execution ref stays alive across forced revocation (deferred_free, zero UAF) */
+    TriPiHybridPageRef *ref = tripi_hybrid_cache_acquire(c, "mf_t1", "shared_h", &info, &env);
+    CHECK(ref != NULL && tripi_hybrid_ref_len(ref) == len1 && tripi_hybrid_ref_generation(ref) == gen1);
+    CHECK(!tripi_hybrid_ref_is_revoked(c, ref));
+    CHECK(tripi_hybrid_cache_active_refs(c) == 1u);
+
+    uint64_t rev_before = tripi_hybrid_cache_revocation_gen(c);
+    CHECK(tripi_hybrid_cache_revoke(c, "mf_t1", "shared_h", &dres));
+    CHECK(dres.found && dres.deleted && dres.deferred_free && dres.remaining_leases == 0u);
+    CHECK(dres.revocation_gen == rev_before + 1u);
+    CHECK(tripi_hybrid_ref_is_revoked(c, ref));
+    CHECK(!tripi_hybrid_cache_get(c, "mf_t1", "shared_h", &info)); /* vanished for future lookups */
+    /* In-flight blob remains valid & byte-identical under ASan until release! */
+    CHECK(memcmp(tripi_hybrid_ref_blob(ref), page1, len1) == 0);
+
+    TriPiHybridTenantStats tst;
+    CHECK(tripi_hybrid_cache_tenant_stats(c, "mf_t1", &tst));
+    CHECK(tst.entries == 0u && tst.bytes == 0u && tst.active_leases == 0u &&
+          tst.active_refs == 1u && tst.revocation_gen == dres.revocation_gen);
+
+    tripi_hybrid_cache_release(c, ref);
+    CHECK(tripi_hybrid_cache_active_refs(c) == 0u);
+    TriPiHybridCacheStats st;
+    tripi_hybrid_cache_stats(c, &st);
+    CHECK(st.retired_entries == 0u && st.retired_bytes == 0u);
+
+    /* 4. Safe atomic LRU eviction: evicts unleased LRU entry, NEVER evicts leased or active-ref entry */
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "unleased_old", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "leased_keep", page2, len2,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    /* Inserting page3 (len3 > len1 so even evicting unleased_old can't fit with leased_keep)
+     * MUST fail closed (507) WITHOUT evicting unleased_old (atomic all-or-nothing)! */
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "too_big_for_remaining", page3, len3,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "unleased_old", &info));
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "leased_keep", &info));
+
+    /* Inserting another page of size len1 DOES fit by evicting unleased_old while keeping leased_keep! */
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "new_fits", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(!tripi_hybrid_cache_get(c, "mf_t1", "unleased_old", &info));
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "leased_keep", &info));
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "new_fits", &info));
+
+    /* 5. Per-tenant limits, lowered-cap underflow guard & tenant revocation */
+    /* Lower per-tenant byte cap BELOW mf_t1's already-stored leased bytes (len1+len2 -> len1):
+     * putting a smaller/equal page (len1) MUST NOT underflow (cap - tb) or bypass the cap! */
+    tripi_hybrid_cache_set_tenant_limits(c, len1, 0u);
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "underflow_probe_evict", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "underflow_probe_noevict", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, false,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+    CHECK(!tripi_hybrid_cache_get(c, "mf_t1", "underflow_probe_evict", &info));
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "leased_keep", &info));
+    CHECK(tripi_hybrid_cache_get(c, "mf_t1", "new_fits", &info));
+
+    tripi_hybrid_cache_set_tenant_limits(c, len1, 1u);
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t2", "t2_big", page2, len2,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, false, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_ERR_FULL);
+    uint64_t rev_t1 = 0u;
+    CHECK(tripi_hybrid_cache_revoke_tenant(c, "mf_t1", &rev_t1) == 2u);
+    CHECK(rev_t1 > 0u && tripi_hybrid_cache_entries(c) == 0u);
+    tripi_hybrid_cache_set_tenant_limits(c, 0u, 0u);
+
+    /* 6. Deferred destroy while an external zero-copy ref is still held (zero UAF/leak) */
+    TriPiHybridCache *cd = tripi_hybrid_cache_create(0u, 0u);
+    CHECK(cd != NULL);
+    CHECK(tripi_hybrid_cache_put_ex(cd, "mf_t1", "def_h", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    TriPiHybridPageRef *dref = tripi_hybrid_cache_acquire(cd, "mf_t1", "def_h", &info, &env);
+    CHECK(dref != NULL);
+    tripi_hybrid_cache_destroy(cd); /* defers free until final release */
+    CHECK(memcmp(tripi_hybrid_ref_blob(dref), page1, len1) == 0);
+    tripi_hybrid_cache_release(cd, dref); /* frees entry + cache cleanly */
+
+    /* 7. 8-thread TSan concurrent lease/acquire/revoke/stats stress */
+    CHECK(tripi_hybrid_cache_put_ex(c, "mf_t1", "shared_h", page1, len1,
+                                    TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                    &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    enum { N_TH = 8 };
+    pthread_t th[N_TH];
+    HybridStressCtx sctx[N_TH];
+    for (int i = 0; i < N_TH; i++) {
+        memset(&sctx[i], 0, sizeof(sctx[i]));
+        sctx[i].cache = c;
+        sctx[i].pol = pol;
+        memcpy(sctx[i].page, page1, len1);
+        sctx[i].page_len = len1;
+        sctx[i].tid = i;
+        CHECK(pthread_create(&th[i], NULL, hybrid_stress_worker, &sctx[i]) == 0);
+    }
+    int tot_acq = 0;
+    for (int i = 0; i < N_TH; i++) {
+        CHECK(pthread_join(th[i], NULL) == 0);
+        tot_acq += atomic_load(&sctx[i].acquires);
+    }
+    CHECK(tot_acq > 0);
+    CHECK(tripi_hybrid_cache_active_refs(c) == 0u);
+
+    tripi_hybrid_cache_destroy(c);
+}
+
 int main(void) {
     test_envelope();
     test_handle_alphabet();
@@ -568,6 +793,7 @@ int main(void) {
     test_admit_never_caches();
     test_route_body_cap();
     test_capture_guards();
+    test_leased_handles_revocation_and_tsan();
     printf("hybridstate_route_unit: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

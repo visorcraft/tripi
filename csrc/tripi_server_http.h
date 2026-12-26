@@ -185,11 +185,19 @@ typedef struct {
     bool     mkkv_handle_hdr_dup;
     bool     mkkv_handle_hdr_truncated;
 
-    /* Hybrid-state page handle header (internal non-ABI, cleared in tripi_http_req_free). */
+    /* Hybrid-state page handle / lease / revoke headers (internal non-ABI, cleared in tripi_http_req_free). */
     char     hybrid_handle_hdr[65];
     bool     has_hybrid_handle_hdr;
     bool     hybrid_handle_hdr_dup;
     bool     hybrid_handle_hdr_truncated;
+    char     hybrid_lease_hdr[16];
+    bool     has_hybrid_lease_hdr;
+    bool     hybrid_lease_hdr_dup;
+    bool     hybrid_lease_hdr_truncated;
+    char     hybrid_revoke_hdr[16];
+    bool     has_hybrid_revoke_hdr;
+    bool     hybrid_revoke_hdr_dup;
+    bool     hybrid_revoke_hdr_truncated;
 
     /* Strict Origin & CORS preflight header anomaly flags (cleared in tripi_http_req_free). */
     bool     has_origin;

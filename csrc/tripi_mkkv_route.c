@@ -63,12 +63,13 @@ void tripi_mkkv_route_config_default(TriPiMkkvRouteConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->mode                      = TRIPI_MKKV_ROUTE_MODE_OFF;
-    cfg->allowed_modes             = TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET;
+    cfg->allowed_modes             = TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK;
     cfg->allowed_quant_mask        = (uint8_t)(TRIPI_MKKV_QUANT_MASK_BF16 |
                                                TRIPI_MKKV_QUANT_MASK_INT8_G32 |
                                                TRIPI_MKKV_QUANT_MASK_INT4_G32);
     cfg->min_page_tokens           = TRIPI_MKKV_ROUTE_DEFAULT_MIN_TOKENS;
     cfg->max_page_tokens           = TRIPI_MKKV_ROUTE_DEFAULT_MAX_TOKENS;
+    cfg->max_global_page_tokens    = TRIPI_MKKV_ROUTE_DEFAULT_MAX_GLOBAL_TOKENS;
     cfg->min_dominant_score        = TRIPI_MKKV_ROUTE_DEFAULT_MIN_SCORE;
     cfg->min_dominant_margin       = TRIPI_MKKV_ROUTE_DEFAULT_MIN_MARGIN;
     cfg->prefill_ms_per_tok        = TRIPI_MKKV_ROUTE_DEFAULT_PREFILL_MS_TOK;
@@ -295,14 +296,19 @@ TriPiMkkvRouter *tripi_mkkv_router_create(const TriPiMkkvRouteConfig *cfg) {
                        cfg->mode == TRIPI_MKKV_ROUTE_MODE_SHADOW ||
                        cfg->mode == TRIPI_MKKV_ROUTE_MODE_OFF)
                     ? cfg->mode : TRIPI_MKKV_ROUTE_MODE_OFF;
-        /* Strictly mask allowed_modes to proven FULL_ZERO_OFFSET only. */
-        r->cfg.allowed_modes = (cfg->allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET);
+        /* Strictly mask allowed_modes to proven zero-offset Bolt E4B scopes only. */
+        r->cfg.allowed_modes = (cfg->allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK);
         uint8_t valid_qmask = (uint8_t)(TRIPI_MKKV_QUANT_MASK_BF16 |
                                         TRIPI_MKKV_QUANT_MASK_INT8_G32 |
                                         TRIPI_MKKV_QUANT_MASK_INT4_G32);
         r->cfg.allowed_quant_mask        = (uint8_t)(cfg->allowed_quant_mask & valid_qmask);
         r->cfg.min_page_tokens           = (cfg->min_page_tokens > 0u) ? cfg->min_page_tokens : TRIPI_MKKV_ROUTE_DEFAULT_MIN_TOKENS;
         r->cfg.max_page_tokens           = (cfg->max_page_tokens >= r->cfg.min_page_tokens) ? cfg->max_page_tokens : r->cfg.min_page_tokens;
+        uint32_t max_glob = (cfg->max_global_page_tokens > 0u)
+                          ? cfg->max_global_page_tokens
+                          : TRIPI_MKKV_ROUTE_DEFAULT_MAX_GLOBAL_TOKENS;
+        if (max_glob < r->cfg.min_page_tokens) max_glob = r->cfg.min_page_tokens;
+        r->cfg.max_global_page_tokens    = max_glob;
         r->cfg.min_dominant_score        = sanitize_nonneg(cfg->min_dominant_score, TRIPI_MKKV_ROUTE_DEFAULT_MIN_SCORE);
         r->cfg.min_dominant_margin       = sanitize_nonneg(cfg->min_dominant_margin, TRIPI_MKKV_ROUTE_DEFAULT_MIN_MARGIN);
         r->cfg.prefill_ms_per_tok        = sanitize_pos(cfg->prefill_ms_per_tok, TRIPI_MKKV_ROUTE_DEFAULT_PREFILL_MS_TOK);
@@ -504,9 +510,26 @@ static TriPiMkkvRouteReason select_dominant_doc(
 static bool verify_page_geometry_and_numeric(
     const TriPiMkkvPageRef *ref,
     const TriPiMkkvRouteBackendCtx *b,
+    uint8_t expected_scope,
     char *detail,
     size_t detail_cap
 ) {
+    uint16_t exp_layers = 0u;
+    uint64_t exp_mask   = 0ULL;
+    bool     exp_local  = false;
+    if (expected_scope == TRIPI_MKKV_SCOPE_FULL_0_23) {
+        exp_layers = (uint16_t)TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS;
+        exp_mask   = TRIPI_MKKV_ROUTE_FULL_0_23_LAYER_MASK;
+        exp_local  = true;
+    } else if (expected_scope == TRIPI_MKKV_SCOPE_FA_5_11_17_23) {
+        exp_layers = (uint16_t)TRIPI_MKKV_ROUTE_FA_5_11_17_23_LAYERS;
+        exp_mask   = TRIPI_MKKV_ROUTE_FA_5_11_17_23_LAYER_MASK;
+        exp_local  = false;
+    } else {
+        set_detail(detail, detail_cap, "unexpected auto-route scope=%u", (unsigned)expected_scope);
+        return false;
+    }
+
     TriPiMkkvParsed mp;
     char merr[192];
     merr[0] = '\0';
@@ -524,25 +547,44 @@ static bool verify_page_geometry_and_numeric(
                    (unsigned)mp.n_kv_heads, b->n_kv_heads);
         return false;
     }
-    if (mp.scope_id != TRIPI_MKKV_SCOPE_FULL_0_23 ||
-        mp.n_layers != TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS) {
-        set_detail(detail, detail_cap, "MKKV scope=%u layers=%u is not complete FULL_0_23",
-                   (unsigned)mp.scope_id, (unsigned)mp.n_layers);
+    if (mp.scope_id != expected_scope || mp.n_layers != exp_layers) {
+        set_detail(detail, detail_cap, "MKKV scope=%u layers=%u does not match expected %s (%u layers)",
+                   (unsigned)mp.scope_id, (unsigned)mp.n_layers,
+                   tripi_mkkv_scope_name(expected_scope), (unsigned)exp_layers);
         return false;
     }
+    uint64_t seen_mask = 0ULL;
     for (uint16_t i = 0u; i < mp.n_layers; i++) {
         const TriPiMkkvLayerView *lv = &mp.layers[i];
         int32_t lid = (int32_t)lv->layer_id;
-        if (lid < 0 || lid >= b->own_lim) {
+        if (lid < 0 || lid >= b->own_lim || lid >= 64) {
             set_detail(detail, detail_cap, "MKKV layer %d >= backend own_lim=%d", lid, b->own_lim);
             return false;
         }
+        uint64_t lbit = (1ULL << (unsigned)lid);
+        if ((seen_mask & lbit) != 0ULL) {
+            set_detail(detail, detail_cap, "MKKV duplicate layer %d in %s",
+                       lid, tripi_mkkv_scope_name(expected_scope));
+            return false;
+        }
+        seen_mask |= lbit;
+        if (!exp_local && !lv->is_global) {
+            set_detail(detail, detail_cap, "MKKV global-only scope %s contains local layer %d",
+                       tripi_mkkv_scope_name(expected_scope), lid);
+            return false;
+        }
         int32_t exp_hd = lv->is_global ? b->hd_glob : b->hd_swa;
-        if ((int32_t)lv->head_dim != exp_hd) {
+        if (exp_hd <= 0 || (int32_t)lv->head_dim != exp_hd) {
             set_detail(detail, detail_cap, "MKKV layer %d head_dim=%u != backend %d",
                        lid, (unsigned)lv->head_dim, exp_hd);
             return false;
         }
+    }
+    if (seen_mask != exp_mask) {
+        set_detail(detail, detail_cap, "MKKV layer mask 0x%llx != expected 0x%llx for %s",
+                   (unsigned long long)seen_mask, (unsigned long long)exp_mask,
+                   tripi_mkkv_scope_name(expected_scope));
+        return false;
     }
     return true;
 }
@@ -599,17 +641,22 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
 
     /* Gate 1: Backend & proven-config allowlist */
     const TriPiMkkvRouteBackendCtx *b = in->backend;
+    const bool full_mode_cfg = ((cfg.allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET) != 0u);
+    const bool fa4_mode_cfg  = ((cfg.allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO) != 0u);
+    const bool full_geom_ok  = (b->local_kv_ring > 0 && b->hd_swa > 0);
+    const bool full_allowed  = (full_mode_cfg && full_geom_ok);
+    const bool fa4_allowed   = fa4_mode_cfg;
     if (b->family != TRIPI_FAMILY_GEMMA4 ||
-        (cfg.allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET) == 0u ||
+        (!full_allowed && !fa4_allowed) ||
         cfg.allowed_quant_mask == 0u ||
-        b->global_kv_ring <= 0 || b->local_kv_ring <= 0 || b->tmax <= 0 ||
+        b->global_kv_ring <= 0 || b->tmax <= 0 ||
         b->own_lim < (int32_t)TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS ||
-        b->n_kv_heads <= 0 || b->hd_swa <= 0 || b->hd_glob <= 0 ||
+        b->n_kv_heads <= 0 || b->hd_glob <= 0 ||
         !b->model_fp || !tripi_mkkv_cache_model_fp_valid(b->model_fp) ||
         !b->tokenizer_fp || !b->tokenizer_fp[0]) {
         out->reason = TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL;
         set_detail(out->detail, sizeof(out->detail),
-                   "model/geometry ineligible for proven FULL_0_23@0 Gemma-4 auto-route");
+                   "model/geometry ineligible for proven zero-offset Gemma-4 auto-route");
         record_decision_stats(router, out);
         return 0;
     }
@@ -729,13 +776,16 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
     }
     memcpy(out->compatible_prefix_sha256, prefix_sha, sizeof(prefix_sha));
 
-    /* Gate 6: Pre-lookup checked capacity validation (catches overflow/bounds even before cache touch) */
+    /* Gate 6: Pre-lookup checked capacity validation (catches overflow/bounds even before cache touch).
+     * Enforce local_kv_ring upfront only when FULL_0_23 is the sole enabled scope; when
+     * global-only FA_5_11_17_23 is also enabled, longer prefixes (> local_kv_ring) still
+     * qualify for FA_5_11_17_23 up to global_kv_ring / kv_window / tmax / max_global_page_tokens. */
     TriPiMkkvRouteReason cap_rc = tripi_mkkv_route_check_capacity(
         (int64_t)in->requested_pos_offset,
         (uint64_t)in->n_prefix_tokens,
         in->tail_tokens,
         in->max_new,
-        true, /* FULL_0_23 always contains local SWA layers */
+        (full_allowed && !fa4_allowed),
         b->local_kv_ring,
         b->global_kv_ring,
         b->kv_window,
@@ -748,21 +798,43 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
         return 0;
     }
 
-    if ((uint64_t)in->n_prefix_tokens < (uint64_t)cfg.min_page_tokens ||
-        (uint64_t)in->n_prefix_tokens > (uint64_t)cfg.max_page_tokens) {
+    const uint64_t n_pref_u64 = (uint64_t)in->n_prefix_tokens;
+    const bool can_try_full = full_allowed &&
+                              n_pref_u64 >= (uint64_t)cfg.min_page_tokens &&
+                              n_pref_u64 <= (uint64_t)cfg.max_page_tokens &&
+                              n_pref_u64 <= (uint64_t)b->local_kv_ring;
+    const bool can_try_fa4  = fa4_allowed &&
+                              n_pref_u64 >= (uint64_t)cfg.min_page_tokens &&
+                              n_pref_u64 <= (uint64_t)cfg.max_global_page_tokens;
+    if (!can_try_full && !can_try_fa4) {
+        uint32_t eff_max = fa4_allowed
+                         ? ((full_allowed && cfg.max_page_tokens > cfg.max_global_page_tokens)
+                            ? cfg.max_page_tokens : cfg.max_global_page_tokens)
+                         : cfg.max_page_tokens;
         out->reason = TRIPI_MKKV_ROUTE_REASON_SIZE_OUT_OF_RANGE;
         set_detail(out->detail, sizeof(out->detail),
                    "prefix tokens %zu outside allowed auto-route range [%u, %u]",
-                   in->n_prefix_tokens, cfg.min_page_tokens, cfg.max_page_tokens);
+                   in->n_prefix_tokens, cfg.min_page_tokens, eff_max);
         record_decision_stats(router, out);
         return 0;
     }
 
     /* Gate 7: R4 secondary-index lookup by (tenant, doc_id, ctx_compat_sha256, prefix_sha256).
-     * Probe permitted quantizations in bandwidth-efficient preference order (INT4 -> INT8 -> BF16 -> unspecified). */
-    static const uint8_t k_quant_probe[4] = {
+     * Probe permitted proven scopes (FULL_0_23 when fitting, then global-only FA_5_11_17_23)
+     * across both uniform and mixed-v2 (e.g. l23q8_restq4 = INT8|INT4) quantization masks in
+     * bandwidth-efficient preference order. */
+    uint8_t scope_probe[2];
+    size_t n_scope_probe = 0u;
+    if (can_try_full) scope_probe[n_scope_probe++] = TRIPI_MKKV_SCOPE_FULL_0_23;
+    if (can_try_fa4)  scope_probe[n_scope_probe++] = TRIPI_MKKV_SCOPE_FA_5_11_17_23;
+
+    static const uint8_t k_quant_probe[8] = {
         TRIPI_MKKV_QUANT_MASK_INT4_G32,
+        (uint8_t)(TRIPI_MKKV_QUANT_MASK_INT8_G32 | TRIPI_MKKV_QUANT_MASK_INT4_G32),
         TRIPI_MKKV_QUANT_MASK_INT8_G32,
+        (uint8_t)(TRIPI_MKKV_QUANT_MASK_BF16 | TRIPI_MKKV_QUANT_MASK_INT4_G32),
+        (uint8_t)(TRIPI_MKKV_QUANT_MASK_BF16 | TRIPI_MKKV_QUANT_MASK_INT8_G32 | TRIPI_MKKV_QUANT_MASK_INT4_G32),
+        (uint8_t)(TRIPI_MKKV_QUANT_MASK_BF16 | TRIPI_MKKV_QUANT_MASK_INT8_G32),
         TRIPI_MKKV_QUANT_MASK_BF16,
         0u,
     };
@@ -781,35 +853,39 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
     cci.compatible_prefix_sha256 = prefix_sha;
     cci.pos_policy               = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
     cci.pos_offset               = 0;
-    cci.scope_id                 = TRIPI_MKKV_SCOPE_FULL_0_23;
     cci.kv_window                = b->kv_window;
     cci.global_kv_ring           = b->global_kv_ring;
     cci.rope_dim                 = b->rope_dim;
     cci.rope_base                = b->rope_base;
 
     TriPiMkkvPageRef *ref = NULL;
+    uint8_t matched_scope_id = 0u;
     char matched_ctx_sha[65];
     matched_ctx_sha[0] = '\0';
 
-    for (size_t qi = 0u; qi < sizeof(k_quant_probe) / sizeof(k_quant_probe[0]); qi++) {
-        uint8_t qm = k_quant_probe[qi];
-        if (qm != 0u && (cfg.allowed_quant_mask & qm) == 0u) continue;
-        cci.quant_mask = qm;
-        char ctx_sha[65];
-        if (tripi_mkkv_compute_ctx_compat_sha256(&cci, ctx_sha) != 0) continue;
-        TriPiMkkvPageRef *cand = tripi_mkkv_cache_lookup_auto_by_doc(
-            in->cache, in->tenant_id, doc_id, ctx_sha, prefix_sha);
-        if (cand) {
-            ref = cand;
-            memcpy(matched_ctx_sha, ctx_sha, sizeof(ctx_sha));
-            break;
+    for (size_t si = 0u; si < n_scope_probe && !ref; si++) {
+        cci.scope_id = scope_probe[si];
+        for (size_t qi = 0u; qi < sizeof(k_quant_probe) / sizeof(k_quant_probe[0]); qi++) {
+            uint8_t qm = k_quant_probe[qi];
+            if (qm != 0u && (qm & ~cfg.allowed_quant_mask) != 0u) continue;
+            cci.quant_mask = qm;
+            char ctx_sha[65];
+            if (tripi_mkkv_compute_ctx_compat_sha256(&cci, ctx_sha) != 0) continue;
+            TriPiMkkvPageRef *cand = tripi_mkkv_cache_lookup_auto_by_doc(
+                in->cache, in->tenant_id, doc_id, ctx_sha, prefix_sha);
+            if (cand) {
+                ref = cand;
+                matched_scope_id = scope_probe[si];
+                memcpy(matched_ctx_sha, ctx_sha, sizeof(ctx_sha));
+                break;
+            }
         }
     }
 
     if (!ref) {
         out->reason = TRIPI_MKKV_ROUTE_REASON_CACHE_MISS;
         set_detail(out->detail, sizeof(out->detail),
-                   "no server-verified FULL_0_23@0 resident page matched (tenant, doc_id, ctx_compat, prefix)");
+                   "no server-verified proven zero-offset resident page matched (tenant, doc_id, ctx_compat, prefix)");
         record_decision_stats(router, out);
         return 0;
     }
@@ -822,15 +898,25 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
         record_decision_stats(router, out);
         return 0;
     }
-    if (ref->scope_id != TRIPI_MKKV_SCOPE_FULL_0_23 ||
-        ref->n_layers != TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS ||
-        ref->layer_mask != TRIPI_MKKV_ROUTE_FULL_0_23_LAYER_MASK ||
+    bool scope_exact_ok = false;
+    if (matched_scope_id == TRIPI_MKKV_SCOPE_FULL_0_23 && can_try_full) {
+        scope_exact_ok = (ref->scope_id == TRIPI_MKKV_SCOPE_FULL_0_23 &&
+                          ref->n_layers == TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS &&
+                          ref->layer_mask == TRIPI_MKKV_ROUTE_FULL_0_23_LAYER_MASK &&
+                          ref->has_local);
+    } else if (matched_scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23 && can_try_fa4) {
+        scope_exact_ok = (ref->scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23 &&
+                          ref->n_layers == TRIPI_MKKV_ROUTE_FA_5_11_17_23_LAYERS &&
+                          ref->layer_mask == TRIPI_MKKV_ROUTE_FA_5_11_17_23_LAYER_MASK &&
+                          !ref->has_local);
+    }
+    if (!scope_exact_ok ||
         ref->provenance.pos_policy != TRIPI_MKKV_POS_ZERO_OFFSET_EXACT ||
         ref->provenance.pos_offset != 0) {
         tripi_mkkv_cache_release(in->cache, ref);
         out->reason = TRIPI_MKKV_ROUTE_REASON_APPROX_MODE_EXCLUDED;
         set_detail(out->detail, sizeof(out->detail),
-                   "non-complete or nonzero-offset page (scope=%u layers=%u offset=%d) excluded",
+                   "unapproved scope or nonzero-offset page (scope=%u layers=%u offset=%d) excluded",
                    (unsigned)ref->scope_id, (unsigned)ref->n_layers, ref->provenance.pos_offset);
         record_decision_stats(router, out);
         return 0;
@@ -884,7 +970,7 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
         return 0;
     }
 
-    if (!verify_page_geometry_and_numeric(ref, b, out->detail, sizeof(out->detail))) {
+    if (!verify_page_geometry_and_numeric(ref, b, matched_scope_id, out->detail, sizeof(out->detail))) {
         tripi_mkkv_cache_release(in->cache, ref);
         out->reason = TRIPI_MKKV_ROUTE_REASON_NUMERIC_OR_GEOM_INVALID;
         record_decision_stats(router, out);
@@ -995,8 +1081,8 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
     out->mkkv_len                = ref->len;
     out->reason                  = TRIPI_MKKV_ROUTE_REASON_ROUTED;
     set_detail(out->detail, sizeof(out->detail),
-               "routed FULL_0_23@0 handle=%s tokens=%u tail=%llu (net_savings=%.1fms)",
-               out->page_handle, (unsigned)ref->n_tokens,
+               "routed %s@0 handle=%s tokens=%u tail=%llu (net_savings=%.1fms)",
+               tripi_mkkv_scope_name(ref->scope_id), out->page_handle, (unsigned)ref->n_tokens,
                (unsigned long long)in->tail_tokens, net_savings_ms);
     record_decision_stats(router, out);
     return 0;

@@ -5416,6 +5416,8 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
         TriPiJson *jh = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
         CHECK(jh != NULL && tripi_json_get_bool(jh, "reports_hybrid_state_restored", false) == true,
               "Q /health reports_hybrid_state_restored == true");
+        CHECK(jh != NULL && tripi_json_get_bool(jh, "supports_hybrid_state_leases", false) == true,
+              "Q /health supports_hybrid_state_leases == true");
         tripi_json_free(jh);
     }
     http_resp_free(&r);
@@ -5435,10 +5437,11 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
     }
     http_resp_free(&r);
 
-    /* Full live capture -> load -> non-stream & SSE chat restore for BOTH Cascade & Qwen4 */
-    const char *fams[2][5] = {
-        { "CHSP", "/v1/hybridstate/cascade/capture", "/v1/hybridstate/cascade/load", "cascade-hyb", "chsp_e2e_1" },
-        { "MHSP", "/v1/hybridstate/qwen4/capture",   "/v1/hybridstate/qwen4/load",   "qwen4-hyb",   "mhsp_e2e_1" },
+    /* Full live capture -> leased load -> zero-body lease renew -> DELETE race protection ->
+     * non-stream & SSE chat restore -> forced revoke for BOTH Cascade & Qwen4 */
+    const char *fams[2][6] = {
+        { "CHSP", "/v1/hybridstate/cascade/capture", "/v1/hybridstate/cascade/load", "/v1/hybridstate/cascade/pages/", "cascade-hyb", "chsp_e2e_1" },
+        { "MHSP", "/v1/hybridstate/qwen4/capture",   "/v1/hybridstate/qwen4/load",   "/v1/hybridstate/qwen4/pages/",   "qwen4-hyb",   "mhsp_e2e_1" },
     };
     for (int fi = 0; fi < 2; fi++) {
         /* 1. Capture valid page using exact packed_evidence + separator + question contract */
@@ -5449,7 +5452,7 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                  "\"separator\":\"\\n---\\n\","
                  "\"question\":\"question?\","
                  "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
-                 fams[fi][3]);
+                 fams[fi][4]);
         HttpResp rcap;
         CHECK(e2e_http_request(port, false, NULL, "POST", fams[fi][1], NULL, cap_req, &rcap) == 0 &&
               rcap.status == 200 && rcap.body && rcap.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES,
@@ -5457,27 +5460,100 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
               fams[fi][0], rcap.status, rcap.body_len,
               (rcap.status != 200 && rcap.body) ? rcap.body : "");
         if (rcap.status == 200 && rcap.body && rcap.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES) {
-            /* 2. Load captured page under handle */
-            char lhdrs[256];
-            snprintf(lhdrs, sizeof(lhdrs),
-                     "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\nX-TriPi-Hybrid-Handle: %s\r\n",
-                     fams[fi][3], fams[fi][4]);
+            /* 2a. Zero-body lease probe on missing handle -> 404 Not Found */
+            char lhdrs_lease[320];
+            snprintf(lhdrs_lease, sizeof(lhdrs_lease),
+                     "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\n"
+                     "X-TriPi-Hybrid-Handle: %s\r\nX-TriPi-Hybrid-Lease: 1\r\n",
+                     fams[fi][4], fams[fi][5]);
             CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
-                                          lhdrs, (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
-                  r.status == 200, "Q %s load -> 200 (got %d body=%s)",
-                  fams[fi][0], r.status, r.body ? r.body : "");
+                                          lhdrs_lease, NULL, 0u, false, &r) == 0 &&
+                  r.status == 404, "Q %s zero-body lease probe miss -> 404 (got %d)", fams[fi][0], r.status);
             http_resp_free(&r);
 
-            /* 3. Non-streaming chat continuation -> tripi_stats.hybrid_state_restored == true */
+            /* 2b. Invalid X-TriPi-Hybrid-Lease header -> 400 Bad Request */
+            char lhdrs_bad[320];
+            snprintf(lhdrs_bad, sizeof(lhdrs_bad),
+                     "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\n"
+                     "X-TriPi-Hybrid-Handle: %s\r\nX-TriPi-Hybrid-Lease: maybe\r\n",
+                     fams[fi][4], fams[fi][5]);
+            CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                          lhdrs_bad, (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
+                  r.status == 400, "Q %s invalid lease header -> 400 (got %d)", fams[fi][0], r.status);
+            http_resp_free(&r);
+
+            /* 2c. Leased load -> 200 OK with reused=false, lease_count=1, generation>=1 */
+            uint64_t loaded_gen = 0u;
+            CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                          lhdrs_lease, (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
+                  r.status == 200, "Q %s leased load -> 200 (got %d body=%s)",
+                  fams[fi][0], r.status, r.body ? r.body : "");
+            if (r.body) {
+                TriPiJson *jl = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                CHECK(jl != NULL && tripi_json_get_bool(jl, "stored", false) == true &&
+                      tripi_json_get_bool(jl, "reused", true) == false &&
+                      tripi_json_get_i64(jl, "lease_count", 0) == 1 &&
+                      tripi_json_get_i64(jl, "generation", 0) >= 1,
+                      "Q %s leased load reports lease_count=1 generation>=1 (body=%s)",
+                      fams[fi][0], r.body);
+                loaded_gen = jl ? (uint64_t)tripi_json_get_i64(jl, "generation", 0) : 0u;
+                tripi_json_free(jl);
+            }
+            http_resp_free(&r);
+
+            /* 2d. Zero-body lease attach on resident handle -> 200 OK reused=true, lease_count=2, same gen! */
+            CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                          lhdrs_lease, NULL, 0u, false, &r) == 0 &&
+                  r.status == 200, "Q %s zero-body lease attach -> 200 (got %d body=%s)",
+                  fams[fi][0], r.status, r.body ? r.body : "");
+            if (r.body) {
+                TriPiJson *jl = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                CHECK(jl != NULL && tripi_json_get_bool(jl, "reused", false) == true &&
+                      tripi_json_get_i64(jl, "lease_count", 0) == 2 &&
+                      (uint64_t)tripi_json_get_i64(jl, "generation", 0) == loaded_gen,
+                      "Q %s zero-body lease attach increments lease_count=2 same gen (body=%s)",
+                      fams[fi][0], r.body);
+                tripi_json_free(jl);
+            }
+            http_resp_free(&r);
+
+            /* 2e. Cross-tenant zero-body lease probe MUST fail with 404 (tenant isolation) */
+            char lhdrs_other[320];
+            snprintf(lhdrs_other, sizeof(lhdrs_other),
+                     "X-Tenant-Id: tenant-beta\r\nX-TriPi-Model: %s\r\n"
+                     "X-TriPi-Hybrid-Handle: %s\r\nX-TriPi-Hybrid-Lease: 1\r\n",
+                     fams[fi][4], fams[fi][5]);
+            CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                          lhdrs_other, NULL, 0u, false, &r) == 0 &&
+                  r.status == 404, "Q %s cross-tenant lease probe -> 404 (got %d)", fams[fi][0], r.status);
+            http_resp_free(&r);
+
+            /* 2f. First DELETE releases 1 of 2 leases -> deleted=false, remaining_leases=1 (handle stays resident!) */
+            char del_path[160];
+            snprintf(del_path, sizeof(del_path), "%s%s", fams[fi][3], fams[fi][5]);
+            const char *ten_hdr = "X-Tenant-Id: tenant-alpha\r\n";
+            CHECK(e2e_http_request(port, false, NULL, "DELETE", del_path, ten_hdr, NULL, &r) == 0 &&
+                  r.status == 200, "Q %s lease-aware DELETE #1 -> 200 (got %d)", fams[fi][0], r.status);
+            if (r.body) {
+                TriPiJson *jd = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                CHECK(jd != NULL && tripi_json_get_bool(jd, "deleted", true) == false &&
+                      tripi_json_get_i64(jd, "remaining_leases", 0) == 1,
+                      "Q %s DELETE #1 keeps shared handle resident (remaining_leases=1, body=%s)",
+                      fams[fi][0], r.body);
+                tripi_json_free(jd);
+            }
+            http_resp_free(&r);
+
+            /* 3. Non-streaming chat continuation (zero-copy ref!) -> tripi_stats.hybrid_state_restored == true */
             char chat_req[1024];
             snprintf(chat_req, sizeof(chat_req),
                      "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
                      "\"hybrid_state_page_handle\":\"%s\","
                      "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
                      "\"max_tokens\":4,\"stream\":false,\"include_tripi_stats\":true}",
-                     fams[fi][3], fams[fi][4]);
+                     fams[fi][4], fams[fi][5]);
             CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
-                  r.status == 200, "Q %s non-stream chat -> 200 (got %d body=%s)",
+                  r.status == 200, "Q %s non-stream chat after lease DELETE #1 -> 200 (got %d body=%s)",
                   fams[fi][0], r.status, r.body ? r.body : "");
             if (r.body) {
                 TriPiJson *jc = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
@@ -5494,12 +5570,41 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                      "\"hybrid_state_page_handle\":\"%s\","
                      "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
                      "\"max_tokens\":4,\"stream\":true,\"include_tripi_stats\":true}",
-                     fams[fi][3], fams[fi][4]);
+                     fams[fi][4], fams[fi][5]);
             CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
                   r.status == 200 && r.body &&
                   strstr(r.body, "\"hybrid_state_restored\":true") != NULL,
                   "Q %s SSE stream emits tripi_stats.hybrid_state_restored=true (status=%d)",
                   fams[fi][0], r.status);
+            http_resp_free(&r);
+
+            /* 5. Re-attach a 2nd lease then force-revoke via X-TriPi-Hybrid-Revoke: 1 -> deleted=true */
+            CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                          lhdrs_lease, NULL, 0u, false, &r) == 0 && r.status == 200,
+                  "Q %s re-attach lease -> 200", fams[fi][0]);
+            http_resp_free(&r);
+
+            const char *bad_rev_hdr = "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Hybrid-Revoke: bogus\r\n";
+            CHECK(e2e_http_request(port, false, NULL, "DELETE", del_path, bad_rev_hdr, NULL, &r) == 0 &&
+                  r.status == 400, "Q %s invalid revoke header -> 400 (got %d)", fams[fi][0], r.status);
+            http_resp_free(&r);
+
+            const char *rev_hdr = "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Hybrid-Revoke: 1\r\n";
+            CHECK(e2e_http_request(port, false, NULL, "DELETE", del_path, rev_hdr, NULL, &r) == 0 &&
+                  r.status == 200, "Q %s forced revoke DELETE -> 200 (got %d)", fams[fi][0], r.status);
+            if (r.body) {
+                TriPiJson *jd = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                CHECK(jd != NULL && tripi_json_get_bool(jd, "deleted", false) == true &&
+                      tripi_json_get_i64(jd, "remaining_leases", 99) == 0 &&
+                      tripi_json_get_i64(jd, "revocation_gen", 0) >= 1,
+                      "Q %s forced revoke unlinks multi-leased handle (body=%s)", fams[fi][0], r.body);
+                tripi_json_free(jd);
+            }
+            http_resp_free(&r);
+
+            /* 6. Post-revoke chat MUST fail closed with 400 */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
+                  r.status == 400, "Q %s post-revoke chat fails closed -> 400 (got %d)", fams[fi][0], r.status);
             http_resp_free(&r);
         }
         http_resp_free(&rcap);

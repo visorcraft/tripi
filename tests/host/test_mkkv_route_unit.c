@@ -181,7 +181,8 @@ static void test_opt_in_off_default(void) {
     TriPiMkkvRouteConfig cfg;
     tripi_mkkv_route_config_default(&cfg);
     assert(cfg.mode == TRIPI_MKKV_ROUTE_MODE_OFF);
-    assert(cfg.allowed_modes == TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET);
+    assert(cfg.allowed_modes == TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK);
+    assert(cfg.max_global_page_tokens == TRIPI_MKKV_ROUTE_DEFAULT_MAX_GLOBAL_TOKENS);
 
     /* Mode precedence: CLI > env > default OFF; conflicting CLI flags rejected. */
     TriPiMkkvRouteMode m = TRIPI_MKKV_ROUTE_MODE_ON;
@@ -1076,6 +1077,223 @@ static void test_r5_probe_dry_run(void) {
     printf("[PASS] test_r5_probe_dry_run\n");
 }
 
+/* ============================================================================
+ * Test 11: Bolt FA_5_11_17_23 (Uniform & Mixed l23q8_restq4) Zero-Offset Routing,
+ *          Long Global-Only Pages (> local_kv_ring), Scope Preference & Fail-Closed Guards
+ * ============================================================================ */
+
+static uint8_t *build_valid_fa4_l23q8_restq4_blob(uint16_t n_kv_heads, uint32_t n_tokens,
+                                                  size_t *out_len) {
+    static const uint8_t qv2[4] = { 3u, 3u, 3u, 2u }; /* L5/11/17 INT4_G32, L23 INT8_G32 */
+    uint16_t *kbufs[4], *vbufs[4];
+    const uint16_t *kptrs[4], *vptrs[4];
+    size_t elems = (size_t)n_tokens * (size_t)n_kv_heads * 512u;
+    for (size_t i = 0u; i < 4u; i++) {
+        kbufs[i] = (uint16_t *)malloc(elems * sizeof(uint16_t));
+        vbufs[i] = (uint16_t *)malloc(elems * sizeof(uint16_t));
+        assert(kbufs[i] != NULL && vbufs[i] != NULL);
+        for (size_t e = 0u; e < elems; e++) {
+            float fk = (float)((int)((e + i * 11u) % 13u) - 6) * 0.125f;
+            kbufs[i][e] = tripi_mkkv_f32_to_f16_bits(fk);
+            vbufs[i][e] = tripi_mkkv_f32_to_f16_bits(-fk * 0.5f);
+        }
+        kptrs[i] = kbufs[i];
+        vptrs[i] = vbufs[i];
+    }
+    uint8_t *blob = NULL;
+    size_t blen = 0u;
+    char err[256] = {0};
+    int rc = tripi_mkkv_encode_v2_from_f16_layers(
+        TRIPI_MKKV_SCOPE_FA_5_11_17_23, qv2, n_kv_heads, n_tokens,
+        kptrs, vptrs, &blob, &blen, err, sizeof(err));
+    for (size_t i = 0u; i < 4u; i++) {
+        free(kbufs[i]);
+        free(vbufs[i]);
+    }
+    assert(rc == 0 && blob != NULL && blen > 0u);
+    *out_len = blen;
+    return blob;
+}
+
+static int put_verified_fa4_l23q8_page(TriPiMkkvCache *cache,
+                                       const TriPiMkkvRouteBackendCtx *b,
+                                       const char *tenant_id,
+                                       const char *handle,
+                                       const char *doc_id,
+                                       const char *doc_rev,
+                                       const int32_t *prefix_toks,
+                                       size_t n_prefix_toks) {
+    size_t blen = 0u;
+    uint8_t *blob = build_valid_fa4_l23q8_restq4_blob((uint16_t)b->n_kv_heads,
+                                                      (uint32_t)n_prefix_toks, &blen);
+    TriPiMkkvParsed mp;
+    char err[192] = {0};
+    assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+    assert(mp.scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23 && mp.is_mixed_v2);
+
+    char psha[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(prefix_toks, n_prefix_toks, psha) == 0);
+
+    TriPiMkkvCtxCompatInput cci;
+    memset(&cci, 0, sizeof(cci));
+    cci.model_fp                 = b->model_fp;
+    cci.tokenizer_fp             = b->tokenizer_fp;
+    cci.adapter_digest           = b->adapter_digest;
+    cci.template_id              = "gemma";
+    cci.renderer_digest          = "rdr-v1";
+    cci.enable_thinking          = false;
+    cci.tenant_id                = tenant_id;
+    cci.doc_id                   = doc_id;
+    cci.doc_rev                  = doc_rev;
+    cci.compatible_prefix_sha256 = psha;
+    cci.pos_policy               = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    cci.pos_offset               = 0;
+    cci.kv_window                = b->kv_window;
+    cci.global_kv_ring           = b->global_kv_ring;
+    cci.rope_dim                 = b->rope_dim;
+    cci.rope_base                = b->rope_base;
+    tripi_mkkv_ctx_compat_bind_parsed(&cci, &mp);
+    assert(cci.scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23);
+    assert(cci.quant_mask == (uint8_t)(TRIPI_MKKV_QUANT_MASK_INT8_G32 | TRIPI_MKKV_QUANT_MASK_INT4_G32));
+
+    TriPiMkkvPutMeta meta;
+    assert(tripi_mkkv_put_meta_set_server_verified(&meta, &cci) == 0);
+    int rc = tripi_mkkv_cache_put_ex(cache, tenant_id, handle, blob, blen, &meta);
+    free(blob);
+    return rc;
+}
+
+static void test_fa_5_11_17_23_l23q8_restq4_auto_route(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 32u);
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+
+    /* 1. Short (256-tok) mixed-v2 l23q8_restq4 FA_5_11_17_23@0 auto-routes cleanly! */
+    int32_t short_toks[256 + 64];
+    make_tokens(short_toks, 256 + 64, 11);
+    assert(put_verified_fa4_l23q8_page(cache, &b, "tenant-alpha", "pg_fa4_short",
+                                       "docs/bolt_fa4.md", "rev1",
+                                       short_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate c_short = { "docs/bolt_fa4.md", "rev1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    TriPiMkkvRouteDecision dec;
+    fill_good_input(&in, cache, &b, &c_short, 1u, short_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == true);
+    assert(dec.scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23);
+    assert(dec.quant_mask == (uint8_t)(TRIPI_MKKV_QUANT_MASK_INT8_G32 | TRIPI_MKKV_QUANT_MASK_INT4_G32));
+    assert(dec.pos_offset == 0);
+    assert(dec.replaced_prefix_tokens == 256u);
+    assert(strstr(dec.detail, "fa_5_11_17_23@0") != NULL);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* 2. Long (1024-tok > local_kv_ring=576 & > max_page_tokens=512) FA_5_11_17_23 l23q8_restq4@0
+     *    auto-routes cleanly within global_kv_ring=2112 & kv_window=2048! */
+    int32_t long_toks[1024 + 128];
+    make_tokens(long_toks, 1024 + 128, 12);
+    assert(put_verified_fa4_l23q8_page(cache, &b, "tenant-alpha", "pg_fa4_long",
+                                       "docs/bolt_long.md", "rev1",
+                                       long_toks, 1024u) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvRouteDocCandidate c_long = { "docs/bolt_long.md", "rev1", 9.0, true };
+    fill_good_input(&in, cache, &b, &c_long, 1u, long_toks, 1024u, 128u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv == true);
+    assert(dec.scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23);
+    assert(dec.replaced_prefix_tokens == 1024u);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* 3. Scope preference: when FULL_0_23 and FA_5_11_17_23 BOTH exist for a short prefix,
+     *    FULL_0_23 wins under PROVEN_MASK; FA_5_11_17_23 wins when only FA4 is allowed. */
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_full_same",
+                             "docs/bolt_fa4.md", "rev1",
+                             TRIPI_MKKV_SCOPE_FULL_0_23, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             short_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    fill_good_input(&in, cache, &b, &c_short, 1u, short_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.scope_id == TRIPI_MKKV_SCOPE_FULL_0_23);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    TriPiMkkvRouteConfig cfg_fa4_only = cfg;
+    cfg_fa4_only.allowed_modes = TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO;
+    TriPiMkkvRouter *r_fa4 = tripi_mkkv_router_create(&cfg_fa4_only);
+    assert(tripi_mkkv_route_decide(r_fa4, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.scope_id == TRIPI_MKKV_SCOPE_FA_5_11_17_23);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+    tripi_mkkv_router_destroy(r_fa4);
+
+    /* 4. Fail-closed checks:
+     *    a) FULL_0_23-only router rejects FA_5_11_17_23 long page with CAPACITY_LOCAL_RING.
+     *    b) INT4-only quant allowlist rejects mixed l23q8_restq4 (INT8|INT4).
+     *    c) Mismatched model_fp, tokenizer_fp, adapter_digest, own_lim=15 (E2B), hd_glob!=512,
+     *       and unproven scopes (DONOR_23_ONLY / FA_PLUS_22) all fail closed! */
+    TriPiMkkvRouteConfig cfg_full_only = cfg;
+    cfg_full_only.allowed_modes = TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET;
+    TriPiMkkvRouter *r_full = tripi_mkkv_router_create(&cfg_full_only);
+    fill_good_input(&in, cache, &b, &c_long, 1u, long_toks, 1024u, 128u);
+    assert(tripi_mkkv_route_decide(r_full, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CAPACITY_LOCAL_RING);
+    tripi_mkkv_router_destroy(r_full);
+
+    TriPiMkkvRouteConfig cfg_i4_only = cfg;
+    cfg_i4_only.allowed_modes = TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO;
+    cfg_i4_only.allowed_quant_mask = TRIPI_MKKV_QUANT_MASK_INT4_G32;
+    TriPiMkkvRouter *r_i4 = tripi_mkkv_router_create(&cfg_i4_only);
+    fill_good_input(&in, cache, &b, &c_long, 1u, long_toks, 1024u, 128u);
+    assert(tripi_mkkv_route_decide(r_i4, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+    tripi_mkkv_router_destroy(r_i4);
+
+    /* Model fingerprint mismatch -> miss */
+    TriPiMkkvRouteBackendCtx b_wrong_model = b;
+    b_wrong_model.model_fp = "other-bolt-model-fp-v2";
+    fill_good_input(&in, cache, &b_wrong_model, &c_long, 1u, long_toks, 1024u, 128u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+
+    /* Gemma-4 E2B (own_lim=15) -> unsupported model */
+    TriPiMkkvRouteBackendCtx b_e2b = b;
+    b_e2b.own_lim = 15;
+    fill_good_input(&in, cache, &b_e2b, &c_long, 1u, long_toks, 1024u, 128u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL);
+
+    /* Wrong global head_dim -> numeric/geom invalid (when page is stored under same ctx_compat) */
+    TriPiMkkvRouteBackendCtx b_bad_hd = b;
+    b_bad_hd.hd_glob = 256;
+    fill_good_input(&in, cache, &b_bad_hd, &c_long, 1u, long_toks, 1024u, 128u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_NUMERIC_OR_GEOM_INVALID);
+
+    /* Unproven partial scopes (DONOR_23_ONLY & FA_PLUS_22) remain strictly excluded! */
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_donor23",
+                             "docs/donor23.md", "v1",
+                             TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             short_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    assert(put_verified_page(cache, &b, "tenant-alpha", "pg_fap22",
+                             "docs/fap22.md", "v1",
+                             TRIPI_MKKV_SCOPE_FA_PLUS_22, 3u,
+                             TRIPI_MKKV_POS_ZERO_OFFSET_EXACT, 0,
+                             short_toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvRouteDocCandidate c_d23 = { "docs/donor23.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &b, &c_d23, 1u, short_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv);
+    TriPiMkkvRouteDocCandidate c_fp22 = { "docs/fap22.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &b, &c_fp22, 1u, short_toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv);
+
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_fa_5_11_17_23_l23q8_restq4_auto_route\n");
+}
+
 int main(void) {
     test_opt_in_off_default();
     test_shadow_mode_vs_r5();
@@ -1087,6 +1305,7 @@ int main(void) {
     test_lifecycle_release_and_reset_guard();
     test_tsan_concurrent_stress();
     test_r5_probe_dry_run();
+    test_fa_5_11_17_23_l23q8_restq4_auto_route();
     printf("ALL test_mkkv_route_unit tests PASSED!\n");
     return 0;
 }

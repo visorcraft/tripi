@@ -384,6 +384,14 @@ void tripi_http_req_free(TriPiHttpReq *req) {
     req->has_hybrid_handle_hdr        = false;
     req->hybrid_handle_hdr_dup        = false;
     req->hybrid_handle_hdr_truncated  = false;
+    req->hybrid_lease_hdr[0]          = '\0';
+    req->has_hybrid_lease_hdr         = false;
+    req->hybrid_lease_hdr_dup         = false;
+    req->hybrid_lease_hdr_truncated   = false;
+    req->hybrid_revoke_hdr[0]         = '\0';
+    req->has_hybrid_revoke_hdr        = false;
+    req->hybrid_revoke_hdr_dup        = false;
+    req->hybrid_revoke_hdr_truncated  = false;
     req->origin[0]                    = '\0';
     req->has_origin                   = false;
     req->origin_dup                   = false;
@@ -1193,6 +1201,30 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
             } else {
                 memcpy(p->req.hybrid_handle_hdr, val, vlen);
                 p->req.hybrid_handle_hdr[vlen] = '\0';
+            }
+        }
+    } else if (colon == 20u && strncaseeq(s, "X-TriPi-Hybrid-Lease", 20u)) {
+        if (p->req.has_hybrid_lease_hdr) {
+            p->req.hybrid_lease_hdr_dup = true;
+        } else {
+            p->req.has_hybrid_lease_hdr = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.hybrid_lease_hdr)) {
+                p->req.hybrid_lease_hdr_truncated = true;
+            } else {
+                memcpy(p->req.hybrid_lease_hdr, val, vlen);
+                p->req.hybrid_lease_hdr[vlen] = '\0';
+            }
+        }
+    } else if (colon == 21u && strncaseeq(s, "X-TriPi-Hybrid-Revoke", 21u)) {
+        if (p->req.has_hybrid_revoke_hdr) {
+            p->req.hybrid_revoke_hdr_dup = true;
+        } else {
+            p->req.has_hybrid_revoke_hdr = true;
+            if (vlen == 0u || vlen >= sizeof(p->req.hybrid_revoke_hdr)) {
+                p->req.hybrid_revoke_hdr_truncated = true;
+            } else {
+                memcpy(p->req.hybrid_revoke_hdr, val, vlen);
+                p->req.hybrid_revoke_hdr[vlen] = '\0';
             }
         }
     } else if (colon == 12u && strncaseeq(s, "X-Request-ID", 12u)) {

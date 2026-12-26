@@ -6,11 +6,20 @@
  * (`TRIPI_MKKV_AUTO_ROUTE=off|shadow|on`).
  *
  * Design & Safety Invariants:
- *   1. Strictly opt-in (default OFF) and restricted to measured winning Gemma-4
- *      configurations (`TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET`: complete
- *      `FULL_0_23` prefix starting at `pos_offset == 0`). Approximate retrieval modes
- *      (partial layers such as `TOP_17_23`, nonzero offsets such as `FA_5_11_17_23`
- *      with proportional RoPE rebasing) are strictly EXCLUDED from automatic selection.
+ *   1. Strictly opt-in (default OFF) and restricted to proven zero-offset Gemma-4
+ *      configurations:
+ *        - `TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET`: complete `FULL_0_23` prefix
+ *          starting at `pos_offset == 0` (24 owning layers `[0..23]`, bounded by
+ *          `local_kv_ring` and `max_page_tokens`).
+ *        - `TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO`: global-only `FA_5_11_17_23`
+ *          prefix starting at `pos_offset == 0` (4 global full-attention layers
+ *          `[5, 11, 17, 23]`, supporting both uniform and mixed v2 presets such as
+ *          `l23q8_restq4`, bounded by `global_kv_ring`, `kv_window`, `tmax`, and
+ *          `max_global_page_tokens`).
+ *      Unproven partial scopes (`TOP_17_23`, `DONOR_22_23`, `DONOR_23_ONLY`,
+ *      `FA_PLUS_22`, `FA_PLUS_TOP17`, `TOP_11_23`) and ALL nonzero-offset /
+ *      proportional-RoPE-rebased requests remain strictly EXCLUDED from automatic
+ *      selection (fail closed).
  *   2. Executed BEFORE merging recall text (`tripi_mkkv_route_decide`):
  *      - Requires a single dominant authorized document (`doc_id` with score floor
  *        and cross-document dominance margin), `TRIPI_MKKV_PROV_SERVER_VERIFIED`
@@ -57,11 +66,14 @@ extern "C" {
  * Constants, Policy Flags & Enums
  * ============================================================================ */
 
-#define TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS       24u
-#define TRIPI_MKKV_ROUTE_FULL_0_23_LAYER_MASK   0x00FFFFFFULL
+#define TRIPI_MKKV_ROUTE_FULL_0_23_LAYERS          24u
+#define TRIPI_MKKV_ROUTE_FULL_0_23_LAYER_MASK      0x00FFFFFFULL
+#define TRIPI_MKKV_ROUTE_FA_5_11_17_23_LAYERS      4u
+#define TRIPI_MKKV_ROUTE_FA_5_11_17_23_LAYER_MASK  ((1ULL << 5) | (1ULL << 11) | (1ULL << 17) | (1ULL << 23))
 
-#define TRIPI_MKKV_ROUTE_DEFAULT_MIN_TOKENS     128u
-#define TRIPI_MKKV_ROUTE_DEFAULT_MAX_TOKENS     512u
+#define TRIPI_MKKV_ROUTE_DEFAULT_MIN_TOKENS        128u
+#define TRIPI_MKKV_ROUTE_DEFAULT_MAX_TOKENS        512u
+#define TRIPI_MKKV_ROUTE_DEFAULT_MAX_GLOBAL_TOKENS 8192u
 #define TRIPI_MKKV_ROUTE_DEFAULT_MIN_SCORE      2.5
 #define TRIPI_MKKV_ROUTE_DEFAULT_MIN_MARGIN     0.50
 #define TRIPI_MKKV_ROUTE_DEFAULT_PREFILL_MS_TOK 1.55   /* ~645 tok/s Gemma-4 fast prior */
@@ -70,11 +82,15 @@ extern "C" {
 #define TRIPI_MKKV_ROUTE_DEFAULT_BATCH_PEN_MS   35.0   /* per active/queued peer when B>1 */
 
 /* Allowed automatic routing classes (bitmask).
- * Approximate modes (TOP_17_23 partial layers, nonzero-offset FA_5_11_17_23)
- * intentionally have NO auto-route bit and are rejected unconditionally. */
+ * Only proven zero-offset Bolt E4B scopes (`FULL_0_23` and `FA_5_11_17_23`) have
+ * auto-route bits; unproven partial scopes (`TOP_17_23`, `DONOR_*`, etc.) and all
+ * nonzero-offset / RoPE-rebased modes are rejected unconditionally. */
 enum {
-    TRIPI_MKKV_ROUTE_ALLOWED_NONE             = 0u,
-    TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET = (1u << 0),
+    TRIPI_MKKV_ROUTE_ALLOWED_NONE               = 0u,
+    TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET   = (1u << 0),
+    TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO = (1u << 1),
+    TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK        = (TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET |
+                                                   TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO),
 };
 
 typedef enum {
@@ -131,10 +147,10 @@ typedef enum {
 
 typedef struct TriPiMkkvRouteConfig {
     TriPiMkkvRouteMode mode;                /* Default: TRIPI_MKKV_ROUTE_MODE_OFF */
-    uint32_t           allowed_modes;       /* Default: TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET */
+    uint32_t           allowed_modes;       /* Default: TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK */
     uint8_t            allowed_quant_mask;  /* Default: BF16 | INT8_G32 | INT4_G32 */
     uint32_t           min_page_tokens;     /* Default: 128 */
-    uint32_t           max_page_tokens;     /* Default: 512 (bounded by local_kv_ring) */
+    uint32_t           max_page_tokens;     /* Default: 512 (FULL_0_23 cap, bounded by local_kv_ring) */
     double             min_dominant_score;  /* Default: 2.5 */
     double             min_dominant_margin; /* Default: 0.50 (top doc vs 2nd distinct doc) */
     double             prefill_ms_per_tok;  /* Default: 1.55 ms/tok (learned/configured prior) */
@@ -146,6 +162,7 @@ typedef struct TriPiMkkvRouteConfig {
     double             batch_penalty_per_peer_ms;/* Cost per active/queued batch peer (default 35.0 ms) */
     double             min_net_savings_ms;  /* Minimum positive net savings required (default 50.0 ms) */
     double             min_rel_ttft_gain;   /* Minimum relative savings vs text prefill (default 0.15) */
+    uint32_t           max_global_page_tokens; /* Default: 8192 (FA_5_11_17_23 cap, bounded by global ring/window/tmax) */
 } TriPiMkkvRouteConfig;
 
 /* Candidate document from retrieval (evaluated BEFORE merging recall text). */

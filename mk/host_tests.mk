@@ -298,7 +298,7 @@ test-qwen4-hybrid-unit:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_qwen4_hybrid_unit.c csrc/tripi_qwen4_mhsp.c csrc/tripi_hybrid_cache.c csrc/tripi_hash.c -lm -pthread,)
 
 test-hybridstate-route-unit:
-	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_hybridstate_route_unit.c csrc/tripi_hybrid_cache.c csrc/tripi_batch_backends.c csrc/tripi_hash.c csrc/tripi_stream_policy.c csrc/tripi_server_http.c csrc/tripi_json.c csrc/tripi_tools.c -lm -pthread,)
+	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_hybridstate_route_unit.c csrc/tripi_hybrid_cache.c csrc/tripi_batch_backends.c csrc/tripi_hash.c csrc/tripi_stream_policy.c csrc/tripi_server_http.c csrc/tripi_json.c csrc/tripi_tools.c -lm -pthread,)
 
 test-cascade-server-renderer:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_cascade_server_renderer.c csrc/tripi_prompt.c csrc/tripi_tools.c csrc/tripi_tokenizer.c csrc/tripi_json.c csrc/tripi_gguf.c csrc/tripi_hash.c csrc/tripi_mm.c csrc/tripi_backend_bind.c csrc/tripi_recall_plan.c csrc/tripi_pld.c csrc/tripi_req_opts.c csrc/tripi_strict_cfg.c csrc/tripi_hybrid_cache.c -lm -ldl -pthread,)
