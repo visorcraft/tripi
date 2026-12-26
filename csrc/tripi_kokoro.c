@@ -1598,11 +1598,15 @@ TriPiAudioError tripi_kokoro_ipa_to_tokens(const TriPiKokoro *k_opt,
     size_t len = strlen(ipa_utf8);
     size_t pos = 0u;
     size_t n = 0u;
-    while (pos < len && n < max_ids) {
+    while (pos < len) {
         uint32_t cp = 0u;
         size_t adv = kk_utf8_decode_one(ipa_utf8, len, pos, &cp);
         int32_t tid = kk_lookup_vocab_cp(k_opt, cp);
         if (tid >= 0) {
+            if (n >= max_ids) {
+                *out_n_ids = n;
+                return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+            }
             out_ids[n++] = tid;
         }
         pos += adv;
@@ -3553,7 +3557,115 @@ static size_t kk_find_sentence_split(const char *s, size_t len, size_t max_chars
     for (size_t i = max_chars; i > 0u; i--) {
         if (s[i - 1u] == ' ') return i;
     }
-    return max_chars;
+    /* Hard split fallback: backtrack over UTF-8 continuation bytes so multi-byte
+     * code points (e.g. raw IPA symbols) are never bisected, while guaranteeing
+     * forward progress. */
+    size_t cut = max_chars;
+    while (cut > 0u && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) {
+        cut--;
+    }
+    if (cut == 0u) {
+        cut = 1u;
+        while (cut < len && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) {
+            cut++;
+        }
+    }
+    return cut;
+}
+
+#define KK_PHONEME_BRK_SPACE_FLAG 0x80u
+#define KK_PHONEME_BRK_PRIO_MASK  0x0Fu
+
+static TriPiAudioError kk_ipa_tokenize_all(const TriPiKokoro *k_opt,
+                                           const char *ipa_utf8,
+                                           int32_t **out_ids,
+                                           uint8_t **out_brk,
+                                           size_t *out_n) {
+    *out_ids = NULL;
+    *out_brk = NULL;
+    *out_n   = 0u;
+    if (!ipa_utf8) return TRIPI_AUDIO_ERR_INVALID_ARG;
+
+    size_t len = strlen(ipa_utf8);
+    if (len == 0u) return TRIPI_AUDIO_OK;
+
+    size_t cap = len < 64u ? 64u : (len + 1u);
+    int32_t *ids = (int32_t *)malloc(cap * sizeof(int32_t));
+    uint8_t *brk = (uint8_t *)malloc(cap * sizeof(uint8_t));
+    if (!ids || !brk) {
+        free(ids);
+        free(brk);
+        return TRIPI_AUDIO_ERR_OOM;
+    }
+
+    size_t pos = 0u;
+    size_t n   = 0u;
+    while (pos < len) {
+        uint32_t cp = 0u;
+        size_t adv = kk_utf8_decode_one(ipa_utf8, len, pos, &cp);
+        int32_t tid = kk_lookup_vocab_cp(k_opt, cp);
+        uint8_t prio = 0u;
+        if (cp == '.' || cp == '!' || cp == '?' || cp == '\n') {
+            prio = 3u;
+        } else if (cp == ';' || cp == ':' || cp == ',' || cp == 0x2014u || cp == 0x2026u) {
+            prio = 2u;
+        } else if (cp == ' ' || cp == '\t') {
+            prio = 1u | KK_PHONEME_BRK_SPACE_FLAG;
+        }
+
+        if (tid >= 0) {
+            if (n == cap) {
+                if (cap > SIZE_MAX / (2u * sizeof(int32_t))) {
+                    free(ids);
+                    free(brk);
+                    return TRIPI_AUDIO_ERR_OOM;
+                }
+                size_t ncap = cap * 2u;
+                int32_t *nids = (int32_t *)realloc(ids, ncap * sizeof(int32_t));
+                if (!nids) { free(ids); free(brk); return TRIPI_AUDIO_ERR_OOM; }
+                ids = nids;
+                uint8_t *nbrk = (uint8_t *)realloc(brk, ncap * sizeof(uint8_t));
+                if (!nbrk) { free(ids); free(brk); return TRIPI_AUDIO_ERR_OOM; }
+                brk = nbrk;
+                cap = ncap;
+            }
+            ids[n] = tid;
+            brk[n] = prio;
+            n++;
+        } else if ((prio & KK_PHONEME_BRK_PRIO_MASK) > 0u && n > 0u) {
+            /* Preserve break boundary on previous emitted token even if whitespace/punct is unmapped */
+            uint8_t prev_p = brk[n - 1u] & KK_PHONEME_BRK_PRIO_MASK;
+            uint8_t cur_p  = prio & KK_PHONEME_BRK_PRIO_MASK;
+            if (cur_p > prev_p) {
+                brk[n - 1u] = (uint8_t)((brk[n - 1u] & KK_PHONEME_BRK_SPACE_FLAG) | cur_p);
+            }
+        }
+        pos += adv;
+    }
+
+    *out_ids = ids;
+    *out_brk = brk;
+    *out_n   = n;
+    return TRIPI_AUDIO_OK;
+}
+
+static size_t kk_choose_phoneme_split(const uint8_t *brk, size_t start,
+                                      size_t total, size_t max_toks) {
+    if (total - start <= max_toks) return total;
+    size_t limit = start + max_toks;
+    size_t floor_punct = start + (max_toks / 3u);
+    /* Prefer sentence-end punctuation, then clause punctuation, then word boundary */
+    for (size_t i = limit; i > floor_punct; i--) {
+        if ((brk[i - 1u] & KK_PHONEME_BRK_PRIO_MASK) >= 3u) return i;
+    }
+    for (size_t i = limit; i > floor_punct; i--) {
+        if ((brk[i - 1u] & KK_PHONEME_BRK_PRIO_MASK) >= 2u) return i;
+    }
+    for (size_t i = limit; i > start; i--) {
+        if ((brk[i - 1u] & KK_PHONEME_BRK_PRIO_MASK) >= 1u) return i;
+    }
+    /* Hard split on exact phoneme token boundary */
+    return limit;
 }
 
 TriPiAudioError tripi_kokoro_synthesize_stream(const TriPiKokoro *k,
@@ -3585,10 +3697,12 @@ TriPiAudioError tripi_kokoro_synthesize_stream(const TriPiKokoro *k,
     if (max_toks > TRIPI_KOKORO_MAX_PHONEME_TOKENS) max_toks = TRIPI_KOKORO_MAX_PHONEME_TOKENS;
 
     float *ref_s = (float *)malloc((size_t)(k->cfg.style_dim * 2u) * sizeof(float));
-    int32_t *toks = (int32_t *)malloc((size_t)max_toks * sizeof(int32_t));
-    if (!ref_s || !toks) { free(ref_s); free(toks); return TRIPI_AUDIO_ERR_OOM; }
+    if (!ref_s) return TRIPI_AUDIO_ERR_OOM;
 
-    /* Sentence-split input into chunks safely under ~360 chars (so phonemes <= 510) */
+    /* Sentence-split input into chunks safely under ~360 chars, and further split
+     * expanded IPA phoneme streams cleanly at phoneme/word boundaries whenever
+     * number/symbol expansion exceeds max_toks (up to 510) so trailing speech is
+     * never silently dropped. */
     const size_t max_chunk_chars = 360u;
     size_t tlen = strlen(text);
     size_t pos  = 0u;
@@ -3616,43 +3730,78 @@ TriPiAudioError tripi_kokoro_synthesize_stream(const TriPiKokoro *k,
         free(sub);
         if (rc != TRIPI_AUDIO_OK) break;
 
-        size_t n_toks = 0u;
-        rc = tripi_kokoro_ipa_to_tokens(k, ipa, toks, max_toks, &n_toks);
+        int32_t *all_toks = NULL;
+        uint8_t *all_brk  = NULL;
+        size_t   n_all    = 0u;
+        rc = kk_ipa_tokenize_all(k, ipa, &all_toks, &all_brk, &n_all);
         free(ipa);
         if (rc != TRIPI_AUDIO_OK) break;
-        if (n_toks == 0u) continue;
-
-        rc = kk_resolve_voice_style(k, sopt.voice, n_toks, ref_s, err, err_cap);
-        if (rc != TRIPI_AUDIO_OK) break;
-
-        KkAcousticOut ac;
-        rc = kk_run_acoustic_stage(k, toks, n_toks, ref_s, sopt.speed, cancel, &ac, err, err_cap);
-        if (rc != TRIPI_AUDIO_OK) break;
-
-        float *pcm = NULL;
-        size_t n_samp = 0u;
-        rc = kk_run_decoder_vocoder(k, ac.asr, ac.f0_pred, ac.n_pred, ac.L,
-                                    ref_s, sopt.seed + chunk_idx, cancel,
-                                    &pcm, &n_samp, err, err_cap);
-        kk_acoustic_out_free(&ac);
-        if (rc != TRIPI_AUDIO_OK) break;
-
-        if (total_samples + n_samp > max_samples) {
-            free(pcm);
-            set_err(err, err_cap, "kokoro output exceeds max_samples %zu", max_samples);
-            rc = TRIPI_AUDIO_ERR_DURATION_LIMIT;
-            break;
+        if (n_all == 0u) {
+            free(all_toks);
+            free(all_brk);
+            continue;
         }
-        rc = chunk_cb(pcm, n_samp, k->cfg.sample_rate, chunk_idx, chunk_user);
-        free(pcm);
-        if (rc != TRIPI_AUDIO_OK) break;
 
-        total_samples += n_samp;
-        chunk_idx++;
+        const bool multi_slice = (n_all > (size_t)max_toks);
+        size_t tok_pos = 0u;
+        while (tok_pos < n_all) {
+            if (multi_slice) {
+                while (tok_pos < n_all && (all_brk[tok_pos] & KK_PHONEME_BRK_SPACE_FLAG) != 0u) {
+                    tok_pos++;
+                }
+                if (tok_pos >= n_all) break;
+            }
+            if (tripi_audio_cancel_is_set(cancel)) { rc = TRIPI_AUDIO_ERR_CANCELLED; break; }
+
+            size_t next_pos = kk_choose_phoneme_split(all_brk, tok_pos, n_all, (size_t)max_toks);
+            size_t slice_end = next_pos;
+            if (multi_slice) {
+                while (slice_end > tok_pos && (all_brk[slice_end - 1u] & KK_PHONEME_BRK_SPACE_FLAG) != 0u) {
+                    slice_end--;
+                }
+                if (slice_end == tok_pos) {
+                    tok_pos = next_pos;
+                    continue;
+                }
+            }
+
+            size_t n_toks = slice_end - tok_pos;
+            rc = kk_resolve_voice_style(k, sopt.voice, n_toks, ref_s, err, err_cap);
+            if (rc != TRIPI_AUDIO_OK) break;
+
+            KkAcousticOut ac;
+            rc = kk_run_acoustic_stage(k, all_toks + tok_pos, n_toks, ref_s, sopt.speed, cancel, &ac, err, err_cap);
+            if (rc != TRIPI_AUDIO_OK) break;
+
+            float *pcm = NULL;
+            size_t n_samp = 0u;
+            rc = kk_run_decoder_vocoder(k, ac.asr, ac.f0_pred, ac.n_pred, ac.L,
+                                        ref_s, sopt.seed + chunk_idx, cancel,
+                                        &pcm, &n_samp, err, err_cap);
+            kk_acoustic_out_free(&ac);
+            if (rc != TRIPI_AUDIO_OK) break;
+
+            if (total_samples + n_samp > max_samples) {
+                free(pcm);
+                set_err(err, err_cap, "kokoro output exceeds max_samples %zu", max_samples);
+                rc = TRIPI_AUDIO_ERR_DURATION_LIMIT;
+                break;
+            }
+            rc = chunk_cb(pcm, n_samp, k->cfg.sample_rate, chunk_idx, chunk_user);
+            free(pcm);
+            if (rc != TRIPI_AUDIO_OK) break;
+
+            total_samples += n_samp;
+            chunk_idx++;
+            tok_pos = next_pos;
+        }
+
+        free(all_toks);
+        free(all_brk);
+        if (rc != TRIPI_AUDIO_OK) break;
     }
 
     free(ref_s);
-    free(toks);
     if (rc == TRIPI_AUDIO_OK && total_samples == 0u) {
         set_err(err, err_cap, "kokoro input produced zero synthesizable phoneme tokens");
         return TRIPI_AUDIO_ERR_INVALID_ARG;
@@ -3807,7 +3956,16 @@ static TriPiAudioError kk_audio_acoustic_cb(const TriPiTtsAcousticInput *in,
     size_t n_toks = 0u;
     rc = tripi_kokoro_ipa_to_tokens(k, ipa, toks, max_toks, &n_toks);
     free(ipa);
-    if (rc != TRIPI_AUDIO_OK || n_toks == 0u) {
+    if (rc != TRIPI_AUDIO_OK) {
+        free(toks); free(ref_s);
+        if (rc == TRIPI_AUDIO_ERR_BUFFER_LIMIT) {
+            set_err(err, err_cap, "Kokoro phoneme sequence exceeds single-pass limit %u", max_toks);
+            return rc;
+        }
+        set_err(err, err_cap, "failed tokenizing Kokoro phonemes");
+        return rc;
+    }
+    if (n_toks == 0u) {
         free(toks); free(ref_s);
         set_err(err, err_cap, "no valid Kokoro phoneme tokens produced");
         return TRIPI_AUDIO_ERR_BACKEND_FAILED;

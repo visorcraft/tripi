@@ -57,7 +57,8 @@ static void print_usage(FILE *f) {
         "  --budget-only          Inspect model & validate RAM budget without training\n"
         "  --gradcheck            Run central finite-difference gradient check\n"
         "  --out PATH             Atomically write PEFT SafeTensors adapter to PATH\n"
-        "  --write-config         Also atomically write sibling adapter_config.json\n"
+        "  --write-config         Atomically write sibling adapter_config.json (default: on)\n"
+        "  --no-write-config      Skip writing sibling adapter_config.json\n"
         "\n"
         "Synthetic Single-Projection Self-Check Mode (--self-check or no --model):\n"
         "  --self-check           Run synthetic frozen-backbone self-check + gradcheck\n"
@@ -574,7 +575,7 @@ int main(int argc, char **argv) {
     bool self_check = false;
     bool budget_only = false;
     bool do_gradcheck = false;
-    bool write_cfg = false;
+    bool write_cfg = true;
 
     bool set_rank = false, set_alpha = false, set_lr = false, set_min_lr = false;
     bool set_wd = false, set_warmup = false, set_max_ram = false, set_seed = false;
@@ -602,6 +603,8 @@ int main(int argc, char **argv) {
             do_gradcheck = true;
         } else if (strcmp(a, "--write-config") == 0) {
             write_cfg = true;
+        } else if (strcmp(a, "--no-write-config") == 0) {
+            write_cfg = false;
         } else if (strcmp(a, "--assistant-only") == 0) {
             mcfg.assistant_only_loss = true;
         } else if (strcmp(a, "--no-assistant-only") == 0) {

@@ -1320,6 +1320,446 @@ static void test_suite6_http_routes_async_sync_d4_cancel(const char *model_dir, 
     }
 }
 
+/* ============================================================================
+ * Suite 7: Codex Review S5-F3 / S5-F4 / S5-F5 Video Queue Concurrency Tests
+ * ============================================================================ */
+
+static TriPiVideoError fast_ok_video_backend(const TriPiVideoAsyncReq *req,
+                                             const TriPiVideoCancelToken *cancel,
+                                             TriPiVideoProgressFn on_progress,
+                                             void *progress_ctx,
+                                             TriPiVideoAsyncOutput *out,
+                                             void *backend_ctx,
+                                             char *err,
+                                             size_t err_cap) {
+    (void)cancel; (void)on_progress; (void)progress_ctx; (void)backend_ctx;
+    (void)err; (void)err_cap;
+    out->data = (uint8_t *)malloc(16u);
+    if (!out->data) return TRIPI_VIDEO_ERR_OOM;
+    memset(out->data, 0xAB, 16u);
+    out->data_len = 16u;
+    snprintf(out->content_type, sizeof(out->content_type), "video/x-msvideo");
+    snprintf(out->filename, sizeof(out->filename), "fast.avi");
+    out->width    = req->width;
+    out->height   = req->height;
+    out->n_frames = req->n_frames;
+    out->fps      = req->fps;
+    return TRIPI_VIDEO_OK;
+}
+
+typedef struct {
+    TriPiVideoJobQueue *q;
+    int                 stop;
+} EvictStormArg;
+
+static void *evict_storm_thread(void *arg) {
+    EvictStormArg *a = (EvictStormArg *)arg;
+    TriPiVideoAsyncReq req;
+    memset(&req, 0, sizeof(req));
+    req.prompt   = "storm";
+    req.width    = 32u;
+    req.height   = 32u;
+    req.n_frames = 1u;
+    req.fps      = 8u;
+    req.steps    = 1u;
+    req.cfg_scale = 1.0f;
+    req.format   = TRIPI_VIDEO_FMT_AVI_MJPEG;
+
+    while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) {
+        TriPiVideoJobSnapshot snap;
+        char err[128] = {0};
+        (void)tripi_video_queue_submit(a->q, &req, &snap, err, sizeof(err));
+    }
+    return NULL;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool            job1_started;
+    bool            release_job1;
+    char            executed[8][32];
+    int             n_executed;
+} FifoCancelCtx;
+
+static TriPiVideoError fifo_cancel_backend(const TriPiVideoAsyncReq *req,
+                                           const TriPiVideoCancelToken *cancel,
+                                           TriPiVideoProgressFn on_progress,
+                                           void *progress_ctx,
+                                           TriPiVideoAsyncOutput *out,
+                                           void *backend_ctx,
+                                           char *err,
+                                           size_t err_cap) {
+    (void)cancel; (void)on_progress; (void)progress_ctx; (void)err; (void)err_cap;
+    FifoCancelCtx *fc = (FifoCancelCtx *)backend_ctx;
+    pthread_mutex_lock(&fc->mu);
+    if (fc->n_executed < 8) {
+        snprintf(fc->executed[fc->n_executed++], 32u, "%s", req->prompt ? req->prompt : "");
+    }
+    if (req->prompt && strcmp(req->prompt, "job-1") == 0) {
+        fc->job1_started = true;
+        pthread_cond_broadcast(&fc->cv);
+        while (!fc->release_job1) pthread_cond_wait(&fc->cv, &fc->mu);
+    }
+    pthread_mutex_unlock(&fc->mu);
+
+    out->data = (uint8_t *)malloc(8u);
+    if (!out->data) return TRIPI_VIDEO_ERR_OOM;
+    memset(out->data, 0x11, 8u);
+    out->data_len = 8u;
+    snprintf(out->content_type, sizeof(out->content_type), "video/x-msvideo");
+    snprintf(out->filename, sizeof(out->filename), "fifo.avi");
+    return TRIPI_VIDEO_OK;
+}
+
+typedef struct {
+    pthread_mutex_t     mu;
+    pthread_cond_t      cv;
+    bool                exec_entered;
+    bool                allow_exec_return;
+    bool                publish_entered;
+    bool                allow_publish_return;
+    int                 publish_calls;
+    TriPiArtifactStore *arts;
+} LateCancelArtCtx;
+
+static TriPiVideoError late_cancel_ignore_backend(const TriPiVideoAsyncReq *req,
+                                                  const TriPiVideoCancelToken *cancel,
+                                                  TriPiVideoProgressFn on_progress,
+                                                  void *progress_ctx,
+                                                  TriPiVideoAsyncOutput *out,
+                                                  void *backend_ctx,
+                                                  char *err,
+                                                  size_t err_cap) {
+    (void)cancel; (void)on_progress; (void)progress_ctx; (void)err; (void)err_cap;
+    LateCancelArtCtx *lc = (LateCancelArtCtx *)backend_ctx;
+    pthread_mutex_lock(&lc->mu);
+    lc->exec_entered = true;
+    pthread_cond_broadcast(&lc->cv);
+    while (!lc->allow_exec_return) pthread_cond_wait(&lc->cv, &lc->mu);
+    pthread_mutex_unlock(&lc->mu);
+
+    /* Emit a valid 8x8 JPEG as image payload for D4 TriPiArtifactStore publish */
+    uint8_t rgb[8u * 8u * 3u];
+    memset(rgb, 0x42, sizeof(rgb));
+    uint8_t *jpg = NULL;
+    size_t jpg_len = 0u;
+    if (tripi_wan21_jpeg_encode_rgb24(rgb, 8u, 8u, 85, &jpg, &jpg_len, err, err_cap) != TRIPI_VIDEO_OK) {
+        return TRIPI_VIDEO_ERR_OOM;
+    }
+    out->data = jpg;
+    out->data_len = jpg_len;
+    snprintf(out->content_type, sizeof(out->content_type), "image/jpeg");
+    snprintf(out->filename, sizeof(out->filename), "frame0.jpg");
+    out->width    = 8u;
+    out->height   = 8u;
+    out->n_frames = 1u;
+    out->fps      = 8u;
+    return TRIPI_VIDEO_OK;
+}
+
+static void late_cancel_on_complete(const char *job_id,
+                                    const char *tenant_id,
+                                    const TriPiVideoAsyncOutput *out,
+                                    char artifact_id[TRIPI_VIDEO_JOB_ID_MAX],
+                                    char download_url[TRIPI_VIDEO_URL_MAX],
+                                    char poster_artifact_id[TRIPI_VIDEO_JOB_ID_MAX],
+                                    char poster_url[TRIPI_VIDEO_URL_MAX],
+                                    void *user_ctx) {
+    (void)job_id; (void)poster_artifact_id; (void)poster_url;
+    LateCancelArtCtx *lc = (LateCancelArtCtx *)user_ctx;
+    pthread_mutex_lock(&lc->mu);
+    lc->publish_calls++;
+    lc->publish_entered = true;
+    pthread_cond_broadcast(&lc->cv);
+    while (!lc->allow_publish_return) pthread_cond_wait(&lc->cv, &lc->mu);
+    pthread_mutex_unlock(&lc->mu);
+
+    TriPiAuthPrincipal princ;
+    memset(&princ, 0, sizeof(princ));
+    princ.mode = TRIPI_AUTH_MODE_SCOPED;
+    princ.authenticated = true;
+    princ.scopes = TRIPI_AUTH_SCOPE_INFERENCE;
+    snprintf(princ.tenant_id, sizeof(princ.tenant_id), "%s", tenant_id);
+
+    TriPiArtifactInfo info;
+    memset(&info, 0, sizeof(info));
+    char aerr[128] = {0};
+    if (tripi_artifact_publish_image(lc->arts, &princ, out->data, out->data_len,
+                                     "image/jpeg", 8, 8, 0.0, &info, aerr, sizeof(aerr)) == TRIPI_ART_OK) {
+        snprintf(artifact_id, TRIPI_VIDEO_JOB_ID_MAX, "%.*s",
+                 (int)(TRIPI_VIDEO_JOB_ID_MAX - 1u), info.artifact_id);
+        snprintf(download_url, TRIPI_VIDEO_URL_MAX, "%.*s",
+                 (int)(TRIPI_VIDEO_URL_MAX - 1u), info.download_url);
+    }
+}
+
+typedef struct {
+    TriPiVideoJobQueue   *q;
+    char                  job_id[TRIPI_VIDEO_JOB_ID_MAX];
+    char                  tenant[TRIPI_VIDEO_TENANT_ID_MAX];
+    TriPiVideoError       rc;
+    TriPiVideoJobSnapshot snap;
+} ConcurrentCancelArg;
+
+static void *concurrent_cancel_thread(void *arg) {
+    ConcurrentCancelArg *a = (ConcurrentCancelArg *)arg;
+    a->rc = tripi_video_queue_cancel(a->q, a->job_id, a->tenant, &a->snap);
+    return NULL;
+}
+
+static void test_suite7_codex_s5_video_queue_fixes(const char *tmp_root) {
+    char err[256] = {0};
+
+    /* 1. S5-F3: Sync waiter pins its slot against concurrent eviction under tight max_jobs=2 */
+    {
+        TriPiVideoJobQueueConfig qcfg;
+        tripi_video_queue_config_default(&qcfg);
+        qcfg.max_jobs   = 2u;
+        qcfg.max_queued = 2u;
+        qcfg.exec_fn    = fast_ok_video_backend;
+        TriPiVideoJobQueue *q = tripi_video_queue_create(&qcfg, err, sizeof(err));
+        CHECK(q != NULL, "S5-F3: create tight max_jobs=2 video queue");
+
+        EvictStormArg storm = { q, 0 };
+        pthread_t th;
+        CHECK(pthread_create(&th, NULL, evict_storm_thread, &storm) == 0,
+              "S5-F3: start concurrent eviction storm thread");
+
+        TriPiVideoAsyncReq sreq;
+        memset(&sreq, 0, sizeof(sreq));
+        sreq.prompt   = "sync-pinned";
+        sreq.width    = 32u;
+        sreq.height   = 32u;
+        sreq.n_frames = 1u;
+        sreq.fps      = 8u;
+        sreq.steps    = 1u;
+        sreq.cfg_scale = 1.0f;
+        sreq.format   = TRIPI_VIDEO_FMT_AVI_MJPEG;
+
+        int completed_sync = 0;
+        bool saw_eviction = false;
+        for (int iter = 0; iter < 150 && completed_sync < 20; iter++) {
+            TriPiVideoJobSnapshot snap;
+            memset(&snap, 0, sizeof(snap));
+            TriPiVideoError rc = tripi_video_queue_run_sync(q, &sreq, &snap, err, sizeof(err));
+            if (rc == TRIPI_VIDEO_OK) {
+                if (snap.status != TRIPI_VIDEO_JOB_COMPLETED) saw_eviction = true;
+                completed_sync++;
+            } else if (rc == TRIPI_VIDEO_ERR_CANCELLED) {
+                saw_eviction = true;
+            } else if (rc == TRIPI_VIDEO_ERR_BUDGET_EXCEEDED) {
+                struct timespec ts = { 0, 1 * 1000 * 1000 };
+                nanosleep(&ts, NULL);
+            }
+        }
+        __atomic_store_n(&storm.stop, 1, __ATOMIC_RELEASE);
+        pthread_join(th, NULL);
+        CHECK(!saw_eviction && completed_sync >= 10,
+              "S5-F3: sync waiter slot pinned against concurrent eviction (zero evicted-before-completion)");
+        tripi_video_queue_destroy(q);
+    }
+
+    /* 2. S5-F4: Cancelling a queued job compacts pending_idx in FIFO order and frees pending_count */
+    {
+        FifoCancelCtx fc;
+        memset(&fc, 0, sizeof(fc));
+        pthread_mutex_init(&fc.mu, NULL);
+        pthread_cond_init(&fc.cv, NULL);
+
+        TriPiVideoJobQueueConfig qcfg;
+        tripi_video_queue_config_default(&qcfg);
+        qcfg.max_jobs    = 4u;
+        qcfg.max_queued  = 2u;
+        qcfg.exec_fn     = fifo_cancel_backend;
+        qcfg.backend_ctx = &fc;
+        TriPiVideoJobQueue *q = tripi_video_queue_create(&qcfg, err, sizeof(err));
+        CHECK(q != NULL, "S5-F4: create max_queued=2 video queue");
+
+        TriPiVideoAsyncReq req;
+        memset(&req, 0, sizeof(req));
+        req.width = 32u; req.height = 32u; req.n_frames = 1u; req.fps = 8u; req.steps = 1u;
+        req.cfg_scale = 1.0f; req.format = TRIPI_VIDEO_FMT_AVI_MJPEG;
+
+        TriPiVideoJobSnapshot s1, s2, s3, s4, sovf, scanc;
+        req.prompt = "job-1";
+        CHECK(tripi_video_queue_submit(q, &req, &s1, err, sizeof(err)) == TRIPI_VIDEO_OK,
+              "S5-F4: submit job-1");
+        pthread_mutex_lock(&fc.mu);
+        while (!fc.job1_started) pthread_cond_wait(&fc.cv, &fc.mu);
+        pthread_mutex_unlock(&fc.mu);
+
+        /* Queue 2 jobs (fills max_queued=2 while job-1 is running) */
+        req.prompt = "job-2";
+        CHECK(tripi_video_queue_submit(q, &req, &s2, err, sizeof(err)) == TRIPI_VIDEO_OK,
+              "S5-F4: submit queued job-2");
+        req.prompt = "job-3";
+        CHECK(tripi_video_queue_submit(q, &req, &s3, err, sizeof(err)) == TRIPI_VIDEO_OK,
+              "S5-F4: submit queued job-3");
+        req.prompt = "job-overflow";
+        CHECK(tripi_video_queue_submit(q, &req, &sovf, err, sizeof(err)) == TRIPI_VIDEO_ERR_BUDGET_EXCEEDED,
+              "S5-F4: queue rejects 3rd queued job when full");
+
+        /* Cancel queued job-2 -> MUST compact pending_idx and decrement pending_count immediately! */
+        CHECK(tripi_video_queue_cancel(q, s2.job_id, "default", &scanc) == TRIPI_VIDEO_OK &&
+              scanc.status == TRIPI_VIDEO_JOB_CANCELLED,
+              "S5-F4: cancel queued job-2 succeeds immediately");
+
+        /* Now job-4 MUST fit while job-1 is still running! */
+        req.prompt = "job-4";
+        CHECK(tripi_video_queue_submit(q, &req, &s4, err, sizeof(err)) == TRIPI_VIDEO_OK,
+              "S5-F4: submitting job-4 succeeds immediately after cancelling queued job-2");
+
+        /* Release job-1 and wait for job-4 to complete */
+        pthread_mutex_lock(&fc.mu);
+        fc.release_job1 = true;
+        pthread_cond_broadcast(&fc.cv);
+        pthread_mutex_unlock(&fc.mu);
+
+        bool j4_done = false;
+        for (int tries = 0; tries < 200; tries++) {
+            TriPiVideoJobSnapshot cur;
+            if (tripi_video_queue_get(q, s4.job_id, "default", &cur) == TRIPI_VIDEO_OK &&
+                cur.status == TRIPI_VIDEO_JOB_COMPLETED) {
+                j4_done = true;
+                break;
+            }
+            struct timespec ts = { 0, 5 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        CHECK(j4_done, "S5-F4: job-4 completes cleanly");
+        pthread_mutex_lock(&fc.mu);
+        CHECK(fc.n_executed == 3 &&
+              strcmp(fc.executed[0], "job-1") == 0 &&
+              strcmp(fc.executed[1], "job-3") == 0 &&
+              strcmp(fc.executed[2], "job-4") == 0,
+              "S5-F4: FIFO execution order preserved [job-1, job-3, job-4] and cancelled job-2 skipped");
+        pthread_mutex_unlock(&fc.mu);
+
+        tripi_video_queue_destroy(q);
+        pthread_cond_destroy(&fc.cv);
+        pthread_mutex_destroy(&fc.mu);
+    }
+
+    /* 3. S5-F5: Atomic completion vs cancellation prevents orphaned artifacts in TriPiArtifactStore */
+    {
+        char art_dir[1024];
+        snprintf(art_dir, sizeof(art_dir), "%s/s5f5_artifacts", tmp_root);
+        TriPiArtifactStoreConfig acfg;
+        tripi_artifact_store_config_default(&acfg, art_dir);
+        acfg.sync_on_commit = false;
+        TriPiArtError aerr = TRIPI_ART_OK;
+        TriPiArtifactStore *arts = tripi_artifact_store_open(&acfg, &aerr, err, sizeof(err));
+        CHECK(arts != NULL, "S5-F5: open TriPiArtifactStore");
+
+        LateCancelArtCtx lc;
+        memset(&lc, 0, sizeof(lc));
+        pthread_mutex_init(&lc.mu, NULL);
+        pthread_cond_init(&lc.cv, NULL);
+        lc.arts = arts;
+
+        TriPiVideoJobQueueConfig qcfg;
+        tripi_video_queue_config_default(&qcfg);
+        qcfg.exec_fn         = late_cancel_ignore_backend;
+        qcfg.backend_ctx     = &lc;
+        qcfg.on_complete_fn  = late_cancel_on_complete;
+        qcfg.on_complete_ctx = &lc;
+        TriPiVideoJobQueue *q = tripi_video_queue_create(&qcfg, err, sizeof(err));
+        CHECK(q != NULL, "S5-F5: create artifact-publishing video queue");
+
+        TriPiVideoAsyncReq req;
+        memset(&req, 0, sizeof(req));
+        req.prompt = "race-test"; req.tenant_id = "tenant-r";
+        req.width = 32u; req.height = 32u; req.n_frames = 1u; req.fps = 8u; req.steps = 1u;
+        req.cfg_scale = 1.0f; req.format = TRIPI_VIDEO_FMT_PNG_SEQ;
+
+        /* Subcase A: Cancel signaled BEFORE exec_fn returns TRIPI_VIDEO_OK ->
+         *            worker MUST skip on_complete_fn so 0 orphan artifacts are published! */
+        TriPiVideoJobSnapshot sA;
+        CHECK(tripi_video_queue_submit(q, &req, &sA, err, sizeof(err)) == TRIPI_VIDEO_OK,
+              "S5-F5a: submit job A");
+        pthread_mutex_lock(&lc.mu);
+        while (!lc.exec_entered) pthread_cond_wait(&lc.cv, &lc.mu);
+        pthread_mutex_unlock(&lc.mu);
+
+        CHECK(tripi_video_queue_cancel(q, sA.job_id, "tenant-r", NULL) == TRIPI_VIDEO_OK,
+              "S5-F5a: cancel running job A before backend returns OK");
+
+        pthread_mutex_lock(&lc.mu);
+        lc.allow_exec_return = true;
+        pthread_cond_broadcast(&lc.cv);
+        pthread_mutex_unlock(&lc.mu);
+
+        bool a_cancelled = false;
+        for (int tries = 0; tries < 200; tries++) {
+            TriPiVideoJobSnapshot cur;
+            if (tripi_video_queue_get(q, sA.job_id, "tenant-r", &cur) == TRIPI_VIDEO_OK &&
+                cur.status == TRIPI_VIDEO_JOB_CANCELLED) {
+                a_cancelled = true;
+                break;
+            }
+            struct timespec ts = { 0, 5 * 1000 * 1000 };
+            nanosleep(&ts, NULL);
+        }
+        TriPiArtifactStoreStats astats;
+        tripi_artifact_store_get_stats(arts, &astats);
+        CHECK(a_cancelled && lc.publish_calls == 0 && astats.live_artifacts == 0u,
+              "S5-F5a: cancelled job skips on_complete_fn and leaves 0 orphaned artifacts");
+
+        /* Subcase B: Cancel arrives concurrently WHILE on_complete_fn is publishing ->
+         *            completion already linearized; cancel waits and returns COMPLETED with artifact_id! */
+        pthread_mutex_lock(&lc.mu);
+        lc.exec_entered = false;
+        lc.allow_exec_return = true;
+        lc.publish_entered = false;
+        lc.allow_publish_return = false;
+        pthread_mutex_unlock(&lc.mu);
+
+        TriPiVideoJobSnapshot sB;
+        CHECK(tripi_video_queue_submit(q, &req, &sB, err, sizeof(err)) == TRIPI_VIDEO_OK,
+              "S5-F5b: submit job B");
+        pthread_mutex_lock(&lc.mu);
+        while (!lc.publish_entered) pthread_cond_wait(&lc.cv, &lc.mu);
+        pthread_mutex_unlock(&lc.mu);
+
+        ConcurrentCancelArg carg;
+        memset(&carg, 0, sizeof(carg));
+        carg.q = q;
+        snprintf(carg.job_id, sizeof(carg.job_id), "%s", sB.job_id);
+        snprintf(carg.tenant, sizeof(carg.tenant), "tenant-r");
+        pthread_t cth;
+        CHECK(pthread_create(&cth, NULL, concurrent_cancel_thread, &carg) == 0,
+              "S5-F5b: start concurrent late-cancel thread during publish");
+
+        struct timespec ts = { 0, 10 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&lc.mu);
+        lc.allow_publish_return = true;
+        pthread_cond_broadcast(&lc.cv);
+        pthread_mutex_unlock(&lc.mu);
+
+        pthread_join(cth, NULL);
+        TriPiVideoJobSnapshot b_after;
+        CHECK(carg.rc == TRIPI_VIDEO_OK &&
+              carg.snap.status == TRIPI_VIDEO_JOB_COMPLETED &&
+              carg.snap.artifact_id[0] != '\0',
+              "S5-F5b: late cancel during publish linearizes as COMPLETED with published artifact_id");
+        CHECK(tripi_video_queue_get(q, sB.job_id, "tenant-r", &b_after) == TRIPI_VIDEO_OK &&
+              b_after.status == TRIPI_VIDEO_JOB_COMPLETED &&
+              strcmp(b_after.artifact_id, carg.snap.artifact_id) == 0,
+              "S5-F5b: job snapshot matches published artifact (zero orphaned artifacts)");
+
+        tripi_artifact_store_get_stats(arts, &astats);
+        CHECK(astats.live_artifacts == 1u,
+              "S5-F5b: TriPiArtifactStore contains exactly 1 owned artifact (zero orphans)");
+
+        tripi_video_queue_destroy(q);
+        pthread_cond_destroy(&lc.cv);
+        pthread_mutex_destroy(&lc.mu);
+        tripi_artifact_store_close(arts);
+    }
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wan21_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -1337,6 +1777,7 @@ int main(void) {
     test_suite4_phase_sequential_residency(model_dir);
     test_suite5_muxers_and_guards(tmp_root);
     test_suite6_http_routes_async_sync_d4_cancel(model_dir, tmp_root);
+    test_suite7_codex_s5_video_queue_fixes(tmp_root);
 
     rm_rf_dir(tmp_root);
 

@@ -2599,10 +2599,103 @@ static void wh_chunk_trial_free(WhChunkTrial *tr) {
     memset(tr, 0, sizeof(*tr));
 }
 
+static TriPiAudioError wh_encode_prompt_tokens(const TriPiWhisper *w,
+                                               const char *prompt,
+                                               int32_t *out_ids,
+                                               size_t max_ids,
+                                               size_t *out_n) {
+    if (out_n) *out_n = 0u;
+    if (!w || !prompt || !prompt[0] || !out_ids || max_ids == 0u || !out_n) {
+        return TRIPI_AUDIO_OK;
+    }
+    if (!w->vocab || !w->is_special || w->cfg.vocab_size == 0u) {
+        return TRIPI_AUDIO_OK;
+    }
+
+    /* Cap prompt input to trailing 64 KiB on a valid UTF-8 boundary so encoding
+     * stays strictly bounded even for oversized caller prompts. */
+    size_t plen = strlen(prompt);
+    const char *psrc = prompt;
+    if (plen > 65536u) {
+        size_t off = plen - 65536u;
+        while (off < plen && (((unsigned char)prompt[off] & 0xC0u) == 0x80u)) off++;
+        psrc = prompt + off;
+        plen = plen - off;
+    }
+    if (plen == 0u) return TRIPI_AUDIO_OK;
+
+    /* Encode raw UTF-8 prompt bytes into GPT-2 byte-level BPE alphabet */
+    size_t bpe_cap = plen * 2u + 1u;
+    char *bpe = (char *)malloc(bpe_cap);
+    int32_t *ring = (int32_t *)malloc(max_ids * sizeof(int32_t));
+    if (!bpe || !ring) {
+        free(bpe);
+        free(ring);
+        return TRIPI_AUDIO_ERR_OOM;
+    }
+
+    size_t bpe_len = 0u;
+    for (size_t i = 0; i < plen; i++) {
+        uint8_t b = (uint8_t)psrc[i];
+        uint8_t bl = w->b2u_len[b];
+        if (bl > 0u) {
+            memcpy(bpe + bpe_len, w->b2u[b], bl);
+            bpe_len += bl;
+        }
+    }
+    bpe[bpe_len] = '\0';
+
+    /* Greedy longest-match over non-special vocab pieces, keeping the last
+     * max_ids tokens (matching OpenAI Whisper's prompt_tokens[-max_prompt:]). */
+    const uint32_t V = w->cfg.vocab_size;
+    size_t total_toks = 0u;
+    size_t pos = 0u;
+    while (pos < bpe_len) {
+        unsigned char c0 = (unsigned char)bpe[pos];
+        size_t rem = bpe_len - pos;
+        size_t best_len = 0u;
+        int32_t best_id = -1;
+        for (uint32_t id = 0; id < V; id++) {
+            if (w->is_special[id]) continue;
+            const char *pc = w->vocab[id];
+            if (!pc || (unsigned char)pc[0] != c0) continue;
+            size_t pclen = strlen(pc);
+            if (pclen > best_len && pclen <= rem && memcmp(pc, bpe + pos, pclen) == 0) {
+                best_len = pclen;
+                best_id = (int32_t)id;
+            }
+        }
+        if (best_id >= 0 && best_len > 0u) {
+            ring[total_toks % max_ids] = best_id;
+            total_toks++;
+            pos += best_len;
+        } else {
+            uint32_t skip_cp = 0u;
+            pos += utf8_next_cp(bpe, bpe_len, pos, &skip_cp);
+        }
+    }
+
+    if (total_toks <= max_ids) {
+        if (total_toks > 0u) memcpy(out_ids, ring, total_toks * sizeof(int32_t));
+        *out_n = total_toks;
+    } else {
+        size_t start = total_toks % max_ids;
+        size_t tail = max_ids - start;
+        memcpy(out_ids, ring + start, tail * sizeof(int32_t));
+        if (start > 0u) memcpy(out_ids + tail, ring, start * sizeof(int32_t));
+        *out_n = max_ids;
+    }
+
+    free(ring);
+    free(bpe);
+    return TRIPI_AUDIO_OK;
+}
+
 static TriPiAudioError wh_decode_single_trial(const TriPiWhisper *w,
                                               WhDecState *ds,
                                               const int32_t *prompt_toks,
                                               size_t n_prompt,
+                                              size_t sot_idx,
                                               bool return_timestamps,
                                               float temperature,
                                               uint32_t max_new_toks,
@@ -2617,13 +2710,13 @@ static TriPiAudioError wh_decode_single_trial(const TriPiWhisper *w,
     const uint32_t V = w->cfg.vocab_size;
     double no_speech_prob = 0.0;
 
-    /* Feed initial prompt tokens: [sot, (lang), (task), (no_timestamps)] */
+    /* Feed initial prompt tokens: [(sot_prev, prompt...), sot, (lang), (task), (no_timestamps)] */
     for (size_t i = 0; i < n_prompt; i++) {
         bool want_logits = (i + 1u == n_prompt) ||
-                           (i == 0u && w->cfg.no_speech_id >= 0);
+                           (i == sot_idx && w->cfg.no_speech_id >= 0);
         TriPiAudioError rc = wh_dec_step(ds, prompt_toks[i], want_logits);
         if (rc != TRIPI_AUDIO_OK) return rc;
-        if (i == 0u && w->cfg.no_speech_id >= 0 && (uint32_t)w->cfg.no_speech_id < V) {
+        if (i == sot_idx && w->cfg.no_speech_id >= 0 && (uint32_t)w->cfg.no_speech_id < V) {
             /* Compute softmax probability of <|nospeech|> at SOT */
             float mx = -1e30f;
             for (uint32_t k = 0; k < V; k++) if (ds->logits[k] > mx) mx = ds->logits[k];
@@ -2817,24 +2910,69 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
         snprintf(io_lang, TRIPI_AUDIO_LANG_MAX, "en");
     }
 
-    /* Build Whisper decoder initial prompt */
-    int32_t prompt[8];
-    size_t n_prompt = 0u;
-    if (w->cfg.sot_id >= 0) prompt[n_prompt++] = w->cfg.sot_id;
-    if (w->cfg.is_multilingual && lang_id >= 0) prompt[n_prompt++] = lang_id;
+    /* Build Whisper decoder initial prompt:
+     *   [<|startofprev|>, prompt_tokens..., <|startoftranscript|>, (<|lang|>), (<|task|>), (<|notimestamps|>)]
+     * Prompt conditioning is bounded to <= max_target_positions / 2 tokens (leaving
+     * room for SOT tokens and generated text) and safely ignored if vocab/sot_prev
+     * is unavailable. */
+    int32_t base_prompt[8];
+    size_t n_base = 0u;
+    if (w->cfg.sot_id >= 0) base_prompt[n_base++] = w->cfg.sot_id;
+    if (w->cfg.is_multilingual && lang_id >= 0) base_prompt[n_base++] = lang_id;
     if (w->cfg.is_multilingual) {
         int32_t task_id = opt->is_translation ? w->cfg.translate_id : w->cfg.transcribe_id;
-        if (task_id >= 0) prompt[n_prompt++] = task_id;
+        if (task_id >= 0) base_prompt[n_base++] = task_id;
     }
     if (!opt->return_timestamps && w->cfg.no_timestamps_id >= 0) {
-        prompt[n_prompt++] = w->cfg.no_timestamps_id;
+        base_prompt[n_base++] = w->cfg.no_timestamps_id;
     }
-    if (n_prompt == 0u) prompt[n_prompt++] = 0;
+    if (n_base == 0u) base_prompt[n_base++] = 0;
+
+    size_t max_prev = 0u;
+    if (opt->prompt && opt->prompt[0] &&
+        w->cfg.sot_prev_id >= 0 && (uint32_t)w->cfg.sot_prev_id < w->cfg.vocab_size &&
+        w->cfg.max_target_positions > n_base + 2u) {
+        size_t half_ctx = w->cfg.max_target_positions / 2u;
+        size_t room_ctx = w->cfg.max_target_positions - n_base - 2u;
+        if (half_ctx > 1u) {
+            max_prev = half_ctx - 1u;
+            if (max_prev > room_ctx) max_prev = room_ctx;
+        }
+    }
+
+    int32_t *prompt = (int32_t *)malloc((max_prev + n_base + 2u) * sizeof(int32_t));
+    if (!prompt) {
+        free(enc_out);
+        set_err(err, err_cap, "OOM allocating Whisper decoder prompt buffer");
+        return TRIPI_AUDIO_ERR_OOM;
+    }
+
+    size_t n_prompt = 0u;
+    if (max_prev > 0u) {
+        size_t n_prev = 0u;
+        rc = wh_encode_prompt_tokens(w, opt->prompt, prompt + 1u, max_prev, &n_prev);
+        if (rc != TRIPI_AUDIO_OK) {
+            free(prompt);
+            free(enc_out);
+            set_err(err, err_cap, "OOM tokenizing Whisper conditioning prompt");
+            return rc;
+        }
+        if (n_prev > 0u) {
+            prompt[0] = w->cfg.sot_prev_id;
+            n_prompt = 1u + n_prev;
+        }
+    }
+    size_t sot_idx = n_prompt;
+    memcpy(prompt + n_prompt, base_prompt, n_base * sizeof(int32_t));
+    n_prompt += n_base;
 
     WhDecState ds;
     rc = wh_dec_state_init(&ds, w, enc_out, enc_frames, err, err_cap);
     free(enc_out);
-    if (rc != TRIPI_AUDIO_OK) return rc;
+    if (rc != TRIPI_AUDIO_OK) {
+        free(prompt);
+        return rc;
+    }
 
     size_t n_temps = opt->n_temperatures;
     float temps[TRIPI_WHISPER_MAX_TEMPS];
@@ -2853,12 +2991,13 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
 
     for (size_t ti = 0; ti < n_temps; ti++) {
         WhChunkTrial tr;
-        rc = wh_decode_single_trial(w, &ds, prompt, n_prompt, opt->return_timestamps,
+        rc = wh_decode_single_trial(w, &ds, prompt, n_prompt, sot_idx, opt->return_timestamps,
                                     temps[ti], opt->max_tokens_per_chunk, &rng,
                                     cancel, &tr, err, err_cap);
         if (rc != TRIPI_AUDIO_OK) {
             wh_chunk_trial_free(&best);
             wh_dec_state_free(&ds);
+            free(prompt);
             return rc;
         }
         bool needs_fallback = false;
@@ -2876,6 +3015,7 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
         if (!needs_fallback) break;
     }
 
+    free(prompt);
     wh_dec_state_free(&ds);
 
     double advance_s = chunk_dur_s;
@@ -2903,32 +3043,48 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
                     if (i > text_start_i) {
                         char *stext = NULL;
                         size_t slen = 0u;
-                        if (tripi_whisper_decode_tokens(w, best.tokens + text_start_i,
-                                                        i - text_start_i, true,
-                                                        &stext, &slen) == TRIPI_AUDIO_OK) {
-                            if (slen > 0u) {
-                                (void)wh_seg_push(segs, seek_frames,
-                                                  chunk_offset_s + cur_start,
-                                                  chunk_offset_s + ts,
-                                                  stext, best.avg_logprob, best.no_speech_prob);
-                                emitted++;
-                            }
-                            free(stext);
+                        TriPiAudioError drc = tripi_whisper_decode_tokens(
+                            w, best.tokens + text_start_i, i - text_start_i, true, &stext, &slen);
+                        if (drc != TRIPI_AUDIO_OK) {
+                            wh_chunk_trial_free(&best);
+                            set_err(err, err_cap, "failed decoding Whisper segment tokens");
+                            return drc;
                         }
+                        if (slen > 0u) {
+                            if (wh_seg_push(segs, seek_frames,
+                                            chunk_offset_s + cur_start,
+                                            chunk_offset_s + ts,
+                                            stext, best.avg_logprob, best.no_speech_prob) != 0) {
+                                free(stext);
+                                wh_chunk_trial_free(&best);
+                                set_err(err, err_cap, "OOM allocating Whisper ASR segment");
+                                return TRIPI_AUDIO_ERR_OOM;
+                            }
+                            emitted++;
+                        }
+                        free(stext);
                     }
                     have_start = false;
                 }
             }
         }
         if (emitted == 0u) {
-            (void)wh_seg_push(segs, seek_frames, chunk_offset_s, chunk_offset_s + chunk_dur_s,
-                              best.text ? best.text : "", best.avg_logprob, best.no_speech_prob);
+            if (wh_seg_push(segs, seek_frames, chunk_offset_s, chunk_offset_s + chunk_dur_s,
+                            best.text ? best.text : "", best.avg_logprob, best.no_speech_prob) != 0) {
+                wh_chunk_trial_free(&best);
+                set_err(err, err_cap, "OOM allocating Whisper ASR segment");
+                return TRIPI_AUDIO_ERR_OOM;
+            }
         } else if (last_ts > 0.5 && last_ts < chunk_dur_s - 0.5) {
             advance_s = last_ts;
         }
     } else {
-        (void)wh_seg_push(segs, seek_frames, chunk_offset_s, chunk_offset_s + chunk_dur_s,
-                          best.text ? best.text : "", best.avg_logprob, best.no_speech_prob);
+        if (wh_seg_push(segs, seek_frames, chunk_offset_s, chunk_offset_s + chunk_dur_s,
+                        best.text ? best.text : "", best.avg_logprob, best.no_speech_prob) != 0) {
+            wh_chunk_trial_free(&best);
+            set_err(err, err_cap, "OOM allocating Whisper ASR segment");
+            return TRIPI_AUDIO_ERR_OOM;
+        }
     }
 
     wh_chunk_trial_free(&best);

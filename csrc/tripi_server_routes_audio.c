@@ -313,6 +313,95 @@ typedef struct {
     bool           want_timestamps;
 } AsrParsedReq;
 
+/* Validate RFC 2046 §5.1.1 suffix immediately following "--<boundary>":
+ *   - Closing delimiter: "--" + optional LWSP (' '/'\\t') + (EOF | "\\r\\n" | "\\n")
+ *   - Part delimiter:    optional LWSP (' '/'\\t') + ("\\r\\n" | "\\n") */
+static bool match_multipart_delim_suffix(const uint8_t *after, const uint8_t *end,
+                                         bool *out_is_close, const uint8_t **out_after_line) {
+    const uint8_t *p = after;
+    bool is_close = false;
+    if (p + 2 <= end && p[0] == '-' && p[1] == '-') {
+        is_close = true;
+        p += 2;
+    }
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (is_close) {
+        if (p == end) {
+            if (out_is_close) *out_is_close = true;
+            if (out_after_line) *out_after_line = p;
+            return true;
+        }
+        if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') {
+            if (out_is_close) *out_is_close = true;
+            if (out_after_line) *out_after_line = p + 2;
+            return true;
+        }
+        if (p < end && p[0] == '\n') {
+            if (out_is_close) *out_is_close = true;
+            if (out_after_line) *out_after_line = p + 1;
+            return true;
+        }
+        return false;
+    }
+    if (p + 2 <= end && p[0] == '\r' && p[1] == '\n') {
+        if (out_is_close) *out_is_close = false;
+        if (out_after_line) *out_after_line = p + 2;
+        return true;
+    }
+    if (p < end && p[0] == '\n') {
+        if (out_is_close) *out_is_close = false;
+        if (out_after_line) *out_after_line = p + 1;
+        return true;
+    }
+    return false;
+}
+
+/* Locate the next RFC 2046 framed "--<boundary>" within [search_start, end).
+ * Scans past embedded false matches inside binary audio payloads. */
+static const uint8_t *find_multipart_delim(const uint8_t *search_start,
+                                           const uint8_t *end,
+                                           const uint8_t *delim,
+                                           size_t dlen,
+                                           bool allow_at_start,
+                                           const uint8_t **out_body_end,
+                                           bool *out_is_close,
+                                           const uint8_t **out_after_line) {
+    const uint8_t *scan = search_start;
+    while (scan < end) {
+        const uint8_t *hit = find_bytes(scan, (size_t)(end - scan), delim, dlen);
+        if (!hit) return NULL;
+
+        bool framing_ok = false;
+        const uint8_t *body_end = hit;
+        if (hit == search_start) {
+            if (allow_at_start) {
+                framing_ok = true;
+                body_end = hit;
+            }
+        } else if (hit[-1] == '\n') {
+            framing_ok = true;
+            if (hit - search_start >= 2 && hit[-2] == '\r') {
+                body_end = hit - 2;
+            } else {
+                body_end = hit - 1;
+            }
+        }
+
+        if (framing_ok) {
+            bool is_close = false;
+            const uint8_t *after_line = NULL;
+            if (match_multipart_delim_suffix(hit + dlen, end, &is_close, &after_line)) {
+                if (out_body_end) *out_body_end = body_end;
+                if (out_is_close) *out_is_close = is_close;
+                if (out_after_line) *out_after_line = after_line;
+                return hit;
+            }
+        }
+        scan = hit + 1;
+    }
+    return NULL;
+}
+
 static bool parse_multipart_asr(const uint8_t *body, size_t body_len,
                                 const char *boundary, AsrParsedReq *out,
                                 char *err, size_t err_cap) {
@@ -322,25 +411,26 @@ static bool parse_multipart_asr(const uint8_t *body, size_t body_len,
         set_err(err, err_cap, "invalid multipart boundary");
         return false;
     }
+    if (!body || body_len == 0u) {
+        set_err(err, err_cap, "multipart boundary not found in request body");
+        return false;
+    }
     size_t dlen = (size_t)dn;
-    const uint8_t *cur = find_bytes(body, body_len, (const uint8_t *)delim, dlen);
+    const uint8_t *end = body + body_len;
+    bool is_close = false;
+    const uint8_t *part_hdr = NULL;
+    const uint8_t *cur = find_multipart_delim(body, end, (const uint8_t *)delim, dlen,
+                                              true, NULL, &is_close, &part_hdr);
     if (!cur) {
         set_err(err, err_cap, "multipart boundary not found in request body");
         return false;
     }
-    const uint8_t *end = body + body_len;
-    while (cur && cur < end) {
-        cur += dlen;
-        if (cur + 2 <= end && cur[0] == '-' && cur[1] == '-') break; /* closing boundary */
-        if (cur + 2 <= end && cur[0] == '\r' && cur[1] == '\n') cur += 2;
-        else if (cur < end && cur[0] == '\n') cur += 1;
-        else { set_err(err, err_cap, "malformed multipart boundary line"); return false; }
-
-        /* Locate header/body separator \r\n\r\n */
-        const uint8_t *hdr_end = find_bytes(cur, (size_t)(end - cur), (const uint8_t *)"\r\n\r\n", 4u);
+    while (!is_close && part_hdr && part_hdr < end) {
+        /* Locate header/body separator \r\n\r\n or \n\n */
+        const uint8_t *hdr_end = find_bytes(part_hdr, (size_t)(end - part_hdr), (const uint8_t *)"\r\n\r\n", 4u);
         size_t sep_len = 4u;
         if (!hdr_end) {
-            hdr_end = find_bytes(cur, (size_t)(end - cur), (const uint8_t *)"\n\n", 2u);
+            hdr_end = find_bytes(part_hdr, (size_t)(end - part_hdr), (const uint8_t *)"\n\n", 2u);
             sep_len = 2u;
         }
         if (!hdr_end) {
@@ -348,21 +438,19 @@ static bool parse_multipart_asr(const uint8_t *body, size_t body_len,
             return false;
         }
         char field_name[64] = {0};
-        (void)parse_cd_name((const char *)cur, (size_t)(hdr_end - cur), field_name, sizeof(field_name));
+        (void)parse_cd_name((const char *)part_hdr, (size_t)(hdr_end - part_hdr), field_name, sizeof(field_name));
 
         const uint8_t *part_data = hdr_end + sep_len;
-        const uint8_t *next_delim = find_bytes(part_data, (size_t)(end - part_data),
-                                               (const uint8_t *)delim, dlen);
-        if (!next_delim) {
+        const uint8_t *body_end = NULL;
+        bool next_is_close = false;
+        const uint8_t *next_hdr = NULL;
+        const uint8_t *next_delim = find_multipart_delim(part_data, end, (const uint8_t *)delim, dlen,
+                                                         false, &body_end, &next_is_close, &next_hdr);
+        if (!next_delim || !body_end || body_end < part_data) {
             set_err(err, err_cap, "unterminated multipart part body");
             return false;
         }
-        size_t part_len = (size_t)(next_delim - part_data);
-        if (part_len >= 2u && part_data[part_len - 2u] == '\r' && part_data[part_len - 1u] == '\n') {
-            part_len -= 2u;
-        } else if (part_len >= 1u && part_data[part_len - 1u] == '\n') {
-            part_len -= 1u;
-        }
+        size_t part_len = (size_t)(body_end - part_data);
 
         if (strcmp(field_name, "file") == 0) {
             out->file_bytes = part_data;
@@ -395,7 +483,12 @@ static bool parse_multipart_asr(const uint8_t *body, size_t body_len,
                 out->want_timestamps = true;
             }
         }
-        cur = next_delim;
+        is_close = next_is_close;
+        part_hdr = next_hdr;
+    }
+    if (!is_close) {
+        set_err(err, err_cap, "missing closing multipart boundary");
+        return false;
     }
     return true;
 }
@@ -479,6 +572,7 @@ static void handle_audio_asr(TriPiHttpConn *conn, const TriPiHttpReq *req,
         (void)query_get_param(req->query, "model", preq.model, sizeof(preq.model));
         (void)query_get_param(req->query, "language", preq.language, sizeof(preq.language));
         (void)query_get_param(req->query, "response_format", preq.response_format, sizeof(preq.response_format));
+        (void)query_get_param(req->query, "prompt", preq.prompt, sizeof(preq.prompt));
         char tbuf[32] = {0};
         if (query_get_param(req->query, "temperature", tbuf, sizeof(tbuf))) {
             char *ep = NULL;
@@ -602,6 +696,25 @@ static TriPiAudioError speech_stream_chunk_cb(const float *pcm_f32, size_t n_sam
                                               void *user) {
     (void)chunk_idx;
     SpeechStreamSink *sk = (SpeechStreamSink *)user;
+    if (n_samples == 0u) return TRIPI_AUDIO_OK;
+
+    size_t max_bytes = sk->max_output_bytes ? sk->max_output_bytes
+                                            : TRIPI_AUDIO_TTS_DEFAULT_MAX_BYTES;
+    size_t hdr_bytes = (!sk->headers_committed && sk->fmt == TRIPI_AUDIO_TTS_FMT_WAV) ? 44u : 0u;
+    if (sk->bytes_sent >= max_bytes || hdr_bytes > max_bytes - sk->bytes_sent) {
+        return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+    }
+    size_t rem = max_bytes - sk->bytes_sent - hdr_bytes;
+    if (rem == 0u || n_samples > rem / 2u) {
+        return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+    }
+
+    uint8_t *raw = NULL;
+    size_t raw_len = 0u;
+    TriPiAudioError rc = tripi_audio_pcm16_encode_raw(pcm_f32, n_samples, rem, NULL,
+                                                      &raw, &raw_len, NULL, 0u);
+    if (rc != TRIPI_AUDIO_OK) return rc;
+
     if (!sk->headers_committed) {
         const char *ctype = (sk->fmt == TRIPI_AUDIO_TTS_FMT_WAV) ? "audio/wav" : "audio/pcm";
         char extra[160];
@@ -609,6 +722,7 @@ static TriPiAudioError speech_stream_chunk_cb(const float *pcm_f32, size_t n_sam
                  "Transfer-Encoding: chunked\r\nX-TriPi-Sample-Rate: %u\r\n",
                  sample_rate);
         if (tripi_http_conn_begin_stream(sk->conn, 200, "OK", ctype, extra, NULL, 0u, NULL) != TRIPI_HTTP_SEND_OK) {
+            free(raw);
             return TRIPI_AUDIO_ERR_BACKEND_FAILED;
         }
         sk->headers_committed = true;
@@ -616,18 +730,12 @@ static TriPiAudioError speech_stream_chunk_cb(const float *pcm_f32, size_t n_sam
             uint8_t whdr[44];
             tripi_audio_wav_header_write(whdr, sample_rate, 0xFFFFFFFFu);
             if (send_http_chunk(sk->conn, whdr, 44u) != TRIPI_HTTP_SEND_OK) {
+                free(raw);
                 return TRIPI_AUDIO_ERR_BACKEND_FAILED;
             }
             sk->bytes_sent += 44u;
         }
     }
-
-    uint8_t *raw = NULL;
-    size_t raw_len = 0u;
-    size_t rem = (sk->max_output_bytes > sk->bytes_sent) ? (sk->max_output_bytes - sk->bytes_sent) : 0u;
-    TriPiAudioError rc = tripi_audio_pcm16_encode_raw(pcm_f32, n_samples, rem, NULL,
-                                                      &raw, &raw_len, NULL, 0u);
-    if (rc != TRIPI_AUDIO_OK) return rc;
 
     int wrc = send_http_chunk(sk->conn, raw, raw_len);
     free(raw);

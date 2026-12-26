@@ -2552,6 +2552,7 @@ struct TriPiLoraModelTrainer {
     float               *d_v;          /* [seq_len * NKV * HD] */
     float               *d_attn;       /* [seq_len * NH * HD] */
     float               *d_gate_q;     /* [seq_len * NH * HD] */
+    float               *attn_norm_tmp;/* [HD] pre-allocated QK-norm backward scratch */
 
     /* Hybrid GDN scratch (allocated iff n_gdn_layers > 0) */
     float               *gdn_u;        /* [seq_len * C] */
@@ -2568,6 +2569,7 @@ struct TriPiLoraModelTrainer {
     float               *d_gdn_a;      /* [seq_len * NV] */
     float               *d_gdn_b;      /* [seq_len * NV] */
     float               *d_gdn_y;      /* [seq_len * Z] */
+    float               *gdn_norm_tmp; /* [DK] pre-allocated L2-norm backward scratch */
     float               *gdn_state_pool;
     size_t               gdn_thread_floats;
 
@@ -2838,6 +2840,7 @@ void tripi_lora_model_destroy(TriPiLoraModelTrainer *mt) {
     free(mt->d_v);
     free(mt->d_attn);
     free(mt->d_gate_q);
+    free(mt->attn_norm_tmp);
     free(mt->gdn_u);
     free(mt->gdn_yconv);
     free(mt->gdn_utilde);
@@ -2852,6 +2855,7 @@ void tripi_lora_model_destroy(TriPiLoraModelTrainer *mt) {
     free(mt->d_gdn_a);
     free(mt->d_gdn_b);
     free(mt->d_gdn_y);
+    free(mt->gdn_norm_tmp);
     free(mt->gdn_state_pool);
     free(mt->lora_mid);
     free(mt->lora_dmid);
@@ -3296,12 +3300,14 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
     work_bytes += 6ULL * (uint64_t)Tmax * (uint64_t)FF * sizeof(float);              /* FFN */
     if (mt->info.n_attn_layers > 0) {
         work_bytes += (uint64_t)Tmax * (uint64_t)(7 * q_dim + 5 * kv_dim) * sizeof(float);
+        work_bytes += (uint64_t)HD * sizeof(float);
         if (any_attn_gated) {
             work_bytes += (uint64_t)Tmax * (uint64_t)(6 * q_dim) * sizeof(float);
         }
     }
     if (mt->info.n_gdn_layers > 0) {
         work_bytes += (uint64_t)Tmax * (uint64_t)(6 * gdn_c + 4 * gdn_z + 4 * gdn_nv) * sizeof(float);
+        work_bytes += (uint64_t)gdn_dk * sizeof(float);
         work_bytes += (uint64_t)mt->n_threads * (uint64_t)gdn_t_floats * sizeof(float);
     }
     work_bytes += 2ULL * (uint64_t)Tmax * (uint64_t)cfg->rank * sizeof(float);
@@ -3454,9 +3460,10 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
         mt->d_k      = alloc_zero_f32((size_t)Tmax * (size_t)kv_dim);
         mt->d_v      = alloc_zero_f32((size_t)Tmax * (size_t)kv_dim);
         mt->d_attn   = alloc_zero_f32((size_t)Tmax * (size_t)q_dim);
+        mt->attn_norm_tmp = alloc_zero_f32((size_t)HD);
         if (!mt->rope_cos || !mt->rope_sin || !mt->q_pre || !mt->k_pre ||
             !mt->q_rot || !mt->k_rot || !mt->v_buf || !mt->attn_out ||
-            !mt->d_q || !mt->d_k || !mt->d_v || !mt->d_attn) {
+            !mt->d_q || !mt->d_k || !mt->d_v || !mt->d_attn || !mt->attn_norm_tmp) {
             lt_set_err(err, err_cap, "tripi_lora_train: OOM allocating GQA scratch");
             goto fail;
         }
@@ -3490,11 +3497,13 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
         mt->d_gdn_a      = alloc_zero_f32((size_t)Tmax * (size_t)gdn_nv);
         mt->d_gdn_b      = alloc_zero_f32((size_t)Tmax * (size_t)gdn_nv);
         mt->d_gdn_y      = alloc_zero_f32((size_t)Tmax * (size_t)gdn_z);
+        mt->gdn_norm_tmp = alloc_zero_f32((size_t)gdn_dk);
         mt->gdn_state_pool = alloc_zero_f32((size_t)mt->n_threads * mt->gdn_thread_floats);
         if (!mt->gdn_u || !mt->gdn_yconv || !mt->gdn_utilde || !mt->gdn_qkv_norm ||
             !mt->gdn_z || !mt->gdn_a || !mt->gdn_b || !mt->gdn_y ||
             !mt->d_gdn_u || !mt->d_gdn_qkv || !mt->d_gdn_z ||
-            !mt->d_gdn_a || !mt->d_gdn_b || !mt->d_gdn_y || !mt->gdn_state_pool) {
+            !mt->d_gdn_a || !mt->d_gdn_b || !mt->d_gdn_y ||
+            !mt->gdn_norm_tmp || !mt->gdn_state_pool) {
             lt_set_err(err, err_cap, "tripi_lora_train: OOM allocating GDN scratch");
             goto fail;
         }
@@ -3791,7 +3800,10 @@ int tripi_lora_dataset_load_jsonl(const TriPiLoraModelTrainer *mt,
     size_t lcap = 0;
     ssize_t llen = 0;
     size_t line_no = 0;
-    while ((llen = getline(&line, &lcap, fp)) != -1) {
+    for (;;) {
+        errno = 0;
+        llen = getline(&line, &lcap, fp);
+        if (llen == -1) break;
         line_no++;
         size_t start = 0, end = (size_t)llen;
         while (start < end && isspace((unsigned char)line[start])) start++;
@@ -3838,8 +3850,17 @@ int tripi_lora_dataset_load_jsonl(const TriPiLoraModelTrainer *mt,
         out->total_loss_tokens += (uint64_t)s.n_active_loss;
     }
 
+    int io_err = ferror(fp);
+    int saved_errno = errno;
+    bool hit_eof = (feof(fp) != 0);
     free(line);
     fclose(fp);
+    if (io_err || (!hit_eof && saved_errno != 0)) {
+        tripi_lora_dataset_free(out);
+        lt_set_err(err, err_cap, "tripi_lora_train: I/O error reading dataset '%s' after line %zu: %s",
+                   jsonl_path, line_no, saved_errno ? strerror(saved_errno) : "read error");
+        return -1;
+    }
     if (out->n_samples == 0) {
         tripi_lora_dataset_free(out);
         lt_set_err(err, err_cap, "tripi_lora_train: dataset '%s' contained 0 valid training samples", jsonl_path);
@@ -4270,19 +4291,15 @@ static void lt_layer_backward(TriPiLoraModelTrainer *mt, int32_t l, int32_t T) {
         }
 
         /* Step 4 backward: L2-norm on Q & K -> d_utilde (stored in d_gdn_qkv) */
+        float *dst = mt->gdn_norm_tmp;
         for (int32_t t = 0; t < T; t++) {
             const float *ut = mt->gdn_utilde + (size_t)t * (size_t)C;
             float       *dq = mt->d_gdn_qkv  + (size_t)t * (size_t)C;
             for (int32_t hk = 0; hk < NK; hk++) {
-                float tmp_d[256];
-                float *dst = (DK <= 256) ? tmp_d : (float *)malloc((size_t)DK * sizeof(float));
-                if (dst) {
-                    lt_l2norm_bwd_vec(dq + (size_t)hk * (size_t)DK, ut + (size_t)hk * (size_t)DK, DK, eps, dst);
-                    memcpy(dq + (size_t)hk * (size_t)DK, dst, (size_t)DK * sizeof(float));
-                    lt_l2norm_bwd_vec(dq + (size_t)(NK + hk) * (size_t)DK, ut + (size_t)(NK + hk) * (size_t)DK, DK, eps, dst);
-                    memcpy(dq + (size_t)(NK + hk) * (size_t)DK, dst, (size_t)DK * sizeof(float));
-                    if (dst != tmp_d) free(dst);
-                }
+                lt_l2norm_bwd_vec(dq + (size_t)hk * (size_t)DK, ut + (size_t)hk * (size_t)DK, DK, eps, dst);
+                memcpy(dq + (size_t)hk * (size_t)DK, dst, (size_t)DK * sizeof(float));
+                lt_l2norm_bwd_vec(dq + (size_t)(NK + hk) * (size_t)DK, ut + (size_t)(NK + hk) * (size_t)DK, DK, eps, dst);
+                memcpy(dq + (size_t)(NK + hk) * (size_t)DK, dst, (size_t)DK * sizeof(float));
             }
         }
 
@@ -4353,9 +4370,8 @@ static void lt_layer_backward(TriPiLoraModelTrainer *mt, int32_t l, int32_t T) {
             lt_gqa_attn_bwd_task(0, 1, &ac);
         }
 
-        /* Inverse RoPE + optional QK-norm backward */
-        float hd_stk[256];
-        float *hd_tmp = (HD <= 256) ? hd_stk : (float *)malloc((size_t)HD * sizeof(float));
+        /* Inverse RoPE + optional QK-norm backward (uses pre-allocated attn_norm_tmp) */
+        float *hd_tmp = mt->attn_norm_tmp;
         for (int32_t t = 0; t < T; t++) {
             const float *cs = mt->rope_cos + (size_t)t * (size_t)half_rot;
             const float *sn = mt->rope_sin + (size_t)t * (size_t)half_rot;
@@ -4363,7 +4379,7 @@ static void lt_layer_backward(TriPiLoraModelTrainer *mt, int32_t l, int32_t T) {
             const float *qpt = mt->q_pre + (size_t)t * (size_t)q_dim;
             for (int32_t h = 0; h < NH; h++) {
                 lt_rope_apply_vec(dqt + (size_t)h * (size_t)HD, rot_dim, rtype, cs, sn, true);
-                if (L->q_norm && hd_tmp) {
+                if (L->q_norm) {
                     memset(hd_tmp, 0, (size_t)HD * sizeof(float));
                     lt_rmsnorm_bwd_vec_add(dqt + (size_t)h * (size_t)HD,
                                            qpt + (size_t)h * (size_t)HD,
@@ -4375,7 +4391,7 @@ static void lt_layer_backward(TriPiLoraModelTrainer *mt, int32_t l, int32_t T) {
             const float *kpt = mt->k_pre + (size_t)t * (size_t)kv_dim;
             for (int32_t kv = 0; kv < NKV; kv++) {
                 lt_rope_apply_vec(dkt + (size_t)kv * (size_t)HD, rot_dim, rtype, cs, sn, true);
-                if (L->k_norm && hd_tmp) {
+                if (L->k_norm) {
                     memset(hd_tmp, 0, (size_t)HD * sizeof(float));
                     lt_rmsnorm_bwd_vec_add(dkt + (size_t)kv * (size_t)HD,
                                            kpt + (size_t)kv * (size_t)HD,
@@ -4384,7 +4400,6 @@ static void lt_layer_backward(TriPiLoraModelTrainer *mt, int32_t l, int32_t T) {
                 }
             }
         }
-        if (hd_tmp && hd_tmp != hd_stk) free(hd_tmp);
 
         memset(mt->d_h, 0, th * sizeof(float));
         if (L->attn_q_gated) {

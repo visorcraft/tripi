@@ -1695,6 +1695,259 @@ static void test_phase5d_fail_closed_guards(void) {
     printf("[PASS] test_phase5d_fail_closed_guards (MoE, Gemma4, seq_len>512, RAM cap)\n");
 }
 
+/* ============================================================================
+ * 12. Codex Review S4-F10 / S4-F11 / S4-F12 Targeted Verification Tests
+ * ============================================================================ */
+
+static void build_synth_wide_norm_qwen35_gguf(const char *path, int32_t wide_dim, uint64_t seed) {
+    /* 2-layer qwen35 Hybrid GDN + GQA with DK = wide_dim (>256) and HD = wide_dim (>256)
+     * to verify pre-allocated norm backward scratch (S4-F11) without dynamic malloc! */
+    const int32_t nl = 2, H = 32, NH = 1, NKV = 1, HD = wide_dim, FF = 32, V = 32;
+    const int32_t q_dim = NH * HD, kv_dim = NKV * HD, rope_dim = 16;
+    const int32_t NK = 1, NV = 1, DK = wide_dim, DV = 16, dconv = 2;
+    const int32_t C = 2 * NK * DK + NV * DV, Z = NV * DV;
+    uint64_t rng = seed;
+
+    size_t max_elems = (size_t)(2 * q_dim) * (size_t)H;
+    if ((size_t)C * (size_t)H > max_elems) max_elems = (size_t)C * (size_t)H;
+    float *tmp = (float *)malloc(max_elems * sizeof(float));
+    CHECK(tmp != NULL);
+
+    SynthGguf g;
+    sgguf_init(&g);
+    sgguf_kv_str(&g, "general.architecture", "qwen35");
+    sgguf_kv_u32(&g, "general.alignment", 32u);
+    sgguf_kv_u32(&g, "qwen35.block_count", (uint32_t)nl);
+    sgguf_kv_u32(&g, "qwen35.embedding_length", (uint32_t)H);
+    sgguf_kv_u32(&g, "qwen35.attention.head_count", (uint32_t)NH);
+    sgguf_kv_u32(&g, "qwen35.attention.head_count_kv", (uint32_t)NKV);
+    sgguf_kv_u32(&g, "qwen35.attention.key_length", (uint32_t)HD);
+    sgguf_kv_u32(&g, "qwen35.feed_forward_length", (uint32_t)FF);
+    sgguf_kv_f32(&g, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+    sgguf_kv_f32(&g, "qwen35.rope.freq_base", 1000000.0f);
+    sgguf_kv_u32(&g, "qwen35.rope.dimension_count", (uint32_t)rope_dim);
+    sgguf_kv_u32(&g, "qwen35.full_attention_interval", 2u);
+    sgguf_kv_u32(&g, "qwen35.ssm.conv_kernel", (uint32_t)dconv);
+    sgguf_kv_u32(&g, "qwen35.ssm.state_size", (uint32_t)DK);
+    sgguf_kv_u32(&g, "qwen35.ssm.group_count", (uint32_t)NK);
+    sgguf_kv_u32(&g, "qwen35.ssm.time_step_rank", (uint32_t)NV);
+    sgguf_kv_u32(&g, "qwen35.ssm.inner_size", (uint32_t)(NV * DV));
+    sgguf_add_tiny_vocab(&g, V);
+
+    fill_rand_f32(tmp, (size_t)V * (size_t)H, &rng, 0.25f);
+    sgguf_add_tensor(&g, "token_embd.weight", 2, (uint64_t)H, (uint64_t)V, 0, tmp);
+    fill_rand_f32(tmp, (size_t)V * (size_t)H, &rng, 0.25f);
+    sgguf_add_tensor(&g, "output.weight", 2, (uint64_t)H, (uint64_t)V, 0, tmp);
+    fill_norm_f32(tmp, (size_t)H, &rng);
+    sgguf_add_tensor(&g, "output_norm.weight", 1, (uint64_t)H, 1, 0, tmp);
+
+    /* Layer 0: GDN with DK = wide_dim (> 256) */
+    fill_norm_f32(tmp, (size_t)H, &rng);
+    sgguf_add_tensor(&g, "blk.0.attn_norm.weight", 1, (uint64_t)H, 1, 0, tmp);
+    fill_norm_f32(tmp, (size_t)H, &rng);
+    sgguf_add_tensor(&g, "blk.0.post_attention_norm.weight", 1, (uint64_t)H, 1, 0, tmp);
+    fill_rand_f32(tmp, (size_t)C * (size_t)H, &rng, 0.15f);
+    sgguf_add_tensor(&g, "blk.0.attn_qkv.weight", 2, (uint64_t)H, (uint64_t)C, 0, tmp);
+    fill_rand_f32(tmp, (size_t)Z * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.attn_gate.weight", 2, (uint64_t)H, (uint64_t)Z, 0, tmp);
+    fill_rand_f32(tmp, (size_t)NV * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.ssm_alpha.weight", 2, (uint64_t)H, (uint64_t)NV, 0, tmp);
+    fill_rand_f32(tmp, (size_t)NV * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.ssm_beta.weight", 2, (uint64_t)H, (uint64_t)NV, 0, tmp);
+    fill_rand_f32(tmp, (size_t)H * (size_t)Z, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.ssm_out.weight", 2, (uint64_t)Z, (uint64_t)H, 0, tmp);
+    fill_rand_f32(tmp, (size_t)C * (size_t)dconv, &rng, 0.25f);
+    sgguf_add_tensor(&g, "blk.0.ssm_conv1d.weight", 2, (uint64_t)dconv, (uint64_t)C, 0, tmp);
+    tmp[0] = -0.5f;
+    sgguf_add_tensor(&g, "blk.0.ssm_a", 1, (uint64_t)NV, 1, 0, tmp);
+    tmp[0] = 0.1f;
+    sgguf_add_tensor(&g, "blk.0.ssm_dt.bias", 1, (uint64_t)NV, 1, 0, tmp);
+    fill_norm_f32(tmp, (size_t)DV, &rng);
+    sgguf_add_tensor(&g, "blk.0.ssm_norm.weight", 1, (uint64_t)DV, 1, 0, tmp);
+    fill_rand_f32(tmp, (size_t)FF * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.ffn_gate.weight", 2, (uint64_t)H, (uint64_t)FF, 0, tmp);
+    fill_rand_f32(tmp, (size_t)FF * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.ffn_up.weight", 2, (uint64_t)H, (uint64_t)FF, 0, tmp);
+    fill_rand_f32(tmp, (size_t)H * (size_t)FF, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.0.ffn_down.weight", 2, (uint64_t)FF, (uint64_t)H, 0, tmp);
+
+    /* Layer 1: GQA with QK-norm and HD = wide_dim (> 256) */
+    fill_norm_f32(tmp, (size_t)H, &rng);
+    sgguf_add_tensor(&g, "blk.1.attn_norm.weight", 1, (uint64_t)H, 1, 0, tmp);
+    fill_norm_f32(tmp, (size_t)H, &rng);
+    sgguf_add_tensor(&g, "blk.1.post_attention_norm.weight", 1, (uint64_t)H, 1, 0, tmp);
+    fill_norm_f32(tmp, (size_t)HD, &rng);
+    sgguf_add_tensor(&g, "blk.1.attn_q_norm.weight", 1, (uint64_t)HD, 1, 0, tmp);
+    fill_norm_f32(tmp, (size_t)HD, &rng);
+    sgguf_add_tensor(&g, "blk.1.attn_k_norm.weight", 1, (uint64_t)HD, 1, 0, tmp);
+    fill_rand_f32(tmp, (size_t)(2 * q_dim) * (size_t)H, &rng, 0.15f);
+    sgguf_add_tensor(&g, "blk.1.attn_q.weight", 2, (uint64_t)H, (uint64_t)(2 * q_dim), 0, tmp);
+    fill_rand_f32(tmp, (size_t)kv_dim * (size_t)H, &rng, 0.15f);
+    sgguf_add_tensor(&g, "blk.1.attn_k.weight", 2, (uint64_t)H, (uint64_t)kv_dim, 0, tmp);
+    fill_rand_f32(tmp, (size_t)kv_dim * (size_t)H, &rng, 0.15f);
+    sgguf_add_tensor(&g, "blk.1.attn_v.weight", 2, (uint64_t)H, (uint64_t)kv_dim, 0, tmp);
+    fill_rand_f32(tmp, (size_t)H * (size_t)q_dim, &rng, 0.15f);
+    sgguf_add_tensor(&g, "blk.1.attn_output.weight", 2, (uint64_t)q_dim, (uint64_t)H, 0, tmp);
+    fill_rand_f32(tmp, (size_t)FF * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.1.ffn_gate.weight", 2, (uint64_t)H, (uint64_t)FF, 0, tmp);
+    fill_rand_f32(tmp, (size_t)FF * (size_t)H, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.1.ffn_up.weight", 2, (uint64_t)H, (uint64_t)FF, 0, tmp);
+    fill_rand_f32(tmp, (size_t)H * (size_t)FF, &rng, 0.20f);
+    sgguf_add_tensor(&g, "blk.1.ffn_down.weight", 2, (uint64_t)FF, (uint64_t)H, 0, tmp);
+
+    sgguf_write(&g, path);
+    sgguf_free(&g);
+    free(tmp);
+}
+
+static void test_codex_s4_lora_metadata_norm_io(void) {
+    char tmp_dir[] = "/tmp/tripi_s4_fixes_XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    char err[512] = {0};
+
+    /* 1. S4-F10: Reload SafeTensors WITHOUT sibling adapter_config.json preserves
+     *    both non-default alpha (alpha != rank) AND use_rslora from __metadata__. */
+    for (int mode = 0; mode < 2; mode++) {
+        bool use_rs = (mode == 1);
+        const int32_t K = 12, N = 12, r = 4, n_val = 4;
+        float w_frozen[12 * 12];
+        float x_val[4 * 12];
+        uint64_t rng = 0x54F10000ULL + (uint64_t)mode;
+        for (int i = 0; i < K * N; i++) w_frozen[i] = t_rand_sym(&rng, 0.3f);
+        for (int i = 0; i < n_val * K; i++) x_val[i] = t_rand_sym(&rng, 0.7f);
+
+        TriPiLoraTrainConfig cfg;
+        tripi_lora_train_config_default(&cfg);
+        cfg.layer_idx  = 1;
+        cfg.slot       = TRIPI_LORA_Q;
+        cfg.in_dim     = K;
+        cfg.out_dim    = N;
+        cfg.rank       = r;
+        cfg.alpha      = 16.0f; /* 4x rank (std scale=4.0, rslora scale=8.0) */
+        cfg.use_rslora = use_rs;
+        cfg.batch_size = n_val;
+        cfg.total_steps = 5;
+
+        TriPiLoraTrainer *tr = tripi_lora_train_create(&cfg, w_frozen, err, sizeof(err));
+        CHECK(tr != NULL);
+
+        /* Non-zero B via one synthetic step so adapter contribution is non-trivial */
+        float y_fwd[4 * 12], dy[4 * 12];
+        CHECK(tripi_lora_train_forward(tr, x_val, n_val, y_fwd) == 0);
+        for (int i = 0; i < n_val * N; i++) dy[i] = t_rand_sym(&rng, 0.5f);
+        tripi_lora_train_zero_grad(tr);
+        CHECK(tripi_lora_train_backward(tr, dy, n_val, NULL) == 0);
+        TriPiLoraStepMetrics sm;
+        CHECK(tripi_lora_train_step(tr, &sm) == 0);
+        CHECK(tripi_lora_train_forward(tr, x_val, n_val, y_fwd) == 0);
+
+        /* Save WITHOUT sibling adapter_config.json! */
+        char st_path[320];
+        snprintf(st_path, sizeof(st_path), "%s/meta_only_%d.safetensors", tmp_dir, mode);
+        CHECK(tripi_lora_train_save_atomic(tr, st_path, false, err, sizeof(err)) == 0);
+
+        TriPiLoraAdapter *ad = tripi_lora_open(st_path, 1.0f, 2, K, 0, err, sizeof(err));
+        CHECK(ad != NULL);
+        const TriPiLoraMatrix *lm = &tripi_lora_spec(ad)->layers[cfg.layer_idx].slot[cfg.slot];
+        float y_infer[4 * 12], mid[16];
+        compute_frozen_matmul(w_frozen, x_val, n_val, K, N, y_infer);
+        tripi_lora_apply_f32(lm, x_val, n_val, y_infer, N, 0, mid);
+
+        double max_diff = 0.0;
+        for (int i = 0; i < n_val * N; i++) {
+            double d = fabs((double)y_infer[i] - (double)y_fwd[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-5);
+        tripi_lora_close(ad);
+
+        /* Also verify tripi_lora_open_buffer(..., alpha_override=0, rslora=0) honors __metadata__ */
+        uint8_t *st_buf = NULL;
+        size_t st_len = 0;
+        CHECK(tripi_lora_train_export_safetensors(tr, &st_buf, &st_len, err, sizeof(err)) == 0);
+        TriPiLoraAdapter *ad_buf = tripi_lora_open_buffer(st_buf, st_len, 0.0f, 0, 1.0f, 2, K, 0, err, sizeof(err));
+        CHECK(ad_buf != NULL);
+        compute_frozen_matmul(w_frozen, x_val, n_val, K, N, y_infer);
+        tripi_lora_apply_f32(&tripi_lora_spec(ad_buf)->layers[cfg.layer_idx].slot[cfg.slot],
+                             x_val, n_val, y_infer, N, 0, mid);
+        max_diff = 0.0;
+        for (int i = 0; i < n_val * N; i++) {
+            double d = fabs((double)y_infer[i] - (double)y_fwd[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK(max_diff < 1e-5);
+        tripi_lora_close(ad_buf);
+        free(st_buf);
+
+        /* Verify sibling adapter_config.json still takes precedence over __metadata__ */
+        if (mode == 0) {
+            char cfg_path[320];
+            snprintf(cfg_path, sizeof(cfg_path), "%s/adapter_config.json", tmp_dir);
+            write_text_file(cfg_path, "{\"lora_alpha\": 32.0, \"use_rslora\": false}\n");
+            TriPiLoraAdapter *ad_ovr = tripi_lora_open(st_path, 1.0f, 2, K, 0, err, sizeof(err));
+            CHECK(ad_ovr != NULL);
+            float y_base[4 * 12], y_ovr[4 * 12];
+            compute_frozen_matmul(w_frozen, x_val, n_val, K, N, y_base);
+            memcpy(y_ovr, y_base, sizeof(y_base));
+            tripi_lora_apply_f32(&tripi_lora_spec(ad_ovr)->layers[cfg.layer_idx].slot[cfg.slot],
+                                 x_val, n_val, y_ovr, N, 0, mid);
+            /* Delta with alpha=32 should be exactly 2x delta with alpha=16 */
+            double ratio_err = 0.0;
+            for (int i = 0; i < n_val * N; i++) {
+                double d_exp = 2.0 * ((double)y_fwd[i] - (double)y_base[i]);
+                double d_got = (double)y_ovr[i] - (double)y_base[i];
+                double e = fabs(d_exp - d_got);
+                if (e > ratio_err) ratio_err = e;
+            }
+            CHECK(ratio_err < 1e-5);
+            tripi_lora_close(ad_ovr);
+            unlink(cfg_path);
+        }
+
+        unlink(st_path);
+        tripi_lora_train_destroy(tr);
+    }
+
+    /* 2. S4-F11: Pre-allocated GDN L2-norm (DK=288 > 256) & GQA QK-norm (HD=288 > 256)
+     *    backward scratch passes exact finite-difference gradcheck cleanly. */
+    char wide_gguf[320];
+    snprintf(wide_gguf, sizeof(wide_gguf), "%s/wide_norm_qwen35.gguf", tmp_dir);
+    build_synth_wide_norm_qwen35_gguf(wide_gguf, 288, 0x54F11BEEFULL);
+
+    TriPiLoraModelConfig mcfg;
+    tripi_lora_model_config_default(&mcfg);
+    mcfg.model_path = wide_gguf;
+    CHECK(tripi_lora_parse_target_modules("q_proj,k_proj,v_proj,o_proj",
+                                          &mcfg.target_slot_mask, err, sizeof(err)) == 0);
+    mcfg.rank = 2;
+    mcfg.alpha = 4.0f;
+    mcfg.seq_len = 8;
+    mcfg.gdn_chunk_size = 4;
+    mcfg.n_threads = 2;
+
+    TriPiLoraModelTrainer *mt = tripi_lora_model_create(&mcfg, err, sizeof(err));
+    CHECK(mt != NULL);
+    randomize_model_b(mt, 0x54F11C0DEULL);
+    const int32_t wtoks[5] = { 6, 7, 8, 9, 2 };
+    TriPiLoraModelGradCheckResult gc_wide;
+    CHECK(tripi_lora_model_gradcheck(mt, wtoks, NULL, 5, 1e-6, 1e-3, 0, &gc_wide, err, sizeof(err)) == 0);
+    CHECK(gc_wide.passed && gc_wide.max_rel_err < 1e-3);
+
+    /* 3. S4-F12: ferror(fp) / I/O error check in tripi_lora_dataset_load_jsonl
+     *    (opening a directory succeeds on Linux, then getline fails with EISDIR). */
+    TriPiLoraDataset bad_ds;
+    memset(err, 0, sizeof(err));
+    CHECK(tripi_lora_dataset_load_jsonl(mt, tmp_dir, 8, true, &bad_ds, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "I/O error") != NULL);
+
+    tripi_lora_model_destroy(mt);
+    unlink(wide_gguf);
+    rmdir(tmp_dir);
+    printf("[PASS] test_codex_s4_lora_metadata_norm_io (S4-F10/F11/F12 wide_gc=%.2e)\n",
+           gc_wide.max_rel_err);
+}
+
 int main(void) {
     printf("=== TriPi Wave 8 Track 4 + Phase 5D Unit Suite (T2 + X6) ===\n");
     test_lora_budget_enforcement();
@@ -1708,6 +1961,7 @@ int main(void) {
     test_phase5d_dense_gqa_gradcheck_train_reload();
     test_phase5d_hybrid_gdn_chunked_bptt_gradcheck_train_reload();
     test_phase5d_fail_closed_guards();
+    test_codex_s4_lora_metadata_norm_io();
     printf("=== ALL T2+X6+P5D TESTS PASSED ===\n");
     return 0;
 }

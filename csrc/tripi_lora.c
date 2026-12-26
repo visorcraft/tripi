@@ -742,9 +742,9 @@ fail:
  * Config Discovery & Generic Directory Resolution (Zero Model Hardcoding)
  * ============================================================================ */
 
-static void read_sibling_lora_config(const char *dir, LoraConfigMeta *out) {
+static bool read_sibling_lora_config(const char *dir, LoraConfigMeta *out) {
     memset(out, 0, sizeof(*out));
-    if (!dir || !dir[0]) return;
+    if (!dir || !dir[0]) return false;
 
     static const char *const k_cfgs[] = { "adapter_config.json", "meta.json" };
     char path[PATH_MAX];
@@ -756,6 +756,7 @@ static void read_sibling_lora_config(const char *dir, LoraConfigMeta *out) {
 
         double alpha = tripi_json_get_num(j, "lora_alpha", 0.0);
         if (alpha <= 0.0) alpha = tripi_json_get_num(j, "alpha", 0.0);
+        bool has_rslora = (tripi_json_get(j, "use_rslora") != NULL);
         bool rslora = tripi_json_get_bool(j, "use_rslora", false);
         const TriPiJson *ap = tripi_json_get(j, "alpha_pattern");
         if (ap && ap->type == TRIPI_JSON_OBJECT && ap->v.obj.len > 0) {
@@ -774,12 +775,151 @@ static void read_sibling_lora_config(const char *dir, LoraConfigMeta *out) {
             }
         }
         tripi_json_free(j);
-        if (alpha > 0.0 || out->n_patterns > 0) {
+        if (alpha > 0.0 || out->n_patterns > 0 || has_rslora) {
             out->alpha = alpha;
             out->use_rslora = rslora ? 1 : 0;
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+static bool parse_st_meta_positive_double(const TriPiJson *v, double *out_val) {
+    if (!v || !out_val) return false;
+    if (v->type == TRIPI_JSON_NUMBER) {
+        if (isfinite(v->v.num) && v->v.num > 0.0) {
+            *out_val = v->v.num;
+            return true;
+        }
+        return false;
+    }
+    if (v->type == TRIPI_JSON_STRING && v->v.str.s && v->v.str.len > 0) {
+        const char *p = v->v.str.s;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) return false;
+        char *endp = NULL;
+        double d = strtod(p, &endp);
+        if (!endp || endp == p) return false;
+        while (*endp && isspace((unsigned char)*endp)) endp++;
+        if (*endp != '\0' || !isfinite(d) || d <= 0.0) return false;
+        *out_val = d;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_st_meta_bool(const TriPiJson *v, bool *out_val) {
+    if (!v || !out_val) return false;
+    if (v->type == TRIPI_JSON_BOOL) {
+        *out_val = v->v.b;
+        return true;
+    }
+    if (v->type == TRIPI_JSON_NUMBER && isfinite(v->v.num)) {
+        *out_val = (v->v.num != 0.0);
+        return true;
+    }
+    if (v->type == TRIPI_JSON_STRING && v->v.str.s && v->v.str.len > 0) {
+        const char *s = v->v.str.s;
+        size_t len = v->v.str.len;
+        while (len > 0 && isspace((unsigned char)*s)) { s++; len--; }
+        while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
+        if (len == 1 && s[0] == '1') { *out_val = true; return true; }
+        if (len == 1 && s[0] == '0') { *out_val = false; return true; }
+        if (len == 4 &&
+            tolower((unsigned char)s[0]) == 't' && tolower((unsigned char)s[1]) == 'r' &&
+            tolower((unsigned char)s[2]) == 'u' && tolower((unsigned char)s[3]) == 'e') {
+            *out_val = true;
+            return true;
+        }
+        if (len == 5 &&
+            tolower((unsigned char)s[0]) == 'f' && tolower((unsigned char)s[1]) == 'a' &&
+            tolower((unsigned char)s[2]) == 'l' && tolower((unsigned char)s[3]) == 's' &&
+            tolower((unsigned char)s[4]) == 'e') {
+            *out_val = false;
+            return true;
+        }
+        if (len == 3 &&
+            tolower((unsigned char)s[0]) == 'y' && tolower((unsigned char)s[1]) == 'e' &&
+            tolower((unsigned char)s[2]) == 's') {
+            *out_val = true;
+            return true;
+        }
+        if (len == 2 &&
+            tolower((unsigned char)s[0]) == 'n' && tolower((unsigned char)s[1]) == 'o') {
+            *out_val = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_st_header_lora_metadata(const char *hdr_json, size_t hdr_len, LoraConfigMeta *out) {
+    if (!hdr_json || hdr_len == 0 || !out) return false;
+    TriPiJson *j = tripi_json_parse(hdr_json, hdr_len);
+    if (!j || j->type != TRIPI_JSON_OBJECT) {
+        tripi_json_free(j);
+        return false;
+    }
+    bool found = false;
+    const TriPiJson *meta = tripi_json_get(j, "__metadata__");
+    if (meta && meta->type == TRIPI_JSON_OBJECT) {
+        double alpha = 0.0;
+        if (parse_st_meta_positive_double(tripi_json_get(meta, "lora_alpha"), &alpha) ||
+            parse_st_meta_positive_double(tripi_json_get(meta, "alpha"), &alpha)) {
+            out->alpha = alpha;
+            found = true;
+        }
+        bool rslora = false;
+        if (parse_st_meta_bool(tripi_json_get(meta, "use_rslora"), &rslora)) {
+            out->use_rslora = rslora ? 1 : 0;
+            found = true;
+        }
+    }
+    tripi_json_free(j);
+    return found;
+}
+
+static bool read_safetensors_lora_metadata_buf(const uint8_t *buf, size_t size, LoraConfigMeta *out) {
+    if (!buf || size < 8u || !out) return false;
+    uint64_t hdr_len = 0;
+    for (int i = 0; i < 8; i++) hdr_len |= ((uint64_t)buf[i]) << (i * 8);
+    if (hdr_len == 0 || hdr_len > (64ULL * 1024ULL * 1024ULL) || hdr_len > (uint64_t)(size - 8u)) {
+        return false;
+    }
+    return parse_st_header_lora_metadata((const char *)(buf + 8u), (size_t)hdr_len, out);
+}
+
+static bool read_safetensors_lora_metadata_file(const char *path, LoraConfigMeta *out) {
+    if (!path || !out || !file_exists_regular(path)) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+
+    uint8_t len_le[8];
+    if (fread(len_le, 1, 8, f) != 8) {
+        fclose(f);
+        return false;
+    }
+    uint64_t hdr_len = 0;
+    for (int i = 0; i < 8; i++) hdr_len |= ((uint64_t)len_le[i]) << (i * 8);
+
+    struct stat fst;
+    if (hdr_len == 0 || hdr_len > (64ULL * 1024ULL * 1024ULL) ||
+        fstat(fileno(f), &fst) != 0 || fst.st_size < 8 ||
+        hdr_len > (uint64_t)fst.st_size - 8ULL) {
+        fclose(f);
+        return false;
+    }
+
+    char *hdr = (char *)malloc((size_t)hdr_len);
+    if (!hdr) {
+        fclose(f);
+        return false;
+    }
+    size_t nread = fread(hdr, 1, (size_t)hdr_len, f);
+    fclose(f);
+    bool ok = (nread == (size_t)hdr_len) && parse_st_header_lora_metadata(hdr, (size_t)hdr_len, out);
+    free(hdr);
+    return ok;
 }
 
 static int discover_adapter_in_dir(const char *dir, char *out_path, size_t out_cap) {
@@ -865,7 +1005,9 @@ static TriPiLoraAdapter *lora_open_single(const char *path_or_dir, float scale_o
     }
 
     LoraConfigMeta cfg;
-    read_sibling_lora_config(cfg_dir, &cfg);
+    if (!read_sibling_lora_config(cfg_dir, &cfg)) {
+        (void)read_safetensors_lora_metadata_file(file_path, &cfg);
+    }
 
     TriPiSafetensors *st = tripi_st_open(file_path, err_buf, err_cap);
     if (!st) {
@@ -1020,8 +1162,13 @@ TriPiLoraAdapter *tripi_lora_open_buffer(const uint8_t *st_buf, size_t st_size,
 
     LoraConfigMeta cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.alpha = (double)alpha_override;
-    cfg.use_rslora = rslora ? 1 : 0;
+    if (alpha_override > 0.0f) {
+        cfg.alpha = (double)alpha_override;
+        cfg.use_rslora = rslora ? 1 : 0;
+    } else {
+        (void)read_safetensors_lora_metadata_buf(st_buf, st_size, &cfg);
+        if (rslora) cfg.use_rslora = 1;
+    }
 
     TriPiLoraAdapter *ad = lora_build_from_st(st, &cfg, scale_override,
                                               expected_nl, expected_H, expected_FF,

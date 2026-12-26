@@ -690,13 +690,15 @@ static void route_video_delete(TriPiHttpConn *conn, const TriPiHttpReq *req, voi
         return;
     }
 
+    bool cancel_req = (snap.status == TRIPI_VIDEO_JOB_RUNNING ||
+                       snap.status == TRIPI_VIDEO_JOB_CANCELLED);
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 256u);
     tripi_jb_puts(&jb, "{\"id\":");
     tripi_jb_cstr(&jb, snap.job_id);
     tripi_jb_puts(&jb, ",\"object\":\"video.generation\",\"status\":");
     tripi_jb_cstr(&jb, tripi_video_job_status_str(snap.status));
-    tripi_jb_puts(&jb, ",\"cancel_requested\":true}");
+    tripi_jb_printf(&jb, ",\"cancel_requested\":%s}", cancel_req ? "true" : "false");
     (void)tripi_http_conn_send_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
     video_note_result(st, true);

@@ -241,8 +241,9 @@ static void build_tiny_whisper_weights(float **out_emb, float **out_dpos,
 
     /* Assign clean unit-like orthogonal signatures for key tokens within D >= 16 */
     /* Zero-mean vectors so LayerNorm preserves exact direction! */
-    const int key_toks[] = { 0, 1, 3, 18, 20, 21, 28, 30 };
+    const int key_toks[] = { 0, 1, 3, 18, 20, 21, 28, 30, 2 };
     for (size_t ki = 0; ki < sizeof(key_toks) / sizeof(key_toks[0]); ki++) {
+        if (ki * 2u + 1u >= D) break;
         int tok = key_toks[ki];
         float *row = emb + (size_t)tok * D;
         row[ki * 2u + 0u] =  1.0f;
@@ -266,6 +267,12 @@ static void build_tiny_whisper_weights(float **out_emb, float **out_dpos,
         SET_TARGET(4, 1);  /* -> " world" */
         SET_TARGET(5, 3);  /* -> "!" */
         SET_TARGET(6, 18); /* -> <|endoftext|> */
+        if (D >= 20u && max_tgt >= 11u) {
+            /* Prompt-conditioned positions after [sot_prev, 0, 1, 3, SOT, en, task, notimestamps] (8 toks -> pos 7) */
+            SET_TARGET(7, 2);  /* -> " test" */
+            SET_TARGET(8, 3);  /* -> "!" */
+            SET_TARGET(9, 18); /* -> <|endoftext|> */
+        }
     }
     #undef SET_TARGET
 
@@ -1396,6 +1403,286 @@ static void test_concurrent_tsan(const TriPiWhisper *w, const TriPiKokoro *k) {
     free(wav);
 }
 
+/* ============================================================================
+ * Suite 6: Codex Review S5-F1 / S5-F2 / S5-F7 / S5-F8 / S5-F9 Targeted Tests
+ * ============================================================================ */
+
+static void test_codex_s5_audio_fixes(const char *tmp_root, const TriPiWhisper *w_base, const TriPiKokoro *k) {
+    char err[256] = {0};
+
+    /* 1. S5-F1: tripi_kokoro_ipa_to_tokens reports TRIPI_AUDIO_ERR_BUFFER_LIMIT
+     *    instead of silently truncating past max_ids, and synthesize_stream splits
+     *    expanded IPA > max_toks cleanly without dropping trailing speech. */
+    {
+        int32_t small_ids[4];
+        size_t n_small = 0u;
+        TriPiAudioError trc = tripi_kokoro_ipa_to_tokens(
+            NULL, "h\xc9\x99l\xcb\x88O w\xcb\x88\xc9\x9c\xc9\xb9ld!", small_ids, 4u, &n_small);
+        CHECK(trc == TRIPI_AUDIO_ERR_BUFFER_LIMIT && n_small == 4u,
+              "S5-F1: tripi_kokoro_ipa_to_tokens detects unconsumed IPA past max_ids");
+
+        /* Short raw string (<360 bytes) whose number expansion exceeds tiny Kokoro's max_toks=62 */
+        const char *num_heavy = "123456789 987654321 456789123 789123456";
+        char *exp_ipa = NULL;
+        size_t exp_ipa_len = 0u;
+        CHECK(tripi_kokoro_text_to_ipa(k, num_heavy, false, &exp_ipa, &exp_ipa_len) == TRIPI_AUDIO_OK &&
+              exp_ipa_len > 100u,
+              "S5-F1: short numeric text expands to long IPA exceeding single-chunk token cap");
+        free(exp_ipa);
+
+        TriPiKokoroSynthOptions sopt;
+        tripi_kokoro_synth_options_default(&sopt);
+        sopt.voice = "af_heart";
+        uint32_t chunks = 0u;
+        size_t total_samp = 0u;
+        TriPiAudioError src = tripi_kokoro_synthesize_stream(
+            k, num_heavy, &sopt, test_count_stream_cb, &chunks, NULL, &total_samp, err, sizeof(err));
+        CHECK(src == TRIPI_AUDIO_OK && chunks >= 2u && total_samp > 0u,
+              "S5-F1: synthesize_stream splits expanded IPA > max_toks into multiple chunks");
+
+        /* Compare single-chunk prefix vs full string to confirm trailing speech is synthesized */
+        uint32_t chunks_one = 0u;
+        size_t samp_one = 0u;
+        src = tripi_kokoro_synthesize_stream(
+            k, "123456789", &sopt, test_count_stream_cb, &chunks_one, NULL, &samp_one, err, sizeof(err));
+        CHECK(src == TRIPI_AUDIO_OK && total_samp > samp_one * 2u,
+              "S5-F1: trailing speech past max_toks cap is synthesized rather than dropped");
+    }
+
+    /* 2. S5-F7: kk_find_sentence_split backtracks over UTF-8 continuation bytes
+     *    on hard split so multi-byte IPA code points at byte 360 are never bisected. */
+    {
+        /* 'h' (1B) + 220 * "ə" (0xC9 0x99, 2B each) = 441 bytes; byte 360 is 0x99 (continuation)! */
+        char ipa_u8[512];
+        size_t p = 0u;
+        ipa_u8[p++] = 'h';
+        for (int i = 0; i < 220; i++) {
+            ipa_u8[p++] = (char)0xC9;
+            ipa_u8[p++] = (char)0x99;
+        }
+        ipa_u8[p] = '\0';
+
+        TriPiKokoroSynthOptions sopt;
+        tripi_kokoro_synth_options_default(&sopt);
+        sopt.voice = "af_heart";
+        sopt.phonemes_mode = true;
+        uint32_t u8_chunks = 0u;
+        size_t u8_samples = 0u;
+        TriPiAudioError urc = tripi_kokoro_synthesize_stream(
+            k, ipa_u8, &sopt, test_count_stream_cb, &u8_chunks, NULL, &u8_samples, err, sizeof(err));
+        CHECK(urc == TRIPI_AUDIO_OK && u8_chunks >= 4u && u8_samples > 0u,
+              "S5-F7: hard split at byte 360 cleanly splits multi-byte UTF-8 IPA without bisecting");
+    }
+
+    /* 3. S5-F2: Whisper opt->prompt conditioning prepends bounded sot_prev_id + prompt tokens */
+    {
+        char pdir[512];
+        snprintf(pdir, sizeof(pdir), "%s/whisper_prompt_cond", tmp_root);
+        CHECK(write_tiny_whisper_hf_dir(pdir, 0, 80u, 24u, 1u, 1u, 2u, 48u, 20u, 32u, false),
+              "S5-F2: write tiny D=24 prompt-conditioning Whisper checkpoint");
+        TriPiWhisper *wp = NULL;
+        CHECK(tripi_whisper_load(pdir, NULL, &wp, err, sizeof(err)) == TRIPI_AUDIO_OK && wp != NULL,
+              "S5-F2: load prompt-conditioning Whisper checkpoint");
+
+        size_t wav_len = 0u;
+        uint8_t *wav = make_sine_wav(16000u, 0.25, 440.0, &wav_len);
+
+        TriPiWhisperDecodeOptions dopt;
+        tripi_whisper_decode_options_default(&dopt);
+        TriPiAsrResult res;
+        CHECK(tripi_whisper_transcribe_wav(wp, wav, wav_len, &dopt, NULL, &res, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+              res.text && strcmp(res.text, "Hello world!") == 0,
+              "S5-F2: unprompted decode produces baseline 'Hello world!'");
+        tripi_audio_asr_result_free(&res);
+
+        /* Prompt "Hello world!" -> [sot_prev, 0, 1, 3, SOT, en, transcribe, notimestamps] -> pos 7 -> "test!" */
+        dopt.prompt = "Hello world!";
+        CHECK(tripi_whisper_transcribe_wav(wp, wav, wav_len, &dopt, NULL, &res, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+              res.text && strcmp(res.text, "test!") == 0,
+              "S5-F2: opt->prompt tokenizes and prepends sot_prev + prompt tokens before SOT");
+        tripi_audio_asr_result_free(&res);
+
+        /* Oversized prompt (> max_target_positions/2 = 16 tokens) stays strictly bounded */
+        char long_prompt[1024];
+        long_prompt[0] = '\0';
+        for (int i = 0; i < 40; i++) strncat(long_prompt, "Hello world! ", sizeof(long_prompt) - strlen(long_prompt) - 1u);
+        dopt.prompt = long_prompt;
+        CHECK(tripi_whisper_transcribe_wav(wp, wav, wav_len, &dopt, NULL, &res, err, sizeof(err)) == TRIPI_AUDIO_OK,
+              "S5-F2: oversized opt->prompt safely bounded to <= max_target_positions / 2");
+        tripi_audio_asr_result_free(&res);
+
+        /* Verify HTTP route honors prompt via both multipart and raw audio/wav query param */
+        TriPiHttpTransport tp = { NULL, -1, 4u * 1024u * 1024u, NULL };
+        TriPiHttpRouter router;
+        tripi_http_router_init(&router, &tp);
+        TriPiAudioRoutesState *st = tripi_server_audio_routes_create(NULL, err, sizeof(err));
+        CHECK(st && tripi_server_audio_routes_set_whisper(st, wp, NULL) == 0 &&
+              tripi_server_audio_routes_register(&router, st) == 0,
+              "S5-F2: mount prompt-conditioning Whisper on HTTP audio routes");
+
+        char hdr_buf[512];
+        int hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+                            "POST /v1/audio/transcriptions?prompt=Hello+world%%21 HTTP/1.1\r\n"
+                            "Host: localhost\r\nContent-Type: audio/wav\r\nContent-Length: %zu\r\n\r\n",
+                            wav_len);
+        uint8_t *raw_req = (uint8_t *)malloc((size_t)hlen + wav_len);
+        memcpy(raw_req, hdr_buf, (size_t)hlen);
+        memcpy(raw_req + hlen, wav, wav_len);
+        size_t rlen = 0u;
+        char *resp = dispatch_raw_http(&router, raw_req, (size_t)hlen + wav_len, &rlen);
+        CHECK(resp && strstr(resp, "HTTP/1.1 200 OK") != NULL &&
+              strstr(resp, "\"text\":\"test!\"") != NULL,
+              "S5-F2: HTTP /v1/audio/transcriptions honors prompt conditioning end-to-end");
+        free(resp);
+        free(raw_req);
+        tripi_server_audio_routes_destroy(st);
+        free(wav);
+        tripi_whisper_free(wp);
+    }
+
+    /* 4. S5-F8: RFC 2046 multipart boundary framing skips embedded false boundary bytes in binary WAV */
+    {
+        TriPiHttpTransport tp = { NULL, -1, 4u * 1024u * 1024u, NULL };
+        TriPiHttpRouter router;
+        tripi_http_router_init(&router, &tp);
+        TriPiAudioRoutesState *st = tripi_server_audio_routes_create(NULL, err, sizeof(err));
+        CHECK(st && tripi_server_audio_routes_set_whisper(st, w_base, NULL) == 0 &&
+              tripi_server_audio_routes_register(&router, st) == 0,
+              "S5-F8: mount Whisper on audio routes for multipart framing test");
+
+        size_t wav_len = 0u;
+        uint8_t *wav = make_sine_wav(16000u, 0.25, 440.0, &wav_len);
+        /* Inject embedded false delimiter patterns directly into PCM payload bytes! */
+        const char *poison = "--tripiBnd\r\n--tripiBndXYZ\r\n--tripiBnd--BAD";
+        size_t plen = strlen(poison);
+        CHECK(wav && wav_len > 120u + plen, "S5-F8: WAV large enough to embed false boundary bytes");
+        memcpy(wav + 100u, poison, plen);
+
+        const char *mp_pre  = "preamble --tripiBndFAKE\r\n";
+        const char *mp_head =
+            "--tripiBnd   \r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n";
+        const char *mp_tail = "\r\n--tripiBnd--\r\n";
+        size_t mp_len = strlen(mp_pre) + strlen(mp_head) + wav_len + strlen(mp_tail);
+        char hdr_buf[512];
+        int hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+                            "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n"
+                            "Content-Type: multipart/form-data; boundary=tripiBnd\r\n"
+                            "Content-Length: %zu\r\n\r\n", mp_len);
+        uint8_t *req = (uint8_t *)malloc((size_t)hlen + mp_len);
+        size_t off = 0u;
+        memcpy(req + off, hdr_buf, (size_t)hlen); off += (size_t)hlen;
+        memcpy(req + off, mp_pre,  strlen(mp_pre)); off += strlen(mp_pre);
+        memcpy(req + off, mp_head, strlen(mp_head)); off += strlen(mp_head);
+        memcpy(req + off, wav,     wav_len); off += wav_len;
+        memcpy(req + off, mp_tail, strlen(mp_tail)); off += strlen(mp_tail);
+
+        size_t rlen = 0u;
+        char *resp = dispatch_raw_http(&router, req, off, &rlen);
+        CHECK(resp && strstr(resp, "HTTP/1.1 200 OK") != NULL &&
+              strstr(resp, "\"text\":\"Hello world!\"") != NULL,
+              "S5-F8: multipart parser skips embedded false boundary bytes in binary WAV payload");
+        free(resp);
+        free(req);
+
+        /* Missing closing boundary must be rejected with 400 Bad Request */
+        const char *mp_unclosed =
+            "--tripiBnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n";
+        const char *mp_no_close = "\r\n--tripiBnd\r\n";
+        size_t bad_len = strlen(mp_unclosed) + wav_len + strlen(mp_no_close);
+        hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+                        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\n"
+                        "Content-Type: multipart/form-data; boundary=tripiBnd\r\n"
+                        "Content-Length: %zu\r\n\r\n", bad_len);
+        req = (uint8_t *)malloc((size_t)hlen + bad_len);
+        off = 0u;
+        memcpy(req + off, hdr_buf, (size_t)hlen); off += (size_t)hlen;
+        memcpy(req + off, mp_unclosed, strlen(mp_unclosed)); off += strlen(mp_unclosed);
+        memcpy(req + off, wav, wav_len); off += wav_len;
+        memcpy(req + off, mp_no_close, strlen(mp_no_close)); off += strlen(mp_no_close);
+        resp = dispatch_raw_http(&router, req, off, &rlen);
+        CHECK(resp && strstr(resp, "HTTP/1.1 400 Bad Request") != NULL,
+              "S5-F8: multipart payload missing closing boundary rejected with 400");
+        free(resp);
+        free(req);
+        free(wav);
+        tripi_server_audio_routes_destroy(st);
+    }
+
+    /* 5. S5-F9: Streaming /v1/audio/speech enforces max_output_bytes strictly even when
+     *    bytes_sent == max_output_bytes (rem == 0 must NEVER reset to default cap). */
+    {
+        /* Measure exact PCM byte length of chunk 0 ("Hello world.") */
+        TriPiKokoroSynthOptions sopt;
+        tripi_kokoro_synth_options_default(&sopt);
+        sopt.voice = "af_heart";
+        float *c0_pcm = NULL;
+        size_t c0_samp = 0u;
+        CHECK(tripi_kokoro_synthesize_pcm(k, "Hello world.", &sopt, NULL, &c0_pcm, &c0_samp, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+              c0_samp > 0u,
+              "S5-F9: measure exact chunk 0 PCM size");
+        free(c0_pcm);
+        size_t chunk0_bytes = c0_samp * 2u;
+
+        TriPiTtsCapability tight_cap;
+        CHECK(tripi_kokoro_fill_capability(k, &tight_cap) == TRIPI_AUDIO_OK,
+              "S5-F9: fill Kokoro capability");
+
+        /* Subtest A: max_output_bytes < chunk0_bytes -> rejected BEFORE committing HTTP 200 headers */
+        TriPiHttpTransport tp = { NULL, -1, 4u * 1024u * 1024u, NULL };
+        TriPiHttpRouter router;
+        tripi_http_router_init(&router, &tp);
+        TriPiAudioRoutesState *st = tripi_server_audio_routes_create(NULL, err, sizeof(err));
+        tight_cap.max_output_bytes = chunk0_bytes / 2u;
+        CHECK(st && tripi_server_audio_routes_set_kokoro(st, k, &tight_cap) == 0 &&
+              tripi_server_audio_routes_register(&router, st) == 0,
+              "S5-F9: mount Kokoro with tight chunk-0 output cap");
+
+        const char *sp_body =
+            "{\"model\":\"kokoro-82m\",\"input\":\"Hello world.\",\"voice\":\"af_heart\","
+            "\"response_format\":\"pcm\",\"stream\":true}";
+        char hdr_buf[1024];
+        int hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+                            "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\n"
+                            "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                            strlen(sp_body), sp_body);
+        size_t rlen = 0u;
+        char *resp = dispatch_raw_http(&router, (const uint8_t *)hdr_buf, (size_t)hlen, &rlen);
+        CHECK(resp && strstr(resp, "HTTP/1.1 200 OK") == NULL && strstr(resp, "\"error\"") != NULL,
+              "S5-F9: chunk 0 exceeding max_output_bytes rejected before HTTP 200 stream headers");
+        free(resp);
+
+        /* Subtest B: max_output_bytes == chunk0_bytes -> chunk 0 exhausts exact cap (rem == 0),
+         *            chunk 1 MUST abort with TRIPI_AUDIO_ERR_BUFFER_LIMIT (no final 0\r\n\r\n)! */
+        tight_cap.max_output_bytes = chunk0_bytes;
+        CHECK(tripi_server_audio_routes_set_kokoro(st, k, &tight_cap) == 0,
+              "S5-F9: update Kokoro cap to exact chunk-0 byte size");
+
+        /* Input > 360 chars with first sentence "Hello world." so chunk 0 == chunk0_bytes
+         * and chunk 1 attempts to stream additional samples when bytes_sent == max_output_bytes! */
+        const char *two_chunk_body =
+            "{\"model\":\"kokoro-82m\",\"input\":"
+            "\"Hello world. "
+            "The quick brown fox jumps over the lazy dog again and again to ensure we cross "
+            "the sentence chunk boundary cleanly in pure C eleven. "
+            "Kokoro synthesizes natural twenty four kilohertz audio in pure C eleven. "
+            "Whisper transcribes multilingual speech accurately on heterogeneous silicon. "
+            "Numbers normalize cleanly without external dependencies. "
+            "This extra sentence forces a second chunk.\","
+            "\"voice\":\"af_heart\",\"response_format\":\"pcm\",\"stream\":true}";
+        hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+                        "POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\n"
+                        "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                        strlen(two_chunk_body), two_chunk_body);
+        resp = dispatch_raw_http(&router, (const uint8_t *)hdr_buf, (size_t)hlen, &rlen);
+        bool has_clean_eof = (resp && rlen >= 7u && memcmp(resp + rlen - 7u, "\r\n0\r\n\r\n", 7u) == 0);
+        CHECK(resp && !has_clean_eof,
+              "S5-F9: chunk 1 after bytes_sent == max_output_bytes aborts stream instead of resetting cap");
+        free(resp);
+        tripi_server_audio_routes_destroy(st);
+    }
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wk_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -1417,6 +1704,7 @@ int main(void) {
 
     if (w && k) {
         test_server_routes_audio(w, k);
+        test_codex_s5_audio_fixes(tmp_root, w, k);
         test_concurrent_tsan(w, k);
     }
 

@@ -1123,6 +1123,8 @@ void tripi_video_queue_config_default(TriPiVideoJobQueueConfig *cfg) {
 
 typedef struct {
     bool                  in_use;
+    bool                  completion_committed;
+    uint32_t              waiter_pins;
     uint64_t              seq;
     TriPiVideoCancelToken cancel;
 
@@ -1293,16 +1295,25 @@ static void *video_queue_worker_main(void *arg) {
         char dl_url[TRIPI_VIDEO_URL_MAX]    = {0};
         char poster_id[TRIPI_VIDEO_JOB_ID_MAX] = {0};
         char poster_url[TRIPI_VIDEO_URL_MAX]   = {0};
-        if (rc == TRIPI_VIDEO_OK && on_complete_fn) {
-            on_complete_fn(job_id_copy, tenant_copy, &out,
-                           art_id, dl_url, poster_id, poster_url,
-                           on_complete_ctx);
-        }
 
+        /* Atomically commit completion vs cancellation under q->mu BEFORE
+         * invoking on_complete_fn so a late cancel can never orphan published
+         * artifacts in TriPiArtifactStore. */
         pthread_mutex_lock(&q->mu);
         e = &q->jobs[slot];
-        e->snap.finished_at = (int64_t)time(NULL);
-        if (rc == TRIPI_VIDEO_OK && !tripi_video_cancel_is_set(&e->cancel)) {
+        bool commit_ok = (rc == TRIPI_VIDEO_OK && !q->stopping &&
+                          !tripi_video_cancel_is_set(&e->cancel));
+        if (commit_ok) {
+            e->completion_committed = true;
+            if (on_complete_fn) {
+                pthread_mutex_unlock(&q->mu);
+                on_complete_fn(job_id_copy, tenant_copy, &out,
+                               art_id, dl_url, poster_id, poster_url,
+                               on_complete_ctx);
+                pthread_mutex_lock(&q->mu);
+                e = &q->jobs[slot];
+            }
+            e->snap.finished_at = (int64_t)time(NULL);
             tripi_video_async_output_free(&e->output);
             e->output = out;
             e->snap.status   = TRIPI_VIDEO_JOB_COMPLETED;
@@ -1332,9 +1343,12 @@ static void *video_queue_worker_main(void *arg) {
             e->snap.peak_rss_stage3_bytes = e->output.peak_rss_stage3_bytes;
             e->snap.steps_executed        = e->output.steps_executed;
             e->snap.teacache_skipped      = e->output.teacache_skipped;
+            e->completion_committed       = false;
         } else {
+            e->snap.finished_at = (int64_t)time(NULL);
             tripi_video_async_output_free(&out);
-            if (rc == TRIPI_VIDEO_ERR_CANCELLED || tripi_video_cancel_is_set(&e->cancel)) {
+            if (rc == TRIPI_VIDEO_ERR_CANCELLED || q->stopping ||
+                tripi_video_cancel_is_set(&e->cancel)) {
                 e->snap.status = TRIPI_VIDEO_JOB_CANCELLED;
                 snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s",
                          err_buf[0] ? err_buf : "video job cancelled");
@@ -1414,7 +1428,7 @@ void tripi_video_queue_destroy(TriPiVideoJobQueue *q) {
     pthread_mutex_lock(&q->mu);
     q->stopping = true;
     for (uint32_t i = 0u; i < q->max_jobs; i++) {
-        if (q->jobs[i].in_use) {
+        if (q->jobs[i].in_use && !q->jobs[i].completion_committed) {
             tripi_video_cancel_signal(&q->jobs[i].cancel);
         }
     }
@@ -1439,13 +1453,14 @@ void tripi_video_queue_destroy(TriPiVideoJobQueue *q) {
 }
 
 static int video_queue_find_slot_locked(TriPiVideoJobQueue *q) {
-    /* Prefer an unused slot; otherwise evict oldest terminal job. */
+    /* Prefer an unused slot; otherwise evict oldest unpinned terminal job. */
     for (uint32_t i = 0u; i < q->max_jobs; i++) {
         if (!q->jobs[i].in_use) return (int)i;
     }
     int best = -1;
     uint64_t best_seq = UINT64_MAX;
     for (uint32_t i = 0u; i < q->max_jobs; i++) {
+        if (q->jobs[i].waiter_pins > 0u || q->jobs[i].completion_committed) continue;
         TriPiVideoJobStatus st = q->jobs[i].snap.status;
         if (st == TRIPI_VIDEO_JOB_COMPLETED ||
             st == TRIPI_VIDEO_JOB_FAILED ||
@@ -1462,6 +1477,7 @@ static int video_queue_find_slot_locked(TriPiVideoJobQueue *q) {
 
 static TriPiVideoError video_queue_submit_internal(TriPiVideoJobQueue *q,
                                                    const TriPiVideoAsyncReq *req,
+                                                   bool pin_for_sync,
                                                    uint32_t *out_slot,
                                                    uint64_t *out_seq,
                                                    TriPiVideoJobSnapshot *out_snap,
@@ -1532,6 +1548,7 @@ static TriPiVideoError video_queue_submit_internal(TriPiVideoJobQueue *q,
     VideoJobEntry *e = &q->jobs[slot];
     memset(e, 0, sizeof(*e));
     e->in_use          = true;
+    e->waiter_pins     = pin_for_sync ? 1u : 0u;
     e->seq             = seq;
     e->prompt          = prompt_dup;
     e->negative_prompt = neg_dup;
@@ -1583,7 +1600,7 @@ TriPiVideoError tripi_video_queue_submit(TriPiVideoJobQueue *q,
                                          TriPiVideoJobSnapshot *out_snap,
                                          char *err,
                                          size_t err_cap) {
-    return video_queue_submit_internal(q, req, NULL, NULL, out_snap, err, err_cap);
+    return video_queue_submit_internal(q, req, false, NULL, NULL, out_snap, err, err_cap);
 }
 
 TriPiVideoError tripi_video_queue_run_sync(TriPiVideoJobQueue *q,
@@ -1593,7 +1610,7 @@ TriPiVideoError tripi_video_queue_run_sync(TriPiVideoJobQueue *q,
                                            size_t err_cap) {
     uint32_t slot = 0u;
     uint64_t seq  = 0u;
-    TriPiVideoError rc = video_queue_submit_internal(q, req, &slot, &seq, out_snap, err, err_cap);
+    TriPiVideoError rc = video_queue_submit_internal(q, req, true, &slot, &seq, out_snap, err, err_cap);
     if (rc != TRIPI_VIDEO_OK) return rc;
 
     pthread_mutex_lock(&q->mu);
@@ -1612,6 +1629,7 @@ TriPiVideoError tripi_video_queue_run_sync(TriPiVideoJobQueue *q,
             if (st != TRIPI_VIDEO_JOB_COMPLETED && e->snap.error_message[0]) {
                 set_err(err, err_cap, "%s", e->snap.error_message);
             }
+            if (e->waiter_pins > 0u) e->waiter_pins--;
             pthread_mutex_unlock(&q->mu);
             if (st == TRIPI_VIDEO_JOB_COMPLETED) return TRIPI_VIDEO_OK;
             if (st == TRIPI_VIDEO_JOB_CANCELLED) return TRIPI_VIDEO_ERR_CANCELLED;
@@ -1697,12 +1715,43 @@ TriPiVideoError tripi_video_queue_cancel(TriPiVideoJobQueue *q,
         pthread_mutex_unlock(&q->mu);
         return TRIPI_VIDEO_ERR_INVALID_ARG;
     }
-    tripi_video_cancel_signal(&e->cancel);
+    if (e->completion_committed) {
+        /* Completion has already linearized before this cancel; wait for
+         * on_complete_fn publication (unless called on the worker thread) and
+         * return the completed snapshot without orphaning artifacts. */
+        if (!pthread_equal(pthread_self(), q->worker)) {
+            e->waiter_pins++;
+            while (e->completion_committed) {
+                pthread_cond_wait(&q->cv_done, &q->mu);
+            }
+            if (out_snap) *out_snap = e->snap;
+            if (e->waiter_pins > 0u) e->waiter_pins--;
+            pthread_mutex_unlock(&q->mu);
+            return TRIPI_VIDEO_OK;
+        }
+        if (out_snap) *out_snap = e->snap;
+        pthread_mutex_unlock(&q->mu);
+        return TRIPI_VIDEO_OK;
+    }
     if (e->snap.status == TRIPI_VIDEO_JOB_QUEUED) {
+        tripi_video_cancel_signal(&e->cancel);
+        uint32_t slot = (uint32_t)(e - q->jobs);
+        uint32_t write_k = 0u;
+        for (uint32_t read_k = 0u; read_k < q->pending_count; read_k++) {
+            uint32_t cur_slot = q->pending_idx[(q->pending_head + read_k) % q->max_queued];
+            if (cur_slot == slot) continue;
+            q->pending_idx[(q->pending_head + write_k) % q->max_queued] = cur_slot;
+            write_k++;
+        }
+        q->pending_count = write_k;
+        q->pending_tail  = (q->pending_head + q->pending_count) % q->max_queued;
+
         e->snap.status      = TRIPI_VIDEO_JOB_CANCELLED;
         e->snap.finished_at = (int64_t)time(NULL);
         snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s", "video job cancelled");
         pthread_cond_broadcast(&q->cv_done);
+    } else if (e->snap.status == TRIPI_VIDEO_JOB_RUNNING) {
+        tripi_video_cancel_signal(&e->cancel);
     }
     if (out_snap) *out_snap = e->snap;
     pthread_mutex_unlock(&q->mu);
