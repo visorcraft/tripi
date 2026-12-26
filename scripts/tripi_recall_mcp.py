@@ -44,6 +44,7 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _CONV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,126}$")
 _ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _FORBIDDEN_PATH_KEYS = frozenset({"db_dir", "store_path", "recall_db", "scope_dir"})
 
 TOOLS = [
@@ -162,6 +163,15 @@ def has_reserved_ep_prefix(value: str) -> bool:
 
 def has_path_traversal(path: str) -> bool:
     if "\x00" in path:
+        return True
+    stripped = path.lstrip()
+    if (
+        os.path.isabs(path)
+        or os.path.isabs(stripped)
+        or path.startswith(("/", "\\"))
+        or stripped.startswith(("/", "\\"))
+        or bool(_WIN_DRIVE_RE.match(stripped))
+    ):
         return True
     for part in re.split(r"[/\\]", path):
         if part == "..":

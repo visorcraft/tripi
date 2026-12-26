@@ -67,8 +67,10 @@ extern "C" {
 #define TRIPI_HTTP_ROUTE_INFERENCE       (1u << 4) /* inference route rejected during DRAINING */
 
 typedef enum {
-    TRIPI_HTTP_ERR_SHAPE_OPENAI = 0,
-    TRIPI_HTTP_ERR_SHAPE_OLLAMA = 1,
+    TRIPI_HTTP_ERR_SHAPE_OPENAI    = 0,
+    TRIPI_HTTP_ERR_SHAPE_OLLAMA    = 1,
+    TRIPI_HTTP_ERR_SHAPE_ANTHROPIC = 2,
+    TRIPI_HTTP_ERR_SHAPE_GEMINI    = 3,
 } TriPiHttpErrorShape;
 
 typedef enum {
@@ -208,6 +210,21 @@ typedef struct {
     bool     has_cors_req_headers;
     bool     cors_req_headers_dup;
     bool     cors_req_headers_truncated;
+
+    /* Protocol-specific live headers (Gemini x-goog-api-key, Anthropic version/beta;
+     * cleared & securely zeroed in tripi_http_req_free). */
+    char     goog_api_key_hdr[256];
+    bool     has_goog_api_key_hdr;
+    bool     goog_api_key_hdr_dup;
+    bool     goog_api_key_hdr_truncated;
+    char     anthropic_version_hdr[64];
+    bool     has_anthropic_version_hdr;
+    bool     anthropic_version_hdr_dup;
+    bool     anthropic_version_hdr_truncated;
+    char     anthropic_beta_hdr[256];
+    bool     has_anthropic_beta_hdr;
+    bool     anthropic_beta_hdr_dup;
+    bool     anthropic_beta_hdr_truncated;
 } TriPiHttpReq;
 
 #define TRIPI_HTTP_REQ_HAS_MODEL_SELECTOR 1

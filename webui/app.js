@@ -30,6 +30,7 @@
 
   /* DOM references */
   const elBaseUrl = document.getElementById("base-url-input");
+  const elBaseUrlHint = document.getElementById("base-url-hint");
   const elHealthBadge = document.getElementById("health-badge");
   const elReadyBadge = document.getElementById("ready-badge");
   const elCheckStatusBtn = document.getElementById("check-status-btn");
@@ -83,16 +84,20 @@
     return "conv-" + hex;
   }
 
-  function defaultBaseUrl() {
+  function isHttpServedOrigin() {
     const proto = window.location && window.location.protocol;
-    if (proto === "http:" || proto === "https:") {
+    return proto === "http:" || proto === "https:";
+  }
+
+  function defaultBaseUrl() {
+    if (isHttpServedOrigin()) {
       return window.location.origin;
     }
     return "http://127.0.0.1:8080";
   }
 
   function getValidatedBaseUrl() {
-    const raw = (elBaseUrl.value || "").trim().replace(/\/+$/, "");
+    const raw = (elBaseUrl.value || (isHttpServedOrigin() ? window.location.origin : "")).trim().replace(/\/+$/, "");
     let parsed;
     try {
       parsed = new URL(raw);
@@ -105,7 +110,14 @@
     if (parsed.username || parsed.password) {
       throw new Error("Credentials must never be embedded in Server Base URL.");
     }
-    return parsed.origin;
+    if (isHttpServedOrigin() && parsed.origin !== window.location.origin) {
+      throw new Error(
+        "Cross-origin Server Base URL is blocked: same-origin (" +
+        window.location.origin +
+        ") is enforced by server CSP connect-src 'self'."
+      );
+    }
+    return isHttpServedOrigin() ? window.location.origin : parsed.origin;
   }
 
   function buildAuthHeaders(includeJsonContentType) {
@@ -120,7 +132,7 @@
       headers["X-Tenant-Id"] = tenantId;
     }
     if (conversationId) {
-      headers["X-TriPi-Conversation-Id"] = conversationId;
+      headers["X-Conversation-Id"] = conversationId;
     }
     return headers;
   }
@@ -526,11 +538,13 @@
       const fileName = typeof data.filename === "string" && data.filename ? data.filename : file.name;
       const fileBytes = typeof data.bytes === "number" ? data.bytes : file.size;
 
+      const inferredType = file.type ||
+        (fileName.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream");
       pendingAttachments.push({
         id: fileId,
         filename: fileName,
         bytes: fileBytes,
-        contentType: file.type || "application/pdf"
+        contentType: inferredType
       });
       renderAttachmentsBar();
       elUploadStatus.textContent = "Uploaded: " + fileId;
@@ -549,6 +563,14 @@
     }
   }
 
+  function isPdfAttachment(att) {
+    if (!att) return false;
+    const ct = typeof att.contentType === "string" ? att.contentType.toLowerCase().trim() : "";
+    if (ct === "application/pdf") return true;
+    const fn = typeof att.filename === "string" ? att.filename.toLowerCase().trim() : "";
+    return fn.endsWith(".pdf");
+  }
+
   function buildApiMessagesPayload(historyMessages) {
     const out = [];
     const sysText = (elSystemPrompt.value || "").trim();
@@ -558,14 +580,45 @@
     for (let i = 0; i < historyMessages.length; i += 1) {
       const m = historyMessages[i];
       if (m.role !== "user" && m.role !== "assistant") continue;
-      let content = m.content;
       if (m.role === "user" && m.attachments && m.attachments.length > 0) {
-        const refs = m.attachments.map(function (a) {
-          return "[Attached artifact id=" + a.id + " filename=" + a.filename + "]";
-        }).join("\n");
-        content = refs + "\n\n" + content;
+        const pdfAttachments = [];
+        const otherAttachments = [];
+        for (let ai = 0; ai < m.attachments.length; ai += 1) {
+          if (isPdfAttachment(m.attachments[ai])) {
+            pdfAttachments.push(m.attachments[ai]);
+          } else {
+            otherAttachments.push(m.attachments[ai]);
+          }
+        }
+        let textContent = m.content || "";
+        if (otherAttachments.length > 0) {
+          const refs = otherAttachments.map(function (a) {
+            return "[Attached artifact id=" + a.id + " filename=" + a.filename + "]";
+          }).join("\n");
+          textContent = textContent ? (refs + "\n\n" + textContent) : refs;
+        }
+        if (pdfAttachments.length > 0) {
+          const parts = [];
+          for (let pi = 0; pi < pdfAttachments.length; pi += 1) {
+            const pa = pdfAttachments[pi];
+            parts.push({
+              type: "file",
+              file: {
+                file_id: pa.id,
+                filename: pa.filename
+              }
+            });
+          }
+          if (textContent) {
+            parts.push({ type: "text", text: textContent });
+          }
+          out.push({ role: m.role, content: parts });
+        } else {
+          out.push({ role: m.role, content: textContent });
+        }
+      } else {
+        out.push({ role: m.role, content: m.content });
       }
-      out.push({ role: m.role, content: content });
     }
     return out;
   }
@@ -639,9 +692,6 @@
       max_tokens: maxTokens,
       stream_options: { include_usage: true }
     };
-    if (attachmentsCopy && attachmentsCopy.length > 0) {
-      bodyObj.tripi_file_ids = attachmentsCopy.map(function (a) { return a.id; });
-    }
 
     const startedMs = performance.now();
     let finishReason = "";
@@ -990,5 +1040,19 @@
 
   /* Initialize clean session state */
   elBaseUrl.value = defaultBaseUrl();
+  if (isHttpServedOrigin()) {
+    elBaseUrl.readOnly = true;
+    elBaseUrl.placeholder = "Same-origin enforced by CSP (connect-src 'self')";
+    elBaseUrl.title = "Locked to " + window.location.origin + " (server CSP enforces connect-src 'self').";
+    if (elBaseUrlHint) {
+      elBaseUrlHint.textContent = "Locked to " + window.location.origin + " (enforced by server CSP connect-src 'self').";
+    }
+  } else {
+    elBaseUrl.readOnly = false;
+    elBaseUrl.title = "Custom server origin (editable when opened locally via file://).";
+    if (elBaseUrlHint) {
+      elBaseUrlHint.textContent = "Local file:// mode: custom http:// or https:// server origin enabled.";
+    }
+  }
   resetIsolatedSession("");
 })();

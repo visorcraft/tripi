@@ -83,7 +83,28 @@ HOP_BY_HOP_HEADERS: Set[str] = {
 }
 
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_MAX_CKPT_BODY_BYTES = 64 * 1024 * 1024 + 1024 * 1024  # 65 MiB (64 MiB framed envelope + headroom)
+DEFAULT_MAX_CONCURRENT_CONNECTIONS = 256
+DEFAULT_CLIENT_READ_TIMEOUT_S = 30.0
+DEFAULT_MAX_CHUNK_TRAILER_LINES = 32
+DEFAULT_MAX_CHUNK_TRAILER_BYTES = 16 * 1024  # 16 KiB
 DEFAULT_TRANSFER_MARGIN = 0.15
+
+# Untrusted client headers that MUST NEVER steer internal checkpoint migration
+# or pass through to upstream replicas as router-asserted control metadata.
+STRIPPED_CLIENT_CONTROL_HEADERS: Set[str] = {
+    "x-tripi-ckpt-source-replica",
+    "x-tripi-prefix-tokens",
+    "x-tripi-ckpt-migrated",
+    "x-tripi-ckpt-source-peer",
+    "x-tripi-ckpt-format",
+    "x-tripi-ckpt-hmac",
+    "x-tripi-ckpt-transfer-hmac",
+    "x-tripi-ckpt-peer",
+    "x-tripi-ckpt-timestamp",
+    "x-tripi-ckpt-magic",
+    "x-tripi-ckpt-generation",
+}
 
 
 # ============================================================================
@@ -187,6 +208,26 @@ def verify_token_constant_time(token: Optional[str], allowed_sha256_hex: Sequenc
         if hmac.compare_digest(presented, expected.encode("ascii")):
             matched = True
     return matched
+
+
+def resolve_verified_ckpt_tenant(
+    token: Optional[str],
+    key_hash_to_tenant: Dict[str, str],
+) -> Optional[str]:
+    """
+    Derive verified tenant identity exclusively from the router's own
+    credential-hash -> tenant map using constant-time digest comparisons.
+    NEVER trusts client-supplied X-Tenant-ID. Returns None (fail closed)
+    when unauthenticated or unmapped.
+    """
+    if not token or not key_hash_to_tenant:
+        return None
+    presented = sha256_hex(token.encode("utf-8")).encode("ascii")
+    matched_tenant: Optional[str] = None
+    for expected_hash, tenant_id in key_hash_to_tenant.items():
+        if hmac.compare_digest(presented, expected_hash.lower().encode("ascii")):
+            matched_tenant = tenant_id
+    return matched_tenant
 
 
 # ============================================================================
@@ -645,38 +686,46 @@ class ReplicaState:
 
 
 class ConsistentHashRing:
-    """Deterministic SHA-256 consistent-hash ring with virtual nodes."""
+    """Immutable deterministic SHA-256 consistent-hash ring with virtual nodes."""
 
     def __init__(self, replicas: Sequence[ReplicaState]) -> None:
         ring: List[Tuple[int, str]] = []
+        by_id: Dict[str, ReplicaState] = {}
         for r in replicas:
             vnodes = max(1, min(r.config.weight, 256))
             rid = r.config.replica_id
+            by_id[rid] = r
             for i in range(vnodes):
                 h = hashlib.sha256(f"{rid}#vn{i}".encode("utf-8")).digest()
                 ring.append((int.from_bytes(h[:8], "big"), rid))
         ring.sort(key=lambda item: (item[0], item[1]))
-        self._keys: List[int] = [k for k, _ in ring]
-        self._ids: List[str] = [rid for _, rid in ring]
-        self._by_id: Dict[str, ReplicaState] = {r.config.replica_id: r for r in replicas}
+        self._keys: Tuple[int, ...] = tuple(k for k, _ in ring)
+        self._ids: Tuple[str, ...] = tuple(rid for _, rid in ring)
+        self._n_replicas: int = len(by_id)
+        self._by_id: Dict[str, ReplicaState] = by_id
 
-    def rank(self, routing_key: str) -> List[ReplicaState]:
+    def rank_ids(self, routing_key: str) -> List[str]:
+        """Return replica IDs in deterministic consistent-hash order (lock-free)."""
         if not self._keys:
             return []
         digest = hashlib.sha256(routing_key.encode("utf-8")).digest()
         pos = int.from_bytes(digest[:8], "big")
         idx = bisect.bisect_left(self._keys, pos)
         seen: Set[str] = set()
-        ordered: List[ReplicaState] = []
+        ordered: List[str] = []
         n = len(self._keys)
+        target = self._n_replicas
         for off in range(n):
             rid = self._ids[(idx + off) % n]
             if rid not in seen:
                 seen.add(rid)
-                ordered.append(self._by_id[rid])
-                if len(ordered) == len(self._by_id):
+                ordered.append(rid)
+                if len(ordered) == target:
                     break
         return ordered
+
+    def rank(self, routing_key: str) -> List[ReplicaState]:
+        return [self._by_id[rid] for rid in self.rank_ids(routing_key)]
 
 
 @dataclass
@@ -685,6 +734,7 @@ class RouterConfig:
     port: int = 8080
     replicas: List[ReplicaConfig] = field(default_factory=list)
     allowed_key_hashes: List[str] = field(default_factory=list)
+    key_hash_to_tenant: Dict[str, str] = field(default_factory=dict)
     upstream_api_key: Optional[str] = None
     probe_interval_s: float = 2.0
     probe_timeout_s: float = 1.0
@@ -694,7 +744,12 @@ class RouterConfig:
     max_retries: int = 2
     connect_timeout_s: float = 2.0
     request_timeout_s: float = 60.0
+    client_read_timeout_s: float = DEFAULT_CLIENT_READ_TIMEOUT_S
+    max_concurrent_connections: int = DEFAULT_MAX_CONCURRENT_CONNECTIONS
+    max_chunk_trailer_lines: int = DEFAULT_MAX_CHUNK_TRAILER_LINES
+    max_chunk_trailer_bytes: int = DEFAULT_MAX_CHUNK_TRAILER_BYTES
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    max_ckpt_body_bytes: int = DEFAULT_MAX_CKPT_BODY_BYTES
     initial_probe: bool = True
     # Phase 5B (X5): Opt-in live cross-replica HTTP checkpoint migration
     enable_ckpt_transfer: bool = False
@@ -713,6 +768,28 @@ class RouterConfig:
     ckpt_kv_layout_compatible: bool = True
 
     def __post_init__(self) -> None:
+        if self.max_concurrent_connections < 1:
+            raise ValueError("max_concurrent_connections must be >= 1")
+        if not math.isfinite(self.client_read_timeout_s) or self.client_read_timeout_s <= 0.0:
+            raise ValueError("client_read_timeout_s must be finite and > 0")
+        if self.max_chunk_trailer_lines < 0:
+            raise ValueError("max_chunk_trailer_lines must be >= 0")
+        if self.max_chunk_trailer_bytes < 0:
+            raise ValueError("max_chunk_trailer_bytes must be >= 0")
+        if self.max_body_bytes < 1024:
+            raise ValueError("max_body_bytes must be >= 1024")
+        if self.max_ckpt_body_bytes < 1024:
+            raise ValueError("max_ckpt_body_bytes must be >= 1024")
+        norm_map: Dict[str, str] = {}
+        for khash, tid in self.key_hash_to_tenant.items():
+            kh = str(khash).strip().lower()
+            tv = str(tid).strip()
+            if not HEX64_RE.match(kh):
+                raise ValueError(f"invalid SHA-256 key hash in key_hash_to_tenant: {khash!r}")
+            if not SAFE_ID_RE.match(tv):
+                raise ValueError(f"invalid tenant_id in key_hash_to_tenant: {tid!r}")
+            norm_map[kh] = tv
+        self.key_hash_to_tenant = norm_map
         if self.ckpt_encoding not in ("json", "binary"):
             raise ValueError(f"ckpt_encoding must be 'json' or 'binary', got {self.ckpt_encoding!r}")
         if self.enable_ckpt_transfer:
@@ -804,6 +881,10 @@ class CheckpointMigrationOutcome:
     effective_handle: str = ""
 
 
+class CheckpointOversizeError(Exception):
+    """Raised when a checkpoint export/import HTTP response exceeds max_ckpt_body_bytes."""
+
+
 class CheckpointMigrator:
     """
     Executes live cross-replica HTTP checkpoint migration:
@@ -886,7 +967,12 @@ class CheckpointMigrator:
             req_hdrs["Connection"] = "close"
             conn.request("POST", full_path, body=body, headers=req_hdrs)
             resp = conn.getresponse()
-            raw = resp.read(self._cfg.max_body_bytes + 65536)
+            cap = self._cfg.max_ckpt_body_bytes
+            raw = resp.read(cap + 1)
+            if len(raw) > cap:
+                raise CheckpointOversizeError(
+                    f"checkpoint HTTP response exceeds max_ckpt_body_bytes ({cap})"
+                )
             resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
             return resp.status, resp_hdrs, raw
         finally:
@@ -1032,6 +1118,20 @@ class CheckpointMigrator:
             exp_status, exp_rh, exp_raw = self._http_post_raw(
                 source, CKPT_EXPORT_PATH, export_req_bytes, export_hdrs
             )
+        except CheckpointOversizeError:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=export src=%s dst=%s err=oversized_response",
+                req_id, source.replica_id, dest.replica_id,
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason="export_oversized_response",
+            )
         except Exception as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
             self._log.warning(
@@ -1115,6 +1215,23 @@ class CheckpointMigrator:
         try:
             imp_status, imp_rh, imp_raw = self._http_post_raw(
                 dest, CKPT_IMPORT_PATH, exp_raw, import_hdrs
+            )
+        except CheckpointOversizeError:
+            elapsed = (time.monotonic() - t0) * 1000.0
+            self._log.warning(
+                "req_id=%s ckpt_migration=fallback stage=import src=%s dst=%s err=oversized_response",
+                req_id, source.replica_id, dest.replica_id,
+            )
+            return CheckpointMigrationOutcome(
+                status="fallback_recompute",
+                source_replica_id=source.replica_id,
+                dest_replica_id=dest.replica_id,
+                state_format=state_fmt,
+                payload_bytes=len(payload_bytes),
+                generation=generation,
+                elapsed_ms=elapsed,
+                decision=econ.decision,
+                reason="import_oversized_response",
             )
         except Exception as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
@@ -1219,6 +1336,11 @@ class ReplicaPool:
             self._replicas[rc.replica_id] = st
             self._order.append(rc.replica_id)
 
+        # Precompute immutable weighted consistent-hash ring OUTSIDE self._lock
+        self._ring: ConsistentHashRing = ConsistentHashRing(
+            [self._replicas[rid] for rid in self._order]
+        )
+
         self._stop_event = threading.Event()
         self._probe_thread: Optional[threading.Thread] = None
 
@@ -1228,6 +1350,7 @@ class ReplicaPool:
         self.client_disconnects: int = 0
         self.auth_rejects: int = 0
         self.capacity_rejects: int = 0
+        self.connection_rejects: int = 0
 
         # Phase 5B (X5): Warm prefix locality map & live checkpoint migration metrics
         self._warm_prefixes: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
@@ -1398,6 +1521,14 @@ class ReplicaPool:
                 st.consecutive_failures = 0
                 st.backoff_s = self._cfg.probe_interval_s
 
+    def rebuild_ring(self) -> None:
+        """Rebuild immutable consistent-hash ring snapshot OUTSIDE self._lock."""
+        with self._lock:
+            reps_snapshot = [self._replicas[rid] for rid in self._order]
+        new_ring = ConsistentHashRing(reps_snapshot)
+        with self._lock:
+            self._ring = new_ring
+
     def select_and_acquire(
         self,
         model: Optional[str],
@@ -1408,19 +1539,28 @@ class ReplicaPool:
         """
         Atomically pick the highest-ranked healthy model-matching replica under its
         max_inflight cap and reserve one in-flight slot.
+        Consistent-hash ranking runs lock-free against the precomputed ring snapshot.
         """
+        ring = self._ring
+        routing_key = f"{model or '*'}|{tenant}|{prefix_digest}"
+        ranked_ids = ring.rank_ids(routing_key)
+
         now = time.monotonic()
         with self._lock:
-            all_reps = [self._replicas[rid] for rid in self._order]
-            model_reps = [r for r in all_reps if r.serves_model(model)]
+            model_reps = [
+                self._replicas[rid]
+                for rid in self._order
+                if self._replicas[rid].serves_model(model)
+            ]
             if model and not model_reps:
                 return None, 404, f"model '{model}' is not served by any configured replica"
 
-            candidates = [
-                r for r in model_reps
+            allowed_ids: Set[str] = {
+                r.config.replica_id
+                for r in model_reps
                 if r.config.replica_id not in excluded_ids and r.is_routable()
-            ]
-            if not candidates:
+            }
+            if not allowed_ids:
                 # Check if any OPEN replica's cooldown has elapsed for a single HALF_OPEN canary
                 for r in model_reps:
                     if (
@@ -1430,15 +1570,18 @@ class ReplicaPool:
                         and r.inflight == 0
                     ):
                         r.circuit_state = "HALF_OPEN"
-                        candidates.append(r)
+                        allowed_ids.add(r.config.replica_id)
                         break
 
-            if not candidates:
+            if not allowed_ids:
                 return None, 503, "no healthy ready replica available"
 
-            routing_key = f"{model or '*'}|{tenant}|{prefix_digest}"
-            ring = ConsistentHashRing(candidates)
-            ranked = ring.rank(routing_key)
+            ranked = [self._replicas[rid] for rid in ranked_ids if rid in allowed_ids]
+            if len(ranked) < len(allowed_ids):
+                seen = {r.config.replica_id for r in ranked}
+                for rid in self._order:
+                    if rid in allowed_ids and rid not in seen:
+                        ranked.append(self._replicas[rid])
 
             for r in ranked:
                 if r.inflight < r.config.max_inflight:
@@ -1466,6 +1609,10 @@ class ReplicaPool:
     def inc_auth_rejects(self) -> None:
         with self._lock:
             self.auth_rejects += 1
+
+    def inc_connection_rejects(self) -> None:
+        with self._lock:
+            self.connection_rejects += 1
 
     def record_warm_prefix(
         self,
@@ -1508,30 +1655,16 @@ class ReplicaPool:
         tenant: str,
         prefix_digest: str,
         dest_replica_id: str,
-        explicit_source_id: Optional[str] = None,
     ) -> Optional[Tuple[ReplicaConfig, int, int, str]]:
         """
         If `dest_replica_id` does not yet hold the prefix warm, return a healthy
-        source replica that DOES hold it warm (or matches `explicit_source_id`),
-        along with (prefix_tokens, kv_bytes, handle).
+        source replica from the router's OWN warm-prefix affinity table that DOES
+        hold it warm, along with (prefix_tokens, kv_bytes, handle).
+        NEVER accepts client-supplied source replica overrides.
         """
         key = (model or "*", tenant, prefix_digest)
         with self._lock:
             rec = self._warm_prefixes.get(key)
-            if explicit_source_id and explicit_source_id != dest_replica_id:
-                st = self._replicas.get(explicit_source_id)
-                if st is not None and st.healthy and st.circuit_state != "OPEN":
-                    if rec is not None and dest_replica_id in rec["replicas"]:
-                        return None
-                    src_h = ""
-                    if rec:
-                        src_h = str(rec["handles"].get(explicit_source_id) or rec["handle"] or "")
-                    return (
-                        st.config,
-                        int(rec["prefix_tokens"]) if rec else 0,
-                        int(rec["kv_bytes"]) if rec else 0,
-                        src_h,
-                    )
             if rec is None:
                 return None
             if dest_replica_id in rec["replicas"]:
@@ -1608,6 +1741,7 @@ class ReplicaPool:
                 "client_disconnects": self.client_disconnects,
                 "auth_rejects": self.auth_rejects,
                 "capacity_rejects": self.capacity_rejects,
+                "connection_rejects": self.connection_rejects,
                 "ckpt_transfer_enabled": self._cfg.enable_ckpt_transfer,
                 "ckpt_transfers_attempted": self.ckpt_transfers_attempted,
                 "ckpt_transfers_succeeded": self.ckpt_transfers_succeeded,
@@ -1628,10 +1762,13 @@ def extract_routing_context(
     headers: http.client.HTTPMessage,
     body_bytes: bytes,
     auth_token: Optional[str],
+    verified_tenant: Optional[str] = None,
 ) -> Tuple[Optional[str], str, str]:
     """
     Extract (model, tenant, prefix_digest) for model-aware consistent-hash locality.
     Never exposes raw auth tokens; derives redacted SHA-256 fingerprint for tenant fallback.
+    When `verified_tenant` is provided from the router's credential map, it strictly
+    overrides any client-supplied X-Tenant-ID header.
     """
     parsed_url = urllib.parse.urlsplit(path)
     query = urllib.parse.parse_qs(parsed_url.query)
@@ -1656,14 +1793,17 @@ def extract_routing_context(
     elif "model" in query and query["model"]:
         model = query["model"][0].strip() or None
 
-    # 2. Tenant scope (validated header or redacted token fingerprint)
-    raw_tenant = (headers.get("X-Tenant-ID") or "").strip()
-    if raw_tenant and SAFE_ID_RE.match(raw_tenant):
-        tenant = raw_tenant
-    elif auth_token:
-        tenant = redact_token_fingerprint(auth_token)
+    # 2. Tenant scope (verified credential tenant > validated header > redacted token fingerprint)
+    if verified_tenant is not None:
+        tenant = verified_tenant
     else:
-        tenant = "default"
+        raw_tenant = (headers.get("X-Tenant-ID") or "").strip()
+        if raw_tenant and SAFE_ID_RE.match(raw_tenant):
+            tenant = raw_tenant
+        elif auth_token:
+            tenant = redact_token_fingerprint(auth_token)
+        else:
+            tenant = "default"
 
     # 3. Prefix locality digest (explicit header or deterministic stable prefix hash)
     explicit_prefix = (headers.get("X-TriPi-Prefix-Digest") or "").strip()
@@ -1710,18 +1850,14 @@ def extract_routing_context(
 
 
 def estimate_prefix_tokens(
-    headers: http.client.HTTPMessage,
     body_bytes: bytes,
     warm_tokens: int = 0,
 ) -> int:
-    """Estimate prefix token count from explicit header, warm tracker, or request body."""
-    raw_hdr = (headers.get("X-TriPi-Prefix-Tokens") or "").strip()
-    if raw_hdr and re.fullmatch(r"[0-9]{1,8}", raw_hdr):
-        val = int(raw_hdr)
-        if val > 0:
-            return val
-    if warm_tokens > 0:
-        return warm_tokens
+    """
+    Estimate prefix token count strictly from the parsed request body or the
+    router's own warm-prefix tracker. NEVER trusts client-supplied headers
+    such as X-TriPi-Prefix-Tokens.
+    """
     if body_bytes:
         try:
             obj = json.loads(body_bytes.decode("utf-8"))
@@ -1737,10 +1873,17 @@ def estimate_prefix_tokens(
                             chars += len(c) if isinstance(c, str) else len(json.dumps(c))
                 elif isinstance(obj.get("prompt"), str):
                     chars += len(obj["prompt"])
+                elif isinstance(obj.get("input"), str):
+                    chars += len(obj["input"])
+                elif isinstance(obj.get("input"), list):
+                    for item in obj["input"]:
+                        chars += len(item) if isinstance(item, str) else len(json.dumps(item))
                 if chars > 0:
                     return max(1, chars // 4)
         except Exception:
             pass
+    if warm_tokens > 0:
+        return warm_tokens
     return 0
 
 
@@ -1863,11 +2006,62 @@ class ReplicaRouterServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.replica_pool = pool
         self.logger = logger
         self.ckpt_migrator = CheckpointMigrator(cfg, logger)
+        self._conn_sem = threading.BoundedSemaphore(cfg.max_concurrent_connections)
         super().__init__(server_address, ReplicaRouterHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        sem = getattr(self, "_conn_sem", None)
+        if sem is not None and not sem.acquire(blocking=False):
+            self.replica_pool.inc_connection_rejects()
+            try:
+                request.settimeout(1.0)
+                body = (
+                    b'{"error":{"type":"server_overloaded","code":"too_many_connections",'
+                    b'"message":"router concurrent connection limit exceeded"}}'
+                )
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Retry-After: 1\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            if sem is not None:
+                sem.release()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        sem = getattr(self, "_conn_sem", None)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            if sem is not None:
+                sem.release()
 
 
 class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        srv = getattr(self, "server", None)
+        cfg = getattr(srv, "router_cfg", None)
+        timeout_s = cfg.client_read_timeout_s if cfg is not None else DEFAULT_CLIENT_READ_TIMEOUT_S
+        try:
+            self.request.settimeout(timeout_s)
+        except OSError:
+            pass
+        super().setup()
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Suppress default stderr logging; use structured redacted logger instead.
@@ -1918,79 +2112,109 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
             extra_headers=extra_headers,
         )
 
-    def _read_request_body(self, max_bytes: int) -> Tuple[Optional[bytes], Optional[Tuple[int, str, str]]]:
+    def _read_request_body(
+        self,
+        max_bytes: int,
+        max_trailer_lines: int = DEFAULT_MAX_CHUNK_TRAILER_LINES,
+        max_trailer_bytes: int = DEFAULT_MAX_CHUNK_TRAILER_BYTES,
+    ) -> Tuple[Optional[bytes], Optional[Tuple[int, str, str]]]:
         te_vals = self.headers.get_all("Transfer-Encoding") or []
         cl_vals = self.headers.get_all("Content-Length") or []
         if len(cl_vals) > 1:
             return None, (400, "duplicate_content_length", "duplicate Content-Length header")
         if te_vals and cl_vals:
             return None, (400, "ambiguous_framing", "ambiguous Transfer-Encoding with Content-Length")
-        if te_vals:
-            codings: List[str] = []
-            for raw_te in te_vals:
-                if has_crlf_or_nul(raw_te):
-                    return None, (400, "invalid_transfer_encoding", "forbidden control char in Transfer-Encoding")
-                for part in raw_te.split(","):
-                    tok = part.strip().lower()
-                    if not tok:
-                        return None, (400, "invalid_transfer_encoding", "empty Transfer-Encoding coding")
-                    codings.append(tok)
-            if not codings:
-                return None, (400, "invalid_transfer_encoding", "empty Transfer-Encoding header")
-            if codings != ["chunked"]:
-                if codings.count("chunked") > 1 or ("chunked" in codings and codings[-1] != "chunked"):
+        try:
+            if te_vals:
+                codings: List[str] = []
+                for raw_te in te_vals:
+                    if has_crlf_or_nul(raw_te):
+                        return None, (400, "invalid_transfer_encoding", "forbidden control char in Transfer-Encoding")
+                    for part in raw_te.split(","):
+                        tok = part.strip().lower()
+                        if not tok:
+                            return None, (400, "invalid_transfer_encoding", "empty Transfer-Encoding coding")
+                        codings.append(tok)
+                if not codings:
+                    return None, (400, "invalid_transfer_encoding", "empty Transfer-Encoding header")
+                if codings != ["chunked"]:
+                    if codings.count("chunked") > 1 or ("chunked" in codings and codings[-1] != "chunked"):
+                        return None, (
+                            400,
+                            "invalid_transfer_encoding",
+                            f"invalid Transfer-Encoding sequence: {', '.join(codings)}",
+                        )
                     return None, (
-                        400,
-                        "invalid_transfer_encoding",
-                        f"invalid Transfer-Encoding sequence: {', '.join(codings)}",
+                        501,
+                        "unsupported_transfer_encoding",
+                        f"unsupported Transfer-Encoding: {', '.join(codings)}",
                     )
-                return None, (
-                    501,
-                    "unsupported_transfer_encoding",
-                    f"unsupported Transfer-Encoding: {', '.join(codings)}",
-                )
-            chunks: List[bytes] = []
-            total = 0
-            while True:
-                line = self.rfile.readline(65536)
-                if not line or not line.endswith(b"\n"):
-                    return None, (400, "invalid_request", "truncated chunked request body")
-                size_str = line.split(b";", 1)[0].strip()
-                if not size_str or not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_str):
-                    return None, (400, "invalid_request", "malformed chunk size")
-                chunk_sz = int(size_str, 16)
-                if chunk_sz == 0:
-                    # Consume trailing CRLF / trailer headers until blank line
-                    while True:
-                        trailer = self.rfile.readline(65536)
-                        if not trailer or trailer in (b"\r\n", b"\n"):
-                            break
-                    break
-                total += chunk_sz
-                if total > max_bytes:
+                chunks: List[bytes] = []
+                total = 0
+                while True:
+                    line = self.rfile.readline(65536)
+                    if not line or not line.endswith(b"\n"):
+                        return None, (400, "invalid_request", "truncated chunked request body")
+                    size_str = line.split(b";", 1)[0].strip()
+                    if not size_str or not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_str):
+                        return None, (400, "invalid_request", "malformed chunk size")
+                    chunk_sz = int(size_str, 16)
+                    if chunk_sz == 0:
+                        # Consume bounded trailing CRLF / trailer headers until blank line
+                        trailer_lines = 0
+                        trailer_bytes = 0
+                        while True:
+                            remaining = max(0, max_trailer_bytes - trailer_bytes)
+                            read_cap = min(65536, remaining + 3)
+                            trailer = self.rfile.readline(read_cap)
+                            if not trailer:
+                                return None, (400, "invalid_request", "truncated chunked trailer section")
+                            if not trailer.endswith(b"\n"):
+                                return None, (431, "trailer_too_large", "chunked trailer exceeds size limit")
+                            if trailer in (b"\r\n", b"\n"):
+                                break
+                            trailer_lines += 1
+                            trailer_bytes += len(trailer)
+                            if trailer_lines > max_trailer_lines:
+                                return None, (
+                                    431,
+                                    "too_many_trailers",
+                                    f"chunked trailers exceed {max_trailer_lines} lines",
+                                )
+                            if trailer_bytes > max_trailer_bytes:
+                                return None, (
+                                    431,
+                                    "trailer_too_large",
+                                    f"chunked trailers exceed {max_trailer_bytes} bytes",
+                                )
+                        break
+                    total += chunk_sz
+                    if total > max_bytes:
+                        return None, (413, "payload_too_large", f"request body exceeds {max_bytes} bytes")
+                    data = self.rfile.read(chunk_sz)
+                    if len(data) != chunk_sz:
+                        return None, (400, "invalid_request", "truncated chunk data")
+                    crlf = self.rfile.read(2)
+                    if crlf != b"\r\n":
+                        return None, (400, "invalid_request", "missing CRLF after chunk")
+                    chunks.append(data)
+                return b"".join(chunks), None
+            if cl_vals:
+                cl_str = cl_vals[0].strip()
+                if has_crlf_or_nul(cl_vals[0]) or not re.fullmatch(r"[0-9]{1,20}", cl_str):
+                    return None, (400, "invalid_content_length", "invalid Content-Length header")
+                cl = int(cl_str)
+                if cl > max_bytes:
                     return None, (413, "payload_too_large", f"request body exceeds {max_bytes} bytes")
-                data = self.rfile.read(chunk_sz)
-                if len(data) != chunk_sz:
-                    return None, (400, "invalid_request", "truncated chunk data")
-                crlf = self.rfile.read(2)
-                if crlf != b"\r\n":
-                    return None, (400, "invalid_request", "missing CRLF after chunk")
-                chunks.append(data)
-            return b"".join(chunks), None
-        if cl_vals:
-            cl_str = cl_vals[0].strip()
-            if has_crlf_or_nul(cl_vals[0]) or not re.fullmatch(r"[0-9]{1,20}", cl_str):
-                return None, (400, "invalid_content_length", "invalid Content-Length header")
-            cl = int(cl_str)
-            if cl > max_bytes:
-                return None, (413, "payload_too_large", f"request body exceeds {max_bytes} bytes")
-            if cl == 0:
-                return b"", None
-            body = self.rfile.read(cl)
-            if len(body) != cl:
-                return None, (400, "invalid_request", "truncated request body")
-            return body, None
-        return b"", None
+                if cl == 0:
+                    return b"", None
+                body = self.rfile.read(cl)
+                if len(body) != cl:
+                    return None, (400, "invalid_request", "truncated request body")
+                return body, None
+            return b"", None
+        except (socket.timeout, TimeoutError):
+            return None, (408, "request_timeout", "client request body read timed out")
 
     def _handle_all(self) -> None:
         srv: ReplicaRouterServer = self.server  # type: ignore[assignment]
@@ -2053,6 +2277,9 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, pool.snapshot_status(), req_id)
             return
 
+        # 3a. Derive verified tenant identity strictly from router's own credential->tenant map
+        verified_ckpt_tenant = resolve_verified_ckpt_tenant(token, cfg.key_hash_to_tenant)
+
         # 3b. Validate X-Tenant-ID and X-Request-ID strictly (case-insensitive via get_all)
         tenant_vals = self.headers.get_all("X-Tenant-ID") or []
         if len(tenant_vals) > 1:
@@ -2068,6 +2295,16 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                     400, "invalid_request_error", "invalid_tenant", "invalid X-Tenant-ID header", req_id
                 )
                 return
+            if verified_ckpt_tenant is not None and tv != verified_ckpt_tenant:
+                pool.inc_auth_rejects()
+                self._send_error_json(
+                    403,
+                    "permission_error",
+                    "tenant_mismatch",
+                    "X-Tenant-ID does not match authenticated credential tenant",
+                    req_id,
+                )
+                return
 
         req_id_vals = self.headers.get_all("X-Request-ID") or []
         if len(req_id_vals) > 1:
@@ -2081,8 +2318,30 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        # 3c. Validate X-TriPi-Ckpt-Handle strictly BEFORE reading body or starting watcher
+        handle_vals = self.headers.get_all("X-TriPi-Ckpt-Handle") or []
+        if len(handle_vals) > 1:
+            self._send_error_json(
+                400, "invalid_request_error", "duplicate_handle", "duplicate X-TriPi-Ckpt-Handle header", req_id
+            )
+            return
+        explicit_ckpt_handle = ""
+        if len(handle_vals) == 1:
+            raw_hv = handle_vals[0]
+            hv = raw_hv.strip()
+            if has_crlf_or_nul(raw_hv) or (hv and not CKPT_HANDLE_RE.match(hv)):
+                self._send_error_json(
+                    400, "invalid_request_error", "invalid_handle", "invalid X-TriPi-Ckpt-Handle header", req_id
+                )
+                return
+            explicit_ckpt_handle = hv
+
         # 4. Read request body cleanly before starting disconnect watcher
-        body, body_err = self._read_request_body(cfg.max_body_bytes)
+        body, body_err = self._read_request_body(
+            cfg.max_body_bytes,
+            max_trailer_lines=cfg.max_chunk_trailer_lines,
+            max_trailer_bytes=cfg.max_chunk_trailer_bytes,
+        )
         if body_err is not None:
             st_code, err_code, err_msg = body_err
             self._send_error_json(st_code, "invalid_request_error", err_code, err_msg, req_id)
@@ -2091,11 +2350,11 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
 
         # 5. Extract model + tenant + prefix-locality routing context
         model, tenant, prefix_digest = extract_routing_context(
-            self.path, self.headers, body, token
+            self.path, self.headers, body, token, verified_tenant=verified_ckpt_tenant
         )
 
         # Build sanitized forwarded headers (no hop-by-hop, no CRLF injection,
-        # case-insensitive stripping of router-managed auth/tenant/request-id headers)
+        # strip untrusted client migration-control headers, canonicalize router-managed headers)
         fwd_headers: Dict[str, str] = {}
         for k, v in self.headers.items():
             lk = k.lower()
@@ -2106,8 +2365,11 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                     400, "invalid_request_error", "invalid_header", "forbidden control char in header", req_id
                 )
                 return
-            if lk in ("authorization", "x-api-key", "x-request-id", "x-tenant-id"):
-                continue  # Handled canonically below (prevents case-variant duplicates)
+            if (
+                lk in ("authorization", "x-api-key", "x-request-id", "x-tenant-id", "x-tripi-ckpt-handle")
+                or lk in STRIPPED_CLIENT_CONTROL_HEADERS
+            ):
+                continue
             fwd_headers[k] = v
 
         # Credential forwarding policy
@@ -2121,6 +2383,8 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
 
         fwd_headers["X-Request-ID"] = req_id
         fwd_headers["X-Tenant-ID"] = tenant
+        if explicit_ckpt_handle:
+            fwd_headers["X-TriPi-Ckpt-Handle"] = explicit_ckpt_handle
         if body:
             fwd_headers["Content-Length"] = str(len(body))
         fwd_headers["Connection"] = "close"
@@ -2137,26 +2401,19 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
             json.dumps(redact_headers(fwd_headers.items()), separators=(",", ":")),
         )
 
-        # 6. Proxy with bounded pre-first-byte retries & live client-disconnect cancellation
-        watcher = ClientDisconnectWatcher(self.connection)
-        watcher.start()
+        # 6. Proxy with bounded pre-first-byte retries & live client-disconnect cancellation.
+        # Compute body token estimate and start watcher strictly INSIDE try..finally AFTER all validations.
         first_byte_sent = False
         excluded: Set[str] = set()
         max_attempts = 1 + max(0, cfg.max_retries)
         last_err_status = 503
         last_err_msg = "no healthy ready replica available"
-        explicit_ckpt_src = (self.headers.get("X-TriPi-Ckpt-Source-Replica") or "").strip() or None
-        raw_ckpt_handle = (self.headers.get("X-TriPi-Ckpt-Handle") or "").strip()
-        if raw_ckpt_handle and not CKPT_HANDLE_RE.match(raw_ckpt_handle):
-            self._send_error_json(
-                400, "invalid_request_error", "invalid_handle", "invalid X-TriPi-Ckpt-Handle header", req_id
-            )
-            return
-        explicit_ckpt_handle = raw_ckpt_handle
-        req_est_tokens = estimate_prefix_tokens(self.headers, body)
+        req_est_tokens = estimate_prefix_tokens(body)
         ckpt_outcome: Optional[CheckpointMigrationOutcome] = None
+        watcher = ClientDisconnectWatcher(self.connection)
 
         try:
+            watcher.start()
             for attempt in range(max_attempts):
                 if watcher.disconnected.is_set():
                     pool.inc_client_disconnects()
@@ -2174,30 +2431,31 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                 conn: Optional[http.client.HTTPConnection] = None
                 resp: Optional[http.client.HTTPResponse] = None
                 try:
-                    # Phase 5B (X5): Live cross-replica checkpoint migration before forwarding
-                    # when opt-in enabled and another healthy replica holds this prefix warm.
+                    # Phase 5B (X5): Live cross-replica checkpoint migration before forwarding.
+                    # STRICT ZERO-TRUST: requires router-verified credential->tenant identity,
+                    # router-owned warm-prefix affinity table, and router-computed prefix tokens.
                     req_fwd_headers = dict(fwd_headers)
                     if (
                         cfg.enable_ckpt_transfer
+                        and verified_ckpt_tenant is not None
                         and self.command == "POST"
                         and not clean_path.startswith("/v1/internal/checkpoints/")
                     ):
                         warm_info = pool.lookup_warm_source(
                             model,
-                            tenant,
+                            verified_ckpt_tenant,
                             prefix_digest,
                             replica.replica_id,
-                            explicit_source_id=explicit_ckpt_src,
                         )
                         if warm_info is not None:
                             src_rep, warm_toks, warm_kv_bytes, warm_handle = warm_info
-                            eff_tokens = req_est_tokens if req_est_tokens > 0 else warm_toks
+                            eff_tokens = warm_toks if warm_toks > 0 else req_est_tokens
                             if eff_tokens > 0:
                                 ckpt_outcome = srv.ckpt_migrator.migrate_checkpoint(
                                     source=src_rep,
                                     dest=replica,
                                     model=model,
-                                    tenant=tenant,
+                                    tenant=verified_ckpt_tenant,
                                     prefix_digest=prefix_digest,
                                     prefix_tokens=eff_tokens,
                                     req_id=req_id,
@@ -2214,7 +2472,7 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                                     )
                                     pool.record_warm_prefix(
                                         model,
-                                        tenant,
+                                        verified_ckpt_tenant,
                                         prefix_digest,
                                         replica.replica_id,
                                         prefix_tokens=eff_tokens,
@@ -2277,6 +2535,7 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                         pool.record_request_success(replica.replica_id)
                         if (
                             cfg.enable_ckpt_transfer
+                            and verified_ckpt_tenant is not None
                             and resp.status == 200
                             and self.command == "POST"
                             and not clean_path.startswith("/v1/internal/checkpoints/")
@@ -2288,7 +2547,7 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                             ) or explicit_ckpt_handle
                             pool.record_warm_prefix(
                                 model,
-                                tenant,
+                                verified_ckpt_tenant,
                                 prefix_digest,
                                 replica.replica_id,
                                 prefix_tokens=req_est_tokens,
@@ -2524,10 +2783,12 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
         if not isinstance(raw, dict):
             raise ValueError("config JSON root must be an object")
         allowed_keys = {
-            "host", "port", "replicas", "api_keys_sha256", "upstream_api_key",
+            "host", "port", "replicas", "api_keys_sha256", "key_hash_to_tenant", "upstream_api_key",
             "probe_interval_s", "probe_timeout_s", "max_backoff_s",
             "circuit_failure_threshold", "circuit_open_s", "max_retries",
-            "connect_timeout_s", "request_timeout_s", "max_body_bytes",
+            "connect_timeout_s", "request_timeout_s", "client_read_timeout_s",
+            "max_concurrent_connections", "max_chunk_trailer_lines", "max_chunk_trailer_bytes",
+            "max_body_bytes", "max_ckpt_body_bytes",
             "enable_ckpt_transfer", "ckpt_peer_secret", "ckpt_peer_id",
             "ckpt_link_bandwidth_mbps", "ckpt_rtt_handshake_ms", "ckpt_serdes_ms",
             "ckpt_target_prefill_tps", "ckpt_bytes_per_token", "ckpt_fixed_state_bytes",
@@ -2586,6 +2847,41 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
     elif os.environ.get("TRIPI_ROUTER_API_KEY"):
         key_hashes.append(sha256_hex(os.environ["TRIPI_ROUTER_API_KEY"].encode("utf-8")))
 
+    key_hash_to_tenant: Dict[str, str] = {}
+    if "key_hash_to_tenant" in file_cfg:
+        raw_map = file_cfg["key_hash_to_tenant"]
+        if not isinstance(raw_map, dict):
+            raise ValueError("config 'key_hash_to_tenant' must be a JSON object")
+        for kh, tv in raw_map.items():
+            khs = str(kh).strip().lower()
+            tvs = str(tv).strip()
+            if not HEX64_RE.match(khs):
+                raise ValueError(f"invalid SHA-256 hex digest in key_hash_to_tenant: {kh!r}")
+            if not SAFE_ID_RE.match(tvs):
+                raise ValueError(f"invalid tenant_id in key_hash_to_tenant: {tv!r}")
+            key_hash_to_tenant[khs] = tvs
+    for spec in getattr(args, "tenant_key", None) or []:
+        if "=" not in spec:
+            raise ValueError("--tenant-key must have format tenant_id=secret")
+        tvs, sec = spec.split("=", 1)
+        tvs = tvs.strip()
+        if not SAFE_ID_RE.match(tvs) or not sec:
+            raise ValueError("invalid --tenant-key tenant_id or empty secret")
+        khs = sha256_hex(sec.encode("utf-8"))
+        key_hash_to_tenant[khs] = tvs
+    for spec in getattr(args, "tenant_key_sha256", None) or []:
+        if "=" not in spec:
+            raise ValueError("--tenant-key-sha256 must have format tenant_id=sha256_hex")
+        tvs, khs = spec.split("=", 1)
+        tvs = tvs.strip()
+        khs = khs.strip().lower()
+        if not SAFE_ID_RE.match(tvs) or not HEX64_RE.match(khs):
+            raise ValueError("invalid --tenant-key-sha256 entry")
+        key_hash_to_tenant[khs] = tvs
+    for khs in key_hash_to_tenant:
+        if khs not in key_hashes:
+            key_hashes.append(khs)
+
     upstream_key = pick(args.upstream_api_key, "upstream_api_key", "TRIPI_ROUTER_UPSTREAM_API_KEY", None, str)
 
     def _to_bool(v: Any) -> bool:
@@ -2600,6 +2896,7 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
         port=pick(args.port, "port", "TRIPI_ROUTER_PORT", 8080, int),
         replicas=replicas,
         allowed_key_hashes=key_hashes,
+        key_hash_to_tenant=key_hash_to_tenant,
         upstream_api_key=upstream_key,
         probe_interval_s=pick(args.probe_interval, "probe_interval_s", "TRIPI_ROUTER_PROBE_INTERVAL", 2.0, float),
         probe_timeout_s=pick(args.probe_timeout, "probe_timeout_s", "TRIPI_ROUTER_PROBE_TIMEOUT", 1.0, float),
@@ -2609,7 +2906,12 @@ def load_router_config(args: argparse.Namespace) -> RouterConfig:
         max_retries=pick(args.max_retries, "max_retries", "TRIPI_ROUTER_MAX_RETRIES", 2, int),
         connect_timeout_s=pick(args.connect_timeout, "connect_timeout_s", "TRIPI_ROUTER_CONNECT_TIMEOUT", 2.0, float),
         request_timeout_s=pick(args.request_timeout, "request_timeout_s", "TRIPI_ROUTER_REQUEST_TIMEOUT", 60.0, float),
+        client_read_timeout_s=pick(getattr(args, "client_read_timeout", None), "client_read_timeout_s", "TRIPI_ROUTER_CLIENT_READ_TIMEOUT", DEFAULT_CLIENT_READ_TIMEOUT_S, float),
+        max_concurrent_connections=pick(getattr(args, "max_connections", None), "max_concurrent_connections", "TRIPI_ROUTER_MAX_CONNECTIONS", DEFAULT_MAX_CONCURRENT_CONNECTIONS, int),
+        max_chunk_trailer_lines=pick(getattr(args, "max_chunk_trailer_lines", None), "max_chunk_trailer_lines", "TRIPI_ROUTER_MAX_CHUNK_TRAILER_LINES", DEFAULT_MAX_CHUNK_TRAILER_LINES, int),
+        max_chunk_trailer_bytes=pick(getattr(args, "max_chunk_trailer_bytes", None), "max_chunk_trailer_bytes", "TRIPI_ROUTER_MAX_CHUNK_TRAILER_BYTES", DEFAULT_MAX_CHUNK_TRAILER_BYTES, int),
         max_body_bytes=pick(args.max_body_bytes, "max_body_bytes", "TRIPI_ROUTER_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES, int),
+        max_ckpt_body_bytes=pick(getattr(args, "max_ckpt_body_bytes", None), "max_ckpt_body_bytes", "TRIPI_ROUTER_MAX_CKPT_BODY_BYTES", DEFAULT_MAX_CKPT_BODY_BYTES, int),
         enable_ckpt_transfer=pick(cli_enable_ckpt, "enable_ckpt_transfer", "TRIPI_ROUTER_ENABLE_CKPT_TRANSFER", False, _to_bool),
         ckpt_peer_secret=pick(getattr(args, "ckpt_peer_secret", None), "ckpt_peer_secret", "TRIPI_ROUTER_CKPT_PEER_SECRET", None, str),
         ckpt_peer_id=pick(getattr(args, "ckpt_peer_id", None), "ckpt_peer_id", "TRIPI_ROUTER_CKPT_PEER_ID", "tripi-router", str),
@@ -2640,6 +2942,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--api-key", default=None, help="Client bearer/API key (hashed to SHA-256 in memory)")
     p.add_argument("--api-keys-sha256", default=None, help="Comma-separated 64-hex SHA-256 client key digests")
+    p.add_argument("--tenant-key", action="append", default=[], help="Repeatable verified tenant key mapping: tenant_id=secret")
+    p.add_argument("--tenant-key-sha256", action="append", default=[], help="Repeatable verified tenant hash mapping: tenant_id=sha256_hex")
     p.add_argument("--upstream-api-key", default=None, help="Optional credential override for upstream replicas")
     p.add_argument("--probe-interval", type=float, default=None, help="Health/ready probe interval seconds")
     p.add_argument("--probe-timeout", type=float, default=None, help="Health/ready probe timeout seconds")
@@ -2649,7 +2953,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-retries", type=int, default=None, help="Max pre-first-byte retries across replicas")
     p.add_argument("--connect-timeout", type=float, default=None, help="Upstream connect timeout seconds")
     p.add_argument("--request-timeout", type=float, default=None, help="Upstream response timeout seconds")
+    p.add_argument("--client-read-timeout", type=float, default=None, help="Client socket read timeout seconds")
+    p.add_argument("--max-connections", type=int, default=None, help="Max concurrent client connections")
+    p.add_argument("--max-chunk-trailer-lines", type=int, default=None, help="Max chunked transfer trailer lines")
+    p.add_argument("--max-chunk-trailer-bytes", type=int, default=None, help="Max cumulative chunked trailer bytes")
     p.add_argument("--max-body-bytes", type=int, default=None, help="Max request body bytes")
+    p.add_argument("--max-ckpt-body-bytes", type=int, default=None, help="Max checkpoint transfer HTTP body bytes")
     p.add_argument(
         "--enable-ckpt-transfer",
         action="store_true",

@@ -135,6 +135,13 @@ try:
         {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": "../escape"}}},
         {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "recall_search", "arguments": {"query": "q", "tenant_id": "acme"}}},
         {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "recall_search", "arguments": {"query": "q", "db_dir": "/tmp/evil"}}},
+        # S1 absolute path rejections in repo mode (must fail locally with ZERO HTTP requests!):
+        {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": "/etc"}}},
+        {"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": "/etc/passwd"}}},
+        {"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": "//etc"}}},
+        {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": "\\etc"}}},
+        {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": "C:\\Windows"}}},
+        {"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "recall_reindex", "arguments": {"path": " /etc/shadow"}}},
         # Defense-in-depth response filtering in repo mode:
         {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "recall_search", "arguments": {"query": "__MIXED_LEAK_TEST__"}}},
     ]
@@ -143,7 +150,7 @@ try:
     assert err == "", f"unexpected stderr: {err}"
 
     lines = [json.loads(l) for l in out.strip().splitlines() if l.strip()]
-    assert len(lines) == 17, f"expected 17 responses (1 notification skipped), got {len(lines)}"
+    assert len(lines) == 23, f"expected 23 responses (1 notification skipped), got {len(lines)}"
     by_id = {m["id"]: m for m in lines}
 
     assert by_id[1]["result"]["serverInfo"]["name"] == "tripi-recall"
@@ -155,15 +162,15 @@ try:
         assert by_id[rid]["result"]["isError"] is False, f"id={rid} failed: {by_id[rid]}"
     assert by_id[9]["result"]["isError"] is True, "expected isError=True on HTTP 503"
     assert by_id[10]["error"]["code"] == -32601, f"expected -32601, got {by_id[10]}"
-    for rid in (11, 12, 13, 14, 15, 16):
-        assert by_id[rid]["result"]["isError"] is True, f"R2 repo guard id={rid} must reject: {by_id[rid]}"
+    for rid in (11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23):
+        assert by_id[rid]["result"]["isError"] is True, f"R2/S1 repo guard id={rid} must reject: {by_id[rid]}"
 
     # Defense-in-depth filtered response in repo mode keeps ONLY repo hits (drops scope_key-only, private, ep::)
     mix_body = json.loads(by_id[17]["result"]["content"][0]["text"])
     repo_texts = [h["text"] for h in mix_body["hits"]]
     assert mix_body["count"] == 2 and repo_texts == ["repo_ok", "unmarked_repo_ok"], mix_body
 
-    # Exactly 7 HTTP calls (ids 4..9 + 17; rejected ids 11..16 sent ZERO HTTP calls)
+    # Exactly 7 HTTP calls (ids 4..9 + 17; rejected ids 11..16 and 18..23 sent ZERO HTTP calls)
     assert len(received) == 7, f"expected 7 HTTP calls, got {len(received)}"
     for path, hdrs, _ in received:
         assert hdrs["Authorization"] == "Bearer secret123", f"missing Bearer auth on {path}: {hdrs}"

@@ -711,6 +711,28 @@ int tripi_gemini_headers_from_http_req(const TriPiHttpReq *req,
         hdrs[n].value     = goog_api_key_opt;
         hdrs[n].value_len = strlen(goog_api_key_opt);
         n++;
+    } else if (req->has_goog_api_key_hdr) {
+        if (req->goog_api_key_hdr_dup) {
+            memset(out_hdrs, 0, sizeof(*out_hdrs));
+            out_hdrs->has_goog_api_key = true;
+            out_hdrs->dup_goog_api_key = true;
+            tripi_gemini_set_error(out_err, 400, TRIPI_GEMINI_STATUS_INVALID_ARGUMENT,
+                                   "duplicate x-goog-api-key header");
+            return -1;
+        }
+        if (req->goog_api_key_hdr_truncated) {
+            memset(out_hdrs, 0, sizeof(*out_hdrs));
+            out_hdrs->has_goog_api_key     = true;
+            out_hdrs->auth_ext.cred_status = TRIPI_AUTH_CRED_ERR_OVERSIZED;
+            tripi_gemini_set_error(out_err, 400, TRIPI_GEMINI_STATUS_INVALID_ARGUMENT,
+                                   "oversized x-goog-api-key header");
+            return -1;
+        }
+        hdrs[n].name      = "x-goog-api-key";
+        hdrs[n].name_len  = 14u;
+        hdrs[n].value     = req->goog_api_key_hdr;
+        hdrs[n].value_len = strnlen(req->goog_api_key_hdr, sizeof(req->goog_api_key_hdr));
+        n++;
     }
     if (req->has_tenant_hdr) {
         hdrs[n].name      = "X-Tenant-Id";
@@ -2570,9 +2592,37 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
     greq.gp                 = eff_gp;
     greq.prompt_req.max_new = eff_gp.max_new;
 
-    if (principal.tenant_id[0]) {
-        greq.prompt_req.tenant_id = principal.tenant_id;
-        (void)tripi_req_opts_set_tenant_id(&greq.req_opts, principal.tenant_id);
+    /* Bind unified effective tenant & prefix cache onto P1 request (parity across OpenAI/Responses/Anthropic/Gemini/Hybrid) */
+    char eff_tenant[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+    eff_tenant[0] = '\0';
+    if (ctx->backend.auth) {
+        int thttp = 400;
+        char terr[192] = {0};
+        const char *ht = hdrs->auth_ext.has_tenant_hdr ? hdrs->auth_ext.tenant_hdr : NULL;
+        size_t ht_len  = ht ? strlen(ht) : 0u;
+        bool ht_trunc  = hdrs->auth_ext.tenant_hdr_invalid;
+        const char *lb = hdrs->auth_ext.bearer_sha256_hex[0] ? hdrs->auth_ext.bearer_sha256_hex : NULL;
+        if (tripi_auth_resolve_tenant_parts(ctx->backend.auth, &principal,
+                                            ht, ht_len, ht_trunc,
+                                            NULL, 0u, lb,
+                                            eff_tenant, sizeof(eff_tenant),
+                                            &thttp, terr, sizeof(terr)) != 0) {
+            if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
+            tripi_gemini_request_free(&greq);
+            int st = (thttp >= 400 && thttp <= 599) ? thttp : 400;
+            (void)tripi_gemini_send_error(conn, st, tripi_gemini_status_for_http(st),
+                                          terr[0] ? terr : "invalid tenant identity", 0);
+            return 0;
+        }
+    } else if (hdrs->auth_ext.has_tenant_hdr && !hdrs->auth_ext.tenant_hdr_invalid &&
+               hdrs->auth_ext.tenant_hdr[0]) {
+        snprintf(eff_tenant, sizeof(eff_tenant), "%s", hdrs->auth_ext.tenant_hdr);
+    } else if (principal.tenant_id[0]) {
+        snprintf(eff_tenant, sizeof(eff_tenant), "%s", principal.tenant_id);
+    }
+    if (eff_tenant[0]) {
+        greq.prompt_req.tenant_id = eff_tenant;
+        (void)tripi_req_opts_set_tenant_id(&greq.req_opts, eff_tenant);
     }
     if (hdrs->has_request_id) {
         (void)tripi_req_opts_set_request_id(&greq.req_opts, hdrs->request_id);
@@ -2581,13 +2631,39 @@ int tripi_gemini_handle_request(TriPiGeminiContext *ctx,
         greq.prompt_req.prefix_cache = ctx->backend.prefix_cache;
     }
 
-    /* 7A. :countTokens -> P1 tripi_prompt_count_only (ZERO generation/mutation/quota!) */
+    /* 7A. :countTokens -> P1 tripi_prompt_count_only (enforces RPM/concurrency quota, 0 TPM) */
     if (route.action == TRIPI_GEMINI_ACTION_COUNT_TOKENS) {
+        TriPiAuthQuotaLease count_lease;
+        tripi_auth_quota_lease_init(&count_lease);
+        bool count_quota_acquired = false;
+        if (ctx->backend.auth) {
+            TriPiAuthQuotaResult qres;
+            memset(&qres, 0, sizeof(qres));
+            if (tripi_auth_quota_acquire_for_route(ctx->backend.auth,
+                                                   TRIPI_AUTH_ROUTE_INFERENCE,
+                                                   &principal,
+                                                   0ULL,
+                                                   &count_lease,
+                                                   &qres) != TRIPI_AUTH_QUOTA_OK) {
+                int qst = (qres.http_status > 0) ? qres.http_status : 429;
+                TriPiGeminiStatus qgs = (qst == 429)
+                                      ? TRIPI_GEMINI_STATUS_RESOURCE_EXHAUSTED
+                                      : tripi_gemini_status_for_http(qst);
+                if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
+                tripi_gemini_request_free(&greq);
+                (void)tripi_gemini_send_error(conn, qst, qgs,
+                                              qres.message[0] ? qres.message : "rate limit exceeded",
+                                              qres.retry_after_s);
+                return 0;
+            }
+            count_quota_acquired = true;
+        }
         TriPiPromptCountResult cres;
         char perr[256] = {0};
         int crc = tripi_prompt_count_only(&model_ctx, &greq.prompt_req,
                                           TRIPI_COUNT_DYNAMIC_STATIC_ONLY,
                                           &cres, perr, sizeof(perr));
+        if (count_quota_acquired) (void)tripi_auth_quota_release(&count_lease);
         if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
         tripi_gemini_request_free(&greq);
 

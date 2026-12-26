@@ -128,6 +128,13 @@ def make_upstream_handler(st: MockUpstreamState):
 
             auth = hdrs.get("authorization", "")
             api_key = hdrs.get("x-api-key", "")
+            if auth and api_key:
+                # Mirror tripi-server's strict HTTP parser rejecting dual auth headers!
+                self._send_json(
+                    400,
+                    {"error": {"message": "conflicting or dual Authorization and X-API-Key headers"}},
+                )
+                return
             if auth == "Bearer forbidden-token" or api_key == "forbidden-token":
                 self._send_json(403, {"error": {"message": "insufficient scope"}})
                 return
@@ -157,6 +164,24 @@ def make_upstream_handler(st: MockUpstreamState):
 
             if self.path == "/v1/chat/completions":
                 prompt = str((body.get("messages") or [{}])[0].get("content", ""))
+                if prompt == "OVERSIZED_UNARY":
+                    self._send_json(
+                        200,
+                        {
+                            "id": "cmpl-big",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [{"message": {"content": "X" * 8192}, "finish_reason": "stop"}],
+                        },
+                    )
+                    return
+
+                if prompt == "OVERSIZED_STREAM_ERR":
+                    self._send_json(
+                        500,
+                        {"error": {"message": "E" * 8192}},
+                    )
+                    return
+
                 if prompt == "UNARY_SLOW":
                     time.sleep(0.6)
                     try:
@@ -207,6 +232,20 @@ def make_upstream_handler(st: MockUpstreamState):
                         self.send_header("X-Request-ID", req_id)
                     self.send_header("Connection", "close")
                     self.end_headers()
+
+                    if prompt == "OVERSIZED_SSE_LINE":
+                        big_ev = {
+                            "id": "cmpl-big-sse",
+                            "model": body.get("model", "qwen4"),
+                            "choices": [{"delta": {"content": "Y" * 4096}, "finish_reason": None}],
+                        }
+                        try:
+                            self.wfile.write(f"data: {json.dumps(big_ev)}\n\n".encode("utf-8"))
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                        return
 
                     if prompt == "LIVE_STREAM_GATED":
                         ev1 = {
@@ -379,6 +418,9 @@ class GrpcGatewayHarness:
         server_key_file: Optional[str] = None,
         client_ca_file: Optional[str] = None,
         require_client_cert: bool = False,
+        max_upstream_response_bytes: int = gw_mod.MAX_GRPC_FRAME_BYTES,
+        max_sse_line_bytes: int = gw_mod.DEFAULT_MAX_SSE_LINE_BYTES,
+        client_read_timeout_s: float = gw_mod.DEFAULT_CLIENT_READ_TIMEOUT_S,
     ) -> None:
         self.state = MockUpstreamState()
         self.upstream_srv = http.server.ThreadingHTTPServer(
@@ -401,6 +443,9 @@ class GrpcGatewayHarness:
             server_key_file=server_key_file,
             client_ca_file=client_ca_file,
             require_client_cert=require_client_cert,
+            max_upstream_response_bytes=max_upstream_response_bytes,
+            max_sse_line_bytes=max_sse_line_bytes,
+            client_read_timeout_s=client_read_timeout_s,
         )
         self.gw = gw_mod.TriPiGrpcGateway(self.cfg)
         self.grpc_server, self.grpc_port = gw_mod.create_grpc_server(self.gw)
@@ -930,6 +975,240 @@ class TestGrpcGatewayE2E(unittest.TestCase):
                     )
                     self.assertTrue(chunks[-1].is_final)
                     self.assertEqual(chunks[-1].finish_reason, expected_reason)
+        finally:
+            h.stop()
+
+    def test_7_greedy_temp_dual_auth_bounded_reads_and_bridge_timeout(self) -> None:
+        """S9 regression tests: greedy temperature=0.0, dual auth canonicalization, bounded reads, bridge timeout."""
+        import socket as _sock
+
+        h = GrpcGatewayHarness(
+            default_timeout_s=5.0,
+            max_upstream_response_bytes=2048,
+            max_sse_line_bytes=512,
+            client_read_timeout_s=0.25,
+        )
+        h.start()
+        try:
+            with grpc.insecure_channel(h.target) as ch:
+                stub = pb2_grpc.TriPiInferenceServiceStub(ch)
+                auth_meta = (("authorization", "Bearer valid-secret"),)
+
+                # 7a. Explicit greedy temperature=0.0 IS forwarded upstream as 0.0!
+                resp_greedy = stub.Generate(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="greedy-zero")],
+                        sampling=pb2.SamplingOptions(
+                            max_tokens=32,
+                            temperature=0.0,
+                            min_p=0.0,
+                            presence_penalty=0.0,
+                            frequency_penalty=0.0,
+                        ),
+                    ),
+                    metadata=auth_meta,
+                    timeout=3.0,
+                )
+                self.assertEqual(resp_greedy.content, "reply:greedy-zero")
+                with h.state.lock:
+                    self.assertIn("temperature", h.state.last_body)
+                    self.assertEqual(h.state.last_body["temperature"], 0.0)
+                    self.assertIn("min_p", h.state.last_body)
+                    self.assertEqual(h.state.last_body["min_p"], 0.0)
+                    self.assertIn("presence_penalty", h.state.last_body)
+                    self.assertEqual(h.state.last_body["presence_penalty"], 0.0)
+                    self.assertIn("frequency_penalty", h.state.last_body)
+                    self.assertEqual(h.state.last_body["frequency_penalty"], 0.0)
+
+                # 7b. Omitted temperature (with sampling present OR absent) is NOT sent upstream!
+                stub.Generate(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="omit-temp-1")],
+                        sampling=pb2.SamplingOptions(max_tokens=32),
+                    ),
+                    metadata=auth_meta,
+                    timeout=3.0,
+                )
+                with h.state.lock:
+                    self.assertNotIn("temperature", h.state.last_body)
+                    self.assertNotIn("min_p", h.state.last_body)
+                    self.assertNotIn("presence_penalty", h.state.last_body)
+                    self.assertNotIn("frequency_penalty", h.state.last_body)
+
+                stub.Generate(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="omit-temp-2")],
+                    ),
+                    metadata=auth_meta,
+                    timeout=3.0,
+                )
+                with h.state.lock:
+                    self.assertNotIn("temperature", h.state.last_body)
+
+                # 7c. Matching dual Authorization + X-API-Key canonicalizes to SINGLE Authorization header!
+                resp_dual = stub.Generate(
+                    pb2.GenerateRequest(
+                        model="qwen4",
+                        messages=[pb2.ChatMessage(role="user", content="dual-match")],
+                    ),
+                    metadata=(
+                        ("authorization", "Bearer valid-secret"),
+                        ("x-api-key", "valid-secret"),
+                    ),
+                    timeout=3.0,
+                )
+                self.assertEqual(resp_dual.content, "reply:dual-match")
+                with h.state.lock:
+                    self.assertEqual(h.state.last_headers.get("authorization"), "Bearer valid-secret")
+                    self.assertNotIn("x-api-key", h.state.last_headers)
+
+                # 7d. Conflicting or non-Bearer dual credentials rejected with UNAUTHENTICATED!
+                for bad_meta in (
+                    (("authorization", "Bearer valid-secret"), ("x-api-key", "mismatch-secret")),
+                    (("authorization", "Basic valid-secret"), ("x-api-key", "valid-secret")),
+                ):
+                    with self.assertRaises(grpc.RpcError) as ctx:
+                        stub.Generate(
+                            pb2.GenerateRequest(
+                                model="qwen4",
+                                messages=[pb2.ChatMessage(role="user", content="dual-bad")],
+                            ),
+                            metadata=bad_meta,
+                            timeout=3.0,
+                        )
+                    self.assertEqual(ctx.exception.code(), grpc.StatusCode.UNAUTHENTICATED)
+
+                # 7e. Oversized unary response rejected cleanly with RESOURCE_EXHAUSTED!
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    stub.Generate(
+                        pb2.GenerateRequest(
+                            model="qwen4",
+                            messages=[pb2.ChatMessage(role="user", content="OVERSIZED_UNARY")],
+                        ),
+                        metadata=auth_meta,
+                        timeout=3.0,
+                    )
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
+
+                # 7f. Oversized streaming error response rejected cleanly with RESOURCE_EXHAUSTED!
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    list(
+                        stub.GenerateStream(
+                            pb2.GenerateRequest(
+                                model="qwen4",
+                                messages=[pb2.ChatMessage(role="user", content="OVERSIZED_STREAM_ERR")],
+                            ),
+                            metadata=auth_meta,
+                            timeout=3.0,
+                        )
+                    )
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
+
+                # 7g. Oversized SSE line rejected cleanly with RESOURCE_EXHAUSTED!
+                with self.assertRaises(grpc.RpcError) as ctx:
+                    list(
+                        stub.GenerateStream(
+                            pb2.GenerateRequest(
+                                model="qwen4",
+                                messages=[pb2.ChatMessage(role="user", content="OVERSIZED_SSE_LINE")],
+                            ),
+                            metadata=auth_meta,
+                            timeout=3.0,
+                        )
+                    )
+                self.assertEqual(ctx.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED)
+
+            # 7h. BridgeHandler JSON greedy temperature=0.0 + client socket read timeout!
+            bsrv = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0), gw_mod.make_bridge_http_handler(h.gw)
+            )
+            bport = bsrv.server_address[1]
+            bt = threading.Thread(
+                target=bsrv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            )
+            bt.start()
+            try:
+                # Bridge greedy temperature=0.0 vs omitted
+                import http.client as _hc
+                for payload, expect_temp in (
+                    (
+                        {
+                            "model": "qwen4",
+                            "messages": [{"role": "user", "content": "bridge-zero"}],
+                            "sampling": {"temperature": 0.0},
+                        },
+                        0.0,
+                    ),
+                    (
+                        {
+                            "model": "qwen4",
+                            "messages": [{"role": "user", "content": "bridge-omit"}],
+                            "sampling": {"max_tokens": 16},
+                        },
+                        None,
+                    ),
+                ):
+                    bc = _hc.HTTPConnection("127.0.0.1", bport, timeout=3.0)
+                    try:
+                        bc.request(
+                            "POST",
+                            f"/{gw_mod.SERVICE_FULL_NAME}/Generate",
+                            body=json.dumps(payload).encode("utf-8"),
+                            headers={
+                                "Content-Type": "application/json",
+                                "Authorization": "Bearer valid-secret",
+                                "X-API-Key": "valid-secret",
+                            },
+                        )
+                        br = bc.getresponse()
+                        _ = br.read()
+                        self.assertEqual(br.status, 200)
+                        with h.state.lock:
+                            if expect_temp is None:
+                                self.assertNotIn("temperature", h.state.last_body)
+                            else:
+                                self.assertEqual(h.state.last_body.get("temperature"), expect_temp)
+                            self.assertNotIn("x-api-key", h.state.last_headers)
+                    finally:
+                        bc.close()
+
+                # Slowloris partial header times out promptly on BridgeHandler!
+                t0 = time.monotonic()
+                with _sock.create_connection(("127.0.0.1", bport), timeout=2.0) as bs:
+                    bs.sendall(f"POST /{gw_mod.SERVICE_FULL_NAME}/Health HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode("ascii"))
+                    bs.settimeout(2.0)
+                    _ = bs.recv(4096)
+                elapsed_hdr = time.monotonic() - t0
+                self.assertLess(elapsed_hdr, 1.5, "BridgeHandler did not time out slowloris headers")
+
+                # Slow partial body times out promptly with HTTP 408 + DEADLINE_EXCEEDED!
+                t0 = time.monotonic()
+                with _sock.create_connection(("127.0.0.1", bport), timeout=2.0) as bs:
+                    bs.sendall(
+                        f"POST /{gw_mod.SERVICE_FULL_NAME}/Generate HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1\r\n"
+                        f"Content-Length: 500\r\n"
+                        f"Connection: close\r\n\r\n"
+                        f"{{\"model\":\"q".encode("ascii")
+                    )
+                    bs.settimeout(2.0)
+                    raw_to = b""
+                    while True:
+                        chunk = bs.recv(4096)
+                        if not chunk:
+                            break
+                        raw_to += chunk
+                elapsed_body = time.monotonic() - t0
+                self.assertLess(elapsed_body, 1.5, "BridgeHandler did not time out slow body")
+                self.assertIn(b"HTTP/1.1 408 ", raw_to, f"unexpected timeout response: {raw_to!r}")
+                self.assertIn(b"grpc-status: 4\r\n", raw_to.lower())
+            finally:
+                bsrv.shutdown()
+                bsrv.server_close()
+                bt.join(timeout=2.0)
         finally:
             h.stop()
 

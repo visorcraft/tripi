@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2173,6 +2174,9 @@ static int mf_default_resolve_sync(const char *host, uint16_t port,
     return cnt > 0u ? 0 : -1;
 }
 
+#define TRIPI_MFETCH_MAX_INFLIGHT_DNS_THREADS 16u
+static _Atomic uint32_t g_mf_dns_inflight = 0u;
+
 typedef struct {
     pthread_mutex_t        mu;
     pthread_cond_t         cv;
@@ -2224,6 +2228,7 @@ static void *mf_dns_worker_thread(void *arg) {
     if (rem == 0) {
         mf_dns_task_destroy_unlocked(task);
     }
+    atomic_fetch_sub_explicit(&g_mf_dns_inflight, 1u, memory_order_release);
     return NULL;
 }
 
@@ -2291,8 +2296,26 @@ static TriPiMediaFetchError mf_resolve_bounded_deadline(const char *host, uint16
     task->resolve_ctx = resolve_ctx_opt;
     task->refcount    = 2;
 
+    /* Reserve a bounded DNS worker slot before spawning a detached thread. */
+    uint32_t cur_inflight = atomic_load_explicit(&g_mf_dns_inflight, memory_order_relaxed);
+    for (;;) {
+        if (cur_inflight >= TRIPI_MFETCH_MAX_INFLIGHT_DNS_THREADS) {
+            mf_dns_task_destroy_unlocked(task);
+            mf_set_err(err_buf, err_cap,
+                       "DNS resolver concurrency limit reached (%u in-flight)",
+                       (unsigned)TRIPI_MFETCH_MAX_INFLIGHT_DNS_THREADS);
+            return TRIPI_MFETCH_ERR_TIMEOUT;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g_mf_dns_inflight, &cur_inflight, cur_inflight + 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+
     pthread_attr_t tattr;
     if (pthread_attr_init(&tattr) != 0) {
+        atomic_fetch_sub_explicit(&g_mf_dns_inflight, 1u, memory_order_release);
         mf_dns_task_destroy_unlocked(task);
         mf_set_err(err_buf, err_cap, "failed initializing DNS thread attr");
         return TRIPI_MFETCH_ERR_DNS_FAILED;
@@ -2302,6 +2325,7 @@ static TriPiMediaFetchError mf_resolve_bounded_deadline(const char *host, uint16
     int prc = pthread_create(&th, &tattr, mf_dns_worker_thread, task);
     pthread_attr_destroy(&tattr);
     if (prc != 0) {
+        atomic_fetch_sub_explicit(&g_mf_dns_inflight, 1u, memory_order_release);
         mf_dns_task_destroy_unlocked(task);
         mf_set_err(err_buf, err_cap, "failed spawning DNS worker thread");
         return TRIPI_MFETCH_ERR_DNS_FAILED;

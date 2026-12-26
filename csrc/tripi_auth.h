@@ -554,6 +554,14 @@ TriPiAuthQuotaStatus tripi_auth_quota_acquire_for_route(TriPiAuth *auth,
                                                         TriPiAuthQuotaLease *lease,
                                                         TriPiAuthQuotaResult *out_result);
 
+/* Tenant-ID acquire for asynchronous background workers (e.g. /v1/batches item execution)
+ * that hold a validated tenant_id rather than a live HTTP request principal. */
+TriPiAuthQuotaStatus tripi_auth_quota_acquire_for_tenant(TriPiAuth *auth,
+                                                         const char *tenant_id,
+                                                         uint64_t reserved_tokens,
+                                                         TriPiAuthQuotaLease *lease,
+                                                         TriPiAuthQuotaResult *out_result);
+
 /* Reconcile reserved token budget to actual prompt + generated tokens ONCE.
  * Handles partial generation, early cancellation, and minute-window rollover safely. */
 TriPiAuthLeaseStatus tripi_auth_quota_reconcile(TriPiAuthQuotaLease *lease,

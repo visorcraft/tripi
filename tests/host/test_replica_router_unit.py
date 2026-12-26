@@ -534,6 +534,8 @@ class RouterHarness:
     def __init__(
         self,
         api_key: Optional[str] = None,
+        api_keys: Optional[List[str]] = None,
+        tenant_keys: Optional[Dict[str, str]] = None,
         max_inflight: int = 4,
         probe_interval_s: float = 0.15,
         circuit_failure_threshold: int = 2,
@@ -544,6 +546,12 @@ class RouterHarness:
         enable_ckpt_transfer: bool = False,
         ckpt_peer_secret: Optional[str] = None,
         ckpt_encoding: str = "json",
+        max_concurrent_connections: int = rr.DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+        client_read_timeout_s: float = rr.DEFAULT_CLIENT_READ_TIMEOUT_S,
+        max_chunk_trailer_lines: int = rr.DEFAULT_MAX_CHUNK_TRAILER_LINES,
+        max_chunk_trailer_bytes: int = rr.DEFAULT_MAX_CHUNK_TRAILER_BYTES,
+        max_body_bytes: int = rr.DEFAULT_MAX_BODY_BYTES,
+        max_ckpt_body_bytes: int = rr.DEFAULT_MAX_CKPT_BODY_BYTES,
     ) -> None:
         self.ctrl1 = MockReplicaControl("replica-1")
         self.ctrl2 = MockReplicaControl("replica-2")
@@ -559,7 +567,20 @@ class RouterHarness:
         self.logger.propagate = False
         self.logger.addHandler(self.log_handler)
 
-        hashes = [rr.sha256_hex(api_key.encode("utf-8"))] if api_key else []
+        hashes: List[str] = []
+        if api_key:
+            hashes.append(rr.sha256_hex(api_key.encode("utf-8")))
+        for extra_k in api_keys or []:
+            kh = rr.sha256_hex(extra_k.encode("utf-8"))
+            if kh not in hashes:
+                hashes.append(kh)
+        key_hash_to_tenant: Dict[str, str] = {}
+        for sec, tid in (tenant_keys or {}).items():
+            kh = rr.sha256_hex(sec.encode("utf-8"))
+            key_hash_to_tenant[kh] = tid
+            if kh not in hashes:
+                hashes.append(kh)
+
         self.cfg = rr.RouterConfig(
             host="127.0.0.1",
             port=0,
@@ -580,6 +601,7 @@ class RouterHarness:
                 ),
             ],
             allowed_key_hashes=hashes,
+            key_hash_to_tenant=key_hash_to_tenant,
             probe_interval_s=probe_interval_s,
             probe_timeout_s=0.5,
             max_backoff_s=1.0,
@@ -588,6 +610,12 @@ class RouterHarness:
             max_retries=max_retries,
             connect_timeout_s=1.0,
             request_timeout_s=5.0,
+            client_read_timeout_s=client_read_timeout_s,
+            max_concurrent_connections=max_concurrent_connections,
+            max_chunk_trailer_lines=max_chunk_trailer_lines,
+            max_chunk_trailer_bytes=max_chunk_trailer_bytes,
+            max_body_bytes=max_body_bytes,
+            max_ckpt_body_bytes=max_ckpt_body_bytes,
             initial_probe=True,
             enable_ckpt_transfer=enable_ckpt_transfer,
             ckpt_peer_secret=ckpt_peer_secret,
@@ -1392,6 +1420,8 @@ class TestReplicaRouter(unittest.TestCase):
                     self.router_cfg = h.cfg
                     self.replica_pool = h.pool
                     self.logger = h.logger
+                    self.ckpt_migrator = h.router_srv.ckpt_migrator
+                    self._conn_sem = threading.BoundedSemaphore(h.cfg.max_concurrent_connections)
                     http.server.HTTPServer.__init__(self, ("127.0.0.1", 0), HeaderDisconnectHandler)
 
             hd_srv = HeaderDisconnectServer()
@@ -1446,13 +1476,14 @@ class TestReplicaRouter(unittest.TestCase):
     def test_10_live_cross_replica_ckpt_migration_json_and_binary(self) -> None:
         peer_secret = "x5-live-ckpt-peer-secret-key-9876543210"
         api_key = "x5-client-bearer-token-abcdef"
+        long_prompt = "long-doc " + ("A" * 8192)  # >= 2048 estimated tokens from body alone
 
         for encoding, sfmt, payload in (
             ("json", "v4_snapshot", b"TV4S" + b"\x01\x00\x00\x00" + b"\x5A" * 640),
             ("binary", "hybrid_mhsp_v1", b"MHSP" + b"\x01\x00\x00\x00" + b"\xA5" * 768),
         ):
             h = RouterHarness(
-                api_key=api_key,
+                tenant_keys={api_key: "tenant-probe"},
                 max_inflight=1,
                 enable_ckpt_transfer=True,
                 ckpt_peer_secret=peer_secret,
@@ -1465,16 +1496,14 @@ class TestReplicaRouter(unittest.TestCase):
                 auth_h = {"Authorization": f"Bearer {api_key}"}
                 pfx_r1 = find_prefix_targeting_replica(h, "replica-1", auth_headers=auth_h)
 
-                # Turn 1: warm long prefix (2048 tokens) on replica-1
+                # Turn 1: warm long prefix (computed from real request body, NO client token header) on replica-1
                 st1, rh1, _ = h.request_json(
                     "POST",
                     "/v1/chat/completions",
-                    payload={"model": "model-shared", "messages": [{"role": "user", "content": "long-doc"}]},
+                    payload={"model": "model-shared", "messages": [{"role": "user", "content": long_prompt}]},
                     headers={
                         **auth_h,
-                        "X-Tenant-ID": "tenant-probe",
                         "X-TriPi-Prefix-Digest": pfx_r1,
-                        "X-TriPi-Prefix-Tokens": "2048",
                     },
                 )
                 self.assertEqual(st1, 200)
@@ -1502,17 +1531,15 @@ class TestReplicaRouter(unittest.TestCase):
                 self.assertTrue(entered.wait(timeout=3.0), "blocker did not enter replica-1")
 
                 try:
-                    # Turn 2: spills to replica-2 -> eval_economics() == TRANSFER ->
-                    # live HTTP POST /export on replica-1 -> POST /import on replica-2 with HMAC!
+                    # Turn 2: spills to replica-2 -> router's own warm-prefix tracker & verified tenant ->
+                    # eval_economics() == TRANSFER -> live HTTP POST /export on replica-1 -> POST /import on replica-2!
                     st2, rh2, _ = h.request_json(
                         "POST",
                         "/v1/chat/completions",
                         payload={"model": "model-shared", "messages": [{"role": "user", "content": "follow-up"}]},
                         headers={
                             **auth_h,
-                            "X-Tenant-ID": "tenant-probe",
                             "X-TriPi-Prefix-Digest": pfx_r1,
-                            "X-TriPi-Prefix-Tokens": "2048",
                         },
                     )
                     self.assertEqual(st2, 200)
@@ -1520,8 +1547,9 @@ class TestReplicaRouter(unittest.TestCase):
                     self.assertIn("transferred;src=replica-1;dst=replica-2", rh2.get("x-tripi-ckpt-migration", ""))
                     self.assertIn(f"fmt={sfmt}", rh2.get("x-tripi-ckpt-migration", ""))
 
-                    # Verify live export + import occurred with verified HMAC & exact payload bytes
+                    # Verify live export + import occurred with verified HMAC, verified tenant, & exact payload bytes
                     self.assertEqual(h.ctrl1.ckpt_export_count, 1)
+                    self.assertEqual(h.ctrl1.ckpt_last_export_req.get("tenant_id"), "tenant-probe")
                     self.assertEqual(h.ctrl2.ckpt_import_count, 1)
                     self.assertEqual(h.ctrl2.ckpt_last_imported_payload, payload)
                     self.assertEqual(h.ctrl2.ckpt_last_imported_manifest["state_format"], sfmt)
@@ -1551,7 +1579,9 @@ class TestReplicaRouter(unittest.TestCase):
 
     def test_11_ckpt_migration_economics_skip_and_fallback_resilience(self) -> None:
         peer_secret = "x5-fallback-peer-secret-0123456789abcdef"
+        api_key = "x5-fallback-client-key-012345"
         h = RouterHarness(
+            tenant_keys={api_key: "tenant-probe"},
             max_inflight=1,
             enable_ckpt_transfer=True,
             ckpt_peer_secret=peer_secret,
@@ -1562,19 +1592,17 @@ class TestReplicaRouter(unittest.TestCase):
         h.cfg.ckpt_target_prefill_tps = 200.0
         h.start()
         try:
-            # 11a. Short prefix below break-even (prefix_tokens=1 -> RECOMPUTE_LOCAL) ->
+            auth_h = {"Authorization": f"Bearer {api_key}"}
+
+            # 11a. Short prefix recorded in router affinity table (prefix_tokens=1 -> RECOMPUTE_LOCAL) ->
             # ZERO export/import HTTP calls made!
             pfx_short = "pfx-short-cold"
+            h.pool.record_warm_prefix("model-b", "tenant-probe", pfx_short, "replica-1", prefix_tokens=1)
             st_skip, rh_skip, _ = h.request_json(
                 "POST",
                 "/v1/chat/completions",
-                payload={"model": "model-b"},
-                headers={
-                    "X-Tenant-ID": "tenant-probe",
-                    "X-TriPi-Prefix-Digest": pfx_short,
-                    "X-TriPi-Prefix-Tokens": "1",
-                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                },
+                payload={"model": "model-b", "messages": [{"role": "user", "content": "hi"}]},
+                headers={**auth_h, "X-TriPi-Prefix-Digest": pfx_short},
             )
             self.assertEqual(st_skip, 200)
             self.assertEqual(rh_skip["x-tripi-replica-id"], "replica-2")
@@ -1586,16 +1614,12 @@ class TestReplicaRouter(unittest.TestCase):
             # 11b. Source export returns 404 -> transparent fallback to local recompute (200 OK)
             with h.ctrl1.lock:
                 h.ctrl1.ckpt_export_status = 404
+            h.pool.record_warm_prefix("model-b", "tenant-probe", pfx_short + "-fb1", "replica-1", prefix_tokens=2048)
             st_fb1, rh_fb1, _ = h.request_json(
                 "POST",
                 "/v1/chat/completions",
                 payload={"model": "model-b"},
-                headers={
-                    "X-Tenant-ID": "tenant-probe",
-                    "X-TriPi-Prefix-Digest": pfx_short + "-fb1",
-                    "X-TriPi-Prefix-Tokens": "2048",
-                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                },
+                headers={**auth_h, "X-TriPi-Prefix-Digest": pfx_short + "-fb1"},
             )
             self.assertEqual(st_fb1, 200)
             self.assertIn("fallback-recompute;reason=export_http_404", rh_fb1.get("x-tripi-ckpt-migration", ""))
@@ -1605,16 +1629,12 @@ class TestReplicaRouter(unittest.TestCase):
             with h.ctrl1.lock:
                 h.ctrl1.ckpt_export_status = 200
                 h.ctrl1.ckpt_corrupt_export_payload = True
+            h.pool.record_warm_prefix("model-b", "tenant-probe", pfx_short + "-fb2", "replica-1", prefix_tokens=2048)
             st_fb2, rh_fb2, _ = h.request_json(
                 "POST",
                 "/v1/chat/completions",
                 payload={"model": "model-b"},
-                headers={
-                    "X-Tenant-ID": "tenant-probe",
-                    "X-TriPi-Prefix-Digest": pfx_short + "-fb2",
-                    "X-TriPi-Prefix-Tokens": "2048",
-                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                },
+                headers={**auth_h, "X-TriPi-Prefix-Digest": pfx_short + "-fb2"},
             )
             self.assertEqual(st_fb2, 200)
             self.assertIn("fallback-recompute;reason=export_invalid_payload", rh_fb2.get("x-tripi-ckpt-migration", ""))
@@ -1625,16 +1645,12 @@ class TestReplicaRouter(unittest.TestCase):
                 h.ctrl1.ckpt_corrupt_export_payload = False
             with h.ctrl2.lock:
                 h.ctrl2.ckpt_import_status = 409
+            h.pool.record_warm_prefix("model-b", "tenant-probe", pfx_short + "-fb3", "replica-1", prefix_tokens=2048)
             st_fb3, rh_fb3, _ = h.request_json(
                 "POST",
                 "/v1/chat/completions",
                 payload={"model": "model-b"},
-                headers={
-                    "X-Tenant-ID": "tenant-probe",
-                    "X-TriPi-Prefix-Digest": pfx_short + "-fb3",
-                    "X-TriPi-Prefix-Tokens": "2048",
-                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                },
+                headers={**auth_h, "X-TriPi-Prefix-Digest": pfx_short + "-fb3"},
             )
             self.assertEqual(st_fb3, 200)
             self.assertIn("fallback-recompute;reason=import_http_409", rh_fb3.get("x-tripi-ckpt-migration", ""))
@@ -1650,6 +1666,8 @@ class TestReplicaRouter(unittest.TestCase):
     def test_12_ckpt_inflight_no_leak_custom_handle_and_derived_page_id(self) -> None:
         """Regression tests for S4-F4, S4-F5, and S4-F6."""
         peer_secret = "x5-f456-peer-secret-0123456789abcdef"
+        key_f4 = "x5-f4-client-token-012345"
+        key_f5 = "x5-f5-client-token-678901"
 
         # S4-F6: Deterministic per-checkpoint page_id distinctness
         pid_a = rr.derive_ckpt_page_id("tenant-1", handle="handle_a")
@@ -1665,6 +1683,7 @@ class TestReplicaRouter(unittest.TestCase):
 
         for encoding in ("json", "binary"):
             h = RouterHarness(
+                tenant_keys={key_f4: "tenant-f4", key_f5: "tenant-f5"},
                 max_inflight=1,
                 enable_ckpt_transfer=True,
                 ckpt_peer_secret=peer_secret,
@@ -1673,21 +1692,21 @@ class TestReplicaRouter(unittest.TestCase):
             h.cfg.ckpt_target_prefill_tps = 200.0
             h.start()
             try:
+                auth_f4 = {"Authorization": f"Bearer {key_f4}"}
+                auth_f5 = {"Authorization": f"Bearer {key_f5}"}
+
                 # S4-F4a: Malformed generation in export manifest -> caught inside
                 # _parse_and_validate_export() as fallback_recompute, NEVER leaks inflight!
                 for bad_gen in ("not-an-int", 0, True):
                     with h.ctrl1.lock:
                         h.ctrl1.ckpt_bad_export_generation = bad_gen
+                    pfx_bg = f"pfx-badgen-{encoding}-{bad_gen}"
+                    h.pool.record_warm_prefix("model-b", "tenant-f4", pfx_bg, "replica-1", prefix_tokens=2048)
                     st_bg, rh_bg, _ = h.request_json(
                         "POST",
                         "/v1/chat/completions",
                         payload={"model": "model-b"},
-                        headers={
-                            "X-Tenant-ID": "tenant-f4",
-                            "X-TriPi-Prefix-Digest": f"pfx-badgen-{encoding}-{bad_gen}",
-                            "X-TriPi-Prefix-Tokens": "2048",
-                            "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                        },
+                        headers={**auth_f4, "X-TriPi-Prefix-Digest": pfx_bg},
                     )
                     self.assertEqual(st_bg, 200)
                     self.assertIn(
@@ -1714,18 +1733,15 @@ class TestReplicaRouter(unittest.TestCase):
                     raise RuntimeError("injected migration crash")
 
                 h.router_srv.ckpt_migrator.migrate_checkpoint = _boom  # type: ignore[method-assign]
+                pfx_boom = f"pfx-boom-{encoding}"
+                h.pool.record_warm_prefix("model-b", "tenant-f4", pfx_boom, "replica-1", prefix_tokens=2048)
                 try:
                     try:
                         h.request_json(
                             "POST",
                             "/v1/chat/completions",
                             payload={"model": "model-b"},
-                            headers={
-                                "X-Tenant-ID": "tenant-f4",
-                                "X-TriPi-Prefix-Digest": f"pfx-boom-{encoding}",
-                                "X-TriPi-Prefix-Tokens": "2048",
-                                "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                            },
+                            headers={**auth_f4, "X-TriPi-Prefix-Digest": pfx_boom},
                         )
                     except Exception:
                         pass
@@ -1743,21 +1759,21 @@ class TestReplicaRouter(unittest.TestCase):
                     self.assertEqual(rep["inflight"], 0, "S4-F4: replica inflight leaked on exception!")
 
                 # Follow-up request to replica-2 (max_inflight=1) MUST succeed immediately!
-                st_ok, _, _ = h.request_json("POST", "/v1/chat/completions", payload={"model": "model-b"})
+                st_ok, _, _ = h.request_json("POST", "/v1/chat/completions", payload={"model": "model-b"}, headers=auth_f4)
                 self.assertEqual(st_ok, 200)
 
                 # S4-F5a: Custom X-TriPi-Ckpt-Handle preserved across BOTH JSON and binary
                 # export/import, plus deterministic page_id sent in export request!
                 custom_h = f"custom_ckpt_handle_{encoding}_01"
+                pfx_h = f"pfx-handle-{encoding}"
+                h.pool.record_warm_prefix("model-b", "tenant-f5", pfx_h, "replica-1", prefix_tokens=2048, handle=custom_h)
                 st_h, rh_h, _ = h.request_json(
                     "POST",
                     "/v1/chat/completions",
                     payload={"model": "model-b"},
                     headers={
-                        "X-Tenant-ID": "tenant-f5",
-                        "X-TriPi-Prefix-Digest": f"pfx-handle-{encoding}",
-                        "X-TriPi-Prefix-Tokens": "2048",
-                        "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                        **auth_f5,
+                        "X-TriPi-Prefix-Digest": pfx_h,
                         "X-TriPi-Ckpt-Handle": custom_h,
                     },
                 )
@@ -1766,7 +1782,7 @@ class TestReplicaRouter(unittest.TestCase):
                 self.assertEqual(h.ctrl1.ckpt_last_export_req.get("handle"), custom_h)
                 self.assertEqual(
                     h.ctrl1.ckpt_last_export_req.get("page_id"),
-                    rr.derive_ckpt_page_id("tenant-f5", handle=custom_h, prefix_digest=f"pfx-handle-{encoding}"),
+                    rr.derive_ckpt_page_id("tenant-f5", handle=custom_h, prefix_digest=pfx_h),
                 )
                 self.assertEqual(h.ctrl2.ckpt_last_imported_manifest.get("handle"), custom_h)
                 self.assertEqual(h.ctrl2.ckpt_last_imported_handle, custom_h)
@@ -1775,35 +1791,448 @@ class TestReplicaRouter(unittest.TestCase):
                 # S4-F5b: Effective handle returned by destination import receipt is recorded in router!
                 with h.ctrl2.lock:
                     h.ctrl2.ckpt_import_override_handle = f"dest_eff_handle_{encoding}"
+                pfx_eff = f"pfx-eff-{encoding}"
+                h.pool.record_warm_prefix("model-b", "tenant-f5", pfx_eff, "replica-1", prefix_tokens=2048)
                 st_eff, rh_eff, _ = h.request_json(
                     "POST",
                     "/v1/chat/completions",
                     payload={"model": "model-b"},
-                    headers={
-                        "X-Tenant-ID": "tenant-f5",
-                        "X-TriPi-Prefix-Digest": f"pfx-eff-{encoding}",
-                        "X-TriPi-Prefix-Tokens": "2048",
-                        "X-TriPi-Ckpt-Source-Replica": "replica-1",
-                    },
+                    headers={**auth_f5, "X-TriPi-Prefix-Digest": pfx_eff},
                 )
                 self.assertEqual(st_eff, 200)
                 self.assertEqual(rh_eff.get("x-tripi-ckpt-handle"), f"dest_eff_handle_{encoding}")
                 self.assertEqual(h.ctrl2.last_headers.get("x-tripi-ckpt-handle"), f"dest_eff_handle_{encoding}")
-                warm = h.pool.lookup_warm_source("model-b", "tenant-f5", f"pfx-eff-{encoding}", "replica-1")
+                warm = h.pool.lookup_warm_source("model-b", "tenant-f5", pfx_eff, "replica-cold")
                 self.assertIsNotNone(warm)
                 assert warm is not None
                 self.assertEqual(warm[3], f"dest_eff_handle_{encoding}")
+                self.assertEqual(
+                    h.pool._warm_prefixes[("model-b", "tenant-f5", pfx_eff)]["handles"].get("replica-2"),
+                    f"dest_eff_handle_{encoding}",
+                )
 
                 # S4-F5c: Invalid X-TriPi-Ckpt-Handle header rejected with 400
                 st_bad, _, _ = h.request_json(
                     "POST",
                     "/v1/chat/completions",
                     payload={"model": "model-b"},
-                    headers={"X-TriPi-Ckpt-Handle": "../evil"},
+                    headers={**auth_f5, "X-TriPi-Ckpt-Handle": "../evil"},
                 )
                 self.assertEqual(st_bad, 400)
             finally:
                 h.stop()
+
+    def test_13_zero_trust_ckpt_migration_headers(self) -> None:
+        """S6: Spoofed client X-Tenant-ID, X-TriPi-Ckpt-Source-Replica, and X-TriPi-Prefix-Tokens cannot trigger unauthorized migration."""
+        peer_secret = "s6-zero-trust-peer-secret-0123456789"
+        key_alpha = "s6-key-tenant-alpha-111111"
+        key_beta = "s6-key-tenant-beta-222222"
+        key_unmapped = "s6-key-unmapped-333333"
+
+        h = RouterHarness(
+            api_keys=[key_unmapped],
+            tenant_keys={key_alpha: "tenant-alpha", key_beta: "tenant-beta"},
+            max_inflight=2,
+            enable_ckpt_transfer=True,
+            ckpt_peer_secret=peer_secret,
+        )
+        h.cfg.ckpt_target_prefill_tps = 200.0
+        h.start()
+        try:
+            # Victim (tenant-beta) has a warm long checkpoint on replica-1
+            h.pool.record_warm_prefix("model-b", "tenant-beta", "victim-pfx", "replica-1", prefix_tokens=4096)
+
+            # 1. Attacker (key_alpha -> tenant-alpha) spoofs X-Tenant-ID: tenant-beta -> 403 tenant_mismatch, ZERO migration!
+            st_cross, _, body_cross = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b", "messages": [{"role": "user", "content": "X" * 8192}]},
+                headers={
+                    "Authorization": f"Bearer {key_alpha}",
+                    "X-Tenant-ID": "tenant-beta",
+                    "X-TriPi-Prefix-Digest": "victim-pfx",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                    "X-TriPi-Prefix-Tokens": "4096",
+                },
+            )
+            self.assertEqual(st_cross, 403)
+            self.assertEqual(body_cross["error"]["code"], "tenant_mismatch")
+            self.assertEqual(h.ctrl1.ckpt_export_count, 0)
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+
+            # 2. Unmapped authenticated key spoofing X-Tenant-ID: tenant-beta + migration headers -> fails closed (ZERO migration)!
+            st_unm, rh_unm, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b", "messages": [{"role": "user", "content": "X" * 8192}]},
+                headers={
+                    "Authorization": f"Bearer {key_unmapped}",
+                    "X-Tenant-ID": "tenant-beta",
+                    "X-TriPi-Prefix-Digest": "victim-pfx",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                    "X-TriPi-Prefix-Tokens": "99999",
+                },
+            )
+            self.assertEqual(st_unm, 200)
+            self.assertNotIn("x-tripi-ckpt-migration", rh_unm)
+            self.assertEqual(h.ctrl1.ckpt_export_count, 0)
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+
+            # 3. Mapped key spoofing X-TriPi-Ckpt-Source-Replica on a cold prefix -> IGNORED & STRIPPED, ZERO migration!
+            st_src, rh_src, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b", "messages": [{"role": "user", "content": "X" * 8192}]},
+                headers={
+                    "Authorization": f"Bearer {key_alpha}",
+                    "X-TriPi-Prefix-Digest": "cold-never-warmed",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                    "X-TriPi-Prefix-Tokens": "99999",
+                    "X-TriPi-Ckpt-Migrated": "1",
+                    "X-TriPi-Ckpt-Source-Peer": "replica-1",
+                    "X-TriPi-Ckpt-HMAC": "0" * 64,
+                    "X-TriPi-Ckpt-Transfer-HMAC": "0" * 64,
+                    "X-TriPi-Ckpt-Format": "v4_snapshot",
+                },
+            )
+            self.assertEqual(st_src, 200)
+            self.assertNotIn("x-tripi-ckpt-migration", rh_src)
+            self.assertEqual(h.ctrl1.ckpt_export_count, 0)
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+            # Verify ALL spoofed migration-control headers were STRIPPED before forwarding upstream!
+            with h.ctrl2.lock:
+                fwd = dict(h.ctrl2.last_headers)
+            for forbidden_hdr in (
+                "x-tripi-ckpt-source-replica",
+                "x-tripi-prefix-tokens",
+                "x-tripi-ckpt-migrated",
+                "x-tripi-ckpt-source-peer",
+                "x-tripi-ckpt-hmac",
+                "x-tripi-ckpt-transfer-hmac",
+                "x-tripi-ckpt-format",
+            ):
+                self.assertNotIn(forbidden_hdr, fwd, f"untrusted client header leaked upstream: {forbidden_hdr}")
+
+            # 4. Mapped key spoofing X-TriPi-Prefix-Tokens: 99999 on a 1-token warm prefix -> IGNORED -> RECOMPUTE_LOCAL!
+            h.pool.record_warm_prefix("model-b", "tenant-alpha", "tiny-pfx", "replica-1", prefix_tokens=1)
+            st_tok, rh_tok, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b", "messages": [{"role": "user", "content": "hi"}]},
+                headers={
+                    "Authorization": f"Bearer {key_alpha}",
+                    "X-TriPi-Prefix-Digest": "tiny-pfx",
+                    "X-TriPi-Prefix-Tokens": "99999",
+                },
+            )
+            self.assertEqual(st_tok, 200)
+            self.assertIn("skipped;decision=RECOMPUTE_LOCAL", rh_tok.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.ctrl1.ckpt_export_count, 0)
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+        finally:
+            h.stop()
+
+        # 5. Unauthenticated router with enable_ckpt_transfer=True MUST fail closed (ZERO migrations)!
+        h_noauth = RouterHarness(
+            enable_ckpt_transfer=True,
+            ckpt_peer_secret=peer_secret,
+        )
+        h_noauth.cfg.ckpt_target_prefill_tps = 200.0
+        h_noauth.start()
+        try:
+            h_noauth.pool.record_warm_prefix("model-b", "default", "noauth-pfx", "replica-1", prefix_tokens=4096)
+            st_na, rh_na, _ = h_noauth.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b", "messages": [{"role": "user", "content": "X" * 8192}]},
+                headers={
+                    "X-Tenant-ID": "default",
+                    "X-TriPi-Prefix-Digest": "noauth-pfx",
+                    "X-TriPi-Ckpt-Source-Replica": "replica-1",
+                    "X-TriPi-Prefix-Tokens": "4096",
+                },
+            )
+            self.assertEqual(st_na, 200)
+            self.assertNotIn("x-tripi-ckpt-migration", rh_na)
+            self.assertEqual(h_noauth.ctrl1.ckpt_export_count, 0)
+            self.assertEqual(h_noauth.ctrl2.ckpt_import_count, 0)
+        finally:
+            h_noauth.stop()
+
+    def test_14_connection_limit_timeout_trailers_and_watcher_no_leak(self) -> None:
+        """S6: Connection semaphore bound, client socket read timeout, chunked trailer caps, and watcher thread non-leak."""
+        h = RouterHarness(
+            max_inflight=4,
+            max_concurrent_connections=2,
+            client_read_timeout_s=0.35,
+            max_chunk_trailer_lines=32,
+            max_chunk_trailer_bytes=16 * 1024,
+        )
+        h.start()
+        try:
+            def raw_exchange(raw_req: bytes, timeout: float = 3.0) -> bytes:
+                s = socket.create_connection((h.host, h.port), timeout=timeout)
+                try:
+                    s.settimeout(timeout)
+                    s.sendall(raw_req)
+                    chunks: List[bytes] = []
+                    while True:
+                        try:
+                            d = s.recv(4096)
+                        except socket.timeout:
+                            break
+                        if not d:
+                            break
+                        chunks.append(d)
+                    return b"".join(chunks)
+                finally:
+                    s.close()
+
+            # 14a. Bounded concurrent connections semaphore (max_concurrent_connections=2 -> 3rd gets 503!)
+            gate = threading.Event()
+            ev1 = threading.Event()
+            ev2 = threading.Event()
+            with h.ctrl1.lock:
+                h.ctrl1.block_gate = gate
+                h.ctrl1.entered_gate_events = [ev1]
+            with h.ctrl2.lock:
+                h.ctrl2.block_gate = gate
+                h.ctrl2.entered_gate_events = [ev2]
+
+            held_rcs: List[int] = []
+            rc_lock = threading.Lock()
+
+            def _hold_req(model: str) -> None:
+                st, _, _ = h.request_json("POST", "/v1/chat/completions", payload={"model": model})
+                with rc_lock:
+                    held_rcs.append(st)
+
+            t1 = threading.Thread(target=_hold_req, args=("model-a",))
+            t2 = threading.Thread(target=_hold_req, args=("model-b",))
+            t1.start()
+            t2.start()
+            self.assertTrue(ev1.wait(timeout=3.0))
+            self.assertTrue(ev2.wait(timeout=3.0))
+            try:
+                st3, rh3, body3 = h.request_json("GET", "/health", timeout=2.0)
+                self.assertEqual(st3, 503)
+                self.assertEqual(rh3.get("retry-after"), "1")
+                self.assertEqual(body3["error"]["code"], "too_many_connections")
+                self.assertGreaterEqual(h.pool.connection_rejects, 1)
+            finally:
+                gate.set()
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+                with h.ctrl1.lock:
+                    h.ctrl1.block_gate = None
+                with h.ctrl2.lock:
+                    h.ctrl2.block_gate = None
+            self.assertEqual(held_rcs, [200, 200])
+
+            # Wait briefly for semaphore release, then confirm normal requests succeed
+            time.sleep(0.05)
+            st_after, _, _ = h.request_json("GET", "/health")
+            self.assertEqual(st_after, 200)
+
+            # 14b. Client socket read timeout: slowloris headers & slow body time out promptly
+            t0 = time.monotonic()
+            s_hdr = socket.create_connection((h.host, h.port), timeout=2.0)
+            try:
+                s_hdr.settimeout(2.0)
+                s_hdr.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                _ = s_hdr.recv(4096)
+            finally:
+                s_hdr.close()
+            self.assertLess(time.monotonic() - t0, 1.5, "slowloris headers did not time out promptly")
+
+            t0 = time.monotonic()
+            s_body = socket.create_connection((h.host, h.port), timeout=2.0)
+            raw_to = b""
+            try:
+                s_body.settimeout(2.0)
+                s_body.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Length: 500\r\n\r\n"
+                    b"{\"model\":\"model-a"
+                )
+                while True:
+                    d = s_body.recv(4096)
+                    if not d:
+                        break
+                    raw_to += d
+            finally:
+                s_body.close()
+            self.assertLess(time.monotonic() - t0, 1.5, "slow body did not time out promptly")
+            self.assertTrue(raw_to.startswith(b"HTTP/1.1 408 "), f"expected 408, got {raw_to!r}")
+            self.assertIn(b"request_timeout", raw_to)
+
+            # 14c. Chunked transfer trailer caps (valid <=32 lines OK; >32 lines -> 431; >16KiB -> 431)
+            chunk_payload = b'{"model":"model-a"}'
+            chunk_prefix = (
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                + f"{len(chunk_payload):x}\r\n".encode("ascii")
+                + chunk_payload
+                + b"\r\n0\r\n"
+            )
+            ok_trailers = b"".join(f"X-Tr-{i}: ok\r\n".encode("ascii") for i in range(4)) + b"\r\n"
+            raw_tr_ok = raw_exchange(chunk_prefix + ok_trailers)
+            self.assertTrue(raw_tr_ok.startswith(b"HTTP/1.1 200 "), raw_tr_ok)
+
+            too_many_trailers = b"".join(f"X-Tr-{i}: val\r\n".encode("ascii") for i in range(33)) + b"\r\n"
+            raw_tr_lines = raw_exchange(chunk_prefix + too_many_trailers)
+            self.assertTrue(raw_tr_lines.startswith(b"HTTP/1.1 431 "), raw_tr_lines)
+            self.assertIn(b"too_many_trailers", raw_tr_lines)
+
+            # Cumulative bytes > 16 KiB across 10 trailer lines (~2 KiB each)
+            too_big_trailers = b"".join(
+                (f"X-Big-{i}: " + ("Z" * 2048) + "\r\n").encode("ascii") for i in range(10)
+            ) + b"\r\n"
+            raw_tr_bytes = raw_exchange(chunk_prefix + too_big_trailers)
+            self.assertTrue(raw_tr_bytes.startswith(b"HTTP/1.1 431 "), raw_tr_bytes)
+            self.assertIn(b"trailer_too_large", raw_tr_bytes)
+
+            # Single giant trailer line > 16 KiB without newline
+            giant_line = (b"X-Giant: " + (b"Q" * (20 * 1024)) + b"\r\n\r\n")
+            raw_tr_giant = raw_exchange(chunk_prefix + giant_line)
+            self.assertTrue(raw_tr_giant.startswith(b"HTTP/1.1 431 "), raw_tr_giant)
+            self.assertIn(b"trailer_too_large", raw_tr_giant)
+
+            # 14d. Invalid / duplicate X-TriPi-Ckpt-Handle rejected BEFORE starting watcher (ZERO leaked threads!)
+            for _ in range(15):
+                st_inv, _, _ = h.request_json(
+                    "POST",
+                    "/v1/chat/completions",
+                    payload={"model": "model-a"},
+                    headers={"X-TriPi-Ckpt-Handle": "../bad/handle"},
+                )
+                self.assertEqual(st_inv, 400)
+            raw_dup_h = raw_exchange(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"X-TriPi-Ckpt-Handle: h1\r\n"
+                b"X-TriPi-Ckpt-Handle: h2\r\n"
+                b"Content-Length: 2\r\n\r\n{}"
+            )
+            self.assertTrue(raw_dup_h.startswith(b"HTTP/1.1 400 "), raw_dup_h)
+            self.assertIn(b"duplicate_handle", raw_dup_h)
+
+            time.sleep(0.05)
+            leaked_watchers = [
+                t for t in threading.enumerate() if t.name == "tripi-client-cancel-watch" and t.is_alive()
+            ]
+            self.assertEqual(
+                len(leaked_watchers),
+                0,
+                f"watcher threads leaked on X-TriPi-Ckpt-Handle validation error: {leaked_watchers}",
+            )
+        finally:
+            h.stop()
+
+    def test_15_precomputed_ring_and_64mib_ckpt_cap(self) -> None:
+        """S6: Precomputed consistent-hash ring outside hot-path lock & 64 MiB checkpoint cap alignment."""
+        # 15a. Verify default cap alignment: 64 MiB + 1 MiB headroom > 16 MiB ordinary cap
+        self.assertEqual(rr.DEFAULT_MAX_BODY_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(rr.DEFAULT_MAX_CKPT_BODY_BYTES, 64 * 1024 * 1024 + 1024 * 1024)
+        self.assertGreater(rr.DEFAULT_MAX_CKPT_BODY_BYTES, rr.DEFAULT_MAX_BODY_BYTES)
+
+        # 15b. Precomputed ring snapshot matches subset ring equivalence & NEVER rebuilds during select_and_acquire()
+        logger = logging.getLogger("tripi.test.ring")
+        cfg = rr.RouterConfig(
+            replicas=[
+                rr.ReplicaConfig("r1", "http://127.0.0.1:9001", {"m"}, max_inflight=4, weight=64),
+                rr.ReplicaConfig("r2", "http://127.0.0.1:9002", {"m"}, max_inflight=4, weight=128),
+                rr.ReplicaConfig("r3", "http://127.0.0.1:9003", {"m"}, max_inflight=4, weight=32),
+            ],
+            initial_probe=False,
+        )
+        pool = rr.ReplicaPool(cfg, logger)
+
+        # Verify mathematical equivalence of precomputed full ring vs subset ring across 40 keys
+        all_states = [pool._replicas[rid] for rid in pool._order]
+        subset_states = [pool._replicas["r1"], pool._replicas["r3"]]
+        subset_ring = rr.ConsistentHashRing(subset_states)
+        for i in range(40):
+            rk = f"m|t-{i}|pfx-{i}"
+            expected_all = [r.config.replica_id for r in rr.ConsistentHashRing(all_states).rank(rk)]
+            self.assertEqual(pool._ring.rank_ids(rk), expected_all)
+            expected_sub = [r.config.replica_id for r in subset_ring.rank(rk)]
+            filtered_sub = [rid for rid in pool._ring.rank_ids(rk) if rid in {"r1", "r3"}]
+            self.assertEqual(filtered_sub, expected_sub)
+
+        # Monkeypatch ConsistentHashRing.__init__ to prove select_and_acquire NEVER rebuilds the ring!
+        orig_init = rr.ConsistentHashRing.__init__
+
+        def _forbid_rebuild(self_ring: Any, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("ConsistentHashRing must NOT be rebuilt inside select_and_acquire()")
+
+        rr.ConsistentHashRing.__init__ = _forbid_rebuild  # type: ignore[method-assign]
+        try:
+            for i in range(25):
+                rep, st, _ = pool.select_and_acquire("m", "tenant-1", f"pfx-{i}", set())
+                self.assertEqual(st, 200)
+                assert rep is not None
+                pool.release(rep.replica_id)
+            # Also with excluded replica subset
+            rep2, st2, _ = pool.select_and_acquire("m", "tenant-1", "pfx-0", {"r2"})
+            self.assertEqual(st2, 200)
+            assert rep2 is not None
+            self.assertIn(rep2.replica_id, {"r1", "r3"})
+            pool.release(rep2.replica_id)
+        finally:
+            rr.ConsistentHashRing.__init__ = orig_init  # type: ignore[method-assign]
+
+        # Explicit rebuild_ring() succeeds outside lock
+        pool.rebuild_ring()
+
+        # 15c. CheckpointMigrator uses max_ckpt_body_bytes (distinct from smaller max_body_bytes)!
+        peer_secret = "s6-ckpt-cap-peer-secret-0123456789ab"
+        api_key = "s6-ckpt-cap-client-key-012345"
+        h = RouterHarness(
+            tenant_keys={api_key: "tenant-cap"},
+            max_inflight=2,
+            enable_ckpt_transfer=True,
+            ckpt_peer_secret=peer_secret,
+            ckpt_encoding="binary",
+            max_body_bytes=16 * 1024,          # Ordinary request cap = 16 KiB
+            max_ckpt_body_bytes=128 * 1024,    # Separate checkpoint cap = 128 KiB
+        )
+        h.cfg.ckpt_target_prefill_tps = 200.0
+        # 48 KiB binary checkpoint payload: > 16 KiB max_body_bytes, <= 128 KiB max_ckpt_body_bytes -> MUST SUCCEED!
+        big_payload = b"TV4S" + b"\x01\x00\x00\x00" + (b"\xCD" * (48 * 1024))
+        h.ctrl1.ckpt_payload_bytes = big_payload
+        h.start()
+        try:
+            auth_h = {"Authorization": f"Bearer {api_key}"}
+            h.pool.record_warm_prefix("model-b", "tenant-cap", "pfx-48k", "replica-1", prefix_tokens=4096)
+            st_ok, rh_ok, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b"},
+                headers={**auth_h, "X-TriPi-Prefix-Digest": "pfx-48k"},
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertIn("transferred;src=replica-1;dst=replica-2", rh_ok.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.ctrl2.ckpt_last_imported_payload, big_payload)
+
+            # Now set payload to 140 KiB (> 128 KiB max_ckpt_body_bytes) -> rejected cleanly before touching destination!
+            h.ctrl2.ckpt_import_count = 0
+            h.ctrl1.ckpt_payload_bytes = b"TV4S" + b"\x01\x00\x00\x00" + (b"\xEF" * (140 * 1024))
+            h.pool.record_warm_prefix("model-b", "tenant-cap", "pfx-140k", "replica-1", prefix_tokens=4096)
+            st_ov, rh_ov, _ = h.request_json(
+                "POST",
+                "/v1/chat/completions",
+                payload={"model": "model-b"},
+                headers={**auth_h, "X-TriPi-Prefix-Digest": "pfx-140k"},
+            )
+            self.assertEqual(st_ov, 200)
+            self.assertIn("fallback-recompute;reason=export_oversized_response", rh_ov.get("x-tripi-ckpt-migration", ""))
+            self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+        finally:
+            h.stop()
 
 
 if __name__ == "__main__":

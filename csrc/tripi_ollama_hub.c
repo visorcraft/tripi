@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4614,6 +4615,214 @@ static int hub_posix_resolve_host(const char *host, uint16_t port,
     return cnt > 0u ? 0 : -1;
 }
 
+#define HUB_MAX_INFLIGHT_DNS_THREADS 16u
+static _Atomic uint32_t g_hub_dns_inflight = 0u;
+
+typedef int (*HubResolveFn)(const char *host, uint16_t port,
+                            char out_ips[][64], int out_families[],
+                            size_t max_ips, size_t *out_count, void *ctx);
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             refcount; /* 2 initially: caller + detached helper thread */
+    bool            done;
+    int             rc;
+    char            host[TRIPI_HUB_MAX_HOST_LEN + 1u];
+    uint16_t        port;
+    size_t          max_ips;
+    HubResolveFn    resolve_fn; /* NULL -> hub_posix_resolve_host */
+    void           *resolve_ctx;
+    char            ips[HUB_NET_MAX_RESOLVED_IPS][64];
+    int             families[HUB_NET_MAX_RESOLVED_IPS];
+    size_t          count;
+} HubDnsTask;
+
+static void hub_dns_task_destroy_unlocked(HubDnsTask *task) {
+    pthread_cond_destroy(&task->cv);
+    pthread_mutex_destroy(&task->mu);
+    free(task);
+}
+
+static void *hub_dns_worker_thread(void *arg) {
+    HubDnsTask *task = (HubDnsTask *)arg;
+    char local_ips[HUB_NET_MAX_RESOLVED_IPS][64];
+    int  local_fams[HUB_NET_MAX_RESOLVED_IPS];
+    memset(local_ips, 0, sizeof(local_ips));
+    memset(local_fams, 0, sizeof(local_fams));
+    size_t local_cnt = 0u;
+
+    int rc = task->resolve_fn
+           ? task->resolve_fn(task->host, task->port, local_ips, local_fams,
+                              task->max_ips, &local_cnt, task->resolve_ctx)
+           : hub_posix_resolve_host(task->host, task->port, local_ips, local_fams,
+                                    task->max_ips, &local_cnt);
+    if (local_cnt > task->max_ips || local_cnt > HUB_NET_MAX_RESOLVED_IPS) {
+        rc = -1;
+        local_cnt = 0u;
+    }
+
+    pthread_mutex_lock(&task->mu);
+    if (rc == 0 && local_cnt > 0u) {
+        memcpy(task->ips, local_ips, local_cnt * sizeof(local_ips[0]));
+        memcpy(task->families, local_fams, local_cnt * sizeof(local_fams[0]));
+        task->count = local_cnt;
+        task->rc = 0;
+    } else {
+        task->count = 0u;
+        task->rc = -1;
+    }
+    task->done = true;
+    pthread_cond_signal(&task->cv);
+    int rem = --task->refcount;
+    pthread_mutex_unlock(&task->mu);
+
+    if (rem == 0) {
+        hub_dns_task_destroy_unlocked(task);
+    }
+    atomic_fetch_sub_explicit(&g_hub_dns_inflight, 1u, memory_order_release);
+    return NULL;
+}
+
+static int hub_resolve_host_bounded(const char *host, uint16_t port,
+                                    double deadline_mono,
+                                    HubResolveFn resolve_fn_opt,
+                                    void *resolve_ctx_opt,
+                                    char out_ips[][64], int out_families[],
+                                    size_t max_ips, size_t *out_count,
+                                    char *err_buf, size_t err_cap) {
+    if (out_count) *out_count = 0u;
+    if (!host || host[0] == '\0' || !out_ips || !out_families || !out_count || max_ips == 0u) {
+        hub_set_err(err_buf, err_cap, "invalid DNS resolution arguments");
+        return -1;
+    }
+    size_t hlen = strlen(host);
+    if (hlen > TRIPI_HUB_MAX_HOST_LEN) {
+        hub_set_err(err_buf, err_cap, "hostname exceeds max length");
+        return -1;
+    }
+    if (tripi_mono_sec() >= deadline_mono) {
+        hub_set_err(err_buf, err_cap, "DNS resolution timed out before start for '%s'", host);
+        return -1;
+    }
+
+    HubDnsTask *task = (HubDnsTask *)calloc(1u, sizeof(*task));
+    if (!task) {
+        hub_set_err(err_buf, err_cap, "out of memory starting DNS worker");
+        return -1;
+    }
+    if (pthread_mutex_init(&task->mu, NULL) != 0) {
+        free(task);
+        hub_set_err(err_buf, err_cap, "failed initializing DNS mutex");
+        return -1;
+    }
+    pthread_condattr_t cattr;
+    if (pthread_condattr_init(&cattr) != 0) {
+        pthread_mutex_destroy(&task->mu);
+        free(task);
+        hub_set_err(err_buf, err_cap, "failed initializing DNS condattr");
+        return -1;
+    }
+    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    int cv_rc = pthread_cond_init(&task->cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+    if (cv_rc != 0) {
+        pthread_mutex_destroy(&task->mu);
+        free(task);
+        hub_set_err(err_buf, err_cap, "failed initializing DNS condvar");
+        return -1;
+    }
+
+    memcpy(task->host, host, hlen + 1u);
+    task->port        = port;
+    task->max_ips     = (max_ips < HUB_NET_MAX_RESOLVED_IPS) ? max_ips : HUB_NET_MAX_RESOLVED_IPS;
+    task->resolve_fn  = resolve_fn_opt;
+    task->resolve_ctx = resolve_ctx_opt;
+    task->refcount    = 2;
+
+    /* Reserve a bounded DNS worker slot before spawning a detached thread. */
+    uint32_t cur_inflight = atomic_load_explicit(&g_hub_dns_inflight, memory_order_relaxed);
+    for (;;) {
+        if (cur_inflight >= HUB_MAX_INFLIGHT_DNS_THREADS) {
+            hub_dns_task_destroy_unlocked(task);
+            hub_set_err(err_buf, err_cap,
+                        "DNS resolver concurrency limit reached (%u in-flight)",
+                        (unsigned)HUB_MAX_INFLIGHT_DNS_THREADS);
+            return -1;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &g_hub_dns_inflight, &cur_inflight, cur_inflight + 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+
+    pthread_attr_t tattr;
+    if (pthread_attr_init(&tattr) != 0) {
+        atomic_fetch_sub_explicit(&g_hub_dns_inflight, 1u, memory_order_release);
+        hub_dns_task_destroy_unlocked(task);
+        hub_set_err(err_buf, err_cap, "failed initializing DNS thread attr");
+        return -1;
+    }
+    (void)pthread_attr_setdetachstate(&tattr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int prc = pthread_create(&th, &tattr, hub_dns_worker_thread, task);
+    pthread_attr_destroy(&tattr);
+    if (prc != 0) {
+        atomic_fetch_sub_explicit(&g_hub_dns_inflight, 1u, memory_order_release);
+        hub_dns_task_destroy_unlocked(task);
+        hub_set_err(err_buf, err_cap, "failed spawning DNS worker thread");
+        return -1;
+    }
+
+    int ret = -1;
+    pthread_mutex_lock(&task->mu);
+    for (;;) {
+        if (task->done) {
+            if (task->rc == 0 && task->count > 0u) {
+                memcpy(out_ips, task->ips, task->count * sizeof(out_ips[0]));
+                memcpy(out_families, task->families, task->count * sizeof(out_families[0]));
+                *out_count = task->count;
+                ret = 0;
+            } else {
+                hub_set_err(err_buf, err_cap, "pre-connect DNS resolution failed for '%s'", host);
+                ret = -1;
+            }
+            break;
+        }
+        double rem_s = deadline_mono - tripi_mono_sec();
+        if (rem_s <= 0.0) {
+            hub_set_err(err_buf, err_cap, "DNS resolution timed out for '%s'", host);
+            ret = -1;
+            break;
+        }
+        uint32_t slice_ms = (uint32_t)(rem_s * 1000.0);
+        if (slice_ms > 25u) slice_ms = 25u;
+        if (slice_ms < 1u) slice_ms = 1u;
+
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+            hub_set_err(err_buf, err_cap, "clock_gettime(CLOCK_MONOTONIC) failed during DNS wait");
+            ret = -1;
+            break;
+        }
+        ts.tv_sec  += (time_t)(slice_ms / 1000u);
+        ts.tv_nsec += (long)(slice_ms % 1000u) * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec  += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        (void)pthread_cond_timedwait(&task->cv, &task->mu, &ts);
+    }
+    int rem = --task->refcount;
+    pthread_mutex_unlock(&task->mu);
+
+    if (rem == 0) {
+        hub_dns_task_destroy_unlocked(task);
+    }
+    return ret;
+}
+
 static int hub_connect_pinned_socket(int family, const char *pinned_ip, uint16_t port,
                                      double deadline_mono, char *err_buf, size_t err_cap) {
     struct sockaddr_storage ss;
@@ -4982,7 +5191,10 @@ static int hub_builtin_transport_execute(const TriPiHubRemoteConfig *rcfg,
         }
     }
 
-    /* 1. Pre-connect DNS resolution + strict global-unicast IPv4/IPv6 check on ALL IPs! */
+    uint32_t tms = req->timeout_ms ? req->timeout_ms : TRIPI_HUB_DEFAULT_REMOTE_TIMEOUT_MS;
+    double deadline_mono = tripi_mono_sec() + (double)tms * 1e-3;
+
+    /* 1. Pre-connect bounded DNS resolution + strict global-unicast IPv4/IPv6 check on ALL IPs! */
     char resolved_ips[HUB_NET_MAX_RESOLVED_IPS][64];
     int  resolved_fams[HUB_NET_MAX_RESOLVED_IPS];
     size_t n_ips = 0u;
@@ -4996,20 +5208,16 @@ static int hub_builtin_transport_execute(const TriPiHubRemoteConfig *rcfg,
         if (!inet_ntop(AF_INET6, &lit6, resolved_ips[0], sizeof(resolved_ips[0]))) return -1;
         resolved_fams[0] = AF_INET6;
         n_ips = 1u;
-    } else if (rcfg->net_hooks.resolve_fn) {
-        if (rcfg->net_hooks.resolve_fn(sni_host, req->port, resolved_ips, resolved_fams,
-                                       HUB_NET_MAX_RESOLVED_IPS, &n_ips,
-                                       rcfg->net_hooks.ctx) != 0 ||
-            n_ips == 0u || n_ips > HUB_NET_MAX_RESOLVED_IPS) {
-            hub_set_err(resp->error_msg, sizeof(resp->error_msg),
-                        "pre-connect DNS resolution failed for '%s'", sni_host);
-            return -1;
-        }
     } else {
-        if (hub_posix_resolve_host(sni_host, req->port, resolved_ips, resolved_fams,
-                                   HUB_NET_MAX_RESOLVED_IPS, &n_ips) != 0 || n_ips == 0u) {
-            hub_set_err(resp->error_msg, sizeof(resp->error_msg),
-                        "pre-connect DNS resolution failed for '%s'", sni_host);
+        if (hub_resolve_host_bounded(sni_host, req->port, deadline_mono,
+                                     rcfg->net_hooks.resolve_fn, rcfg->net_hooks.ctx,
+                                     resolved_ips, resolved_fams, HUB_NET_MAX_RESOLVED_IPS,
+                                     &n_ips, resp->error_msg, sizeof(resp->error_msg)) != 0 ||
+            n_ips == 0u || n_ips > HUB_NET_MAX_RESOLVED_IPS) {
+            if (!resp->error_msg[0]) {
+                hub_set_err(resp->error_msg, sizeof(resp->error_msg),
+                            "pre-connect DNS resolution failed for '%s'", sni_host);
+            }
             return -1;
         }
     }
@@ -5029,9 +5237,6 @@ static int hub_builtin_transport_execute(const TriPiHubRemoteConfig *rcfg,
     const char *pinned_ip = resolved_ips[0];
     int pinned_fam = resolved_fams[0];
     (void)snprintf(resp->resolved_ip, sizeof(resp->resolved_ip), "%.63s", pinned_ip);
-
-    uint32_t tms = req->timeout_ms ? req->timeout_ms : TRIPI_HUB_DEFAULT_REMOTE_TIMEOUT_MS;
-    double deadline_mono = tripi_mono_sec() + (double)tms * 1e-3;
 
     /* 2. Connect TCP socket strictly to validated pinned IP (prevents DNS rebinding!) */
     int fd = -1;

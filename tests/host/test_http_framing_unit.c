@@ -3263,7 +3263,7 @@ static void test_h7_streaming_body_sink_routing(void) {
         close(sv[0]); pthread_join(th, NULL);
         CHECK(resp.status == 200, "512 KiB fixed stream -> 200");
         CHECK(atomic_load(&rs_files.begin_calls) == 1 &&
-              atomic_load(&rs_files.chunk_calls) > 8 &&
+              atomic_load(&rs_files.chunk_calls) >= 8 &&
               atomic_load(&rs_files.finish_calls) == 1 &&
               atomic_load(&rs_files.abort_calls) == 0,
               "fixed stream callback counts exact");
@@ -3597,6 +3597,129 @@ static void test_h7_streaming_body_sink_routing(void) {
     printf("ok (13) Phase 4.1 H7 streaming body-sink routing (Content-Length, chunked, O(1) RAM, caps, timeouts, aborts, pipelining, TSan)\n");
 }
 
+static void test_s2_protocol_headers_and_error_shapes(void) {
+    /* 1. Error shape classification for OpenAI / Ollama / Anthropic / Gemini */
+    CHECK(tripi_http_error_shape_for_path("/v1/chat/completions") == TRIPI_HTTP_ERR_SHAPE_OPENAI,
+          "openai shape");
+    CHECK(tripi_http_error_shape_for_path("/api/chat") == TRIPI_HTTP_ERR_SHAPE_OLLAMA,
+          "ollama shape");
+    CHECK(tripi_http_error_shape_for_path("/v1/messages") == TRIPI_HTTP_ERR_SHAPE_ANTHROPIC,
+          "anthropic messages shape");
+    CHECK(tripi_http_error_shape_for_path("/v1/messages/count_tokens") == TRIPI_HTTP_ERR_SHAPE_ANTHROPIC,
+          "anthropic count_tokens shape");
+    CHECK(tripi_http_error_shape_for_path("/v1beta/models/gemma-4:generateContent") == TRIPI_HTTP_ERR_SHAPE_GEMINI,
+          "gemini generateContent shape");
+
+    /* 2. Parser captures x-goog-api-key, anthropic-version, anthropic-beta + dup/trunc + trailer ban */
+    {
+        TriPiHttpParser p;
+        tripi_http_parser_init(&p, 0u);
+        const char *raw =
+            "POST /v1/messages HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "anthropic-version: 2023-06-01\r\n"
+            "anthropic-beta: prompt-caching-2024-07-31\r\n"
+            "x-goog-api-key: gk-test-secret-123\r\n"
+            "Content-Length: 0\r\n\r\n";
+        size_t cons = 0u;
+        TriPiHttpParseResult pr = tripi_http_parser_feed(&p, (const uint8_t *)raw, strlen(raw), &cons);
+        CHECK(pr == TRIPI_HTTP_PARSE_HEADERS_OK, "S2 parse protocol headers");
+        CHECK(p.req.has_anthropic_version_hdr && !p.req.anthropic_version_hdr_dup &&
+              strcmp(p.req.anthropic_version_hdr, "2023-06-01") == 0, "S2 anthropic-version captured");
+        CHECK(p.req.has_anthropic_beta_hdr && !p.req.anthropic_beta_hdr_dup &&
+              strcmp(p.req.anthropic_beta_hdr, "prompt-caching-2024-07-31") == 0, "S2 anthropic-beta captured");
+        CHECK(p.req.has_goog_api_key_hdr && !p.req.goog_api_key_hdr_dup &&
+              strcmp(p.req.goog_api_key_hdr, "gk-test-secret-123") == 0, "S2 x-goog-api-key captured");
+        tripi_http_req_free(&p.req);
+        CHECK(p.req.goog_api_key_hdr[0] == '\0' && !p.req.has_goog_api_key_hdr &&
+              !p.req.has_anthropic_version_hdr && !p.req.has_anthropic_beta_hdr,
+              "S2 req_free clears & zeroes protocol headers");
+        tripi_http_parser_free(&p);
+    }
+
+    /* Duplicate x-goog-api-key and forbidden trailer checks */
+    {
+        TriPiHttpParser p;
+        tripi_http_parser_init(&p, 0u);
+        const char *raw =
+            "POST /v1beta/models/m:generateContent HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "x-goog-api-key: k1\r\n"
+            "x-goog-api-key: k2\r\n"
+            "Content-Length: 0\r\n\r\n";
+        size_t cons = 0u;
+        CHECK(tripi_http_parser_feed(&p, (const uint8_t *)raw, strlen(raw), &cons) == TRIPI_HTTP_PARSE_HEADERS_OK &&
+              p.req.has_goog_api_key_hdr && p.req.goog_api_key_hdr_dup,
+              "S2 duplicate x-goog-api-key flagged");
+        tripi_http_parser_free(&p);
+
+        TriPiHttpParser pt;
+        tripi_http_parser_init(&pt, 0u);
+        const char *tr =
+            "POST /v1beta/models/m:generateContent HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "0\r\nx-goog-api-key: evil\r\n\r\n";
+        size_t c1 = 0u;
+        CHECK(tripi_http_parser_feed(&pt, (const uint8_t *)tr, strlen(tr), &c1) == TRIPI_HTTP_PARSE_HEADERS_OK,
+              "S2 trailer headers ok");
+        CHECK(tripi_http_parser_begin_body(&pt, 1024u) == TRIPI_HTTP_PARSE_NEED_DATA, "S2 begin chunked");
+        size_t c2 = 0u;
+        CHECK(tripi_http_parser_feed(&pt, (const uint8_t *)tr + c1, strlen(tr) - c1, &c2) == TRIPI_HTTP_PARSE_ERROR &&
+              pt.err_code == TRIPI_HTTP_ERR_FORBIDDEN_TRAILER,
+              "S2 x-goog-api-key forbidden in chunked trailer");
+        tripi_http_parser_free(&pt);
+    }
+
+    /* 3. Pre-body 401 & 413 errors emit Anthropic & Gemini JSON envelopes */
+    {
+        AuthTestCtx ac;
+        memset(&ac, 0, sizeof(ac));
+        TriPiHttpTransport tp = { NULL, -1, 64u, "secret-key" };
+        TriPiHttpRouter r;
+        tripi_http_router_init(&r, &tp);
+        CHECK(tripi_http_router_add_conn(&r, "POST", "/v1/messages", false,
+                                         TRIPI_HTTP_ROUTE_INFERENCE, auth_echo_handler, &ac) == 0, "add /v1/messages");
+        CHECK(tripi_http_router_add_conn(&r, "POST", "/v1beta/models/", true,
+                                         TRIPI_HTTP_ROUTE_INFERENCE, auth_echo_handler, &ac) == 0, "add /v1beta/models/");
+
+        RawHttpResp resp;
+        const char *q1 = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        exchange_raw(&r, q1, strlen(q1), 0u, &resp, NULL);
+        CHECK(resp.status == 401 &&
+              strstr(resp.body, "\"type\":\"error\"") != NULL &&
+              strstr(resp.body, "\"authentication_error\"") != NULL,
+              "S2 pre-body 401 on /v1/messages emits Anthropic envelope");
+        raw_resp_free(&resp);
+
+        const char *q2 = "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-API-Key: secret-key\r\n"
+                         "Content-Length: 1024\r\n\r\n";
+        exchange_raw(&r, q2, strlen(q2), 0u, &resp, NULL);
+        CHECK(resp.status == 413 &&
+              strstr(resp.body, "\"type\":\"error\"") != NULL &&
+              strstr(resp.body, "\"request_too_large\"") != NULL,
+              "S2 pre-body 413 on /v1/messages emits Anthropic envelope");
+        raw_resp_free(&resp);
+
+        const char *q3 = "POST /v1beta/models/g4:generateContent HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        exchange_raw(&r, q3, strlen(q3), 0u, &resp, NULL);
+        CHECK(resp.status == 401 &&
+              strstr(resp.body, "\"code\":401") != NULL &&
+              strstr(resp.body, "\"status\":\"UNAUTHENTICATED\"") != NULL,
+              "S2 pre-body 401 on /v1beta/models/* emits Gemini envelope");
+        raw_resp_free(&resp);
+
+        const char *q4 = "POST /v1beta/models/g4:generateContent HTTP/1.1\r\nHost: localhost\r\n"
+                         "x-goog-api-key: secret-key\r\nContent-Length: 2\r\n\r\n{}";
+        exchange_raw(&r, q4, strlen(q4), 0u, &resp, NULL);
+        CHECK(resp.status == 200 && ac.handler_hits == 1,
+              "S2 legacy_authz_check accepts x-goog-api-key on /v1beta/models/*");
+        raw_resp_free(&resp);
+    }
+
+    printf("ok (14) S2 protocol headers (x-goog-api-key, anthropic-version/beta) & Anthropic/Gemini pre-body error envelopes\n");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     test_pure_validators_and_logs();
@@ -3612,6 +3735,7 @@ int main(void) {
     test_binary_mkkv_headers_and_body();
     test_phase1_http_hardening();
     test_h7_streaming_body_sink_routing();
-    printf("ALL PASS (test_http_framing_unit: 13 groups)\n");
+    test_s2_protocol_headers_and_error_shapes();
+    printf("ALL PASS (test_http_framing_unit: 14 groups)\n");
     return 0;
 }

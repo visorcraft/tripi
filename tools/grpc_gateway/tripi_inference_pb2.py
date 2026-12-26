@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x15tripi_inference.proto\x12\x12tripi.inference.v1\"P\n\x0b\x43hatMessage\x12\x0c\n\x04role\x18\x01 \x01(\t\x12\x0f\n\x07\x63ontent\x18\x02 \x01(\t\x12\x0c\n\x04name\x18\x03 \x01(\t\x12\x14\n\x0ctool_call_id\x18\x04 \x01(\t\"\xca\x01\n\x0fSamplingOptions\x12\x12\n\nmax_tokens\x18\x01 \x01(\r\x12\x13\n\x0btemperature\x18\x02 \x01(\x02\x12\r\n\x05top_p\x18\x03 \x01(\x02\x12\r\n\x05top_k\x18\x04 \x01(\r\x12\r\n\x05min_p\x18\x05 \x01(\x02\x12\x18\n\x10presence_penalty\x18\x06 \x01(\x02\x12\x19\n\x11\x66requency_penalty\x18\x07 \x01(\x02\x12\x0c\n\x04seed\x18\x08 \x01(\x04\x12\x10\n\x08has_seed\x18\t \x01(\x08\x12\x0c\n\x04stop\x18\n \x03(\t\"X\n\x11SchedulingOptions\x12\x10\n\x08priority\x18\x01 \x01(\t\x12\x18\n\x10queue_timeout_ms\x18\x02 \x01(\r\x12\x17\n\x0f\x63onversation_id\x18\x03 \x01(\t\"\xd9\x01\n\x0fGenerateRequest\x12\r\n\x05model\x18\x01 \x01(\t\x12\x31\n\x08messages\x18\x02 \x03(\x0b\x32\x1f.tripi.inference.v1.ChatMessage\x12\x35\n\x08sampling\x18\x03 \x01(\x0b\x32#.tripi.inference.v1.SamplingOptions\x12\x39\n\nscheduling\x18\x04 \x01(\x0b\x32%.tripi.inference.v1.SchedulingOptions\x12\x12\n\nrequest_id\x18\x05 \x01(\t\"<\n\x08ToolCall\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x16\n\x0e\x61rguments_json\x18\x03 \x01(\t\"r\n\nUsageStats\x12\x15\n\rprompt_tokens\x18\x01 \x01(\r\x12\x19\n\x11\x63ompletion_tokens\x18\x02 \x01(\r\x12\x14\n\x0ctotal_tokens\x18\x03 \x01(\r\x12\x1c\n\x14\x63\x61\x63hed_prompt_tokens\x18\x04 \x01(\r\"\xe5\x01\n\x10GenerateResponse\x12\n\n\x02id\x18\x01 \x01(\t\x12\r\n\x05model\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x0f\n\x07\x63ontent\x18\x04 \x01(\t\x12\x19\n\x11reasoning_content\x18\x05 \x01(\t\x12\x30\n\ntool_calls\x18\x06 \x03(\x0b\x32\x1c.tripi.inference.v1.ToolCall\x12\x15\n\rfinish_reason\x18\x07 \x01(\t\x12-\n\x05usage\x18\x08 \x01(\x0b\x32\x1e.tripi.inference.v1.UsageStats\"\x96\x02\n\x13GenerateStreamChunk\x12\n\n\x02id\x18\x01 \x01(\t\x12\r\n\x05model\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x10\n\x08sequence\x18\x04 \x01(\r\x12\x15\n\rdelta_content\x18\x05 \x01(\t\x12\x17\n\x0f\x64\x65lta_reasoning\x18\x06 \x01(\t\x12\x36\n\x10\x64\x65lta_tool_calls\x18\x07 \x03(\x0b\x32\x1c.tripi.inference.v1.ToolCall\x12\x15\n\rfinish_reason\x18\x08 \x01(\t\x12-\n\x05usage\x18\t \x01(\x0b\x32\x1e.tripi.inference.v1.UsageStats\x12\x10\n\x08is_final\x18\n \x01(\x08\"n\n\x0c\x45mbedRequest\x12\r\n\x05model\x18\x01 \x01(\t\x12\x0e\n\x06inputs\x18\x02 \x03(\t\x12\x17\n\x0f\x65ncoding_format\x18\x03 \x01(\t\x12\x12\n\ndimensions\x18\x04 \x01(\r\x12\x12\n\nrequest_id\x18\x05 \x01(\t\"G\n\x0f\x45mbeddingVector\x12\r\n\x05index\x18\x01 \x01(\r\x12\x0e\n\x06values\x18\x02 \x03(\x02\x12\x15\n\rbase64_values\x18\x03 \x01(\t\"\xa2\x01\n\rEmbedResponse\x12\r\n\x05model\x18\x01 \x01(\t\x12\x0c\n\x04role\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x31\n\x04\x64\x61ta\x18\x04 \x03(\x0b\x32#.tripi.inference.v1.EmbeddingVector\x12-\n\x05usage\x18\x05 \x01(\x0b\x32\x1e.tripi.inference.v1.UsageStats\"\x0f\n\rHealthRequest\"@\n\x0eHealthResponse\x12\x0e\n\x06status\x18\x01 \x01(\t\x12\x0f\n\x07version\x18\x02 \x01(\t\x12\r\n\x05state\x18\x03 \x01(\t\"\x0e\n\x0cReadyRequest\"o\n\rReadyResponse\x12\r\n\x05ready\x18\x01 \x01(\x08\x12\r\n\x05state\x18\x02 \x01(\t\x12\x15\n\rloaded_models\x18\x03 \x01(\r\x12\x19\n\x11\x63onfigured_models\x18\x04 \x01(\r\x12\x0e\n\x06\x64\x65tail\x18\x05 \x01(\t2\xbd\x03\n\x15TriPiInferenceService\x12U\n\x08Generate\x12#.tripi.inference.v1.GenerateRequest\x1a$.tripi.inference.v1.GenerateResponse\x12`\n\x0eGenerateStream\x12#.tripi.inference.v1.GenerateRequest\x1a\'.tripi.inference.v1.GenerateStreamChunk0\x01\x12L\n\x05\x45mbed\x12 .tripi.inference.v1.EmbedRequest\x1a!.tripi.inference.v1.EmbedResponse\x12O\n\x06Health\x12!.tripi.inference.v1.HealthRequest\x1a\".tripi.inference.v1.HealthResponse\x12L\n\x05Ready\x12 .tripi.inference.v1.ReadyRequest\x1a!.tripi.inference.v1.ReadyResponseBBZ@github.com/visorcraft/tripi/proto/tripi/inference/v1;inferencev1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x15tripi_inference.proto\x12\x12tripi.inference.v1\"P\n\x0b\x43hatMessage\x12\x0c\n\x04role\x18\x01 \x01(\t\x12\x0f\n\x07\x63ontent\x18\x02 \x01(\t\x12\x0c\n\x04name\x18\x03 \x01(\t\x12\x14\n\x0ctool_call_id\x18\x04 \x01(\t\"\xb2\x02\n\x0fSamplingOptions\x12\x12\n\nmax_tokens\x18\x01 \x01(\r\x12\x18\n\x0btemperature\x18\x02 \x01(\x02H\x00\x88\x01\x01\x12\x12\n\x05top_p\x18\x03 \x01(\x02H\x01\x88\x01\x01\x12\r\n\x05top_k\x18\x04 \x01(\r\x12\x12\n\x05min_p\x18\x05 \x01(\x02H\x02\x88\x01\x01\x12\x1d\n\x10presence_penalty\x18\x06 \x01(\x02H\x03\x88\x01\x01\x12\x1e\n\x11\x66requency_penalty\x18\x07 \x01(\x02H\x04\x88\x01\x01\x12\x0c\n\x04seed\x18\x08 \x01(\x04\x12\x10\n\x08has_seed\x18\t \x01(\x08\x12\x0c\n\x04stop\x18\n \x03(\tB\x0e\n\x0c_temperatureB\x08\n\x06_top_pB\x08\n\x06_min_pB\x13\n\x11_presence_penaltyB\x14\n\x12_frequency_penalty\"X\n\x11SchedulingOptions\x12\x10\n\x08priority\x18\x01 \x01(\t\x12\x18\n\x10queue_timeout_ms\x18\x02 \x01(\r\x12\x17\n\x0f\x63onversation_id\x18\x03 \x01(\t\"\xd9\x01\n\x0fGenerateRequest\x12\r\n\x05model\x18\x01 \x01(\t\x12\x31\n\x08messages\x18\x02 \x03(\x0b\x32\x1f.tripi.inference.v1.ChatMessage\x12\x35\n\x08sampling\x18\x03 \x01(\x0b\x32#.tripi.inference.v1.SamplingOptions\x12\x39\n\nscheduling\x18\x04 \x01(\x0b\x32%.tripi.inference.v1.SchedulingOptions\x12\x12\n\nrequest_id\x18\x05 \x01(\t\"<\n\x08ToolCall\x12\n\n\x02id\x18\x01 \x01(\t\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x16\n\x0e\x61rguments_json\x18\x03 \x01(\t\"r\n\nUsageStats\x12\x15\n\rprompt_tokens\x18\x01 \x01(\r\x12\x19\n\x11\x63ompletion_tokens\x18\x02 \x01(\r\x12\x14\n\x0ctotal_tokens\x18\x03 \x01(\r\x12\x1c\n\x14\x63\x61\x63hed_prompt_tokens\x18\x04 \x01(\r\"\xe5\x01\n\x10GenerateResponse\x12\n\n\x02id\x18\x01 \x01(\t\x12\r\n\x05model\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x0f\n\x07\x63ontent\x18\x04 \x01(\t\x12\x19\n\x11reasoning_content\x18\x05 \x01(\t\x12\x30\n\ntool_calls\x18\x06 \x03(\x0b\x32\x1c.tripi.inference.v1.ToolCall\x12\x15\n\rfinish_reason\x18\x07 \x01(\t\x12-\n\x05usage\x18\x08 \x01(\x0b\x32\x1e.tripi.inference.v1.UsageStats\"\x96\x02\n\x13GenerateStreamChunk\x12\n\n\x02id\x18\x01 \x01(\t\x12\r\n\x05model\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x10\n\x08sequence\x18\x04 \x01(\r\x12\x15\n\rdelta_content\x18\x05 \x01(\t\x12\x17\n\x0f\x64\x65lta_reasoning\x18\x06 \x01(\t\x12\x36\n\x10\x64\x65lta_tool_calls\x18\x07 \x03(\x0b\x32\x1c.tripi.inference.v1.ToolCall\x12\x15\n\rfinish_reason\x18\x08 \x01(\t\x12-\n\x05usage\x18\t \x01(\x0b\x32\x1e.tripi.inference.v1.UsageStats\x12\x10\n\x08is_final\x18\n \x01(\x08\"n\n\x0c\x45mbedRequest\x12\r\n\x05model\x18\x01 \x01(\t\x12\x0e\n\x06inputs\x18\x02 \x03(\t\x12\x17\n\x0f\x65ncoding_format\x18\x03 \x01(\t\x12\x12\n\ndimensions\x18\x04 \x01(\r\x12\x12\n\nrequest_id\x18\x05 \x01(\t\"G\n\x0f\x45mbeddingVector\x12\r\n\x05index\x18\x01 \x01(\r\x12\x0e\n\x06values\x18\x02 \x03(\x02\x12\x15\n\rbase64_values\x18\x03 \x01(\t\"\xa2\x01\n\rEmbedResponse\x12\r\n\x05model\x18\x01 \x01(\t\x12\x0c\n\x04role\x18\x02 \x01(\t\x12\x12\n\nrequest_id\x18\x03 \x01(\t\x12\x31\n\x04\x64\x61ta\x18\x04 \x03(\x0b\x32#.tripi.inference.v1.EmbeddingVector\x12-\n\x05usage\x18\x05 \x01(\x0b\x32\x1e.tripi.inference.v1.UsageStats\"\x0f\n\rHealthRequest\"@\n\x0eHealthResponse\x12\x0e\n\x06status\x18\x01 \x01(\t\x12\x0f\n\x07version\x18\x02 \x01(\t\x12\r\n\x05state\x18\x03 \x01(\t\"\x0e\n\x0cReadyRequest\"o\n\rReadyResponse\x12\r\n\x05ready\x18\x01 \x01(\x08\x12\r\n\x05state\x18\x02 \x01(\t\x12\x15\n\rloaded_models\x18\x03 \x01(\r\x12\x19\n\x11\x63onfigured_models\x18\x04 \x01(\r\x12\x0e\n\x06\x64\x65tail\x18\x05 \x01(\t2\xbd\x03\n\x15TriPiInferenceService\x12U\n\x08Generate\x12#.tripi.inference.v1.GenerateRequest\x1a$.tripi.inference.v1.GenerateResponse\x12`\n\x0eGenerateStream\x12#.tripi.inference.v1.GenerateRequest\x1a\'.tripi.inference.v1.GenerateStreamChunk0\x01\x12L\n\x05\x45mbed\x12 .tripi.inference.v1.EmbedRequest\x1a!.tripi.inference.v1.EmbedResponse\x12O\n\x06Health\x12!.tripi.inference.v1.HealthRequest\x1a\".tripi.inference.v1.HealthResponse\x12L\n\x05Ready\x12 .tripi.inference.v1.ReadyRequest\x1a!.tripi.inference.v1.ReadyResponseBBZ@github.com/visorcraft/tripi/proto/tripi/inference/v1;inferencev1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -35,33 +35,33 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_CHATMESSAGE']._serialized_start=45
   _globals['_CHATMESSAGE']._serialized_end=125
   _globals['_SAMPLINGOPTIONS']._serialized_start=128
-  _globals['_SAMPLINGOPTIONS']._serialized_end=330
-  _globals['_SCHEDULINGOPTIONS']._serialized_start=332
-  _globals['_SCHEDULINGOPTIONS']._serialized_end=420
-  _globals['_GENERATEREQUEST']._serialized_start=423
-  _globals['_GENERATEREQUEST']._serialized_end=640
-  _globals['_TOOLCALL']._serialized_start=642
-  _globals['_TOOLCALL']._serialized_end=702
-  _globals['_USAGESTATS']._serialized_start=704
-  _globals['_USAGESTATS']._serialized_end=818
-  _globals['_GENERATERESPONSE']._serialized_start=821
-  _globals['_GENERATERESPONSE']._serialized_end=1050
-  _globals['_GENERATESTREAMCHUNK']._serialized_start=1053
-  _globals['_GENERATESTREAMCHUNK']._serialized_end=1331
-  _globals['_EMBEDREQUEST']._serialized_start=1333
-  _globals['_EMBEDREQUEST']._serialized_end=1443
-  _globals['_EMBEDDINGVECTOR']._serialized_start=1445
-  _globals['_EMBEDDINGVECTOR']._serialized_end=1516
-  _globals['_EMBEDRESPONSE']._serialized_start=1519
-  _globals['_EMBEDRESPONSE']._serialized_end=1681
-  _globals['_HEALTHREQUEST']._serialized_start=1683
-  _globals['_HEALTHREQUEST']._serialized_end=1698
-  _globals['_HEALTHRESPONSE']._serialized_start=1700
-  _globals['_HEALTHRESPONSE']._serialized_end=1764
-  _globals['_READYREQUEST']._serialized_start=1766
-  _globals['_READYREQUEST']._serialized_end=1780
-  _globals['_READYRESPONSE']._serialized_start=1782
-  _globals['_READYRESPONSE']._serialized_end=1893
-  _globals['_TRIPIINFERENCESERVICE']._serialized_start=1896
-  _globals['_TRIPIINFERENCESERVICE']._serialized_end=2341
+  _globals['_SAMPLINGOPTIONS']._serialized_end=434
+  _globals['_SCHEDULINGOPTIONS']._serialized_start=436
+  _globals['_SCHEDULINGOPTIONS']._serialized_end=524
+  _globals['_GENERATEREQUEST']._serialized_start=527
+  _globals['_GENERATEREQUEST']._serialized_end=744
+  _globals['_TOOLCALL']._serialized_start=746
+  _globals['_TOOLCALL']._serialized_end=806
+  _globals['_USAGESTATS']._serialized_start=808
+  _globals['_USAGESTATS']._serialized_end=922
+  _globals['_GENERATERESPONSE']._serialized_start=925
+  _globals['_GENERATERESPONSE']._serialized_end=1154
+  _globals['_GENERATESTREAMCHUNK']._serialized_start=1157
+  _globals['_GENERATESTREAMCHUNK']._serialized_end=1435
+  _globals['_EMBEDREQUEST']._serialized_start=1437
+  _globals['_EMBEDREQUEST']._serialized_end=1547
+  _globals['_EMBEDDINGVECTOR']._serialized_start=1549
+  _globals['_EMBEDDINGVECTOR']._serialized_end=1620
+  _globals['_EMBEDRESPONSE']._serialized_start=1623
+  _globals['_EMBEDRESPONSE']._serialized_end=1785
+  _globals['_HEALTHREQUEST']._serialized_start=1787
+  _globals['_HEALTHREQUEST']._serialized_end=1802
+  _globals['_HEALTHRESPONSE']._serialized_start=1804
+  _globals['_HEALTHRESPONSE']._serialized_end=1868
+  _globals['_READYREQUEST']._serialized_start=1870
+  _globals['_READYREQUEST']._serialized_end=1884
+  _globals['_READYRESPONSE']._serialized_start=1886
+  _globals['_READYRESPONSE']._serialized_end=1997
+  _globals['_TRIPIINFERENCESERVICE']._serialized_start=2000
+  _globals['_TRIPIINFERENCESERVICE']._serialized_end=2445
 # @@protoc_insertion_point(module_scope)

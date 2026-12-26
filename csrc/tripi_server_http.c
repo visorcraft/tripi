@@ -193,6 +193,9 @@ static bool is_forbidden_trailer_name(const char *name, size_t len) {
     } k_forbidden[] = {
         { "authorization",                 13u },
         { "x-api-key",                      9u },
+        { "x-goog-api-key",                14u },
+        { "anthropic-version",             17u },
+        { "anthropic-beta",                14u },
         { "host",                           4u },
         { "content-length",                14u },
         { "transfer-encoding",             17u },
@@ -366,6 +369,18 @@ void tripi_http_req_free(TriPiHttpReq *req) {
     req->body_len = 0u;
     http_secure_zero(req->auth, sizeof(req->auth));
     http_secure_zero(req->api_key_hdr, sizeof(req->api_key_hdr));
+    http_secure_zero(req->goog_api_key_hdr, sizeof(req->goog_api_key_hdr));
+    req->has_goog_api_key_hdr         = false;
+    req->goog_api_key_hdr_dup         = false;
+    req->goog_api_key_hdr_truncated   = false;
+    req->anthropic_version_hdr[0]     = '\0';
+    req->has_anthropic_version_hdr    = false;
+    req->anthropic_version_hdr_dup    = false;
+    req->anthropic_version_hdr_truncated = false;
+    req->anthropic_beta_hdr[0]        = '\0';
+    req->has_anthropic_beta_hdr       = false;
+    req->anthropic_beta_hdr_dup       = false;
+    req->anthropic_beta_hdr_truncated = false;
     req->query[0]            = '\0';
     req->query_truncated     = false;
     req->model_hdr[0]        = '\0';
@@ -548,8 +563,16 @@ void tripi_http_generate_request_id(char out[TRIPI_HTTP_MAX_REQ_ID_LEN + 1u]) {
 }
 
 TriPiHttpErrorShape tripi_http_error_shape_for_path(const char *path) {
-    if (path && strncmp(path, "/api/", 5u) == 0) {
+    if (!path) return TRIPI_HTTP_ERR_SHAPE_OPENAI;
+    if (strncmp(path, "/api/", 5u) == 0) {
         return TRIPI_HTTP_ERR_SHAPE_OLLAMA;
+    }
+    if (strcmp(path, "/v1/messages") == 0 ||
+        strncmp(path, "/v1/messages/", 13u) == 0) {
+        return TRIPI_HTTP_ERR_SHAPE_ANTHROPIC;
+    }
+    if (strncmp(path, "/v1beta/models/", 15u) == 0) {
+        return TRIPI_HTTP_ERR_SHAPE_GEMINI;
     }
     return TRIPI_HTTP_ERR_SHAPE_OPENAI;
 }
@@ -1130,6 +1153,42 @@ static TriPiHttpParseResult parse_header_line(TriPiHttpParser *p) {
         p->req.has_api_key_hdr = true;
         memcpy(p->req.api_key_hdr, val, vlen);
         p->req.api_key_hdr[vlen] = '\0';
+    } else if (colon == 14u && strncaseeq(s, "x-goog-api-key", 14u)) {
+        if (p->req.has_goog_api_key_hdr) {
+            p->req.goog_api_key_hdr_dup = true;
+        } else {
+            p->req.has_goog_api_key_hdr = true;
+            if (vlen >= sizeof(p->req.goog_api_key_hdr)) {
+                p->req.goog_api_key_hdr_truncated = true;
+            } else {
+                if (vlen > 0u) memcpy(p->req.goog_api_key_hdr, val, vlen);
+                p->req.goog_api_key_hdr[vlen] = '\0';
+            }
+        }
+    } else if (colon == 17u && strncaseeq(s, "anthropic-version", 17u)) {
+        if (p->req.has_anthropic_version_hdr) {
+            p->req.anthropic_version_hdr_dup = true;
+        } else {
+            p->req.has_anthropic_version_hdr = true;
+            if (vlen >= sizeof(p->req.anthropic_version_hdr)) {
+                p->req.anthropic_version_hdr_truncated = true;
+            } else {
+                if (vlen > 0u) memcpy(p->req.anthropic_version_hdr, val, vlen);
+                p->req.anthropic_version_hdr[vlen] = '\0';
+            }
+        }
+    } else if (colon == 14u && strncaseeq(s, "anthropic-beta", 14u)) {
+        if (p->req.has_anthropic_beta_hdr) {
+            p->req.anthropic_beta_hdr_dup = true;
+        } else {
+            p->req.has_anthropic_beta_hdr = true;
+            if (vlen >= sizeof(p->req.anthropic_beta_hdr)) {
+                p->req.anthropic_beta_hdr_truncated = true;
+            } else {
+                if (vlen > 0u) memcpy(p->req.anthropic_beta_hdr, val, vlen);
+                p->req.anthropic_beta_hdr[vlen] = '\0';
+            }
+        }
     } else if ((colon == 11u && strncaseeq(s, "X-Tenant-Id", 11u)) ||
                (colon == 14u && strncaseeq(s, "X-TriPi-Tenant", 14u))) {
         bool is_tripi_hdr = (colon == 14u);
@@ -2905,13 +2964,80 @@ int tripi_http_conn_send_ollama_error(TriPiHttpConn *conn, int status,
     return conn_send_ollama_error_ex(conn, status, status_text, NULL, msg);
 }
 
+static int conn_send_anthropic_error_ex(TriPiHttpConn *conn, int status, const char *status_text,
+                                        const char *extra_headers, const char *msg) {
+    const char *type = "invalid_request_error";
+    if (status == 401) {
+        type = "authentication_error";
+    } else if (status == 403) {
+        type = "permission_error";
+    } else if (status == 404) {
+        type = "not_found_error";
+    } else if (status == 413) {
+        type = "request_too_large";
+    } else if (status == 429) {
+        type = "rate_limit_error";
+    } else if (status == 503 || status == 529) {
+        type = "overloaded_error";
+    } else if (status >= 500 && status < 600) {
+        type = "api_error";
+    }
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256u);
+    tripi_jb_puts(&jb, "{\"type\":\"error\",\"error\":{\"type\":");
+    tripi_jb_cstr(&jb, type);
+    tripi_jb_puts(&jb, ",\"message\":");
+    tripi_jb_cstr(&jb, msg ? msg : "unknown error");
+    tripi_jb_puts(&jb, "}}");
+    int rc = tripi_http_conn_send_json_ex(conn, status, status_text, extra_headers, jb.buf, jb.len);
+    tripi_jb_free(&jb);
+    return rc;
+}
+
+static int conn_send_gemini_error_ex(TriPiHttpConn *conn, int status, const char *status_text,
+                                     const char *extra_headers, const char *msg) {
+    const char *gst = "INVALID_ARGUMENT";
+    if (status == 401) {
+        gst = "UNAUTHENTICATED";
+    } else if (status == 403) {
+        gst = "PERMISSION_DENIED";
+    } else if (status == 404) {
+        gst = "NOT_FOUND";
+    } else if (status == 408) {
+        gst = "DEADLINE_EXCEEDED";
+    } else if (status == 429) {
+        gst = "RESOURCE_EXHAUSTED";
+    } else if (status == 503) {
+        gst = "UNAVAILABLE";
+    } else if (status >= 500 && status < 600) {
+        gst = "INTERNAL";
+    }
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256u);
+    tripi_jb_printf(&jb, "{\"error\":{\"code\":%d,\"message\":", status);
+    tripi_jb_cstr(&jb, msg ? msg : "unknown error");
+    tripi_jb_puts(&jb, ",\"status\":");
+    tripi_jb_cstr(&jb, gst);
+    tripi_jb_puts(&jb, "}}");
+    int rc = tripi_http_conn_send_json_ex(conn, status, status_text, extra_headers, jb.buf, jb.len);
+    tripi_jb_free(&jb);
+    return rc;
+}
+
 static int conn_send_error_for_path_ex(TriPiHttpConn *conn, const char *path,
                                        int status, const char *status_text,
                                        const char *extra_headers, const char *msg) {
-    if (tripi_http_error_shape_for_path(path) == TRIPI_HTTP_ERR_SHAPE_OLLAMA) {
-        return conn_send_ollama_error_ex(conn, status, status_text, extra_headers, msg);
+    switch (tripi_http_error_shape_for_path(path)) {
+        case TRIPI_HTTP_ERR_SHAPE_OLLAMA:
+            return conn_send_ollama_error_ex(conn, status, status_text, extra_headers, msg);
+        case TRIPI_HTTP_ERR_SHAPE_ANTHROPIC:
+            return conn_send_anthropic_error_ex(conn, status, status_text, extra_headers, msg);
+        case TRIPI_HTTP_ERR_SHAPE_GEMINI:
+            return conn_send_gemini_error_ex(conn, status, status_text, extra_headers, msg);
+        case TRIPI_HTTP_ERR_SHAPE_OPENAI:
+        default:
+            return conn_send_openai_error_ex(conn, status, status_text, extra_headers, msg);
     }
-    return conn_send_openai_error_ex(conn, status, status_text, extra_headers, msg);
 }
 
 int tripi_http_conn_send_error_for_path(TriPiHttpConn *conn, const char *path,
@@ -3190,8 +3316,21 @@ static void legacy_authz_check(const TriPiHttpRouter *r, const TriPiHttpReq *req
     char expect[320];
     int el = snprintf(expect, sizeof(expect), "Bearer %s", r->tp.api_key);
     bool ok = false;
+    bool is_gemini = (strncmp(req->path, "/v1beta/models/", 15u) == 0);
     if (el > 0 && (size_t)el < sizeof(expect)) {
-        if (req->has_auth_hdr && ct_streq(req->auth, expect)) {
+        if (is_gemini && req->has_goog_api_key_hdr) {
+            if (!req->goog_api_key_hdr_dup && !req->goog_api_key_hdr_truncated &&
+                req->goog_api_key_hdr[0] != '\0') {
+                bool g_ok = ct_streq(req->goog_api_key_hdr, r->tp.api_key);
+                if (req->has_auth_hdr) {
+                    ok = g_ok && ct_streq(req->auth, expect);
+                } else if (req->has_api_key_hdr) {
+                    ok = g_ok && ct_streq(req->api_key_hdr, r->tp.api_key);
+                } else {
+                    ok = g_ok;
+                }
+            }
+        } else if (req->has_auth_hdr && ct_streq(req->auth, expect)) {
             ok = true;
         } else if (req->has_api_key_hdr && ct_streq(req->api_key_hdr, r->tp.api_key)) {
             ok = true;

@@ -2709,6 +2709,250 @@ static int test_concurrent_same_digest_pull_locking(void) {
     return 0;
 }
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             entered;
+    int             exited;
+    bool            release;
+    _Atomic int     connect_calls;
+} HubDnsGate;
+
+static int hub_dns_gate_resolve(const char *host, uint16_t port,
+                                char out_ips[][64], int out_families[],
+                                size_t max_ips, size_t *out_count, void *ctx) {
+    (void)host; (void)port;
+    HubDnsGate *g = (HubDnsGate *)ctx;
+    pthread_mutex_lock(&g->mu);
+    g->entered++;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release) {
+        pthread_cond_wait(&g->cv, &g->mu);
+    }
+    if (max_ips > 0u) {
+        snprintf(out_ips[0], 64u, "93.184.216.34");
+        out_families[0] = AF_INET;
+        *out_count = 1u;
+    } else {
+        *out_count = 0u;
+    }
+    g->exited++;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return 0;
+}
+
+static int hub_dns_gate_connect_stop(int family, const char *pinned_ip,
+                                     uint16_t port, uint32_t timeout_ms,
+                                     char *err_buf, size_t err_cap, void *ctx) {
+    (void)family; (void)pinned_ip; (void)port; (void)timeout_ms;
+    HubDnsGate *g = (HubDnsGate *)ctx;
+    atomic_fetch_add(&g->connect_calls, 1);
+    snprintf(err_buf, err_cap, "simulated connect stop after DNS");
+    return -1;
+}
+
+typedef struct {
+    TriPiOllamaHub    *hub;
+    TriPiAuthPrincipal admin;
+    char               model_name[64];
+    const char        *pin;
+    TriPiHubError      rc;
+    char               err[256];
+} HubDnsCapWorker;
+
+static void *hub_dns_cap_worker_fn(void *arg) {
+    HubDnsCapWorker *w = (HubDnsCapWorker *)arg;
+    TriPiHubPullRequest preq = {
+        .model = w->model_name,
+        .registry_host = "registry.trusted.example",
+        .pinned_digest = w->pin,
+    };
+    w->rc = tripi_ollama_hub_pull(w->hub, &w->admin, &preq, NULL, w->err, sizeof(w->err));
+    return NULL;
+}
+
+static int test_bounded_dns_timeout_and_thread_cap(void) {
+    char tmp_dir[] = "/tmp/tripi_s8_t12.XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    TriPiAuthPrincipal admin = make_principal(TRIPI_AUTH_MODE_SCOPED, true, TRIPI_AUTH_SCOPE_ADMIN, "ops");
+    const char *pin = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    char err[256] = {0};
+
+    /* Part A: Tarpitted DNS must time out cleanly within configured timeout_ms */
+    {
+        HubDnsGate gate;
+        memset(&gate, 0, sizeof(gate));
+        CHECK(pthread_mutex_init(&gate.mu, NULL) == 0);
+        CHECK(pthread_cond_init(&gate.cv, NULL) == 0);
+        atomic_init(&gate.connect_calls, 0);
+
+        TriPiOllamaHubConfig cfg;
+        tripi_ollama_hub_config_default(&cfg, tmp_dir);
+        cfg.admin_enabled = true;
+        cfg.sync_on_commit = false;
+        cfg.remote.enabled = true;
+        cfg.remote.require_https = true;
+        cfg.remote.require_tls_verify = true;
+        cfg.remote.require_pinned_digest = true;
+        cfg.remote.timeout_ms = 60u;
+        snprintf(cfg.remote.default_registry, sizeof(cfg.remote.default_registry), "registry.trusted.example");
+        snprintf(cfg.remote.allowed_hosts[0], sizeof(cfg.remote.allowed_hosts[0]), "registry.trusted.example");
+        cfg.remote.n_allowed_hosts = 1u;
+        cfg.remote.net_hooks.resolve_fn        = hub_dns_gate_resolve;
+        cfg.remote.net_hooks.connect_pinned_fn = hub_dns_gate_connect_stop;
+        cfg.remote.net_hooks.ctx               = &gate;
+        cfg.remote.net_hooks.tls_ops.connect_verified = dummy_tls_connect;
+        cfg.remote.net_hooks.tls_ops.read             = dummy_tls_read;
+        cfg.remote.net_hooks.tls_ops.write_all        = dummy_tls_write;
+        cfg.remote.net_hooks.tls_ops.close            = dummy_tls_close;
+
+        TriPiOllamaHub *hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+        CHECK(hub != NULL);
+
+        struct timespec t0, t1;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+        TriPiHubPullRequest preq = {
+            .model = "dns-timeout/m:v1",
+            .registry_host = "registry.trusted.example",
+            .pinned_digest = pin,
+        };
+        TriPiHubError rc = tripi_ollama_hub_pull(hub, &admin, &preq, NULL, err, sizeof(err));
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+        double elapsed_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0) +
+                            ((double)(t1.tv_nsec - t0.tv_nsec) * 1e-6);
+
+        CHECK_MSG(rc == TRIPI_HUB_ERR_REMOTE_ERROR, "expected REMOTE_ERROR on DNS timeout, got %d", (int)rc);
+        CHECK_MSG(elapsed_ms < 1500.0, "bounded DNS took too long: %.1f ms", elapsed_ms);
+        CHECK_MSG(strstr(err, "DNS resolution timed out") != NULL, "unexpected timeout err: %s", err);
+        CHECK(atomic_load(&gate.connect_calls) == 0);
+
+        /* Release detached worker cleanly before destroying gate */
+        pthread_mutex_lock(&gate.mu);
+        gate.release = true;
+        pthread_cond_broadcast(&gate.cv);
+        while (gate.exited < 1) {
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        }
+        pthread_mutex_unlock(&gate.mu);
+
+        tripi_ollama_hub_destroy(hub);
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+        /* Brief settle so Part A's detached worker releases its inflight slot before Part B */
+        usleep(20000);
+    }
+
+    /* Part B: 16-thread concurrent DNS cap rejects 17th fast & recovers once unblocked */
+    {
+        enum { CAP = 16 };
+        HubDnsGate gate;
+        memset(&gate, 0, sizeof(gate));
+        CHECK(pthread_mutex_init(&gate.mu, NULL) == 0);
+        CHECK(pthread_cond_init(&gate.cv, NULL) == 0);
+        atomic_init(&gate.connect_calls, 0);
+
+        TriPiOllamaHubConfig cfg;
+        tripi_ollama_hub_config_default(&cfg, tmp_dir);
+        cfg.admin_enabled = true;
+        cfg.sync_on_commit = false;
+        cfg.remote.enabled = true;
+        cfg.remote.require_https = true;
+        cfg.remote.require_tls_verify = true;
+        cfg.remote.require_pinned_digest = true;
+        cfg.remote.timeout_ms = 5000u;
+        snprintf(cfg.remote.default_registry, sizeof(cfg.remote.default_registry), "registry.trusted.example");
+        snprintf(cfg.remote.allowed_hosts[0], sizeof(cfg.remote.allowed_hosts[0]), "registry.trusted.example");
+        cfg.remote.n_allowed_hosts = 1u;
+        cfg.remote.net_hooks.resolve_fn        = hub_dns_gate_resolve;
+        cfg.remote.net_hooks.connect_pinned_fn = hub_dns_gate_connect_stop;
+        cfg.remote.net_hooks.ctx               = &gate;
+        cfg.remote.net_hooks.tls_ops.connect_verified = dummy_tls_connect;
+        cfg.remote.net_hooks.tls_ops.read             = dummy_tls_read;
+        cfg.remote.net_hooks.tls_ops.write_all        = dummy_tls_write;
+        cfg.remote.net_hooks.tls_ops.close            = dummy_tls_close;
+
+        TriPiOllamaHub *hub = tripi_ollama_hub_create(&cfg, NULL, NULL, err, sizeof(err));
+        CHECK(hub != NULL);
+
+        pthread_t th[CAP];
+        HubDnsCapWorker workers[CAP];
+        for (int i = 0; i < CAP; i++) {
+            memset(&workers[i], 0, sizeof(workers[i]));
+            workers[i].hub   = hub;
+            workers[i].admin = admin;
+            workers[i].pin   = pin;
+            snprintf(workers[i].model_name, sizeof(workers[i].model_name), "dns-cap-%d:v1", i);
+            CHECK(pthread_create(&th[i], NULL, hub_dns_cap_worker_fn, &workers[i]) == 0);
+        }
+
+        pthread_mutex_lock(&gate.mu);
+        while (gate.entered < CAP) {
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        }
+        pthread_mutex_unlock(&gate.mu);
+
+        /* 17th concurrent pull MUST fail fast without invoking resolver a 17th time! */
+        struct timespec t0, t1;
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+        TriPiHubPullRequest cap_req = {
+            .model = "dns-cap-overflow:v1",
+            .registry_host = "registry.trusted.example",
+            .pinned_digest = pin,
+        };
+        err[0] = '\0';
+        TriPiHubError cap_rc = tripi_ollama_hub_pull(hub, &admin, &cap_req, NULL, err, sizeof(err));
+        CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+        double elapsed_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0) +
+                            ((double)(t1.tv_nsec - t0.tv_nsec) * 1e-6);
+
+        CHECK(cap_rc == TRIPI_HUB_ERR_REMOTE_ERROR);
+        CHECK_MSG(elapsed_ms < 1000.0, "saturated DNS cap took too long: %.1f ms", elapsed_ms);
+        CHECK_MSG(strstr(err, "concurrency limit") != NULL, "expected concurrency limit err, got: %s", err);
+
+        pthread_mutex_lock(&gate.mu);
+        CHECK(gate.entered == CAP);
+        gate.release = true;
+        pthread_cond_broadcast(&gate.cv);
+        pthread_mutex_unlock(&gate.mu);
+
+        for (int i = 0; i < CAP; i++) {
+            CHECK(pthread_join(th[i], NULL) == 0);
+            CHECK(strstr(workers[i].err, "simulated connect stop") != NULL);
+        }
+
+        pthread_mutex_lock(&gate.mu);
+        while (gate.exited < CAP) {
+            pthread_cond_wait(&gate.cv, &gate.mu);
+        }
+        pthread_mutex_unlock(&gate.mu);
+
+        /* Recovery: fresh pull resolves cleanly and reaches connect_pinned_fn */
+        atomic_store(&gate.connect_calls, 0);
+        bool recovered = false;
+        for (int tries = 0; tries < 250; tries++) {
+            err[0] = '\0';
+            (void)tripi_ollama_hub_pull(hub, &admin, &cap_req, NULL, err, sizeof(err));
+            if (strstr(err, "simulated connect stop") != NULL &&
+                atomic_load(&gate.connect_calls) >= 1) {
+                recovered = true;
+                break;
+            }
+            usleep(2000);
+        }
+        CHECK_MSG(recovered, "hub DNS pool did not recover after unblock (last err: %s)", err);
+
+        tripi_ollama_hub_destroy(hub);
+        pthread_cond_destroy(&gate.cv);
+        pthread_mutex_destroy(&gate.mu);
+    }
+
+    rm_rf(tmp_dir);
+    printf("[PASS] test_bounded_dns_timeout_and_thread_cap\n");
+    return 0;
+}
+
 int main(void) {
     if (test_auth_and_validators() != 0) return 1;
     if (test_multigb_streaming_and_failures() != 0) return 1;
@@ -2721,6 +2965,7 @@ int main(void) {
     if (test_ssrf_ipv4_ipv6_and_downgrade_rejection() != 0) return 1;
     if (test_builtin_http_tls_sni_streaming_and_quota() != 0) return 1;
     if (test_concurrent_same_digest_pull_locking() != 0) return 1;
-    printf("ALL 11 S8 OLLAMA HUB TESTS PASSED\n");
+    if (test_bounded_dns_timeout_and_thread_cap() != 0) return 1;
+    printf("ALL 12 S8 OLLAMA HUB TESTS PASSED\n");
     return 0;
 }

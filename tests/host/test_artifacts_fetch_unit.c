@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "tripi_artifacts.h"
@@ -3517,6 +3518,148 @@ static int test_d6_pinned_ip_sni_host_preservation(void) {
     return 0;
 }
 
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             entered;
+    int             exited;
+    bool            release;
+} DnsCapGate;
+
+static int dns_cap_blocking_resolve(const char *host, uint16_t port,
+                                    TriPiMediaResolvedAddr *out_addrs,
+                                    size_t max_addrs, size_t *out_count, void *ctx) {
+    (void)host; (void)port;
+    DnsCapGate *g = (DnsCapGate *)ctx;
+    pthread_mutex_lock(&g->mu);
+    g->entered++;
+    pthread_cond_broadcast(&g->cv);
+    while (!g->release) {
+        pthread_cond_wait(&g->cv, &g->mu);
+    }
+    if (max_addrs > 0u) {
+        out_addrs[0].family = AF_INET;
+        snprintf(out_addrs[0].ip_str, sizeof(out_addrs[0].ip_str), "93.184.216.34");
+        *out_count = 1u;
+    } else {
+        *out_count = 0u;
+    }
+    g->exited++;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return 0;
+}
+
+static int dns_cap_fast_resolve(const char *host, uint16_t port,
+                                TriPiMediaResolvedAddr *out_addrs,
+                                size_t max_addrs, size_t *out_count, void *ctx) {
+    (void)host; (void)port; (void)ctx;
+    if (max_addrs == 0u) return -1;
+    out_addrs[0].family = AF_INET;
+    snprintf(out_addrs[0].ip_str, sizeof(out_addrs[0].ip_str), "93.184.216.34");
+    *out_count = 1u;
+    return 0;
+}
+
+typedef struct {
+    DnsCapGate           *gate;
+    TriPiMediaFetchError  rc;
+    size_t                n_addrs;
+    char                  ip[64];
+    char                  err[256];
+} DnsCapCallerArg;
+
+static void *dns_cap_caller_fn(void *arg) {
+    DnsCapCallerArg *ca = (DnsCapCallerArg *)arg;
+    TriPiMediaResolvedAddr addrs[4];
+    memset(addrs, 0, sizeof(addrs));
+    ca->rc = tripi_media_fetch_resolve_bounded("blocked.example.com", 443u, 5000u, NULL,
+                                               dns_cap_blocking_resolve, ca->gate,
+                                               addrs, 4u, &ca->n_addrs,
+                                               ca->err, sizeof(ca->err));
+    if (ca->rc == TRIPI_MFETCH_OK && ca->n_addrs > 0u) {
+        snprintf(ca->ip, sizeof(ca->ip), "%s", addrs[0].ip_str);
+    }
+    return NULL;
+}
+
+static int test_d6_dns_inflight_thread_cap(void) {
+    enum { CAP = 16 };
+    DnsCapGate gate;
+    memset(&gate, 0, sizeof(gate));
+    CHECK(pthread_mutex_init(&gate.mu, NULL) == 0);
+    CHECK(pthread_cond_init(&gate.cv, NULL) == 0);
+
+    pthread_t callers[CAP];
+    DnsCapCallerArg args[CAP];
+    for (int i = 0; i < CAP; i++) {
+        memset(&args[i], 0, sizeof(args[i]));
+        args[i].gate = &gate;
+        CHECK(pthread_create(&callers[i], NULL, dns_cap_caller_fn, &args[i]) == 0);
+    }
+
+    /* Wait deterministically until all 16 DNS worker threads are blocked inside callback */
+    pthread_mutex_lock(&gate.mu);
+    while (gate.entered < CAP) {
+        pthread_cond_wait(&gate.cv, &gate.mu);
+    }
+    pthread_mutex_unlock(&gate.mu);
+
+    /* 17th concurrent resolve MUST fail fast without spawning a 17th thread! */
+    struct timespec t0, t1;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t0) == 0);
+    TriPiMediaResolvedAddr addrs[4];
+    size_t n_addrs = 0u;
+    char ebuf[256] = {0};
+    TriPiMediaFetchError cap_rc = tripi_media_fetch_resolve_bounded(
+        "overflow.example.com", 443u, 5000u, NULL,
+        dns_cap_blocking_resolve, &gate, addrs, 4u, &n_addrs, ebuf, sizeof(ebuf));
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t1) == 0);
+    double elapsed_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0) +
+                        ((double)(t1.tv_nsec - t0.tv_nsec) * 1e-6);
+
+    CHECK(cap_rc == TRIPI_MFETCH_ERR_TIMEOUT);
+    CHECK(elapsed_ms < 1000.0);
+    CHECK(strstr(ebuf, "concurrency limit") != NULL);
+
+    pthread_mutex_lock(&gate.mu);
+    CHECK(gate.entered == CAP);
+    gate.release = true;
+    pthread_cond_broadcast(&gate.cv);
+    pthread_mutex_unlock(&gate.mu);
+
+    for (int i = 0; i < CAP; i++) {
+        CHECK(pthread_join(callers[i], NULL) == 0);
+        CHECK(args[i].rc == TRIPI_MFETCH_OK);
+        CHECK(args[i].n_addrs == 1u && strcmp(args[i].ip, "93.184.216.34") == 0);
+    }
+
+    pthread_mutex_lock(&gate.mu);
+    while (gate.exited < CAP) {
+        pthread_cond_wait(&gate.cv, &gate.mu);
+    }
+    pthread_mutex_unlock(&gate.mu);
+
+    /* Pool recovers cleanly once blocked resolvers unblock and exit */
+    TriPiMediaFetchError rec_rc = TRIPI_MFETCH_ERR_TIMEOUT;
+    for (int tries = 0; tries < 250; tries++) {
+        n_addrs = 0u;
+        ebuf[0] = '\0';
+        rec_rc = tripi_media_fetch_resolve_bounded("recover.example.com", 443u, 1000u, NULL,
+                                                   dns_cap_fast_resolve, NULL,
+                                                   addrs, 4u, &n_addrs, ebuf, sizeof(ebuf));
+        if (rec_rc == TRIPI_MFETCH_OK) break;
+        usleep(2000);
+    }
+    CHECK(rec_rc == TRIPI_MFETCH_OK);
+    CHECK(n_addrs == 1u && strcmp(addrs[0].ip_str, "93.184.216.34") == 0);
+
+    pthread_cond_destroy(&gate.cv);
+    pthread_mutex_destroy(&gate.mu);
+    printf("  [PASS] test_d6_dns_inflight_thread_cap\n");
+    return 0;
+}
+
 /* ============================================================================
  * Main Test Runner
  * ============================================================================ */
@@ -3550,13 +3693,14 @@ int main(void) {
     if (rc == 0) rc = test_d6_phase2c_hardening(root);
 #endif
     if (rc == 0) rc = test_d6_pinned_ip_sni_host_preservation();
+    if (rc == 0) rc = test_d6_dns_inflight_thread_cap();
 
     rm_rf(root);
     if (rc == 0) {
 #ifdef TRIPI_MFETCH_MAX_ANIM_FRAMES
-        printf("ALL 16 D4+D6 TEST SUITES PASSED!\n");
+        printf("ALL 17 D4+D6 TEST SUITES PASSED!\n");
 #else
-        printf("ALL 15 D4+D6 TEST SUITES PASSED!\n");
+        printf("ALL 16 D4+D6 TEST SUITES PASSED!\n");
 #endif
     }
     return rc;

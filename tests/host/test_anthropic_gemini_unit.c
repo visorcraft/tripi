@@ -2539,7 +2539,7 @@ static void test_h2_quotas_anthropic_and_gemini(const TriPiTokenizer *tok) {
     snprintf(ahdr_tpm, sizeof(ahdr_tpm), "anthropic-version: 2023-06-01\r\nx-api-key: %s\r\n", KEY_TPM);
     snprintf(ghdr_tpm, sizeof(ghdr_tpm), "x-goog-api-key: %s\r\n", KEY_TPM);
 
-    /* 1. count_tokens / :countTokens NEVER consume H2 generation quotas */
+    /* 1. count_tokens / :countTokens enforce H2 RPM & concurrency quotas while consuming 0 TPM */
     {
         const char *ab = "{\"model\":\"qwen35-9b\",\"messages\":[{\"role\":\"user\",\"content\":\"count only\"}]}";
         const char *gb = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"count only\"}]}]}";
@@ -2551,8 +2551,8 @@ static void test_h2_quotas_anthropic_and_gemini(const TriPiTokenizer *tok) {
         CHECK(r1.status == 200 && r2.status == 200, "count endpoints succeed");
         TriPiAuthQuotaSnapshot snap;
         CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot tenant-tpm");
-        CHECK(snap.in_flight == 0u && snap.requests_in_window == 0u && snap.tokens_in_window == 0u,
-              "count_tokens & :countTokens do not consume quota");
+        CHECK(snap.in_flight == 0u && snap.requests_in_window == 2u && snap.tokens_in_window == 0u,
+              "count_tokens & :countTokens enforce RPM/concurrency with 0 TPM");
         http_test_resp_free(&r1); http_test_resp_free(&r2);
         free(ra); free(rg);
     }
@@ -2569,7 +2569,7 @@ static void test_h2_quotas_anthropic_and_gemini(const TriPiTokenizer *tok) {
         expected_toks += (uint64_t)eng.last_prompt_tokens + 10ULL;
         TriPiAuthQuotaSnapshot snap;
         CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot");
-        CHECK(snap.in_flight == 0u && snap.requests_in_window == 1u &&
+        CHECK(snap.in_flight == 0u && snap.requests_in_window == 3u &&
               snap.total_reconciles == 1u && snap.tokens_in_window == expected_toks,
               "Anthropic reconciled exact actual tokens & released lease");
         http_test_resp_free(&r);
@@ -2589,7 +2589,7 @@ static void test_h2_quotas_anthropic_and_gemini(const TriPiTokenizer *tok) {
         expected_toks += (uint64_t)eng.last_prompt_tokens + 8ULL;
         TriPiAuthQuotaSnapshot snap;
         CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-tpm", &snap) == 0, "snapshot");
-        CHECK(snap.in_flight == 0u && snap.requests_in_window == 2u &&
+        CHECK(snap.in_flight == 0u && snap.requests_in_window == 4u &&
               snap.total_reconciles == 2u && snap.tokens_in_window == expected_toks,
               "Gemini reconciled onto shared tenant bucket & released lease");
         http_test_resp_free(&r);
@@ -2762,11 +2762,147 @@ static void test_h2_quotas_anthropic_and_gemini(const TriPiTokenizer *tok) {
         TriPiAuthQuotaSnapshot snap;
         CHECK(tripi_auth_tenant_quota_snapshot(&auth, "tenant-rpm", &snap) == 0, "rpm snapshot");
         CHECK(snap.in_flight == 0u && snap.denied_rpm == 1u, "denied_rpm == 1");
+
+        /* S3: count_tokens & :countTokens also hit 429 when RPM is saturated */
+        const char *acb = "{\"model\":\"qwen35-9b\",\"messages\":[{\"role\":\"user\",\"content\":\"cnt\"}]}";
+        char *rac = build_http_post("/v1/messages/count_tokens", ahdr_r, acb);
+        HttpTestResp r3;
+        send_anth_http(&actx, rac, &r3);
+        CHECK(r3.status == 429 && strstr(r3.headers, "Retry-After:") != NULL &&
+              strstr(r3.body, "\"rate_limit_error\"") != NULL,
+              "count_tokens RPM saturated -> 429 Anthropic rate_limit_error");
+        http_test_resp_free(&r3);
+        free(rac);
+
+        char *rgc = build_http_post("/v1beta/models/gemma-4-e2b:countTokens", ghdr_r, gb);
+        HttpTestResp r4;
+        send_gem_http(&gctx, rgc, &r4);
+        CHECK(r4.status == 429 && strstr(r4.headers, "Retry-After:") != NULL &&
+              strstr(r4.body, "\"RESOURCE_EXHAUSTED\"") != NULL,
+              ":countTokens RPM saturated -> 429 Gemini RESOURCE_EXHAUSTED");
+        http_test_resp_free(&r4);
+        free(rgc);
     }
 
     tripi_anthropic_ctx_destroy(&actx);
     tripi_gemini_ctx_destroy(&gctx);
     tripi_auth_destroy(&auth);
+    mock_engine_destroy(&eng);
+}
+
+static void test_s2_s5_live_headers_and_unified_tenant(const TriPiTokenizer *tok) {
+    printf("[P7+P8] test_s2_s5_live_headers_and_unified_tenant...\n");
+    MockEngine eng;
+    mock_engine_init(&eng, tok);
+
+    /* S2: headers_from_http_req reads actual parsed TriPiHttpReq fields when overrides are NULL */
+    {
+        TriPiHttpReq req;
+        memset(&req, 0, sizeof(req));
+        snprintf(req.method, sizeof(req.method), "POST");
+        snprintf(req.path, sizeof(req.path), "/v1/messages");
+        req.has_anthropic_version_hdr = true;
+        snprintf(req.anthropic_version_hdr, sizeof(req.anthropic_version_hdr), "2023-06-01");
+        req.has_anthropic_beta_hdr = true;
+        snprintf(req.anthropic_beta_hdr, sizeof(req.anthropic_beta_hdr), "unknown-beta-1");
+        TriPiAnthropicHeaders ah;
+        TriPiAnthropicError ae;
+        CHECK(tripi_anthropic_headers_from_http_req(&req, NULL, NULL, &ah, &ae) == 0,
+              "S2 anthropic headers_from_http_req reads req fields");
+        CHECK(ah.has_version && strcmp(ah.version, "2023-06-01") == 0 &&
+              ah.has_beta && strcmp(ah.beta, "unknown-beta-1") == 0,
+              "S2 anthropic version & beta propagated");
+        CHECK(tripi_anthropic_validate_headers(&ah, &ae) != 0 && ae.http_status == 400,
+              "S2 unsupported beta from TriPiHttpReq rejected 400");
+
+        memset(&req, 0, sizeof(req));
+        snprintf(req.method, sizeof(req.method), "POST");
+        snprintf(req.path, sizeof(req.path), "/v1beta/models/gemma-4-e2b:generateContent");
+        req.has_goog_api_key_hdr = true;
+        snprintf(req.goog_api_key_hdr, sizeof(req.goog_api_key_hdr), "legacy-unified-key");
+        TriPiGeminiHeaders gh;
+        TriPiGeminiError ge;
+        CHECK(tripi_gemini_headers_from_http_req(&req, NULL, &gh, &ge) == 0 &&
+              gh.has_goog_api_key && gh.auth_ext.cred_status == TRIPI_AUTH_CRED_OK,
+              "S2 gemini headers_from_http_req reads x-goog-api-key from TriPiHttpReq");
+    }
+
+    /* S5: LEGACY_KEY + X-Tenant-Id resolves identically across tripi_auth_resolve_tenant, Anthropic, Gemini */
+    {
+        TriPiAuth auth;
+        char aerr[256] = {0};
+        CHECKF(tripi_auth_init_legacy_key(&auth, "legacy-unified-key", aerr, sizeof(aerr)) == 0,
+               "init legacy key: %s", aerr);
+
+        TriPiHttpReq r_oai;
+        memset(&r_oai, 0, sizeof(r_oai));
+        snprintf(r_oai.method, sizeof(r_oai.method), "POST");
+        snprintf(r_oai.path, sizeof(r_oai.path), "/v1/chat/completions");
+        r_oai.has_auth_hdr = true;
+        snprintf(r_oai.auth, sizeof(r_oai.auth), "Bearer legacy-unified-key");
+        r_oai.has_tenant_hdr = true;
+        snprintf(r_oai.tenant_hdr, sizeof(r_oai.tenant_hdr), "team-alpha");
+        TriPiAuthPrincipal po;
+        TriPiHttpAuthzDecision dec;
+        CHECK(tripi_auth_authorize_http(&auth, &r_oai, NULL, &po, &dec) == 0, "legacy auth ok");
+        char expected_ten[64] = {0};
+        int tst = 200;
+        CHECK(tripi_auth_resolve_tenant(&auth, &po, &r_oai, NULL, 0u,
+                                        expected_ten, sizeof(expected_ten), &tst, aerr, sizeof(aerr)) == 0,
+              "resolve expected legacy tenant");
+        CHECKF(strncmp(expected_ten, "auth_", 5u) == 0 && strlen(expected_ten) > 22u,
+               "expected legacy tenant includes key+tenant hash: %s", expected_ten);
+
+        TriPiAnthropicBackend abe;
+        memset(&abe, 0, sizeof(abe));
+        abe.resolve_model = mock_anth_resolve_model;
+        abe.exec_ops      = &k_mock_exec_ops;
+        abe.exec_ops_user = &eng;
+        abe.auth          = &auth;
+
+        TriPiGeminiBackend gbe;
+        memset(&gbe, 0, sizeof(gbe));
+        gbe.resolve_model = mock_gem_resolve_model;
+        gbe.exec_ops      = &k_mock_exec_ops;
+        gbe.exec_ops_user = &eng;
+        gbe.auth          = &auth;
+
+        TriPiAnthropicContext actx;
+        TriPiGeminiContext    gctx;
+        tripi_anthropic_ctx_init(&actx, NULL, NULL, &abe, &eng);
+        tripi_gemini_ctx_init(&gctx, NULL, NULL, &gbe, &eng);
+
+        const char *ab = "{\"model\":\"qwen35-9b\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        char *ra = build_http_post("/v1/messages",
+                                   "anthropic-version: 2023-06-01\r\nx-api-key: legacy-unified-key\r\nX-Tenant-Id: team-alpha\r\n",
+                                   ab);
+        HttpTestResp r1;
+        eng.last_tenant[0] = '\0';
+        send_anth_http(&actx, ra, &r1);
+        CHECKF(r1.status == 200 && strcmp(eng.last_tenant, expected_ten) == 0,
+               "S5 Anthropic LEGACY_KEY+X-Tenant-Id matches OpenAI ('%s' vs '%s')",
+               eng.last_tenant, expected_ten);
+        http_test_resp_free(&r1);
+        free(ra);
+
+        const char *gb = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}";
+        char *rg = build_http_post("/v1beta/models/gemma-4-e2b:generateContent",
+                                   "x-goog-api-key: legacy-unified-key\r\nX-Tenant-Id: team-alpha\r\n",
+                                   gb);
+        HttpTestResp r2;
+        eng.last_tenant[0] = '\0';
+        send_gem_http(&gctx, rg, &r2);
+        CHECKF(r2.status == 200 && strcmp(eng.last_tenant, expected_ten) == 0,
+               "S5 Gemini LEGACY_KEY+X-Tenant-Id matches OpenAI ('%s' vs '%s')",
+               eng.last_tenant, expected_ten);
+        http_test_resp_free(&r2);
+        free(rg);
+
+        tripi_anthropic_ctx_destroy(&actx);
+        tripi_gemini_ctx_destroy(&gctx);
+        tripi_auth_destroy(&auth);
+    }
+
     mock_engine_destroy(&eng);
 }
 
@@ -2879,10 +3015,11 @@ int main(void) {
     /* Shared Router, H2 Quotas, Default max_new Sync + Concurrent TSan Stress */
     test_shared_router_registration(tok);
     test_h2_quotas_anthropic_and_gemini(tok);
+    test_s2_s5_live_headers_and_unified_tenant(tok);
     test_default_max_new_sync(tok);
     test_concurrent_tsan_stress(tok);
 
     tripi_tok_free(tok);
-    printf("PASS: test_anthropic_gemini_unit (all 17 P7+P8 host, socketpair, quota, multimodal, trace, and TSan suites passed)\n");
+    printf("PASS: test_anthropic_gemini_unit (all 18 P7+P8 host, socketpair, quota, multimodal, trace, and TSan suites passed)\n");
     return 0;
 }

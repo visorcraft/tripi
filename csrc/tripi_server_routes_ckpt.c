@@ -408,7 +408,8 @@ int tripi_server_ckpt_routes_init(
     if (st->max_body_bytes > TRIPI_CKPT_ROUTES_MAX_BODY_CAP) {
         st->max_body_bytes = TRIPI_CKPT_ROUTES_MAX_BODY_CAP;
     }
-    st->route_flags       = (cfg->route_flags != 0u) ? cfg->route_flags : TRIPI_HTTP_ROUTE_CONTROL;
+    st->route_flags       = (cfg->route_flags != 0u) ? cfg->route_flags
+                                                     : (TRIPI_HTTP_ROUTE_ADMIN | TRIPI_HTTP_ROUTE_CONTROL);
     st->clock_unix_ms_fn  = cfg->clock_unix_ms_fn;
     st->user_ctx          = cfg->user_ctx;
     st->auth_check_fn     = cfg->auth_check_fn;
@@ -665,7 +666,16 @@ void tripi_server_ckpt_handle_export(TriPiHttpConn *conn, const TriPiHttpReq *re
                 conn, 401, "Unauthorized", "missing or malformed export request_hmac");
             return;
         }
-        if (has_ts && ereq.timestamp_ms > 0ULL) {
+        if (!has_ts || ereq.timestamp_ms == 0ULL) {
+            pthread_mutex_lock(&st->stats_mu);
+            st->stats.exports_err++;
+            st->stats.replay_rejects++;
+            pthread_mutex_unlock(&st->stats_mu);
+            (void)tripi_http_conn_send_openai_error(
+                conn, 409, "Conflict", "missing or zero export request timestamp_ms");
+            return;
+        }
+        {
             uint64_t now_ms = ckpt_now_unix_ms(st);
             if (st->max_age_ms > 0ULL && now_ms > ereq.timestamp_ms &&
                 (now_ms - ereq.timestamp_ms) > st->max_age_ms) {

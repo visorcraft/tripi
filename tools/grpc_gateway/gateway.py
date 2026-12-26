@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent import futures
+import hmac
 import http.client
 import http.server
 import json
@@ -107,6 +108,8 @@ REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 GRPC_TIMEOUT_RE = re.compile(r"^([0-9]{1,8})([HMSmun])$")
 
 MAX_GRPC_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB bounded frame cap
+DEFAULT_MAX_SSE_LINE_BYTES = 1024 * 1024  # 1 MiB bounded SSE line cap
+DEFAULT_CLIENT_READ_TIMEOUT_S = 30.0
 
 MetadataInput = Union[Dict[str, str], Sequence[Tuple[str, Any]]]
 
@@ -359,14 +362,19 @@ def extract_upstream_headers(
     api_key = norm.get("x-api-key", "")
     if auth and api_key:
         bearer_tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if bearer_tok != api_key:
+        if not bearer_tok or not hmac.compare_digest(
+            bearer_tok.encode("utf-8"), api_key.encode("utf-8")
+        ):
             raise GatewayError(
                 GRPC_UNAUTHENTICATED,
                 "conflicting authorization and x-api-key credentials",
             )
-    if auth:
+        # Canonicalize matching dual credentials to a SINGLE upstream header
+        # because tripi-server's strict HTTP parser rejects requests carrying both.
+        out["Authorization"] = f"Bearer {bearer_tok}"
+    elif auth:
         out["Authorization"] = auth
-    if api_key:
+    elif api_key:
         out["X-API-Key"] = api_key
 
     tenant = norm.get("x-tenant-id", "")
@@ -419,6 +427,9 @@ class GatewayConfig:
     client_ca_file: Optional[str] = None
     require_client_cert: bool = False
     max_message_bytes: int = MAX_GRPC_FRAME_BYTES
+    max_upstream_response_bytes: int = MAX_GRPC_FRAME_BYTES
+    max_sse_line_bytes: int = DEFAULT_MAX_SSE_LINE_BYTES
+    client_read_timeout_s: float = DEFAULT_CLIENT_READ_TIMEOUT_S
 
     @property
     def tls_enabled(self) -> bool:
@@ -437,6 +448,12 @@ class GatewayConfig:
             raise ValueError("max_workers must be in [1, 512]")
         if self.default_timeout_s <= 0.0 or self.default_timeout_s > 600.0:
             raise ValueError("default_timeout_s must be in (0, 600]")
+        if self.client_read_timeout_s <= 0.0 or self.client_read_timeout_s > 600.0:
+            raise ValueError("client_read_timeout_s must be in (0, 600]")
+        if self.max_upstream_response_bytes < 256 or self.max_upstream_response_bytes > 64 * 1024 * 1024:
+            raise ValueError("max_upstream_response_bytes must be in [256, 67108864]")
+        if self.max_sse_line_bytes < 128 or self.max_sse_line_bytes > MAX_GRPC_FRAME_BYTES:
+            raise ValueError("max_sse_line_bytes must be in [128, MAX_GRPC_FRAME_BYTES]")
         if self.ca_file and not os.path.isfile(self.ca_file):
             raise ValueError(f"CA bundle file does not exist: {self.ca_file}")
         if bool(self.server_cert_file) != bool(self.server_key_file):
@@ -589,7 +606,13 @@ class TriPiGrpcGateway:
                 raise GatewayError(GRPC_DEADLINE_EXCEEDED, "upstream request timed out")
             if sock is not None:
                 sock.settimeout(rem)
-            raw = resp.read()
+            max_resp = self.cfg.max_upstream_response_bytes
+            raw = resp.read(max_resp + 1)
+            if len(raw) > max_resp:
+                raise GatewayError(
+                    GRPC_RESOURCE_EXHAUSTED,
+                    f"upstream response exceeds maximum size ({max_resp} bytes)",
+                )
             resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
             status = resp.status
         except GatewayError:
@@ -840,7 +863,13 @@ class TriPiGrpcGateway:
                     raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
                 if sock is not None:
                     sock.settimeout(rem)
-                raw = resp.read()
+                max_resp = self.cfg.max_upstream_response_bytes
+                raw = resp.read(max_resp + 1)
+                if len(raw) > max_resp:
+                    raise GatewayError(
+                        GRPC_RESOURCE_EXHAUSTED,
+                        f"upstream error response exceeds maximum size ({max_resp} bytes)",
+                    )
                 retry_s = parse_retry_after(resp_hdrs.get("retry-after"))
                 err_msg = ""
                 try:
@@ -872,9 +901,15 @@ class TriPiGrpcGateway:
                     raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
                 if sock is not None:
                     sock.settimeout(rem)
-                raw_line = resp.readline()
+                max_line = self.cfg.max_sse_line_bytes
+                raw_line = resp.readline(max_line + 1)
                 if cancel_event is not None and cancel_event.is_set():
                     raise GatewayError(GRPC_CANCELLED, "stream cancelled by client")
+                if len(raw_line) > max_line:
+                    raise GatewayError(
+                        GRPC_RESOURCE_EXHAUSTED,
+                        f"upstream SSE line exceeds maximum size ({max_line} bytes)",
+                    )
                 if not raw_line:
                     if time.monotonic() >= deadline:
                         raise GatewayError(GRPC_DEADLINE_EXCEEDED, "stream deadline exceeded")
@@ -1073,17 +1108,17 @@ def _pb_generate_req_to_dict(request: Any) -> Dict[str, Any]:
         samp: Dict[str, Any] = {}
         if s.max_tokens > 0:
             samp["max_tokens"] = int(s.max_tokens)
-        if s.temperature > 0.0:
+        if s.HasField("temperature"):
             samp["temperature"] = float(s.temperature)
-        if s.top_p > 0.0:
+        if s.HasField("top_p"):
             samp["top_p"] = float(s.top_p)
         if s.top_k > 0:
             samp["top_k"] = int(s.top_k)
-        if s.min_p > 0.0:
+        if s.HasField("min_p"):
             samp["min_p"] = float(s.min_p)
-        if s.presence_penalty != 0.0:
+        if s.HasField("presence_penalty"):
             samp["presence_penalty"] = float(s.presence_penalty)
-        if s.frequency_penalty != 0.0:
+        if s.HasField("frequency_penalty"):
             samp["frequency_penalty"] = float(s.frequency_penalty)
         if s.has_seed:
             samp["has_seed"] = True
@@ -1438,6 +1473,13 @@ def make_bridge_http_handler(gw: TriPiGrpcGateway):
     class BridgeHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def setup(self) -> None:
+            try:
+                self.request.settimeout(gw.cfg.client_read_timeout_s)
+            except OSError:
+                pass
+            super().setup()
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
@@ -1488,7 +1530,24 @@ def make_bridge_http_handler(gw: TriPiGrpcGateway):
                     {"error": "invalid or oversized Content-Length"},
                 )
                 return
-            raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
+            try:
+                raw_body = self.rfile.read(clen) if clen > 0 else b"{}"
+            except (socket.timeout, TimeoutError):
+                self._send_grpc_json(
+                    408,
+                    GRPC_DEADLINE_EXCEEDED,
+                    {"error": "client request body read timed out"},
+                    grpc_msg="client read timeout",
+                )
+                return
+            if clen > 0 and len(raw_body) != clen:
+                self._send_grpc_json(
+                    400,
+                    GRPC_INVALID_ARGUMENT,
+                    {"error": "truncated request body"},
+                    grpc_msg="truncated request body",
+                )
+                return
             try:
                 req_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
             except Exception:
@@ -1578,6 +1637,11 @@ def run_self_test() -> int:
         raise AssertionError("conflicting credentials accepted")
     except GatewayError as ge:
         assert ge.code == GRPC_UNAUTHENTICATED
+
+    # Matching dual credentials MUST canonicalize to a single Authorization header
+    dual_hdrs = extract_upstream_headers({"authorization": "Bearer tokSame", "x-api-key": "tokSame"})
+    assert dual_hdrs.get("Authorization") == "Bearer tokSame"
+    assert "X-API-Key" not in dual_hdrs
 
     try:
         extract_upstream_headers([("x-tenant-id", "t1"), ("x-tenant-id", "t2")])

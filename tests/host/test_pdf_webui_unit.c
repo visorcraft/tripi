@@ -1274,6 +1274,24 @@ static void test_webui_static_security_audit(void) {
           strstr(js, "sseBuffer.length > MAX_SSE_BUFFER_BYTES") == NULL,
           "SSE stream enforces raw UTF-8 wire-byte cap (not UTF-16 .length) and flushes/clears cleanly on EOF");
 
+    /* S9 WebUI schema, conversation header & same-origin CSP enforcement checks */
+    CHECK(strstr(js, "tripi_file_ids") == NULL,
+          "dead tripi_file_ids field completely removed from webui/app.js");
+    CHECK(strstr(js, "type: \"file\"") != NULL &&
+          strstr(js, "file_id:") != NULL &&
+          strstr(js, "type: \"text\"") != NULL,
+          "OpenAI multimodal file_id content part schema used for PDF attachments");
+    CHECK(strstr(js, "X-Conversation-Id") != NULL &&
+          strstr(js, "X-TriPi-Conversation-Id") == NULL,
+          "X-Conversation-Id header sent (not legacy X-TriPi-Conversation-Id)");
+    CHECK(strstr(js, "elBaseUrl.readOnly = true") != NULL &&
+          strstr(js, "parsed.origin !== window.location.origin") != NULL &&
+          strstr(js, "connect-src 'self'") != NULL,
+          "HTTP(S) same-origin Base URL lock & cross-origin rejection match CSP connect-src 'self'");
+    CHECK(strstr(html, "id=\"base-url-hint\"") != NULL &&
+          strstr(html, "connect-src 'self'") != NULL,
+          "webui/index.html annotates HTTP(S) same-origin CSP enforcement");
+
     free(html);
     free(js);
     free(css);

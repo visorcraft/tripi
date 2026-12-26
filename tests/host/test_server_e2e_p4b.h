@@ -1026,12 +1026,13 @@ static void run_p4b_files_batches_webui_suite(const char *workdir, const char *g
     snprintf(hdr_a, sizeof(hdr_a), "Authorization: Bearer %s\r\n", k_p4b_key_a);
     snprintf(hdr_b, sizeof(hdr_b), "Authorization: Bearer %s\r\n", k_p4b_key_b);
 
-    /* G2: Streaming chunked POST /v1/files upload for batch JSONL */
+    /* G2: Streaming chunked POST /v1/files upload for batch JSONL (incl. S9 sampler/stop/response_format) */
     const char *jsonl_payload =
         "{\"custom_id\":\"job-1\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\","
         "\"body\":{\"model\":\"p4b-batch-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi 1\"}],\"max_tokens\":16}}\n"
         "{\"custom_id\":\"job-2\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\","
-        "\"body\":{\"model\":\"p4b-batch-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi 2\"}],\"max_tokens\":16}}\n";
+        "\"body\":{\"model\":\"p4b-batch-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi 2\"}],\"max_tokens\":16,"
+        "\"temperature\":0.2,\"top_p\":0.9,\"top_k\":20,\"seed\":42,\"stop\":[\"END\"],\"response_format\":{\"type\":\"text\"}}}\n";
     char batch_file_id[128] = {0};
     CHECK(e2e_http_request_raw(port, "POST", "/v1/files?purpose=batch&filename=jobs.jsonl",
                                "application/jsonl", hdr_a,
@@ -1071,6 +1072,39 @@ static void run_p4b_files_batches_webui_suite(const char *workdir, const char *g
     }
     http_resp_free(&r);
     REQUIRE(mp_file_id[0] != '\0', "G3 captured multipart file id");
+
+    /* G3b (S8): Reversed multipart field order (file BEFORE purpose=batch) must honor trailing purpose! */
+    const char *mp_rev_body =
+        "--TriPiRev42\r\n"
+        "Content-Disposition: form-data; name=\"file\"; filename=\"rev.jsonl\"\r\n"
+        "Content-Type: application/x-ndjson\r\n\r\n"
+        "{\"custom_id\":\"rev-1\"}\n\r\n"
+        "--TriPiRev42\r\n"
+        "Content-Disposition: form-data; name=\"purpose\"\r\n\r\n"
+        "batch\r\n"
+        "--TriPiRev42--\r\n";
+    char rev_file_id[128] = {0};
+    CHECK(e2e_http_request_raw(port, "POST", "/v1/files",
+                               "multipart/form-data; boundary=TriPiRev42", hdr_a,
+                               mp_rev_body, strlen(mp_rev_body), true, &r) == 0 &&
+          (r.status == 200 || r.status == 201) && r.body &&
+          strstr(r.body, "\"purpose\":\"batch\"") != NULL,
+          "G3b S8 reversed multipart (file before purpose=batch) -> 200/201 with purpose=batch (got %d body=%s)",
+          r.status, r.body ? r.body : "");
+    if (r.body) {
+        TriPiJson *jf = tripi_json_parse(r.body, r.body_len);
+        snprintf(rev_file_id, sizeof(rev_file_id), "%s", jf ? tripi_json_get_str(jf, "id", "") : "");
+        tripi_json_free(jf);
+    }
+    http_resp_free(&r);
+    if (rev_file_id[0]) {
+        char rcpath[256];
+        snprintf(rcpath, sizeof(rcpath), "/v1/files/%s/content", rev_file_id);
+        CHECK(e2e_http_request(port, false, NULL, "GET", rcpath, hdr_a, NULL, &r) == 0 && r.status == 200 &&
+              r.body && strcmp(r.body, "{\"custom_id\":\"rev-1\"}\n") == 0,
+              "G3b S8 reversed multipart content matches exact bytes (got '%s')", r.body ? r.body : "");
+        http_resp_free(&r);
+    }
 
     /* Verify GET /v1/files, GET /v1/files/{id}, GET /v1/files/{id}/content & cross-tenant 403 */
     char fpath[256], fcpath[256];
@@ -1814,6 +1848,26 @@ static void run_p4b_media_pdf_suite(const char *workdir, const char *gguf_path) 
           "I3 corrupt PDF rejected 415 (got %d)", r.status);
     http_resp_free(&r);
 
+    /* I3b (S7): >32 media/PDF parts rejected pre-fetch with HTTP 400 and ZERO remote fetches! */
+    {
+        int calls_before = atomic_load(&mc.fetch_calls);
+        TriPiJsonBuf many;
+        tripi_jb_init(&many, 4096u);
+        tripi_jb_puts(&many, "{\"model\":\"p4b-media-qwen\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":[");
+        for (int pi = 0; pi < 33; pi++) {
+            if (pi > 0) tripi_jb_putc(&many, ',');
+            tripi_jb_puts(&many, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://allowed.example/p.png\"}}");
+        }
+        tripi_jb_puts(&many, "]}]}");
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", hdr_a,
+                               many.buf, &r) == 0 && r.status == 400 &&
+              atomic_load(&mc.fetch_calls) == calls_before,
+              "I3b S7 33 image_url parts rejected 400 with zero remote fetches (got %d calls_delta=%d)",
+              r.status, atomic_load(&mc.fetch_calls) - calls_before);
+        http_resp_free(&r);
+        tripi_jb_free(&many);
+    }
+
     /* I4: Private conversation-scoped PDF ingest into R2 recall (repo scope denied 403!) */
     snprintf(body_buf, pdf_b64_len + 1024u,
              "{\"doc_id\":\"spec.pdf\",\"pdf_b64\":\"%s\",\"scope\":{\"mode\":\"repo\"}}", pdf_b64);
@@ -2019,9 +2073,11 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
 
     /* --- Part K1: SCOPED auth mode + --episodic-archive ON + live MCP (tenant & conversation) --- */
     {
-        char auth_path[512], recall_dir[512];
-        snprintf(auth_path,  sizeof(auth_path),  "%s/suite_k1_auth.json", workdir);
-        snprintf(recall_dir, sizeof(recall_dir), "%s/suite_k1_recall",    workdir);
+        char auth_path[512], recall_dir[512], k1_index_dir[512];
+        snprintf(auth_path,    sizeof(auth_path),    "%s/suite_k1_auth.json", workdir);
+        snprintf(recall_dir,   sizeof(recall_dir),   "%s/suite_k1_recall",    workdir);
+        snprintf(k1_index_dir, sizeof(k1_index_dir), "%s/suite_k1_repo_src",  workdir);
+        (void)mkdir(k1_index_dir, 0700);
         REQUIRE(p4b_write_scoped_auth_json(auth_path) == 0, "Suite K1 write auth");
 
         TriPiModelCatalog cat;
@@ -2043,6 +2099,7 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
         cfg.auth_config_path        = auth_path;
         cfg.enable_admin            = true;
         cfg.recall_dir              = recall_dir;
+        cfg.recall_index_dir        = k1_index_dir;
         cfg.recall_mongrel_lib_path = "@self";
         cfg.recall_overwrite        = true;
         cfg.recall_auto             = true;
@@ -2261,6 +2318,28 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
                   "K1 Stage-0 range readback before reindex (body=%s)", r.body ? r.body : "");
             http_resp_free(&r);
 
+            /* Admin /v1/recall/reindex S1 path confinement checks: /etc, ../ traversal, symlink escape -> 403 */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm,
+                                   "{\"path\":\"/etc\"}", &r) == 0 &&
+                  r.status == 403, "K1 S1 admin reindex absolute outside path -> 403 (got %d)", r.status);
+            http_resp_free(&r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm,
+                                   "{\"path\":\"../suite_k1_recall\"}", &r) == 0 &&
+                  r.status == 403, "K1 S1 admin reindex dotdot traversal -> 403 (got %d)", r.status);
+            http_resp_free(&r);
+            {
+                char esc_link[640];
+                snprintf(esc_link, sizeof(esc_link), "%s/escape_link", repo_src_dir);
+                (void)unlink(esc_link);
+                if (symlink("/tmp", esc_link) == 0) {
+                    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm,
+                                           "{\"path\":\"escape_link\"}", &r) == 0 &&
+                          r.status == 403, "K1 S1 admin reindex symlink escape -> 403 (got %d)", r.status);
+                    http_resp_free(&r);
+                    (void)unlink(esc_link);
+                }
+            }
+
             /* Admin /v1/recall/reindex with invalid invalidate_path_prefix -> 400 */
             char reidx_buf[1024];
             snprintf(reidx_buf, sizeof(reidx_buf),
@@ -2325,6 +2404,23 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
                   "K1 ephemeral 't' SURVIVED full reindex with exact bytes -> 200 (got %d body=%s)",
                   r.status, r.body ? r.body : "");
             http_resp_free(&r);
+
+            /* S1 (#300): subpath reindex with explicit prune=true -> 400; subpath without prune preserves root manifest */
+            {
+                char sub_dir[640];
+                snprintf(sub_dir, sizeof(sub_dir), "%s/sub_only", repo_src_dir);
+                (void)mkdir(sub_dir, 0700);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm,
+                                       "{\"path\":\"sub_only\",\"prune\":true}", &r) == 0 &&
+                      r.status == 400, "K1 S1 subpath reindex prune=true -> 400 (got %d)", r.status);
+                http_resp_free(&r);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm,
+                                       "{\"path\":\"sub_only\"}", &r) == 0 &&
+                      r.status == 200 && r.body && strstr(r.body, "\"files_deleted\":0") != NULL,
+                      "K1 S1 subpath reindex omits prune -> 200 without wiping root (got %d body=%s)",
+                      r.status, r.body ? r.body : "");
+                http_resp_free(&r);
+            }
         }
 
         /* Chat completion with use_recall=true exercises 40/60 dual episodic/repo readback */

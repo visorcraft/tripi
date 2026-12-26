@@ -3666,14 +3666,44 @@ static int p5_ckpt_load_backend(const TriPiCatalogModelSpec *spec, void *dev_han
     return 0;
 }
 
-static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf_path) {
-    printf("  [Suite M] Phase 5B live 2-replica checkpoint transfer (v4 TV4S, MKKV v2, CHSP/MHSP v1, HMAC/replay)...\n");
-    (void)workdir;
-    static const char k_secret[] = "tripi-phase5b-shared-hmac-secret-32b!";
-    static const char k_model_fp[] = "1111111111111111111111111111111111111111111111111111111111111111";
-    static const char k_tok_fp[]   = "2222222222222222222222222222222222222222222222222222222222222222";
+static uint64_t p5_now_unix_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec > 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 1700000000000ULL;
+}
 
-    /* M0. Default OFF: routes are NOT mounted when enable_ckpt_transfer=false */
+static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf_path) {
+    printf("  [Suite M] Phase 5B live 2-replica checkpoint transfer (v4 TV4S, MKKV v2, CHSP/MHSP v1, HMAC/replay + S4 admin)...\n");
+    static const char k_secret[]    = "tripi-phase5b-shared-hmac-secret-32b!";
+    static const char k_model_fp[]  = "1111111111111111111111111111111111111111111111111111111111111111";
+    static const char k_tok_fp[]    = "2222222222222222222222222222222222222222222222222222222222222222";
+    static const char k_m_adm_key[] = "sk-tripi-ckpt-admin-key-000001";
+    static const char k_m_inf_key[] = "sk-tripi-ckpt-alpha-key-000002";
+
+    char m_auth_path[512];
+    snprintf(m_auth_path, sizeof(m_auth_path), "%s/suite_m_auth.json", workdir);
+    {
+        char h_adm[TRIPI_SHA256_HEX], h_inf[TRIPI_SHA256_HEX];
+        tripi_sha256_bytes_hex(k_m_adm_key, strlen(k_m_adm_key), h_adm);
+        tripi_sha256_bytes_hex(k_m_inf_key, strlen(k_m_inf_key), h_inf);
+        FILE *fp = fopen(m_auth_path, "wb");
+        REQUIRE(fp != NULL, "Suite M write auth json");
+        fprintf(fp,
+                "{\"version\":1,\"keys\":["
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"ops-admin\",\"key_id\":\"k-ckpt-adm\","
+                "\"scopes\":[\"admin\"],\"rpm\":1000,\"max_concurrent\":32,\"tpm\":1000000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"tenant-alpha\",\"key_id\":\"k-ckpt-alpha\","
+                "\"scopes\":[\"inference\"],\"rpm\":1000,\"max_concurrent\":32,\"tpm\":1000000}"
+                "]}\n", h_adm, h_inf);
+        fclose(fp);
+    }
+    char hdr_adm[256], hdr_alpha[256];
+    snprintf(hdr_adm,   sizeof(hdr_adm),   "Authorization: Bearer %s\r\n", k_m_adm_key);
+    snprintf(hdr_alpha, sizeof(hdr_alpha), "Authorization: Bearer %s\r\n", k_m_inf_key);
+
+    /* M0. Default OFF: no-auth -> 503 (ADMIN disabled pre-body); scoped admin -> 404 (routes not mounted) */
     {
         E2eFactoryCtx fc0; memset(&fc0, 0, sizeof(fc0));
         snprintf(fc0.gguf_path, sizeof(fc0.gguf_path), "%s", gguf_path);
@@ -3690,16 +3720,34 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         tripi_model_catalog_free(&cat0);
         REQUIRE(tripi_server_app_start_loopback(app0, &p0, err, sizeof(err)) == 0, "M0 start: %s", err);
         HttpResp r;
-        CHECK(e2e_http_request(p0, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, "{}", &r) == 0 && r.status == 404,
-              "M0 default-OFF /export -> 404 (got %d)", r.status);
+        CHECK(e2e_http_request(p0, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, "{}", &r) == 0 && r.status == 503,
+              "M0 S4 no-auth /export -> 503 (got %d)", r.status);
         http_resp_free(&r);
-        CHECK(e2e_http_request(p0, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL, "{}", &r) == 0 && r.status == 404,
-              "M0 default-OFF /import -> 404 (got %d)", r.status);
+        CHECK(e2e_http_request(p0, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL, "{}", &r) == 0 && r.status == 503,
+              "M0 S4 no-auth /import -> 503 (got %d)", r.status);
         http_resp_free(&r);
         CHECK(tripi_server_app_shutdown(app0) == 0, "M0 shutdown");
+
+        /* With scoped admin auth + enable_ckpt_transfer=false -> 404 Not Found */
+        TriPiModelCatalog cat0b; tripi_model_catalog_init(&cat0b);
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat0b, err, sizeof(err)) == 0, "M0b synth cat");
+        TriPiServerAppConfig c0b; tripi_server_app_config_default(&c0b);
+        c0b.catalog = &cat0b; c0b.backend_factory = &bf0;
+        c0b.auth_config_path = m_auth_path; c0b.enable_admin = true;
+        TriPiServerApp *app0b = NULL; uint16_t p0b = 0u;
+        REQUIRE(tripi_server_app_init(&app0b, &c0b, err, sizeof(err)) == 0, "M0b init: %s", err);
+        tripi_model_catalog_free(&cat0b);
+        REQUIRE(tripi_server_app_start_loopback(app0b, &p0b, err, sizeof(err)) == 0, "M0b start: %s", err);
+        CHECK(e2e_http_request(p0b, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, "{}", &r) == 0 && r.status == 404,
+              "M0b default-OFF admin /export -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(p0b, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm, "{}", &r) == 0 && r.status == 404,
+              "M0b default-OFF admin /import -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(tripi_server_app_shutdown(app0b) == 0, "M0b shutdown");
     }
 
-    /* M1. Launch Replica A & Replica B with Gemma-4 MKKV + Hybrid + v4 stores enabled */
+    /* M1. Launch Replica A & Replica B with scoped ADMIN auth + Gemma-4 MKKV + Hybrid + v4 stores enabled */
     P10bFactoryCtx fca, fcb;
     memset(&fca, 0, sizeof(fca));
     memset(&fcb, 0, sizeof(fcb));
@@ -3730,12 +3778,14 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
     TriPiServerAppConfig cfga, cfgb;
     tripi_server_app_config_default(&cfga);
     tripi_server_app_config_default(&cfgb);
-    cfga.catalog = &cata; cfga.backend_factory = &bfa; cfga.ignore_env_auth = true;
+    cfga.catalog = &cata; cfga.backend_factory = &bfa;
+    cfga.auth_config_path = m_auth_path; cfga.enable_admin = true;
     cfga.model_fingerprint = k_model_fp; cfga.tokenizer_fingerprint = k_tok_fp;
     cfga.enable_ckpt_transfer = true; cfga.ckpt_peer_id = "replica-a";
     cfga.ckpt_hmac_secret = (const uint8_t *)k_secret; cfga.ckpt_hmac_secret_len = strlen(k_secret);
 
-    cfgb.catalog = &catb; cfgb.backend_factory = &bfb; cfgb.ignore_env_auth = true;
+    cfgb.catalog = &catb; cfgb.backend_factory = &bfb;
+    cfgb.auth_config_path = m_auth_path; cfgb.enable_admin = true;
     cfgb.model_fingerprint = k_model_fp; cfgb.tokenizer_fingerprint = k_tok_fp;
     cfgb.enable_ckpt_transfer = true; cfgb.ckpt_peer_id = "replica-b";
     cfgb.ckpt_allowed_source_peer = "replica-a";
@@ -3753,6 +3803,17 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
     HttpResp ra, rb;
     char req_hmac[TRIPI_SHA256_HEX];
     char req_json[1024];
+
+    /* M1b. S4: Unauthenticated -> 401 and non-admin inference key -> 403 pre-body on /export & /import */
+    CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, "{}", &ra) == 0 &&
+          ra.status == 401, "M1b S4 unauthenticated /export -> 401 (got %d)", ra.status);
+    http_resp_free(&ra);
+    CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_alpha, "{}", &ra) == 0 &&
+          ra.status == 403, "M1b S4 non-admin /export -> 403 (got %d)", ra.status);
+    http_resp_free(&ra);
+    CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_alpha, "{}", &rb) == 0 &&
+          rb.status == 403, "M1b S4 non-admin /import -> 403 (got %d)", rb.status);
+    http_resp_free(&rb);
 
     /* M2. v4 TriPiSnapshot ("TV4S" v1): JSON export A -> import B, then binary TCXT0001 export B -> verify */
     {
@@ -3776,26 +3837,42 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
                                               NULL, tv4s, tv4s_len, err, sizeof(err)) == 0,
                 "M2 seed TV4S on A: %s", err);
 
+        /* S4: Omitted or zero timestamp_ms on /export MUST be rejected with 409 Conflict */
         REQUIRE(tripi_ckpt_transfer_sign_export_req(
                     (const uint8_t *)k_secret, strlen(k_secret),
                     "replica-b", "gemma4-ckpt", "tenant-alpha", "", "v4_snap_1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                "M2 sign zero-ts export req");
+        snprintf(req_json, sizeof(req_json),
+                 "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"v4_snap_1\","
+                 "\"page_id\":101,\"state_format\":\"v4_snapshot\",\"encoding\":\"json\","
+                 "\"requester_peer_id\":\"replica-b\",\"timestamp_ms\":0,\"request_hmac\":\"%s\"}", req_hmac);
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
+              ra.status == 409,
+              "M2 S4 zero timestamp_ms /export -> 409 Conflict (got %d body=%s)", ra.status, ra.body ? ra.body : "");
+        http_resp_free(&ra);
+
+        uint64_t ts_now = p5_now_unix_ms();
+        REQUIRE(tripi_ckpt_transfer_sign_export_req(
+                    (const uint8_t *)k_secret, strlen(k_secret),
+                    "replica-b", "gemma4-ckpt", "tenant-alpha", "", "v4_snap_1", ts_now, req_hmac) == TRIPI_CKPT_XFER_OK,
                 "M2 sign export req");
         snprintf(req_json, sizeof(req_json),
                  "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"v4_snap_1\","
                  "\"page_id\":101,\"state_format\":\"v4_snapshot\",\"encoding\":\"json\","
-                 "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", req_hmac);
-        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                 "\"requester_peer_id\":\"replica-b\",\"timestamp_ms\":%llu,\"request_hmac\":\"%s\"}",
+                 (unsigned long long)ts_now, req_hmac);
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
               ra.status == 200 && header_contains_ci(ra.headers, "X-TriPi-Ckpt-Format: v4_snapshot"),
               "M2 JSON TV4S export A -> 200 (got %d body=%s)", ra.status, ra.body ? ra.body : "");
 
         /* Import JSON envelope into Replica B */
-        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 200,
               "M2 JSON TV4S import B -> 200 (got %d body=%s)", rb.status, rb.body ? rb.body : "");
         http_resp_free(&rb);
 
         /* M5a. Replay the exact same (tenant-alpha, page_id=101, gen) to Replica B -> 409 Conflict! */
-        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 409,
               "M5a replay import B -> 409 Conflict (got %d body=%s)", rb.status, rb.body ? rb.body : "");
         http_resp_free(&rb);
@@ -3808,7 +3885,7 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
                 hp += 15;
                 hp[0] = (hp[0] == 'a') ? 'b' : 'a';
             }
-            CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+            CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                    tampered, &rb) == 0 && rb.status == 401,
                   "M5b tampered import HMAC -> 401 Unauthorized (got %d)", rb.status);
             http_resp_free(&rb);
@@ -3817,27 +3894,29 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         http_resp_free(&ra);
 
         /* Binary TCXT0001 export from Replica B (proving Replica B stored TV4S live!) */
+        ts_now = p5_now_unix_ms();
         REQUIRE(tripi_ckpt_transfer_sign_export_req(
                     (const uint8_t *)k_secret, strlen(k_secret),
-                    "replica-a", "gemma4-ckpt", "tenant-alpha", "", "", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                    "replica-a", "gemma4-ckpt", "tenant-alpha", "", "", ts_now, req_hmac) == TRIPI_CKPT_XFER_OK,
                 "M2 sign bin export");
         snprintf(req_json, sizeof(req_json),
                  "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"page_id\":101,"
                  "\"state_format\":\"v4_snapshot\",\"encoding\":\"binary\","
-                 "\"requester_peer_id\":\"replica-a\",\"request_hmac\":\"%s\"}", req_hmac);
-        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &rb) == 0 &&
+                 "\"requester_peer_id\":\"replica-a\",\"timestamp_ms\":%llu,\"request_hmac\":\"%s\"}",
+                 (unsigned long long)ts_now, req_hmac);
+        CHECK(e2e_http_request(portb, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &rb) == 0 &&
               rb.status == 200 && rb.body_len > 20u && memcmp(rb.body, "TCXT0001", 8u) == 0,
               "M2 binary TCXT0001 TV4S export B -> 200 (got %d len=%zu)", rb.status, rb.body_len);
         /* M5c. Untrusted source peer: importing Replica B's frame back into Replica B (which only trusts replica-a!) -> 403 */
         CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
-                                      "application/octet-stream", NULL,
+                                      "application/octet-stream", hdr_adm,
                                       (const uint8_t *)rb.body, rb.body_len, false, &ra) == 0 &&
               ra.status == 403,
               "M5c untrusted source_peer_id -> 403 Forbidden (got %d body=%s)", ra.status, ra.body ? ra.body : "");
         http_resp_free(&ra);
         /* Importing Replica B's binary TCXT0001 frame into Replica A (allows any peer) -> 200 */
         CHECK(e2e_http_request_bin_ex(porta, "POST", "/v1/internal/checkpoints/import",
-                                      "application/octet-stream", NULL,
+                                      "application/octet-stream", hdr_adm,
                                       (const uint8_t *)rb.body, rb.body_len, false, &ra) == 0 &&
               ra.status == 200,
               "M2 binary TCXT0001 TV4S import A -> 200 (got %d body=%s)", ra.status, ra.body ? ra.body : "");
@@ -3855,30 +3934,35 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         tripi_sha256_bytes_hex(mblob, mlen, msha);
         char m_auto_h[48];
         (void)tripi_mkkv_cache_make_content_handle(msha, m_auto_h);
+        char mhdrs[384];
+        snprintf(mhdrs, sizeof(mhdrs),
+                 "%sX-Tenant-Id: tenant-alpha\r\n"
+                 "X-TriPi-Model: gemma4-ckpt\r\n"
+                 "X-TriPi-Mkkv-Handle: page_mkkv_live_1\r\n", hdr_alpha);
         CHECK(e2e_http_request_bin_ex(porta, "POST", "/v1/mongrelkv/pages",
                                       "application/octet-stream",
-                                      "X-Tenant-Id: tenant-alpha\r\n"
-                                      "X-TriPi-Model: gemma4-ckpt\r\n"
-                                      "X-TriPi-Mkkv-Handle: page_mkkv_live_1\r\n",
+                                      mhdrs,
                                       mblob, mlen, false, &ra) == 0 && ra.status == 200,
               "M3 seed MKKV v2 on A -> 200 (got %d body=%s)", ra.status, ra.body ? ra.body : "");
         http_resp_free(&ra);
         free(mblob);
 
+        uint64_t ts_now = p5_now_unix_ms();
         REQUIRE(tripi_ckpt_transfer_sign_export_req(
                     (const uint8_t *)k_secret, strlen(k_secret),
-                    "replica-b", "gemma4-ckpt", "tenant-alpha", "", "page_mkkv_live_1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                    "replica-b", "gemma4-ckpt", "tenant-alpha", "", "page_mkkv_live_1", ts_now, req_hmac) == TRIPI_CKPT_XFER_OK,
                 "M3 sign export");
         snprintf(req_json, sizeof(req_json),
                  "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"page_mkkv_live_1\","
                  "\"page_id\":202,\"state_format\":\"mkkv_v2\",\"encoding\":\"binary\","
-                 "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", req_hmac);
-        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                 "\"requester_peer_id\":\"replica-b\",\"timestamp_ms\":%llu,\"request_hmac\":\"%s\"}",
+                 (unsigned long long)ts_now, req_hmac);
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
               ra.status == 200 && header_contains_ci(ra.headers, "X-TriPi-Ckpt-Format: mkkv_v2") &&
               header_contains_ci(ra.headers, "X-TriPi-Ckpt-Handle: page_mkkv_live_1"),
               "M3 export MKKV v2 A -> 200 + handle hdr (got %d)", ra.status);
         CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
-                                      "application/octet-stream", NULL,
+                                      "application/octet-stream", hdr_adm,
                                       (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
               rb.status == 200 && rb.body && strstr(rb.body, msha) != NULL &&
               strstr(rb.body, "\"page_handle\":\"page_mkkv_live_1\"") != NULL &&
@@ -3887,8 +3971,10 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         http_resp_free(&ra);
         http_resp_free(&rb);
         (void)m_auto_h;
+        snprintf(mhdrs, sizeof(mhdrs),
+                 "%sX-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: gemma4-ckpt\r\n", hdr_alpha);
         CHECK(e2e_http_request(portb, false, NULL, "DELETE", "/v1/mongrelkv/pages/page_mkkv_live_1",
-                               "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: gemma4-ckpt\r\n", NULL, &rb) == 0 &&
+                               mhdrs, NULL, &rb) == 0 &&
               rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
               "M3 migrated MKKV v2 live under custom handle in Replica B cache (got %d body=%s)", rb.status, rb.body ? rb.body : "");
         http_resp_free(&rb);
@@ -3906,40 +3992,43 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
             REQUIRE(hblob != NULL, "M4 build %s page", fams[fi][0]);
             char hsha[TRIPI_SHA256_HEX];
             tripi_sha256_bytes_hex(hblob, hlen, hsha);
-            char hdrs[256];
+            char hdrs[512];
             snprintf(hdrs, sizeof(hdrs),
-                     "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\nX-TriPi-Hybrid-Handle: %s\r\n",
-                     fams[fi][5], fams[fi][4]);
+                     "%sX-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\nX-TriPi-Hybrid-Handle: %s\r\n",
+                     hdr_alpha, fams[fi][5], fams[fi][4]);
             CHECK(e2e_http_request_bin_ex(porta, "POST", fams[fi][1], "application/octet-stream",
                                           hdrs, hblob, hlen, false, &ra) == 0 && ra.status == 200,
                   "M4 load %s on A -> 200 (got %d body=%s)", fams[fi][0], ra.status, ra.body ? ra.body : "");
             http_resp_free(&ra);
             free(hblob);
 
+            uint64_t ts_now = p5_now_unix_ms();
             REQUIRE(tripi_ckpt_transfer_sign_export_req(
                         (const uint8_t *)k_secret, strlen(k_secret),
-                        "replica-b", fams[fi][5], "tenant-alpha", "", fams[fi][4], 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                        "replica-b", fams[fi][5], "tenant-alpha", "", fams[fi][4], ts_now, req_hmac) == TRIPI_CKPT_XFER_OK,
                     "M4 sign %s export", fams[fi][0]);
             snprintf(req_json, sizeof(req_json),
                      "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"%s\","
                      "\"page_id\":%u,\"state_format\":\"%s\",\"encoding\":\"binary\","
-                     "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}",
-                     fams[fi][5], fams[fi][4], (unsigned)(300 + fi), fams[fi][3], req_hmac);
-            CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                     "\"requester_peer_id\":\"replica-b\",\"timestamp_ms\":%llu,\"request_hmac\":\"%s\"}",
+                     fams[fi][5], fams[fi][4], (unsigned)(300 + fi), fams[fi][3],
+                     (unsigned long long)ts_now, req_hmac);
+            CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
                   ra.status == 200,
                   "M4 export %s A -> 200 (got %d body=%s)", fams[fi][0], ra.status, ra.body ? ra.body : "");
             CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
-                                          "application/octet-stream", NULL,
+                                          "application/octet-stream", hdr_adm,
                                           (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
                   rb.status == 200 && rb.body && strstr(rb.body, hsha) != NULL &&
                   strstr(rb.body, fams[fi][4]) != NULL,
                   "M4 import %s B -> 200 + custom handle receipt (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
             http_resp_free(&ra);
             http_resp_free(&rb);
-            char del_path[128];
+            char del_path[128], dhdrs[384];
             snprintf(del_path, sizeof(del_path), "%s%s", fams[fi][2], fams[fi][4]);
+            snprintf(dhdrs, sizeof(dhdrs), "%sX-Tenant-Id: tenant-alpha\r\n", hdr_alpha);
             CHECK(e2e_http_request(portb, false, NULL, "DELETE", del_path,
-                                   "X-Tenant-Id: tenant-alpha\r\n", NULL, &rb) == 0 &&
+                                   dhdrs, NULL, &rb) == 0 &&
                   rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
                   "M4 migrated %s live under custom handle in Replica B hybrid cache (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
             http_resp_free(&rb);
@@ -3948,11 +4037,13 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
 
     /* M5d. Wrong HMAC on export -> 401 Unauthorized */
     {
+        uint64_t ts_now = p5_now_unix_ms();
         snprintf(req_json, sizeof(req_json),
                  "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"v4_snap_1\","
-                 "\"requester_peer_id\":\"replica-b\","
-                 "\"request_hmac\":\"0000000000000000000000000000000000000000000000000000000000000000\"}");
-        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                 "\"requester_peer_id\":\"replica-b\",\"timestamp_ms\":%llu,"
+                 "\"request_hmac\":\"0000000000000000000000000000000000000000000000000000000000000000\"}",
+                 (unsigned long long)ts_now);
+        CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
               ra.status == 401,
               "M5d bad export HMAC -> 401 Unauthorized (got %d)", ra.status);
         http_resp_free(&ra);
@@ -3978,18 +4069,20 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         uint64_t pid_a = 0ULL, pid_b = 0ULL;
         const char *hdls[2] = { "v4_nopid_a", "v4_nopid_b" };
         for (int hi = 0; hi < 2; hi++) {
+            uint64_t ts_now = p5_now_unix_ms();
             REQUIRE(tripi_ckpt_transfer_sign_export_req(
                         (const uint8_t *)k_secret, strlen(k_secret),
-                        "replica-b", "gemma4-ckpt", "tenant-alpha", "", hdls[hi], 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK,
+                        "replica-b", "gemma4-ckpt", "tenant-alpha", "", hdls[hi], ts_now, req_hmac) == TRIPI_CKPT_XFER_OK,
                     "M5e sign %s", hdls[hi]);
             snprintf(req_json, sizeof(req_json),
                      "{\"model\":\"gemma4-ckpt\",\"tenant_id\":\"tenant-alpha\",\"handle\":\"%s\","
                      "\"state_format\":\"v4_snapshot\",\"encoding\":\"binary\","
-                     "\"requester_peer_id\":\"replica-b\",\"request_hmac\":\"%s\"}", hdls[hi], req_hmac);
-            CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                     "\"requester_peer_id\":\"replica-b\",\"timestamp_ms\":%llu,\"request_hmac\":\"%s\"}",
+                     hdls[hi], (unsigned long long)ts_now, req_hmac);
+            CHECK(e2e_http_request(porta, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
                   ra.status == 200, "M5e export %s -> 200 (got %d)", hdls[hi], ra.status);
             CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
-                                          "application/octet-stream", NULL,
+                                          "application/octet-stream", hdr_adm,
                                           (const uint8_t *)ra.body, ra.body_len, false, &rb) == 0 &&
                   rb.status == 200 && rb.body && strstr(rb.body, hdls[hi]) != NULL,
                   "M5e import %s -> 200 (got %d body=%s)", hdls[hi], rb.status, rb.body ? rb.body : "");
@@ -4043,7 +4136,8 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         TriPiServerBackendFactory bf2 = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc2 };
 
         TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
-        cfg.catalog = &cat; cfg.backend_factory = &bf; cfg.ignore_env_auth = true;
+        cfg.catalog = &cat; cfg.backend_factory = &bf;
+        cfg.auth_config_path = m_auth_path; cfg.enable_admin = true;
         cfg.enable_ckpt_transfer = true; cfg.ckpt_peer_id = "hook-peer-1";
         cfg.ckpt_hmac_secret = (const uint8_t *)k_secret; cfg.ckpt_hmac_secret_len = strlen(k_secret);
         cfg.ckpt_export_override = p5_ckpt_hook_export;
@@ -4051,7 +4145,8 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         cfg.ckpt_override_user   = &hctx;
 
         TriPiServerAppConfig cfg2; tripi_server_app_config_default(&cfg2);
-        cfg2.catalog = &cat2; cfg2.backend_factory = &bf2; cfg2.ignore_env_auth = true;
+        cfg2.catalog = &cat2; cfg2.backend_factory = &bf2;
+        cfg2.auth_config_path = m_auth_path; cfg2.enable_admin = true;
         cfg2.enable_ckpt_transfer = true; cfg2.ckpt_peer_id = "hook-peer-2";
         cfg2.ckpt_hmac_secret = (const uint8_t *)k_secret; cfg2.ckpt_hmac_secret_len = strlen(k_secret);
         cfg2.ckpt_export_override = p5_ckpt_hook_export;
@@ -4067,24 +4162,26 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         REQUIRE(tripi_server_app_start_loopback(apph, &porth, err, sizeof(err)) == 0, "M6 start: %s", err);
         REQUIRE(tripi_server_app_start_loopback(apph2, &porth2, err, sizeof(err)) == 0, "M6 start2: %s", err);
 
+        uint64_t ts_now = p5_now_unix_ms();
         REQUIRE(tripi_ckpt_transfer_sign_export_req(
                     (const uint8_t *)k_secret, strlen(k_secret),
-                    "hook-peer-1", "m6-chat", "t1", "", "h1", 0ULL, req_hmac) == TRIPI_CKPT_XFER_OK, "M6 sign");
+                    "hook-peer-1", "m6-chat", "t1", "", "h1", ts_now, req_hmac) == TRIPI_CKPT_XFER_OK, "M6 sign");
         snprintf(req_json, sizeof(req_json),
                  "{\"model\":\"m6-chat\",\"tenant_id\":\"t1\",\"handle\":\"h1\",\"page_id\":77,"
-                 "\"requester_peer_id\":\"hook-peer-1\",\"request_hmac\":\"%s\"}", req_hmac);
-        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+                 "\"requester_peer_id\":\"hook-peer-1\",\"timestamp_ms\":%llu,\"request_hmac\":\"%s\"}",
+                 (unsigned long long)ts_now, req_hmac);
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
               ra.status == 200 && atomic_load(&hctx.export_calls) == 1,
               "M6 hook export -> 200 (got %d calls=%d)", ra.status, atomic_load(&hctx.export_calls));
 
         /* S4-F7a: First import hits transient 503 -> must NOT permanently advance replay guard */
-        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 503,
               "M6 S4-F7 transient import failure -> 503 (got %d)", rb.status);
         http_resp_free(&rb);
 
         /* S4-F7b: Retry exact same envelope -> MUST succeed 200 OK & preserve handle h1! */
-        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 &&
               rb.status == 200 && atomic_load(&hctx.import_calls) == 2 && hctx.stored_len > 0u &&
               rb.body && strstr(rb.body, "\"page_handle\":\"h1\"") != NULL &&
@@ -4094,7 +4191,7 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         http_resp_free(&rb);
 
         /* S4-F7c: Replay AFTER committed 200 -> 409 Conflict */
-        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 409,
               "M6 S4-F7 replay after commit -> 409 (got %d)", rb.status);
         http_resp_free(&rb);
@@ -4102,15 +4199,15 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
 
         /* S4-F6: Independent hook-peer-2 exports SAME (tenant="t1", page_id=77, generation=1)
          * and imports into apph -> MUST succeed 200 OK (scoped by source_peer_id)! */
-        CHECK(e2e_http_request(porth2, false, NULL, "POST", "/v1/internal/checkpoints/export", NULL, req_json, &ra) == 0 &&
+        CHECK(e2e_http_request(porth2, false, NULL, "POST", "/v1/internal/checkpoints/export", hdr_adm, req_json, &ra) == 0 &&
               ra.status == 200, "M6 peer-2 export -> 200 (got %d)", ra.status);
-        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 200,
               "M6 S4-F6 independent peer-2 same (t1, page_id=77, gen=1) -> 200 (got %d body=%s)",
               rb.status, rb.body ? rb.body : "");
         http_resp_free(&rb);
         /* Replaying peer-2's frame -> 409 Conflict */
-        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", NULL,
+        CHECK(e2e_http_request(porth, false, NULL, "POST", "/v1/internal/checkpoints/import", hdr_adm,
                                ra.body ? ra.body : "{}", &rb) == 0 && rb.status == 409,
               "M6 S4-F6 peer-2 replay -> 409 (got %d)", rb.status);
         http_resp_free(&rb);
@@ -4123,7 +4220,7 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         pthread_mutex_destroy(&hctx.mu);
         pthread_mutex_destroy(&hctx2.mu);
     }
-    printf("  [PASS] Suite M Phase 5B live 2-replica checkpoint transfer (TV4S + MKKV v2 + CHSP/MHSP v1 + HMAC/replay)\n");
+    printf("  [PASS] Suite M Phase 5B live 2-replica checkpoint transfer (TV4S + MKKV v2 + CHSP/MHSP v1 + HMAC/replay + S4 admin)\n");
 }
 
 /* ---- Suite N: Phase 5C Image Edits & Variations (/v1/images/{edits,variations}) ---- */
@@ -5614,6 +5711,271 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
     printf("  [PASS] Suite Q Hybrid-state wire alignment\n");
 }
 
+static void run_server_sec_remediation_e2e_suite(const char *workdir, const char *gguf_path) {
+    printf("  [Suite R] Live Server Security Remediation (S1/S2/S3/S5 live E2E)...\n");
+    static const char k_model_fp[] = "1111111111111111111111111111111111111111111111111111111111111111";
+    static const char k_tok_fp[]   = "2222222222222222222222222222222222222222222222222222222222222222";
+    char err[256] = {0};
+
+    /* R1: Scoped auth live E2E for S1 (unset --index-dir), S2 (x-goog-api-key, Anthropic version/beta, error envelopes),
+     * and S3 (RPM=1 quotas across /v1/recall/query, /v1/hybridstate/cascade/load, /v1/videos/generations,
+     * /v1/audio/speech, /v1/images/edits, /v1/messages/count_tokens, :countTokens) */
+    {
+        static const char k_adm[]   = "sk-suite-r-admin-0001";
+        static const char k_ok[]    = "sk-suite-r-infer-0002";
+        static const char k_q1[]    = "sk-suite-r-rpm1-0003";
+        static const char k_q2[]    = "sk-suite-r-rpm1-0004";
+        static const char k_q3[]    = "sk-suite-r-rpm1-0005";
+        static const char k_q4[]    = "sk-suite-r-rpm1-0006";
+        char ha[65], ho[65], h1[65], h2[65], h3[65], h4[65];
+        tripi_sha256_bytes_hex(k_adm, strlen(k_adm), ha);
+        tripi_sha256_bytes_hex(k_ok,  strlen(k_ok),  ho);
+        tripi_sha256_bytes_hex(k_q1,  strlen(k_q1),  h1);
+        tripi_sha256_bytes_hex(k_q2,  strlen(k_q2),  h2);
+        tripi_sha256_bytes_hex(k_q3,  strlen(k_q3),  h3);
+        tripi_sha256_bytes_hex(k_q4,  strlen(k_q4),  h4);
+
+        char auth_path[512], recall_dir[512];
+        snprintf(auth_path,  sizeof(auth_path),  "%s/suite_r_auth.json", workdir);
+        snprintf(recall_dir, sizeof(recall_dir), "%s/suite_r_recall",    workdir);
+        FILE *fp = fopen(auth_path, "wb");
+        REQUIRE(fp != NULL, "Suite R write auth");
+        fprintf(fp,
+                "{\"version\":1,\"keys\":["
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"ops\",\"key_id\":\"k-adm\","
+                "\"scopes\":[\"admin\",\"inference\"],\"rpm\":100,\"max_concurrent\":8,\"tpm\":100000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"t-ok\",\"key_id\":\"k-ok\","
+                "\"scopes\":[\"inference\"],\"rpm\":100,\"max_concurrent\":8,\"tpm\":100000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"t-q1\",\"key_id\":\"k-q1\","
+                "\"scopes\":[\"inference\"],\"rpm\":1,\"max_concurrent\":2,\"tpm\":10000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"t-q2\",\"key_id\":\"k-q2\","
+                "\"scopes\":[\"inference\"],\"rpm\":1,\"max_concurrent\":2,\"tpm\":10000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"t-q3\",\"key_id\":\"k-q3\","
+                "\"scopes\":[\"inference\"],\"rpm\":1,\"max_concurrent\":2,\"tpm\":10000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"t-q4\",\"key_id\":\"k-q4\","
+                "\"scopes\":[\"inference\"],\"rpm\":1,\"max_concurrent\":2,\"tpm\":10000}"
+                "]}\n", ha, ho, h1, h2, h3, h4);
+        fclose(fp);
+
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "r-qwen"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "Suite R cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog                 = &cat;
+        cfg.backend_factory         = &bf;
+        cfg.auth_config_path        = auth_path;
+        cfg.enable_admin            = true;
+        cfg.recall_dir              = recall_dir;
+        cfg.recall_mongrel_lib_path = "@self";
+        cfg.recall_overwrite        = true;
+        cfg.model_fingerprint       = k_model_fp;
+        cfg.tokenizer_fingerprint   = k_tok_fp;
+
+        TriPiServerApp *app = NULL;
+        uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "Suite R init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "Suite R bind: %s", err);
+
+        HttpResp r;
+        char hadm[160], hok_b[160], hok_g[160], hok_conf[256];
+        snprintf(hadm,     sizeof(hadm),     "Authorization: Bearer %s\r\n", k_adm);
+        snprintf(hok_b,    sizeof(hok_b),    "Authorization: Bearer %s\r\n", k_ok);
+        snprintf(hok_g,    sizeof(hok_g),    "x-goog-api-key: %s\r\n", k_ok);
+        snprintf(hok_conf, sizeof(hok_conf), "Authorization: Bearer %s\r\nx-goog-api-key: %s\r\n", k_ok, k_adm);
+
+        /* S1: Admin /v1/recall/reindex fails closed 403 when --index-dir is unset */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hadm,
+                               "{\"path\":\"/tmp\"}", &r) == 0 && r.status == 403,
+              "R1 S1 admin reindex without --index-dir -> 403 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* S2: Live Gemini x-goog-api-key -> 200, missing -> 401 Gemini envelope, conflicting -> 400 Gemini envelope */
+        const char *gbody = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hello\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}";
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1beta/models/r-qwen:generateContent", hok_g, gbody, &r) == 0 &&
+              r.status == 200, "R1 S2 live Gemini x-goog-api-key -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1beta/models/r-qwen:generateContent", NULL, gbody, &r) == 0 &&
+              r.status == 401 && r.body && strstr(r.body, "\"status\":\"UNAUTHENTICATED\"") != NULL,
+              "R1 S2 live Gemini unauth -> 401 Gemini envelope (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1beta/models/r-qwen:generateContent", hok_conf, gbody, &r) == 0 &&
+              r.status == 400 && r.body && strstr(r.body, "\"status\":\"INVALID_ARGUMENT\"") != NULL,
+              "R1 S2 live Gemini conflicting creds -> 400 Gemini envelope (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* S2: x-goog-api-key is NOT accepted on non-Gemini routes */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", hok_g,
+                               "{\"model\":\"r-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", &r) == 0 &&
+              r.status == 401, "R1 S2 x-goog-api-key rejected on /v1/chat/completions -> 401 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* S2: Live Anthropic requires real anthropic-version & rejects anthropic-beta + emits Anthropic 401 envelope */
+        const char *abody = "{\"model\":\"r-qwen\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/messages", NULL, abody, &r) == 0 &&
+              r.status == 401 && r.body && strstr(r.body, "\"authentication_error\"") != NULL,
+              "R1 S2 live Anthropic unauth -> 401 Anthropic envelope (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/messages", hok_b, abody, &r) == 0 &&
+              r.status == 400 && r.body && strstr(r.body, "anthropic-version") != NULL,
+              "R1 S2 live Anthropic missing anthropic-version -> 400 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        char hanth_beta[256];
+        snprintf(hanth_beta, sizeof(hanth_beta),
+                 "Authorization: Bearer %s\r\nanthropic-version: 2023-06-01\r\nanthropic-beta: bogus-beta\r\n", k_ok);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/messages", hanth_beta, abody, &r) == 0 &&
+              r.status == 400 && r.body && strstr(r.body, "anthropic-beta") != NULL,
+              "R1 S2 live Anthropic unsupported anthropic-beta -> 400 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* S3: Live per-tenant RPM=1 quota enforcement across recall, hybridstate, audio, video, imgedit */
+        char hq1[160], hq2[160], hq3[160], hq4[160];
+        snprintf(hq1, sizeof(hq1), "Authorization: Bearer %s\r\n", k_q1);
+        snprintf(hq2, sizeof(hq2), "Authorization: Bearer %s\r\n", k_q2);
+        snprintf(hq3, sizeof(hq3), "Authorization: Bearer %s\r\n", k_q3);
+        snprintf(hq4, sizeof(hq4), "Authorization: Bearer %s\r\n", k_q4);
+
+        /* t-q1: 1st /v1/recall/query uses RPM=1 -> 200; 2nd -> 429 + Retry-After */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hq1,
+                               "{\"query\":\"hello\"}", &r) == 0 && r.status == 200,
+              "R1 S3 recall 1st -> 200 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hq1,
+                               "{\"query\":\"hello\"}", &r) == 0 && r.status == 429 &&
+              header_contains_ci(r.headers, "retry-after:"),
+              "R1 S3 recall 2nd -> 429 + Retry-After (got %d)", r.status);
+        http_resp_free(&r);
+        /* Same saturated tenant t-q1 also blocked 429 on /v1/hybridstate/cascade/load, /v1/audio/speech,
+         * /v1/videos/generations, /v1/images/edits, /v1/messages/count_tokens, and :countTokens */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/hybridstate/cascade/load", hq1, "", &r) == 0 &&
+              r.status == 429, "R1 S3 hybridstate/load saturated -> 429 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/audio/speech", hq1, "{}", &r) == 0 &&
+              r.status == 429, "R1 S3 audio/speech saturated -> 429 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", hq1, "{}", &r) == 0 &&
+              r.status == 429, "R1 S3 videos/generations saturated -> 429 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/images/edits", hq1, "{}", &r) == 0 &&
+              r.status == 429, "R1 S3 images/edits saturated -> 429 (got %d)", r.status);
+        http_resp_free(&r);
+        /* t-q2 consumes RPM=1 via /v1/audio/speech (returns 503 unconfigured after quota acquire), then 2nd -> 429 */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/audio/speech", hq2, "{}", &r) == 0 &&
+              r.status == 503, "R1 S3 audio/speech 1st (unconfigured) -> 503 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/audio/speech", hq2, "{}", &r) == 0 &&
+              r.status == 429, "R1 S3 audio/speech 2nd -> 429 (got %d)", r.status);
+        http_resp_free(&r);
+        /* t-q3 consumes RPM=1 via /v1/videos/generations (501 unconfigured), then 2nd -> 429 */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", hq3, "{}", &r) == 0 &&
+              r.status == 501, "R1 S3 videos/generations 1st (unconfigured) -> 501 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", hq3, "{}", &r) == 0 &&
+              r.status == 429, "R1 S3 videos/generations 2nd -> 429 (got %d)", r.status);
+        http_resp_free(&r);
+        /* t-q4 consumes RPM=1 via :countTokens -> 200, then 2nd :countTokens -> 429 Gemini RESOURCE_EXHAUSTED */
+        char hq4_g[160];
+        snprintf(hq4_g, sizeof(hq4_g), "x-goog-api-key: %s\r\n", k_q4);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1beta/models/r-qwen:countTokens", hq4_g, gbody, &r) == 0 &&
+              r.status == 200, "R1 S3 :countTokens 1st -> 200 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1beta/models/r-qwen:countTokens", hq4_g, gbody, &r) == 0 &&
+              r.status == 429 && r.body && strstr(r.body, "RESOURCE_EXHAUSTED") != NULL,
+              "R1 S3 :countTokens 2nd -> 429 Gemini envelope (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+        (void)hq4;
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "Suite R1 shutdown");
+    }
+
+    /* R2: LEGACY_KEY (--api-key) live E2E for S1 (/v1/recall/reindex -> 403) + S5 (hybrid-state + chat parity) */
+    {
+        static const char k_leg[] = "sk-suite-r-legacy-master";
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        char cat_json[1024];
+        snprintf(cat_json, sizeof(cat_json),
+                 "{\"ram_budget_bytes\":1073741824,\"models\":["
+                 "{\"id\":\"cascade-hyb\",\"model_path\":\"%s\",\"role\":\"chat\","
+                 "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}", gguf_path);
+        REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0, "R2 cat");
+        TriPiServerBackendFactory bf = { .load_backend = hybrid_e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog               = &cat;
+        cfg.backend_factory       = &bf;
+        cfg.api_key               = k_leg;
+        cfg.model_fingerprint     = k_model_fp;
+        cfg.tokenizer_fingerprint = k_tok_fp;
+
+        TriPiServerApp *app = NULL;
+        uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "R2 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "R2 bind: %s", err);
+
+        char hleg_a[256], hleg_b[256];
+        snprintf(hleg_a, sizeof(hleg_a), "Authorization: Bearer %s\r\nX-Tenant-Id: team-alpha\r\n", k_leg);
+        snprintf(hleg_b, sizeof(hleg_b), "Authorization: Bearer %s\r\nX-Tenant-Id: team-beta\r\n", k_leg);
+        HttpResp r, rcap;
+
+        /* S1: LEGACY_KEY blocked with 403 on /v1/recall/reindex */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hleg_a, "{}", &r) == 0 &&
+              r.status == 403, "R2 S1 LEGACY_KEY /v1/recall/reindex -> 403 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* S5: Capture -> load under LEGACY_KEY + X-Tenant-Id: team-alpha -> chat restores it under SAME key+tenant! */
+        const char *cap_req =
+            "{\"model\":\"cascade-hyb\","
+            "\"packed_evidence\":\"hello world context\","
+            "\"separator\":\"\\n---\\n\","
+            "\"question\":\"question?\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}";
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/hybridstate/cascade/capture", hleg_a, cap_req, &rcap) == 0 &&
+              rcap.status == 200 && rcap.body && rcap.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES,
+              "R2 S5 capture -> 200 (got %d)", rcap.status);
+        if (rcap.status == 200 && rcap.body) {
+            char lhdrs[384];
+            snprintf(lhdrs, sizeof(lhdrs),
+                     "%sX-TriPi-Model: cascade-hyb\r\nX-TriPi-Hybrid-Handle: s5_leg_1\r\n", hleg_a);
+            CHECK(e2e_http_request_bin_ex(port, "POST", "/v1/hybridstate/cascade/load",
+                                          "application/octet-stream", lhdrs,
+                                          (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
+                  r.status == 200, "R2 S5 LEGACY_KEY load -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            const char *chat_req =
+                "{\"model\":\"cascade-hyb\",\"hybrid_state_page_handle\":\"s5_leg_1\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
+                "\"max_tokens\":4,\"stream\":false,\"include_tripi_stats\":true}";
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", hleg_a, chat_req, &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"hybrid_state_restored\":true") != NULL,
+                  "R2 S5 LEGACY_KEY+X-Tenant-Id chat restores hybrid page (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* Different X-Tenant-Id under same LEGACY_KEY MUST NOT see team-alpha's page! */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", hleg_b, chat_req, &r) == 0 &&
+                  r.status == 400, "R2 S5 cross-tenant team-beta isolated -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+
+            CHECK(e2e_http_request(port, false, NULL, "DELETE", "/v1/hybridstate/cascade/pages/s5_leg_1",
+                                   hleg_a, NULL, &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"deleted\":true") != NULL,
+                  "R2 S5 LEGACY_KEY delete -> 200 deleted=true (got %d)", r.status);
+            http_resp_free(&r);
+        }
+        http_resp_free(&rcap);
+        CHECK(tripi_server_app_shutdown(app) == 0, "Suite R2 shutdown");
+    }
+
+    printf("  [PASS] Suite R Live Server Security Remediation (S1/S2/S3/S5)\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -5657,6 +6019,7 @@ int main(int argc, char **argv) {
     run_p5_audio_e2e_suite(workdir, gguf_path);
     run_p5_video_e2e_suite(workdir, gguf_path);
     run_hybrid_state_restored_e2e_suite(gguf_path);
+    run_server_sec_remediation_e2e_suite(workdir, gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

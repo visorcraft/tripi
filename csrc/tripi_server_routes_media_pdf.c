@@ -20,6 +20,32 @@
 
 #include "tripi_png.h"
 
+/* S7 amplification caps: bound total media/PDF parts & rewritten JSON output size */
+#define TRIPI_P4_MAX_MEDIA_PDF_PARTS      32u
+#define TRIPI_P4_MAX_REWRITTEN_JSON_BYTES (16u * 1024u * 1024u)
+
+static int p4_check_rewritten_size(const TriPiJsonBuf *jb,
+                                   int *out_http_status,
+                                   char *err_buf, size_t err_cap) {
+    if (!jb || !jb->buf) {
+        if (out_http_status) *out_http_status = 500;
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "out of memory rewriting media/PDF request payload");
+        }
+        return -1;
+    }
+    if (jb->len > TRIPI_P4_MAX_REWRITTEN_JSON_BYTES) {
+        if (out_http_status) *out_http_status = 413;
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap,
+                     "rewritten media/PDF request payload exceeds %u byte limit",
+                     (unsigned)TRIPI_P4_MAX_REWRITTEN_JSON_BYTES);
+        }
+        return -1;
+    }
+    return 0;
+}
+
 /* ============================================================================
  * Lifecycle: Guarded Media Fetcher (D6) & Bounded PDF Config (D7)
  * ============================================================================ */
@@ -353,9 +379,9 @@ int tripi_server_p4_preprocess_openai_chat(TriPiServerP4State *p4,
         return 0;
     }
 
-    /* Fast check: does any message contain an array content with image_url/document/file? */
-    bool candidate = false;
-    for (size_t i = 0u; i < jmsgs->v.arr.len && !candidate; i++) {
+    /* Pre-scan: count total media/PDF parts BEFORE doing any fetches or PDF extraction */
+    size_t media_pdf_parts = 0u;
+    for (size_t i = 0u; i < jmsgs->v.arr.len; i++) {
         const TriPiJson *m = jmsgs->v.arr.items[i];
         if (!m || m->type != TRIPI_JSON_OBJECT) continue;
         const TriPiJson *jc = tripi_json_get(m, "content");
@@ -365,12 +391,21 @@ int tripi_server_p4_preprocess_openai_chat(TriPiServerP4State *p4,
             if (!p || p->type != TRIPI_JSON_OBJECT) continue;
             const char *pt = tripi_json_get_str(p, "type", "");
             if (strcmp(pt, "image_url") == 0 || strcmp(pt, "document") == 0 || strcmp(pt, "file") == 0) {
-                candidate = true;
-                break;
+                media_pdf_parts++;
+                if (media_pdf_parts > TRIPI_P4_MAX_MEDIA_PDF_PARTS) {
+                    *out_http_status = 400;
+                    if (err_buf && err_cap > 0u) {
+                        snprintf(err_buf, err_cap,
+                                 "too many media/PDF parts in request (max %u)",
+                                 (unsigned)TRIPI_P4_MAX_MEDIA_PDF_PARTS);
+                    }
+                    tripi_json_free(root);
+                    return -1;
+                }
             }
         }
     }
-    if (!candidate) {
+    if (media_pdf_parts == 0u) {
         tripi_json_free(root);
         return 0;
     }
@@ -391,6 +426,11 @@ int tripi_server_p4_preprocess_openai_chat(TriPiServerP4State *p4,
                 const TriPiJson *jc = (m && m->type == TRIPI_JSON_OBJECT) ? tripi_json_get(m, "content") : NULL;
                 if (!jc || jc->type != TRIPI_JSON_ARRAY) {
                     tripi_jb_json(&jb, m);
+                    if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                        tripi_jb_free(&jb);
+                        tripi_json_free(root);
+                        return -1;
+                    }
                     continue;
                 }
                 tripi_jb_putc(&jb, '{');
@@ -408,6 +448,11 @@ int tripi_server_p4_preprocess_openai_chat(TriPiServerP4State *p4,
                                 tripi_json_free(root);
                                 return -1;
                             }
+                            if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                                tripi_jb_free(&jb);
+                                tripi_json_free(root);
+                                return -1;
+                            }
                         }
                         tripi_jb_putc(&jb, ']');
                     } else {
@@ -415,6 +460,11 @@ int tripi_server_p4_preprocess_openai_chat(TriPiServerP4State *p4,
                     }
                 }
                 tripi_jb_putc(&jb, '}');
+                if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                    tripi_jb_free(&jb);
+                    tripi_json_free(root);
+                    return -1;
+                }
             }
             tripi_jb_putc(&jb, ']');
         } else {
@@ -427,6 +477,10 @@ int tripi_server_p4_preprocess_openai_chat(TriPiServerP4State *p4,
     if (!changed) {
         tripi_jb_free(&jb);
         return 0;
+    }
+    if (p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+        tripi_jb_free(&jb);
+        return -1;
     }
     *out_body = jb.buf;
     *out_len  = jb.len;
@@ -522,6 +576,38 @@ int tripi_server_p4_preprocess_responses(TriPiServerP4State *p4,
         return 0;
     }
 
+    /* Pre-scan: count total media/PDF parts BEFORE doing any fetches or PDF extraction */
+    size_t media_pdf_parts = 0u;
+    for (size_t ii = 0u; ii < jinp->v.arr.len; ii++) {
+        const TriPiJson *item = jinp->v.arr.items[ii];
+        if (!item || item->type != TRIPI_JSON_OBJECT) continue;
+        const TriPiJson *jc = tripi_json_get(item, "content");
+        if (!jc || jc->type != TRIPI_JSON_ARRAY) continue;
+        for (size_t pi = 0u; pi < jc->v.arr.len; pi++) {
+            const TriPiJson *p = jc->v.arr.items[pi];
+            if (!p || p->type != TRIPI_JSON_OBJECT) continue;
+            const char *pt = tripi_json_get_str(p, "type", "");
+            if (strcmp(pt, "input_image") == 0 || strcmp(pt, "image_url") == 0 ||
+                strcmp(pt, "input_file") == 0 || strcmp(pt, "document") == 0) {
+                media_pdf_parts++;
+                if (media_pdf_parts > TRIPI_P4_MAX_MEDIA_PDF_PARTS) {
+                    *out_http_status = 400;
+                    if (err_buf && err_cap > 0u) {
+                        snprintf(err_buf, err_cap,
+                                 "too many media/PDF parts in request (max %u)",
+                                 (unsigned)TRIPI_P4_MAX_MEDIA_PDF_PARTS);
+                    }
+                    tripi_json_free(root);
+                    return -1;
+                }
+            }
+        }
+    }
+    if (media_pdf_parts == 0u) {
+        tripi_json_free(root);
+        return 0;
+    }
+
     bool changed = false;
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, body_len + 512u);
@@ -539,6 +625,11 @@ int tripi_server_p4_preprocess_responses(TriPiServerP4State *p4,
                                     ? tripi_json_get(item, "content") : NULL;
                 if (!jc || jc->type != TRIPI_JSON_ARRAY) {
                     tripi_jb_json(&jb, item);
+                    if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                        tripi_jb_free(&jb);
+                        tripi_json_free(root);
+                        return -1;
+                    }
                     continue;
                 }
                 tripi_jb_putc(&jb, '{');
@@ -556,6 +647,11 @@ int tripi_server_p4_preprocess_responses(TriPiServerP4State *p4,
                                 tripi_json_free(root);
                                 return -1;
                             }
+                            if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                                tripi_jb_free(&jb);
+                                tripi_json_free(root);
+                                return -1;
+                            }
                         }
                         tripi_jb_putc(&jb, ']');
                     } else {
@@ -563,6 +659,11 @@ int tripi_server_p4_preprocess_responses(TriPiServerP4State *p4,
                     }
                 }
                 tripi_jb_putc(&jb, '}');
+                if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                    tripi_jb_free(&jb);
+                    tripi_json_free(root);
+                    return -1;
+                }
             }
             tripi_jb_putc(&jb, ']');
         } else {
@@ -575,6 +676,10 @@ int tripi_server_p4_preprocess_responses(TriPiServerP4State *p4,
     if (!changed) {
         tripi_jb_free(&jb);
         return 0;
+    }
+    if (p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+        tripi_jb_free(&jb);
+        return -1;
     }
     *out_body = jb.buf;
     *out_len  = jb.len;
@@ -691,6 +796,37 @@ int tripi_server_p4_preprocess_anthropic(TriPiServerP4State *p4,
         return 0;
     }
 
+    /* Pre-scan: count total media/PDF blocks BEFORE doing any fetches or PDF extraction */
+    size_t media_pdf_parts = 0u;
+    for (size_t mi = 0u; mi < jmsgs->v.arr.len; mi++) {
+        const TriPiJson *m = jmsgs->v.arr.items[mi];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const TriPiJson *jc = tripi_json_get(m, "content");
+        if (!jc || jc->type != TRIPI_JSON_ARRAY) continue;
+        for (size_t pi = 0u; pi < jc->v.arr.len; pi++) {
+            const TriPiJson *blk = jc->v.arr.items[pi];
+            if (!blk || blk->type != TRIPI_JSON_OBJECT) continue;
+            const char *bt = tripi_json_get_str(blk, "type", "");
+            if (strcmp(bt, "image") == 0 || strcmp(bt, "document") == 0) {
+                media_pdf_parts++;
+                if (media_pdf_parts > TRIPI_P4_MAX_MEDIA_PDF_PARTS) {
+                    *out_http_status = 400;
+                    if (err_buf && err_cap > 0u) {
+                        snprintf(err_buf, err_cap,
+                                 "too many media/PDF parts in request (max %u)",
+                                 (unsigned)TRIPI_P4_MAX_MEDIA_PDF_PARTS);
+                    }
+                    tripi_json_free(root);
+                    return -1;
+                }
+            }
+        }
+    }
+    if (media_pdf_parts == 0u) {
+        tripi_json_free(root);
+        return 0;
+    }
+
     bool changed = false;
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, body_len + 512u);
@@ -707,6 +843,11 @@ int tripi_server_p4_preprocess_anthropic(TriPiServerP4State *p4,
                 const TriPiJson *jc = (m && m->type == TRIPI_JSON_OBJECT) ? tripi_json_get(m, "content") : NULL;
                 if (!jc || jc->type != TRIPI_JSON_ARRAY) {
                     tripi_jb_json(&jb, m);
+                    if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                        tripi_jb_free(&jb);
+                        tripi_json_free(root);
+                        return -1;
+                    }
                     continue;
                 }
                 tripi_jb_putc(&jb, '{');
@@ -724,6 +865,11 @@ int tripi_server_p4_preprocess_anthropic(TriPiServerP4State *p4,
                                 tripi_json_free(root);
                                 return -1;
                             }
+                            if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                                tripi_jb_free(&jb);
+                                tripi_json_free(root);
+                                return -1;
+                            }
                         }
                         tripi_jb_putc(&jb, ']');
                     } else {
@@ -731,6 +877,11 @@ int tripi_server_p4_preprocess_anthropic(TriPiServerP4State *p4,
                     }
                 }
                 tripi_jb_putc(&jb, '}');
+                if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                    tripi_jb_free(&jb);
+                    tripi_json_free(root);
+                    return -1;
+                }
             }
             tripi_jb_putc(&jb, ']');
         } else {
@@ -743,6 +894,10 @@ int tripi_server_p4_preprocess_anthropic(TriPiServerP4State *p4,
     if (!changed) {
         tripi_jb_free(&jb);
         return 0;
+    }
+    if (p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+        tripi_jb_free(&jb);
+        return -1;
     }
     *out_body = jb.buf;
     *out_len  = jb.len;
@@ -838,6 +993,41 @@ int tripi_server_p4_preprocess_gemini(TriPiServerP4State *p4,
         return 0;
     }
 
+    /* Pre-scan: count total media/PDF parts BEFORE doing any fetches or PDF extraction */
+    size_t media_pdf_parts = 0u;
+    for (size_t ci = 0u; ci < jcont->v.arr.len; ci++) {
+        const TriPiJson *c = jcont->v.arr.items[ci];
+        if (!c || c->type != TRIPI_JSON_OBJECT) continue;
+        const TriPiJson *jparts = tripi_json_get(c, "parts");
+        if (!jparts || jparts->type != TRIPI_JSON_ARRAY) continue;
+        for (size_t pi = 0u; pi < jparts->v.arr.len; pi++) {
+            const TriPiJson *p = jparts->v.arr.items[pi];
+            if (!p || p->type != TRIPI_JSON_OBJECT) continue;
+            const TriPiJson *jfdata = tripi_json_get(p, "fileData");
+            if (!jfdata) jfdata = tripi_json_get(p, "file_data");
+            const TriPiJson *jind = tripi_json_get(p, "inlineData");
+            if (!jind) jind = tripi_json_get(p, "inline_data");
+            if ((jfdata && jfdata->type == TRIPI_JSON_OBJECT) ||
+                (jind && jind->type == TRIPI_JSON_OBJECT)) {
+                media_pdf_parts++;
+                if (media_pdf_parts > TRIPI_P4_MAX_MEDIA_PDF_PARTS) {
+                    *out_http_status = 400;
+                    if (err_buf && err_cap > 0u) {
+                        snprintf(err_buf, err_cap,
+                                 "too many media/PDF parts in request (max %u)",
+                                 (unsigned)TRIPI_P4_MAX_MEDIA_PDF_PARTS);
+                    }
+                    tripi_json_free(root);
+                    return -1;
+                }
+            }
+        }
+    }
+    if (media_pdf_parts == 0u) {
+        tripi_json_free(root);
+        return 0;
+    }
+
     bool changed = false;
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, body_len + 512u);
@@ -854,6 +1044,11 @@ int tripi_server_p4_preprocess_gemini(TriPiServerP4State *p4,
                 const TriPiJson *jparts = (c && c->type == TRIPI_JSON_OBJECT) ? tripi_json_get(c, "parts") : NULL;
                 if (!jparts || jparts->type != TRIPI_JSON_ARRAY) {
                     tripi_jb_json(&jb, c);
+                    if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                        tripi_jb_free(&jb);
+                        tripi_json_free(root);
+                        return -1;
+                    }
                     continue;
                 }
                 tripi_jb_putc(&jb, '{');
@@ -871,6 +1066,11 @@ int tripi_server_p4_preprocess_gemini(TriPiServerP4State *p4,
                                 tripi_json_free(root);
                                 return -1;
                             }
+                            if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                                tripi_jb_free(&jb);
+                                tripi_json_free(root);
+                                return -1;
+                            }
                         }
                         tripi_jb_putc(&jb, ']');
                     } else {
@@ -878,6 +1078,11 @@ int tripi_server_p4_preprocess_gemini(TriPiServerP4State *p4,
                     }
                 }
                 tripi_jb_putc(&jb, '}');
+                if (changed && p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+                    tripi_jb_free(&jb);
+                    tripi_json_free(root);
+                    return -1;
+                }
             }
             tripi_jb_putc(&jb, ']');
         } else {
@@ -890,6 +1095,10 @@ int tripi_server_p4_preprocess_gemini(TriPiServerP4State *p4,
     if (!changed) {
         tripi_jb_free(&jb);
         return 0;
+    }
+    if (p4_check_rewritten_size(&jb, out_http_status, err_buf, err_cap) != 0) {
+        tripi_jb_free(&jb);
+        return -1;
     }
     *out_body = jb.buf;
     *out_len  = jb.len;

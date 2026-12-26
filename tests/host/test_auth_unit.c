@@ -1820,6 +1820,157 @@ static void test_h1_prebody_socketpair_integration(void) {
     g_tests_run++;
 }
 
+static void test_s1_s2_s3_s4_security_remediation(void) {
+    char err[256] = {0};
+
+    /* 1. S1 & S4 route classification: /v1/recall/reindex and /v1/internal/checkpoints/... are ADMIN */
+    CHECK_EQ_INT(tripi_auth_classify_route("POST", "/v1/recall/reindex", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST", "/v1/internal/checkpoints/export", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST", "/v1/internal/checkpoints/import", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST", "/v1/recall/../recall/reindex", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+    CHECK_EQ_INT(tripi_auth_classify_route("POST", "/v1/internal//checkpoints/import", NULL), TRIPI_AUTH_ROUTE_ADMIN);
+
+    /* MODE_NONE blocks /v1/recall/reindex and /v1/internal/checkpoints/... with 503 */
+    {
+        TriPiAuth auth;
+        CHECK_EQ_INT(tripi_auth_init_none(&auth, err, sizeof(err)), 0);
+        TriPiAuthPrincipal p;
+        TriPiHttpAuthzDecision dec;
+        const char *admin_new[] = {
+            "/v1/recall/reindex",
+            "/v1/internal/checkpoints/export",
+            "/v1/internal/checkpoints/import"
+        };
+        for (size_t i = 0; i < 3u; i++) {
+            TriPiHttpReq r = make_req("POST", admin_new[i], NULL, NULL, NULL);
+            CHECK(tripi_auth_authorize_http(&auth, &r, NULL, &p, &dec) != 0);
+            CHECK_EQ_INT(dec.status, 503);
+        }
+        int rst = 200;
+        CHECK(!tripi_auth_recall_allowed_for_principal(&auth, &p, TRIPI_AUTH_RECALL_OP_REINDEX,
+                                                       &rst, err, sizeof(err)));
+        CHECK_EQ_INT(rst, 503);
+        tripi_auth_destroy(&auth);
+    }
+
+    /* MODE_LEGACY_KEY blocks /v1/recall/reindex and /v1/internal/checkpoints/... with 403 */
+    {
+        TriPiAuth auth;
+        CHECK_EQ_INT(tripi_auth_init_legacy_key(&auth, "legacy-sec-key", err, sizeof(err)), 0);
+        TriPiAuthPrincipal p;
+        TriPiHttpAuthzDecision dec;
+        const char *admin_new[] = {
+            "/v1/recall/reindex",
+            "/v1/internal/checkpoints/export",
+            "/v1/internal/checkpoints/import"
+        };
+        for (size_t i = 0; i < 3u; i++) {
+            TriPiHttpReq r = make_req("POST", admin_new[i], "legacy-sec-key", NULL, NULL);
+            CHECK(tripi_auth_authorize_http(&auth, &r, NULL, &p, &dec) != 0);
+            CHECK_EQ_INT(dec.status, 403);
+        }
+        int rst = 200;
+        CHECK(!tripi_auth_recall_allowed_for_principal(&auth, &p, TRIPI_AUTH_RECALL_OP_REINDEX,
+                                                       &rst, err, sizeof(err)));
+        CHECK_EQ_INT(rst, 403);
+
+        /* S2: x-goog-api-key accepted on /v1beta/models/... in LEGACY_KEY mode, rejected on /v1/chat/completions */
+        TriPiHttpReq rg = make_req("POST", "/v1beta/models/g4:generateContent", NULL, NULL, NULL);
+        rg.has_goog_api_key_hdr = true;
+        snprintf(rg.goog_api_key_hdr, sizeof(rg.goog_api_key_hdr), "%s", "legacy-sec-key");
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &rg, NULL, &p, &dec), 0);
+        CHECK(p.authenticated);
+
+        TriPiHttpReq ro = make_req("POST", "/v1/chat/completions", NULL, NULL, NULL);
+        ro.has_goog_api_key_hdr = true;
+        snprintf(ro.goog_api_key_hdr, sizeof(ro.goog_api_key_hdr), "%s", "legacy-sec-key");
+        CHECK(tripi_auth_authorize_http(&auth, &ro, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 401);
+
+        /* S2: Conflicting Authorization + x-goog-api-key rejected with 400 */
+        TriPiHttpReq rc = make_req("POST", "/v1beta/models/g4:generateContent", "legacy-sec-key", NULL, NULL);
+        rc.has_goog_api_key_hdr = true;
+        snprintf(rc.goog_api_key_hdr, sizeof(rc.goog_api_key_hdr), "%s", "other-wrong-key");
+        CHECK(tripi_auth_authorize_http(&auth, &rc, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 400);
+
+        /* S2: Duplicate x-goog-api-key rejected with 400 */
+        TriPiHttpReq rd = make_req("POST", "/v1beta/models/g4:generateContent", NULL, NULL, NULL);
+        rd.has_goog_api_key_hdr = true;
+        rd.goog_api_key_hdr_dup = true;
+        snprintf(rd.goog_api_key_hdr, sizeof(rd.goog_api_key_hdr), "%s", "legacy-sec-key");
+        CHECK(tripi_auth_authorize_http(&auth, &rd, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 400);
+
+        tripi_auth_destroy(&auth);
+    }
+
+    /* S2 + S3 + S4 in SCOPED mode */
+    {
+        char h_inf[65], h_adm[65], cfg[2048];
+        sha256_str_hex("s-inf-tok-0001", h_inf);
+        sha256_str_hex("s-adm-tok-0002", h_adm);
+        snprintf(cfg, sizeof(cfg),
+                 "{\"version\":1,\"keys\":["
+                 "{\"key_sha256\":\"%s\",\"tenant_id\":\"t-one\",\"key_id\":\"k-inf\","
+                 "\"scopes\":[\"inference\"],\"rpm\":2,\"max_concurrent\":1,\"tpm\":100},"
+                 "{\"key_sha256\":\"%s\",\"tenant_id\":\"ops\",\"key_id\":\"k-adm\","
+                 "\"scopes\":[\"admin\"],\"rpm\":10,\"max_concurrent\":2,\"tpm\":1000}"
+                 "]}", h_inf, h_adm);
+        TriPiAuth auth;
+        CHECK_EQ_INT(tripi_auth_init_from_json(&auth, cfg, strlen(cfg), err, sizeof(err)), 0);
+
+        TriPiAuthPrincipal p;
+        TriPiHttpAuthzDecision dec;
+
+        /* S2: x-goog-api-key authenticates in SCOPED mode on /v1beta/models/... */
+        TriPiHttpReq rg = make_req("POST", "/v1beta/models/g4:generateContent", NULL, NULL, NULL);
+        rg.has_goog_api_key_hdr = true;
+        snprintf(rg.goog_api_key_hdr, sizeof(rg.goog_api_key_hdr), "%s", "s-inf-tok-0001");
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &rg, NULL, &p, &dec), 0);
+        CHECK(p.authenticated);
+        CHECK_STREQ(p.tenant_id, "t-one");
+
+        /* S4: /v1/internal/checkpoints/import requires ADMIN + admin_enabled */
+        TriPiHttpReq r_ci = make_req("POST", "/v1/internal/checkpoints/import", "s-inf-tok-0001", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &r_ci, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 403);
+
+        TriPiHttpReq r_ca = make_req("POST", "/v1/internal/checkpoints/import", "s-adm-tok-0002", NULL, NULL);
+        CHECK(tripi_auth_authorize_http(&auth, &r_ca, NULL, &p, &dec) != 0);
+        CHECK_EQ_INT(dec.status, 503);
+        CHECK_EQ_INT(tripi_auth_set_admin_enabled(&auth, true), 0);
+        CHECK_EQ_INT(tripi_auth_authorize_http(&auth, &r_ca, NULL, &p, &dec), 0);
+
+        /* S3: tripi_auth_quota_acquire_for_tenant enforces concurrency & RPM by tenant_id */
+        TriPiAuthQuotaLease l1, l2;
+        TriPiAuthQuotaResult qr;
+        tripi_auth_quota_lease_init(&l1);
+        tripi_auth_quota_lease_init(&l2);
+        CHECK_EQ_INT(tripi_auth_quota_acquire_for_tenant(&auth, "t-one", 20ULL, &l1, &qr),
+                     TRIPI_AUTH_QUOTA_OK);
+        CHECK_EQ_INT(tripi_auth_quota_acquire_for_tenant(&auth, "t-one", 20ULL, &l2, &qr),
+                     TRIPI_AUTH_QUOTA_DENY_CONCURRENT);
+        CHECK_EQ_INT(qr.http_status, 429);
+        CHECK_EQ_INT(tripi_auth_quota_reconcile(&l1, 10ULL, 5ULL), TRIPI_AUTH_LEASE_OK);
+        CHECK_EQ_INT(tripi_auth_quota_release(&l1), TRIPI_AUTH_LEASE_OK);
+
+        CHECK_EQ_INT(tripi_auth_quota_acquire_for_tenant(&auth, "t-one", 10ULL, &l2, &qr),
+                     TRIPI_AUTH_QUOTA_OK);
+        CHECK_EQ_INT(tripi_auth_quota_release(&l2), TRIPI_AUTH_LEASE_OK);
+
+        /* 3rd request hits rpm=2 */
+        tripi_auth_quota_lease_init(&l1);
+        CHECK_EQ_INT(tripi_auth_quota_acquire_for_tenant(&auth, "t-one", 1ULL, &l1, &qr),
+                     TRIPI_AUTH_QUOTA_DENY_RPM);
+        CHECK_EQ_INT(qr.http_status, 429);
+
+        tripi_auth_destroy(&auth);
+    }
+
+    g_tests_run++;
+}
+
 int main(void) {
     test_strict_config_validation();
     test_constant_time_and_header_parsing();
@@ -1830,6 +1981,7 @@ int main(void) {
     test_shared_quotas_and_lease_invariants();
     test_multithreaded_quota_and_lease_races();
     test_h1_prebody_socketpair_integration();
+    test_s1_s2_s3_s4_security_remediation();
 
     printf("test_auth_unit: ALL %d TEST GROUPS PASSED\n", g_tests_run);
     return 0;

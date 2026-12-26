@@ -59,12 +59,12 @@ message ChatMessage {
 
 message SamplingOptions {
   uint32 max_tokens = 1;
-  float temperature = 2;
-  float top_p = 3;
+  optional float temperature = 2;
+  optional float top_p = 3;
   uint32 top_k = 4;
-  float min_p = 5;
-  float presence_penalty = 6;
-  float frequency_penalty = 7;
+  optional float min_p = 5;
+  optional float presence_penalty = 6;
+  optional float frequency_penalty = 7;
   uint64 seed = 8;
   bool has_seed = 9;
   repeated string stop = 10;

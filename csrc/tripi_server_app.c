@@ -504,6 +504,40 @@ static void server_http_authz_cb(TriPiHttpConn *conn,
         decision->cors_preflight_headers[0] = '\0';
     }
 
+    if (decision->action == TRIPI_HTTP_AUTHZ_ALLOW &&
+        matched_route != NULL &&
+        strcmp(req->method, "POST") == 0 &&
+        (strcmp(req->path, "/v1/videos/generations") == 0 ||
+         strncmp(req->path, "/v1/audio/", 10u) == 0 ||
+         strcmp(req->path, "/v1/images/edits") == 0 ||
+         strcmp(req->path, "/v1/images/variations") == 0)) {
+        TriPiAuthQuotaResult qres;
+        memset(&qres, 0, sizeof(qres));
+        TriPiAuthQuotaStatus qst = tripi_auth_quota_acquire_for_route(
+            &srv->auth, TRIPI_AUTH_ROUTE_INFERENCE, &rctx->principal,
+            1ULL, &rctx->quota_lease, &qres);
+        if (qst != TRIPI_AUTH_QUOTA_OK) {
+            decision->action                    = TRIPI_HTTP_AUTHZ_DENY;
+            decision->status                    = (qres.http_status >= 400 && qres.http_status <= 599)
+                                                ? qres.http_status : 429;
+            decision->status_text               = (decision->status == 429) ? "Too Many Requests"
+                                                : (decision->status == 401) ? "Unauthorized"
+                                                : (decision->status == 403) ? "Forbidden" : "Bad Request";
+            decision->message                   = (qst == TRIPI_AUTH_QUOTA_DENY_CONCURRENT)
+                                                ? "tenant concurrency limit exceeded"
+                                                : (qst == TRIPI_AUTH_QUOTA_DENY_RPM)
+                                                ? "tenant requests-per-minute (RPM) limit exceeded"
+                                                : (qst == TRIPI_AUTH_QUOTA_DENY_TPM)
+                                                ? "tenant token-per-minute (TPM) budget exceeded"
+                                                : "tenant quota exceeded";
+            decision->retry_after_s             = (qres.retry_after_s > 0) ? qres.retry_after_s : 1;
+            decision->cors_allow_origin[0]      = '\0';
+            decision->cors_vary_origin          = false;
+            decision->cors_allow_credentials    = false;
+            decision->cors_preflight_headers[0] = '\0';
+        }
+    }
+
     if (decision->action != TRIPI_HTTP_AUTHZ_ALLOW) {
         decision->cors_allow_origin[0]      = '\0';
         decision->cors_vary_origin          = false;
@@ -2021,11 +2055,44 @@ static bool server_resolve_recall_scope_json(ServerState *srv,
     return true;
 }
 
+static void send_quota_denied_openai(TriPiHttpConn *conn, const TriPiAuthQuotaResult *qres);
+
+static bool server_acquire_route_quota(ServerState *srv, TriPiHttpConn *conn,
+                                       TriPiAuthRouteClass rclass, uint64_t reserved_tokens) {
+    if (!srv || !conn) return true;
+    ServerReqCtx *rctx = server_current_req_ctx(conn);
+    if (!rctx || !rctx->has_principal) return true;
+    TriPiAuthQuotaResult qres;
+    memset(&qres, 0, sizeof(qres));
+    if (tripi_auth_quota_acquire_for_route(&srv->auth, rclass, &rctx->principal,
+                                           reserved_tokens, &rctx->quota_lease,
+                                           &qres) != TRIPI_AUTH_QUOTA_OK) {
+        send_quota_denied_openai(conn, &qres);
+        return false;
+    }
+    return true;
+}
+
+static bool server_path_has_dotdot(const char *p) {
+    if (!p) return false;
+    const char *cur = p;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (!*cur) break;
+        const char *seg = cur;
+        while (*cur && *cur != '/') cur++;
+        size_t slen = (size_t)(cur - seg);
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') return true;
+    }
+    return false;
+}
+
 static void handle_recall_ingest(ServerState *srv, TriPiHttpConn *conn, const HttpReq *req) {
     if (!srv->recall) {
         (void)send_http_error(conn, 503, "Service Unavailable", "recall store not enabled (pass --recall-dir)");
         return;
     }
+    if (!server_acquire_route_quota(srv, conn, TRIPI_AUTH_ROUTE_RECALL, 0ULL)) return;
     TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
@@ -2233,6 +2300,7 @@ static void handle_recall_query(ServerState *srv, TriPiHttpConn *conn, const Htt
         (void)send_http_error(conn, 503, "Service Unavailable", "recall store not enabled (pass --recall-dir)");
         return;
     }
+    if (!server_acquire_route_quota(srv, conn, TRIPI_AUTH_ROUTE_RECALL, 0ULL)) return;
     TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
@@ -2444,6 +2512,7 @@ static void handle_recall_compress(ServerState *srv, TriPiHttpConn *conn, const 
         (void)send_http_error(conn, 503, "Service Unavailable", "tool output archive not initialized");
         return;
     }
+    if (!server_acquire_route_quota(srv, conn, TRIPI_AUTH_ROUTE_RECALL, 0ULL)) return;
     TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
@@ -2618,6 +2687,7 @@ static void handle_recall_range(ServerState *srv, TriPiHttpConn *conn, const Htt
         (void)send_http_error(conn, 503, "Service Unavailable", "tool output archive not initialized");
         return;
     }
+    if (!server_acquire_route_quota(srv, conn, TRIPI_AUTH_ROUTE_RECALL, 0ULL)) return;
     TriPiJson *j = server_json_parse_strict(req->body, req->body_len);
     if (!j || j->type != TRIPI_JSON_OBJECT) {
         tripi_json_free(j);
@@ -2708,15 +2778,96 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
     }
 
     const char *req_model = j ? tripi_json_get_str(j, "model", NULL) : NULL;
-    const char *req_path  = j ? tripi_json_get_str(j, "path", NULL) : NULL;
-    const char *path = (req_path && req_path[0]) ? req_path : srv->recall_index_dir;
-    bool prune     = j ? tripi_json_get_bool(j, "prune", true) : true;
+    const TriPiJson *jpath = j ? tripi_json_get(j, "path") : NULL;
+    const char *req_path = NULL;
+    size_t req_path_len = 0u;
+    if (jpath && jpath->type != TRIPI_JSON_NULL) {
+        if (!json_str_clean(jpath, &req_path, &req_path_len)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "path",
+                                        "reindex 'path' must be a clean string without embedded NUL bytes");
+            return;
+        }
+    }
     bool overwrite = j ? tripi_json_get_bool(j, "overwrite", false) : false;
-    if (!path || !path[0]) {
+
+    /* S1: Fail closed unless --index-dir is configured and target canonicalizes inside it. */
+    if (srv->recall_index_dir[0] == '\0') {
         tripi_json_free(j);
-        (void)send_http_error(conn, 400, "Bad Request", "missing 'path' field and no --index-dir configured");
+        (void)send_http_error(conn, 403, "Forbidden",
+                              "recall reindex is disabled until --index-dir is configured");
         return;
     }
+    char real_root[PATH_MAX];
+    if (!realpath(srv->recall_index_dir, real_root)) {
+        tripi_json_free(j);
+        (void)send_http_error(conn, 403, "Forbidden",
+                              "configured --index-dir could not be canonicalized");
+        return;
+    }
+    size_t root_len = strlen(real_root);
+    while (root_len > 1u && real_root[root_len - 1u] == '/') {
+        real_root[--root_len] = '\0';
+    }
+
+    char real_target[PATH_MAX];
+    if (req_path && req_path_len > 0u) {
+        if (strchr(req_path, '\\') != NULL || server_path_has_dotdot(req_path)) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, 403, "Forbidden",
+                                  "reindex 'path' traversal outside --index-dir is forbidden");
+            return;
+        }
+        char cand[PATH_MAX];
+        int cn = (req_path[0] == '/')
+               ? snprintf(cand, sizeof(cand), "%s", req_path)
+               : snprintf(cand, sizeof(cand), "%s/%s", real_root, req_path);
+        if (cn <= 0 || (size_t)cn >= sizeof(cand)) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request", "reindex 'path' exceeds PATH_MAX");
+            return;
+        }
+        if (!realpath(cand, real_target)) {
+            int saved = errno;
+            tripi_json_free(j);
+            bool outside_abs = (req_path[0] == '/' &&
+                                !(strcmp(req_path, real_root) == 0 ||
+                                  (strncmp(req_path, real_root, root_len) == 0 &&
+                                   (root_len == 1u ? req_path[0] == '/' : req_path[root_len] == '/'))));
+            if (outside_abs || saved == EACCES || saved == ELOOP) {
+                (void)send_http_error(conn, 403, "Forbidden",
+                                      "reindex 'path' escapes configured --index-dir");
+            } else {
+                (void)send_http_error(conn, 400, "Bad Request",
+                                      "failed to resolve reindex 'path' inside --index-dir");
+            }
+            return;
+        }
+        bool contained = (strcmp(real_target, real_root) == 0) ||
+                         (strncmp(real_target, real_root, root_len) == 0 &&
+                          (root_len == 1u ? real_target[0] == '/' : real_target[root_len] == '/'));
+        if (!contained) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, 403, "Forbidden",
+                                  "reindex 'path' escapes configured --index-dir");
+            return;
+        }
+    } else {
+        snprintf(real_target, sizeof(real_target), "%s", real_root);
+    }
+
+    /* S1 (#300): tripi_recall_store_index_path() prunes all manifest entries not seen during the walk,
+     * so pruning on a subdirectory would wipe the rest of the repo index. Default prune=true only on
+     * full --index-dir root, default prune=false on subpaths, and reject explicit prune=true on subpaths. */
+    const bool is_full_root = (strcmp(real_target, real_root) == 0);
+    const TriPiJson *jprune = j ? tripi_json_get(j, "prune") : NULL;
+    if (!is_full_root && jprune && jprune->type == TRIPI_JSON_BOOL && tripi_json_get_bool(j, "prune", false)) {
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "prune",
+                                    "prune=true requires reindexing the full --index-dir root");
+        return;
+    }
+    bool prune = is_full_root ? (j ? tripi_json_get_bool(j, "prune", true) : true) : false;
 
     char inval_prefix[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
     inval_prefix[0] = '\0';
@@ -2739,8 +2890,8 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         if (ip_len > 0u) memcpy(inval_prefix, ip, ip_len + 1u);
     }
 
-    char path_copy[1024];
-    snprintf(path_copy, sizeof(path_copy), "%s", path);
+    char path_copy[PATH_MAX];
+    snprintf(path_copy, sizeof(path_copy), "%s", real_target);
     char model_copy[TRIPI_CATALOG_ID_MAX_LEN + 1u];
     model_copy[0] = '\0';
     if (req_model && req_model[0]) {
@@ -8738,14 +8889,25 @@ static void server_hybrid_send_status(TriPiHttpConn *conn, TriPiHybridStatus st,
                           (err && err[0]) ? err : "hybrid-state request rejected");
 }
 
-static bool server_hybrid_tenant_from_hdr(const TriPiHttpReq *req, char *out, size_t cap,
-                                          char *err, size_t err_cap) {
-    if (!req || !req->has_tenant_hdr || req->tenant_hdr_truncated || !req->tenant_hdr[0] ||
-        !tripi_hybrid_tenant_valid(req->tenant_hdr)) {
-        snprintf(err, err_cap, "X-Tenant-Id header is required and must be a bounded printable id");
+static bool server_hybrid_resolve_tenant(ServerState *srv, const TriPiHttpConn *conn,
+                                         const TriPiHttpReq *req, char *out, size_t cap,
+                                         int *out_http, char *err, size_t err_cap) {
+    if (out_http) *out_http = 400;
+    if (!srv || !req || !out || cap == 0u) {
+        snprintf(err, err_cap, "invalid hybrid-state tenant resolution arguments");
         return false;
     }
-    snprintf(out, cap, "%s", req->tenant_hdr);
+    int thttp = 400;
+    if (server_resolve_tenant_http(srv, conn, req, "", 0u, out, cap, &thttp, err, err_cap) != 0) {
+        if (out_http) *out_http = (thttp >= 400 && thttp <= 599) ? thttp : 400;
+        return false;
+    }
+    if (!out[0] || !tripi_hybrid_tenant_valid(out)) {
+        if (out_http) *out_http = 400;
+        snprintf(err, err_cap, "resolved tenant identifier is invalid for hybrid-state cache");
+        return false;
+    }
+    if (out_http) *out_http = 200;
     return true;
 }
 
@@ -8825,9 +8987,15 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
         (void)send_http_error(conn, 503, "Service Unavailable", "hybrid-state page cache is not initialized");
         return;
     }
+    if (!server_acquire_route_quota(srv, conn, TRIPI_AUTH_ROUTE_INFERENCE, 1ULL)) return;
     if (!server_hybrid_fingerprints_ready(srv, conn)) return;
-    if (!server_hybrid_tenant_from_hdr(req, tenant, sizeof(tenant), err, sizeof(err)) ||
-        !server_hybrid_handle_from_hdr(req, handle, sizeof(handle), err, sizeof(err))) {
+    int t_http = 400;
+    if (!server_hybrid_resolve_tenant(srv, conn, req, tenant, sizeof(tenant), &t_http, err, sizeof(err))) {
+        (void)send_http_error(conn, t_http, server_http_status_text(t_http),
+                              err[0] ? err : "invalid tenant identity");
+        return;
+    }
+    if (!server_hybrid_handle_from_hdr(req, handle, sizeof(handle), err, sizeof(err))) {
         (void)send_http_error_param(conn, 400, "Bad Request", "X-TriPi-Hybrid-Handle",
                                     err[0] ? err : "invalid hybrid-state request");
         return;
@@ -9071,6 +9239,7 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
                                         TriPiHybridFamily family) {
     char err[256] = {0};
     (void)err;
+    if (!server_acquire_route_quota(srv, conn, TRIPI_AUTH_ROUTE_INFERENCE, 1ULL)) return;
     if (!server_hybrid_fingerprints_ready(srv, conn)) return;
     if (!req->body || req->body_len == 0u) {
         (void)send_http_error_param(conn, 400, "Bad Request", "body",
@@ -9436,9 +9605,10 @@ static void handle_hybrid_state_delete(ServerState *srv, TriPiHttpConn *conn, co
                                     "delete target must be a valid page handle in the path");
         return;
     }
-    if (!server_hybrid_tenant_from_hdr(req, tenant, sizeof(tenant), err, sizeof(err))) {
-        (void)send_http_error_param(conn, 400, "Bad Request", "X-Tenant-Id",
-                                    err[0] ? err : "invalid tenant");
+    int t_http = 400;
+    if (!server_hybrid_resolve_tenant(srv, conn, req, tenant, sizeof(tenant), &t_http, err, sizeof(err))) {
+        (void)send_http_error(conn, t_http, server_http_status_text(t_http),
+                              err[0] ? err : "invalid tenant");
         return;
     }
     size_t plen = strlen(prefix);
@@ -10475,8 +10645,16 @@ static int anthropic_be_header_hook(const TriPiHttpReq *req,
     (void)user;
     TriPiAnthropicError err;
     memset(&err, 0, sizeof(err));
-    return tripi_anthropic_headers_from_http_req(req, TRIPI_ANTHROPIC_VERSION_PINNED, NULL,
-                                                 out_hdrs, &err);
+    return tripi_anthropic_headers_from_http_req(req, NULL, NULL, out_hdrs, &err);
+}
+
+static int gemini_be_header_hook(const TriPiHttpReq *req,
+                                 TriPiGeminiHeaders *out_hdrs,
+                                 void *user) {
+    (void)user;
+    TriPiGeminiError err;
+    memset(&err, 0, sizeof(err));
+    return tripi_gemini_headers_from_http_req(req, NULL, out_hdrs, &err);
 }
 
 static uint64_t server_proto_next_req_seq(void *user) {
@@ -10954,15 +11132,30 @@ static int server_p4_exec_batch_item(void *host_ctx,
         return TRIPI_BATCH_EXEC_FATAL_ERR;
     }
 
+    const char *eff_tenant = ticket->tenant_id[0] ? ticket->tenant_id : "default";
+
     /* Embedding batch item execution */
     if (is_embed) {
+        TriPiAuthQuotaLease qlease;
+        tripi_auth_quota_lease_init(&qlease);
+        TriPiAuthQuotaResult qres;
+        memset(&qres, 0, sizeof(qres));
+        if (tripi_auth_quota_acquire_for_tenant(&srv->auth, eff_tenant, 1ULL,
+                                                &qlease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            out_res->http_status = (qres.http_status >= 400) ? qres.http_status : 429;
+            snprintf(out_res->error_code, sizeof(out_res->error_code), "rate_limit_exceeded");
+            snprintf(out_res->error_message, sizeof(out_res->error_message), "%s",
+                     qres.message[0] ? qres.message : "tenant quota exceeded for batch embed item");
+            return TRIPI_BATCH_EXEC_RETRYABLE_ERR;
+        }
         TriPiJsonBuf jb;
         tripi_jb_init(&jb, 1024u);
         int ehttp = 500;
         TriPiEmbedStatus est = TRIPI_EMBED_ERR_INVALID_ARG;
         if (rt->role == TRIPI_MODEL_ROLE_EMBED) {
             est = tripi_server_p4_handle_contextual_embed_openai(
-                rt, ticket->tenant_id[0] ? ticket->tenant_id : "default",
+                rt, eff_tenant,
                 ticket->body_json ? ticket->body_json : "",
                 ticket->body_json_len, &ehttp, &jb);
         } else {
@@ -10973,6 +11166,7 @@ static int server_p4_exec_batch_item(void *host_ctx,
                 ticket->body_json ? ticket->body_json : "",
                 ticket->body_json_len, &ehttp, &jb);
         }
+        (void)tripi_auth_quota_release(&qlease);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         out_res->http_status = ehttp;
         if (est == TRIPI_EMBED_OK && jb.buf && jb.len > 0u) {
@@ -11015,19 +11209,37 @@ static int server_p4_exec_batch_item(void *host_ctx,
         return TRIPI_BATCH_EXEC_FATAL_ERR;
     }
 
-    TriPiGenParams gp = rt->default_gp;
-    int64_t jmax = tripi_json_get_i64(j, "max_tokens", 0);
-    if (jmax <= 0) jmax = tripi_json_get_i64(j, "max_completion_tokens", 0);
-    if (jmax > 0) gp.max_new = (int)jmax;
-    if (tripi_json_get(j, "temperature")) {
-        gp.temperature = (float)tripi_json_get_num(j, "temperature", gp.temperature);
+    /* S9: Parse full OpenAI sampler & structured-output parameters (temperature, top_p, top_k,
+     * seed, stop, response_format) using the shared P2 compat pipeline. */
+    TriPiGenCompatResult compat_res;
+    TriPiGenCompatError  compat_err;
+    tripi_gen_compat_result_init(&compat_res);
+    memset(&compat_err, 0, sizeof(compat_err));
+    {
+        TriPiJson *j_compat_owned = NULL;
+        const TriPiJson *j_compat = server_compat_view_openai_json(j, &j_compat_owned);
+        int crc = tripi_gen_compat_parse_openai(
+            j_compat, is_chat, &rt->info, &rt->default_gp, NULL, 0, &compat_res, &compat_err);
+        tripi_json_free(j_compat_owned);
+        if (crc != 0) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_json_free(j);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            out_res->http_status = (compat_err.http_status >= 400) ? compat_err.http_status : 400;
+            snprintf(out_res->error_code, sizeof(out_res->error_code), "invalid_params");
+            snprintf(out_res->error_message, sizeof(out_res->error_message), "%s",
+                     compat_err.message[0] ? compat_err.message : "invalid batch generation parameters");
+            return TRIPI_BATCH_EXEC_FATAL_ERR;
+        }
     }
+    TriPiGenParams gp = compat_res.gp;
 
     TriPiPromptRequest preq;
     tripi_prompt_req_init_default(&preq, TRIPI_PROMPT_CLIENT_OPENAI);
     char perr[256] = {0};
     if (tripi_prompt_from_openai_json(j, is_chat, &preq, perr, sizeof(perr)) != 0) {
         tripi_prompt_req_free_owned(&preq);
+        tripi_gen_compat_result_free(&compat_res);
         tripi_json_free(j);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         out_res->http_status = 400;
@@ -11037,7 +11249,7 @@ static int server_p4_exec_batch_item(void *host_ctx,
         return TRIPI_BATCH_EXEC_FATAL_ERR;
     }
     preq.max_new      = gp.max_new;
-    preq.tenant_id    = ticket->tenant_id[0] ? ticket->tenant_id : "default";
+    preq.tenant_id    = eff_tenant;
     preq.prefix_cache = &rt->prefix_cache;
     if (!preq.tool_parser_explicit) preq.tool_parser = rt->tool_parser;
 
@@ -11047,9 +11259,10 @@ static int server_p4_exec_batch_item(void *host_ctx,
     memset(&prep, 0, sizeof(prep));
     int prc = tripi_prompt_prepare(&pmctx, &preq, &prep, perr, sizeof(perr));
     tripi_prompt_req_free_owned(&preq);
-    tripi_json_free(j);
     if (prc != 0) {
         tripi_prompt_prepared_free(&prep);
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_json_free(j);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         out_res->http_status = 400;
         snprintf(out_res->error_code, sizeof(out_res->error_code), "prompt_prepare_failed");
@@ -11058,21 +11271,60 @@ static int server_p4_exec_batch_item(void *host_ctx,
         return TRIPI_BATCH_EXEC_FATAL_ERR;
     }
 
+    TriPiReqOptions req_opts = compat_res.opts;
+    tripi_req_opts_init_default(&compat_res.opts);
+    tripi_gen_compat_result_free(&compat_res);
+    if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0) {
+        tripi_req_opts_destroy(&req_opts);
+        tripi_prompt_prepared_free(&prep);
+        tripi_json_free(j);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        out_res->http_status = 500;
+        snprintf(out_res->error_code, sizeof(out_res->error_code), "internal_error");
+        snprintf(out_res->error_message, sizeof(out_res->error_message), "out of memory building batch request options");
+        return TRIPI_BATCH_EXEC_RETRYABLE_ERR;
+    }
+
+    /* S3: Acquire per-tenant quota lease before scheduler submission; reconcile & release after execution. */
+    TriPiAuthQuotaLease qlease;
+    tripi_auth_quota_lease_init(&qlease);
+    TriPiAuthQuotaResult qres;
+    memset(&qres, 0, sizeof(qres));
+    uint64_t reserve = (uint64_t)(prep.n_prompt > 0 ? prep.n_prompt : 0) +
+                       (uint64_t)(gp.max_new > 0 ? gp.max_new : 0);
+    if (tripi_auth_quota_acquire_for_tenant(&srv->auth, eff_tenant, reserve,
+                                            &qlease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+        tripi_req_opts_destroy(&req_opts);
+        tripi_prompt_prepared_free(&prep);
+        tripi_json_free(j);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        out_res->http_status = (qres.http_status >= 400) ? qres.http_status : 429;
+        snprintf(out_res->error_code, sizeof(out_res->error_code), "rate_limit_exceeded");
+        snprintf(out_res->error_message, sizeof(out_res->error_message), "%s",
+                 qres.message[0] ? qres.message : "tenant quota exceeded for batch item");
+        return TRIPI_BATCH_EXEC_RETRYABLE_ERR;
+    }
+
     TriPiSchedSubmit sub;
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids         = prep.prompt_ids;
     sub.n_prompt           = prep.n_prompt;
     sub.gp                 = gp;
+    sub.opts               = &req_opts;
     sub.priority           = TRIPI_PRIO_BATCH;
-    sub.tenant_id          = ticket->tenant_id[0] ? ticket->tenant_id : "default";
+    sub.tenant_id          = eff_tenant;
     sub.prefix_len         = prep.prefix_len;
     tripi_prompt_fill_prefix_identity(&prep, &sub.prefix_id);
 
     TriPiSchedSubmitStatus sub_st = TRIPI_SCHED_OK;
     TriPiSchedReq *sreq = tripi_scheduler_submit_ex(rt->sched, &sub, &sub_st);
     int32_t n_prompt_toks = prep.n_prompt;
-    tripi_prompt_prepared_free(&prep);
     if (!sreq) {
+        (void)tripi_auth_quota_reconcile(&qlease, 0ULL, 0ULL);
+        (void)tripi_auth_quota_release(&qlease);
+        tripi_req_opts_destroy(&req_opts);
+        tripi_prompt_prepared_free(&prep);
+        tripi_json_free(j);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         out_res->http_status = 503;
         snprintf(out_res->error_code, sizeof(out_res->error_code), "queue_busy");
@@ -11090,9 +11342,16 @@ static int server_p4_exec_batch_item(void *host_ctx,
     bool cancelled = tripi_sched_req_was_cancelled(sreq);
     TriPiSchedFinishReason fr = tripi_sched_req_finish_reason(sreq);
     tripi_sched_req_release(sreq);
+    (void)tripi_auth_quota_reconcile(&qlease,
+                                     (uint64_t)(n_prompt_toks > 0 ? n_prompt_toks : 0),
+                                     (uint64_t)(n_gen > 0 ? n_gen : 0));
+    (void)tripi_auth_quota_release(&qlease);
+    tripi_req_opts_destroy(&req_opts);
 
     if (cancelled) {
         free(gen_ids);
+        tripi_prompt_prepared_free(&prep);
+        tripi_json_free(j);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         out_res->http_status = 499;
         snprintf(out_res->error_code, sizeof(out_res->error_code), "cancelled");
@@ -11101,6 +11360,8 @@ static int server_p4_exec_batch_item(void *host_ctx,
     }
     if (wrc != 0) {
         free(gen_ids);
+        tripi_prompt_prepared_free(&prep);
+        tripi_json_free(j);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         out_res->http_status = 500;
         snprintf(out_res->error_code, sizeof(out_res->error_code), "generation_failed");
@@ -11114,10 +11375,16 @@ static int server_p4_exec_batch_item(void *host_ctx,
                : NULL;
     free(gen_ids);
 
-    const char *finish_str = (fr == TRIPI_FINISH_LENGTH) ? "length" : "stop";
+    const char *raw_reason = gst.finish_reason[0] ? gst.finish_reason
+                           : ((fr == TRIPI_FINISH_LENGTH) ? "length" : "stop");
     uint64_t rseq = server_proto_next_req_seq(srv);
     snprintf(out_res->request_id, sizeof(out_res->request_id), "batchreq-%llu",
              (unsigned long long)rseq);
+
+    const TriPiJson *jtools = is_chat ? tripi_json_get(j, "tools") : NULL;
+    const TriPiJson *jresponse_format = is_chat ? tripi_json_get(j, "response_format") : NULL;
+    int rf_mode = 0;
+    const TriPiJson *rf_schema = is_chat ? rf_extract_schema(jresponse_format, &rf_mode) : NULL;
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, text_len + 512u);
@@ -11126,14 +11393,83 @@ static int server_p4_exec_batch_item(void *host_ctx,
             "{\"id\":\"chatcmpl-batch-%llu\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":",
             (unsigned long long)rseq, (long)time(NULL));
         tripi_jb_str(&jb, rt->model_id, strlen(rt->model_id));
-        tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
-        tripi_jb_str(&jb, text ? text : "", text ? text_len : 0u);
-        tripi_jb_puts(&jb, "},\"finish_reason\":");
-        tripi_jb_str(&jb, finish_str, strlen(finish_str));
-        tripi_jb_printf(&jb,
-            "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-            n_prompt_toks, n_gen, n_prompt_toks + n_gen);
+
+        bool do_tool_parse = (prep.resolved_tool_parser != TRIPI_TOOL_PARSER_NONE) &&
+                             (prep.parse_tools || prep.glimmer_mode);
+        if (do_tool_parse) {
+            TriPiToolParseResult tpres;
+            memset(&tpres, 0, sizeof(tpres));
+            (void)tripi_tools_parse_output_mode(text ? text : "", text ? text_len : 0u,
+                                                jtools, rseq,
+                                                prep.max_tool_calls, prep.resolved_tool_parser, &tpres);
+            if (prep.forced_tool_name[0]) {
+                tripi_tools_keep_named_calls(&tpres, prep.forced_tool_name);
+            }
+            server_validate_strict_tools(&tpres, jtools);
+            tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            if (tpres.content && tpres.content[0]) {
+                tripi_jb_cstr(&jb, tpres.content);
+            } else if (tpres.n_calls > 0) {
+                tripi_jb_puts(&jb, "null");
+            } else {
+                tripi_jb_puts(&jb, "\"\"");
+            }
+            if (tpres.reasoning_content && tpres.reasoning_content[0]) {
+                tripi_jb_puts(&jb, ",\"reasoning_content\":");
+                tripi_jb_cstr(&jb, tpres.reasoning_content);
+            }
+            if (tpres.n_calls > 0) {
+                tripi_jb_puts(&jb, ",\"tool_calls\":[");
+                for (int ti = 0; ti < tpres.n_calls; ti++) {
+                    if (ti > 0) tripi_jb_putc(&jb, ',');
+                    tripi_jb_puts(&jb, "{\"id\":");
+                    tripi_jb_cstr(&jb, tpres.calls[ti].id ? tpres.calls[ti].id : "");
+                    tripi_jb_puts(&jb, ",\"type\":\"function\",\"function\":{\"name\":");
+                    tripi_jb_cstr(&jb, tpres.calls[ti].name ? tpres.calls[ti].name : "");
+                    tripi_jb_puts(&jb, ",\"arguments\":");
+                    tripi_jb_cstr(&jb, tpres.calls[ti].arguments ? tpres.calls[ti].arguments : "{}");
+                    tripi_jb_puts(&jb, "}}");
+                }
+                tripi_jb_putc(&jb, ']');
+            }
+            const char *fin_reason = tripi_gen_compat_finish_reason_str(
+                raw_reason, tpres.n_calls > 0 && strcmp(raw_reason, "length") != 0);
+            if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
+                tpres.content && tpres.content[0] &&
+                !rf_validate_content(tpres.content, strlen(tpres.content), rf_mode, rf_schema)) {
+                fin_reason = "content_filter";
+            }
+            tripi_jb_puts(&jb, "},\"finish_reason\":");
+            tripi_jb_cstr(&jb, fin_reason);
+            tripi_jb_printf(&jb,
+                "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+                n_prompt_toks, n_gen, n_prompt_toks + n_gen);
+            tripi_tool_parse_result_free(&tpres);
+        } else {
+            const char *rs = NULL, *as = NULL;
+            size_t rl = 0u, al = 0u;
+            split_thinking(text ? text : "", text ? text_len : 0u, &rs, &rl, &as, &al);
+            tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            tripi_jb_str(&jb, as ? as : "", al);
+            if (rs && rl > 0u) {
+                tripi_jb_puts(&jb, ",\"reasoning_content\":");
+                tripi_jb_str(&jb, rs, rl);
+            }
+            const char *fin_reason = tripi_gen_compat_finish_reason_str(raw_reason, false);
+            if (rf_mode != 0 && strcmp(raw_reason, "length") != 0 &&
+                strcmp(raw_reason, TRIPI_FINISH_GRAMMAR_INCOMPLETE) != 0 &&
+                as && al > 0u && !rf_validate_content(as, al, rf_mode, rf_schema)) {
+                fin_reason = "content_filter";
+            }
+            tripi_jb_puts(&jb, "},\"finish_reason\":");
+            tripi_jb_cstr(&jb, fin_reason);
+            tripi_jb_printf(&jb,
+                "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+                n_prompt_toks, n_gen, n_prompt_toks + n_gen);
+        }
     } else {
+        const char *fin_reason = tripi_gen_compat_finish_reason_str(raw_reason, false);
         tripi_jb_printf(&jb,
             "{\"id\":\"cmpl-batch-%llu\",\"object\":\"text_completion\",\"created\":%ld,\"model\":",
             (unsigned long long)rseq, (long)time(NULL));
@@ -11141,12 +11477,14 @@ static int server_p4_exec_batch_item(void *host_ctx,
         tripi_jb_puts(&jb, ",\"choices\":[{\"index\":0,\"text\":");
         tripi_jb_str(&jb, text ? text : "", text ? text_len : 0u);
         tripi_jb_puts(&jb, ",\"finish_reason\":");
-        tripi_jb_str(&jb, finish_str, strlen(finish_str));
+        tripi_jb_cstr(&jb, fin_reason);
         tripi_jb_printf(&jb,
             "}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
             n_prompt_toks, n_gen, n_prompt_toks + n_gen);
     }
     free(text);
+    tripi_prompt_prepared_free(&prep);
+    tripi_json_free(j);
     (void)tripi_server_models_release_lease(srv->models, &mlease);
 
     if (!jb.buf) {
@@ -11589,15 +11927,49 @@ static int server_ckpt_auth_check_cb(void *user_ctx,
                                      size_t out_tenant_cap,
                                      char *err_buf,
                                      size_t err_cap) {
-    (void)user_ctx; (void)req; (void)is_import; (void)err_buf; (void)err_cap;
+    (void)req; (void)is_import;
     if (out_tenant_id && out_tenant_cap > 0u) out_tenant_id[0] = '\0';
-    TriPiAuthPrincipal princ;
-    if (server_p4_get_principal(conn, &princ) &&
-        princ.mode == TRIPI_AUTH_MODE_SCOPED &&
-        princ.tenant_id[0] != '\0') {
-        if (out_tenant_id && out_tenant_cap > 0u) {
-            snprintf(out_tenant_id, out_tenant_cap, "%s", princ.tenant_id);
+    ServerState *srv = (ServerState *)user_ctx;
+    if (!srv) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "checkpoint auth context unavailable");
         }
+        return 500;
+    }
+    TriPiAuthMode mode = tripi_auth_mode(&srv->auth);
+    if (mode == TRIPI_AUTH_MODE_NONE) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap,
+                     "internal checkpoint transfer requires scoped --auth-config with admin scope");
+        }
+        return 503;
+    }
+    if (mode == TRIPI_AUTH_MODE_LEGACY_KEY) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap,
+                     "legacy --api-key cannot access internal checkpoint transfer; admin scope required");
+        }
+        return 403;
+    }
+    TriPiAuthPrincipal princ;
+    memset(&princ, 0, sizeof(princ));
+    if (!server_p4_get_principal(conn, &princ) || !princ.authenticated) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "authentication required for internal checkpoint transfer");
+        }
+        return 401;
+    }
+    if ((princ.scopes & TRIPI_AUTH_SCOPE_ADMIN) == 0u) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "missing required scope: admin");
+        }
+        return 403;
+    }
+    if (!tripi_auth_admin_enabled(&srv->auth)) {
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "administration endpoints are disabled by configuration");
+        }
+        return 503;
     }
     return 0;
 }
@@ -11636,7 +12008,8 @@ static int server_ckpt_export_state_cb(void *user_ctx,
             if (rt && rt->mkkv_cache) {
                 TriPiMkkvCacheEntry *ent = tripi_mkkv_cache_get_ref(rt->mkkv_cache, eff_tenant, req->handle);
                 if (ent && ent->blob && ent->len > 0u) {
-                    uint8_t *copy = (uint8_t *)malloc(ent->len);
+                    const size_t ent_len = ent->len;
+                    uint8_t *copy = (uint8_t *)malloc(ent_len);
                     if (!copy) {
                         tripi_mkkv_cache_release(rt->mkkv_cache, ent);
                         (void)tripi_server_models_release_lease(srv->models, &mlease);
@@ -11644,7 +12017,7 @@ static int server_ckpt_export_state_cb(void *user_ctx,
                         if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "OOM exporting MKKV page");
                         return -1;
                     }
-                    memcpy(copy, ent->blob, ent->len);
+                    memcpy(copy, ent->blob, ent_len);
                     TriPiCkptTransferManifest *m = &out_bundle->manifest;
                     server_fill_hex64_or_hash(m->model_sha256,
                                               srv->has_model_fingerprint ? srv->model_fingerprint : NULL,
@@ -11670,7 +12043,7 @@ static int server_ckpt_export_state_cb(void *user_ctx,
                     uint32_t kh = ent->n_kv_heads > 0u ? (uint32_t)ent->n_kv_heads : 1u;
                     uint32_t tmax = (rt->info.tmax > 0) ? (uint32_t)rt->info.tmax : 4096u;
                     if (ent->n_tokens > tmax) tmax = ent->n_tokens;
-                    int s_rc = tripi_ckpt_transfer_seal_mkkv_v2(m, copy, ent->len, NULL, err_buf, err_cap);
+                    int s_rc = tripi_ckpt_transfer_seal_mkkv_v2(m, copy, ent_len, NULL, err_buf, err_cap);
                     if (s_rc == TRIPI_CKPT_XFER_OK) {
                         m->page_id = (req->page_id > 0ULL)
                             ? req->page_id
@@ -11688,7 +12061,7 @@ static int server_ckpt_export_state_cb(void *user_ctx,
                         return -1;
                     }
                     out_bundle->payload_data = copy;
-                    out_bundle->payload_len  = ent->len;
+                    out_bundle->payload_len  = ent_len;
                     return 0;
                 }
                 if (ent) tripi_mkkv_cache_release(rt->mkkv_cache, ent);
@@ -12440,10 +12813,15 @@ static int server_init_router(ServerState *srv) {
     srv->router.on_request     = route_on_request;
     srv->router.on_request_ctx = srv;
 
-    /* T1 hybrid-state page cache (header defaults: bounded bytes + entries). */
+    /* T1 hybrid-state page cache (header defaults: bounded bytes + entries;
+     * R3(b): cap single-tenant share to 50% when auth is enabled so one tenant cannot starve others). */
     if (!srv->hybrid_cache) {
-        srv->hybrid_cache = tripi_hybrid_cache_create((size_t)TRIPI_HYBRID_MAX_PAGE_BYTES, 0u);
+        size_t hc_max = (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES;
+        srv->hybrid_cache = tripi_hybrid_cache_create(hc_max, 0u);
         if (!srv->hybrid_cache) return -1;
+        if (tripi_auth_mode(&srv->auth) != TRIPI_AUTH_MODE_NONE) {
+            tripi_hybrid_cache_set_tenant_limits(srv->hybrid_cache, hc_max / 2u, 32u);
+        }
     }
 
     /* OpenAI + TriPi endpoints (every registration checked; reject duplicate/shadow/overflow) */
@@ -12463,7 +12841,7 @@ static int server_init_router(ServerState *srv) {
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/query",       false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_query,           srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/compress",    false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_compress,        srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/range",       false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_range,           srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_reindex,         srv) != 0) return -1;
+    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_ADMIN,                              route_recall_reindex,         srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mongrelkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mongrelkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/hybridstate/cascade/capture", false, TRIPI_HTTP_ROUTE_INFERENCE,                   route_hybrid_cascade_capture, srv) != 0) return -1;
@@ -12532,12 +12910,14 @@ static int server_init_router(ServerState *srv) {
     {
         TriPiGeminiBackend gbe;
         memset(&gbe, 0, sizeof(gbe));
-        gbe.resolve_model = gemini_be_resolve_model;
-        gbe.release_model = gemini_be_release_model;
-        gbe.exec_ops      = &k_server_prompt_exec_ops;
-        gbe.exec_ops_user = srv;
-        gbe.auth          = &srv->auth;
-        gbe.next_req_seq  = server_proto_next_req_seq;
+        gbe.resolve_model    = gemini_be_resolve_model;
+        gbe.release_model    = gemini_be_release_model;
+        gbe.exec_ops         = &k_server_prompt_exec_ops;
+        gbe.exec_ops_user    = srv;
+        gbe.auth             = &srv->auth;
+        gbe.next_req_seq     = server_proto_next_req_seq;
+        gbe.header_hook      = gemini_be_header_hook;
+        gbe.header_hook_user = srv;
         tripi_gemini_ctx_init(&srv->gemini_ctx, &srv->router.tp, &srv->router.limits, &gbe, srv);
         srv->gemini_inited = true;
         if (tripi_http_router_add_conn(&srv->router, "POST", "/v1beta/models/", true, TRIPI_HTTP_ROUTE_INFERENCE, route_gemini_post_p4, srv) != 0) {

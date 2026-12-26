@@ -21,7 +21,10 @@
         <h2 id="conn-heading">Endpoint &amp; Health</h2>
         <label class="field-label" for="base-url-input">Server Base URL</label>
         <input id="base-url-input" class="text-input" type="url"
-               placeholder="http://127.0.0.1:8080" autocomplete="off" spellcheck="false">
+               placeholder="http://127.0.0.1:8080"
+               title="Same-origin is locked when served over HTTP(S) by server CSP connect-src 'self'; editable via file://."
+               autocomplete="off" spellcheck="false">
+        <p id="base-url-hint" class="hint">Same-origin enforced over HTTP(S) by server CSP connect-src 'self'; editable when opened locally via file://.</p>
 
         <div class="status-row">
           <span id="health-badge" class="badge badge-neutral" role="status">Health: unknown</span>

@@ -550,6 +550,13 @@ int tripi_anthropic_headers_from_http_req(const TriPiHttpReq *req,
         } else {
             memcpy(out_hdrs->version, anthropic_version_opt, vl + 1u);
         }
+    } else if (req->has_anthropic_version_hdr) {
+        out_hdrs->has_version       = true;
+        out_hdrs->dup_version       = req->anthropic_version_hdr_dup;
+        out_hdrs->version_oversized = req->anthropic_version_hdr_truncated;
+        if (!req->anthropic_version_hdr_truncated) {
+            snprintf(out_hdrs->version, sizeof(out_hdrs->version), "%s", req->anthropic_version_hdr);
+        }
     }
     if (anthropic_beta_opt) {
         out_hdrs->has_beta = true;
@@ -560,6 +567,18 @@ int tripi_anthropic_headers_from_http_req(const TriPiHttpReq *req,
             out_hdrs->beta_oversized = true;
         } else {
             memcpy(out_hdrs->beta, anthropic_beta_opt, bl + 1u);
+        }
+    } else if (req->has_anthropic_beta_hdr) {
+        out_hdrs->has_beta       = true;
+        out_hdrs->beta_oversized = req->anthropic_beta_hdr_truncated;
+        if (!req->anthropic_beta_hdr_truncated) {
+            size_t bl = strnlen(req->anthropic_beta_hdr, sizeof(req->anthropic_beta_hdr));
+            if (bl == 0u) {
+                out_hdrs->beta_empty = true;
+            } else {
+                memcpy(out_hdrs->beta, req->anthropic_beta_hdr, bl);
+                out_hdrs->beta[bl] = '\0';
+            }
         }
     }
     return 0;
@@ -2413,10 +2432,37 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
     areq.gp                 = eff_gp;
     areq.prompt_req.max_new = eff_gp.max_new;
 
-    /* Bind tenant & prefix cache onto P1 request */
-    if (principal.tenant_id[0]) {
-        areq.prompt_req.tenant_id = principal.tenant_id;
-        (void)tripi_req_opts_set_tenant_id(&areq.req_opts, principal.tenant_id);
+    /* Bind unified effective tenant & prefix cache onto P1 request (parity across OpenAI/Responses/Anthropic/Gemini/Hybrid) */
+    char eff_tenant[TRIPI_AUTH_TENANT_MAX_LEN + 1u];
+    eff_tenant[0] = '\0';
+    if (ctx->backend.auth) {
+        int thttp = 400;
+        char terr[192] = {0};
+        const char *ht = hdrs->auth_ext.has_tenant_hdr ? hdrs->auth_ext.tenant_hdr : NULL;
+        size_t ht_len  = ht ? strlen(ht) : 0u;
+        bool ht_trunc  = hdrs->auth_ext.tenant_hdr_invalid;
+        const char *lb = hdrs->auth_ext.bearer_sha256_hex[0] ? hdrs->auth_ext.bearer_sha256_hex : NULL;
+        if (tripi_auth_resolve_tenant_parts(ctx->backend.auth, &principal,
+                                            ht, ht_len, ht_trunc,
+                                            NULL, 0u, lb,
+                                            eff_tenant, sizeof(eff_tenant),
+                                            &thttp, terr, sizeof(terr)) != 0) {
+            if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
+            tripi_anthropic_request_free(&areq);
+            int st = (thttp >= 400 && thttp <= 599) ? thttp : 400;
+            (void)tripi_anthropic_send_error(conn, st, tripi_anthropic_error_type_for_status(st),
+                                             terr[0] ? terr : "invalid tenant identity", 0);
+            return 0;
+        }
+    } else if (hdrs->auth_ext.has_tenant_hdr && !hdrs->auth_ext.tenant_hdr_invalid &&
+               hdrs->auth_ext.tenant_hdr[0]) {
+        snprintf(eff_tenant, sizeof(eff_tenant), "%s", hdrs->auth_ext.tenant_hdr);
+    } else if (principal.tenant_id[0]) {
+        snprintf(eff_tenant, sizeof(eff_tenant), "%s", principal.tenant_id);
+    }
+    if (eff_tenant[0]) {
+        areq.prompt_req.tenant_id = eff_tenant;
+        (void)tripi_req_opts_set_tenant_id(&areq.req_opts, eff_tenant);
     }
     if (hdrs->has_request_id) {
         (void)tripi_req_opts_set_request_id(&areq.req_opts, hdrs->request_id);
@@ -2425,13 +2471,39 @@ int tripi_anthropic_handle_request(TriPiAnthropicContext *ctx,
         areq.prompt_req.prefix_cache = ctx->backend.prefix_cache;
     }
 
-    /* 5A. POST /v1/messages/count_tokens -> P1 tripi_prompt_count_only (ZERO generation/mutation/quota!) */
+    /* 5A. POST /v1/messages/count_tokens -> P1 tripi_prompt_count_only (enforces RPM/concurrency quota, 0 TPM) */
     if (is_count) {
+        TriPiAuthQuotaLease count_lease;
+        tripi_auth_quota_lease_init(&count_lease);
+        bool count_quota_acquired = false;
+        if (ctx->backend.auth) {
+            TriPiAuthQuotaResult qres;
+            memset(&qres, 0, sizeof(qres));
+            if (tripi_auth_quota_acquire_for_route(ctx->backend.auth,
+                                                   TRIPI_AUTH_ROUTE_INFERENCE,
+                                                   &principal,
+                                                   0ULL,
+                                                   &count_lease,
+                                                   &qres) != TRIPI_AUTH_QUOTA_OK) {
+                int qst = (qres.http_status > 0) ? qres.http_status : 429;
+                TriPiAnthropicErrorType qet = (qst == 429)
+                                            ? TRIPI_ANTHROPIC_ERR_RATE_LIMIT
+                                            : tripi_anthropic_error_type_for_status(qst);
+                if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
+                tripi_anthropic_request_free(&areq);
+                (void)tripi_anthropic_send_error(conn, qst, qet,
+                                                 qres.message[0] ? qres.message : "rate limit exceeded",
+                                                 qres.retry_after_s);
+                return 0;
+            }
+            count_quota_acquired = true;
+        }
         TriPiPromptCountResult cres;
         char perr[256] = {0};
         int crc = tripi_prompt_count_only(&model_ctx, &areq.prompt_req,
                                           TRIPI_COUNT_DYNAMIC_STATIC_ONLY,
                                           &cres, perr, sizeof(perr));
+        if (count_quota_acquired) (void)tripi_auth_quota_release(&count_lease);
         if (ctx->backend.release_model) ctx->backend.release_model(ctx->backend_user, &model_ctx);
         tripi_anthropic_request_free(&areq);
 

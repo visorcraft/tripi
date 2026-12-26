@@ -20,7 +20,47 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "tripi_hash.h"
 #include "tripi_strict_cfg.h"
+
+/* OpenAI-formatted JSON error helper supporting custom extra headers (e.g. Retry-After). */
+static int p4_send_openai_error_ex(TriPiHttpConn *conn, int status,
+                                   const char *status_text,
+                                   const char *extra_headers,
+                                   const char *msg) {
+    const char *type = "invalid_request_error";
+    const char *code = NULL;
+    if (status == 401) {
+        type = "authentication_error";
+        code = "invalid_api_key";
+    } else if (status == 403) {
+        type = "permission_error";
+        code = "insufficient_permissions";
+    } else if (status == 429) {
+        type = "rate_limit_error";
+        code = "rate_limit_exceeded";
+    } else if (status == 503) {
+        type = "server_error";
+        code = "service_unavailable";
+    } else if (status >= 500 && status < 600) {
+        type = "server_error";
+        code = "internal_error";
+    }
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, 256u);
+    tripi_jb_puts(&jb, "{\"error\":{\"message\":");
+    tripi_jb_cstr(&jb, msg ? msg : "");
+    tripi_jb_puts(&jb, ",\"type\":");
+    tripi_jb_cstr(&jb, type);
+    tripi_jb_puts(&jb, ",\"param\":null,\"code\":");
+    if (code) tripi_jb_cstr(&jb, code);
+    else tripi_jb_puts(&jb, "null");
+    tripi_jb_puts(&jb, "}}");
+    int rc = tripi_http_conn_send_json_ex(conn, status, status_text, extra_headers,
+                                          jb.buf ? jb.buf : "{}", jb.buf ? jb.len : 2u);
+    tripi_jb_free(&jb);
+    return rc;
+}
 
 /* ============================================================================
  * Small URL / Query / Header Parsing Helpers
@@ -224,6 +264,16 @@ typedef struct {
     size_t                 field_len;
     bool                   seen_file_part;
     bool                   seen_closing_delim;
+
+    /* Deferred O(1)-RAM spool when multipart 'file' arrives before 'purpose' */
+    int                    spool_fd;
+    bool                   using_spool;
+    uint64_t               spool_bytes;
+
+    /* Running SHA-256 for direct-streaming multipart uploads when 'sha256' arrives after 'file' */
+    TriPiSha256            stream_sha_ctx;
+    bool                   stream_sha_active;
+    bool                   sha256_after_upload;
 } FilesUploadStreamCtx;
 
 static void fup_set_err(FilesUploadStreamCtx *c, int http_st, const char *msg) {
@@ -354,11 +404,79 @@ static int fup_feed_chunked_wire(FilesUploadStreamCtx *c, const uint8_t *wire, s
     return 0;
 }
 
+static int fup_open_spool_fd(FilesUploadStreamCtx *c) {
+    char tmpl[1280];
+    int fd = -1;
+    if (c->p4 && c->p4->artifacts_dir[0]) {
+        int n = snprintf(tmpl, sizeof(tmpl), "%s/.tripi_fup_spool_XXXXXX", c->p4->artifacts_dir);
+        if (n > 0 && (size_t)n < sizeof(tmpl)) {
+            fd = mkostemp(tmpl, O_CLOEXEC);
+            if (fd >= 0) {
+                (void)unlink(tmpl);
+            }
+        }
+    }
+    if (fd < 0) {
+        snprintf(tmpl, sizeof(tmpl), "/tmp/tripi_fup_spool_XXXXXX");
+        fd = mkostemp(tmpl, O_CLOEXEC);
+        if (fd >= 0) {
+            (void)unlink(tmpl);
+        }
+    }
+    if (fd < 0) {
+        fup_set_err(c, 500, "failed creating temporary multipart spool file");
+        return -1;
+    }
+    c->spool_fd    = fd;
+    c->using_spool = true;
+    c->spool_bytes = 0u;
+    return 0;
+}
+
+static int fup_write_spool_bytes(FilesUploadStreamCtx *c, const uint8_t *data, size_t len) {
+    if (len == 0u) return 0;
+    if (c->spool_fd < 0) {
+        fup_set_err(c, 500, "multipart spool file not open");
+        return -1;
+    }
+    uint64_t limit = (c->p4 && c->p4->artifacts_max_file_bytes > 0u)
+                   ? c->p4->artifacts_max_file_bytes
+                   : TRIPI_ART_DEFAULT_MAX_FILE_BYTES;
+    if ((uint64_t)len > limit || c->spool_bytes > limit - (uint64_t)len) {
+        fup_set_err(c, 413, "uploaded file exceeds maximum artifact size");
+        return -1;
+    }
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(c->spool_fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            fup_set_err(c, (errno == ENOSPC) ? 507 : 500,
+                        (errno == ENOSPC) ? "insufficient storage spooling upload"
+                                          : "failed writing temporary multipart spool file");
+            return -1;
+        }
+        if (w == 0) {
+            fup_set_err(c, 500, "short write to temporary multipart spool file");
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    c->spool_bytes += (uint64_t)len;
+    return 0;
+}
+
 static int fup_write_payload_bytes(FilesUploadStreamCtx *c, const uint8_t *data, size_t len) {
     if (len == 0u) return 0;
+    if (c->using_spool) {
+        return fup_write_spool_bytes(c, data, len);
+    }
     if (!c->upload_started || !c->upload) {
         fup_set_err(c, 500, "upload session not started");
         return -1;
+    }
+    if (c->stream_sha_active) {
+        tripi_sha256_update(&c->stream_sha_ctx, data, len);
     }
     if (c->is_chunked_framing) {
         char chdr[32];
@@ -399,11 +517,18 @@ static void fup_finish_field(FilesUploadStreamCtx *c) {
             fup_set_err(c, 400, "invalid or unsupported file 'purpose'");
             return;
         }
+        if (c->upload_started && c->purpose != p) {
+            fup_set_err(c, 400, "conflicting 'purpose' fields in multipart upload");
+            return;
+        }
         c->purpose     = p;
         c->purpose_set = true;
     } else if (strcmp(c->part_name, "sha256") == 0 || strcmp(c->part_name, "expected_sha256") == 0) {
         snprintf(c->expected_sha256, sizeof(c->expected_sha256), "%.*s",
                  (int)(sizeof(c->expected_sha256) - 1u), s);
+        if (c->upload_started) {
+            c->sha256_after_upload = true;
+        }
     }
     c->field_len = 0u;
 }
@@ -460,8 +585,18 @@ static int fup_parse_part_headers(FilesUploadStreamCtx *c, const char *hdrs, siz
         if (c->part_ctype[0]) {
             snprintf(c->content_type, sizeof(c->content_type), "%s", c->part_ctype);
         }
-        if (fup_begin_artifact_upload(c, TRIPI_UPLOAD_FRAMING_CHUNKED, 0u) != 0) {
-            return -1;
+        if (c->is_multipart && !c->purpose_set) {
+            /* 'file' arrived before 'purpose': spool in O(1) RAM to an unlinked temp fd
+             * so trailing multipart fields (purpose, sha256) are honored before commit. */
+            if (fup_open_spool_fd(c) != 0) {
+                return -1;
+            }
+        } else {
+            if (fup_begin_artifact_upload(c, TRIPI_UPLOAD_FRAMING_CHUNKED, 0u) != 0) {
+                return -1;
+            }
+            tripi_sha256_init(&c->stream_sha_ctx);
+            c->stream_sha_active = true;
         }
         c->mp_state = MP_STATE_FILE_BODY;
     } else if (strcmp(c->part_name, "purpose") == 0 ||
@@ -585,6 +720,10 @@ static int fup_mp_step(FilesUploadStreamCtx *c) {
 
 static void fup_ctx_destroy(FilesUploadStreamCtx *c) {
     if (!c) return;
+    if (c->spool_fd >= 0) {
+        (void)close(c->spool_fd);
+        c->spool_fd = -1;
+    }
     if (c->upload) {
         if (!c->upload_finished) {
             tripi_artifact_upload_abort(c->upload);
@@ -612,6 +751,7 @@ static int files_stream_on_begin(TriPiHttpConn *conn, const TriPiHttpReq *req,
         (void)tripi_http_conn_send_openai_error(conn, 500, "Internal Server Error", "out of memory");
         return -1;
     }
+    c->spool_fd = -1;
     c->p4 = p4;
     if (!p4_get_effective_principal(p4, conn, &c->principal)) {
         fup_ctx_destroy(c);
@@ -710,6 +850,42 @@ static int files_stream_on_chunk(TriPiHttpConn *conn, const TriPiHttpReq *req,
     return 0;
 }
 
+static int fup_flush_spool_to_upload(FilesUploadStreamCtx *c) {
+    if (!c || !c->using_spool || c->spool_fd < 0) return -1;
+    c->using_spool = false;
+    if (fup_begin_artifact_upload(c, TRIPI_UPLOAD_FRAMING_FIXED, c->spool_bytes) != 0) {
+        return -1;
+    }
+    if (lseek(c->spool_fd, 0, SEEK_SET) != 0) {
+        fup_set_err(c, 500, "failed rewinding temporary multipart spool file");
+        return -1;
+    }
+    uint8_t chunk[16384];
+    uint64_t total_fed = 0u;
+    while (total_fed < c->spool_bytes) {
+        size_t want = sizeof(chunk);
+        uint64_t rem = c->spool_bytes - total_fed;
+        if (rem < (uint64_t)want) want = (size_t)rem;
+        ssize_t r = read(c->spool_fd, chunk, want);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            fup_set_err(c, 500, "failed reading temporary multipart spool file");
+            return -1;
+        }
+        if (r == 0) {
+            fup_set_err(c, 500, "unexpected EOF reading temporary multipart spool file");
+            return -1;
+        }
+        if (fup_write_payload_bytes(c, chunk, (size_t)r) != 0) {
+            return -1;
+        }
+        total_fed += (uint64_t)r;
+    }
+    (void)close(c->spool_fd);
+    c->spool_fd = -1;
+    return 0;
+}
+
 static void files_stream_on_finish(TriPiHttpConn *conn, const TriPiHttpReq *req,
                                    size_t total_body_bytes,
                                    void *route_ctx, void *stream_ctx) {
@@ -720,8 +896,35 @@ static void files_stream_on_finish(TriPiHttpConn *conn, const TriPiHttpReq *req,
 
     if (c->is_multipart && !c->failed) {
         (void)fup_mp_step(c);
-        if (!c->failed && (!c->seen_file_part || !c->seen_closing_delim || !c->upload_started)) {
+        if (!c->failed && (!c->seen_file_part || !c->seen_closing_delim)) {
             fup_set_err(c, 400, "incomplete multipart/form-data upload (missing 'file' part or closing boundary)");
+        }
+        if (!c->failed && c->using_spool) {
+            (void)fup_flush_spool_to_upload(c);
+        }
+        if (!c->failed && !c->upload_started) {
+            fup_set_err(c, 400, "incomplete multipart/form-data upload (missing 'file' part or closing boundary)");
+        }
+    }
+
+    /* Verify trailing sha256 field on direct-streaming multipart uploads BEFORE commit */
+    if (!c->failed && c->sha256_after_upload && c->stream_sha_active) {
+        uint8_t exp_dig[TRIPI_SHA256_BYTES];
+        char exp_hex[TRIPI_SHA256_HEX];
+        if (tripi_upload_parse_digest(c->expected_sha256, strlen(c->expected_sha256),
+                                      exp_dig, exp_hex) != TRIPI_UPLOAD_OK) {
+            fup_set_err(c, 400, "invalid expected sha256 digest");
+        } else {
+            uint8_t act_dig[TRIPI_SHA256_BYTES];
+            tripi_sha256_final(&c->stream_sha_ctx, act_dig);
+            c->stream_sha_active = false;
+            volatile uint8_t diff = 0u;
+            for (size_t i = 0u; i < TRIPI_SHA256_BYTES; i++) {
+                diff |= (uint8_t)(act_dig[i] ^ exp_dig[i]);
+            }
+            if (diff != 0u) {
+                fup_set_err(c, 400, "uploaded file sha256 digest mismatch");
+            }
         }
     }
 
@@ -1277,6 +1480,48 @@ static void route_batches_create(TriPiHttpConn *conn, const TriPiHttpReq *req, v
         return;
     }
 
+    /* S3: Acquire per-tenant submission quota BEFORE batch creation */
+    TriPiAuthQuotaLease qlease;
+    tripi_auth_quota_lease_init(&qlease);
+    if (p4->auth) {
+        TriPiAuthQuotaResult qres;
+        memset(&qres, 0, sizeof(qres));
+        if (tripi_auth_quota_acquire_for_route(p4->auth, TRIPI_AUTH_ROUTE_INFERENCE,
+                                               &princ, 1ULL, &qlease, &qres) != TRIPI_AUTH_QUOTA_OK) {
+            tripi_json_free(j);
+            int qst = (qres.http_status >= 400) ? qres.http_status : 429;
+            char extra[64];
+            extra[0] = '\0';
+            if (qst == 429 || qres.retry_after_s > 0) {
+                int retry_s = (qres.retry_after_s > 0) ? qres.retry_after_s : 1;
+                snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", retry_s);
+            }
+            (void)p4_send_openai_error_ex(conn, qst, tripi_p4_http_status_text(qst),
+                                          extra[0] ? extra : NULL,
+                                          qres.message[0] ? qres.message : "tenant quota exceeded");
+            return;
+        }
+    }
+
+    /* S8: Fail fast before tripi_batch_create() if batch queue is stopped or full */
+    if (p4->batch_mu_inited) {
+        pthread_mutex_lock(&p4->batch_mu);
+        bool queue_avail = (!p4->batch_stop && p4->batch_q_count < TRIPI_P4_BATCH_QUEUE_CAP);
+        bool stopping    = p4->batch_stop;
+        pthread_mutex_unlock(&p4->batch_mu);
+        if (!queue_avail) {
+            if (tripi_auth_quota_lease_is_active(&qlease)) {
+                (void)tripi_auth_quota_release(&qlease);
+            }
+            tripi_json_free(j);
+            (void)p4_send_openai_error_ex(conn, 503, "Service Unavailable",
+                                          "Retry-After: 5\r\n",
+                                          stopping ? "batch runner is shutting down; retry later"
+                                                   : "batch queue is full; retry later");
+            return;
+        }
+    }
+
     char peeked_model[TRIPI_ART_MODEL_ID_MAX + 1u] = {0};
     if (!req_model || !req_model[0]) {
         p4_peek_jsonl_model(p4, &princ, input_file_id, peeked_model, sizeof(peeked_model));
@@ -1287,6 +1532,9 @@ static void route_batches_create(TriPiHttpConn *conn, const TriPiHttpReq *req, v
     int mhttp = 500;
     char merr[256] = {0};
     if (p4_resolve_model_binding(p4, req_model, endpoint, &binding, &mhttp, merr, sizeof(merr)) != 0) {
+        if (tripi_auth_quota_lease_is_active(&qlease)) {
+            (void)tripi_auth_quota_release(&qlease);
+        }
         tripi_json_free(j);
         (void)tripi_http_conn_send_openai_error_param(conn, mhttp, tripi_p4_http_status_text(mhttp), "model",
                                                       merr[0] ? merr : "failed to resolve target batch model");
@@ -1310,16 +1558,22 @@ static void route_batches_create(TriPiHttpConn *conn, const TriPiHttpReq *req, v
     TriPiArtError rc = tripi_batch_create(p4->artifacts, &breq, &info, &replayed, berr, sizeof(berr));
     tripi_json_free(j);
     if (rc != TRIPI_ART_OK) {
+        if (tripi_auth_quota_lease_is_active(&qlease)) {
+            (void)tripi_auth_quota_release(&qlease);
+        }
         int st = tripi_artifact_error_http_status(rc);
         (void)tripi_http_conn_send_openai_error(conn, st, tripi_p4_http_status_text(st),
                                                 berr[0] ? berr : tripi_artifact_error_str(rc));
         return;
     }
 
-    /* Enqueue for real scheduler execution if newly created & non-terminal */
+    /* Enqueue for real scheduler execution if newly created & non-terminal;
+     * if concurrently saturated/stopped, cancel/rollback so batch is never stranded! */
     if (!replayed && info.status != TRIPI_BATCH_STATUS_COMPLETED &&
         info.status != TRIPI_BATCH_STATUS_FAILED &&
         info.status != TRIPI_BATCH_STATUS_CANCELLED) {
+        bool enqueued = false;
+        bool stopping = false;
         pthread_mutex_lock(&p4->batch_mu);
         if (!p4->batch_stop && p4->batch_q_count < TRIPI_P4_BATCH_QUEUE_CAP) {
             snprintf(p4->batch_queue[p4->batch_q_tail], sizeof(p4->batch_queue[0]), "%s", info.batch_id);
@@ -1328,8 +1582,31 @@ static void route_batches_create(TriPiHttpConn *conn, const TriPiHttpReq *req, v
             p4->batch_q_tail = (p4->batch_q_tail + 1u) % TRIPI_P4_BATCH_QUEUE_CAP;
             p4->batch_q_count++;
             pthread_cond_signal(&p4->batch_cv);
+            enqueued = true;
+        } else {
+            stopping = p4->batch_stop;
         }
         pthread_mutex_unlock(&p4->batch_mu);
+
+        if (!enqueued) {
+            TriPiBatchInfo cancel_info;
+            memset(&cancel_info, 0, sizeof(cancel_info));
+            char cerr[256] = {0};
+            (void)tripi_batch_cancel(p4->artifacts, &princ, info.batch_id, &cancel_info,
+                                     cerr, sizeof(cerr));
+            if (tripi_auth_quota_lease_is_active(&qlease)) {
+                (void)tripi_auth_quota_release(&qlease);
+            }
+            (void)p4_send_openai_error_ex(conn, 503, "Service Unavailable",
+                                          "Retry-After: 5\r\n",
+                                          stopping ? "batch runner is shutting down; retry later"
+                                                   : "batch queue is full; retry later");
+            return;
+        }
+    }
+
+    if (tripi_auth_quota_lease_is_active(&qlease)) {
+        (void)tripi_auth_quota_release(&qlease);
     }
 
     TriPiJsonBuf jb;

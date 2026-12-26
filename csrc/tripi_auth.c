@@ -1673,11 +1673,28 @@ int tripi_auth_extract_http_req(const TriPiHttpReq *req,
     out->cred_status = TRIPI_AUTH_CRED_NONE;
     if (!req) return 0;
 
-    TriPiAuthRawHeader hdrs[6];
+    TriPiAuthRawHeader hdrs[7];
     size_t n = 0u;
 
     bool has_auth = req->has_auth_hdr || (req->auth[0] != '\0');
     bool has_key  = req->has_api_key_hdr || (req->api_key_hdr[0] != '\0');
+    bool is_gemini_path = (req->path[0] != '\0' && strncmp(req->path, "/v1beta/models/", 15u) == 0);
+    bool has_goog_key = is_gemini_path &&
+                        (req->has_goog_api_key_hdr || req->goog_api_key_hdr[0] != '\0');
+
+    if (has_goog_key) {
+        if (req->goog_api_key_hdr_dup) {
+            out->cred_status = TRIPI_AUTH_CRED_ERR_DUPLICATE;
+            auth_set_err(err_buf, err_cap, "duplicate x-goog-api-key header");
+            return -1;
+        }
+        if (req->goog_api_key_hdr_truncated) {
+            out->cred_status = TRIPI_AUTH_CRED_ERR_OVERSIZED;
+            auth_set_err(err_buf, err_cap, "oversized x-goog-api-key header");
+            return -1;
+        }
+    }
+
     if (has_auth) {
         hdrs[n].name      = "Authorization";
         hdrs[n].name_len  = 13u;
@@ -1686,10 +1703,25 @@ int tripi_auth_extract_http_req(const TriPiHttpReq *req,
         n++;
     }
     if (has_key) {
+        if (has_goog_key) {
+            size_t kl = strnlen(req->api_key_hdr, sizeof(req->api_key_hdr));
+            size_t gl = strnlen(req->goog_api_key_hdr, sizeof(req->goog_api_key_hdr));
+            if (kl != gl || (kl > 0u && memcmp(req->api_key_hdr, req->goog_api_key_hdr, kl) != 0)) {
+                out->cred_status = TRIPI_AUTH_CRED_ERR_CONFLICTING;
+                auth_set_err(err_buf, err_cap, "conflicting X-API-Key and x-goog-api-key credentials");
+                return -1;
+            }
+        }
         hdrs[n].name      = "X-API-Key";
         hdrs[n].name_len  = 9u;
         hdrs[n].value     = req->api_key_hdr;
         hdrs[n].value_len = strnlen(req->api_key_hdr, sizeof(req->api_key_hdr));
+        n++;
+    } else if (has_goog_key) {
+        hdrs[n].name      = "X-API-Key";
+        hdrs[n].name_len  = 9u;
+        hdrs[n].value     = req->goog_api_key_hdr;
+        hdrs[n].value_len = strnlen(req->goog_api_key_hdr, sizeof(req->goog_api_key_hdr));
         n++;
     }
     if (req->has_tenant_hdr || req->tenant_hdr[0] != '\0') {
@@ -1884,6 +1916,8 @@ static bool path_exact_or_prefix(const char *path, const char *base) {
 
 static bool path_is_admin_prefix(const char *p) {
     return path_exact_or_prefix(p, "/v1/admin") ||
+           path_exact_or_prefix(p, "/v1/recall/reindex") ||
+           path_exact_or_prefix(p, "/v1/internal/checkpoints") ||
            path_exact_or_prefix(p, "/api/create") ||
            path_exact_or_prefix(p, "/api/copy") ||
            path_exact_or_prefix(p, "/api/delete") ||
@@ -2784,7 +2818,8 @@ int tripi_auth_resolve_tenant(const TriPiAuth *auth,
     memset(&ext, 0, sizeof(ext));
     const char *legacy_bhex = NULL;
     if (auth && auth->impl && auth->impl->mode == TRIPI_AUTH_MODE_NONE &&
-        req && (req->has_auth_hdr || req->auth[0] || req->has_api_key_hdr || req->api_key_hdr[0])) {
+        req && (req->has_auth_hdr || req->auth[0] || req->has_api_key_hdr || req->api_key_hdr[0] ||
+                req->has_goog_api_key_hdr || req->goog_api_key_hdr[0])) {
         if (tripi_auth_extract_http_req(req, &ext, NULL, 0u) == 0 &&
             ext.cred_status == TRIPI_AUTH_CRED_OK) {
             legacy_bhex = ext.bearer_sha256_hex;
@@ -2884,7 +2919,20 @@ bool tripi_auth_recall_allowed_for_principal(const TriPiAuth *auth,
             auth_set_err(err_buf, err_cap, "valid legacy API key required for recall");
             return false;
         }
+        if (op == TRIPI_AUTH_RECALL_OP_REINDEX) {
+            if (out_http_status) *out_http_status = 403;
+            auth_set_err(err_buf, err_cap,
+                         "legacy --api-key cannot access /v1/recall/reindex; explicit admin scope required");
+            return false;
+        }
         return true;
+    }
+
+    if (op == TRIPI_AUTH_RECALL_OP_REINDEX) {
+        if (out_http_status) *out_http_status = 503;
+        auth_set_err(err_buf, err_cap,
+                     "administration endpoints (/v1/recall/reindex) are disabled; configure --auth-config with admin scope");
+        return false;
     }
 
     return true;
@@ -3506,6 +3554,49 @@ TriPiAuthQuotaStatus tripi_auth_quota_acquire_for_route(TriPiAuth *auth,
         return acquire_bypass_lease(auth, 0u, lease, out_result);
     }
     return tripi_auth_quota_acquire(auth, principal, reserved_tokens, lease, out_result);
+}
+
+TriPiAuthQuotaStatus tripi_auth_quota_acquire_for_tenant(TriPiAuth *auth,
+                                                         const char *tenant_id,
+                                                         uint64_t reserved_tokens,
+                                                         TriPiAuthQuotaLease *lease,
+                                                         TriPiAuthQuotaResult *out_result) {
+    if (!auth || !auth->impl || !lease) {
+        set_quota_res(out_result, TRIPI_AUTH_QUOTA_ERR_INVALID, false, 400, 0,
+                      "invalid quota acquire arguments");
+        return TRIPI_AUTH_QUOTA_ERR_INVALID;
+    }
+    struct TriPiAuthImpl *impl = auth->impl;
+    if (impl->mode != TRIPI_AUTH_MODE_SCOPED) {
+        uint32_t cur_st = __atomic_load_n(&lease->state, __ATOMIC_ACQUIRE);
+        if ((cur_st & (LEASE_FLAG_ACQUIRED | LEASE_FLAG_RELEASED)) == LEASE_FLAG_ACQUIRED) {
+            set_quota_res(out_result, TRIPI_AUTH_QUOTA_ERR_INVALID, false, 500, 0,
+                          "quota lease handle is already active");
+            return TRIPI_AUTH_QUOTA_ERR_INVALID;
+        }
+        return acquire_bypass_lease(auth, reserved_tokens, lease, out_result);
+    }
+    if (!tenant_id || !tenant_id[0]) {
+        set_quota_res(out_result, TRIPI_AUTH_QUOTA_ERR_INVALID, false, 401, 0,
+                      "missing tenant_id for scoped quota acquire");
+        return TRIPI_AUTH_QUOTA_ERR_INVALID;
+    }
+    for (uint32_t i = 0u; i < impl->n_tenants; i++) {
+        if (strcmp(impl->tenants[i].tenant_id, tenant_id) == 0) {
+            TriPiAuthPrincipal synth;
+            memset(&synth, 0, sizeof(synth));
+            synth.mode          = TRIPI_AUTH_MODE_SCOPED;
+            synth.authenticated = true;
+            synth.key_index     = UINT32_MAX;
+            synth.tenant_index  = i;
+            synth.scopes        = TRIPI_AUTH_SCOPE_INFERENCE;
+            snprintf(synth.tenant_id, sizeof(synth.tenant_id), "%s", tenant_id);
+            return tripi_auth_quota_acquire(auth, &synth, reserved_tokens, lease, out_result);
+        }
+    }
+    set_quota_res(out_result, TRIPI_AUTH_QUOTA_ERR_INVALID, false, 401, 0,
+                  "unknown tenant_id for scoped quota acquire");
+    return TRIPI_AUTH_QUOTA_ERR_INVALID;
 }
 
 TriPiAuthLeaseStatus tripi_auth_quota_reconcile(TriPiAuthQuotaLease *lease,
