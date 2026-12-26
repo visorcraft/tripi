@@ -12,7 +12,7 @@
 #define DF_MAX_NL   8
 #define DF_MAX_H    8192
 #define DF_MAX_FF   20480
-#define DF_MAX_K    32768
+#define DF_MAX_K    131072
 #define DF_MAX_B    16
 #define DF_MAX_TOPK 32
 #define DF_MAX_RANK 512
@@ -380,32 +380,35 @@ static void df_quant_x_parallel(const DfQuantScratch *qs, const float *x_f32, in
         return;
     }
 
-    // fmt == 0 (Q8_i8mm4) or fmt == 2 (Q4_g32 affine): per-32 Q8 activations (supports K up to DF_MAX_K!)
-    int8_t row0[DF_MAX_K] __attribute__((aligned(16)));
-    int8_t row1[DF_MAX_K] __attribute__((aligned(16)));
-    float sc0[DF_MAX_K / 32], sc1[DF_MAX_K / 32];
+    // fmt == 0 (Q8_i8mm4) or fmt == 2 (Q4_g32 affine): stream per-32 Q8 blocks (64B stack, safe up to DF_MAX_K!)
+    int8_t q0[32] __attribute__((aligned(16)));
+    int8_t q1[32] __attribute__((aligned(16)));
     for (int mp = tid; mp < mpairs; mp += nt) {
         int m0 = mp * 2, m1 = m0 + 1;
-        mf_quant_q8(x_f32 + (size_t)m0 * K, K, row0, sc0);
-        if (m1 < M) mf_quant_q8(x_f32 + (size_t)m1 * K, K, row1, sc1);
-        else { memset(row1, 0, (size_t)K); memset(sc1, 0, (size_t)nb * 4); }
+        const float *xr0 = x_f32 + (size_t)m0 * (size_t)K;
+        const float *xr1 = (m1 < M) ? (x_f32 + (size_t)m1 * (size_t)K) : NULL;
+        if (!xr1) memset(q1, 0, sizeof(q1));
 
         for (int b = 0; b < nb; b++) {
-            int8_t *dst = qs->xq_i8mm + ((size_t)mp * nb + b) * 64;
+            float sc0 = 0.0f, sc1 = 0.0f;
+            mf_quant_q8(xr0 + (size_t)b * 32u, 32, q0, &sc0);
+            if (xr1) mf_quant_q8(xr1 + (size_t)b * 32u, 32, q1, &sc1);
+
+            int8_t *dst = qs->xq_i8mm + ((size_t)mp * (size_t)nb + (size_t)b) * 64u;
             for (int c = 0; c < 4; c++) {
-                vst1_s8(dst + c * 16 + 0, vld1_s8(row0 + b * 32 + c * 8));
-                vst1_s8(dst + c * 16 + 8, vld1_s8(row1 + b * 32 + c * 8));
+                vst1_s8(dst + c * 16 + 0, vld1_s8(q0 + c * 8));
+                vst1_s8(dst + c * 16 + 8, vld1_s8(q1 + c * 8));
             }
-            float *xv = qs->xs_vec + ((size_t)mp * nb + b) * 4;
-            xv[0] = sc0[b]; xv[1] = sc0[b]; xv[2] = sc1[b]; xv[3] = sc1[b];
+            float *xv = qs->xs_vec + ((size_t)mp * (size_t)nb + (size_t)b) * 4u;
+            xv[0] = sc0; xv[1] = sc0; xv[2] = sc1; xv[3] = sc1;
             if (fmt == 2) {
-                float *xu = qs->xs_us + ((size_t)mp * nb + b) * 4;
-                xu[0] = sc0[b]; xu[1] = sc1[b]; xu[2] = sc0[b]; xu[3] = sc1[b];
-                int32_t s0 = vaddlvq_s8(vld1q_s8(row0 + b * 32)) + vaddlvq_s8(vld1q_s8(row0 + b * 32 + 16));
-                int32_t s1 = vaddlvq_s8(vld1q_s8(row1 + b * 32)) + vaddlvq_s8(vld1q_s8(row1 + b * 32 + 16));
-                float *xsm = qs->xsum_us + ((size_t)mp * nb + b) * 4;
-                xsm[0] = (float)s0 * sc0[b]; xsm[1] = (float)s1 * sc1[b];
-                xsm[2] = xsm[0];             xsm[3] = xsm[1];
+                float *xu = qs->xs_us + ((size_t)mp * (size_t)nb + (size_t)b) * 4u;
+                xu[0] = sc0; xu[1] = sc1; xu[2] = sc0; xu[3] = sc1;
+                int32_t s0 = vaddlvq_s8(vld1q_s8(q0)) + vaddlvq_s8(vld1q_s8(q0 + 16));
+                int32_t s1 = xr1 ? (vaddlvq_s8(vld1q_s8(q1)) + vaddlvq_s8(vld1q_s8(q1 + 16))) : 0;
+                float *xsm = qs->xsum_us + ((size_t)mp * (size_t)nb + (size_t)b) * 4u;
+                xsm[0] = (float)s0 * sc0; xsm[1] = (float)s1 * sc1;
+                xsm[2] = xsm[0];          xsm[3] = xsm[1];
             }
         }
     }
@@ -2623,14 +2626,17 @@ static int df_validate_common_dims(
     if (H <= 0 || H > DF_MAX_H || FF <= 0 || FF > DF_MAX_FF) return -1;
     if (NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 || (HD % 8) != 0 || HD > DF_MAX_H) return -1;
     if (eff_n_aux <= 0 || eff_n_aux > 16) return -1;
-    if ((size_t)eff_n_aux * (size_t)H > (size_t)DF_MAX_K) return -1;
-    if ((size_t)NH * (size_t)HD > (size_t)DF_MAX_K || FF > DF_MAX_K) return -1;
+    if ((size_t)eff_n_aux > (size_t)DF_MAX_K / (size_t)H) return -1;
+    if ((size_t)NH > (size_t)DF_MAX_K / (size_t)HD || FF > DF_MAX_K) return -1;
+    const size_t aux_dim = (size_t)eff_n_aux * (size_t)H;
+    const size_t q_dim   = (size_t)NH * (size_t)HD;
+    const size_t kv_dim  = (size_t)NKV * (size_t)HD;
     const int b_align = (body_fmt == 1) ? 256 : 64;
     const int h_align = (head_fmt == 1) ? 256 : 64;
-    if ((H % b_align) != 0 || (((size_t)eff_n_aux * (size_t)H) % (size_t)b_align) != 0 ||
-        (FF % b_align) != 0 || (((size_t)NH * (size_t)HD) % (size_t)b_align) != 0) return -1;
+    if ((H % b_align) != 0 || (aux_dim % (size_t)b_align) != 0 ||
+        (FF % b_align) != 0 || (q_dim % (size_t)b_align) != 0) return -1;
     if ((H % h_align) != 0 || head_N <= 0 || (head_N % 4) != 0) return -1;
-    if (((NH * HD + 2 * NKV * HD) % 4) != 0) return -1;
+    if (((q_dim + 2u * kv_dim) % 4u) != 0u) return -1;
     return 0;
 }
 
@@ -2773,20 +2779,20 @@ int tripi_dflash2_init_ex(
         int max_nb = max_k / 32;
         int max_mpairs = ((B + 7) / 8) * 4;
         if (max_mpairs < 4) max_mpairs = 4;
-        df->xq_i8mm  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 64);
-        df->xs_vec   = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
-        df->xs_us    = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
-        df->xsum_us  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        df->xq_i8mm  = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 64u);
+        df->xs_vec   = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 16u);
+        df->xs_us    = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 16u);
+        df->xsum_us  = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 16u);
         if (!df->x_buf || !df->h_buf || !df->h2_buf || !df->conv_k || !df->qkv_buf ||
             !df->attn_buf || !df->gu_buf || !df->act_buf || !df->fc_buf || !df->kv_tmp ||
             !df->proj_h || !df->attn_scores ||
             !df->xq_i8mm || !df->xs_vec || !df->xs_us || !df->xsum_us) {
             oom = 1;
         } else {
-            memset(df->xq_i8mm, 0, (size_t)max_mpairs * max_nb * 64);
-            memset(df->xs_vec,  0, (size_t)max_mpairs * max_nb * 16);
-            memset(df->xs_us,   0, (size_t)max_mpairs * max_nb * 16);
-            memset(df->xsum_us, 0, (size_t)max_mpairs * max_nb * 16);
+            memset(df->xq_i8mm, 0, (size_t)max_mpairs * (size_t)max_nb * 64u);
+            memset(df->xs_vec,  0, (size_t)max_mpairs * (size_t)max_nb * 16u);
+            memset(df->xs_us,   0, (size_t)max_mpairs * (size_t)max_nb * 16u);
+            memset(df->xsum_us, 0, (size_t)max_mpairs * (size_t)max_nb * 16u);
         }
     }
     if (oom) {
@@ -2985,20 +2991,20 @@ int tripi_dspark_init(
         int max_nb = max_k / 32;
         int max_mpairs = ((B + 7) / 8) * 4;
         if (max_mpairs < 4) max_mpairs = 4;
-        df->xq_i8mm  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 64);
-        df->xs_vec   = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
-        df->xs_us    = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
-        df->xsum_us  = aligned_alloc(64, (size_t)max_mpairs * max_nb * 16);
+        df->xq_i8mm  = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 64u);
+        df->xs_vec   = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 16u);
+        df->xs_us    = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 16u);
+        df->xsum_us  = aligned_alloc(64, (size_t)max_mpairs * (size_t)max_nb * 16u);
         if (!df->x_buf || !df->h_buf || !df->h2_buf || !df->qkv_buf || !df->attn_buf ||
             !df->gu_buf || !df->act_buf || !df->fc_buf || !df->kv_tmp ||
             !df->dspark_logits || !df->dspark_blk_max_bl || !df->attn_scores ||
             !df->xq_i8mm || !df->xs_vec || !df->xs_us || !df->xsum_us) {
             oom = 1;
         } else {
-            memset(df->xq_i8mm, 0, (size_t)max_mpairs * max_nb * 64);
-            memset(df->xs_vec,  0, (size_t)max_mpairs * max_nb * 16);
-            memset(df->xs_us,   0, (size_t)max_mpairs * max_nb * 16);
-            memset(df->xsum_us, 0, (size_t)max_mpairs * max_nb * 16);
+            memset(df->xq_i8mm, 0, (size_t)max_mpairs * (size_t)max_nb * 64u);
+            memset(df->xs_vec,  0, (size_t)max_mpairs * (size_t)max_nb * 16u);
+            memset(df->xs_us,   0, (size_t)max_mpairs * (size_t)max_nb * 16u);
+            memset(df->xsum_us, 0, (size_t)max_mpairs * (size_t)max_nb * 16u);
         }
     }
     if (oom) {

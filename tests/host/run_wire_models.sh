@@ -28,6 +28,8 @@ SRCS=(
     "$ROOT/csrc/tripi_executor.c"
     "$ROOT/csrc/tripi_nemotron_h.c"
     "$ROOT/csrc/tripi_ideogram4.c"
+    "$ROOT/csrc/tripi_safetensors.c"
+    "$ROOT/csrc/tripi_drafter.c"
     "$ROOT/csrc/tripi_server_http.c"
     "$ROOT/csrc/tripi_ollama.c"
     "$ROOT/csrc/tripi_generate.c"
@@ -63,10 +65,6 @@ comm -23 \
     echo 'bool tripi_eng_gpu_head_wants_q4(const void *t, bool h) { (void)t; (void)h; return false; }'
     echo 'bool tripi_eng_discover_dense27b_cache(const void *e, char out[1024]) { (void)e; if (out) out[0] = 0; return false; }'
     echo 'void tripi_eng_free_gpu_shared(void *e) { (void)e; }'
-    echo 'void tripi_solospec_detach(void) {}'
-    echo 'void tripi_solospec_close(void *p) { (void)p; }'
-    echo 'void tripi_drafter_close(void *p) { (void)p; }'
-    echo 'void tripi_zaya_heads_close(void *p) { (void)p; }'
     echo 'void tripi_lora_close(void *p) { (void)p; }'
     echo 'void tripi_pack_cache_close(void *p) { (void)p; }'
     while IFS= read -r sym; do
@@ -76,8 +74,7 @@ comm -23 \
             tripi_runtime_destroy|tripi_runtime_restore_caller_affinity|tripi_pixel_is_model_path|\
             tripi_eng_arch_supports_tnpu_moe|tripi_eng_gguf_has_loopres_tensors|tripi_eng_gpu_head_wants_q4|\
             tripi_eng_discover_dense27b_cache|tripi_eng_free_gpu_shared|\
-            tripi_solospec_detach|tripi_solospec_close|tripi_drafter_close|\
-            tripi_zaya_heads_close|tripi_lora_close|tripi_pack_cache_close)
+            tripi_lora_close|tripi_pack_cache_close)
                 continue ;;
         esac
         echo "void ${sym}(void) { fprintf(stderr, \"UNSTUBBED: ${sym}\\n\"); abort(); }"

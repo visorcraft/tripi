@@ -15,7 +15,9 @@
  */
 #define _GNU_SOURCE
 
+#include "tripi_backend_bind.h"
 #include "tripi_config.h"
+#include "tripi_drafter.h"
 #include "tripi_engine_c.h"
 #include "tripi_engine_priv.h"
 #include "tripi_gguf.h"
@@ -28,6 +30,7 @@
 #include "tripi_server_http.h"
 #include "tripi_tokenizer.h"
 #include "tripi_tools.h"
+#include "tripi_v4_families.h"
 
 #include <errno.h>
 #include <math.h>
@@ -1382,6 +1385,331 @@ static void test_ideogram4_e2e(const char *tmp_dir) {
     g_pass++;
 }
 
+/* ============================================================================
+ * 5. Drafter Dimension Limits & Overflow Safety (Glimmer 30B / 40B DFlash2)
+ * ============================================================================ */
+
+static int g_mock_df_calls = 0;
+static int g_mock_df_nl = 0, g_mock_df_H = 0, g_mock_df_FF = 0;
+static int g_mock_df_NH = 0, g_mock_df_NKV = 0, g_mock_df_HD = 0;
+static int g_mock_df_B = 0, g_mock_df_n_aux = 0, g_mock_df_head_N = 0;
+
+static int mock_cix_init_pool(int n, const int *cpus) { (void)n; (void)cpus; return 0; }
+static void mock_cix_pack_i8mm4(const int8_t *wq, const uint16_t *ws, int N, int K, uint8_t *dst) {
+    (void)wq; (void)ws; (void)N; (void)K; (void)dst;
+}
+static void mock_cix_pack_q4_gsq(const int8_t *wq, const uint16_t *ws, int N, int K, uint8_t *dst) {
+    (void)wq; (void)ws; (void)N; (void)K; (void)dst;
+}
+static int mock_cix_dflash2_max_B(void) { return 16; }
+static void mock_cix_df_reset(void) {}
+static void mock_cix_df_set_ctx(int n) { (void)n; }
+static int mock_cix_df_get_ctx(void) { return 0; }
+static void mock_cix_df_set_tier2(int hot_N, float thresh, uint64_t *s, uint64_t *t) {
+    (void)hot_N; (void)thresh; (void)s; (void)t;
+}
+static void mock_cix_df_step(const float *aux_new, int n_new_aux, int ctx_pos0,
+                             int32_t anchor_tok, int anchor_pos, int n_draft, int do_draft, int use_sel,
+                             int32_t *out_toks, int32_t *out_unary, float *out_probs,
+                             double *t0, double *t1, double *t2, double *t3) {
+    (void)aux_new; (void)n_new_aux; (void)ctx_pos0; (void)anchor_tok; (void)anchor_pos;
+    (void)n_draft; (void)do_draft; (void)use_sel; (void)out_toks; (void)out_unary; (void)out_probs;
+    (void)t0; (void)t1; (void)t2; (void)t3;
+}
+static int mock_cix_dflash2_init_ex(
+    int nl, int H, int FF, int NH, int NKV, int HD, int B, int conv_g,
+    int n_aux, int swa_causal, int rank, int topk, int W_swa, int tmax, int mask_id,
+    float eps, float rope_theta, float emb_scale, int body_fmt, int head_fmt, int head_N,
+    const int32_t *head_ids, const int32_t *is_swa,
+    const uint8_t *fc_w, const float *enc_norm, const float *out_norm,
+    const uint8_t *head_w, const uint8_t *sel_hid_w,
+    const int8_t *emb_wq, const uint16_t *emb_ws,
+    const int8_t *sp_wq, const uint16_t *sp_ws,
+    const int8_t *ss_wq, const uint16_t *ss_ws,
+    const TriPiDFlash2Layer *layers
+) {
+    (void)conv_g; (void)swa_causal; (void)rank; (void)topk; (void)W_swa; (void)tmax; (void)mask_id;
+    (void)eps; (void)rope_theta; (void)emb_scale; (void)body_fmt; (void)head_fmt;
+    (void)head_ids; (void)is_swa; (void)fc_w; (void)enc_norm; (void)out_norm; (void)head_w; (void)sel_hid_w;
+    (void)emb_wq; (void)emb_ws; (void)sp_wq; (void)sp_ws; (void)ss_wq; (void)ss_ws; (void)layers;
+    g_mock_df_calls++;
+    g_mock_df_nl = nl; g_mock_df_H = H; g_mock_df_FF = FF;
+    g_mock_df_NH = NH; g_mock_df_NKV = NKV; g_mock_df_HD = HD;
+    g_mock_df_B = B; g_mock_df_n_aux = n_aux; g_mock_df_head_N = head_N;
+    return 0;
+}
+static int mock_cix_dspark_init(
+    int nl, int H, int FF, int NH, int NKV, int HD, int B, int n_aux,
+    int rank, int W_swa, int tmax, int mask_id, int swa_causal, int sample_from_anchor,
+    float eps, float rope_theta, float emb_scale, int body_fmt, int head_fmt, int mk_fmt,
+    int head_N, const int32_t *d2t, const int32_t *is_swa,
+    const uint8_t *fc_w, const float *enc_norm, const float *out_norm, const uint8_t *head_w,
+    const int8_t *emb_wq, const uint16_t *emb_ws,
+    const int8_t *mk1_wq, const uint16_t *mk1_ws, const uint8_t *mk2_w,
+    const int8_t *mk2_wq, const uint16_t *mk2_ws,
+    const float *conf_w, float conf_b, const TriPiDFlash2Layer *layers
+) {
+    (void)nl; (void)H; (void)FF; (void)NH; (void)NKV; (void)HD; (void)B; (void)n_aux;
+    (void)rank; (void)W_swa; (void)tmax; (void)mask_id; (void)swa_causal; (void)sample_from_anchor;
+    (void)eps; (void)rope_theta; (void)emb_scale; (void)body_fmt; (void)head_fmt; (void)mk_fmt;
+    (void)head_N; (void)d2t; (void)is_swa; (void)fc_w; (void)enc_norm; (void)out_norm; (void)head_w;
+    (void)emb_wq; (void)emb_ws; (void)mk1_wq; (void)mk1_ws; (void)mk2_w;
+    (void)mk2_wq; (void)mk2_ws; (void)conf_w; (void)conf_b; (void)layers;
+    return 0;
+}
+
+int tripi_bind_cix_ops(const char *lib_dir_opt, TriPiCixOps *out, char *err, size_t err_cap) {
+    (void)lib_dir_opt; (void)err; (void)err_cap;
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->abi_version                = TRIPI_BACKEND_BIND_ABI_VERSION;
+    out->init_pool                  = mock_cix_init_pool;
+    out->pack_i8mm4                 = mock_cix_pack_i8mm4;
+    out->pack_q4_g128_gsq_from_q8   = mock_cix_pack_q4_gsq;
+    out->dflash2_init_ex            = mock_cix_dflash2_init_ex;
+    out->dspark_init                = mock_cix_dspark_init;
+    out->dflash2_reset              = mock_cix_df_reset;
+    out->dflash2_set_ctx_len        = mock_cix_df_set_ctx;
+    out->dflash2_get_ctx_len        = mock_cix_df_get_ctx;
+    out->dflash2_set_tier2          = mock_cix_df_set_tier2;
+    out->dflash2_step               = mock_cix_df_step;
+    out->dflash2_max_block_size     = mock_cix_dflash2_max_B;
+    return 0;
+}
+
+int tripi_v4_dequant_rows_to_q8(TriPiRuntime *rt, const uint8_t *src, int type,
+                                const int32_t *row_ids, int n_rows, int K,
+                                int8_t *out_q, uint16_t *out_d) {
+    (void)rt; (void)src; (void)type; (void)row_ids;
+    if (!out_q || !out_d || n_rows <= 0 || K <= 0 || (K & 31) != 0) return -1;
+    memset(out_q, 0, (size_t)n_rows * (size_t)K);
+    memset(out_d, 0, (size_t)n_rows * (size_t)(K / 32) * sizeof(uint16_t));
+    return 0;
+}
+
+static void write_drafter_meta_gguf(const char *path, uint32_t nl, uint32_t H, uint32_t FF,
+                                    uint32_t NH, uint32_t NKV, uint32_t HD, uint32_t B,
+                                    uint32_t n_aux) {
+    uint32_t tlayers[32];
+    for (uint32_t i = 0; i < n_aux && i < 32u; i++) tlayers[i] = i + 1u;
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "fopen drafter meta %s", path);
+    fwrite("GGUF", 1, 4, f);
+    w_u32(f, 3);
+    w_u64(f, 0); /* 0 tensors -> stops after dimension validation at fc.weight pack */
+    w_u64(f, 10);
+    w_kv_str(f, "general.architecture", "dflash");
+    w_kv_u32(f, "dflash.block_count", nl);
+    w_kv_u32(f, "dflash.embedding_length", H);
+    w_kv_u32(f, "dflash.feed_forward_length", FF);
+    w_kv_u32(f, "dflash.attention.head_count", NH);
+    w_kv_u32(f, "dflash.attention.head_count_kv", NKV);
+    w_kv_u32(f, "dflash.attention.key_length", HD);
+    w_kv_u32(f, "dflash.block_size", B);
+    w_kv_u32(f, "dflash.mask_token_id", 10);
+    w_kv_u32_arr(f, "dflash.target_layers", tlayers, n_aux);
+    long pos = ftell(f);
+    long pad = (32 - (pos % 32)) % 32;
+    for (long p = 0; p < pad; p++) fputc(0, f);
+    fclose(f);
+}
+
+static void write_synth_dflash2_pair(const char *target_path, const char *drafter_path,
+                                     uint32_t H, uint32_t FF, uint32_t NH, uint32_t NKV,
+                                     uint32_t HD, uint32_t B, uint32_t n_aux, uint32_t V) {
+    /* Minimal target GGUF with token_embd.weight & output.weight */
+    {
+        GgufTensorSpec ts[4];
+        int nt = 0;
+        add_gguf_tensor(ts, &nt, "token_embd.weight", 2, H, V, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "output.weight",     2, H, V, 0, 0.05f, 0.0f);
+        uint64_t off = 0;
+        for (int i = 0; i < nt; i++) {
+            ts[i].offset = off;
+            uint64_t nb = (uint64_t)ts[i].n_elems * 4u;
+            off += (nb + 31u) & ~31ULL;
+        }
+        FILE *f = fopen(target_path, "wb");
+        CHECK(f != NULL, "fopen synth target %s", target_path);
+        fwrite("GGUF", 1, 4, f);
+        w_u32(f, 3);
+        w_u64(f, (uint64_t)nt);
+        w_u64(f, 1);
+        w_kv_str(f, "general.architecture", "muse-glimmer");
+        for (int i = 0; i < nt; i++) {
+            w_str(f, ts[i].name);
+            w_u32(f, ts[i].ndims);
+            for (uint32_t d = 0; d < ts[i].ndims; d++) w_u64(f, ts[i].dims[d]);
+            w_u32(f, 0);
+            w_u64(f, ts[i].offset);
+        }
+        long pos = ftell(f);
+        long pad = (32 - (pos % 32)) % 32;
+        for (long p = 0; p < pad; p++) fputc(0, f);
+        uint8_t zpad[32] = {0};
+        for (int i = 0; i < nt; i++) {
+            fwrite(ts[i].data, sizeof(float), ts[i].n_elems, f);
+            size_t nb = ts[i].n_elems * 4u;
+            size_t rem = (32u - (nb % 32u)) % 32u;
+            if (rem) fwrite(zpad, 1, rem, f);
+            free(ts[i].data);
+        }
+        fclose(f);
+    }
+
+    /* Full 1-layer synthetic DFlash2 GGUF */
+    {
+        const uint32_t conv_g = 16u;
+        const uint32_t conv_out = 4u * (H / conv_g);
+        uint32_t tlayers[16];
+        for (uint32_t i = 0; i < n_aux && i < 16u; i++) tlayers[i] = i + 1u;
+
+        GgufTensorSpec ts[32];
+        int nt = 0;
+        add_gguf_tensor(ts, &nt, "dflash.fc.weight",          2, (uint64_t)n_aux * H, H, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "dflash.hidden_norm.weight", 1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "output_norm.weight",        1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_norm.weight",    1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_norm.weight",     1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_q_norm.weight",  1, HD, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_k_norm.weight",  1, HD, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_q.weight",       2, H, NH * HD, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_k.weight",       2, H, NKV * HD, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_v.weight",       2, H, NKV * HD, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_output.weight",  2, NH * HD, H, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_gate.weight",     2, H, FF, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_up.weight",       2, H, FF, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_down.weight",     2, FF, H, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_conv_base",      1, 4u * H, 0, 0, 0.02f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_conv_base",       1, 4u * H, 0, 0, 0.02f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_conv_proj.weight", 2, H, conv_out, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_conv_proj.weight",  2, H, conv_out, 0, 0.05f, 0.0f);
+
+        uint64_t off = 0;
+        for (int i = 0; i < nt; i++) {
+            ts[i].offset = off;
+            uint64_t nb = (uint64_t)ts[i].n_elems * 4u;
+            off += (nb + 31u) & ~31ULL;
+        }
+        FILE *f = fopen(drafter_path, "wb");
+        CHECK(f != NULL, "fopen synth drafter %s", drafter_path);
+        fwrite("GGUF", 1, 4, f);
+        w_u32(f, 3);
+        w_u64(f, (uint64_t)nt);
+        w_u64(f, 11);
+        w_kv_str(f, "general.architecture", "dflash");
+        w_kv_u32(f, "dflash.block_count", 1);
+        w_kv_u32(f, "dflash.embedding_length", H);
+        w_kv_u32(f, "dflash.feed_forward_length", FF);
+        w_kv_u32(f, "dflash.attention.head_count", NH);
+        w_kv_u32(f, "dflash.attention.head_count_kv", NKV);
+        w_kv_u32(f, "dflash.attention.key_length", HD);
+        w_kv_u32(f, "dflash.block_size", B);
+        w_kv_u32(f, "dflash.conv_group_size", conv_g);
+        w_kv_u32(f, "dflash.mask_token_id", 10);
+        w_kv_u32_arr(f, "dflash.target_layers", tlayers, n_aux);
+        for (int i = 0; i < nt; i++) {
+            w_str(f, ts[i].name);
+            w_u32(f, ts[i].ndims);
+            for (uint32_t d = 0; d < ts[i].ndims; d++) w_u64(f, ts[i].dims[d]);
+            w_u32(f, 0);
+            w_u64(f, ts[i].offset);
+        }
+        long pos = ftell(f);
+        long pad = (32 - (pos % 32)) % 32;
+        for (long p = 0; p < pad; p++) fputc(0, f);
+        uint8_t zpad[32] = {0};
+        for (int i = 0; i < nt; i++) {
+            fwrite(ts[i].data, sizeof(float), ts[i].n_elems, f);
+            size_t nb = ts[i].n_elems * 4u;
+            size_t rem = (32u - (nb % 32u)) % 32u;
+            if (rem) fwrite(zpad, 1, rem, f);
+            free(ts[i].data);
+        }
+        fclose(f);
+    }
+}
+
+static void test_drafter_dim_limits(const char *tmp_dir) {
+    char gp[1024], tp[1024], err[256];
+
+    /* 1. Exact Muse Glimmer 1.5 30B geometry: H=6656, n_aux=5 -> aux_dim=33280 (>32768, <=131072) */
+    snprintf(gp, sizeof(gp), "%s/dr_glimmer_meta.gguf", tmp_dir);
+    write_drafter_meta_gguf(gp, 5, 6656, 19968, 32, 2, 128, 8, 5);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, NULL, NULL, NULL, 2048, 1, 1, 64, err, sizeof(err)) == NULL,
+          "metadata-only Glimmer drafter stops after dim check");
+    CHECK(strstr(err, "exceeds kernel limit") == NULL && strstr(err, "failed packing fc.weight") != NULL,
+          "Glimmer 30B (5*6656=33280) must pass kernel limit check (err='%s')", err);
+
+    /* 2. 40B-scale geometry: H=8192, n_aux=5 -> aux_dim=40960, and exact cap 16*8192=131072 */
+    snprintf(gp, sizeof(gp), "%s/dr_40b_meta.gguf", tmp_dir);
+    write_drafter_meta_gguf(gp, 5, 8192, 20480, 64, 8, 128, 16, 5);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, NULL, NULL, NULL, 2048, 1, 1, 64, err, sizeof(err)) == NULL,
+          "metadata-only 40B drafter stops after dim check");
+    CHECK(strstr(err, "exceeds kernel limit") == NULL && strstr(err, "failed packing fc.weight") != NULL,
+          "40B drafter (5*8192=40960) must pass kernel limit check (err='%s')", err);
+
+    snprintf(gp, sizeof(gp), "%s/dr_maxcap_meta.gguf", tmp_dir);
+    write_drafter_meta_gguf(gp, 1, 8192, 20480, 64, 8, 128, 8, 16);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, NULL, NULL, NULL, 2048, 1, 1, 64, err, sizeof(err)) == NULL,
+          "metadata-only maxcap drafter stops after dim check");
+    CHECK(strstr(err, "exceeds kernel limit") == NULL && strstr(err, "failed packing fc.weight") != NULL,
+          "exact 16*8192=131072 boundary must pass kernel limit check (err='%s')", err);
+
+    /* 3. Over-limit NH*HD = 1025*128 = 131200 > 131072 must be rejected */
+    snprintf(gp, sizeof(gp), "%s/dr_over_attn.gguf", tmp_dir);
+    write_drafter_meta_gguf(gp, 1, 6656, 19968, 1025, 1, 128, 8, 5);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, NULL, NULL, NULL, 2048, 1, 1, 64, err, sizeof(err)) == NULL,
+          "over-limit NH*HD must be rejected");
+    CHECK(strstr(err, "exceeds kernel limit (131072)") != NULL,
+          "over-limit NH*HD error expected 131072 limit (got '%s')", err);
+
+    /* 4. 32-bit multiplication overflow attack: NH=33554432, HD=128 (wraps to 0 in uint32/int32!) */
+    snprintf(gp, sizeof(gp), "%s/dr_overflow_attn.gguf", tmp_dir);
+    write_drafter_meta_gguf(gp, 1, 6656, 19968, 33554432u, 1, 128, 8, 5);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, NULL, NULL, NULL, 2048, 1, 1, 64, err, sizeof(err)) == NULL,
+          "overflowing NH*HD must be rejected");
+    CHECK(strstr(err, "exceeds kernel limit (131072)") != NULL,
+          "overflowing NH*HD must be caught by checked size_t arithmetic (got '%s')", err);
+
+    /* 5. Over-limit n_aux = 17 must be rejected */
+    snprintf(gp, sizeof(gp), "%s/dr_over_naux.gguf", tmp_dir);
+    write_drafter_meta_gguf(gp, 1, 256, 512, 4, 2, 64, 8, 17);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, NULL, NULL, NULL, 2048, 1, 1, 64, err, sizeof(err)) == NULL,
+          "n_aux=17 must be rejected");
+    CHECK(strstr(err, "target_layers") != NULL, "n_aux=17 msg (got '%s')", err);
+
+    /* 6. End-to-end synthetic DFlash2 GGUF open + info + close under ASan+UBSan+LSan */
+    snprintf(tp, sizeof(tp), "%s/dr_e2e_target.gguf", tmp_dir);
+    snprintf(gp, sizeof(gp), "%s/dr_e2e_dflash2.gguf", tmp_dir);
+    write_synth_dflash2_pair(tp, gp, 256, 512, 4, 2, 64, 8, 5, 64);
+    TriPiGguf *tg = tripi_gguf_open(tp);
+    CHECK(tg != NULL, "open synth target gguf");
+    g_mock_df_calls = 0;
+    err[0] = '\0';
+    TriPiDrafter *dr = tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err));
+    CHECK(dr != NULL, "tripi_drafter_open e2e failed: %s", err);
+    CHECK(g_mock_df_calls == 1 && g_mock_df_nl == 1 && g_mock_df_H == 256 && g_mock_df_FF == 512 &&
+          g_mock_df_NH == 4 && g_mock_df_NKV == 2 && g_mock_df_HD == 64 &&
+          g_mock_df_B == 8 && g_mock_df_n_aux == 5 && g_mock_df_head_N == 64,
+          "mock dflash2_init_ex received exact drafter dims");
+    TriPiDrafterInfo di;
+    tripi_drafter_info(dr, &di);
+    CHECK(di.kind == TRIPI_DRAFTER_DFLASH2 && di.n_aux == 5 && di.H == 256 && di.head_N == 64,
+          "tripi_drafter_info matches synthetic DFlash2");
+    tripi_drafter_close(dr);
+    tripi_gguf_close(tg);
+
+    printf("[PASS] test_drafter_dim_limits\n");
+    g_pass++;
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wire_models_XXXXXX";
     char *tmp_dir = mkdtemp(tmp_tmpl);
@@ -1391,6 +1719,7 @@ int main(void) {
     test_cascade3_engine_e2e(tmp_dir);
     test_cascade3_ollama_xml_e2e();
     test_ideogram4_e2e(tmp_dir);
+    test_drafter_dim_limits(tmp_dir);
 
     /* Cleanup temp files */
     char cmd[1280];

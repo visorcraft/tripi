@@ -727,12 +727,12 @@ static const BenchTarget TARGETS[] = {
       .optional_staged = true },
     /* 36. Phase 4B: BGE-Small-EN-v1.5 NEON Bidirectional BERT Embeddings */
     { .id = "bge-small-embed",               .config_class = "cpu-embed",
-      .rel_gguf = "bge-small-en-v1.5-f32.gguf",
+      .rel_gguf = "bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
       .n_threads = 8, .tmax = 512, .kv_type = 0, .n_decode = 0,
       .optional_staged = true },
     /* 37. Phase 4B: MS-MARCO MiniLM-L-6-v2 Cross-Encoder Reranking */
     { .id = "minilm-rerank",                 .config_class = "cpu-rerank",
-      .rel_gguf = "ms-marco-MiniLM-L-6-v2-f32.gguf",
+      .rel_gguf = "rerankers/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
       .n_threads = 8, .tmax = 512, .kv_type = 0, .n_decode = 0,
       .optional_staged = true },
     /* 38. Phase 5D: ERNIE-4.5-0.3B Offline Frozen-Backbone LoRA Training Step */
@@ -2041,16 +2041,22 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
 
 static bool resolve_bench_candidate_path(const char *root, const char *rel_primary,
                                          const char *const *extra_rels, size_t n_extra,
-                                         char *out, size_t out_cap) {
+                                         bool require_file, char *out, size_t out_cap) {
     char cand[1024];
     if (rel_primary && rel_primary[0]) {
         snprintf(cand, sizeof(cand), "%s/%s", root, rel_primary);
-        if (path_exists(cand)) { snprintf(out, out_cap, "%s", cand); return true; }
+        if (require_file ? file_exists(cand) : path_exists(cand)) {
+            snprintf(out, out_cap, "%s", cand);
+            return true;
+        }
     }
     for (size_t i = 0u; i < n_extra; i++) {
         if (!extra_rels[i] || !extra_rels[i][0]) continue;
         snprintf(cand, sizeof(cand), "%s/%s", root, extra_rels[i]);
-        if (path_exists(cand)) { snprintf(out, out_cap, "%s", cand); return true; }
+        if (require_file ? file_exists(cand) : path_exists(cand)) {
+            snprintf(out, out_cap, "%s", cand);
+            return true;
+        }
     }
     return false;
 }
@@ -2059,37 +2065,53 @@ static bool resolve_optional_staged_target(const BenchTarget *bt, const char *ro
                                            char *out_path, size_t out_cap) {
     if (strcmp(bt->id, "whisper-small") == 0) {
         static const char *const ALTS[] = { "bench_models/whisper-small", "audio/whisper-small", "whisper/whisper-small" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
     }
     if (strcmp(bt->id, "whisper-large-v3-turbo") == 0) {
         static const char *const ALTS[] = { "bench_models/whisper-large-v3-turbo", "audio/whisper-large-v3-turbo", "whisper/whisper-large-v3-turbo" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
     }
     if (strcmp(bt->id, "kokoro-82m") == 0) {
         static const char *const ALTS[] = { "bench_models/kokoro-82m", "audio/kokoro-82m", "tts/kokoro-82m" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
     }
     if (strcmp(bt->id, "wan21-1.3b-t2v") == 0) {
         static const char *const ALTS[] = { "bench_models/wan2.1-t2v-1.3b", "video/wan2.1-t2v-1.3b", "Wan2.1-T2V-1.3B-Diffusers" };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 3u, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "anima-edit") == 0) {
+        static const char *const ALTS[] = { "bench_models/anima-gem-2.9b" };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), false, out_path, out_cap);
     }
     if (strcmp(bt->id, "bge-small-embed") == 0) {
         static const char *const ALTS[] = {
-            "bench_models/bge-small-en-v1.5-f32.gguf",
+            "bge-small-en-v1.5-f32.gguf",
             "bench_models/bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
-            "bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
+            "bench_models/bge-small-en-v1.5-f32.gguf",
+            "embeddings/bge-small-en-v1.5/bge-small-en-v1.5-f32.gguf",
             "embeddings/bge-small-en-v1.5-f32.gguf"
         };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 4u, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap);
     }
     if (strcmp(bt->id, "minilm-rerank") == 0) {
         static const char *const ALTS[] = {
-            "bench_models/ms-marco-MiniLM-L-6-v2-f32.gguf",
-            "bench_models/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "ms-marco-MiniLM-L-6-v2-f32.gguf",
             "ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
-            "rerank/ms-marco-MiniLM-L-6-v2-f32.gguf"
+            "rerankers/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "rerank/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "rerank/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "bench_models/rerankers/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "bench_models/ms-marco-MiniLM-L-6-v2/ms-marco-MiniLM-L-6-v2-f32.gguf",
+            "bench_models/ms-marco-MiniLM-L-6-v2-f32.gguf"
         };
-        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, 4u, out_path, out_cap);
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap);
+    }
+    if (strcmp(bt->id, "ernie-0.3b-lora-train") == 0) {
+        static const char *const ALTS[] = {
+            "ernie-4.5-0.3b/ERNIE-4.5-0.3B-PT-Q8_0.gguf",
+            "ERNIE-4.5-0.3B-PT-Q8_0.gguf"
+        };
+        return resolve_bench_candidate_path(root, bt->rel_gguf, ALTS, sizeof(ALTS) / sizeof(ALTS[0]), true, out_path, out_cap);
     }
     snprintf(out_path, out_cap, "%s/%s", root, bt->rel_gguf);
     return path_exists(out_path);
@@ -2415,8 +2437,8 @@ static int run_wan21_target_json(const BenchTarget *bt, const char *root, int ru
 
 static int run_anima_edit_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
     char model_dir[1024];
-    snprintf(model_dir, sizeof(model_dir), "%s/%s", root, bt->rel_gguf);
-    if (!tripi_anima_is_model_dir(model_dir)) {
+    if (!resolve_optional_staged_target(bt, root, model_dir, sizeof(model_dir)) ||
+        !tripi_anima_is_model_dir(model_dir)) {
         fprintf(stderr, "[bench] SKIP %-28s (Anima model dir not found)\n", bt->id);
         return 2;
     }
@@ -2887,8 +2909,7 @@ static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root
 
 static int run_lora_train_target_json(const BenchTarget *bt, const char *root, int runs, TriPiJsonBuf *jb) {
     char gguf_path[1024];
-    snprintf(gguf_path, sizeof(gguf_path), "%s/%s", root, bt->rel_gguf);
-    if (!file_exists(gguf_path)) {
+    if (!resolve_optional_staged_target(bt, root, gguf_path, sizeof(gguf_path)) || !file_exists(gguf_path)) {
         fprintf(stderr, "[bench] SKIP %-28s (base GGUF not found)\n", bt->id);
         return 2;
     }

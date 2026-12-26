@@ -191,7 +191,28 @@ static int dr_bind_cix(TriPiDrafter *dr, const char *spv_dir, char *err, size_t 
     return 0;
 }
 
+/* Drafter kernel dimension limits (kept strictly synchronized with DF_MAX_* in csrc/tripi_dflash2.inc) */
+#define TRIPI_DRAFTER_MAX_NL    8
+#define TRIPI_DRAFTER_MAX_H     8192
+#define TRIPI_DRAFTER_MAX_FF    20480
+#define TRIPI_DRAFTER_MAX_AUX   16
+#define TRIPI_DRAFTER_MAX_K     131072u /* Up to 16 * 8192 (covers Muse Glimmer 30B: 5 * 6656 = 33280) */
+#define TRIPI_DRAFTER_MAX_B     16
+#define TRIPI_DRAFTER_MAX_TOPK  32
+#define TRIPI_DRAFTER_MAX_RANK  512
+
+static bool dr_mul_le_size(size_t a, size_t b, size_t limit, size_t *out) {
+    if (a == 0u || b == 0u) {
+        if (out) *out = 0u;
+        return true;
+    }
+    if (a > limit / b) return false;
+    if (out) *out = a * b;
+    return true;
+}
+
 static size_t dr_packed_bytes(int N, int K, int fmt) {
+    if (N <= 0 || K <= 0) return 0u;
     if (fmt == 2) return (size_t)(N / 4) * (size_t)(K / 64) * 160u; /* Q4_g32 */
     if (fmt == 1) return (size_t)(N / 4) * (size_t)(K / 256) * 528u; /* Q4_g128 */
     return (size_t)(N / 4) * (size_t)(K / 64) * 272u;               /* Q8_i8mm4 */
@@ -199,6 +220,7 @@ static size_t dr_packed_bytes(int N, int K, int fmt) {
 
 static uint8_t *dr_pack_q8_mat(TriPiDrafter *dr, const int8_t *wq, const uint16_t *ws, int N, int K, int fmt) {
     size_t sz = dr_packed_bytes(N, K, fmt);
+    if (sz == 0u) return NULL;
     uint8_t *dst = (uint8_t *)dr_alloc64(sz);
     if (!dst) return NULL;
     if (fmt == 1) dr->pack_q4_gsq(wq, ws, N, K, dst);
@@ -219,8 +241,14 @@ static int dr_st_cat_q8(const TriPiSafetensors *sf, const char *const *names, in
     }
     if (total_N <= 0 || K <= 0 || (K & 31) != 0) return -1;
     int nb = K / 32;
-    int8_t   *wq = (int8_t *)dr_alloc64((size_t)total_N * (size_t)K);
-    uint16_t *ws = (uint16_t *)dr_alloc64((size_t)total_N * (size_t)nb * sizeof(uint16_t));
+    size_t q_bytes = 0u, s_elems = 0u, s_bytes = 0u;
+    if (!dr_mul_le_size((size_t)total_N, (size_t)K, SIZE_MAX - 64u, &q_bytes) ||
+        !dr_mul_le_size((size_t)total_N, (size_t)nb, SIZE_MAX / sizeof(uint16_t), &s_elems) ||
+        !dr_mul_le_size(s_elems, sizeof(uint16_t), SIZE_MAX - 64u, &s_bytes)) {
+        return -1;
+    }
+    int8_t   *wq = (int8_t *)dr_alloc64(q_bytes);
+    uint16_t *ws = (uint16_t *)dr_alloc64(s_bytes);
     if (!wq || !ws) { free(wq); free(ws); return -1; }
 
     int cur_r = 0;
@@ -265,8 +293,14 @@ static int dr_gguf_cat_q8(const TriPiGguf *gf, const char *const *names, int n_n
     }
     if (total_N <= 0 || K <= 0 || (K & 31) != 0) return -1;
     int nb = K / 32;
-    int8_t   *wq = (int8_t *)dr_alloc64((size_t)total_N * (size_t)K);
-    uint16_t *ws = (uint16_t *)dr_alloc64((size_t)total_N * (size_t)nb * sizeof(uint16_t));
+    size_t q_bytes = 0u, s_elems = 0u, s_bytes = 0u;
+    if (!dr_mul_le_size((size_t)total_N, (size_t)K, SIZE_MAX - 64u, &q_bytes) ||
+        !dr_mul_le_size((size_t)total_N, (size_t)nb, SIZE_MAX / sizeof(uint16_t), &s_elems) ||
+        !dr_mul_le_size(s_elems, sizeof(uint16_t), SIZE_MAX - 64u, &s_bytes)) {
+        return -1;
+    }
+    int8_t   *wq = (int8_t *)dr_alloc64(q_bytes);
+    uint16_t *ws = (uint16_t *)dr_alloc64(s_bytes);
     if (!wq || !ws) { free(wq); free(ws); return -1; }
 
     int cur_r = 0;
@@ -413,8 +447,11 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     const TriPiGgufTensor *t_d2t = tripi_gguf_find_tensor(dg, "d2t");
     const TriPiGgufTensor *t_mk1 = tripi_gguf_find_tensor(dg, "markov_w1.weight");
     const TriPiGgufKv *tl_kv = tripi_gguf_find_kv(dg, "dflash.target_layers");
-    if (nl <= 0 || nl > 32 || H <= 0 || FF <= 0 || NH <= 0 || !t_d2t || !t_mk1 ||
-        !tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > 16) {
+    if (nl <= 0 || nl > TRIPI_DRAFTER_MAX_NL || H <= 0 || H > TRIPI_DRAFTER_MAX_H ||
+        FF <= 0 || FF > TRIPI_DRAFTER_MAX_FF || NH <= 0 || NKV <= 0 || (NH % NKV) != 0 ||
+        HD <= 0 || (HD % 8) != 0 || HD > TRIPI_DRAFTER_MAX_H ||
+        B <= 0 || B > TRIPI_DRAFTER_MAX_B || !t_d2t || !t_mk1 ||
+        !tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > TRIPI_DRAFTER_MAX_AUX) {
         tripi_gguf_close(dg);
         dr_set_err(err, err_cap, "invalid DSpark GGUF metadata or tensors");
         return -1;
@@ -423,6 +460,15 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     int hN   = (int)t_d2t->dims[0];
     int rank = (int)t_mk1->dims[0];
     int n_aux = (int)tl_kv->v.arr.count;
+    size_t aux_dim = 0u, attn_dim = 0u;
+    if (!dr_mul_le_size((size_t)n_aux, (size_t)H, TRIPI_DRAFTER_MAX_K, &aux_dim) ||
+        !dr_mul_le_size((size_t)NH, (size_t)HD, TRIPI_DRAFTER_MAX_K, &attn_dim) ||
+        aux_dim == 0u || attn_dim == 0u) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "drafter concatenated aux/attn dimension exceeds kernel limit (%u)",
+                   (unsigned)TRIPI_DRAFTER_MAX_K);
+        return -1;
+    }
 
     dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
@@ -671,11 +717,12 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
                    ? 1 : (int)tripi_gguf_arch_i64(dg, "attention.causal", 0);
     (void)arch;
 
-    if (nl <= 0 || nl > 8 || H <= 0 || H > 8192 || FF <= 0 || FF > 20480 ||
-        NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 || (HD % 8) != 0 ||
-        B <= 0 || B > 16 || mask_id < 0 ||
-        (has_conv && (conv_g <= 0 || (H % conv_g) != 0 || topk <= 0 || topk > 32)) ||
-        (has_conv && has_sel && (rank <= 0 || rank > 512 || (rank % 4) != 0))) {
+    if (nl <= 0 || nl > TRIPI_DRAFTER_MAX_NL || H <= 0 || H > TRIPI_DRAFTER_MAX_H ||
+        FF <= 0 || FF > TRIPI_DRAFTER_MAX_FF ||
+        NH <= 0 || NKV <= 0 || (NH % NKV) != 0 || HD <= 0 || (HD % 8) != 0 || HD > TRIPI_DRAFTER_MAX_H ||
+        B <= 0 || B > TRIPI_DRAFTER_MAX_B || mask_id < 0 ||
+        (has_conv && (conv_g <= 0 || (H % conv_g) != 0 || topk <= 0 || topk > TRIPI_DRAFTER_MAX_TOPK)) ||
+        (has_conv && has_sel && (rank <= 0 || rank > TRIPI_DRAFTER_MAX_RANK || (rank % 4) != 0))) {
         tripi_gguf_close(dg);
         dr_set_err(err, err_cap, "invalid drafter GGUF dimensions (nl=%d H=%d FF=%d NH=%d NKV=%d HD=%d B=%d conv_g=%d topk=%d rank=%d)",
                    nl, H, FF, NH, NKV, HD, B, conv_g, topk, rank);
@@ -689,15 +736,19 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     }
 
     const TriPiGgufKv *tl_kv = tripi_gguf_arch_kv(dg, "target_layers");
-    if (!tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > 16) {
+    if (!tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > TRIPI_DRAFTER_MAX_AUX) {
         tripi_gguf_close(dg);
         dr_set_err(err, err_cap, "drafter GGUF missing target_layers array");
         return -1;
     }
     int n_aux = (int)tl_kv->v.arr.count;
-    if ((size_t)n_aux * (size_t)H > 32768u || (size_t)NH * (size_t)HD > 32768u) {
+    size_t aux_dim = 0u, attn_dim = 0u;
+    if (!dr_mul_le_size((size_t)n_aux, (size_t)H, TRIPI_DRAFTER_MAX_K, &aux_dim) ||
+        !dr_mul_le_size((size_t)NH, (size_t)HD, TRIPI_DRAFTER_MAX_K, &attn_dim) ||
+        aux_dim == 0u || attn_dim == 0u) {
         tripi_gguf_close(dg);
-        dr_set_err(err, err_cap, "drafter concatenated aux/attn dimension exceeds kernel limit (32768)");
+        dr_set_err(err, err_cap, "drafter concatenated aux/attn dimension exceeds kernel limit (%u)",
+                   (unsigned)TRIPI_DRAFTER_MAX_K);
         return -1;
     }
     bool target_is_gemma4 = (target_gguf && strcmp(tripi_gguf_arch(target_gguf), "gemma4") == 0);
@@ -1005,12 +1056,24 @@ static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const Tri
         layer_off = 1;
     }
     size_t raw_l_len = tripi_json_len(raw_l);
-    if (!raw_l || raw_l->type != TRIPI_JSON_ARRAY || raw_l_len == 0 || raw_l_len > 16 || nl <= 0 || nl > 32) {
+    if (!raw_l || raw_l->type != TRIPI_JSON_ARRAY || raw_l_len == 0 || raw_l_len > TRIPI_DRAFTER_MAX_AUX ||
+        nl <= 0 || nl > TRIPI_DRAFTER_MAX_NL || H <= 0 || H > TRIPI_DRAFTER_MAX_H ||
+        FF <= 0 || FF > TRIPI_DRAFTER_MAX_FF || NH <= 0 || NKV <= 0 || (NH % NKV) != 0 ||
+        HD <= 0 || (HD % 8) != 0 || HD > TRIPI_DRAFTER_MAX_H || B <= 0 || B > TRIPI_DRAFTER_MAX_B) {
         tripi_st_close(sf); tripi_json_free(cfg);
         dr_set_err(err, err_cap, "invalid drafter config in %s", dir);
         return -1;
     }
     int n_aux = (int)raw_l_len;
+    size_t aux_dim = 0u, attn_dim = 0u;
+    if (!dr_mul_le_size((size_t)n_aux, (size_t)H, TRIPI_DRAFTER_MAX_K, &aux_dim) ||
+        !dr_mul_le_size((size_t)NH, (size_t)HD, TRIPI_DRAFTER_MAX_K, &attn_dim) ||
+        aux_dim == 0u || attn_dim == 0u) {
+        tripi_st_close(sf); tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "drafter concatenated aux/attn dimension exceeds kernel limit (%u)",
+                   (unsigned)TRIPI_DRAFTER_MAX_K);
+        return -1;
+    }
     dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
     dr->info.mask_id = mask_id;
