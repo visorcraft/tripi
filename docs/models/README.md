@@ -1,6 +1,6 @@
 # TriPi Model Guides
 
-[TriPi Documentation](../../README.md) | [Docs Index](../README.md) | [Quick Start](../QUICKSTART.md) | [Benchmarks](../BENCHMARKS.md)
+[README](../../README.md) · [Docs Index](../README.md) · [Quick Start](../QUICKSTART.md) · [Benchmarks](../BENCHMARKS.md) · [Raw Scoreboard JSON](../../bench/scoreboard.json)
 
 Per-model setup, NPU/NVMe preparation, verified 32 GB CIX P1 (`Sky1 / CD8180`, LPDDR5, `./scripts/perf_mode.sh on`) speed trade-offs from [`bench/scoreboard.json`](../../bench/scoreboard.json) (**`37` models / `113` targets**: `96` live `v2.0.0` `runs=3` targets + `17` preserved historical targets, `0` skipped, `0` failed), and model-specific gotchas for all 37 supported models.
 
