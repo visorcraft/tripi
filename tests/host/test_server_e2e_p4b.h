@@ -2318,6 +2318,16 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
                   "K1 Stage-0 range readback before reindex (body=%s)", r.body ? r.body : "");
             http_resp_free(&r);
 
+            /* R4 + episodic search-cache check: /v1/recall/query finds ingested persistent 'r' BEFORE reindex */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hdr_a,
+                                   "{\"query\":\"LINE_R1\",\"top_k\":4,"
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\",\"allow_repo\":false}}",
+                                   &r) == 0 &&
+                  r.status == 200 && r.body != NULL && strstr(r.body, "LINE_R1") != NULL,
+                  "K1 R4 /v1/recall/query finds ingested persistent read_file BEFORE reindex (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
             /* Admin /v1/recall/reindex S1 path confinement checks: /etc, ../ traversal, symlink escape -> 403 */
             CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm,
                                    "{\"path\":\"/etc\"}", &r) == 0 &&
@@ -2368,6 +2378,18 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
                   r.status == 404, "K1 id_r ('r' src/mod.c) invalidated -> 404 (got %d)", r.status);
             http_resp_free(&r);
 
+            /* R4: /v1/recall/query MUST NO LONGER return stale invalidated persistent 'r' (MongrelDB + episodic cache) */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hdr_a,
+                                   "{\"query\":\"LINE_R1\",\"top_k\":4,"
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\",\"allow_repo\":false}}",
+                                   &r) == 0 &&
+                  r.status == 200 && r.body != NULL &&
+                  strstr(r.body, "\"count\":0") != NULL &&
+                  strstr(r.body, "LINE_R1") == NULL,
+                  "K1 R4 /v1/recall/query no longer returns invalidated persistent 'r' (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
             snprintf(rr_buf, sizeof(rr_buf),
                      "{\"archive_id\":\"%s\",\"start_line\":1,\"end_line\":1,"
                      "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", id_e);
@@ -2402,6 +2424,15 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
                   strstr(r.body, "TEST_PASS_1\\nTEST_PASS_2\\n") != NULL &&
                   strstr(r.body, "\"invalidation_class\":\"ephemeral_snapshot\"") != NULL,
                   "K1 ephemeral 't' SURVIVED full reindex with exact bytes -> 200 (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hdr_a,
+                                   "{\"query\":\"TEST_PASS_1\",\"top_k\":4,"
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\",\"allow_repo\":false}}",
+                                   &r) == 0 &&
+                  r.status == 200 && r.body != NULL && strstr(r.body, "TEST_PASS_1") != NULL,
+                  "K1 R4 ephemeral 't' STILL queryable in MongrelDB after full reindex (got %d body=%s)",
                   r.status, r.body ? r.body : "");
             http_resp_free(&r);
 

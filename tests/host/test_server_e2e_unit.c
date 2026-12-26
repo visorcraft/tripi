@@ -5641,6 +5641,21 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
             }
             http_resp_free(&r);
 
+            /* 2g. R8.4: Cross-family DELETE MUST return 409 Conflict and leave the resident handle intact! */
+            char xfam_del_path[160];
+            snprintf(xfam_del_path, sizeof(xfam_del_path), "%s%s", fams[1 - fi][3], fams[fi][5]);
+            CHECK(e2e_http_request(port, false, NULL, "DELETE", xfam_del_path, ten_hdr, NULL, &r) == 0 &&
+                  r.status == 409,
+                  "Q %s cross-family DELETE via %s -> 409 Conflict (got %d body=%s)",
+                  fams[fi][0], fams[1 - fi][3], r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+            const char *xfam_rev_hdr = "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Hybrid-Revoke: 1\r\n";
+            CHECK(e2e_http_request(port, false, NULL, "DELETE", xfam_del_path, xfam_rev_hdr, NULL, &r) == 0 &&
+                  r.status == 409,
+                  "Q %s cross-family forced revoke via %s -> 409 Conflict (got %d body=%s)",
+                  fams[fi][0], fams[1 - fi][3], r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
             /* 3. Non-streaming chat continuation (zero-copy ref!) -> tripi_stats.hybrid_state_restored == true */
             char chat_req[1024];
             snprintf(chat_req, sizeof(chat_req),
@@ -5973,7 +5988,137 @@ static void run_server_sec_remediation_e2e_suite(const char *workdir, const char
         CHECK(tripi_server_app_shutdown(app) == 0, "Suite R2 shutdown");
     }
 
-    printf("  [PASS] Suite R Live Server Security Remediation (S1/S2/S3/S5)\n");
+    /* R3: Non-episodic (direct ToolOutputArchive + MongrelDB RecallStore) R4 E2E:
+     * POST /v1/recall/compress (ingest=true default, persistent read tool) ->
+     * POST /v1/recall/query finds it -> POST /v1/recall/reindex ->
+     * POST /v1/recall/query NO LONGER returns the stale compressed tool doc
+     * (while ephemeral snapshot tool doc remains queryable)! */
+    {
+        static const char k_r3_adm[] = "sk-suite-r3-admin-9001";
+        static const char k_r3_usr[] = "sk-suite-r3-user-9002";
+        char ha[65], hu[65];
+        tripi_sha256_bytes_hex(k_r3_adm, strlen(k_r3_adm), ha);
+        tripi_sha256_bytes_hex(k_r3_usr, strlen(k_r3_usr), hu);
+
+        char auth_path[512], recall_dir[512], idx_dir[512], src_file[600];
+        snprintf(auth_path,  sizeof(auth_path),  "%s/suite_r3_auth.json", workdir);
+        snprintf(recall_dir, sizeof(recall_dir), "%s/suite_r3_recall",    workdir);
+        snprintf(idx_dir,    sizeof(idx_dir),    "%s/suite_r3_repo_src",  workdir);
+        (void)mkdir(idx_dir, 0700);
+        snprintf(src_file, sizeof(src_file), "%s/stale_mod.c", idx_dir);
+        FILE *sfp = fopen(src_file, "wb");
+        REQUIRE(sfp != NULL, "R3 write repo file");
+        fputs("int r3_repo_marker_symbol = 777;\n", sfp);
+        fclose(sfp);
+
+        FILE *afp = fopen(auth_path, "wb");
+        REQUIRE(afp != NULL, "R3 write auth config");
+        fprintf(afp,
+                "{\"version\":1,\"keys\":["
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"ops\",\"key_id\":\"k-r3-adm\","
+                "\"scopes\":[\"admin\",\"inference\"],\"rpm\":100,\"max_concurrent\":8,\"tpm\":100000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"tenant-r3\",\"key_id\":\"k-r3-usr\","
+                "\"scopes\":[\"inference\"],\"rpm\":100,\"max_concurrent\":8,\"tpm\":100000}"
+                "]}\n", ha, hu);
+        fclose(afp);
+
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        char cat_json[1024];
+        snprintf(cat_json, sizeof(cat_json),
+                 "{\"ram_budget_bytes\":1073741824,\"models\":["
+                 "{\"id\":\"r3-model\",\"model_path\":\"%s\",\"role\":\"chat\","
+                 "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}", gguf_path);
+        REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0, "R3 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog                 = &cat;
+        cfg.backend_factory         = &bf;
+        cfg.auth_config_path        = auth_path;
+        cfg.enable_admin            = true;
+        cfg.recall_dir              = recall_dir;
+        cfg.recall_index_dir        = idx_dir;
+        cfg.recall_mongrel_lib_path = "@self";
+        cfg.recall_overwrite        = true;
+        cfg.episodic_cfg.enabled    = false;
+
+        TriPiServerApp *app = NULL;
+        uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "R3 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "R3 bind: %s", err);
+
+        char hadm[256], husr[256];
+        snprintf(hadm, sizeof(hadm), "Authorization: Bearer %s\r\n", k_r3_adm);
+        snprintf(husr, sizeof(husr), "Authorization: Bearer %s\r\n", k_r3_usr);
+        HttpResp r;
+
+        /* 1. Compress persistent read_file (ingest defaults to true) + ephemeral pytest */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", husr,
+                               "{\"tool_name\":\"read_file\",\"source_path\":\"src/stale_mod.c\","
+                               "\"text\":\"R4_STALE_TOOL_DOC_SENTINEL_9981 line one\\nline two\\n\","
+                               "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-r3\"}}", &r) == 0 &&
+              r.status == 200 && r.body != NULL &&
+              strstr(r.body, "\"invalidation_class\":\"persistent_workspace\"") != NULL,
+              "R3 R4 compress persistent read_file -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", husr,
+                               "{\"tool_name\":\"pytest\","
+                               "\"text\":\"R4_EPHEMERAL_TEST_SENTINEL_9982 passed 10/10\\n\","
+                               "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-r3\"}}", &r) == 0 &&
+              r.status == 200 && r.body != NULL &&
+              strstr(r.body, "\"invalidation_class\":\"ephemeral_snapshot\"") != NULL,
+              "R3 R4 compress ephemeral pytest -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* 2. Before reindex: /v1/recall/query finds the persistent compressed tool doc */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", husr,
+                               "{\"query\":\"R4_STALE_TOOL_DOC_SENTINEL_9981\",\"top_k\":4,"
+                               "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-r3\",\"allow_repo\":false}}",
+                               &r) == 0 &&
+              r.status == 200 && r.body != NULL &&
+              strstr(r.body, "R4_STALE_TOOL_DOC_SENTINEL_9981") != NULL,
+              "R3 R4 /v1/recall/query finds persistent tool doc before reindex (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* 3. Admin /v1/recall/reindex invalidates persistent tool doc in BOTH ToolOutputArchive & MongrelDB */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hadm, "{}", &r) == 0 &&
+              r.status == 200 && r.body != NULL &&
+              strstr(r.body, "\"invalidated_persistent_tool_entries\":1") != NULL,
+              "R3 R4 admin /v1/recall/reindex -> 200 invalidated=1 (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* 4. After reindex: /v1/recall/query NO LONGER returns the stale persistent compressed tool doc! */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", husr,
+                               "{\"query\":\"R4_STALE_TOOL_DOC_SENTINEL_9981\",\"top_k\":4,"
+                               "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-r3\",\"allow_repo\":false}}",
+                               &r) == 0 &&
+              r.status == 200 && r.body != NULL &&
+              strstr(r.body, "\"count\":0") != NULL &&
+              strstr(r.body, "R4_STALE_TOOL_DOC_SENTINEL_9981") == NULL,
+              "R3 R4 /v1/recall/query NO LONGER returns stale persistent tool doc after reindex (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* 5. Ephemeral snapshot tool doc MUST still be returned by /v1/recall/query! */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", husr,
+                               "{\"query\":\"R4_EPHEMERAL_TEST_SENTINEL_9982\",\"top_k\":4,"
+                               "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-r3\",\"allow_repo\":false}}",
+                               &r) == 0 &&
+              r.status == 200 && r.body != NULL &&
+              strstr(r.body, "R4_EPHEMERAL_TEST_SENTINEL_9982") != NULL,
+              "R3 R4 ephemeral pytest tool doc survives reindex in MongrelDB (got %d body=%s)",
+              r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "Suite R3 shutdown");
+    }
+
+    printf("  [PASS] Suite R Live Server Security Remediation (S1/S2/S3/S5/R4)\n");
 }
 
 int main(int argc, char **argv) {

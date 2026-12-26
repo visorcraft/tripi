@@ -2799,16 +2799,14 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         return;
     }
     char real_root[PATH_MAX];
-    if (!realpath(srv->recall_index_dir, real_root)) {
+    if (tripi_recall_path_within_root(srv->recall_index_dir, NULL,
+                                      real_root, sizeof(real_root)) != 0) {
         tripi_json_free(j);
         (void)send_http_error(conn, 403, "Forbidden",
                               "configured --index-dir could not be canonicalized");
         return;
     }
     size_t root_len = strlen(real_root);
-    while (root_len > 1u && real_root[root_len - 1u] == '/') {
-        real_root[--root_len] = '\0';
-    }
 
     char real_target[PATH_MAX];
     if (req_path && req_path_len > 0u) {
@@ -2818,38 +2816,23 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
                                   "reindex 'path' traversal outside --index-dir is forbidden");
             return;
         }
-        char cand[PATH_MAX];
-        int cn = (req_path[0] == '/')
-               ? snprintf(cand, sizeof(cand), "%s", req_path)
-               : snprintf(cand, sizeof(cand), "%s/%s", real_root, req_path);
-        if (cn <= 0 || (size_t)cn >= sizeof(cand)) {
-            tripi_json_free(j);
-            (void)send_http_error(conn, 400, "Bad Request", "reindex 'path' exceeds PATH_MAX");
-            return;
-        }
-        if (!realpath(cand, real_target)) {
-            int saved = errno;
-            tripi_json_free(j);
+        int prc = tripi_recall_path_within_root(real_root, req_path,
+                                                real_target, sizeof(real_target));
+        if (prc != 0) {
             bool outside_abs = (req_path[0] == '/' &&
                                 !(strcmp(req_path, real_root) == 0 ||
                                   (strncmp(req_path, real_root, root_len) == 0 &&
                                    (root_len == 1u ? req_path[0] == '/' : req_path[root_len] == '/'))));
-            if (outside_abs || saved == EACCES || saved == ELOOP) {
+            tripi_json_free(j);
+            if (prc == -ENAMETOOLONG) {
+                (void)send_http_error(conn, 400, "Bad Request", "reindex 'path' exceeds PATH_MAX");
+            } else if (prc == -EACCES || outside_abs) {
                 (void)send_http_error(conn, 403, "Forbidden",
                                       "reindex 'path' escapes configured --index-dir");
             } else {
                 (void)send_http_error(conn, 400, "Bad Request",
                                       "failed to resolve reindex 'path' inside --index-dir");
             }
-            return;
-        }
-        bool contained = (strcmp(real_target, real_root) == 0) ||
-                         (strncmp(real_target, real_root, root_len) == 0 &&
-                          (root_len == 1u ? real_target[0] == '/' : real_target[root_len] == '/'));
-        if (!contained) {
-            tripi_json_free(j);
-            (void)send_http_error(conn, 403, "Forbidden",
-                                  "reindex 'path' escapes configured --index-dir");
             return;
         }
     } else {
@@ -2935,8 +2918,12 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         int rrc = tripi_episodic_on_repo_reindex(srv->episodic, ipref, &archive_repo_gen);
         if (rrc >= 0) invalidated_persistent = rrc;
     } else if (srv->archive) {
-        int rrc = tripi_tool_archive_invalidate_persistent(srv->archive, ipref, &archive_repo_gen);
+        int rrc = tripi_tool_archive_invalidate_persistent_ex(
+            srv->archive, ipref, srv->recall, &archive_repo_gen);
         if (rrc >= 0) invalidated_persistent = rrc;
+    }
+    if (srv->recall && (invalidated_persistent > 0 || srv->archive != NULL)) {
+        (void)tripi_recall_plan_sync_all(srv->recall);
     }
 
     pthread_mutex_lock(&srv->stat_mu);
@@ -9591,7 +9578,7 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
 }
 
 static void handle_hybrid_state_delete(ServerState *srv, TriPiHttpConn *conn, const TriPiHttpReq *req,
-                                       const char *prefix) {
+                                       TriPiHybridFamily family, const char *prefix) {
     char err[256] = {0};
     char tenant[TRIPI_HYBRID_TENANT_MAX_LEN + 1u];
     char handle[TRIPI_HYBRID_HANDLE_MAX_LEN + 1u];
@@ -9630,8 +9617,23 @@ static void handle_hybrid_state_delete(ServerState *srv, TriPiHttpConn *conn, co
 
     TriPiHybridDeleteResult dres;
     memset(&dres, 0, sizeof(dres));
-    bool deleted = tripi_hybrid_cache_release_or_delete(srv->hybrid_cache, tenant, handle,
-                                                        force_revoke, &dres);
+    TriPiHybridStatus st = tripi_hybrid_cache_release_or_delete_family(
+        srv->hybrid_cache, tenant, handle, family, force_revoke, &dres);
+    if (st == TRIPI_HYBRID_ERR_CROSS_FAMILY) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "page handle belongs to another hybrid-state family (route expects %s)",
+                 tripi_hybrid_family_name(family));
+        (void)send_http_error(conn, 409, "Conflict", msg);
+        return;
+    }
+    if (st != TRIPI_HYBRID_OK && st != TRIPI_HYBRID_ERR_NOT_FOUND) {
+        int http_st = tripi_hybrid_status_http(st);
+        (void)send_http_error(conn, http_st, server_http_status_text(http_st),
+                              tripi_hybrid_status_str(st));
+        return;
+    }
+    bool deleted = (st == TRIPI_HYBRID_OK && dres.deleted);
 
     TriPiJsonBuf jb;
     tripi_jb_init(&jb, 256u);
@@ -9654,7 +9656,8 @@ static void route_hybrid_cascade_load(TriPiHttpConn *conn, const TriPiHttpReq *r
     handle_hybrid_state_load((ServerState *)ctx, conn, req, TRIPI_HYBRID_FAMILY_CASCADE);
 }
 static void route_hybrid_cascade_delete(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
-    handle_hybrid_state_delete((ServerState *)ctx, conn, req, "/v1/hybridstate/cascade/pages/");
+    handle_hybrid_state_delete((ServerState *)ctx, conn, req,
+                               TRIPI_HYBRID_FAMILY_CASCADE, "/v1/hybridstate/cascade/pages/");
 }
 static void route_hybrid_qwen4_capture(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
     handle_hybrid_state_capture((ServerState *)ctx, conn, req, TRIPI_HYBRID_FAMILY_QWEN4);
@@ -9663,7 +9666,8 @@ static void route_hybrid_qwen4_load(TriPiHttpConn *conn, const TriPiHttpReq *req
     handle_hybrid_state_load((ServerState *)ctx, conn, req, TRIPI_HYBRID_FAMILY_QWEN4);
 }
 static void route_hybrid_qwen4_delete(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
-    handle_hybrid_state_delete((ServerState *)ctx, conn, req, "/v1/hybridstate/qwen4/pages/");
+    handle_hybrid_state_delete((ServerState *)ctx, conn, req,
+                               TRIPI_HYBRID_FAMILY_QWEN4, "/v1/hybridstate/qwen4/pages/");
 }
 
 static void route_mkkv_page_put(TriPiHttpConn *conn, const TriPiHttpReq *req, void *ctx) {
@@ -12814,7 +12818,8 @@ static int server_init_router(ServerState *srv) {
     srv->router.on_request_ctx = srv;
 
     /* T1 hybrid-state page cache (header defaults: bounded bytes + entries;
-     * R3(b): cap single-tenant share to 50% when auth is enabled so one tenant cannot starve others). */
+     * R3(b): cap single-tenant share to 50% when auth is enabled so one tenant cannot starve others,
+     * and expire abandoned explicit leases after TRIPI_HYBRID_LEASE_TTL_MS (default 300000 ms; 0 disables)). */
     if (!srv->hybrid_cache) {
         size_t hc_max = (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES;
         srv->hybrid_cache = tripi_hybrid_cache_create(hc_max, 0u);
@@ -12822,6 +12827,17 @@ static int server_init_router(ServerState *srv) {
         if (tripi_auth_mode(&srv->auth) != TRIPI_AUTH_MODE_NONE) {
             tripi_hybrid_cache_set_tenant_limits(srv->hybrid_cache, hc_max / 2u, 32u);
         }
+        uint64_t lease_ttl_ms = 300000ULL;
+        const char *ttl_env = getenv("TRIPI_HYBRID_LEASE_TTL_MS");
+        if (ttl_env && ttl_env[0] >= '0' && ttl_env[0] <= '9') {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long parsed = strtoull(ttl_env, &end, 10);
+            if (errno == 0 && end != ttl_env && *end == '\0') {
+                lease_ttl_ms = (uint64_t)parsed;
+            }
+        }
+        tripi_hybrid_cache_set_lease_ttl_ms(srv->hybrid_cache, lease_ttl_ms);
     }
 
     /* OpenAI + TriPi endpoints (every registration checked; reject duplicate/shadow/overflow) */

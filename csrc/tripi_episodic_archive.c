@@ -3438,10 +3438,11 @@ int tripi_episodic_on_repo_reindex(
     }
 
     int invalidated = 0;
-    /* Strict lock DAG: tool_archive acquires its own mutex, so invoke BEFORE arch->mu. */
+    /* Strict lock DAG: tool_archive acquires its own mutex, so invoke BEFORE arch->mu.
+     * MongrelDB deletions inside tripi_tool_archive_invalidate_persistent_ex run outside tool_archive->mu. */
     if (arch->ops.tool_archive) {
-        int rc = tripi_tool_archive_invalidate_persistent(
-            arch->ops.tool_archive, path_prefix_opt, out_repo_gen);
+        int rc = tripi_tool_archive_invalidate_persistent_ex(
+            arch->ops.tool_archive, path_prefix_opt, arch->ops.recall_store, out_repo_gen);
         if (rc < 0) return rc;
         invalidated = rc;
     }
@@ -3450,7 +3451,17 @@ int tripi_episodic_on_repo_reindex(
     size_t cleared = 0u;
     for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
         EpSearchCacheSlot *sl = &arch->search_cache[i];
-        if (!sl->valid || !sl->tracks_repo) continue;
+        if (!sl->valid) continue;
+        bool drop = sl->tracks_repo;
+        if (!drop && arch->ops.tool_archive) {
+            for (int h = 0; h < sl->n_hits; h++) {
+                if (strncmp(sl->hits[h].doc_id, "tool:", 5u) == 0) {
+                    drop = true;
+                    break;
+                }
+            }
+        }
+        if (!drop) continue;
         ep_search_cache_slot_clear(sl);
         cleared++;
     }
