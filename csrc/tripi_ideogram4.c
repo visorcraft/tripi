@@ -1683,12 +1683,68 @@ typedef struct {
     I4RawTensor *tensors;
     size_t       n_tensors;
     size_t       cap_tensors;
+    size_t      *hash_slots;
+    size_t       hash_cap;
 } I4WeightArchive;
+
+#define I4_MAX_SHARDS         1024
+#define I4_MAX_TENSORS        262144ULL
+#define I4_MAX_GGUF_KV        262144ULL
+#define I4_MAX_GGUF_ARRAY     16777216ULL
+#define I4_MAX_GGUF_NAME_LEN  65536ULL
+#define I4_MAX_GGUF_STR_LEN   (64ULL * 1024ULL * 1024ULL)
+#define I4_MAX_GGUF_DEPTH     8
+#define I4_MAX_JSON_DEPTH     64
+
+static inline bool i4_u64_add_ok(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_add_overflow(a, b, out);
+}
+
+static inline bool i4_u64_mul_ok(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static inline bool i4_sz_add_ok(size_t a, size_t b, size_t *out) {
+    return !__builtin_add_overflow(a, b, out);
+}
+
+static inline bool i4_sz_mul_ok(size_t a, size_t b, size_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static uint64_t i4_fnv1a(const char *s, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int i4_archive_rehash(I4WeightArchive *ar, size_t new_cap) {
+    size_t bytes = 0;
+    if (!i4_sz_mul_ok(new_cap, sizeof(size_t), &bytes)) return -1;
+    size_t *slots = (size_t *)malloc(bytes);
+    if (!slots) return -1;
+    for (size_t i = 0; i < new_cap; i++) slots[i] = SIZE_MAX;
+    size_t mask = new_cap - 1u;
+    for (size_t i = 0; i < ar->n_tensors; i++) {
+        const char *nm = ar->tensors[i].name;
+        size_t pos = (size_t)(i4_fnv1a(nm, strlen(nm)) & mask);
+        while (slots[pos] != SIZE_MAX) pos = (pos + 1u) & mask;
+        slots[pos] = i;
+    }
+    free(ar->hash_slots);
+    ar->hash_slots = slots;
+    ar->hash_cap   = new_cap;
+    return 0;
+}
 
 static void i4_archive_close(I4WeightArchive *ar) {
     if (!ar) return;
     for (size_t i = 0; i < ar->n_tensors; i++) free(ar->tensors[i].name);
     free(ar->tensors);
+    free(ar->hash_slots);
     for (int i = 0; i < ar->n_shards; i++) {
         if (ar->shards[i].is_mmap) {
             munmap(ar->shards[i].base, ar->shards[i].size);
@@ -1700,23 +1756,57 @@ static void i4_archive_close(I4WeightArchive *ar) {
     free(ar);
 }
 
+static const I4RawTensor *i4_archive_find_len(const I4WeightArchive *ar, const char *name, size_t len) {
+    if (!ar || !name || ar->hash_cap == 0u || !ar->hash_slots) return NULL;
+    size_t mask = ar->hash_cap - 1u;
+    size_t pos = (size_t)(i4_fnv1a(name, len) & mask);
+    while (ar->hash_slots[pos] != SIZE_MAX) {
+        size_t idx = ar->hash_slots[pos];
+        const char *cand = ar->tensors[idx].name;
+        if (strlen(cand) == len && memcmp(cand, name, len) == 0) {
+            return &ar->tensors[idx];
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return NULL;
+}
+
+static const I4RawTensor *i4_archive_find(const I4WeightArchive *ar, const char *name) {
+    if (!ar || !name) return NULL;
+    return i4_archive_find_len(ar, name, strlen(name));
+}
+
 static int i4_archive_add_tensor(I4WeightArchive *ar, const I4RawTensor *t) {
+    if (!ar || !t || !t->name) return -1;
+    if ((uint64_t)ar->n_tensors >= I4_MAX_TENSORS) return -1;
+    size_t nlen = strlen(t->name);
+    if (i4_archive_find_len(ar, t->name, nlen) != NULL) return -1;
     if (ar->n_tensors == ar->cap_tensors) {
-        size_t ncap = ar->cap_tensors ? ar->cap_tensors * 2u : 128u;
-        I4RawTensor *nt = (I4RawTensor *)realloc(ar->tensors, ncap * sizeof(I4RawTensor));
+        size_t ncap = ar->cap_tensors ? 0u : 128u;
+        if (ar->cap_tensors) {
+            if (!i4_sz_mul_ok(ar->cap_tensors, 2u, &ncap)) return -1;
+        }
+        size_t nbytes = 0;
+        if (!i4_sz_mul_ok(ncap, sizeof(I4RawTensor), &nbytes)) return -1;
+        I4RawTensor *nt = (I4RawTensor *)realloc(ar->tensors, nbytes);
         if (!nt) return -1;
         ar->tensors = nt;
         ar->cap_tensors = ncap;
     }
-    ar->tensors[ar->n_tensors++] = *t;
-    return 0;
-}
-
-static const I4RawTensor *i4_archive_find(const I4WeightArchive *ar, const char *name) {
-    for (size_t i = 0; i < ar->n_tensors; i++) {
-        if (strcmp(ar->tensors[i].name, name) == 0) return &ar->tensors[i];
+    if (ar->hash_cap == 0u || (ar->n_tensors + 1u) * 2u > ar->hash_cap) {
+        size_t new_hcap = ar->hash_cap ? 0u : 256u;
+        if (ar->hash_cap) {
+            if (!i4_sz_mul_ok(ar->hash_cap, 2u, &new_hcap)) return -1;
+        }
+        if (i4_archive_rehash(ar, new_hcap) != 0) return -1;
     }
-    return NULL;
+    size_t idx = ar->n_tensors++;
+    ar->tensors[idx] = *t;
+    size_t mask = ar->hash_cap - 1u;
+    size_t pos = (size_t)(i4_fnv1a(t->name, nlen) & mask);
+    while (ar->hash_slots[pos] != SIZE_MAX) pos = (pos + 1u) & mask;
+    ar->hash_slots[pos] = idx;
+    return 0;
 }
 
 static I4RawDtype i4_parse_st_dtype(const char *s, size_t len) {
@@ -1732,6 +1822,21 @@ static I4RawDtype i4_parse_st_dtype(const char *s, size_t len) {
     return I4_RAW_UNKNOWN;
 }
 
+static uint64_t i4_st_dtype_elem_bytes(I4RawDtype dt) {
+    switch (dt) {
+        case I4_RAW_F32:
+        case I4_RAW_I32:     return 4ULL;
+        case I4_RAW_F16:
+        case I4_RAW_BF16:    return 2ULL;
+        case I4_RAW_F8_E4M3:
+        case I4_RAW_U8:
+        case I4_RAW_I8:
+        case I4_RAW_BOOL:    return 1ULL;
+        case I4_RAW_I64:     return 8ULL;
+        default:             return 0ULL;
+    }
+}
+
 static void i4_json_skip_ws(const char *s, size_t len, size_t *pos) {
     while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\n' || s[*pos] == '\r')) {
         (*pos)++;
@@ -1744,8 +1849,12 @@ static int i4_json_parse_str(const char *s, size_t len, size_t *pos, const char 
     (*pos)++;
     size_t start = *pos;
     while (*pos < len && s[*pos] != '"') {
-        if (s[*pos] == '\\' && *pos + 1 < len) *pos += 2;
-        else (*pos)++;
+        if (s[*pos] == '\\') {
+            if (*pos + 1u >= len) return -1;
+            *pos += 2u;
+        } else {
+            (*pos)++;
+        }
     }
     if (*pos >= len) return -1;
     *out_ptr = s + start;
@@ -1777,26 +1886,34 @@ static int i4_json_skip_val(const char *s, size_t len, size_t *pos) {
         return i4_json_parse_str(s, len, pos, &p, &l);
     }
     if (c == '{' || c == '[') {
-        char close_c = (c == '{') ? '}' : ']';
-        (*pos)++;
+        char expect_stack[I4_MAX_JSON_DEPTH];
         int depth = 1;
+        expect_stack[0] = (c == '{') ? '}' : ']';
+        (*pos)++;
         while (*pos < len && depth > 0) {
-            if (s[*pos] == '"') {
+            char ch = s[*pos];
+            if (ch == '"') {
                 const char *p; size_t l;
                 if (i4_json_parse_str(s, len, pos, &p, &l) != 0) return -1;
                 continue;
             }
-            if (s[*pos] == c) depth++;
-            else if (s[*pos] == close_c) depth--;
+            if (ch == '{' || ch == '[') {
+                if (depth >= I4_MAX_JSON_DEPTH) return -1;
+                expect_stack[depth++] = (ch == '{') ? '}' : ']';
+            } else if (ch == '}' || ch == ']') {
+                if (expect_stack[depth - 1] != ch) return -1;
+                depth--;
+            }
             (*pos)++;
         }
         return depth == 0 ? 0 : -1;
     }
+    size_t start = *pos;
     while (*pos < len && s[*pos] != ',' && s[*pos] != '}' && s[*pos] != ']' &&
            !isspace((unsigned char)s[*pos])) {
         (*pos)++;
     }
-    return 0;
+    return (*pos > start) ? 0 : -1;
 }
 
 static int i4_parse_safetensors_shard(
@@ -1812,7 +1929,7 @@ static int i4_parse_safetensors_shard(
     }
     uint64_t hdr_len = 0;
     memcpy(&hdr_len, base, 8);
-    if (hdr_len > 64ULL * 1024ULL * 1024ULL || 8ULL + hdr_len > (uint64_t)size) {
+    if (hdr_len == 0ULL || hdr_len > 64ULL * 1024ULL * 1024ULL || hdr_len > (uint64_t)(size - 8u)) {
         i4_set_err(err, err_cap, "invalid safetensors header length");
         return -1;
     }
@@ -1839,16 +1956,25 @@ static int i4_parse_safetensors_shard(
         if (key_l == 12 && memcmp(key_p, "__metadata__", 12) == 0) {
             if (i4_json_skip_val(hdr, hlen, &pos) != 0) return -1;
         } else {
+            if (key_l == 0u || (uint64_t)key_l > I4_MAX_GGUF_NAME_LEN) {
+                i4_set_err(err, err_cap, "invalid safetensors tensor name length");
+                return -1;
+            }
+            if (i4_archive_find_len(ar, key_p, key_l) != NULL) {
+                i4_set_err(err, err_cap, "duplicate safetensors tensor key");
+                return -1;
+            }
             i4_json_skip_ws(hdr, hlen, &pos);
             if (pos >= hlen || hdr[pos] != '{') return -1;
             pos++;
             I4RawTensor t;
             memset(&t, 0, sizeof(t));
             uint64_t off0 = 0, off1 = 0;
-            bool has_off = false;
+            bool has_dtype = false, has_shape = false, has_off = false;
+            bool closed_obj = false;
             while (pos < hlen) {
                 i4_json_skip_ws(hdr, hlen, &pos);
-                if (pos < hlen && hdr[pos] == '}') { pos++; break; }
+                if (pos < hlen && hdr[pos] == '}') { pos++; closed_obj = true; break; }
                 const char *fk; size_t fkl;
                 if (i4_json_parse_str(hdr, hlen, &pos, &fk, &fkl) != 0) return -1;
                 i4_json_skip_ws(hdr, hlen, &pos);
@@ -1858,26 +1984,36 @@ static int i4_parse_safetensors_shard(
                     const char *dv; size_t dvl;
                     if (i4_json_parse_str(hdr, hlen, &pos, &dv, &dvl) != 0) return -1;
                     t.dtype = i4_parse_st_dtype(dv, dvl);
+                    has_dtype = true;
                 } else if (fkl == 5 && memcmp(fk, "shape", 5) == 0) {
                     i4_json_skip_ws(hdr, hlen, &pos);
                     if (pos >= hlen || hdr[pos] != '[') return -1;
                     pos++;
+                    t.ndims = 0;
+                    bool closed_arr = false;
                     while (pos < hlen) {
                         i4_json_skip_ws(hdr, hlen, &pos);
-                        if (pos < hlen && hdr[pos] == ']') { pos++; break; }
+                        if (pos < hlen && hdr[pos] == ']') { pos++; closed_arr = true; break; }
                         uint64_t dim = 0;
                         if (i4_json_parse_u64(hdr, hlen, &pos, &dim) != 0) return -1;
-                        if (t.ndims < 8) t.dims[t.ndims++] = dim;
+                        if (t.ndims >= 8) {
+                            i4_set_err(err, err_cap, "safetensors tensor ndims > 8");
+                            return -1;
+                        }
+                        t.dims[t.ndims++] = dim;
                         i4_json_skip_ws(hdr, hlen, &pos);
                         if (pos < hlen && hdr[pos] == ',') pos++;
                     }
+                    if (!closed_arr) return -1;
+                    has_shape = true;
                 } else if (fkl == 12 && memcmp(fk, "data_offsets", 12) == 0) {
                     i4_json_skip_ws(hdr, hlen, &pos);
                     if (pos >= hlen || hdr[pos] != '[') return -1;
                     pos++;
                     if (i4_json_parse_u64(hdr, hlen, &pos, &off0) != 0) return -1;
                     i4_json_skip_ws(hdr, hlen, &pos);
-                    if (pos < hlen && hdr[pos] == ',') pos++;
+                    if (pos >= hlen || hdr[pos] != ',') return -1;
+                    pos++;
                     if (i4_json_parse_u64(hdr, hlen, &pos, &off1) != 0) return -1;
                     i4_json_skip_ws(hdr, hlen, &pos);
                     if (pos >= hlen || hdr[pos] != ']') return -1;
@@ -1889,18 +2025,42 @@ static int i4_parse_safetensors_shard(
                 i4_json_skip_ws(hdr, hlen, &pos);
                 if (pos < hlen && hdr[pos] == ',') pos++;
             }
-            if (!has_off || off1 < off0 || off1 > (uint64_t)data_size) {
-                i4_set_err(err, err_cap, "safetensors tensor offset out of bounds");
+            if (!closed_obj || !has_dtype || !has_shape || !has_off) {
+                i4_set_err(err, err_cap, "safetensors tensor missing required fields");
                 return -1;
             }
-            t.name = (char *)malloc(key_l + 1);
+            uint64_t elem_b = i4_st_dtype_elem_bytes(t.dtype);
+            if (elem_b == 0ULL) {
+                i4_set_err(err, err_cap, "unsupported safetensors tensor dtype");
+                return -1;
+            }
+            uint64_t nelems = 1ULL;
+            for (int d = 0; d < t.ndims; d++) {
+                if (!i4_u64_mul_ok(nelems, t.dims[d], &nelems)) {
+                    i4_set_err(err, err_cap, "safetensors tensor shape product overflow");
+                    return -1;
+                }
+            }
+            uint64_t exp_bytes = 0ULL;
+            if (!i4_u64_mul_ok(nelems, elem_b, &exp_bytes)) {
+                i4_set_err(err, err_cap, "safetensors tensor byte size overflow");
+                return -1;
+            }
+            if (off1 < off0 || off1 > (uint64_t)data_size || (off1 - off0) != exp_bytes) {
+                i4_set_err(err, err_cap, "safetensors tensor offset/size mismatch");
+                return -1;
+            }
+            size_t name_alloc = 0;
+            if (!i4_sz_add_ok(key_l, 1u, &name_alloc)) return -1;
+            t.name = (char *)malloc(name_alloc);
             if (!t.name) return -1;
             memcpy(t.name, key_p, key_l);
             t.name[key_l] = '\0';
-            t.nbytes = off1 - off0;
-            t.ptr = data_base + off0;
+            t.nbytes = exp_bytes;
+            t.ptr = data_base + (size_t)off0;
             if (i4_archive_add_tensor(ar, &t) != 0) {
                 free(t.name);
+                i4_set_err(err, err_cap, "failed adding safetensors tensor (duplicate or cap exceeded)");
                 return -1;
             }
         }
@@ -1912,22 +2072,24 @@ static int i4_parse_safetensors_shard(
 
 /* Minimal GGUF v2/v3 parser (supports F32, F16, BF16, Q8_0, Q4_0). */
 static int i4_gguf_read(const uint8_t *base, size_t size, size_t *off, void *dst, size_t n) {
-    if (*off + n > size) return -1;
+    if (n > size || *off > size - n) return -1;
     memcpy(dst, base + *off, n);
     *off += n;
     return 0;
 }
 
-static int i4_gguf_skip_val(const uint8_t *base, size_t size, size_t *off, uint32_t vtype) {
+static int i4_gguf_skip_val(const uint8_t *base, size_t size, size_t *off, uint32_t vtype, int depth) {
+    if (depth > I4_MAX_GGUF_DEPTH) return -1;
+    size_t step = 0;
     switch (vtype) {
-        case 0: case 1: case 7: *off += 1; return *off <= size ? 0 : -1;
-        case 2: case 3:         *off += 2; return *off <= size ? 0 : -1;
-        case 4: case 5: case 6: *off += 4; return *off <= size ? 0 : -1;
-        case 10: case 11: case 12: *off += 8; return *off <= size ? 0 : -1;
+        case 0: case 1: case 7:   step = 1u; break;
+        case 2: case 3:           step = 2u; break;
+        case 4: case 5: case 6:   step = 4u; break;
+        case 10: case 11: case 12: step = 8u; break;
         case 8: {
             uint64_t slen = 0;
             if (i4_gguf_read(base, size, off, &slen, 8) != 0) return -1;
-            if (*off + slen > size) return -1;
+            if (slen > I4_MAX_GGUF_STR_LEN || slen > (uint64_t)(size - *off)) return -1;
             *off += (size_t)slen;
             return 0;
         }
@@ -1936,13 +2098,36 @@ static int i4_gguf_skip_val(const uint8_t *base, size_t size, size_t *off, uint3
             uint64_t count = 0;
             if (i4_gguf_read(base, size, off, &etype, 4) != 0) return -1;
             if (i4_gguf_read(base, size, off, &count, 8) != 0) return -1;
+            if (count > I4_MAX_GGUF_ARRAY) return -1;
+            uint64_t elem_b = 0;
+            switch (etype) {
+                case 0: case 1: case 7:    elem_b = 1ULL; break;
+                case 2: case 3:            elem_b = 2ULL; break;
+                case 4: case 5: case 6:    elem_b = 4ULL; break;
+                case 10: case 11: case 12: elem_b = 8ULL; break;
+                default: elem_b = 0ULL; break;
+            }
+            if (elem_b > 0ULL) {
+                uint64_t total_b = 0;
+                if (!i4_u64_mul_ok(count, elem_b, &total_b) || total_b > (uint64_t)(size - *off)) {
+                    return -1;
+                }
+                *off += (size_t)total_b;
+                return 0;
+            }
+            if (etype != 8u && etype != 9u) return -1;
+            uint64_t min_elem = (etype == 8u) ? 8ULL : 12ULL;
+            if (count > (uint64_t)(size - *off) / min_elem) return -1;
             for (uint64_t i = 0; i < count; i++) {
-                if (i4_gguf_skip_val(base, size, off, etype) != 0) return -1;
+                if (i4_gguf_skip_val(base, size, off, etype, depth + 1) != 0) return -1;
             }
             return 0;
         }
         default: return -1;
     }
+    if (step > size || *off > size - step) return -1;
+    *off += step;
+    return 0;
 }
 
 static int i4_parse_gguf_shard(
@@ -1967,26 +2152,44 @@ static int i4_parse_gguf_shard(
         i4_gguf_read(base, size, &off, &n_kv, 8) != 0) {
         return -1;
     }
+    if (n_tensors > I4_MAX_TENSORS || n_kv > I4_MAX_GGUF_KV ||
+        (uint64_t)ar->n_tensors > I4_MAX_TENSORS - n_tensors) {
+        i4_set_err(err, err_cap, "GGUF header tensor/KV count exceeds cap");
+        return -1;
+    }
     for (uint64_t i = 0; i < n_kv; i++) {
         uint64_t klen = 0;
-        if (i4_gguf_read(base, size, &off, &klen, 8) != 0 || off + klen > size) return -1;
+        if (i4_gguf_read(base, size, &off, &klen, 8) != 0 ||
+            klen > I4_MAX_GGUF_NAME_LEN || klen > (uint64_t)(size - off)) {
+            return -1;
+        }
         off += (size_t)klen;
         uint32_t vtype = 0;
         if (i4_gguf_read(base, size, &off, &vtype, 4) != 0) return -1;
-        if (i4_gguf_skip_val(base, size, &off, vtype) != 0) return -1;
+        if (i4_gguf_skip_val(base, size, &off, vtype, 0) != 0) return -1;
     }
     size_t start_idx = ar->n_tensors;
-    uint64_t *rel_offs = (uint64_t *)malloc((size_t)(n_tensors ? n_tensors : 1) * sizeof(uint64_t));
+    uint64_t rel_cnt = n_tensors ? n_tensors : 1ULL;
+    size_t rel_bytes = 0;
+    if (rel_cnt > (uint64_t)SIZE_MAX || !i4_sz_mul_ok((size_t)rel_cnt, sizeof(uint64_t), &rel_bytes)) {
+        return -1;
+    }
+    uint64_t *rel_offs = (uint64_t *)malloc(rel_bytes);
     if (!rel_offs) return -1;
 
     for (uint64_t i = 0; i < n_tensors; i++) {
         uint64_t nlen = 0;
-        if (i4_gguf_read(base, size, &off, &nlen, 8) != 0 || off + nlen > size) {
+        if (i4_gguf_read(base, size, &off, &nlen, 8) != 0 ||
+            nlen == 0ULL || nlen > I4_MAX_GGUF_NAME_LEN || nlen > (uint64_t)(size - off)) {
+            free(rel_offs); return -1;
+        }
+        size_t name_alloc = 0;
+        if (!i4_sz_add_ok((size_t)nlen, 1u, &name_alloc)) {
             free(rel_offs); return -1;
         }
         I4RawTensor t;
         memset(&t, 0, sizeof(t));
-        t.name = (char *)malloc((size_t)nlen + 1);
+        t.name = (char *)malloc(name_alloc);
         if (!t.name) { free(rel_offs); return -1; }
         memcpy(t.name, base + off, (size_t)nlen);
         t.name[nlen] = '\0';
@@ -1997,7 +2200,7 @@ static int i4_parse_gguf_shard(
             free(t.name); free(rel_offs); return -1;
         }
         t.ndims = (int)nd;
-        uint64_t nelems = 1;
+        uint64_t nelems = 1ULL;
         for (uint32_t d = 0; d < nd; d++) {
             uint64_t dv = 0;
             if (i4_gguf_read(base, size, &off, &dv, 8) != 0) {
@@ -2005,49 +2208,90 @@ static int i4_parse_gguf_shard(
             }
             /* GGUF stores dims reversed (innermost first); store row-major order. */
             t.dims[nd - 1 - d] = dv;
-            nelems *= dv;
+            if (!i4_u64_mul_ok(nelems, dv, &nelems)) {
+                free(t.name); free(rel_offs);
+                i4_set_err(err, err_cap, "GGUF tensor shape product overflow");
+                return -1;
+            }
         }
         if (i4_gguf_read(base, size, &off, &ggml_type, 4) != 0 ||
             i4_gguf_read(base, size, &off, &rel_offs[i], 8) != 0) {
             free(t.name); free(rel_offs); return -1;
         }
+        bool sz_ok = true;
         switch (ggml_type) {
-            case 0:  t.dtype = I4_RAW_F32;  t.nbytes = nelems * 4ULL; break;
-            case 1:  t.dtype = I4_RAW_F16;  t.nbytes = nelems * 2ULL; break;
-            case 2:  t.dtype = I4_RAW_Q4_0; t.nbytes = ((nelems + 31ULL) / 32ULL) * 18ULL; break;
-            case 8:  t.dtype = I4_RAW_Q8_0; t.nbytes = ((nelems + 31ULL) / 32ULL) * 34ULL; break;
-            case 30: t.dtype = I4_RAW_BF16; t.nbytes = nelems * 2ULL; break;
+            case 0:  t.dtype = I4_RAW_F32;  sz_ok = i4_u64_mul_ok(nelems, 4ULL, &t.nbytes); break;
+            case 1:  t.dtype = I4_RAW_F16;  sz_ok = i4_u64_mul_ok(nelems, 2ULL, &t.nbytes); break;
+            case 2: {
+                t.dtype = I4_RAW_Q4_0;
+                uint64_t padded = 0;
+                sz_ok = i4_u64_add_ok(nelems, 31ULL, &padded) &&
+                        i4_u64_mul_ok(padded / 32ULL, 18ULL, &t.nbytes);
+                break;
+            }
+            case 8: {
+                t.dtype = I4_RAW_Q8_0;
+                uint64_t padded = 0;
+                sz_ok = i4_u64_add_ok(nelems, 31ULL, &padded) &&
+                        i4_u64_mul_ok(padded / 32ULL, 34ULL, &t.nbytes);
+                break;
+            }
+            case 30: t.dtype = I4_RAW_BF16; sz_ok = i4_u64_mul_ok(nelems, 2ULL, &t.nbytes); break;
             default: t.dtype = I4_RAW_UNKNOWN; t.nbytes = 0; break;
         }
+        if (!sz_ok) {
+            free(t.name); free(rel_offs);
+            i4_set_err(err, err_cap, "GGUF tensor byte size overflow");
+            return -1;
+        }
         if (i4_archive_add_tensor(ar, &t) != 0) {
-            free(t.name); free(rel_offs); return -1;
+            free(t.name); free(rel_offs);
+            i4_set_err(err, err_cap, "failed adding GGUF tensor (duplicate or cap exceeded)");
+            return -1;
         }
     }
     /* Align tensor data section to 32 bytes (default GGUF alignment). */
-    size_t data_off = (off + 31u) & ~(size_t)31u;
+    size_t padded_off = 0;
+    if (!i4_sz_add_ok(off, 31u, &padded_off)) {
+        free(rel_offs); return -1;
+    }
+    size_t data_off = padded_off & ~(size_t)31u;
+    if (data_off > size) {
+        free(rel_offs);
+        i4_set_err(err, err_cap, "GGUF data section out of bounds");
+        return -1;
+    }
     for (uint64_t i = 0; i < n_tensors; i++) {
         I4RawTensor *t = &ar->tensors[start_idx + (size_t)i];
-        if (data_off + rel_offs[i] + t->nbytes > size) {
+        uint64_t t_off = 0, t_end = 0;
+        if (!i4_u64_add_ok((uint64_t)data_off, rel_offs[i], &t_off) ||
+            !i4_u64_add_ok(t_off, t->nbytes, &t_end) ||
+            t_end > (uint64_t)size) {
             free(rel_offs);
             i4_set_err(err, err_cap, "GGUF tensor %s out of bounds", t->name);
             return -1;
         }
-        t->ptr = base + data_off + rel_offs[i];
+        t->ptr = base + (size_t)t_off;
     }
     free(rel_offs);
     return 0;
 }
 
 static int i4_archive_add_file(I4WeightArchive *ar, const char *path, char *err, size_t err_cap) {
-    int fd = open(path, O_RDONLY);
+    if (!ar || ar->n_shards >= I4_MAX_SHARDS) {
+        i4_set_err(err, err_cap, "too many archive shards");
+        return -1;
+    }
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         i4_set_err(err, err_cap, "cannot open %s: %s", path, strerror(errno));
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
-        i4_set_err(err, err_cap, "cannot stat %s", path);
+        i4_set_err(err, err_cap, "invalid or non-regular file %s", path);
         return -1;
     }
     size_t fsz = (size_t)st.st_size;
@@ -2057,7 +2301,12 @@ static int i4_archive_add_file(I4WeightArchive *ar, const char *path, char *err,
         i4_set_err(err, err_cap, "mmap failed for %s", path);
         return -1;
     }
-    I4Shard *ns = (I4Shard *)realloc(ar->shards, (size_t)(ar->n_shards + 1) * sizeof(I4Shard));
+    size_t shard_bytes = 0;
+    if (!i4_sz_mul_ok((size_t)(ar->n_shards + 1), sizeof(I4Shard), &shard_bytes)) {
+        munmap(mapped, fsz);
+        return -1;
+    }
+    I4Shard *ns = (I4Shard *)realloc(ar->shards, shard_bytes);
     if (!ns) {
         munmap(mapped, fsz);
         return -1;

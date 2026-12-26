@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -833,12 +834,264 @@ static void test_g4_attn_sculpt_posb_contract(void) {
     printf("ok (5) Gemma-4 p10b attn_sculpt posb expansion, validation & DMA sync contract\n");
 }
 
+static size_t build_valid_anima_tnpu(uint8_t *buf, size_t cap,
+                                     TriPiAnimaBundleHeader **out_hdr,
+                                     TriPiNpuBufDesc **out_bufs,
+                                     TriPiNpuReloc **out_relocs,
+                                     TriPiAnimaGraphDesc **out_graphs,
+                                     TriPiNpuJobDesc **out_jobs) {
+    memset(buf, 0, cap);
+    size_t off_bufs    = sizeof(TriPiAnimaBundleHeader);
+    size_t off_relocs  = off_bufs + 3u * sizeof(TriPiNpuBufDesc);
+    size_t off_graphs  = off_relocs + 1u * sizeof(TriPiNpuReloc);
+    size_t off_jobs    = off_graphs + 1u * sizeof(TriPiAnimaGraphDesc);
+    size_t off_payload = off_jobs + 1u * sizeof(TriPiNpuJobDesc);
+    size_t total       = off_payload + 64u;
+    CHECK(total <= cap, "build_valid_anima_tnpu cap");
+
+    TriPiAnimaBundleHeader *h = (TriPiAnimaBundleHeader *)buf;
+    memcpy(h->magic, TRIPI_NPU_ANIMA_MAGIC, 8);
+    h->version         = 1u;
+    h->header_bytes    = (uint32_t)sizeof(TriPiAnimaBundleHeader);
+    h->nl              = 2;
+    h->fmt             = TRIPI_NPU_ANIMA_FMT_Q8;
+    h->pack_bytes      = 4096ULL;
+    h->n_bufs          = 3u;
+    h->n_relocs        = 1u;
+    h->n_tiles         = 1u;
+    h->tiles[0]        = 48;
+    h->n_graphs        = 1u;
+    h->n_jobs          = 1u;
+    h->bid_gm          = -1;
+    h->bid_x_in        = 1;
+    h->bid_y_out       = 2;
+    h->preload_tcb_bid = -1;
+    h->off_bufs        = (uint64_t)off_bufs;
+    h->off_relocs      = (uint64_t)off_relocs;
+    h->off_graphs      = (uint64_t)off_graphs;
+    h->off_jobs        = (uint64_t)off_jobs;
+    h->off_payload     = (uint64_t)off_payload;
+
+    TriPiNpuBufDesc *bufs = (TriPiNpuBufDesc *)(buf + off_bufs);
+    bufs[0].nbytes = 4096u; bufs[0].flags = TRIPI_NPU_BFLAG_HAS_INIT; bufs[0].init_off = 0u; bufs[0].init_len = 64u;
+    bufs[1].nbytes = 4096u;
+    bufs[2].nbytes = 4096u;
+
+    TriPiNpuReloc *relocs = (TriPiNpuReloc *)(buf + off_relocs);
+    relocs[0] = (TriPiNpuReloc){ 0u, 0u, TRIPI_NPU_RELOC_BUF_ASID0_U32, 1u, 0u };
+
+    TriPiAnimaGraphDesc *graphs = (TriPiAnimaGraphDesc *)(buf + off_graphs);
+    graphs[0].par = 0; graphs[0].mat_idx = TRIPI_ANIMA_MAT_QKV; graphs[0].tile_m = 48;
+    graphs[0].job_first = 0u; graphs[0].n_jobs = 1u;
+
+    TriPiNpuJobDesc *jobs = (TriPiNpuJobDesc *)(buf + off_jobs);
+    jobs[0] = (TriPiNpuJobDesc){ 0u, 0u, 1u, 0u }; /* 4 * 128 = 512 <= 4096 */
+
+    if (out_hdr)    *out_hdr    = h;
+    if (out_bufs)   *out_bufs   = bufs;
+    if (out_relocs) *out_relocs = relocs;
+    if (out_graphs) *out_graphs = graphs;
+    if (out_jobs)   *out_jobs   = jobs;
+    return total;
+}
+
+static void test_c3_anima_validator_and_submit_tcb_bounds(void) {
+    uint8_t img[4096];
+    TriPiAnimaBundleHeader *h = NULL;
+    TriPiNpuBufDesc *bufs = NULL;
+    TriPiNpuReloc *relocs = NULL;
+    TriPiAnimaGraphDesc *graphs = NULL;
+    TriPiNpuJobDesc *jobs = NULL;
+    char err[256] = {0};
+
+    size_t sz = build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) == 0,
+          "C3: valid synthetic TNPU0005 bundle accepted");
+
+    /* 1. Section offset u64 overflow */
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    h->off_bufs = UINT64_MAX - 8ULL;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: overflowing off_bufs rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    h->off_jobs = UINT64_MAX - 8ULL;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: overflowing off_jobs rejected");
+
+    /* 2. Job TCB chain OOB & bad tcb_bid */
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    jobs[0].tcb_off = 4096u - 256u; /* needs 512B for (3 + 1) * 128 */
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: job TCB chain exceeding buf nbytes rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    jobs[0].tcb_bid = 99u;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: job OOB tcb_bid rejected");
+
+    /* 3. Preload TCB chain OOB */
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    h->gm_text_pages   = 1u;
+    h->preload_tcb_bid = 0;
+    h->preload_tcb_off = 3840u;
+    h->preload_ntasks  = 1u; /* 3840 + 512 = 4352 > 4096 */
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: OOB preload TCB chain rejected");
+
+    /* 4. Relocation OOB dst_off and OOB src_id */
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    relocs[0].dst_off = 4096u;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: OOB reloc dst_off rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    relocs[0].src_id = 99u;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: OOB reloc src_id rejected");
+
+    /* 5. Graph job_first + n_jobs u32 overflow */
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    graphs[0].job_first = UINT32_MAX;
+    graphs[0].n_jobs    = 2u;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "C3: overflowing graph job_first+n_jobs rejected");
+
+    /* 6. Defense-in-depth tripi_npu_dev_submit_job() TCB bounds check */
+    MockAipu m;
+    mock_aipu_init(&m);
+    TriPiNpuIoOps ops = make_mock_ops(&m);
+    NpuDev d;
+    tripi_npu_dev_init(&d, &ops);
+    CHECK(tripi_npu_dev_open(&d, err, sizeof(err)) == 0, "C3: mock dev open");
+    TriPiNpuBufDesc bd = { 4096u, 0u, 0u, 0u, 0u };
+    CHECK(tripi_npu_dev_alloc_and_reloc_dir(&d, &bd, 1, NULL, 0, NULL, NULL) == 0, "C3: mock buf alloc");
+
+    uint64_t jid = 0;
+    CHECK(tripi_npu_dev_submit_job(&d, 1u, 0u, 1u, &jid) == -1 && m.n_submitted == 0,
+          "C3: submit_job rejects tcb_bid >= n_bufs");
+    CHECK(tripi_npu_dev_submit_job(&d, 0u, 3840u, 1u, &jid) == -1 && m.n_submitted == 0,
+          "C3: submit_job rejects tcb_off + (3+ntasks)*128 > nbytes");
+    CHECK(tripi_npu_dev_submit_job(&d, 0u, UINT32_MAX - 64u, 1u, &jid) == -1 && m.n_submitted == 0,
+          "C3: submit_job rejects u32-wrapping tcb_off");
+    CHECK(tripi_npu_dev_submit_job(&d, 0u, 0u, 0u, &jid) == -1 && m.n_submitted == 0,
+          "C3: submit_job rejects ntasks == 0");
+    CHECK(tripi_npu_dev_submit_job(&d, 0u, 0u, 65537u, &jid) == -1 && m.n_submitted == 0,
+          "C3: submit_job rejects ntasks > 65536");
+    CHECK(tripi_npu_dev_submit_and_wait(&d, 0u, 0u, 1u) == 0 && m.n_submitted == 1,
+          "C3: valid submit_job succeeds after negative checks");
+
+    tripi_npu_dev_close(&d);
+    mock_aipu_cleanup_leaks(&m);
+    printf("ok (6) C3 Anima TNPU0005 validator bounds/overflow & tripi_npu_dev_submit_job TCB checks\n");
+}
+
+typedef struct {
+    NpuDev *d;
+    int     role;
+} C8StatsRaceArg;
+
+static void *c8_stats_quarantine_thread(void *arg) {
+    C8StatsRaceArg *a = (C8StatsRaceArg *)arg;
+    for (int i = 0; i < 500; i++) {
+        if (a->role == 0) {
+            tripi_npu_dev_add_exec_s(a->d, 0.001);
+            if (i == 250) tripi_npu_dev_quarantine(a->d, -2);
+        } else if (a->role == 1) {
+            TriPiNpuMoeStats st;
+            tripi_npu_dev_get_stats(a->d, &st);
+            (void)tripi_npu_dev_is_quarantined(a->d);
+            (void)tripi_npu_dev_sticky_err(a->d);
+        } else {
+            if ((i & 7) == 0) tripi_npu_dev_reset_stats(a->d);
+            (void)tripi_npu_dev_is_quarantined(a->d);
+        }
+    }
+    return NULL;
+}
+
+static void test_c4_g4_dma_bounds_and_c8_concurrent_stats_quarantine(void) {
+    /* C4: tripi_npu_g4_run_graph rejects undersized / NULL / OOB bid_posb and OOB patches */
+    {
+        TriPiNpuGemma4 npu;
+        memset(&npu, 0, sizeof(npu));
+        TriPiG4GraphDesc gd;
+        memset(&gd, 0, sizeof(gd));
+        gd.kind = TRIPI_G4_GRAPH_FULL_35L;
+        gd.real_m = 1;
+        npu.graphs = &gd;
+        npu.n_graphs = 1;
+        npu.hdr.n_graphs = 1;
+        npu.hdr.bid_h_out = -1;
+        npu.info.is_split = true;
+
+        uint8_t tiny[32];
+        memset(tiny, 0, sizeof(tiny));
+        NpuBuf b_tiny;
+        memset(&b_tiny, 0, sizeof(b_tiny));
+        b_tiny.va = tiny;
+        b_tiny.nbytes = sizeof(tiny); /* < 64B required for pb[0..15] */
+        npu.dev.bufs = &b_tiny;
+        npu.dev.n_bufs = 1;
+        npu.hdr.bid_posb = 0;
+        CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 0, 1, 0, NULL, 0, NULL) == -1,
+              "C4: undersized bid_posb (< 64B) rejected without OOB write");
+
+        b_tiny.va = NULL;
+        b_tiny.nbytes = 256u;
+        CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 0, 1, 0, NULL, 0, NULL) == -1,
+              "C4: NULL bid_posb VA rejected");
+
+        npu.hdr.bid_posb = 5;
+        CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 0, 1, 0, NULL, 0, NULL) == -1,
+              "C4: OOB bid_posb >= n_bufs rejected");
+
+        /* Runtime patch OOB dst_off check */
+        int32_t valid_posb[16];
+        memset(valid_posb, 0, sizeof(valid_posb));
+        b_tiny.va = (uint8_t *)valid_posb;
+        b_tiny.nbytes = sizeof(valid_posb);
+        npu.hdr.bid_posb = 0;
+        TriPiNpuRuntimePatch bad_patch;
+        memset(&bad_patch, 0, sizeof(bad_patch));
+        bad_patch.dst_bid = 0;
+        bad_patch.dst_off = 62u; /* + 4B > 64B */
+        bad_patch.patch_kind = TRIPI_G4_PATCH_POS_U32;
+        npu.patches = &bad_patch;
+        npu.n_patches = 1;
+        gd.patch_first = 0;
+        gd.n_patches = 1;
+        CHECK(tripi_npu_g4_run_graph(&npu, TRIPI_G4_GRAPH_FULL_35L, 1, 0, 1, 0, NULL, 0, NULL) == -1,
+              "C4: OOB runtime patch dst_off rejected");
+    }
+
+    /* C8(a) / Codex #8: Concurrent atomic quarantine + mutex-protected stats & reset (TSan) */
+    {
+        NpuDev d;
+        tripi_npu_dev_init(&d, NULL);
+        pthread_t th[3];
+        C8StatsRaceArg args[3] = { { &d, 0 }, { &d, 1 }, { &d, 2 } };
+        for (int i = 0; i < 3; i++) {
+            CHECK(pthread_create(&th[i], NULL, c8_stats_quarantine_thread, &args[i]) == 0,
+                  "C8a: spawn stats/quarantine thread");
+        }
+        for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+        CHECK(tripi_npu_dev_is_quarantined(&d) && tripi_npu_dev_sticky_err(&d) == -2,
+              "C8a: atomic quarantine & sticky_err observed consistently");
+        tripi_npu_dev_close(&d);
+    }
+
+    printf("ok (7) C4 Gemma-4 DMA bounds & C8(a) concurrent atomic quarantine + stats TSan safety\n");
+}
+
 int main(void) {
     test_core_alloc_reloc_and_slot_map();
     test_wait_fallback_timeout_and_quarantine();
     test_w3b_dag_pipelining();
     test_g4_kv_min_pos_contract();
     test_g4_attn_sculpt_posb_contract();
-    printf("ALL PASS (5 groups)\n");
+    test_c3_anima_validator_and_submit_tcb_bounds();
+    test_c4_g4_dma_bounds_and_c8_concurrent_stats_quarantine();
+    printf("ALL PASS (7 groups)\n");
     return 0;
 }

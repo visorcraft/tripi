@@ -96,6 +96,14 @@ bool tripi_npu_dev_pipeline_env_default(void) {
     return (strcmp(e, "0") != 0 && strcmp(e, "off") != 0 && strcmp(e, "false") != 0);
 }
 
+static inline void npu_stats_lock(NpuDev *d) {
+    if (d && d->stats_mu_init) pthread_mutex_lock(&d->stats_mu);
+}
+
+static inline void npu_stats_unlock(NpuDev *d) {
+    if (d && d->stats_mu_init) pthread_mutex_unlock(&d->stats_mu);
+}
+
 void tripi_npu_dev_init(NpuDev *d, const TriPiNpuIoOps *io_opt) {
     memset(d, 0, sizeof(*d));
     d->fd               = -1;
@@ -106,6 +114,9 @@ void tripi_npu_dev_init(NpuDev *d, const TriPiNpuIoOps *io_opt) {
     d->pipeline_enabled = tripi_npu_dev_pipeline_env_default();
     d->slot_layer[0]    = -1;
     d->slot_layer[1]    = -1;
+    if (pthread_mutex_init(&d->stats_mu, NULL) == 0) {
+        d->stats_mu_init = true;
+    }
 
     d->io.open_fn     = (io_opt && io_opt->open_fn)     ? io_opt->open_fn     : posix_open;
     d->io.close_fn    = (io_opt && io_opt->close_fn)    ? io_opt->close_fn    : posix_close;
@@ -243,13 +254,18 @@ int tripi_npu_dev_req_buf(NpuDev *d, uint64_t nbytes, uint32_t data_type, bool i
         out->pa       = aligned_pa;
         out->va       = (uint8_t *)va + off;
         out->dev_addr = (uint32_t)(aligned_pa - d->asid0);
+        npu_stats_lock(d);
         d->stats.gm_window_bytes += rq.desc.bytes;
+        d->stats.dma_physical_bytes += rq.desc.bytes;
+        npu_stats_unlock(d);
     } else {
         out->pa       = rq.desc.pa;
         out->va       = (uint8_t *)va;
         out->dev_addr = (uint32_t)(rq.desc.pa - d->asid0);
+        npu_stats_lock(d);
+        d->stats.dma_physical_bytes += rq.desc.bytes;
+        npu_stats_unlock(d);
     }
-    d->stats.dma_physical_bytes += rq.desc.bytes;
     return 0;
 }
 
@@ -299,7 +315,9 @@ int tripi_npu_dev_alloc_slots_and_wbufs(NpuDev *d, int n_layers, uint64_t pack_b
         d->wbufs[l].id    = wr.id;
         d->wbufs[l].va    = va;
         d->wbufs[l].bytes = pack_bytes;
+        npu_stats_lock(d);
         d->stats.wbuf_physical_bytes += pack_bytes;
+        npu_stats_unlock(d);
     }
     return 0;
 }
@@ -364,6 +382,10 @@ void tripi_npu_dev_close(NpuDev *d) {
     free(d->bufs);   d->bufs   = NULL; d->n_bufs   = 0;
     free(d->wbufs);  d->wbufs  = NULL; d->n_wbufs  = 0;
     free(d->pinned); d->pinned = NULL; d->n_pinned = 0;
+    if (d->stats_mu_init) {
+        pthread_mutex_destroy(&d->stats_mu);
+        d->stats_mu_init = false;
+    }
 }
 
 /* ============================================================================
@@ -488,7 +510,9 @@ static int dev_alloc_pinned_chunk(NpuDev *d, uint64_t bytes, NpuPinnedChunk *out
     out->bytes  = chunk_sz;
     out->va     = va;
     out->mapped = false;
+    npu_stats_lock(d);
     d->stats.wbuf_physical_bytes += chunk_sz;
+    npu_stats_unlock(d);
     return 0;
 }
 
@@ -737,16 +761,30 @@ int tripi_npu_dev_slot_map(NpuDev *d, int layer) {
     }
     double dt = tripi_npu_dev_mono_sec(d) - t0;
     d->slot_layer[par] = layer;
+    npu_stats_lock(d);
     d->stats.slot_maps++;
     d->stats.total_map_s += dt;
     d->telemetry.map_time_s += dt;
+    npu_stats_unlock(d);
     return 0;
 }
 
 int tripi_npu_dev_submit_job(NpuDev *d, uint32_t tcb_bid, uint32_t tcb_off, uint32_t ntasks,
                              uint64_t *out_job_id) {
-    if (!d || tcb_bid >= d->n_bufs || ntasks == 0) return -1;
-    if (d->quarantined) return -2;
+    if (!d || tcb_bid >= d->n_bufs || ntasks == 0 || ntasks > 65536u) return -1;
+    if (tripi_npu_dev_is_quarantined(d)) return -2;
+
+    uint64_t tcb_bytes = (3ULL + (uint64_t)ntasks) * (uint64_t)TRIPI_TCB_LEN;
+    uint64_t tcb_end = 0;
+    if (__builtin_add_overflow((uint64_t)tcb_off, tcb_bytes, &tcb_end) ||
+        tcb_end > d->bufs[tcb_bid].nbytes ||
+        tcb_end > UINT64_MAX - d->bufs[tcb_bid].pa) {
+        fprintf(stderr, "[tripi_npu] SCHEDULE_JOB rejected: TCB chain OOB "
+                "(bid=%u off=%u ntasks=%u need=%llu nbytes=%llu)\n",
+                tcb_bid, tcb_off, ntasks, (unsigned long long)tcb_end,
+                (unsigned long long)d->bufs[tcb_bid].nbytes);
+        return -1;
+    }
 
     uint64_t head_pa  = d->bufs[tcb_bid].pa + (uint64_t)tcb_off;
     uint64_t first_pa = head_pa + 3ULL * TRIPI_TCB_LEN;
@@ -772,8 +810,10 @@ int tripi_npu_dev_submit_job(NpuDev *d, uint32_t tcb_bid, uint32_t tcb_off, uint
                 (unsigned long long)last_pa, ntasks);
         return -1;
     }
+    npu_stats_lock(d);
     d->stats.jobs_submitted++;
     d->telemetry.jobs_submitted++;
+    npu_stats_unlock(d);
     if (out_job_id) *out_job_id = jd.job_id;
     return 0;
 }
@@ -801,12 +841,13 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
         double now = tripi_npu_dev_mono_sec(d);
         double rem = deadline_s - now;
         if (rem <= 0.0) {
+            npu_stats_lock(d);
             d->telemetry.exposed_wait_s += (now - t_wait0);
+            npu_stats_unlock(d);
             fprintf(stderr, "[tripi_npu] job 0x%llx timed out (quarantining runner)\n",
                     (unsigned long long)inflight_ids[0]);
             d->dma_uncertain = true;
-            d->quarantined   = true;
-            if (d->sticky_err == 0) d->sticky_err = -2;
+            tripi_npu_dev_quarantine(d, -2);
             return -2;
         }
 
@@ -830,11 +871,12 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
             } else if (errno == ETIMEDOUT || errno == EAGAIN) {
                 continue;
             } else {
+                npu_stats_lock(d);
                 d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
+                npu_stats_unlock(d);
                 fprintf(stderr, "[tripi_npu] WAIT_STATUS failed: %s\n", strerror(errno));
                 d->dma_uncertain = true;
-                d->quarantined   = true;
-                if (d->sticky_err == 0) d->sticky_err = -1;
+                tripi_npu_dev_quarantine(d, -1);
                 return -1;
             }
         }
@@ -849,11 +891,12 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
             q.of_this_thread = 1;
             q.status         = st;
             if (dev_ioctl(d, AIPU_IOCTL_QUERY_STATUS, &q) < 0) {
+                npu_stats_lock(d);
                 d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
+                npu_stats_unlock(d);
                 fprintf(stderr, "[tripi_npu] QUERY_STATUS failed: %s\n", strerror(errno));
                 d->dma_uncertain = true;
-                d->quarantined   = true;
-                if (d->sticky_err == 0) d->sticky_err = -1;
+                tripi_npu_dev_quarantine(d, -1);
                 return -1;
             }
             got_cnt = q.poll_cnt;
@@ -863,23 +906,28 @@ int tripi_npu_dev_wait_any(NpuDev *d, uint64_t *inflight_ids, uint32_t *io_n_inf
         uint32_t matched = 0;
         for (uint32_t k = 0; k < got_cnt; k++) {
             if (st[k].state != AIPU_JOB_STATE_DONE) {
+                npu_stats_lock(d);
                 d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
+                npu_stats_unlock(d);
                 fprintf(stderr, "[tripi_npu] job 0x%llx EXCEPTION state=%u\n",
                         (unsigned long long)st[k].job_id, st[k].state);
                 d->dma_uncertain = true;
-                d->quarantined   = true;
-                if (d->sticky_err == 0) d->sticky_err = -1;
+                tripi_npu_dev_quarantine(d, -1);
                 return -1;
             }
             if (remove_inflight(inflight_ids, io_n_inflight, st[k].job_id)) {
+                npu_stats_lock(d);
                 d->stats.jobs_completed++;
                 d->telemetry.jobs_completed++;
+                npu_stats_unlock(d);
                 if (out_done_ids && matched < 16u) out_done_ids[matched] = st[k].job_id;
                 matched++;
             }
         }
         if (matched > 0) {
+            npu_stats_lock(d);
             d->telemetry.exposed_wait_s += (tripi_npu_dev_mono_sec(d) - t_wait0);
+            npu_stats_unlock(d);
             if (out_n_done) *out_n_done = matched;
             return 0;
         }
@@ -946,7 +994,7 @@ int tripi_npu_dev_run_jobs_dag(NpuDev *d, const TriPiNpuJobDesc *jobs, uint32_t 
                                const uint64_t *dep_masks_opt) {
     if (!d || (!jobs && n_jobs > 0)) return -1;
     if (n_jobs == 0) return 0;
-    if (d->quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(d)) return -2;
 
     /* Fast serial path when pipelining is disabled or single job */
     if (!d->pipeline_enabled || n_jobs == 1u || n_jobs > 64u) {
@@ -984,9 +1032,8 @@ int tripi_npu_dev_run_jobs_dag(NpuDev *d, const TriPiNpuJobDesc *jobs, uint32_t 
             uint64_t jid = 0;
             int rc = tripi_npu_dev_submit_job(d, jobs[i].tcb_bid, jobs[i].tcb_off, jobs[i].ntasks, &jid);
             if (rc != 0) {
-                d->quarantined = true;
-                if (d->sticky_err == 0) d->sticky_err = rc;
                 if (n_inflight > 0) d->dma_uncertain = true;
+                tripi_npu_dev_quarantine(d, rc);
                 return rc;
             }
             submitted_mask |= bit;
@@ -995,12 +1042,14 @@ int tripi_npu_dev_run_jobs_dag(NpuDev *d, const TriPiNpuJobDesc *jobs, uint32_t 
             submitted_this_wave++;
         }
 
+        npu_stats_lock(d);
         if (n_inflight > d->telemetry.max_inflight_observed) {
             d->telemetry.max_inflight_observed = n_inflight;
         }
         if (submitted_this_wave > 1u || n_inflight > 1u) {
             d->telemetry.pipelined_waves++;
         }
+        npu_stats_unlock(d);
         if (n_inflight == 0) return -1;
 
         /* 2. Wait for at least one in-flight job to complete, then immediately unblock dependents */
@@ -1026,14 +1075,40 @@ int tripi_npu_dev_run_jobs_dag(NpuDev *d, const TriPiNpuJobDesc *jobs, uint32_t 
     return 0;
 }
 
+void tripi_npu_dev_get_stats(const NpuDev *d, TriPiNpuMoeStats *out) {
+    if (!d || !out) return;
+    NpuDev *m = (NpuDev *)d;
+    npu_stats_lock(m);
+    *out = m->stats;
+    npu_stats_unlock(m);
+}
+
+void tripi_npu_dev_add_exec_s(NpuDev *d, double dt) {
+    if (!d) return;
+    npu_stats_lock(d);
+    d->stats.total_exec_s += dt;
+    npu_stats_unlock(d);
+}
+
+void tripi_npu_dev_set_cold_to_ready_s(NpuDev *d, double dt) {
+    if (!d) return;
+    npu_stats_lock(d);
+    d->telemetry.cold_to_ready_s = dt;
+    npu_stats_unlock(d);
+}
+
 void tripi_npu_dev_get_telemetry(const NpuDev *d, TriPiNpuCoreTelemetry *out) {
     if (!d || !out) return;
-    *out = d->telemetry;
-    out->pipeline_enabled = d->pipeline_enabled;
+    NpuDev *m = (NpuDev *)d;
+    npu_stats_lock(m);
+    *out = m->telemetry;
+    out->pipeline_enabled = m->pipeline_enabled;
+    npu_stats_unlock(m);
 }
 
 void tripi_npu_dev_reset_stats(NpuDev *d) {
     if (!d) return;
+    npu_stats_lock(d);
     d->stats.jobs_submitted = 0;
     d->stats.jobs_completed = 0;
     d->stats.slot_maps      = 0;
@@ -1045,4 +1120,5 @@ void tripi_npu_dev_reset_stats(NpuDev *d) {
     d->telemetry.jobs_completed        = 0;
     d->telemetry.pipelined_waves       = 0;
     d->telemetry.max_inflight_observed = 0;
+    npu_stats_unlock(d);
 }

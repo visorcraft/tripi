@@ -19,11 +19,9 @@
 
 #include "tripi_anima.h"
 #include "tripi_json.h"
+#include "tripi_mm.h"
 #include "tripi_png.h"
 #include "test_harness.h"
-
-#define STBI_NO_STDIO
-#include "third_party/stb_image.h"
 
 static int pick_free_port(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -182,11 +180,11 @@ int test_anima_cli_and_server_board(void) {
         unlink(png_path);
 
         int dw = 0, dh = 0, dch = 0;
-        unsigned char *dec = stbi_load_from_memory(buf, (int)got, &dw, &dh, &dch, 3);
+        unsigned char *dec = tripi_stbi_load_from_memory(buf, (int)got, &dw, &dh, &dch, 3);
         free(buf);
         EXPECT(dec != NULL && dw == 128 && dh == 128 && dch == 3,
                "CLI PNG decode failed (got %dx%dx%d)", dw, dh, dch);
-        stbi_image_free(dec);
+        tripi_stbi_image_free(dec);
     }
 
     /* 3. HTTP Server: /health, /v1/models, POST /v1/images/generations */
@@ -279,10 +277,10 @@ int test_anima_cli_and_server_board(void) {
     tripi_json_free(j);
 
     int dw = 0, dh = 0, dch = 0;
-    unsigned char *dec = stbi_load_from_memory(png_bytes, (int)png_len, &dw, &dh, &dch, 3);
+    unsigned char *dec = tripi_stbi_load_from_memory(png_bytes, (int)png_len, &dw, &dh, &dch, 3);
     free(png_bytes);
     EXPECT(dec != NULL && dw == 128 && dh == 128 && dch == 3,
            "HTTP b64_json PNG decode failed (got %dx%dx%d)", dw, dh, dch);
-    stbi_image_free(dec);
+    tripi_stbi_image_free(dec);
     return 0;
 }

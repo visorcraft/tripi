@@ -229,14 +229,18 @@ static inline uint16_t vis_f32_to_bf16_rne(float f) {
     return (uint16_t)(u >> 16);
 }
 
-static void vis_gpu_pack_lin(const TriPiVisLinear *lin, int N, int K, int mode,
-                             void *w_base, float *b_base) {
-    if (!lin->w || lin->gpu_n_slice <= 0) return;
+static int vis_gpu_pack_lin(const TriPiVisLinear *lin, int N, int K, int mode,
+                            void *w_base, float *b_base) {
+    if (!lin->w || lin->gpu_n_slice <= 0) return 0;
     const int ng = lin->gpu_n_slice;
     const int n0 = N - ng;
     const uint8_t *wraw = (const uint8_t *)lin->w;
     const size_t rb = tripi_ggml_row_bytes(lin->fmt, K);
-    float *rtmp = (lin->fmt == TRIPI_GGML_BF16) ? NULL : (float *)malloc((size_t)K * sizeof(float));
+    float *rtmp = NULL;
+    if (lin->fmt != TRIPI_GGML_BF16) {
+        rtmp = (float *)malloc((size_t)K * sizeof(float));
+        if (!rtmp) return -ENOMEM;
+    }
     if (mode == 2) {
         // Quantize each column to symmetric per-channel int8 and transpose into [K/16, ng, 16B]
         const int kv16 = K / 16;
@@ -278,7 +282,7 @@ static void vis_gpu_pack_lin(const TriPiVisLinear *lin, int N, int K, int mode,
             }
         }
         free(rtmp);
-        return;
+        return 0;
     }
     const int kv4 = K / 8;
     uint16_t *wdst = (uint16_t *)w_base + (size_t)lin->gpu_w_off * 8;
@@ -303,6 +307,7 @@ static void vis_gpu_pack_lin(const TriPiVisLinear *lin, int N, int K, int mode,
     if (lin->b && lin->gpu_b_off != UINT32_MAX) {
         memcpy(b_base + lin->gpu_b_off, lin->b + n0, (size_t)ng * sizeof(float));
     }
+    return 0;
 }
 
 uint32_t tripi_vision_abi_version(void) {
@@ -474,37 +479,49 @@ int tripi_vision_gpu_attach_ex(TriPiVisSpec *spec, const char *spv_path, float g
     // 5. Pack trailing GPU columns once into coalesced Valhall layout
     void  *w_base = g->bw.mapped;
     float *b_base = (float *)g->bb.mapped;
-    for (int l = 0; l < spec->n_layers; l++) {
+    int pack_rc = 0;
+    for (int l = 0; l < spec->n_layers && pack_rc == 0; l++) {
         const TriPiVisLayer *L = &layers[l];
         if (L->conv2d_in_proj.w) {
-            vis_gpu_pack_lin(&L->conv2d_in_proj,  3 * H, H, gpu_mode, w_base, b_base);
-            vis_gpu_pack_lin(&L->conv2d_out_proj, H,     H, gpu_mode, w_base, b_base);
+            if ((pack_rc = vis_gpu_pack_lin(&L->conv2d_in_proj,  3 * H, H, gpu_mode, w_base, b_base)) != 0) break;
+            if ((pack_rc = vis_gpu_pack_lin(&L->conv2d_out_proj, H,     H, gpu_mode, w_base, b_base)) != 0) break;
         } else {
             if (L->qkv.w) {
-                vis_gpu_pack_lin(&L->qkv, qkv_dim, H, gpu_mode, w_base, b_base);
+                if ((pack_rc = vis_gpu_pack_lin(&L->qkv, qkv_dim, H, gpu_mode, w_base, b_base)) != 0) break;
             } else {
-                vis_gpu_pack_lin(&L->q, H,      H, gpu_mode, w_base, b_base);
-                vis_gpu_pack_lin(&L->k, kv_dim, H, gpu_mode, w_base, b_base);
-                vis_gpu_pack_lin(&L->v, kv_dim, H, gpu_mode, w_base, b_base);
+                if ((pack_rc = vis_gpu_pack_lin(&L->q, H,      H, gpu_mode, w_base, b_base)) != 0) break;
+                if ((pack_rc = vis_gpu_pack_lin(&L->k, kv_dim, H, gpu_mode, w_base, b_base)) != 0) break;
+                if ((pack_rc = vis_gpu_pack_lin(&L->v, kv_dim, H, gpu_mode, w_base, b_base)) != 0) break;
             }
-            vis_gpu_pack_lin(&L->o, H, H, gpu_mode, w_base, b_base);
+            if ((pack_rc = vis_gpu_pack_lin(&L->o, H, H, gpu_mode, w_base, b_base)) != 0) break;
         }
-        if (L->ff_gate.w) vis_gpu_pack_lin(&L->ff_gate, FF, H, gpu_mode, w_base, b_base);
-        vis_gpu_pack_lin(&L->ff_up,   FF, H,  gpu_mode, w_base, b_base);
-        vis_gpu_pack_lin(&L->ff_down, H,  FF, gpu_mode, w_base, b_base);
+        if (L->ff_gate.w && (pack_rc = vis_gpu_pack_lin(&L->ff_gate, FF, H, gpu_mode, w_base, b_base)) != 0) break;
+        if ((pack_rc = vis_gpu_pack_lin(&L->ff_up,   FF, H,  gpu_mode, w_base, b_base)) != 0) break;
+        if ((pack_rc = vis_gpu_pack_lin(&L->ff_down, H,  FF, gpu_mode, w_base, b_base)) != 0) break;
     }
-    if (spec->arch == TRIPI_VIS_ARCH_QWEN3VL || spec->arch == TRIPI_VIS_ARCH_LFM3VL) {
+    if (pack_rc == 0 && (spec->arch == TRIPI_VIS_ARCH_QWEN3VL || spec->arch == TRIPI_VIS_ARCH_LFM3VL)) {
         int mdim = nm * nm * H;
         int mid  = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : mdim;
-        vis_gpu_pack_lin(&spec->mm0, mid, mdim, gpu_mode, w_base, b_base);
-        if (spec->mm2.w) vis_gpu_pack_lin(&spec->mm2, spec->proj_dim, mid, gpu_mode, w_base, b_base);
-    } else if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
+        pack_rc = vis_gpu_pack_lin(&spec->mm0, mid, mdim, gpu_mode, w_base, b_base);
+        if (pack_rc == 0 && spec->mm2.w) {
+            pack_rc = vis_gpu_pack_lin(&spec->mm2, spec->proj_dim, mid, gpu_mode, w_base, b_base);
+        }
+    } else if (pack_rc == 0 && spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER) {
         int mdim = nm * nm * H;
         int mid0 = spec->mm0_out_dim > 0 ? spec->mm0_out_dim : mdim;
         int mid1 = spec->mm1_out_dim > 0 ? spec->mm1_out_dim : mid0;
-        vis_gpu_pack_lin(&spec->mm0, mid0, mdim, gpu_mode, w_base, b_base);
-        if (spec->mm1.w) vis_gpu_pack_lin(&spec->mm1, mid1, mid0, gpu_mode, w_base, b_base);
-        if (spec->mm2.w) vis_gpu_pack_lin(&spec->mm2, spec->proj_dim, spec->mm1.w ? mid1 : mid0, gpu_mode, w_base, b_base);
+        pack_rc = vis_gpu_pack_lin(&spec->mm0, mid0, mdim, gpu_mode, w_base, b_base);
+        if (pack_rc == 0 && spec->mm1.w) {
+            pack_rc = vis_gpu_pack_lin(&spec->mm1, mid1, mid0, gpu_mode, w_base, b_base);
+        }
+        if (pack_rc == 0 && spec->mm2.w) {
+            pack_rc = vis_gpu_pack_lin(&spec->mm2, spec->proj_dim, spec->mm1.w ? mid1 : mid0, gpu_mode, w_base, b_base);
+        }
+    }
+    if (pack_rc != 0) {
+        spec->gpu_ctx = g;
+        tripi_vision_gpu_detach(spec);
+        return pack_rc;
     }
 
     spec->gpu_ctx = g;
@@ -2316,9 +2333,11 @@ typedef struct {
 static void vis_lfm3vl_dwconv_task(int tid, int nt, void *p) {
     VisLfm3DwConvCtx *c = (VisLfm3DwConvCtx *)p;
     const int nx = c->nx, ny = c->ny, H = c->H;
-    const int n_pos = nx * ny;
-    const int p0 = (n_pos * tid) / nt;
-    const int p1 = (n_pos * (tid + 1)) / nt;
+    if (nx <= 0 || ny <= 0 || H <= 0 || nt <= 0) return;
+    int64_t n_pos64 = (int64_t)nx * (int64_t)ny;
+    if (n_pos64 <= 0 || n_pos64 > INT32_MAX) return;
+    const int p0 = (int)((n_pos64 * (int64_t)tid) / (int64_t)nt);
+    const int p1 = (int)((n_pos64 * (int64_t)(tid + 1)) / (int64_t)nt);
 
     for (int pos = p0; pos < p1; pos++) {
         const int py = pos / nx;
@@ -2552,16 +2571,25 @@ int tripi_vision_encode_ctx(
     if (vis_validate_spec(spec) != 0) return -EINVAL;
     const int ps = spec->patch_size;
     const int nm = spec->n_merge > 0 ? spec->n_merge : 1;
-    if (ps <= 0 || img_w <= 0 || img_h <= 0 || (img_w % (ps * nm)) != 0 || (img_h % (ps * nm)) != 0) {
+    if (ps <= 0 || nm <= 0 || img_w <= 0 || img_h <= 0) return -EINVAL;
+    int64_t step64 = (int64_t)ps * (int64_t)nm;
+    if (step64 <= 0 || step64 > INT32_MAX) return -EINVAL;
+    const int step = (int)step64;
+    if ((img_w % step) != 0 || (img_h % step) != 0) {
         return -EINVAL;
     }
 
     const int nx = img_w / ps;
     const int ny = img_h / ps;
-    const int n_pos = nx * ny;
+    const int64_t n_pos64 = (int64_t)nx * (int64_t)ny;
     const int out_x = nx / nm;
     const int out_y = ny / nm;
-    const int n_out = out_x * out_y;
+    const int64_t n_out64 = (int64_t)out_x * (int64_t)out_y;
+    if (n_pos64 <= 0 || n_pos64 > INT32_MAX || n_out64 <= 0 || n_out64 > INT32_MAX) {
+        return -EINVAL;
+    }
+    const int n_pos = (int)n_pos64;
+    const int n_out = (int)n_out64;
     if (n_out > max_out_tokens) return -ENOBUFS;
 
     const int H  = spec->H;
@@ -2570,10 +2598,15 @@ int tripi_vision_encode_ctx(
     const int nkv = (spec->n_kv_heads > 0 && spec->n_kv_heads <= nh) ? spec->n_kv_heads : nh;
     const int dh = H / nh;
     const int kv_dim = nkv * dh;
-    const int patch_dim = 3 * ps * ps;
+    const int64_t patch_dim64 = 3LL * (int64_t)ps * (int64_t)ps;
+    const int64_t merge_dim64 = (int64_t)nm * (int64_t)nm * (int64_t)H;
+    if (patch_dim64 <= 0 || patch_dim64 > INT32_MAX || merge_dim64 <= 0 || merge_dim64 > INT32_MAX) {
+        return -EINVAL;
+    }
+    const int patch_dim = (int)patch_dim64;
 
     int max_dim = FF > (3 * H) ? FF : (3 * H);
-    if (nm * nm * H > max_dim) max_dim = nm * nm * H;
+    if ((int)merge_dim64 > max_dim) max_dim = (int)merge_dim64;
     if (spec->mm0_out_dim > max_dim) max_dim = spec->mm0_out_dim;
     if (spec->mm1_out_dim > max_dim) max_dim = spec->mm1_out_dim;
     if (spec->proj_dim > max_dim) max_dim = spec->proj_dim;

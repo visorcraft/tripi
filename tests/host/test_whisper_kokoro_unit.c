@@ -607,6 +607,155 @@ static bool write_tiny_whisper_gguf(const char *path) {
     return true;
 }
 
+/* C2 negative Whisper GGUF writer: exercises division-by-zero & mismatched tensor element counts */
+static bool write_bad_whisper_gguf(const char *path, int bad_mode) {
+    const uint32_t D = 16u, M = 80u, EF = 32u, V = 32u, MS = 20u, MT = 16u;
+    float *emb = NULL, *dpos = NULL;
+    build_tiny_whisper_weights(&emb, &dpos, V, D, MT, false);
+
+    StBuilder sb;
+    memset(&sb, 0, sizeof(sb));
+    uint64_t s1[1], s2[2], s3[3];
+    s3[0] = 3; s3[1] = M; s3[2] = D; stb_add_const(&sb, "encoder.conv1.weight", 0, 3, s3, 0.01f);
+    s1[0] = D;                       stb_add_const(&sb, "encoder.conv1.bias",   0, 1, s1, 0.0f);
+    s3[0] = 3; s3[1] = D; s3[2] = D; stb_add_const(&sb, "encoder.conv2.weight", 0, 3, s3, 0.01f);
+    s1[0] = D;                       stb_add_const(&sb, "encoder.conv2.bias",   0, 1, s1, 0.0f);
+    s2[0] = D; s2[1] = MS;           stb_add_const(&sb, "encoder.positional_embedding", 0, 2, s2, 0.0f);
+    s1[0] = (bad_mode == 5) ? (D + 4u) : D;
+    stb_add_const(&sb, "encoder.ln_post.weight", 0, 1, s1, 1.0f);
+    s1[0] = D;
+    stb_add_const(&sb, "encoder.ln_post.bias",   0, 1, s1, 0.0f);
+
+    s2[0] = D; s2[1] = (bad_mode == 4) ? (D + 4u) : D;
+    stb_add_const(&sb, "encoder.blocks.0.attn.query.weight", 0, 2, s2, 0.0f);
+    s2[0] = D; s2[1] = D;
+    stb_add_const(&sb, "encoder.blocks.0.attn.key.weight",   0, 2, s2, 0.0f);
+    stb_add_const(&sb, "encoder.blocks.0.attn.value.weight", 0, 2, s2, 0.0f);
+    stb_add_const(&sb, "encoder.blocks.0.attn.out.weight",   0, 2, s2, 0.0f);
+    s1[0] = D;
+    stb_add_const(&sb, "encoder.blocks.0.attn_ln.weight", 0, 1, s1, 1.0f);
+    stb_add_const(&sb, "encoder.blocks.0.attn_ln.bias",   0, 1, s1, 0.0f);
+    s2[0] = D;  s2[1] = EF; stb_add_const(&sb, "encoder.blocks.0.mlp.0.weight", 0, 2, s2, 0.0f);
+    s1[0] = EF;             stb_add_const(&sb, "encoder.blocks.0.mlp.0.bias",   0, 1, s1, 0.0f);
+    s2[0] = EF; s2[1] = D;  stb_add_const(&sb, "encoder.blocks.0.mlp.2.weight", 0, 2, s2, 0.0f);
+    s1[0] = D;              stb_add_const(&sb, "encoder.blocks.0.mlp.2.bias",   0, 1, s1, 0.0f);
+    stb_add_const(&sb, "encoder.blocks.0.mlp_ln.weight", 0, 1, s1, 1.0f);
+    stb_add_const(&sb, "encoder.blocks.0.mlp_ln.bias",   0, 1, s1, 0.0f);
+
+    if (bad_mode == 3) {
+        /* Larger embedding tensor than whisper.n_vocab * d_model would overflow heap buffer if unchecked */
+        s2[0] = D; s2[1] = V + 8u;
+        stb_add_const(&sb, "decoder.token_embedding.weight", 0, 2, s2, 0.0f);
+    } else {
+        s2[0] = D; s2[1] = V;
+        stb_add(&sb, "decoder.token_embedding.weight", 0, 2, s2, emb);
+    }
+    s2[0] = D; s2[1] = MT; stb_add(&sb, "decoder.positional_embedding", 0, 2, s2, dpos);
+    s1[0] = D;
+    stb_add_const(&sb, "decoder.ln.weight", 0, 1, s1, 1.0f);
+    stb_add_const(&sb, "decoder.ln.bias",   0, 1, s1, 0.0f);
+
+    s2[0] = D; s2[1] = D;
+    stb_add_const(&sb, "decoder.blocks.0.attn.query.weight",       0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.attn.key.weight",         0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.attn.value.weight",       0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.attn.out.weight",         0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.attn_ln.weight",          0, 1, s1, 1.0f);
+    stb_add_const(&sb, "decoder.blocks.0.attn_ln.bias",            0, 1, s1, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.cross_attn.query.weight", 0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.cross_attn.key.weight",   0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.cross_attn.value.weight", 0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.cross_attn.out.weight",   0, 2, s2, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.cross_attn_ln.weight",    0, 1, s1, 1.0f);
+    stb_add_const(&sb, "decoder.blocks.0.cross_attn_ln.bias",      0, 1, s1, 0.0f);
+    s2[0] = D;  s2[1] = EF; stb_add_const(&sb, "decoder.blocks.0.mlp.0.weight", 0, 2, s2, 0.0f);
+    s1[0] = EF;             stb_add_const(&sb, "decoder.blocks.0.mlp.0.bias",   0, 1, s1, 0.0f);
+    s2[0] = EF; s2[1] = D;  stb_add_const(&sb, "decoder.blocks.0.mlp.2.weight", 0, 2, s2, 0.0f);
+    s1[0] = D;              stb_add_const(&sb, "decoder.blocks.0.mlp.2.bias",   0, 1, s1, 0.0f);
+    stb_add_const(&sb, "decoder.blocks.0.mlp_ln.weight", 0, 1, s1, 1.0f);
+    stb_add_const(&sb, "decoder.blocks.0.mlp_ln.bias",   0, 1, s1, 1.0f);
+
+    static const char *const k_toks[32] = {
+        "Hello", "\xc4\xa0world", "\xc4\xa0test", "!", "\xc4\xa0" "bonjour", "\xc3\xa9",
+        "a","b","c","d","e","f","g","h","i","j","k","l",
+        "<|endoftext|>", "<|startoftranscript|>", "<|en|>", "<|fr|>",
+        "<|translate|>", "<|transcribe|>", "<|startoflm|>", "<|startofprev|>",
+        "<|nospeech|>", "<|notimestamps|>", "<|0.00|>", "<|0.02|>", "<|0.04|>", "<|0.06|>"
+    };
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { stb_free(&sb); free(emb); free(dpos); return false; }
+    fwrite("GGUF", 1u, 4u, fp);
+    gg_wr_u32(fp, 3u);
+    gg_wr_u64(fp, (uint64_t)sb.len);
+    gg_wr_u64(fp, 11u);
+
+    gg_wr_kv_str(fp, "general.architecture", "whisper");
+    gg_wr_kv_u32(fp, "whisper.n_audio_state", (bad_mode == 2) ? 0u : D);
+    gg_wr_kv_u32(fp, "whisper.n_audio_head",  (bad_mode == 0) ? 0u : 2u);
+    gg_wr_kv_u32(fp, "whisper.n_audio_layer", 1u);
+    gg_wr_kv_u32(fp, "whisper.n_text_head",   (bad_mode == 1) ? 0u : 2u);
+    gg_wr_kv_u32(fp, "whisper.n_text_layer",  1u);
+    gg_wr_kv_u32(fp, "whisper.n_mels",        M);
+    gg_wr_kv_u32(fp, "whisper.n_vocab",       V);
+    gg_wr_kv_u32(fp, "whisper.n_audio_ctx",   MS);
+    gg_wr_kv_u32(fp, "whisper.n_text_ctx",    MT);
+    gg_wr_str(fp, "tokenizer.ggml.tokens");
+    gg_wr_u32(fp, 9u);
+    gg_wr_u32(fp, 8u);
+    gg_wr_u64(fp, V);
+    for (uint32_t i = 0; i < V; i++) gg_wr_str(fp, k_toks[i]);
+
+    uint64_t off = 0u;
+    for (size_t i = 0; i < sb.len; i++) {
+        const StBuildTensor *t = &sb.items[i];
+        gg_wr_str(fp, t->name);
+        gg_wr_u32(fp, (uint32_t)t->ndims);
+        for (int d = 0; d < t->ndims; d++) gg_wr_u64(fp, t->dims[d]);
+        gg_wr_u32(fp, 0u);
+        gg_wr_u64(fp, off);
+        off += (uint64_t)((t->nbytes + 31u) & ~(size_t)31u);
+    }
+    long cur = ftell(fp);
+    size_t pad = (32u - ((size_t)cur & 31u)) & 31u;
+    uint8_t zeros[32] = {0};
+    if (pad > 0u) fwrite(zeros, 1u, pad, fp);
+    for (size_t i = 0; i < sb.len; i++) {
+        const StBuildTensor *t = &sb.items[i];
+        fwrite(t->bytes, 1u, t->nbytes, fp);
+        size_t tpad = (32u - (t->nbytes & 31u)) & 31u;
+        if (tpad > 0u) fwrite(zeros, 1u, tpad, fp);
+    }
+
+    fclose(fp);
+    stb_free(&sb);
+    free(emb);
+    free(dpos);
+    return true;
+}
+
+static void test_c2_whisper_gguf_negative_guards(const char *tmp_root) {
+    static const char *const k_labels[6] = {
+        "C2: zero whisper.n_audio_head rejected without SIGFPE",
+        "C2: zero whisper.n_text_head rejected without SIGFPE",
+        "C2: zero whisper.n_audio_state rejected cleanly",
+        "C2: oversized decoder.token_embedding.weight rejected before dequant (no heap overflow)",
+        "C2: oversized encoder.blocks.0.attn.query.weight rejected in wh_mat_from_gguf",
+        "C2: oversized encoder.ln_post.weight rejected in gg_req_f32",
+    };
+    for (int mode = 0; mode < 6; mode++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/whisper_c2_bad_%d.gguf", tmp_root, mode);
+        CHECK(write_bad_whisper_gguf(path, mode), "C2: write malformed whisper GGUF fixture");
+        TriPiWhisper *w = NULL;
+        char err[256] = {0};
+        TriPiAudioError rc = tripi_whisper_load(path, NULL, &w, err, sizeof(err));
+        TriPiAudioError exp_rc = (mode < 3) ? TRIPI_AUDIO_ERR_INVALID_ARG : TRIPI_AUDIO_ERR_BACKEND_FAILED;
+        CHECK(rc == exp_rc && w == NULL, k_labels[mode]);
+        tripi_whisper_free(w);
+    }
+}
+
 /* ============================================================================
  * Synthetic Tiny Kokoro-82M Builder (EXACT 548-Tensor Architecture + Voices!)
  * ============================================================================ */
@@ -1690,6 +1839,7 @@ int main(void) {
     if (!tmp_root) return 1;
 
     test_whisper_safetensors_and_gguf(tmp_root);
+    test_c2_whisper_gguf_negative_guards(tmp_root);
     test_kokoro_g2p(tmp_root);
 
     TriPiKokoro *k = NULL;

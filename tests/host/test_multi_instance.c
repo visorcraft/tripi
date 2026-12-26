@@ -1228,7 +1228,18 @@ static int test_s2_clean_teardown_and_reacquire(const char *dense_gguf) {
           == TRIPI_DEV_LEASE_OK, "disjoint NPU succeeds while GPU shared bank active");
     CHECK(tripi_dev_lease_acquire_in(&reg, TRIPI_LEASE_DEV_VPU, "coexist-vpu", &l_vpu, err, sizeof(err))
           == TRIPI_DEV_LEASE_OK, "disjoint VPU succeeds while GPU shared bank active");
-    /* Releasing shared bank triggers deferred vk shutdown */
+    /* C8(e): Passing NULL out_run_deferred_vk_shutdown MUST return INVAL without mutating
+     * vk_shutting_down or dropping shared-bank ownership (prevents permanent GPU lease wedge). */
+    CHECK(tripi_dev_lease_shared_bank_release(&l1, shb_tok, NULL) == TRIPI_DEV_LEASE_ERR_INVAL,
+          "C8(e): shared_bank_release with NULL out_run_deferred_vk_shutdown must return INVAL");
+    TriPiDevLeaseSnapshot shb_snap;
+    tripi_dev_lease_snapshot_in(&reg, &shb_snap);
+    CHECK(shb_snap.shared_bank_owner_id == l1.id &&
+          shb_snap.vk_shutdown_deferred && !shb_snap.vk_shutting_down,
+          "C8(e): failed NULL release must NOT wedge vk_shutting_down or drop shared_bank_owner_id");
+    CHECK(tripi_dev_lease_release_in(&l1) == TRIPI_DEV_LEASE_ERR_INFLIGHT,
+          "C8(e): shared bank still owned after rejected NULL release");
+    /* Releasing shared bank with valid out-param triggers deferred vk shutdown */
     bool run_deferred = false;
     CHECK(tripi_dev_lease_shared_bank_release(&l1, shb_tok, &run_deferred) == TRIPI_DEV_LEASE_OK &&
           run_deferred, "shared bank release must trigger deferred vk shutdown");

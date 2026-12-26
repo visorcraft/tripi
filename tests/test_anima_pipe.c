@@ -13,11 +13,9 @@
 #include <unistd.h>
 
 #include "tripi_anima.h"
+#include "tripi_mm.h"
 #include "tripi_png.h"
 #include "test_harness.h"
-
-#define STBI_NO_STDIO
-#include "third_party/stb_image.h"
 
 static int verify_png_roundtrip(int w, int h, int ch) {
     size_t n = (size_t)w * (size_t)h * (size_t)ch;
@@ -42,13 +40,13 @@ static int verify_png_roundtrip(int w, int h, int ch) {
     EXPECT(memcmp(png, sig, 8) == 0, "bad PNG signature");
 
     int dw = 0, dh = 0, dch = 0;
-    unsigned char *dec = stbi_load_from_memory(png, (int)png_len, &dw, &dh, &dch, ch);
-    EXPECT(dec != NULL, "stb_image failed to decode PNG (%dx%dx%d): %s", w, h, ch, stbi_failure_reason());
+    unsigned char *dec = tripi_stbi_load_from_memory(png, (int)png_len, &dw, &dh, &dch, ch);
+    EXPECT(dec != NULL, "stb_image failed to decode PNG (%dx%dx%d): %s", w, h, ch, tripi_stbi_failure_reason());
     EXPECT(dw == w && dh == h && dch == ch,
            "PNG dims mismatch: got %dx%dx%d expected %dx%dx%d", dw, dh, dch, w, h, ch);
     EXPECT(memcmp(src, dec, n) == 0, "PNG pixel mismatch for %dx%dx%d", w, h, ch);
 
-    stbi_image_free(dec);
+    tripi_stbi_image_free(dec);
     free(png);
     free(src);
     return 0;
@@ -199,10 +197,10 @@ int test_anima_text_and_vae_board(void) {
     size_t png_len = 0;
     EXPECT(tripi_png_encode_mem(rgb_u8, ow, oh, 3, &png, &png_len) == 0, "VAE PNG encode failed");
     int dw = 0, dh = 0, dch = 0;
-    unsigned char *dec = stbi_load_from_memory(png, (int)png_len, &dw, &dh, &dch, 3);
+    unsigned char *dec = tripi_stbi_load_from_memory(png, (int)png_len, &dw, &dh, &dch, 3);
     EXPECT(dec != NULL && dw == ow && dh == oh && dch == 3, "VAE PNG decode failed");
     EXPECT(memcmp(rgb_u8, dec, 3u * (size_t)oh * (size_t)ow) == 0, "VAE PNG pixel mismatch");
-    stbi_image_free(dec);
+    tripi_stbi_image_free(dec);
     free(png);
 
     free(lat);

@@ -3219,8 +3219,13 @@ TriPiVideoError tripi_wan21_generate(const char *model_dir,
         return TRIPI_VIDEO_ERR_INVALID_ARG;
     }
     if (cfg->width == 0u || cfg->height == 0u || cfg->n_frames == 0u ||
-        (cfg->width % 16u) != 0u || (cfg->height % 16u) != 0u) {
-        w21_set_err(err, err_cap, "width/height must be > 0 and divisible by 16, n_frames > 0");
+        (cfg->width % 16u) != 0u || (cfg->height % 16u) != 0u ||
+        cfg->width > 2048u || cfg->height > 2048u || cfg->n_frames > 257u ||
+        cfg->steps > 200u || cfg->text_max_len > 2048u) {
+        w21_set_err(err, err_cap,
+                    "invalid Wan21 geometry/limits (w=%u h=%u frames=%u steps=%u text_len=%u; "
+                    "max 2048x2048x257, steps<=200, text_len<=2048, w/h div by 16)",
+                    cfg->width, cfg->height, cfg->n_frames, cfg->steps, cfg->text_max_len);
         return TRIPI_VIDEO_ERR_INVALID_ARG;
     }
     memset(out, 0, sizeof(*out));
@@ -3239,9 +3244,36 @@ TriPiVideoError tripi_wan21_generate(const char *model_dir,
         if (prc != TRIPI_VIDEO_OK) return prc;
     }
 
-    double t_total0 = w21_now_ms();
     uint32_t fps = cfg->fps ? cfg->fps : 16u;
     int text_len = cfg->text_max_len ? (int)cfg->text_max_len : TRIPI_WAN21_DEFAULT_TEXT_LEN;
+
+    /* Enforce cfg->mem_limits pre-load before loading any stage weights or buffers. */
+    {
+        TriPiVideoMemLimits eff_lim = cfg->mem_limits;
+        if (eff_lim.total_unified_ram_bytes == 0ULL &&
+            eff_lim.os_and_service_reserve == 0ULL &&
+            eff_lim.hard_ceiling_bytes == 0ULL) {
+            tripi_video_mem_limits_default(&eff_lim);
+        }
+        TriPiVideoModelSpec mspec;
+        tripi_video_model_spec_wan21_1_3b(&mspec);
+        TriPiVideoJobRequest jreq;
+        memset(&jreq, 0, sizeof(jreq));
+        jreq.width          = cfg->width;
+        jreq.height         = cfg->height;
+        jreq.n_frames       = cfg->n_frames;
+        jreq.fps            = fps;
+        jreq.use_cfg        = (cfg->cfg_scale > 1.0f);
+        jreq.spatial_tile_w = cfg->vae_tiling ? 256u : 0u;
+        jreq.spatial_tile_h = cfg->vae_tiling ? 256u : 0u;
+        TriPiVideoMemBudget bud;
+        TriPiVideoError brc = tripi_video_estimate_budget(&mspec, &jreq, &eff_lim, &bud, err, err_cap);
+        if (brc != TRIPI_VIDEO_OK) {
+            return brc;
+        }
+    }
+
+    double t_total0 = w21_now_ms();
 
     /* ========================================================================
      * STAGE 1: Load UMT5-XXL -> Encode Pos & Neg Prompts -> COMPLETELY UNLOAD!
@@ -3443,33 +3475,58 @@ TriPiVideoError tripi_wan21_generate(const char *model_dir,
     } else if (cfg->format == TRIPI_VIDEO_FMT_MP4_FFMPEG) {
         char tmp_mp4[512];
         const char *base_dir = (cfg->output_dir && cfg->output_dir[0]) ? cfg->output_dir : "/tmp";
-        snprintf(tmp_mp4, sizeof(tmp_mp4), "%s/tripi_wan21_%d_%llu.mp4",
-                 base_dir, (int)getpid(), (unsigned long long)cfg->seed);
-        rc = tripi_wan21_mux_ffmpeg_mp4(rgb_u8, eff_frames, (uint32_t)out_w, (uint32_t)out_h,
-                                        fps, tmp_mp4, cfg->ffmpeg_bin, cfg->allow_ffmpeg_mux,
-                                        &cfg->codec_policy, cfg->cancel, err, err_cap);
-        if (rc == TRIPI_VIDEO_OK) {
-            FILE *mf = fopen(tmp_mp4, "rb");
-            if (mf && fseek(mf, 0, SEEK_END) == 0) {
-                long msz = ftell(mf);
-                rewind(mf);
-                if (msz > 0) {
-                    out->data = (uint8_t *)malloc((size_t)msz);
-                    if (out->data && fread(out->data, 1u, (size_t)msz, mf) == (size_t)msz) {
-                        out->data_len = (size_t)msz;
-                        snprintf(out->content_type, sizeof(out->content_type), "%s", "video/mp4");
-                        snprintf(out->filename, sizeof(out->filename), "%s", "wan21_video.mp4");
-                    } else {
-                        rc = TRIPI_VIDEO_ERR_OOM;
-                    }
-                } else {
-                    rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
-                }
-            } else {
+        int tn = snprintf(tmp_mp4, sizeof(tmp_mp4), "%s/tripi_wan21_XXXXXX.mp4", base_dir);
+        if (tn < 0 || (size_t)tn >= sizeof(tmp_mp4)) {
+            rc = TRIPI_VIDEO_ERR_INVALID_ARG;
+            w21_set_err(err, err_cap, "output directory path too long for temporary MP4");
+        } else {
+            int tfd = mkstemps(tmp_mp4, 4);
+            if (tfd < 0) {
                 rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                w21_set_err(err, err_cap, "mkstemps failed in '%s': %s", base_dir, strerror(errno));
+            } else {
+                close(tfd);
+                rc = tripi_wan21_mux_ffmpeg_mp4(rgb_u8, eff_frames, (uint32_t)out_w, (uint32_t)out_h,
+                                                fps, tmp_mp4, cfg->ffmpeg_bin, cfg->allow_ffmpeg_mux,
+                                                &cfg->codec_policy, cfg->cancel, err, err_cap);
+                if (rc == TRIPI_VIDEO_OK) {
+                    int rfd = open(tmp_mp4, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    struct stat mst;
+                    if (rfd < 0 || fstat(rfd, &mst) != 0 || !S_ISREG(mst.st_mode) || mst.st_size <= 0) {
+                        if (rfd >= 0) close(rfd);
+                        rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                        w21_set_err(err, err_cap, "failed reading muxed MP4 file");
+                    } else {
+                        FILE *mf = fdopen(rfd, "rb");
+                        if (!mf) {
+                            close(rfd);
+                            rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                            w21_set_err(err, err_cap, "fdopen failed for muxed MP4");
+                        } else {
+                            size_t msz = (size_t)mst.st_size;
+                            out->data = (uint8_t *)malloc(msz);
+                            if (!out->data) {
+                                rc = TRIPI_VIDEO_ERR_OOM;
+                                w21_set_err(err, err_cap, "OOM allocating %zu bytes for muxed MP4", msz);
+                            } else {
+                                size_t got = fread(out->data, 1u, msz, mf);
+                                if (got != msz) {
+                                    free(out->data);
+                                    out->data = NULL;
+                                    rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                                    w21_set_err(err, err_cap, "I/O error reading muxed MP4 (%zu/%zu bytes)", got, msz);
+                                } else {
+                                    out->data_len = msz;
+                                    snprintf(out->content_type, sizeof(out->content_type), "%s", "video/mp4");
+                                    snprintf(out->filename, sizeof(out->filename), "%s", "wan21_video.mp4");
+                                }
+                            }
+                            fclose(mf);
+                        }
+                    }
+                }
+                (void)unlink(tmp_mp4);
             }
-            if (mf) fclose(mf);
-            (void)unlink(tmp_mp4);
         }
     } else {
         rc = TRIPI_VIDEO_ERR_INVALID_ARG;

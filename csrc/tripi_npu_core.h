@@ -13,6 +13,7 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -282,8 +283,28 @@ typedef struct {
 
     TriPiNpuMoeStats      stats;
     TriPiNpuCoreTelemetry telemetry;
+    pthread_mutex_t       stats_mu;
+    bool                  stats_mu_init;
     TriPiNpuIoOps         io;
 } NpuDev;
+
+static inline bool tripi_npu_dev_is_quarantined(const NpuDev *d) {
+    return !d || __atomic_load_n(&d->quarantined, __ATOMIC_ACQUIRE);
+}
+
+static inline int tripi_npu_dev_sticky_err(const NpuDev *d) {
+    return d ? __atomic_load_n(&d->sticky_err, __ATOMIC_ACQUIRE) : -1;
+}
+
+static inline void tripi_npu_dev_quarantine(NpuDev *d, int err) {
+    if (!d) return;
+    if (err != 0) {
+        int expected = 0;
+        __atomic_compare_exchange_n(&d->sticky_err, &expected, err, false,
+                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&d->quarantined, true, __ATOMIC_RELEASE);
+}
 
 /* Initialize NpuDev with default POSIX I/O ops (or optional custom ops for testing). */
 void   tripi_npu_dev_init(NpuDev *d, const TriPiNpuIoOps *io_opt);
@@ -320,6 +341,9 @@ int    tripi_npu_dev_submit_and_wait(NpuDev *d, uint32_t tcb_bid, uint32_t tcb_o
 int    tripi_npu_dev_run_jobs_dag(NpuDev *d, const TriPiNpuJobDesc *jobs, uint32_t n_jobs,
                                   const uint64_t *dep_masks_opt);
 
+void   tripi_npu_dev_get_stats(const NpuDev *d, TriPiNpuMoeStats *out);
+void   tripi_npu_dev_add_exec_s(NpuDev *d, double dt);
+void   tripi_npu_dev_set_cold_to_ready_s(NpuDev *d, double dt);
 void   tripi_npu_dev_get_telemetry(const NpuDev *d, TriPiNpuCoreTelemetry *out);
 void   tripi_npu_dev_reset_stats(NpuDev *d);
 

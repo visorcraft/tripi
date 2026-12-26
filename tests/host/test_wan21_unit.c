@@ -1760,6 +1760,155 @@ static void test_suite7_codex_s5_video_queue_fixes(const char *tmp_root) {
     }
 }
 
+/* ============================================================================
+ * Suite 8: C8(f) & Codex New #9 — Geometry/MemLimits Guards & Safe MP4 Temp Path
+ * ============================================================================ */
+
+static int count_wan21_tmp_mp4s(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int cnt = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "tripi_wan21_", 12u) == 0 && strstr(de->d_name, ".mp4") != NULL) {
+            cnt++;
+        }
+    }
+    closedir(d);
+    return cnt;
+}
+
+static bool write_exec_script(const char *path, const char *body) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    size_t n = strlen(body);
+    bool ok = (fwrite(body, 1u, n, fp) == n);
+    fclose(fp);
+    if (!ok) return false;
+    return chmod(path, 0755) == 0;
+}
+
+static void test_suite8_c8f_bounds_memlimits_and_mp4_temp(const char *model_dir, const char *tmp_root) {
+    char err[256] = {0};
+
+    /* 1. Geometry / frame / step / text_max_len upper bounds enforced BEFORE Stage 1 */
+    {
+        TriPiWan21GenConfig cfg;
+        tripi_wan21_config_default(&cfg);
+        StageAuditLog audit;
+        memset(&audit, 0, sizeof(audit));
+        cfg.prompt     = "bounds check";
+        cfg.n_threads  = 1;
+        cfg.on_stage   = stage_audit_cb;
+        cfg.stage_ctx  = &audit;
+
+        TriPiVideoAsyncOutput out;
+        TriPiWan21Stats st;
+
+        cfg.width = 4096u; cfg.height = 32u; cfg.n_frames = 5u; cfg.steps = 1u; cfg.text_max_len = 16u;
+        CHECK(tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err)) == TRIPI_VIDEO_ERR_INVALID_ARG &&
+              audit.count == 0,
+              "C8(f): oversized width=4096 rejected before Stage 1");
+
+        cfg.width = 32u; cfg.height = 32u; cfg.n_frames = 512u;
+        CHECK(tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err)) == TRIPI_VIDEO_ERR_INVALID_ARG &&
+              audit.count == 0,
+              "C8(f): oversized n_frames=512 rejected before Stage 1");
+
+        cfg.n_frames = 5u; cfg.steps = 500u;
+        CHECK(tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err)) == TRIPI_VIDEO_ERR_INVALID_ARG &&
+              audit.count == 0,
+              "C8(f): excessive steps=500 rejected before Stage 1");
+
+        cfg.steps = 1u; cfg.text_max_len = 4096u;
+        CHECK(tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err)) == TRIPI_VIDEO_ERR_INVALID_ARG &&
+              audit.count == 0,
+              "C8(f): excessive text_max_len=4096 rejected before Stage 1");
+
+        /* 2. Tight cfg.mem_limits rejected pre-load with TRIPI_VIDEO_ERR_BUDGET_EXCEEDED */
+        cfg.text_max_len = 16u;
+        cfg.mem_limits.total_unified_ram_bytes = 256ULL * 1024ULL * 1024ULL;
+        cfg.mem_limits.os_and_service_reserve  = 64ULL * 1024ULL * 1024ULL;
+        cfg.mem_limits.hard_ceiling_bytes      = 64ULL * 1024ULL * 1024ULL;
+        CHECK(tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err)) == TRIPI_VIDEO_ERR_BUDGET_EXCEEDED &&
+              audit.count == 0,
+              "C8(f): tight cfg.mem_limits rejected with BUDGET_EXCEEDED before Stage 1");
+    }
+
+    /* 3. Opt-in MP4 mux: unique mkstemps temp file cleaned up + I/O error != OOM (Codex New #9) */
+    {
+        char out_dir[768];
+        snprintf(out_dir, sizeof(out_dir), "%s/mp4_tmp_dir", tmp_root);
+        CHECK(mkdir(out_dir, 0755) == 0, "C8(f): create mp4 temp dir");
+
+        char fake_ok[800], fake_empty[800];
+        snprintf(fake_ok, sizeof(fake_ok), "%s/fake_ffmpeg_ok.sh", tmp_root);
+        snprintf(fake_empty, sizeof(fake_empty), "%s/fake_ffmpeg_empty.sh", tmp_root);
+        CHECK(write_exec_script(
+                  fake_ok,
+                  "#!/bin/sh\n"
+                  "cat >/dev/null\n"
+                  "for a in \"$@\"; do out=\"$a\"; done\n"
+                  "printf 'FTYPMP4TESTPAYLOAD0123456789ABCDEF' > \"$out\"\n"
+                  "exit 0\n"),
+              "C8(f): write fake ok ffmpeg script");
+        CHECK(write_exec_script(
+                  fake_empty,
+                  "#!/bin/sh\n"
+                  "cat >/dev/null\n"
+                  "for a in \"$@\"; do out=\"$a\"; done\n"
+                  ": > \"$out\"\n"
+                  "exit 0\n"),
+              "C8(f): write fake empty-output ffmpeg script");
+
+        TriPiWan21GenConfig cfg;
+        tripi_wan21_config_default(&cfg);
+        cfg.prompt           = "mp4 temp test";
+        cfg.width            = 32u;
+        cfg.height           = 32u;
+        cfg.n_frames         = 1u;
+        cfg.fps              = 8u;
+        cfg.steps            = 1u;
+        cfg.cfg_scale        = 1.0f;
+        cfg.text_max_len     = 8u;
+        cfg.n_threads        = 1;
+        cfg.format           = TRIPI_VIDEO_FMT_MP4_FFMPEG;
+        cfg.allow_ffmpeg_mux = true;
+        cfg.output_dir       = out_dir;
+        cfg.ffmpeg_bin       = fake_ok;
+
+        TriPiVideoAsyncOutput out;
+        TriPiWan21Stats st;
+        TriPiVideoError rc = tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err));
+        CHECK(rc == TRIPI_VIDEO_OK && out.data && out.data_len == 34u &&
+              memcmp(out.data, "FTYPMP4TESTPAYLOAD0123456789ABCDEF", 34u) == 0 &&
+              strcmp(out.content_type, "video/mp4") == 0,
+              "C8(f): opt-in MP4 mux via mkstemps succeeds and reads unique temp file");
+        CHECK(count_wan21_tmp_mp4s(out_dir) == 0,
+              "C8(f): unique mkstemps MP4 temp file unlinked cleanly after success");
+        tripi_video_async_output_free(&out);
+
+        /* Empty/unreadable MP4 must return TRIPI_VIDEO_ERR_BACKEND_FAILED (not OOM) and unlink temp file */
+        cfg.ffmpeg_bin = fake_empty;
+        rc = tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err));
+        CHECK(rc == TRIPI_VIDEO_ERR_BACKEND_FAILED,
+              "Codex #9: empty/unreadable MP4 returns BACKEND_FAILED (never OOM)");
+        CHECK(count_wan21_tmp_mp4s(out_dir) == 0,
+              "C8(f): unique mkstemps MP4 temp file unlinked cleanly after failure");
+
+        /* Overly long output_dir triggers snprintf truncation guard -> INVALID_ARG */
+        char long_dir[600];
+        memset(long_dir, 'a', sizeof(long_dir) - 1u);
+        long_dir[0] = '/';
+        long_dir[sizeof(long_dir) - 1u] = '\0';
+        cfg.output_dir = long_dir;
+        cfg.ffmpeg_bin = fake_ok;
+        rc = tripi_wan21_generate(model_dir, &cfg, &out, &st, err, sizeof(err));
+        CHECK(rc == TRIPI_VIDEO_ERR_INVALID_ARG,
+              "C8(f): overly long output_dir rejected by snprintf truncation check");
+    }
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wan21_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -1778,6 +1927,7 @@ int main(void) {
     test_suite5_muxers_and_guards(tmp_root);
     test_suite6_http_routes_async_sync_d4_cancel(model_dir, tmp_root);
     test_suite7_codex_s5_video_queue_fixes(tmp_root);
+    test_suite8_c8f_bounds_memlimits_and_mp4_temp(model_dir, tmp_root);
 
     rm_rf_dir(tmp_root);
 

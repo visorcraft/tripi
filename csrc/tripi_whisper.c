@@ -277,9 +277,25 @@ static int wh_mat_from_st(WhMat *dst, const TriPiStTensor *t, uint32_t rows, uin
     return rc;
 }
 
+static bool wh_gguf_tensor_nelems(const TriPiGgufTensor *t, uint64_t *out_ne) {
+    if (!t || t->ndims == 0u || t->ndims > 4u) return false;
+    uint64_t ne = 1ULL;
+    for (uint32_t i = 0u; i < t->ndims; i++) {
+        if (t->dims[i] == 0ULL) return false;
+        if (__builtin_mul_overflow(ne, t->dims[i], &ne)) return false;
+    }
+    if (out_ne) *out_ne = ne;
+    return true;
+}
+
 static int wh_mat_from_gguf(WhMat *dst, const TriPiGgufTensor *t, uint32_t rows, uint32_t cols,
                             TriPiWhisperWeightDtype req_dt) {
-    if (!t || !t->ptr) return -1;
+    if (!t || !t->ptr || rows == 0u || cols == 0u) return -1;
+    uint64_t want_ne = 0ULL, got_ne = 0ULL;
+    if (__builtin_mul_overflow((uint64_t)rows, (uint64_t)cols, &want_ne) ||
+        !wh_gguf_tensor_nelems(t, &got_ne) || got_ne != want_ne) {
+        return -1;
+    }
     TriPiWhisperWeightDtype eff = req_dt;
     /* GGML types: 0 = F32, 1 = F16, 8 = Q8_0 */
     if (eff == TRIPI_WHISPER_DTYPE_AUTO) {
@@ -288,8 +304,11 @@ static int wh_mat_from_gguf(WhMat *dst, const TriPiGgufTensor *t, uint32_t rows,
         else eff = TRIPI_WHISPER_DTYPE_F32;
     }
     if (eff == TRIPI_WHISPER_DTYPE_Q8_0 && t->ggml_type == 8 && (cols % 32u) == 0u) {
-        size_t nb = (size_t)rows * (size_t)(cols / 32u) * 34u;
-        if (t->nbytes >= nb) {
+        uint64_t nb64 = 0ULL;
+        if (!__builtin_mul_overflow((uint64_t)rows, (uint64_t)(cols / 32u), &nb64) &&
+            !__builtin_mul_overflow(nb64, 34ULL, &nb64) &&
+            nb64 <= (uint64_t)SIZE_MAX && t->nbytes >= nb64) {
+            size_t nb = (size_t)nb64;
             memset(dst, 0, sizeof(*dst));
             dst->rows  = rows;
             dst->cols  = cols;
@@ -301,8 +320,10 @@ static int wh_mat_from_gguf(WhMat *dst, const TriPiGgufTensor *t, uint32_t rows,
         }
     }
     if (eff == TRIPI_WHISPER_DTYPE_F16 && t->ggml_type == 1) {
-        size_t nb = (size_t)rows * (size_t)cols * 2u;
-        if (t->nbytes >= nb) {
+        uint64_t nb64 = 0ULL;
+        if (!__builtin_mul_overflow(want_ne, 2ULL, &nb64) &&
+            nb64 <= (uint64_t)SIZE_MAX && t->nbytes >= nb64) {
+            size_t nb = (size_t)nb64;
             memset(dst, 0, sizeof(*dst));
             dst->rows  = rows;
             dst->cols  = cols;
@@ -314,8 +335,10 @@ static int wh_mat_from_gguf(WhMat *dst, const TriPiGgufTensor *t, uint32_t rows,
         }
     }
     if (eff == TRIPI_WHISPER_DTYPE_F32 && t->ggml_type == 0) {
-        size_t nb = (size_t)rows * (size_t)cols * 4u;
-        if (t->nbytes >= nb) {
+        uint64_t nb64 = 0ULL;
+        if (!__builtin_mul_overflow(want_ne, 4ULL, &nb64) &&
+            nb64 <= (uint64_t)SIZE_MAX && t->nbytes >= nb64) {
+            size_t nb = (size_t)nb64;
             memset(dst, 0, sizeof(*dst));
             dst->rows  = rows;
             dst->cols  = cols;
@@ -326,7 +349,8 @@ static int wh_mat_from_gguf(WhMat *dst, const TriPiGgufTensor *t, uint32_t rows,
             return 0;
         }
     }
-    size_t ne = (size_t)rows * (size_t)cols;
+    if (want_ne > (uint64_t)(SIZE_MAX / sizeof(float))) return -1;
+    size_t ne = (size_t)want_ne;
     float *tmp = (float *)wh_aligned_alloc(ne * sizeof(float));
     if (!tmp) return -1;
     if (tripi_gguf_dequant_f32(t, tmp) != 0) {
@@ -1429,8 +1453,12 @@ static float *gg_req_f32(const TriPiGguf *g, const char *n1, const char *n2,
         set_err(err, err_cap, "missing whisper GGUF tensor: %s", n1);
         return NULL;
     }
-    size_t ne = 1u;
-    for (uint32_t i = 0; i < t->ndims; i++) ne *= (size_t)t->dims[i];
+    uint64_t ne64 = 0ULL;
+    if (!wh_gguf_tensor_nelems(t, &ne64) || ne64 > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        set_err(err, err_cap, "whisper GGUF tensor %s has invalid shape", n1);
+        return NULL;
+    }
+    size_t ne = (size_t)ne64;
     if (expect_ne > 0u && ne != expect_ne) {
         set_err(err, err_cap, "whisper GGUF tensor %s has %zu elems (expected %zu)", n1, ne, expect_ne);
         return NULL;
@@ -1497,29 +1525,65 @@ static TriPiAudioError wh_load_gguf(TriPiWhisper *w, const char *path,
         return TRIPI_AUDIO_ERR_BACKEND_FAILED;
     }
 
+    if (t_emb->ndims < 2u || t_dpos->ndims < 2u ||
+        (t_epos && t_epos->ndims < 2u) ||
+        t_emb->dims[0] == 0ULL || t_emb->dims[0] > UINT32_MAX ||
+        t_emb->dims[1] == 0ULL || t_emb->dims[1] > UINT32_MAX ||
+        t_dpos->dims[1] == 0ULL || t_dpos->dims[1] > UINT32_MAX) {
+        tripi_gguf_close(g);
+        set_err(err, err_cap, "invalid Whisper GGUF embedding/positional tensor shape");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+
     /* In GGUF, dims are innermost-first:
      *   conv1 [3, n_mels, d_model] -> dims[0]=3, dims[1]=n_mels, dims[2]=d_model
      *   emb   [d_model, vocab_size] -> dims[0]=d_model, dims[1]=vocab_size */
     uint32_t inf_d = (uint32_t)t_emb->dims[0];
     uint32_t inf_v = (uint32_t)t_emb->dims[1];
-    uint32_t inf_m = (t_conv1->ndims >= 3) ? (uint32_t)t_conv1->dims[1] : 80u;
-    uint32_t inf_s = t_epos ? (uint32_t)t_epos->dims[1] : 1500u;
+    uint32_t inf_m = (t_conv1->ndims >= 3 && t_conv1->dims[1] > 0ULL && t_conv1->dims[1] <= UINT32_MAX)
+                         ? (uint32_t)t_conv1->dims[1] : 80u;
+    uint32_t inf_s = (t_epos && t_epos->dims[1] > 0ULL && t_epos->dims[1] <= UINT32_MAX)
+                         ? (uint32_t)t_epos->dims[1] : 1500u;
     uint32_t inf_t = (uint32_t)t_dpos->dims[1];
 
-    w->cfg.d_model = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_audio_state",
-                      tripi_gguf_get_i64(g, "whisper.embedding_length", inf_d));
-    w->cfg.vocab_size = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_vocab", inf_v);
-    w->cfg.n_mels = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_mels",
-                     tripi_gguf_get_i64(g, "whisper.num_mel_bins", inf_m));
-    w->cfg.max_source_positions = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_audio_ctx", inf_s);
-    w->cfg.max_target_positions = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_text_ctx", inf_t);
-    w->cfg.n_enc_heads = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_audio_head",
-                          tripi_gguf_get_i64(g, "whisper.attention.head_count", 12));
-    w->cfg.n_dec_heads = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_text_head", w->cfg.n_enc_heads);
-    w->cfg.n_enc_layers = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_audio_layer",
-                           tripi_gguf_get_i64(g, "whisper.encoder.block_count", 0));
-    w->cfg.n_dec_layers = (uint32_t)tripi_gguf_get_i64(g, "whisper.n_text_layer",
-                           tripi_gguf_get_i64(g, "whisper.decoder.block_count", 0));
+    int64_t kv_d     = tripi_gguf_get_i64(g, "whisper.n_audio_state",
+                       tripi_gguf_get_i64(g, "whisper.embedding_length", (int64_t)inf_d));
+    int64_t kv_v     = tripi_gguf_get_i64(g, "whisper.n_vocab", (int64_t)inf_v);
+    int64_t kv_m     = tripi_gguf_get_i64(g, "whisper.n_mels",
+                       tripi_gguf_get_i64(g, "whisper.num_mel_bins", (int64_t)inf_m));
+    int64_t kv_s     = tripi_gguf_get_i64(g, "whisper.n_audio_ctx", (int64_t)inf_s);
+    int64_t kv_t     = tripi_gguf_get_i64(g, "whisper.n_text_ctx", (int64_t)inf_t);
+    int64_t kv_eh    = tripi_gguf_get_i64(g, "whisper.n_audio_head",
+                       tripi_gguf_get_i64(g, "whisper.attention.head_count", 12));
+    int64_t kv_dh    = tripi_gguf_get_i64(g, "whisper.n_text_head", kv_eh);
+    int64_t kv_el    = tripi_gguf_get_i64(g, "whisper.n_audio_layer",
+                       tripi_gguf_get_i64(g, "whisper.encoder.block_count", 0));
+    int64_t kv_dl    = tripi_gguf_get_i64(g, "whisper.n_text_layer",
+                       tripi_gguf_get_i64(g, "whisper.decoder.block_count", 0));
+
+    if (kv_d <= 0 || kv_d > UINT32_MAX ||
+        kv_v <= 0 || kv_v > UINT32_MAX ||
+        kv_m <= 0 || kv_m > UINT32_MAX ||
+        kv_s <= 0 || kv_s > UINT32_MAX ||
+        kv_t <= 0 || kv_t > UINT32_MAX ||
+        kv_eh <= 0 || kv_eh > UINT32_MAX ||
+        kv_dh <= 0 || kv_dh > UINT32_MAX ||
+        kv_el < 0 || kv_el > 256 ||
+        kv_dl < 0 || kv_dl > 256) {
+        tripi_gguf_close(g);
+        set_err(err, err_cap, "invalid Whisper GGUF metadata dimensions");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+
+    w->cfg.d_model              = (uint32_t)kv_d;
+    w->cfg.vocab_size           = (uint32_t)kv_v;
+    w->cfg.n_mels               = (uint32_t)kv_m;
+    w->cfg.max_source_positions = (uint32_t)kv_s;
+    w->cfg.max_target_positions = (uint32_t)kv_t;
+    w->cfg.n_enc_heads          = (uint32_t)kv_eh;
+    w->cfg.n_dec_heads          = (uint32_t)kv_dh;
+    w->cfg.n_enc_layers         = (uint32_t)kv_el;
+    w->cfg.n_dec_layers         = (uint32_t)kv_dl;
 
     if (w->cfg.n_enc_layers == 0u) {
         char tb1[128], tb2[128];
@@ -1527,6 +1591,11 @@ static TriPiAudioError wh_load_gguf(TriPiWhisper *w, const char *path,
             snprintf(tb1, sizeof(tb1), "encoder.blocks.%u.mlp.0.weight", w->cfg.n_enc_layers);
             snprintf(tb2, sizeof(tb2), "model.encoder.layers.%u.fc1.weight", w->cfg.n_enc_layers);
             if (!gg_find2(g, tb1, tb2)) break;
+            if (w->cfg.n_enc_layers >= 256u) {
+                tripi_gguf_close(g);
+                set_err(err, err_cap, "too many Whisper encoder layers");
+                return TRIPI_AUDIO_ERR_INVALID_ARG;
+            }
             w->cfg.n_enc_layers++;
         }
     }
@@ -1536,6 +1605,11 @@ static TriPiAudioError wh_load_gguf(TriPiWhisper *w, const char *path,
             snprintf(tb1, sizeof(tb1), "decoder.blocks.%u.mlp.0.weight", w->cfg.n_dec_layers);
             snprintf(tb2, sizeof(tb2), "model.decoder.layers.%u.fc1.weight", w->cfg.n_dec_layers);
             if (!gg_find2(g, tb1, tb2)) break;
+            if (w->cfg.n_dec_layers >= 256u) {
+                tripi_gguf_close(g);
+                set_err(err, err_cap, "too many Whisper decoder layers");
+                return TRIPI_AUDIO_ERR_INVALID_ARG;
+            }
             w->cfg.n_dec_layers++;
         }
     }
@@ -1544,11 +1618,15 @@ static TriPiAudioError wh_load_gguf(TriPiWhisper *w, const char *path,
                                                "model.encoder.layers.0.fc1.weight");
     const TriPiGgufTensor *t_df1 = gg_find2(g, "decoder.blocks.0.mlp.0.weight",
                                                "model.decoder.layers.0.fc1.weight");
-    w->cfg.enc_ffn_dim = t_ef1 ? (uint32_t)t_ef1->dims[1] : (w->cfg.d_model * 4u);
-    w->cfg.dec_ffn_dim = t_df1 ? (uint32_t)t_df1->dims[1] : (w->cfg.d_model * 4u);
+    w->cfg.enc_ffn_dim = (t_ef1 && t_ef1->ndims >= 2u && t_ef1->dims[1] <= UINT32_MAX)
+                             ? (uint32_t)t_ef1->dims[1] : (w->cfg.d_model * 4u);
+    w->cfg.dec_ffn_dim = (t_df1 && t_df1->ndims >= 2u && t_df1->dims[1] <= UINT32_MAX)
+                             ? (uint32_t)t_df1->dims[1] : (w->cfg.d_model * 4u);
 
     if (w->cfg.n_enc_layers == 0u || w->cfg.n_dec_layers == 0u ||
-        w->cfg.d_model == 0u || (w->cfg.d_model % w->cfg.n_enc_heads) != 0u ||
+        w->cfg.d_model == 0u || w->cfg.n_enc_heads == 0u || w->cfg.n_dec_heads == 0u ||
+        w->cfg.enc_ffn_dim == 0u || w->cfg.dec_ffn_dim == 0u ||
+        (w->cfg.d_model % w->cfg.n_enc_heads) != 0u ||
         (w->cfg.d_model % w->cfg.n_dec_heads) != 0u) {
         tripi_gguf_close(g);
         set_err(err, err_cap, "invalid Whisper GGUF architecture dims");
@@ -1651,7 +1729,15 @@ static TriPiAudioError wh_load_gguf(TriPiWhisper *w, const char *path,
         if (!l->fc1_b || !l->fc2_b || !l->ffn_ln_w || !l->ffn_ln_b) goto fail_gg;
     }
 
-    w->dec_emb_f32 = (float *)wh_aligned_alloc((size_t)V * D * sizeof(float));
+    uint64_t emb_want_ne = 0ULL, emb_got_ne = 0ULL;
+    if (__builtin_mul_overflow((uint64_t)V, (uint64_t)D, &emb_want_ne) ||
+        emb_want_ne > (uint64_t)(SIZE_MAX / sizeof(float)) ||
+        !wh_gguf_tensor_nelems(t_emb, &emb_got_ne) ||
+        emb_got_ne != emb_want_ne) {
+        set_err(err, err_cap, "whisper GGUF token_embedding element count mismatch");
+        goto fail_gg;
+    }
+    w->dec_emb_f32 = (float *)wh_aligned_alloc((size_t)emb_want_ne * sizeof(float));
     if (!w->dec_emb_f32 || tripi_gguf_dequant_f32(t_emb, w->dec_emb_f32) != 0) goto fail_gg;
     if (wh_mat_from_gguf(&w->proj_out, t_emb, V, D, dt) != 0) goto fail_gg;
     w->dec_pos  = gg_req_f32(g, "decoder.positional_embedding", "model.decoder.embed_positions.weight",

@@ -710,9 +710,13 @@ typedef struct ZayaDraftState ZayaDraftState;
 
 struct TriPiCixCtx {
     /* Strict lock hierarchy:
-     * g_default_cix_mu -> ctx->pool_mu -> ctx->shb_mu -> ctx->vk_init_mu -> ctx->vk->queue_mu -> ctx->vk->state_mu */
+     * g_default_cix_mu -> ctx->pool_mu -> {ctx->shb_mu, ctx->attn_mu, ctx->sh_mu, ctx->anima_mu} ->
+     * ctx->vk_init_mu -> ctx->vk->queue_mu -> ctx->vk->state_mu */
     pthread_mutex_t pool_mu;
     pthread_mutex_t shb_mu;
+    pthread_mutex_t attn_mu;
+    pthread_mutex_t sh_mu;
+    pthread_mutex_t anima_mu;
     pthread_mutex_t vk_init_mu;
 
     // Shared TriPiExecutor work-stealing pool + clock-weighted partition tables
@@ -937,7 +941,31 @@ static TriPiCixCtx *tripi_cix_ctx_create_raw(void) {
         free(ctx);
         return NULL;
     }
+    if (pthread_mutex_init(&ctx->attn_mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->shb_mu);
+        pthread_mutex_destroy(&ctx->pool_mu);
+        free(ctx);
+        return NULL;
+    }
+    if (pthread_mutex_init(&ctx->sh_mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->attn_mu);
+        pthread_mutex_destroy(&ctx->shb_mu);
+        pthread_mutex_destroy(&ctx->pool_mu);
+        free(ctx);
+        return NULL;
+    }
+    if (pthread_mutex_init(&ctx->anima_mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->sh_mu);
+        pthread_mutex_destroy(&ctx->attn_mu);
+        pthread_mutex_destroy(&ctx->shb_mu);
+        pthread_mutex_destroy(&ctx->pool_mu);
+        free(ctx);
+        return NULL;
+    }
     if (pthread_mutex_init(&ctx->vk_init_mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->anima_mu);
+        pthread_mutex_destroy(&ctx->sh_mu);
+        pthread_mutex_destroy(&ctx->attn_mu);
         pthread_mutex_destroy(&ctx->shb_mu);
         pthread_mutex_destroy(&ctx->pool_mu);
         free(ctx);
@@ -5019,11 +5047,83 @@ int tripi_head_init(const char *spv_dir, int K,
                               cpu_buf_off, cpu_buf_N, cpu_wq_src, cpu_ws_src, splits, 0);
 }
 
+static void cix_free_gpu_head_resources(TriPiCixCtx *ctx) {
+    if (!ctx) return;
+    ctx->use_gpu = 0;
+    if (__atomic_load_n(&ctx->gpu_head_faulted, __ATOMIC_ACQUIRE) ||
+        (ctx->vk && tripi_vk_ctx_is_faulted(ctx->vk)) ||
+        ((__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) & CIX_DEV_GPU_HEAD_BIT) != 0u)) {
+        /* Preserve timeout quarantine: never free Vulkan resources that may still be live. */
+        return;
+    }
+    if (ctx->vk_ready && ctx->vkh.dev) {
+        tripi_vk_ctx_lock_queue(ctx->vk);
+        for (int m = 1; m <= 12; m++) {
+            if (ctx->cbs[m] != VK_NULL_HANDLE) {
+                vkFreeCommandBuffers(ctx->vkh.dev, ctx->vkh.cpool, 1, &ctx->cbs[m]);
+                ctx->cbs[m] = VK_NULL_HANDLE;
+            }
+        }
+        tripi_vk_ctx_unlock_queue(ctx->vk);
+        if (ctx->fence != VK_NULL_HANDLE) {
+            vkDestroyFence(ctx->vkh.dev, ctx->fence, NULL);
+            ctx->fence = VK_NULL_HANDLE;
+        }
+        VPipe *ps[5] = { &ctx->pipe_m1, &ctx->pipe_m4, &ctx->pipe_m8, &ctx->pipe_red, &ctx->pipe_hnop };
+        for (int i = 0; i < 5; i++) free_vpipe(ctx, ps[i]);
+        VBuf *bs[9] = { &ctx->b_wq, &ctx->b_ws, &ctx->b_xq, &ctx->b_xs, &ctx->b_omax, &ctx->b_oid, &ctx->b_fmax, &ctx->b_fid, &ctx->b_hflag };
+        for (int i = 0; i < 9; i++) free_vbuf(ctx, bs[i]);
+    }
+}
+
+static void cix_free_cpu_head_buffers(TriPiCixCtx *ctx) {
+    if (!ctx) return;
+    if (!ctx->cpu_head_borrowed) {
+        free(ctx->cpu_head_wq_flat);
+        free(ctx->cpu_head_w4);
+        free(ctx->cpu_head_ws);
+    }
+    ctx->cpu_head_wq_flat = NULL;
+    ctx->cpu_head_w4      = NULL;
+    ctx->cpu_head_ws      = NULL;
+    free(ctx->cpu_head_xq_flat); ctx->cpu_head_xq_flat = NULL;
+    free(ctx->cpu_head_xq_i8mm); ctx->cpu_head_xq_i8mm = NULL;
+    free(ctx->cpu_head_xs);      ctx->cpu_head_xs      = NULL;
+    free(ctx->cpu_head_xs_vec);  ctx->cpu_head_xs_vec  = NULL;
+    free(ctx->cpu_head_xs_us);   ctx->cpu_head_xs_us   = NULL;
+    free(ctx->cpu_head_xsum_us); ctx->cpu_head_xsum_us = NULL;
+    ctx->use_cpu_head = 0;
+    ctx->cpu_head_borrowed = 0;
+    ctx->cpu_buf_off = 0;
+    ctx->cpu_buf_N   = 0;
+}
+
+static inline size_t cix_align64(size_t n) {
+    if (n == 0u) return 64u;
+    return (n + 63u) & ~(size_t)63u;
+}
+
+static int cix_alloc_cpu_head_scratch(TriPiCixCtx *ctx, int K) {
+    ctx->cpu_head_xq_flat = aligned_alloc(64, cix_align64((size_t)12 * (size_t)K));
+    ctx->cpu_head_xq_i8mm = aligned_alloc(64, cix_align64((size_t)6 * (size_t)ctx->head_nb * 64u));
+    ctx->cpu_head_xs      = aligned_alloc(64, cix_align64((size_t)12 * (size_t)ctx->head_nb * 4u));
+    ctx->cpu_head_xs_vec  = aligned_alloc(64, cix_align64((size_t)6 * (size_t)ctx->head_nb * 16u));
+    ctx->cpu_head_xs_us   = aligned_alloc(64, cix_align64((size_t)6 * (size_t)ctx->head_nb * 16u));
+    ctx->cpu_head_xsum_us = aligned_alloc(64, cix_align64((size_t)6 * (size_t)ctx->head_nb * 16u));
+    if (!ctx->cpu_head_xq_flat || !ctx->cpu_head_xq_i8mm || !ctx->cpu_head_xs ||
+        !ctx->cpu_head_xs_vec || !ctx->cpu_head_xs_us || !ctx->cpu_head_xsum_us) {
+        cix_free_cpu_head_buffers(ctx);
+        return -1;
+    }
+    return 0;
+}
+
 static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
                          uint32_t gpu_buf_off, uint32_t gpu_buf_N, int is_q4,
                          const void *w0, const void *w1, const void *w2) {
     if (!ctx) return -1;
     if ((__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) & CIX_DEV_GPU_HEAD_BIT) ||
+        __atomic_load_n(&ctx->gpu_head_faulted, __ATOMIC_ACQUIRE) ||
         (ctx->vk && tripi_vk_ctx_is_faulted(ctx->vk))) {
         fprintf(stderr, "[tripi_cix] refusing GPU head init: GPU is quarantined after prior timeout/fault\n");
         return -1;
@@ -5031,7 +5131,17 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
     char spv_buf[1024];
     spv_dir = tripi_resolve_spv_dir(spv_dir, spv_buf, sizeof(spv_buf));
     if (!spv_dir) return -1;
-    ctx->use_gpu = 1;
+
+    if (ctx->use_gpu) {
+        if (ctx->vk_ready && ctx->vkh.dev) {
+            tripi_vk_ctx_lock_queue(ctx->vk);
+            vkDeviceWaitIdle(ctx->vkh.dev);
+            tripi_vk_ctx_unlock_queue(ctx->vk);
+        }
+        cix_free_gpu_head_resources(ctx);
+    }
+
+    ctx->use_gpu = 0;
     ctx->gpu_head_q4 = is_q4;
     ctx->gpu_buf_off = gpu_buf_off;
     ctx->gpu_buf_N   = gpu_buf_N;
@@ -5069,7 +5179,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             mk_vbuf(ctx, 64,                               &ctx->b_fid,   &vk_err) != TRIPI_VK_OK ||
             mk_vbuf(ctx, 64,                               &ctx->b_hflag, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_hetero] head Q4_g128 buffer alloc failed: %s\n", vk_err.msg);
-            return -1;
+            goto fail;
         }
         *(uint32_t *)ctx->b_hflag.map = 0;
 
@@ -5131,11 +5241,15 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             mk_vpipe(ctx, pr, 4, rb,    8, &ctx->pipe_red,  &vk_err) != TRIPI_VK_OK ||
             mk_vpipe(ctx, pn, 1, nb_a,  4, &ctx->pipe_hnop, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_hetero] head Q4_g128 pipeline init failed: %s\n", vk_err.msg);
-            return -1;
+            goto fail;
         }
 
         VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        VK_CHECK_RET(vkCreateFence(ctx->vkh.dev, &fci, NULL, &ctx->fence));
+        VkResult fvr = vkCreateFence(ctx->vkh.dev, &fci, NULL, &ctx->fence);
+        if (fvr != VK_SUCCESS) {
+            cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkCreateFence(head_q4)", __LINE__);
+            goto fail;
+        }
 
         for (int m = 1; m <= 12; m++) {
             const TriPiHeadSplit *sp = &ctx->splits[m];
@@ -5150,7 +5264,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             if (cbvr != VK_SUCCESS) {
                 tripi_vk_ctx_unlock_queue(ctx->vk);
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkAllocateCommandBuffers(head_q4)", __LINE__);
-                return -1;
+                goto fail;
             }
             VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             cbvr = vkBeginCommandBuffer(ctx->cbs[m], &bi);
@@ -5159,7 +5273,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
                 ctx->cbs[m] = VK_NULL_HANDLE;
                 tripi_vk_ctx_unlock_queue(ctx->vk);
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkBeginCommandBuffer(head_q4)", __LINE__);
-                return -1;
+                goto fail;
             }
 
             vkCmdBindPipeline(ctx->cbs[m], VK_PIPELINE_BIND_POINT_COMPUTE, ctx->pipe_m8.pipe);
@@ -5202,10 +5316,11 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
                 ctx->cbs[m] = VK_NULL_HANDLE;
                 tripi_vk_ctx_unlock_queue(ctx->vk);
                 cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkEndCommandBuffer(head_q4)", __LINE__);
-                return -1;
+                goto fail;
             }
             tripi_vk_ctx_unlock_queue(ctx->vk);
         }
+        ctx->use_gpu = 1;
         return 0;
     }
 
@@ -5215,7 +5330,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             mk_vbuf(ctx, (size_t)8 * K,                        &ctx->b_xq, &vk_err) != TRIPI_VK_OK ||
             mk_vbuf(ctx, (size_t)8 * ctx->head_nb * 8,         &ctx->b_xs, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_hetero] head Q4 buffer alloc failed: %s\n", vk_err.msg);
-            return -1;
+            goto fail;
         }
         uint8_t *dwq = (uint8_t *)ctx->b_wq.map;
         uint16_t *dws = (uint16_t *)ctx->b_ws.map;
@@ -5239,7 +5354,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             mk_vbuf(ctx, (size_t)8 * K,                        &ctx->b_xq, &vk_err) != TRIPI_VK_OK ||
             mk_vbuf(ctx, (size_t)8 * ctx->head_nb * 4,         &ctx->b_xs, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_hetero] head Q8 buffer alloc failed: %s\n", vk_err.msg);
-            return -1;
+            goto fail;
         }
         int8_t *dwq = (int8_t *)ctx->b_wq.map;
         uint16_t *dws = (uint16_t *)ctx->b_ws.map;
@@ -5266,7 +5381,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
         mk_vbuf(ctx, 64,                               &ctx->b_fmax, &vk_err) != TRIPI_VK_OK ||
         mk_vbuf(ctx, 64,                               &ctx->b_fid,  &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_hetero] head output buffer alloc failed: %s\n", vk_err.msg);
-        return -1;
+        goto fail;
     }
 
     char p1[1280], p4[1280], p8[1280], pr[1280];
@@ -5282,11 +5397,15 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
         mk_vpipe(ctx, p8, 6, gb, 24, &ctx->pipe_m8,  &vk_err) != TRIPI_VK_OK ||
         mk_vpipe(ctx, pr, 4, rb,  8, &ctx->pipe_red, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_hetero] head pipeline init failed: %s\n", vk_err.msg);
-        return -1;
+        goto fail;
     }
 
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VK_CHECK_RET(vkCreateFence(ctx->vkh.dev, &fci, NULL, &ctx->fence));
+    VkResult fvr = vkCreateFence(ctx->vkh.dev, &fci, NULL, &ctx->fence);
+    if (fvr != VK_SUCCESS) {
+        cix_vk_log(TRIPI_VK_ERR_VK_CALL, fvr, "vkCreateFence(head)", __LINE__);
+        goto fail;
+    }
 
     for (int m = 1; m <= 8; m++) {
         const TriPiHeadSplit *sp = &ctx->splits[m];
@@ -5302,7 +5421,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
         if (cbvr != VK_SUCCESS) {
             tripi_vk_ctx_unlock_queue(ctx->vk);
             cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkAllocateCommandBuffers(head)", __LINE__);
-            return -1;
+            goto fail;
         }
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         cbvr = vkBeginCommandBuffer(ctx->cbs[m], &bi);
@@ -5311,7 +5430,7 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             ctx->cbs[m] = VK_NULL_HANDLE;
             tripi_vk_ctx_unlock_queue(ctx->vk);
             cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkBeginCommandBuffer(head)", __LINE__);
-            return -1;
+            goto fail;
         }
 
         VPipe *vp = (m == 1) ? &ctx->pipe_m1 : (m <= 4 ? &ctx->pipe_m4 : &ctx->pipe_m8);
@@ -5337,11 +5456,16 @@ static int init_gpu_head(TriPiCixCtx *ctx, const char *spv_dir, int K,
             ctx->cbs[m] = VK_NULL_HANDLE;
             tripi_vk_ctx_unlock_queue(ctx->vk);
             cix_vk_log(TRIPI_VK_ERR_VK_CALL, cbvr, "vkEndCommandBuffer(head)", __LINE__);
-            return -1;
+            goto fail;
         }
         tripi_vk_ctx_unlock_queue(ctx->vk);
     }
+    ctx->use_gpu = 1;
     return 0;
+
+fail:
+    cix_free_gpu_head_resources(ctx);
+    return -1;
 }
 
 int tripi_head_init_fmt(const char *spv_dir, int K,
@@ -5364,26 +5488,35 @@ int tripi_head_init_fmt(const char *spv_dir, int K,
     }
 
     if (cpu_buf_N > 0) {
-        ctx->use_cpu_head = 1;
+        cix_free_cpu_head_buffers(ctx);
+        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
+        if (cix_alloc_cpu_head_scratch(ctx, K) != 0) {
+            if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+            return -1;
+        }
         ctx->cpu_buf_off = cpu_buf_off;
         ctx->cpu_buf_N   = cpu_buf_N;
-        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
-        ctx->cpu_head_xq_flat = aligned_alloc(64, 12 * K);
-        ctx->cpu_head_xq_i8mm = aligned_alloc(64, 6 * ctx->head_nb * 64);
-        ctx->cpu_head_xs      = aligned_alloc(64, 12 * ctx->head_nb * 4);
-        ctx->cpu_head_xs_vec  = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xs_us   = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xsum_us = aligned_alloc(64, 6 * ctx->head_nb * 16);
 
         if (cpu_fmt == 1 || cpu_fmt == 3) {
             int use_gsq = (cpu_fmt == 3);
             ctx->cpu_head_fmt = 1;
-            ctx->cpu_head_w4 = aligned_alloc(64, ((size_t)(n_quad / 4) * (K / 256) * 528 + 63) & ~63ULL);
+            ctx->cpu_head_w4 = aligned_alloc(64, cix_align64((size_t)(n_quad / 4) * (K / 256) * 528));
+            if (!ctx->cpu_head_w4) {
+                cix_free_cpu_head_buffers(ctx);
+                if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+                return -1;
+            }
             if (n_quad == cpu_buf_N) {
                 pack_q4_g128_from_q8_ctx(ctx, cpu_wq_src, cpu_ws_src, NULL, NULL, (int)n_quad, K, ctx->cpu_head_w4, use_gsq);
             } else {
-                int8_t *twq = aligned_alloc(64, ((size_t)n_quad * K + 63) & ~63ULL);
-                uint16_t *tws = aligned_alloc(64, ((size_t)n_quad * ctx->head_nb * 2 + 63) & ~63ULL);
+                int8_t *twq = aligned_alloc(64, cix_align64((size_t)n_quad * K));
+                uint16_t *tws = aligned_alloc(64, cix_align64((size_t)n_quad * ctx->head_nb * 2));
+                if (!twq || !tws) {
+                    free(twq); free(tws);
+                    cix_free_cpu_head_buffers(ctx);
+                    if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+                    return -1;
+                }
                 memcpy(twq, cpu_wq_src, (size_t)cpu_buf_N * K);
                 memcpy(tws, cpu_ws_src, (size_t)cpu_buf_N * ctx->head_nb * 2);
                 memset(twq + (size_t)cpu_buf_N * K, 0, (size_t)(n_quad - cpu_buf_N) * K);
@@ -5392,9 +5525,14 @@ int tripi_head_init_fmt(const char *spv_dir, int K,
                 free(twq); free(tws);
             }
         } else {
-            ctx->cpu_head_wq_flat = aligned_alloc(64, ((size_t)n_quad * K + 63) & ~63ULL);
-            ctx->cpu_head_w4      = aligned_alloc(64, ((size_t)(n_quad / 4) * (ctx->head_nb / 2) * 272 + 63) & ~63ULL);
-            ctx->cpu_head_ws      = aligned_alloc(64, ((size_t)n_quad * ctx->head_nb * 2 + 63) & ~63ULL);
+            ctx->cpu_head_wq_flat = aligned_alloc(64, cix_align64((size_t)n_quad * K));
+            ctx->cpu_head_w4      = aligned_alloc(64, cix_align64((size_t)(n_quad / 4) * (ctx->head_nb / 2) * 272));
+            ctx->cpu_head_ws      = aligned_alloc(64, cix_align64((size_t)n_quad * ctx->head_nb * 2));
+            if (!ctx->cpu_head_wq_flat || !ctx->cpu_head_w4 || !ctx->cpu_head_ws) {
+                cix_free_cpu_head_buffers(ctx);
+                if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+                return -1;
+            }
             memcpy(ctx->cpu_head_wq_flat, cpu_wq_src, (size_t)cpu_buf_N * K);
             memcpy(ctx->cpu_head_ws, cpu_ws_src, (size_t)cpu_buf_N * ctx->head_nb * 2);
             if (n_quad > cpu_buf_N) {
@@ -5403,6 +5541,7 @@ int tripi_head_init_fmt(const char *spv_dir, int K,
             }
             tripi_pack_i8mm4(ctx->cpu_head_wq_flat, (const uint16_t *)ctx->cpu_head_ws, (int)n_quad, K, ctx->cpu_head_w4);
         }
+        ctx->use_cpu_head = 1;
     }
     return 0;
 }
@@ -5425,24 +5564,33 @@ int tripi_head_init_q4_g32(const char *spv_dir, int K,
         if (rc != 0) return rc;
     }
     if (cpu_buf_N > 0) {
-        ctx->use_cpu_head = 1;
+        cix_free_cpu_head_buffers(ctx);
+        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
+        if (cix_alloc_cpu_head_scratch(ctx, K) != 0) {
+            if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+            return -1;
+        }
         ctx->cpu_head_fmt = 2;
         ctx->cpu_buf_off = cpu_buf_off;
         ctx->cpu_buf_N   = cpu_buf_N;
-        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
-        ctx->cpu_head_xq_flat = aligned_alloc(64, 12 * K);
-        ctx->cpu_head_xq_i8mm = aligned_alloc(64, 6 * ctx->head_nb * 64);
-        ctx->cpu_head_xs      = aligned_alloc(64, 12 * ctx->head_nb * 4);
-        ctx->cpu_head_xs_vec  = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xs_us   = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xsum_us = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_w4      = aligned_alloc(64, ((size_t)(n_quad / 4) * (K / 64) * 160 + 63) & ~63ULL);
+        ctx->cpu_head_w4 = aligned_alloc(64, cix_align64((size_t)(n_quad / 4) * (K / 64) * 160));
+        if (!ctx->cpu_head_w4) {
+            cix_free_cpu_head_buffers(ctx);
+            if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+            return -1;
+        }
         if (n_quad == cpu_buf_N) {
             tripi_pack_q4_g32(cpu_u_src, cpu_a_src, cpu_b_src, (int)n_quad, K, ctx->cpu_head_w4);
         } else {
-            uint8_t *tu = aligned_alloc(64, ((size_t)n_quad * K + 63) & ~63ULL);
-            uint16_t *ta = aligned_alloc(64, ((size_t)n_quad * ctx->head_nb * 2 + 63) & ~63ULL);
-            uint16_t *tb = aligned_alloc(64, ((size_t)n_quad * ctx->head_nb * 2 + 63) & ~63ULL);
+            uint8_t *tu = aligned_alloc(64, cix_align64((size_t)n_quad * K));
+            uint16_t *ta = aligned_alloc(64, cix_align64((size_t)n_quad * ctx->head_nb * 2));
+            uint16_t *tb = aligned_alloc(64, cix_align64((size_t)n_quad * ctx->head_nb * 2));
+            if (!tu || !ta || !tb) {
+                free(tu); free(ta); free(tb);
+                cix_free_cpu_head_buffers(ctx);
+                if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+                return -1;
+            }
             memcpy(tu, cpu_u_src, (size_t)cpu_buf_N * K);
             memcpy(ta, cpu_a_src, (size_t)cpu_buf_N * ctx->head_nb * 2);
             memcpy(tb, cpu_b_src, (size_t)cpu_buf_N * ctx->head_nb * 2);
@@ -5452,6 +5600,7 @@ int tripi_head_init_q4_g32(const char *spv_dir, int K,
             tripi_pack_q4_g32(tu, ta, tb, (int)n_quad, K, ctx->cpu_head_w4);
             free(tu); free(ta); free(tb);
         }
+        ctx->use_cpu_head = 1;
     }
     return 0;
 }
@@ -5470,18 +5619,18 @@ int tripi_head_init_q4_hgsq(const char *spv_dir, int K,
     ctx->cpu_head_fmt = 1;
     memcpy(ctx->splits, splits, 13 * sizeof(TriPiHeadSplit));
     if (cpu_buf_N > 0) {
-        ctx->use_cpu_head = 1;
+        cix_free_cpu_head_buffers(ctx);
+        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
+        if (cix_alloc_cpu_head_scratch(ctx, K) != 0) return -1;
         ctx->cpu_buf_off = cpu_buf_off;
         ctx->cpu_buf_N   = cpu_buf_N;
-        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
-        ctx->cpu_head_xq_flat = aligned_alloc(64, 12 * K);
-        ctx->cpu_head_xq_i8mm = aligned_alloc(64, 6 * ctx->head_nb * 64);
-        ctx->cpu_head_xs      = aligned_alloc(64, 12 * ctx->head_nb * 4);
-        ctx->cpu_head_xs_vec  = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xs_us   = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xsum_us = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_w4      = aligned_alloc(64, ((size_t)(n_quad / 4) * (K / 256) * 528 + 63) & ~63ULL);
+        ctx->cpu_head_w4 = aligned_alloc(64, cix_align64((size_t)(n_quad / 4) * (K / 256) * 528));
+        if (!ctx->cpu_head_w4) {
+            cix_free_cpu_head_buffers(ctx);
+            return -1;
+        }
         pack_q4_g128_from_q8_ctx(ctx, cpu_wq_src, cpu_ws_src, s_col, h_diag, (int)n_quad, K, ctx->cpu_head_w4, 2);
+        ctx->use_cpu_head = 1;
     }
     return 0;
 }
@@ -5503,12 +5652,17 @@ int tripi_head_init_q4_g128_3way(const char *spv_dir, int K,
 
     if (gpu_buf_N > 0) {
         uint32_t gn_quad = (gpu_buf_N + 3) & ~3u;
-        uint8_t *tmp_w4 = aligned_alloc(64, ((size_t)(gn_quad / 4) * (K / 256) * 528 + 63) & ~63ULL);
+        uint8_t *tmp_w4 = aligned_alloc(64, cix_align64((size_t)(gn_quad / 4) * (K / 256) * 528));
+        if (!tmp_w4) return -1;
         if (gn_quad == gpu_buf_N) {
             pack_q4_g128_from_q8_ctx(ctx, gpu_wq_src, gpu_ws_src, s_col, h_diag, (int)gn_quad, K, tmp_w4, gsq_mode);
         } else {
-            int8_t *twq = aligned_alloc(64, ((size_t)gn_quad * K + 63) & ~63ULL);
-            uint16_t *tws = aligned_alloc(64, ((size_t)gn_quad * ctx->head_nb * 2 + 63) & ~63ULL);
+            int8_t *twq = aligned_alloc(64, cix_align64((size_t)gn_quad * K));
+            uint16_t *tws = aligned_alloc(64, cix_align64((size_t)gn_quad * ctx->head_nb * 2));
+            if (!twq || !tws) {
+                free(twq); free(tws); free(tmp_w4);
+                return -1;
+            }
             memcpy(twq, gpu_wq_src, (size_t)gpu_buf_N * K);
             memcpy(tws, gpu_ws_src, (size_t)gpu_buf_N * ctx->head_nb * 2);
             memset(twq + (size_t)gpu_buf_N * K, 0, (size_t)(gn_quad - gpu_buf_N) * K);
@@ -5522,22 +5676,31 @@ int tripi_head_init_q4_g128_3way(const char *spv_dir, int K,
     }
 
     if (cpu_buf_N > 0) {
-        ctx->use_cpu_head = 1;
+        cix_free_cpu_head_buffers(ctx);
+        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
+        if (cix_alloc_cpu_head_scratch(ctx, K) != 0) {
+            if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+            return -1;
+        }
         ctx->cpu_buf_off = cpu_buf_off;
         ctx->cpu_buf_N   = cpu_buf_N;
-        uint32_t n_quad = (cpu_buf_N + 3) & ~3u;
-        ctx->cpu_head_xq_flat = aligned_alloc(64, 12 * K);
-        ctx->cpu_head_xq_i8mm = aligned_alloc(64, 6 * ctx->head_nb * 64);
-        ctx->cpu_head_xs      = aligned_alloc(64, 12 * ctx->head_nb * 4);
-        ctx->cpu_head_xs_vec  = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xs_us   = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xsum_us = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_w4      = aligned_alloc(64, ((size_t)(n_quad / 4) * (K / 256) * 528 + 63) & ~63ULL);
+        ctx->cpu_head_w4 = aligned_alloc(64, cix_align64((size_t)(n_quad / 4) * (K / 256) * 528));
+        if (!ctx->cpu_head_w4) {
+            cix_free_cpu_head_buffers(ctx);
+            if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+            return -1;
+        }
         if (n_quad == cpu_buf_N) {
             pack_q4_g128_from_q8_ctx(ctx, cpu_wq_src, cpu_ws_src, s_col, h_diag, (int)n_quad, K, ctx->cpu_head_w4, gsq_mode);
         } else {
-            int8_t *twq = aligned_alloc(64, ((size_t)n_quad * K + 63) & ~63ULL);
-            uint16_t *tws = aligned_alloc(64, ((size_t)n_quad * ctx->head_nb * 2 + 63) & ~63ULL);
+            int8_t *twq = aligned_alloc(64, cix_align64((size_t)n_quad * K));
+            uint16_t *tws = aligned_alloc(64, cix_align64((size_t)n_quad * ctx->head_nb * 2));
+            if (!twq || !tws) {
+                free(twq); free(tws);
+                cix_free_cpu_head_buffers(ctx);
+                if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+                return -1;
+            }
             memcpy(twq, cpu_wq_src, (size_t)cpu_buf_N * K);
             memcpy(tws, cpu_ws_src, (size_t)cpu_buf_N * ctx->head_nb * 2);
             memset(twq + (size_t)cpu_buf_N * K, 0, (size_t)(n_quad - cpu_buf_N) * K);
@@ -5545,6 +5708,7 @@ int tripi_head_init_q4_g128_3way(const char *spv_dir, int K,
             pack_q4_g128_from_q8_ctx(ctx, twq, tws, s_col, h_diag, (int)n_quad, K, ctx->cpu_head_w4, gsq_mode);
             free(twq); free(tws);
         }
+        ctx->use_cpu_head = 1;
     }
     return 0;
 }
@@ -5570,19 +5734,18 @@ int tripi_head_init_prepacked(const char *spv_dir, int K, int cpu_fmt, int gpu_f
     }
 
     if (cpu_buf_N > 0) {
-        ctx->use_cpu_head = 1;
+        cix_free_cpu_head_buffers(ctx);
+        if (cix_alloc_cpu_head_scratch(ctx, K) != 0) {
+            if (gpu_buf_N > 0) cix_free_gpu_head_resources(ctx);
+            return -1;
+        }
         ctx->cpu_head_borrowed = 1;
         ctx->cpu_buf_off = cpu_buf_off;
         ctx->cpu_buf_N   = cpu_buf_N;
-        ctx->cpu_head_xq_flat = aligned_alloc(64, 12 * K);
-        ctx->cpu_head_xq_i8mm = aligned_alloc(64, 6 * ctx->head_nb * 64);
-        ctx->cpu_head_xs      = aligned_alloc(64, 12 * ctx->head_nb * 4);
-        ctx->cpu_head_xs_vec  = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xs_us   = aligned_alloc(64, 6 * ctx->head_nb * 16);
-        ctx->cpu_head_xsum_us = aligned_alloc(64, 6 * ctx->head_nb * 16);
         ctx->cpu_head_w4      = (uint8_t *)cpu_w4_prepacked;
         ctx->cpu_head_wq_flat = (int8_t *)cpu_wq_flat_opt;
         ctx->cpu_head_ws      = (__fp16 *)cpu_ws_opt;
+        ctx->use_cpu_head = 1;
     }
     return 0;
 }
@@ -6407,9 +6570,9 @@ int tripi_chain_wait(TriPiChainStats *out_stats) {
 }
 
 static int cix_mtp_head_init(TriPiCixCtx *ctx, int vocab, int K, const int8_t *wq_src, const uint16_t *ws_src) {
-    if (!ctx) return -1;
+    if (!ctx || vocab <= 0 || K <= 0 || (K % 32) != 0 || !wq_src || !ws_src) return -1;
     if (!ctx->pool_ready && tripi_cix_ctx_init_pool(ctx, 7, NULL) != 0) return -1;
-    ctx->use_mtp = 1;
+    ctx->use_mtp = 0;
     ctx->mtp_vocab = vocab;
     ctx->mtp_K = K;
     ctx->mtp_nb = K / 32;
@@ -6428,8 +6591,9 @@ static int cix_mtp_head_init(TriPiCixCtx *ctx, int vocab, int K, const int8_t *w
 
     if (ctx->mtp_q4) {
         ctx->mtp_row_bytes = 136;
-        size_t sz = ((size_t)vocab * 136 + 63) & ~63ULL;
+        size_t sz = cix_align64((size_t)vocab * 136u);
         ctx->mtp_w_packed = aligned_alloc(64, sz);
+        if (!ctx->mtp_w_packed) return -1;
         for (int r = 0; r < vocab; r++) {
             const int8_t *wr = wq_src + (size_t)r * 256;
             const __fp16 *sr = (const __fp16 *)ws_src + (size_t)r * 8;
@@ -6463,17 +6627,20 @@ static int cix_mtp_head_init(TriPiCixCtx *ctx, int vocab, int K, const int8_t *w
                 dst[64 + j] = (uint8_t)((u[64 + j] & 15) | ((u[192 + j] & 15) << 4));
             }
         }
+        ctx->use_mtp = 1;
         return 0;
     }
 
     ctx->mtp_row_bytes = K + ctx->mtp_nb * 2;
-    size_t sz = ((size_t)vocab * ctx->mtp_row_bytes + 63) & ~63ULL;
+    size_t sz = cix_align64((size_t)vocab * (size_t)ctx->mtp_row_bytes);
     ctx->mtp_w_packed = aligned_alloc(64, sz);
+    if (!ctx->mtp_w_packed) return -1;
     for (int r = 0; r < vocab; r++) {
         uint8_t *dst = ctx->mtp_w_packed + (size_t)r * ctx->mtp_row_bytes;
         memcpy(dst, wq_src + (size_t)r * K, (size_t)K);
         memcpy(dst + K, ws_src + (size_t)r * ctx->mtp_nb, (size_t)ctx->mtp_nb * 2);
     }
+    ctx->use_mtp = 1;
     return 0;
 }
 
@@ -6969,6 +7136,9 @@ static void cix_ctx_destroy_after_shb_begin(TriPiCixCtx *ctx) {
     pthread_mutex_unlock(&ctx->pool_mu);
     tripi_gpu_shared_bank_end_shutdown(ctx);
     pthread_mutex_destroy(&ctx->vk_init_mu);
+    pthread_mutex_destroy(&ctx->anima_mu);
+    pthread_mutex_destroy(&ctx->sh_mu);
+    pthread_mutex_destroy(&ctx->attn_mu);
     pthread_mutex_destroy(&ctx->shb_mu);
     pthread_mutex_destroy(&ctx->pool_mu);
     free(ctx);

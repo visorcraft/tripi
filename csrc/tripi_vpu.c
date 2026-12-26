@@ -537,24 +537,34 @@ int tripi_vpu_release_frame(TriPiVpuDecoder *dec, int buf_index) {
 }
 
 TriPiVpuBufState tripi_vpu_buf_state(const TriPiVpuDecoder *dec, int buf_index) {
-    if (!dec || buf_index < 0 || (uint32_t)buf_index >= dec->n_cap_bufs) return TRIPI_VPU_BUF_FREE;
-    return dec->cap_bufs[buf_index].state;
+    if (!dec) return TRIPI_VPU_BUF_FREE;
+    TriPiVpuDecoder *m = (TriPiVpuDecoder *)dec;
+    pthread_mutex_lock(&m->mu);
+    TriPiVpuBufState st = TRIPI_VPU_BUF_FREE;
+    if (buf_index >= 0 && (uint32_t)buf_index < m->n_cap_bufs) {
+        st = m->cap_bufs[buf_index].state;
+    }
+    pthread_mutex_unlock(&m->mu);
+    return st;
 }
 
 void tripi_vpu_stats(const TriPiVpuDecoder *dec, TriPiVpuStats *out) {
     if (!dec || !out) return;
     memset(out, 0, sizeof(*out));
-    out->frames_submitted = dec->frames_submitted;
-    out->frames_dequeued  = dec->frames_dequeued;
-    out->frames_released  = dec->frames_released;
-    out->res_changes      = dec->res_changes;
-    out->eos_events       = dec->eos_events;
-    out->cap_generation   = dec->cap_generation;
-    out->width            = dec->width;
-    out->height           = dec->height;
-    out->cap_pixfmt       = dec->cap_pixfmt;
-    out->n_cap_bufs       = dec->n_cap_bufs;
-    out->in_use_cap_bufs  = count_in_use_cap_locked(dec);
+    TriPiVpuDecoder *m = (TriPiVpuDecoder *)dec;
+    pthread_mutex_lock(&m->mu);
+    out->frames_submitted = m->frames_submitted;
+    out->frames_dequeued  = m->frames_dequeued;
+    out->frames_released  = m->frames_released;
+    out->res_changes      = m->res_changes;
+    out->eos_events       = m->eos_events;
+    out->cap_generation   = m->cap_generation;
+    out->width            = m->width;
+    out->height           = m->height;
+    out->cap_pixfmt       = m->cap_pixfmt;
+    out->n_cap_bufs       = m->n_cap_bufs;
+    out->in_use_cap_bufs  = count_in_use_cap_locked(m);
+    pthread_mutex_unlock(&m->mu);
 }
 
 int tripi_vpu_decode_ex(
@@ -757,7 +767,10 @@ int tripi_vpu_decode(
     int timeout_ms,
     TriPiVpuFrame *out_frame
 ) {
-    uint64_t pts = dec ? dec->frame_seq : 0;
+    if (!dec) return -EINVAL;
+    pthread_mutex_lock(&dec->mu);
+    uint64_t pts = dec->frame_seq;
+    pthread_mutex_unlock(&dec->mu);
     return tripi_vpu_decode_ex(dec, es_data, es_len, pts, timeout_ms, out_frame);
 }
 

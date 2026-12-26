@@ -191,6 +191,13 @@ int  tripi_mm_splice_prompt(
     size_t err_cap
 );
 
+/* Thin TriPi-namespaced stb_image wrappers (hides raw stbi_* symbols from DSOs). */
+unsigned char *tripi_stbi_load_from_memory(const unsigned char *buffer, int len,
+                                           int *x, int *y, int *channels_in_file,
+                                           int desired_channels);
+void           tripi_stbi_image_free(void *retval_from_stbi_load);
+const char    *tripi_stbi_failure_reason(void);
+
 #ifdef __cplusplus
 }
 #endif

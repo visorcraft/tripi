@@ -135,42 +135,98 @@ static int exact_pread(int fd, void *buf, size_t n, uint64_t off) {
     return 0;
 }
 
-// O_DIRECT-safe read of arbitrary (off, len) into dst using a 4 KiB-aligned bounce buffer
+// O_DIRECT-safe read of arbitrary (off, len) into dst using a 4 KiB-aligned bounce buffer.
+// Guarantees every O_DIRECT pread uses 4 KiB-aligned pointer, offset, and length even after
+// unaligned short reads (returning -EIO on true EOF instead of issuing an unaligned -EINVAL read).
 static int exact_pread_aligned(
     int fd, void *dst, size_t len, uint64_t off, int is_direct,
     uint8_t *bounce, size_t bounce_cap
 ) {
-    if (!is_direct || (((uintptr_t)dst & 4095u) == 0 && (off & 4095u) == 0 && (len & 4095u) == 0)) {
+    if (len == 0u) return 0;
+    if (!is_direct) {
         return exact_pread(fd, dst, len, off);
     }
-    uint64_t a_off = align_down_u64(off, 4096);
-    size_t head = (size_t)(off - a_off);
-    size_t a_len = align_up(head + len, 4096);
-    uint8_t *tmp = bounce;
-    int need_free = 0;
-    if (!tmp || a_len > bounce_cap) {
-        if (posix_memalign((void **)&tmp, 4096, a_len) != 0) return -ENOMEM;
-        need_free = 1;
+
+    uint8_t *out = (uint8_t *)dst;
+    size_t done = 0u;
+
+    /* Zero-copy aligned fast path when (dst, off, len) are all 4 KiB aligned */
+    if ((((uintptr_t)out & 4095u) == 0u) && ((off & 4095u) == 0u) && ((len & 4095u) == 0u)) {
+        while (done < len) {
+            ssize_t r = pread(fd, out + done, len - done, (off_t)(off + (uint64_t)done));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return -errno;
+            }
+            if (r == 0) return -EIO;
+            done += (size_t)r;
+            if (done < len && (done & 4095u) != 0u) {
+                /* Unaligned short read on O_DIRECT fd: fall through to aligned bounce retry */
+                break;
+            }
+        }
+        if (done == len) return 0;
     }
-    size_t got = 0;
+
+    uint8_t *tmp = NULL;
+    size_t tmp_cap = 0u;
+    int need_free = 0;
     int rc = 0;
-    while (got < a_len) {
-        ssize_t r = pread(fd, tmp + got, a_len - got, (off_t)(a_off + got));
+
+    while (done < len) {
+        uint64_t cur_off = off + (uint64_t)done;
+        size_t rem = len - done;
+        uint64_t a_off = align_down_u64(cur_off, 4096u);
+        size_t head = (size_t)(cur_off - a_off);
+        size_t chunk_rem = rem;
+        /* Cap each aligned bounce transfer if caller didn't supply a huge bounce buffer */
+        if (bounce && bounce_cap >= 8192u) {
+            size_t max_payload = bounce_cap - head;
+            max_payload = align_down_u64(max_payload, 4096u);
+            if (max_payload == 0u) max_payload = bounce_cap - head;
+            if (chunk_rem > max_payload) chunk_rem = max_payload;
+        }
+        size_t need = 0u, a_len = 0u;
+        if (__builtin_add_overflow(head, chunk_rem, &need) ||
+            align_up_checked(need, 4096u, &a_len) != 0) {
+            rc = -EOVERFLOW;
+            break;
+        }
+        if (bounce && a_len <= bounce_cap) {
+            if (need_free) { free(tmp); tmp = NULL; tmp_cap = 0u; need_free = 0; }
+            tmp = bounce;
+            tmp_cap = bounce_cap;
+        } else if (a_len > tmp_cap) {
+            uint8_t *nb = NULL;
+            if (posix_memalign((void **)&nb, 4096u, a_len) != 0 || !nb) {
+                rc = -ENOMEM;
+                break;
+            }
+            if (need_free) free(tmp);
+            tmp = nb;
+            tmp_cap = a_len;
+            need_free = 1;
+        }
+
+        ssize_t r = 0;
+        do {
+            r = pread(fd, tmp, a_len, (off_t)a_off);
+        } while (r < 0 && errno == EINTR);
         if (r < 0) {
-            if (errno == EINTR) continue;
             rc = -errno;
             break;
         }
-        if (r == 0) {
-            if (got < head + len) rc = -EIO;
+        if (r == 0 || (size_t)r <= head) {
+            /* No forward progress past cur_off: reached true EOF */
+            rc = -EIO;
             break;
         }
-        got += (size_t)r;
-        if (got >= head + len) break;
+        size_t avail = (size_t)r - head;
+        size_t take = (avail < chunk_rem) ? avail : chunk_rem;
+        memcpy(out + done, tmp + head, take);
+        done += take;
     }
-    if (rc == 0) {
-        memcpy(dst, tmp + head, len);
-    }
+
     if (need_free) free(tmp);
     return rc;
 }
@@ -854,6 +910,28 @@ static void *stream_io_worker(void *arg) {
                         wrc = io_uring_wait_cqe(&ring, &cqe);
                     } while (wrc == -EINTR);
                 }
+                if ((!skip_blocking_wait && wrc < 0) ||
+                    (skip_blocking_wait && wrc < 0 && wrc != -EAGAIN)) {
+                    /* Terminal io_uring wait/peek failure: retire damaged ring and fail all
+                     * in-flight SLOT_LOADING slots so waiters and teardown never hang. */
+                    pthread_mutex_lock(&st->mu);
+                    for (int idx = 0; idx < 256; idx++) {
+                        if (inflight_used[idx]) {
+                            complete_slot_locked(st, &inflight[idx], wrc);
+                            inflight_used[idx] = 0;
+                        }
+                    }
+                    in_flight_cnt = 0;
+                    poll_armed = 0;
+                    poll_supported = 0;
+                    st->io_uring_inflight = 0;
+                    st->uring_active = 0;
+                    pthread_cond_broadcast(&st->cv_done);
+                    pthread_mutex_unlock(&st->mu);
+                    io_uring_queue_exit(&ring);
+                    ring_ok = 0;
+                    continue;
+                }
                 while (wrc == 0 && cqe) {
                     uint64_t udata = io_uring_cqe_get_data64(cqe);
                     int res = cqe->res;
@@ -883,7 +961,15 @@ static void *stream_io_worker(void *arg) {
                         st_rc = 0;
                         bytes_done += expected;
                     } else if (res > 0 && (size_t)res < expected) {
-                        int rrc = exact_pread(d->fd_gate, sl->buf + res, expected - (size_t)res, d->off_bundle + (uint64_t)res);
+                        int rrc = exact_pread_aligned(
+                            d->fd_gate,
+                            sl->buf + (size_t)res,
+                            expected - (size_t)res,
+                            d->off_bundle + (uint64_t)res,
+                            is_direct,
+                            bounce,
+                            bounce_cap
+                        );
                         st_rc = rrc;
                         if (rrc == 0) bytes_done += expected;
                     } else {
@@ -1495,6 +1581,24 @@ int tripi_stream_seed_freq(TriPiStreamStore *st, const uint32_t *freq, int count
     return 0;
 }
 
+static inline int stream_mmap_desc_valid(const TriPiStreamStore *st, const TriPiExpertDesc *d,
+                                         size_t *out_adv_off, size_t *out_adv_len) {
+    if (!st || !st->mmap_base || !d || !(d->flags & TRIPI_EXP_FLAG_CONTIGUOUS)) return 0;
+    size_t span = desc_required_bytes(d);
+    if (span == 0u) return 0;
+    uint64_t end_off = 0u;
+    if (__builtin_add_overflow(d->off_bundle, (uint64_t)span, &end_off) ||
+        end_off > (uint64_t)st->mmap_size) {
+        return 0;
+    }
+    if (out_adv_off && out_adv_len) {
+        uint64_t a_off = align_down_u64(d->off_bundle, 4096u);
+        *out_adv_off = (size_t)a_off;
+        *out_adv_len = (size_t)(end_off - a_off);
+    }
+    return 1;
+}
+
 // ----------------------------------------------------------------------------
 // Pre-warm hottest experts sequentially at startup
 // ----------------------------------------------------------------------------
@@ -1506,8 +1610,9 @@ int tripi_stream_prewarm(TriPiStreamStore *st, const int32_t *layers, const int3
             int l = layers[i], e = experts[i];
             if (l < 0 || l >= st->n_layers || e < 0 || e >= st->n_experts) continue;
             const TriPiExpertDesc *d = &st->descs[(size_t)l * st->n_experts + e];
-            if (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS) {
-                (void)madvise(st->mmap_base + d->off_bundle, d->aligned_bytes, MADV_WILLNEED);
+            size_t adv_off = 0, adv_len = 0;
+            if (stream_mmap_desc_valid(st, d, &adv_off, &adv_len)) {
+                (void)madvise(st->mmap_base + adv_off, adv_len, MADV_WILLNEED);
             }
         }
         return 0;
@@ -1571,8 +1676,9 @@ int tripi_stream_prefetch(TriPiStreamStore *st, int layer, const int32_t *expert
             int e = experts[i];
             if (e < 0 || e >= st->n_experts) continue;
             const TriPiExpertDesc *d = &st->descs[(size_t)layer * st->n_experts + e];
-            if (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS) {
-                (void)madvise(st->mmap_base + d->off_bundle, d->aligned_bytes, MADV_WILLNEED);
+            size_t adv_off = 0, adv_len = 0;
+            if (stream_mmap_desc_valid(st, d, &adv_off, &adv_len)) {
+                (void)madvise(st->mmap_base + adv_off, adv_len, MADV_WILLNEED);
             }
         }
         return 0;
@@ -1730,6 +1836,11 @@ int tripi_stream_begin_batch(
     int *n_hits_out
 ) {
     if (!st || !experts || !views_out || n_exp <= 0 || layer < 0 || layer >= st->n_layers) return -1;
+    /* Validate all expert IDs upfront before mmap indexing, pinning, or mutating cache state */
+    for (int i = 0; i < n_exp; i++) {
+        if (experts[i] < 0 || experts[i] >= st->n_experts) return -EINVAL;
+    }
+
     uint64_t t0 = stream_now_ns();
     int hits = 0;
 
@@ -1738,11 +1849,12 @@ int tripi_stream_begin_batch(
         for (int i = 0; i < n_exp; i++) {
             int e = experts[i];
             const TriPiExpertDesc *d = &st->descs[(size_t)layer * st->n_experts + e];
-            if (d->flags & TRIPI_EXP_FLAG_CONTIGUOUS) {
-                (void)madvise(st->mmap_base + d->off_bundle, d->aligned_bytes, MADV_WILLNEED);
-                fill_view_from_buf(&views_out[i], d, st->mmap_base + d->off_bundle, layer, e, -1, 0, 1, 0);
+            size_t adv_off = 0, adv_len = 0;
+            if (stream_mmap_desc_valid(st, d, &adv_off, &adv_len)) {
+                (void)madvise(st->mmap_base + adv_off, adv_len, MADV_WILLNEED);
+                fill_view_from_buf(&views_out[i], d, st->mmap_base + (size_t)d->off_bundle, layer, e, -1, 0, 1, 0);
             } else {
-                // Separate mmap views only supported for contiguous .tstream in mmap mode
+                // Separate mmap views only supported for in-bounds contiguous .tstream in mmap mode
                 fill_view_from_buf(&views_out[i], d, NULL, layer, e, -1, 0, 0, -EINVAL);
                 return -EINVAL;
             }
@@ -1750,11 +1862,6 @@ int tripi_stream_begin_batch(
         }
         if (n_hits_out) *n_hits_out = hits;
         return 0;
-    }
-
-    /* Validate all expert IDs upfront before pinning or mutating cache state */
-    for (int i = 0; i < n_exp; i++) {
-        if (experts[i] < 0 || experts[i] >= st->n_experts) return -EINVAL;
     }
 
     int submitted = 0;

@@ -139,7 +139,7 @@ typedef struct {
     uint32_t NH, HD, M, n_tiles, first_head, head_count;
 } GAttnMergePC;
 
-static void cix_gpu_attn_free(TriPiCixCtx *ctx) {
+static void cix_gpu_attn_free_locked(TriPiCixCtx *ctx) {
     if (!ctx) return;
     TriPiGpuAttnState *ga = &ctx->gpu_attn;
     if (__atomic_load_n(&ga->faulted, __ATOMIC_ACQUIRE) || tripi_vk_ctx_is_faulted(ctx->vk)) {
@@ -169,6 +169,13 @@ static void cix_gpu_attn_free(TriPiCixCtx *ctx) {
     memset(ga, 0, sizeof(*ga));
 }
 
+static void cix_gpu_attn_free(TriPiCixCtx *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->attn_mu);
+    cix_gpu_attn_free_locked(ctx);
+    pthread_mutex_unlock(&ctx->attn_mu);
+}
+
 void tripi_gpu_attn_free(void) {
     cix_gpu_attn_free(cix_default_ctx_peek());
 }
@@ -183,16 +190,29 @@ static int cix_gpu_attn_init(
     if (kv_fmt > 1u || max_ctx == 0 || max_M == 0) return -1;
     if (tile_len == 0) tile_len = 256;
     TriPiGpuAttnState *ga = &ctx->gpu_attn;
+    pthread_mutex_lock(&ctx->attn_mu);
     if (__atomic_load_n(&ga->faulted, __ATOMIC_ACQUIRE) ||
         tripi_vk_ctx_is_faulted(ctx->vk) ||
-        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -4;
-    if (ensure_vk_init(ctx) != 0) return -2;
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -4;
+    }
+    if (ensure_vk_init(ctx) != 0) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -2;
+    }
 
     TriPiGpuCaps caps;
-    if (tripi_cix_ctx_gpu_query_caps(ctx, &caps) != 0 || caps.subgroup_size != 16u) return -3;
-    if (kv_fmt == 1u && !caps.has_storage_8bit) return -4;
+    if (tripi_cix_ctx_gpu_query_caps(ctx, &caps) != 0 || caps.subgroup_size != 16u) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -3;
+    }
+    if (kv_fmt == 1u && !caps.has_storage_8bit) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -4;
+    }
 
-    if (ga->ready) cix_gpu_attn_free(ctx);
+    if (ga->ready) cix_gpu_attn_free_locked(ctx);
     ga->NH = NH; ga->NKV = NKV; ga->HD = HD;
     ga->max_ctx = max_ctx; ga->max_M = max_M;
     ga->kv_fmt = kv_fmt; ga->tile_len = tile_len;
@@ -207,7 +227,8 @@ static int cix_gpu_attn_init(
         v4_mk_vbuf(ctx, part_slots * sizeof(float),   &ga->b_pl,  &vk_err) != TRIPI_VK_OK ||
         v4_mk_vbuf(ctx, part_slots * HD * sizeof(float), &ga->b_po, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] attn buffer init failed: %s\n", vk_err.msg);
-        cix_gpu_attn_free(ctx);
+        cix_gpu_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->attn_mu);
         return -1;
     }
 
@@ -219,14 +240,16 @@ static int cix_gpu_attn_init(
         if (v4_mk_vbuf(ctx, kv_bytes, &ga->b_k, &vk_err) != TRIPI_VK_OK ||
             v4_mk_vbuf(ctx, kv_bytes, &ga->b_v, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_gpu_v4] attn f16 kv buffer init failed: %s\n", vk_err.msg);
-            cix_gpu_attn_free(ctx);
+            cix_gpu_attn_free_locked(ctx);
+            pthread_mutex_unlock(&ctx->attn_mu);
             return -1;
         }
         snprintf(spv_part, sizeof(spv_part), "%s/valhall_attn_partial_f16.spv", spv_dir);
         VBuf *pb[6] = { &ga->b_q, &ga->b_k, &ga->b_v, &ga->b_pm, &ga->b_pl, &ga->b_po };
         if (mk_vpipe(ctx, spv_part, 6, pb, sizeof(GAttnPartPC), &ga->p_part, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_gpu_v4] attn f16 pipeline init failed: %s\n", vk_err.msg);
-            cix_gpu_attn_free(ctx);
+            cix_gpu_attn_free_locked(ctx);
+            pthread_mutex_unlock(&ctx->attn_mu);
             return -1;
         }
     } else {
@@ -237,7 +260,8 @@ static int cix_gpu_attn_init(
             v4_mk_vbuf(ctx, q_sz, &ga->b_v,  &vk_err) != TRIPI_VK_OK ||
             v4_mk_vbuf(ctx, s_sz, &ga->b_vs, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_gpu_v4] attn q8 kv buffer init failed: %s\n", vk_err.msg);
-            cix_gpu_attn_free(ctx);
+            cix_gpu_attn_free_locked(ctx);
+            pthread_mutex_unlock(&ctx->attn_mu);
             return -1;
         }
         snprintf(spv_part, sizeof(spv_part), "%s/valhall_attn_partial_q8.spv", spv_dir);
@@ -247,30 +271,35 @@ static int cix_gpu_attn_init(
         };
         if (mk_vpipe(ctx, spv_part, 8, pb, sizeof(GAttnPartPC), &ga->p_part, &vk_err) != TRIPI_VK_OK) {
             fprintf(stderr, "[tripi_gpu_v4] attn q8 pipeline init failed: %s\n", vk_err.msg);
-            cix_gpu_attn_free(ctx);
+            cix_gpu_attn_free_locked(ctx);
+            pthread_mutex_unlock(&ctx->attn_mu);
             return -1;
         }
     }
     VBuf *mb[4] = { &ga->b_pm, &ga->b_pl, &ga->b_po, &ga->b_out };
     if (mk_vpipe(ctx, spv_merge, 4, mb, sizeof(GAttnMergePC), &ga->p_merge, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] attn merge pipeline init failed: %s\n", vk_err.msg);
-        cix_gpu_attn_free(ctx);
+        cix_gpu_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->attn_mu);
         return -1;
     }
 
     if (tripi_vk_ctx_alloc_cmd_buf(ctx->vk, &ga->cb, &vk_err) != TRIPI_VK_OK) {
         cix_vk_log(vk_err.code, (VkResult)vk_err.vk_result, "vkAllocateCommandBuffers(attn)", __LINE__);
-        cix_gpu_attn_free(ctx);
+        cix_gpu_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->attn_mu);
         return -1;
     }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkResult vr = vkCreateFence(ctx->vkh.dev, &fci, NULL, &ga->fence);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(attn)", __LINE__);
-        cix_gpu_attn_free(ctx);
+        cix_gpu_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->attn_mu);
         return -1;
     }
     ga->ready = 1;
+    pthread_mutex_unlock(&ctx->attn_mu);
     return 0;
 }
 
@@ -283,9 +312,13 @@ int tripi_gpu_attn_init(
 }
 
 static int cix_gpu_attn_write_kv(TriPiCixCtx *ctx, uint32_t pos, const float *k_f32, const float *v_f32) {
-    if (!ctx) return -1;
+    if (!ctx || !k_f32 || !v_f32) return -1;
     TriPiGpuAttnState *ga = &ctx->gpu_attn;
-    if (!ga->ready || pos >= ga->max_ctx || !k_f32 || !v_f32) return -1;
+    pthread_mutex_lock(&ctx->attn_mu);
+    if (!ga->ready || pos >= ga->max_ctx) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -1;
+    }
     const uint32_t NKV = ga->NKV, HD = ga->HD;
     const uint32_t elems = NKV * HD;
     if (ga->kv_fmt == 0u) {
@@ -329,6 +362,7 @@ static int cix_gpu_attn_write_kv(TriPiCixCtx *ctx, uint32_t pos, const float *k_
             }
         }
     }
+    pthread_mutex_unlock(&ctx->attn_mu);
     return 0;
 }
 
@@ -342,16 +376,26 @@ static int cix_gpu_attn_run(
     uint32_t first_head, uint32_t head_count,
     float scale, float *out_all, double *out_ms
 ) {
-    if (!ctx) return -1;
+    if (!ctx || !q_all || !out_all || M == 0) return -1;
     TriPiGpuAttnState *ga = &ctx->gpu_attn;
+    pthread_mutex_lock(&ctx->attn_mu);
     if (!ga->ready || __atomic_load_n(&ga->faulted, __ATOMIC_ACQUIRE) ||
         tripi_vk_ctx_is_faulted(ctx->vk) ||
         (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u) ||
-        !q_all || !out_all || M == 0 || M > ga->max_M) return -1;
-    if (first_head + head_count > ga->NH || pos0 + M > ga->max_ctx) return -1;
+        M > ga->max_M) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -1;
+    }
+    if (first_head + head_count > ga->NH || pos0 + M > ga->max_ctx) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -1;
+    }
     const uint32_t qpos_max = pos0 + M - 1u;
     const uint32_t n_tiles = (qpos_max + 1u + ga->tile_len - 1u) / ga->tile_len;
-    if (n_tiles > ga->max_tiles) return -1;
+    if (n_tiles > ga->max_tiles) {
+        pthread_mutex_unlock(&ctx->attn_mu);
+        return -1;
+    }
 
     double t0 = now_s() * 1e3;
     const size_t q_bytes = (size_t)M * ga->NH * ga->HD * sizeof(float);
@@ -363,6 +407,7 @@ static int cix_gpu_attn_run(
         vkBeginCommandBuffer(ga->cb, &bi) != VK_SUCCESS) {
         tripi_vk_ctx_unlock_queue(ctx->vk);
         __atomic_store_n(&ga->faulted, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&ctx->attn_mu);
         cix_record_ctx_gpu_fault(ctx, CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, 0,
                                  "vkBeginCommandBuffer(attn) error");
         return -2;
@@ -392,6 +437,7 @@ static int cix_gpu_attn_run(
     tripi_vk_ctx_unlock_queue(ctx->vk);
     if (end_vr != VK_SUCCESS) {
         __atomic_store_n(&ga->faulted, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&ctx->attn_mu);
         cix_record_ctx_gpu_fault(ctx, CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO,
                                  (int32_t)end_vr, "vkEndCommandBuffer(attn) error");
         return -2;
@@ -402,6 +448,7 @@ static int cix_gpu_attn_run(
         tripi_vk_ctx_wait_fence_native(ctx->vk, ga->fence, 5000000000ULL, false,
                                        CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, &werr) != TRIPI_VK_OK) {
         __atomic_store_n(&ga->faulted, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&ctx->attn_mu);
         return -2;
     }
 
@@ -411,6 +458,7 @@ static int cix_gpu_attn_run(
         size_t off = ((size_t)m * ga->NH + first_head) * ga->HD;
         memcpy(out_all + off, src_all + off, (size_t)head_count * ga->HD * sizeof(float));
     }
+    pthread_mutex_unlock(&ctx->attn_mu);
     if (out_ms) *out_ms = now_s() * 1e3 - t0;
     return 0;
 }
@@ -485,7 +533,7 @@ static void v4_repack_q8_coalesced_f16_to_f32s(
     }
 }
 
-static void cix_gpu_shared_free(TriPiCixCtx *ctx) {
+static void cix_gpu_shared_free_locked(TriPiCixCtx *ctx) {
     if (!ctx) return;
     TriPiGpuSharedState *gs = &ctx->gpu_sh;
     if (__atomic_load_n(&gs->faulted, __ATOMIC_ACQUIRE) || tripi_vk_ctx_is_faulted(ctx->vk)) {
@@ -514,6 +562,13 @@ static void cix_gpu_shared_free(TriPiCixCtx *ctx) {
     memset(gs, 0, sizeof(*gs));
 }
 
+static void cix_gpu_shared_free(TriPiCixCtx *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->sh_mu);
+    cix_gpu_shared_free_locked(ctx);
+    pthread_mutex_unlock(&ctx->sh_mu);
+}
+
 void tripi_gpu_shared_free(void) {
     cix_gpu_shared_free(cix_default_ctx_peek());
 }
@@ -529,15 +584,25 @@ static int v4_gpu_shared_init_impl(
     if (!ctx || !spv_dir || H == 0 || FF == 0 || (H % 32u) != 0 || (FF % 32u) != 0 || max_M == 0) return -1;
     if (!wg_q || !wg_s || !wu_q || !wu_s || !wd_q || !wd_s) return -1;
     TriPiGpuSharedState *gs = &ctx->gpu_sh;
+    pthread_mutex_lock(&ctx->sh_mu);
     if (__atomic_load_n(&gs->faulted, __ATOMIC_ACQUIRE) ||
         tripi_vk_ctx_is_faulted(ctx->vk) ||
-        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -4;
-    if (ensure_vk_init(ctx) != 0) return -2;
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) {
+        pthread_mutex_unlock(&ctx->sh_mu);
+        return -4;
+    }
+    if (ensure_vk_init(ctx) != 0) {
+        pthread_mutex_unlock(&ctx->sh_mu);
+        return -2;
+    }
 
     TriPiGpuCaps caps;
-    if (tripi_cix_ctx_gpu_query_caps(ctx, &caps) != 0 || caps.subgroup_size != 16u || !caps.has_dot_product) return -3;
+    if (tripi_cix_ctx_gpu_query_caps(ctx, &caps) != 0 || caps.subgroup_size != 16u || !caps.has_dot_product) {
+        pthread_mutex_unlock(&ctx->sh_mu);
+        return -3;
+    }
 
-    if (gs->ready) cix_gpu_shared_free(ctx);
+    if (gs->ready) cix_gpu_shared_free_locked(ctx);
     gs->H = H; gs->FF = FF; gs->max_M = max_M;
 
     TriPiVkError vk_err;
@@ -548,7 +613,8 @@ static int v4_gpu_shared_init_impl(
         v4_mk_vbuf(ctx, (size_t)H * FF,                      &gs->b_wdq, &vk_err) != TRIPI_VK_OK ||
         v4_mk_vbuf(ctx, (size_t)H * (FF / 32u) * sizeof(float), &gs->b_wds, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] shared weight buffer init failed: %s\n", vk_err.msg);
-        cix_gpu_shared_free(ctx);
+        cix_gpu_shared_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->sh_mu);
         return -1;
     }
 
@@ -571,7 +637,8 @@ static int v4_gpu_shared_init_impl(
         v4_mk_vbuf(ctx, (size_t)max_M * sizeof(float),             &gs->b_rscale, &vk_err) != TRIPI_VK_OK ||
         v4_mk_vbuf(ctx, (size_t)max_M * H * sizeof(float),         &gs->b_out,    &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] shared act buffer init failed: %s\n", vk_err.msg);
-        cix_gpu_shared_free(ctx);
+        cix_gpu_shared_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->sh_mu);
         return -1;
     }
 
@@ -587,23 +654,27 @@ static int v4_gpu_shared_init_impl(
         mk_vpipe(ctx, s_sw, 4, bsw, sizeof(GShSwPC), &gs->p_sw, &vk_err) != TRIPI_VK_OK ||
         mk_vpipe(ctx, s_dn, 6, bdn, sizeof(GShDnPC), &gs->p_dn, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] shared pipeline init failed: %s\n", vk_err.msg);
-        cix_gpu_shared_free(ctx);
+        cix_gpu_shared_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->sh_mu);
         return -1;
     }
 
     if (tripi_vk_ctx_alloc_cmd_buf(ctx->vk, &gs->cb, &vk_err) != TRIPI_VK_OK) {
         cix_vk_log(vk_err.code, (VkResult)vk_err.vk_result, "vkAllocateCommandBuffers(shared)", __LINE__);
-        cix_gpu_shared_free(ctx);
+        cix_gpu_shared_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->sh_mu);
         return -1;
     }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkResult vr = vkCreateFence(ctx->vkh.dev, &fci, NULL, &gs->fence);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(shared)", __LINE__);
-        cix_gpu_shared_free(ctx);
+        cix_gpu_shared_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->sh_mu);
         return -1;
     }
     gs->ready = 1;
+    pthread_mutex_unlock(&ctx->sh_mu);
     return 0;
 }
 
@@ -632,12 +703,19 @@ static int cix_gpu_shared_run(
     const float *x_in, const float *row_scale_opt, uint32_t M,
     float *out_y, double *out_ms
 ) {
-    if (!ctx) return -1;
+    if (!ctx || !x_in || !out_y || M == 0) return -1;
     TriPiGpuSharedState *gs = &ctx->gpu_sh;
-    if (!gs->ready || !x_in || !out_y || M == 0 || M > gs->max_M) return -1;
+    pthread_mutex_lock(&ctx->sh_mu);
+    if (!gs->ready || M > gs->max_M) {
+        pthread_mutex_unlock(&ctx->sh_mu);
+        return -1;
+    }
     if (__atomic_load_n(&gs->faulted, __ATOMIC_ACQUIRE) ||
         tripi_vk_ctx_is_faulted(ctx->vk) ||
-        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -2;
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) {
+        pthread_mutex_unlock(&ctx->sh_mu);
+        return -2;
+    }
     double t0 = now_s() * 1e3;
     const uint32_t H = gs->H, FF = gs->FF, nb_H = H / 32u;
 
@@ -668,6 +746,7 @@ static int cix_gpu_shared_run(
         vkBeginCommandBuffer(gs->cb, &bi) != VK_SUCCESS) {
         tripi_vk_ctx_unlock_queue(ctx->vk);
         __atomic_store_n(&gs->faulted, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&ctx->sh_mu);
         cix_record_ctx_gpu_fault(ctx, CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, 0,
                                  "vkBeginCommandBuffer(shared) error");
         return -2;
@@ -707,6 +786,7 @@ static int cix_gpu_shared_run(
     tripi_vk_ctx_unlock_queue(ctx->vk);
     if (end_vr != VK_SUCCESS) {
         __atomic_store_n(&gs->faulted, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&ctx->sh_mu);
         cix_record_ctx_gpu_fault(ctx, CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO,
                                  (int32_t)end_vr, "vkEndCommandBuffer(shared) error");
         return -2;
@@ -717,10 +797,12 @@ static int cix_gpu_shared_run(
         tripi_vk_ctx_wait_fence_native(ctx->vk, gs->fence, 5000000000ULL, false,
                                        CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, &werr) != TRIPI_VK_OK) {
         __atomic_store_n(&gs->faulted, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&ctx->sh_mu);
         return -2;
     }
 
     memcpy(out_y, gs->b_out.map, (size_t)M * H * sizeof(float));
+    pthread_mutex_unlock(&ctx->sh_mu);
     if (out_ms) *out_ms = now_s() * 1e3 - t0;
     return 0;
 }
@@ -1406,7 +1488,7 @@ typedef struct {
     uint32_t first_head;
 } GAnimaAttnPC;
 
-static void cix_gpu_anima_attn_free(TriPiCixCtx *ctx) {
+static void cix_gpu_anima_attn_free_locked(TriPiCixCtx *ctx) {
     if (!ctx) return;
     TriPiGpuAnimaAttnState *aa = &ctx->gpu_anima;
     if (__atomic_load_n(&aa->faulted, __ATOMIC_ACQUIRE) || aa->in_flight ||
@@ -1432,6 +1514,13 @@ static void cix_gpu_anima_attn_free(TriPiCixCtx *ctx) {
     memset(aa, 0, sizeof(*aa));
 }
 
+static void cix_gpu_anima_attn_free(TriPiCixCtx *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->anima_mu);
+    cix_gpu_anima_attn_free_locked(ctx);
+    pthread_mutex_unlock(&ctx->anima_mu);
+}
+
 void tripi_gpu_anima_attn_free(void) {
     cix_gpu_anima_attn_free(cix_default_ctx_peek());
 }
@@ -1440,21 +1529,39 @@ static int cix_gpu_anima_attn_init(TriPiCixCtx *ctx, const char *spv_dir,
                                    uint32_t NH, uint32_t HD, uint32_t max_M) {
     if (!ctx || !spv_dir || NH == 0 || HD != 128u || max_M == 0) return -1;
     TriPiGpuAnimaAttnState *aa = &ctx->gpu_anima;
+    pthread_mutex_lock(&ctx->anima_mu);
     if (__atomic_load_n(&aa->faulted, __ATOMIC_ACQUIRE) ||
         tripi_vk_ctx_is_faulted(ctx->vk) ||
-        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) return -4;
-    if (ensure_vk_init(ctx) != 0) return -2;
+        (__atomic_load_n(&g_cix_fault_mask, __ATOMIC_ACQUIRE) != 0u)) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -4;
+    }
+    /* Reject reinit while a GPU attention dispatch is still in flight (Codex New #6). */
+    if (aa->in_flight) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -5;
+    }
+    if (ensure_vk_init(ctx) != 0) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -2;
+    }
 
     TriPiGpuCaps caps;
-    if (tripi_cix_ctx_gpu_query_caps(ctx, &caps) != 0 || caps.subgroup_size != 16u || !caps.has_storage_16bit) return -3;
+    if (tripi_cix_ctx_gpu_query_caps(ctx, &caps) != 0 || caps.subgroup_size != 16u || !caps.has_storage_16bit) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -3;
+    }
 
     char spv_path[512];
     snprintf(spv_path, sizeof(spv_path), "%s/valhall_anima_attn.spv", spv_dir);
     FILE *fp = fopen(spv_path, "rb");
-    if (!fp) return -4;
+    if (!fp) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -4;
+    }
     fclose(fp);
 
-    if (aa->ready) cix_gpu_anima_attn_free(ctx);
+    if (aa->ready) cix_gpu_anima_attn_free_locked(ctx);
     aa->NH = NH;
     aa->HD = HD;
     aa->max_M = max_M;
@@ -1467,30 +1574,35 @@ static int cix_gpu_anima_attn_init(TriPiCixCtx *ctx, const char *spv_dir,
         v4_mk_vbuf(ctx, f16_bytes, &aa->b_v,   &vk_err) != TRIPI_VK_OK ||
         v4_mk_vbuf(ctx, f32_bytes, &aa->b_out, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] anima attn buffer init failed: %s\n", vk_err.msg);
-        cix_gpu_anima_attn_free(ctx);
+        cix_gpu_anima_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->anima_mu);
         return -1;
     }
 
     VBuf *bs[4] = { &aa->b_q, &aa->b_k, &aa->b_v, &aa->b_out };
     if (mk_vpipe(ctx, spv_path, 4, bs, sizeof(GAnimaAttnPC), &aa->p_attn, &vk_err) != TRIPI_VK_OK) {
         fprintf(stderr, "[tripi_gpu_v4] anima attn pipeline init failed: %s\n", vk_err.msg);
-        cix_gpu_anima_attn_free(ctx);
+        cix_gpu_anima_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->anima_mu);
         return -1;
     }
 
     if (tripi_vk_ctx_alloc_cmd_buf(ctx->vk, &aa->cb, &vk_err) != TRIPI_VK_OK) {
         cix_vk_log(vk_err.code, (VkResult)vk_err.vk_result, "vkAllocateCommandBuffers(anima_attn)", __LINE__);
-        cix_gpu_anima_attn_free(ctx);
+        cix_gpu_anima_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->anima_mu);
         return -1;
     }
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     VkResult vr = vkCreateFence(ctx->vkh.dev, &fci, NULL, &aa->fence);
     if (vr != VK_SUCCESS) {
         cix_vk_log(TRIPI_VK_ERR_VK_CALL, vr, "vkCreateFence(anima_attn)", __LINE__);
-        cix_gpu_anima_attn_free(ctx);
+        cix_gpu_anima_attn_free_locked(ctx);
+        pthread_mutex_unlock(&ctx->anima_mu);
         return -1;
     }
     aa->ready = 1;
+    pthread_mutex_unlock(&ctx->anima_mu);
     return 0;
 }
 
@@ -1499,12 +1611,11 @@ int tripi_gpu_anima_attn_init(const char *spv_dir, uint32_t NH, uint32_t HD, uin
     return ctx ? cix_gpu_anima_attn_init(ctx, spv_dir, NH, HD, max_M) : -1;
 }
 
-static int cix_gpu_anima_attn_submit(
+static int cix_gpu_anima_attn_submit_locked(
     TriPiCixCtx *ctx,
     const float *q_f32, const float *k_f32, const float *v_f32,
     uint32_t M, uint32_t first_head, uint32_t head_count, float scale
 ) {
-    if (!ctx) return -1;
     TriPiGpuAnimaAttnState *aa = &ctx->gpu_anima;
     if (!aa->ready || __atomic_load_n(&aa->faulted, __ATOMIC_ACQUIRE) ||
         tripi_vk_ctx_is_faulted(ctx->vk) ||
@@ -1576,6 +1687,18 @@ static int cix_gpu_anima_attn_submit(
     return 0;
 }
 
+static int cix_gpu_anima_attn_submit(
+    TriPiCixCtx *ctx,
+    const float *q_f32, const float *k_f32, const float *v_f32,
+    uint32_t M, uint32_t first_head, uint32_t head_count, float scale
+) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->anima_mu);
+    int rc = cix_gpu_anima_attn_submit_locked(ctx, q_f32, k_f32, v_f32, M, first_head, head_count, scale);
+    pthread_mutex_unlock(&ctx->anima_mu);
+    return rc;
+}
+
 int tripi_gpu_anima_attn_submit(
     const float *q_f32, const float *k_f32, const float *v_f32,
     uint32_t M, uint32_t first_head, uint32_t head_count, float scale
@@ -1583,21 +1706,20 @@ int tripi_gpu_anima_attn_submit(
     return cix_gpu_anima_attn_submit(cix_default_ctx_peek(), q_f32, k_f32, v_f32, M, first_head, head_count, scale);
 }
 
-static int cix_gpu_anima_attn_wait(
+static int cix_gpu_anima_attn_wait_locked(
     TriPiCixCtx *ctx,
     float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count
 ) {
-    if (!ctx) return -1;
     TriPiGpuAnimaAttnState *aa = &ctx->gpu_anima;
     if (!aa->ready || __atomic_load_n(&aa->faulted, __ATOMIC_ACQUIRE) ||
-        !aa->in_flight || !out_f32) return -1;
+        !aa->in_flight || !out_f32 || M == 0 || M > aa->max_M ||
+        head_count == 0 || first_head + head_count > aa->NH) return -1;
     TriPiVkError werr;
     if (tripi_vk_ctx_wait_fence_native(ctx->vk, aa->fence, 5000000000ULL, false,
                                        CIX_DEV_GPU_ALL_BITS, CIX_FAULT_GPU_SHARED_TO, &werr) != TRIPI_VK_OK) {
         __atomic_store_n(&aa->faulted, 1, __ATOMIC_RELEASE);
         return -2;
     }
-    aa->in_flight = 0;
 
     const uint32_t NH = aa->NH;
     const uint32_t HD = aa->HD;
@@ -1610,7 +1732,20 @@ static int cix_gpu_anima_attn_wait(
                    HD * sizeof(float));
         }
     }
+    /* Hold in_flight=1 until mapped output copy finishes (Codex New #7). */
+    aa->in_flight = 0;
     return 0;
+}
+
+static int cix_gpu_anima_attn_wait(
+    TriPiCixCtx *ctx,
+    float *out_f32, uint32_t M, uint32_t first_head, uint32_t head_count
+) {
+    if (!ctx) return -1;
+    pthread_mutex_lock(&ctx->anima_mu);
+    int rc = cix_gpu_anima_attn_wait_locked(ctx, out_f32, M, first_head, head_count);
+    pthread_mutex_unlock(&ctx->anima_mu);
+    return rc;
 }
 
 int tripi_gpu_anima_attn_wait(
@@ -1624,11 +1759,24 @@ int tripi_gpu_anima_attn_run(
     uint32_t M, float scale, float *out_f32, double *out_ms
 ) {
     TriPiCixCtx *ctx = cix_default_ctx_peek();
-    if (!ctx || !ctx->gpu_anima.ready || !q_f32 || !k_f32 || !v_f32 || !out_f32 ||
-        M == 0 || M > ctx->gpu_anima.max_M) return -1;
+    if (!ctx || !q_f32 || !k_f32 || !v_f32 || !out_f32 || M == 0) return -1;
+    pthread_mutex_lock(&ctx->anima_mu);
+    TriPiGpuAnimaAttnState *aa = &ctx->gpu_anima;
+    if (!aa->ready || M > aa->max_M) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -1;
+    }
+    uint32_t nh = aa->NH;
     double t0 = now_s() * 1e3;
-    if (cix_gpu_anima_attn_submit(ctx, q_f32, k_f32, v_f32, M, 0u, ctx->gpu_anima.NH, scale) != 0) return -2;
-    if (cix_gpu_anima_attn_wait(ctx, out_f32, M, 0u, ctx->gpu_anima.NH) != 0) return -3;
+    if (cix_gpu_anima_attn_submit_locked(ctx, q_f32, k_f32, v_f32, M, 0u, nh, scale) != 0) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -2;
+    }
+    if (cix_gpu_anima_attn_wait_locked(ctx, out_f32, M, 0u, nh) != 0) {
+        pthread_mutex_unlock(&ctx->anima_mu);
+        return -3;
+    }
+    pthread_mutex_unlock(&ctx->anima_mu);
     if (out_ms) *out_ms = now_s() * 1e3 - t0;
     return 0;
 }

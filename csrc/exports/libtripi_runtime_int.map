@@ -13,9 +13,9 @@
 TRIPI_RUNTIME_INT_1.0 {
     global:
         /* Image decoder helper used by multimodal & test harnesses */
-        stbi_failure_reason;
-        stbi_image_free;
-        stbi_load_from_memory;
+        tripi_stbi_failure_reason;
+        tripi_stbi_image_free;
+        tripi_stbi_load_from_memory;
 
         /* R7 typed resolved config & model registry */
         tripi_cfg_source_name;

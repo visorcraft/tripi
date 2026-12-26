@@ -194,13 +194,12 @@ static void *npu_worker_loop(void *arg) {
             }
         }
         double dt = mono_sec() - t0;
-        if (kind == WTASK_RUN && rc == 0) npu->dev.stats.total_exec_s += dt;
+        if (kind == WTASK_RUN && rc == 0) tripi_npu_dev_add_exec_s(&npu->dev, dt);
 
         pthread_mutex_lock(&npu->mu);
         npu->last_err = rc;
         if (rc != 0) {
-            npu->dev.quarantined = true;
-            if (npu->dev.sticky_err == 0) npu->dev.sticky_err = rc;
+            tripi_npu_dev_quarantine(&npu->dev, rc);
         }
         npu->last_dt  = (kind == WTASK_RUN) ? dt : 0.0;
         npu->busy     = false;
@@ -714,7 +713,7 @@ TriPiNpuMoe *tripi_npu_moe_open(const char *npu_cache_dir, int split_e_override)
     in->va_wrow = npu->dev.bufs[hdr.bid_wrow].va;
     in->wbuf_gb = ((double)hdr.nl * (double)hdr.pack_bytes) / 1e9;
     in->load_s  = mono_sec() - t0;
-    npu->dev.telemetry.cold_to_ready_s = in->load_s;
+    tripi_npu_dev_set_cold_to_ready_s(&npu->dev, in->load_s);
 
     fprintf(stderr,
             "[tripi_npu] Pure-C /dev/aipu Zhouyi V3 ready (split_e=%d/%d, FF=%d, bufs=%u, "
@@ -757,7 +756,7 @@ void tripi_npu_moe_info(const TriPiNpuMoe *npu, TriPiNpuMoeInfo *out) {
 
 void tripi_npu_moe_stats(const TriPiNpuMoe *npu, TriPiNpuMoeStats *out) {
     if (!npu || !out) return;
-    *out = npu->dev.stats;
+    tripi_npu_dev_get_stats(&npu->dev, out);
 }
 
 void tripi_npu_moe_telemetry(const TriPiNpuMoe *npu, TriPiNpuTelemetry *out) {
@@ -780,19 +779,19 @@ int tripi_npu_moe_pick_bucket(const TriPiNpuMoe *npu, int s_need) {
 
 int tripi_npu_moe_is_quarantined(const TriPiNpuMoe *npu) {
     if (!npu) return 1;
-    return npu->dev.quarantined ? 1 : 0;
+    return tripi_npu_dev_is_quarantined(&npu->dev) ? 1 : 0;
 }
 
 int tripi_npu_moe_last_error(const TriPiNpuMoe *npu) {
     if (!npu) return -1;
-    return npu->dev.sticky_err;
+    return tripi_npu_dev_sticky_err(&npu->dev);
 }
 
 int tripi_npu_moe_prefetch_async(TriPiNpuMoe *npu, int layer) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl) return 0;
-    if (npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     if (npu_join_worker(npu, NULL) != 0) return -2;
-    if (npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     if (npu->dev.slot_layer[layer % TRIPI_NPU_MAX_SLOTS] == layer) return 0;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind   = WTASK_MAP;
@@ -806,9 +805,9 @@ int tripi_npu_moe_prefetch_async(TriPiNpuMoe *npu, int layer) {
 
 int tripi_npu_moe_submit_async(TriPiNpuMoe *npu, int layer, int s_bucket) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl || s_bucket <= 0) return -1;
-    if (npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     if (npu_join_worker(npu, NULL) != 0) return -2;
-    if (npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind   = WTASK_RUN;
     npu->task_layer  = layer;
@@ -823,7 +822,7 @@ double tripi_npu_moe_wait(TriPiNpuMoe *npu) {
     if (!npu) return -1.0;
     double dt = 0.0;
     if (npu_join_worker(npu, &dt) != 0) return -1.0;
-    if (npu->dev.quarantined) return -1.0;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -1.0;
     return dt;
 }
 
@@ -899,11 +898,18 @@ static int validate_common_bufs_relocs_jobs(
         uint64_t tb = ((uint64_t)jobs[j].ntasks + 3ULL) * TRIPI_TCB_LEN, et = 0;
         if (!u64_add_ok((uint64_t)jobs[j].tcb_off, tb, &et) || et > bdescs[jobs[j].tcb_bid].nbytes) return -21;
     }
-    if (gm_text_pages > 0 && preload_tcb_bid >= 0 && preload_ntasks > 0) {
-        if ((uint32_t)preload_tcb_bid >= n_bufs || preload_ntasks > 65536u) return -22;
+    if (preload_tcb_bid >= 0 && preload_ntasks > 0) {
+        if ((uint32_t)preload_tcb_bid >= n_bufs || preload_ntasks > 65536u) {
+            set_err(err_buf, err_cap, "preload_tcb_bid=%d ntasks=%u invalid", preload_tcb_bid, preload_ntasks);
+            return -22;
+        }
         uint64_t tb = ((uint64_t)preload_ntasks + 3ULL) * TRIPI_TCB_LEN, et = 0;
-        if (!u64_add_ok((uint64_t)preload_tcb_off, tb, &et) || et > bdescs[preload_tcb_bid].nbytes) return -22;
+        if (!u64_add_ok((uint64_t)preload_tcb_off, tb, &et) || et > bdescs[preload_tcb_bid].nbytes) {
+            set_err(err_buf, err_cap, "preload TCB chain exceeds buffer size");
+            return -22;
+        }
     }
+    (void)gm_text_pages;
     return 0;
 }
 
@@ -1150,10 +1156,10 @@ static void *dense_worker_loop(void *arg) {
         double t0 = mono_sec();
         int rc = (kind == 1) ? dev_slot_map(&npu->dev, layer) : dense_run_graph(npu, phase, layer, m);
         double dt = mono_sec() - t0;
-        if (kind == 2 && rc == 0) npu->dev.stats.total_exec_s += dt;
+        if (kind == 2 && rc == 0) tripi_npu_dev_add_exec_s(&npu->dev, dt);
         pthread_mutex_lock(&npu->mu);
         npu->last_err = rc;
-        if (rc != 0) { npu->dev.quarantined = true; if (!npu->dev.sticky_err) npu->dev.sticky_err = rc; }
+        if (rc != 0) { tripi_npu_dev_quarantine(&npu->dev, rc); }
         npu->last_dt = (kind == 2) ? dt : 0.0;
         npu->busy = false;
         pthread_cond_broadcast(&npu->cv_done);
@@ -1273,7 +1279,7 @@ TriPiNpuDense27B *tripi_npu_dense_open(const char *npu_cache_dir, char *err_buf,
     in->wbuf_gb      = ((double)h.nl * (double)h.pack_bytes) / 1e9;
     in->gm_preload_s = gm_preload_s;
     in->load_s       = mono_sec() - t0;
-    npu->dev.telemetry.cold_to_ready_s = in->load_s;
+    tripi_npu_dev_set_cold_to_ready_s(&npu->dev, in->load_s);
     return npu;
 
 fail:
@@ -1305,7 +1311,9 @@ void tripi_npu_dense_close(TriPiNpuDense27B *npu) {
 }
 
 void tripi_npu_dense_info(const TriPiNpuDense27B *npu, TriPiNpuDenseInfo *out) { if (npu && out) *out = npu->info; }
-void tripi_npu_dense_stats(const TriPiNpuDense27B *npu, TriPiNpuMoeStats *out) { if (npu && out) *out = npu->dev.stats; }
+void tripi_npu_dense_stats(const TriPiNpuDense27B *npu, TriPiNpuMoeStats *out) {
+    if (npu && out) tripi_npu_dev_get_stats(&npu->dev, out);
+}
 void tripi_npu_dense_telemetry(const TriPiNpuDense27B *npu, TriPiNpuTelemetry *out) {
     if (npu && out) npu_copy_telemetry(&npu->dev, out);
 }
@@ -1317,12 +1325,17 @@ int tripi_npu_dense_geom_index(const TriPiNpuDense27B *npu, int real_m) {
     for (int i = 0; i < npu->info.n_geoms; i++) if (npu->info.geoms[i] == real_m) return i;
     return -1;
 }
-int tripi_npu_dense_is_quarantined(const TriPiNpuDense27B *npu) { return (!npu || npu->dev.quarantined) ? 1 : 0; }
-int tripi_npu_dense_last_error(const TriPiNpuDense27B *npu) { return npu ? npu->dev.sticky_err : -1; }
+int tripi_npu_dense_is_quarantined(const TriPiNpuDense27B *npu) {
+    return (!npu || tripi_npu_dev_is_quarantined(&npu->dev)) ? 1 : 0;
+}
+int tripi_npu_dense_last_error(const TriPiNpuDense27B *npu) {
+    return npu ? tripi_npu_dev_sticky_err(&npu->dev) : -1;
+}
 
 int tripi_npu_dense_prefetch_async(TriPiNpuDense27B *npu, int layer) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl) return 0;
-    if (npu->dev.quarantined || dense_join(npu, NULL) != 0 || npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev) || dense_join(npu, NULL) != 0 ||
+        tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     if (npu->dev.slot_layer[layer % TRIPI_NPU_MAX_SLOTS] == layer) return 0;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind = 1; npu->task_layer = layer; npu->busy = true;
@@ -1333,7 +1346,8 @@ int tripi_npu_dense_prefetch_async(TriPiNpuDense27B *npu, int layer) {
 
 int tripi_npu_dense_submit_async(TriPiNpuDense27B *npu, int phase, int layer, int real_m) {
     if (!npu || phase < 0 || phase > 2 || layer < 0 || layer >= npu->hdr.nl || real_m <= 0) return -1;
-    if (npu->dev.quarantined || dense_join(npu, NULL) != 0 || npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev) || dense_join(npu, NULL) != 0 ||
+        tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind = 2; npu->task_phase = phase; npu->task_layer = layer; npu->task_m = real_m; npu->busy = true;
     pthread_cond_signal(&npu->cv_go);
@@ -1344,7 +1358,7 @@ int tripi_npu_dense_submit_async(TriPiNpuDense27B *npu, int phase, int layer, in
 double tripi_npu_dense_wait(TriPiNpuDense27B *npu) {
     if (!npu) return -1.0;
     double dt = 0.0;
-    if (dense_join(npu, &dt) != 0 || npu->dev.quarantined) return -1.0;
+    if (dense_join(npu, &dt) != 0 || tripi_npu_dev_is_quarantined(&npu->dev)) return -1.0;
     return dt;
 }
 
@@ -1611,44 +1625,78 @@ int tripi_npu_g4_validate_buffer(const uint8_t *data, size_t file_size,
     return rc;
 }
 
-int tripi_npu_g4_validate_file_v4(const char *npu_cache_dir, const char *bundle_name,
-                                  TriPiG4BundleHeaderV4 *out_hdr, char *err_buf, size_t err_cap) {
-    if (!npu_cache_dir || !npu_cache_dir[0]) return -1;
-    if (!bundle_name || !bundle_name[0]) bundle_name = "tripi_gemma4.tnpu";
-    char bp[1024];
-    snprintf(bp, sizeof(bp), "%s/%s", npu_cache_dir, bundle_name);
-    int fd = open(bp, O_RDONLY);
-    if (fd < 0) { set_err(err_buf, err_cap, "missing %s", bp); return -1; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(TriPiG4BundleHeader)) { close(fd); return -2; }
-    uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mm == MAP_FAILED) return -3;
-    TriPiG4BundleHeaderV4 h;
-    int rc = tripi_npu_g4_validate_buffer_v4(mm, (size_t)st.st_size, &h, err_buf, err_cap);
-    if (rc != 0) { munmap(mm, (size_t)st.st_size); return rc; }
-    const TriPiNpuBufDesc *bdescs = (const TriPiNpuBufDesc *)(mm + h.off_bufs);
-    const uint8_t *pay = mm + h.off_payload;
-    for (uint32_t i = 0; i < h.n_bufs; i++) {
+static int g4_validate_ext_files(const uint8_t *mm, const TriPiG4BundleHeaderV4 *h,
+                                 const char *npu_cache_dir, char *err_buf, size_t err_cap) {
+    const TriPiNpuBufDesc *bdescs = (const TriPiNpuBufDesc *)(mm + h->off_bufs);
+    const uint8_t *pay = mm + h->off_payload;
+    for (uint32_t i = 0; i < h->n_bufs; i++) {
         if (bdescs[i].flags & TRIPI_NPU_BFLAG_EXT_FILE) {
             if (!ext_fname_safe(pay + bdescs[i].init_off, bdescs[i].init_len)) {
                 set_err(err_buf, err_cap, "buf[%u] unsafe ext filename", i);
-                munmap(mm, (size_t)st.st_size); return -25;
+                return -25;
             }
             char wp[1024];
             struct stat wst;
-            snprintf(wp, sizeof(wp), "%s/%s", npu_cache_dir, (const char *)(pay + bdescs[i].init_off));
-            if (stat(wp, &wst) != 0 || (uint64_t)wst.st_size != bdescs[i].nbytes) {
+            int wn = snprintf(wp, sizeof(wp), "%s/%s", npu_cache_dir, (const char *)(pay + bdescs[i].init_off));
+            if (wn < 0 || (size_t)wn >= sizeof(wp)) {
+                set_err(err_buf, err_cap, "buf[%u] ext path truncated", i);
+                return -25;
+            }
+            if (stat(wp, &wst) != 0 || !S_ISREG(wst.st_mode) || wst.st_size < 0 ||
+                (uint64_t)wst.st_size != bdescs[i].nbytes) {
                 set_err(err_buf, err_cap, "missing/wrong-size %s (got %lld, need %llu B)",
                         wp, (stat(wp, &wst) == 0 ? (long long)wst.st_size : -1LL),
                         (unsigned long long)bdescs[i].nbytes);
-                munmap(mm, (size_t)st.st_size); return -26;
+                return -26;
             }
         }
     }
-    munmap(mm, (size_t)st.st_size);
-    if (out_hdr) *out_hdr = h;
     return 0;
+}
+
+static int g4_map_and_validate_bundle(const char *npu_cache_dir, const char *bundle_name,
+                                      uint8_t **out_mm, size_t *out_sz,
+                                      TriPiG4BundleHeaderV4 *out_hdr,
+                                      char *err_buf, size_t err_cap) {
+    if (!npu_cache_dir || !npu_cache_dir[0]) return -1;
+    if (!bundle_name || !bundle_name[0]) bundle_name = "tripi_gemma4.tnpu";
+    char bp[1024];
+    int bn = snprintf(bp, sizeof(bp), "%s/%s", npu_cache_dir, bundle_name);
+    if (bn < 0 || (size_t)bn >= sizeof(bp)) {
+        set_err(err_buf, err_cap, "bundle path too long");
+        return -1;
+    }
+    int fd = open(bp, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { set_err(err_buf, err_cap, "missing %s", bp); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)sizeof(TriPiG4BundleHeader) ||
+        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        close(fd);
+        return -2;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *mm = (uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mm == MAP_FAILED) return -3;
+    TriPiG4BundleHeaderV4 h;
+    int rc = tripi_npu_g4_validate_buffer_v4(mm, fsz, &h, err_buf, err_cap);
+    if (rc != 0) { munmap(mm, fsz); return rc; }
+    rc = g4_validate_ext_files(mm, &h, npu_cache_dir, err_buf, err_cap);
+    if (rc != 0) { munmap(mm, fsz); return rc; }
+    if (out_hdr) *out_hdr = h;
+    if (out_mm && out_sz) {
+        *out_mm = mm;
+        *out_sz = fsz;
+    } else {
+        munmap(mm, fsz);
+    }
+    return 0;
+}
+
+int tripi_npu_g4_validate_file_v4(const char *npu_cache_dir, const char *bundle_name,
+                                  TriPiG4BundleHeaderV4 *out_hdr, char *err_buf, size_t err_cap) {
+    return g4_map_and_validate_bundle(npu_cache_dir, bundle_name, NULL, NULL, out_hdr, err_buf, err_cap);
 }
 
 int tripi_npu_g4_validate_file(const char *npu_cache_dir, const char *bundle_name,
@@ -1677,22 +1725,15 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
     double t0 = mono_sec();
     if (!bundle_name || !bundle_name[0]) bundle_name = "tripi_gemma4.tnpu";
     TriPiG4BundleHeaderV4 h;
-    if (tripi_npu_g4_validate_file_v4(npu_cache_dir, bundle_name, &h, err_buf, err_cap) != 0) return NULL;
-    char bp[1024];
-    snprintf(bp, sizeof(bp), "%s/%s", npu_cache_dir, bundle_name);
-    int fd = open(bp, O_RDONLY);
-    if (fd < 0) return NULL;
-    struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return NULL; }
-    uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mm == MAP_FAILED) return NULL;
-    if (tripi_npu_g4_validate_buffer_v4(mm, (size_t)st.st_size, &h, err_buf, err_cap) != 0) {
-        munmap(mm, (size_t)st.st_size); return NULL;
+    uint8_t *mm = NULL;
+    size_t mm_sz = 0;
+    /* Single open + single mmap + validation on that exact mapping (eliminates double-mmap TOCTOU). */
+    if (g4_map_and_validate_bundle(npu_cache_dir, bundle_name, &mm, &mm_sz, &h, err_buf, err_cap) != 0) {
+        return NULL;
     }
 
     TriPiNpuGemma4 *npu = (TriPiNpuGemma4 *)calloc(1, sizeof(TriPiNpuGemma4));
-    if (!npu) { munmap(mm, (size_t)st.st_size); return NULL; }
+    if (!npu) { munmap(mm, mm_sz); return NULL; }
     tripi_npu_dev_init(&npu->dev, NULL);
     npu->hdr = h;
     if (dev_open_aipu(&npu->dev, err_buf, err_cap) != 0) goto fail;
@@ -1717,12 +1758,20 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
                                 mm + h.off_payload, npu_cache_dir) != 0) {
         set_err(err_buf, err_cap, "TNPU0003/TNPU0004 DMA alloc/reloc failed"); goto fail;
     }
-    munmap(mm, (size_t)st.st_size);
+    munmap(mm, mm_sz);
     mm = NULL;
 
     /* Populate local & global RoPE cos/sin tables at runtime (<5 ms, avoids 120 MiB .tnpu bloat) */
     if (h.tmax_rope > 0) {
-        if (h.bid_cs_local >= 0 && (uint32_t)h.bid_cs_local < npu->dev.n_bufs) {
+        if (h.bid_cs_local >= 0) {
+            uint64_t need_local = 0;
+            if ((uint32_t)h.bid_cs_local >= npu->dev.n_bufs ||
+                !npu->dev.bufs[h.bid_cs_local].va ||
+                !u64_mul_ok((uint64_t)h.tmax_rope, 256ULL * sizeof(float), &need_local) ||
+                npu->dev.bufs[h.bid_cs_local].nbytes < need_local) {
+                set_err(err_buf, err_cap, "TNPU0003/TNPU0004 bid_cs_local buffer bounds/mapping invalid");
+                goto fail;
+            }
             float *cs = (float *)npu->dev.bufs[h.bid_cs_local].va;
             double theta = (h.rope_theta_local > 0.0f) ? (double)h.rope_theta_local : 10000.0;
             double inv[128];
@@ -1737,7 +1786,15 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
             }
             dev_cache_invalidate(&npu->dev, (uint32_t)h.bid_cs_local);
         }
-        if (h.bid_cs_global >= 0 && (uint32_t)h.bid_cs_global < npu->dev.n_bufs) {
+        if (h.bid_cs_global >= 0) {
+            uint64_t need_global = 0;
+            if ((uint32_t)h.bid_cs_global >= npu->dev.n_bufs ||
+                !npu->dev.bufs[h.bid_cs_global].va ||
+                !u64_mul_ok((uint64_t)h.tmax_rope, 512ULL * sizeof(float), &need_global) ||
+                npu->dev.bufs[h.bid_cs_global].nbytes < need_global) {
+                set_err(err_buf, err_cap, "TNPU0003/TNPU0004 bid_cs_global buffer bounds/mapping invalid");
+                goto fail;
+            }
             float *cs = (float *)npu->dev.bufs[h.bid_cs_global].va;
             double theta = (h.rope_theta_global > 0.0f) ? (double)h.rope_theta_global : 1000000.0;
             double inv[256];
@@ -1822,11 +1879,11 @@ TriPiNpuGemma4 *tripi_npu_g4_open_file(const char *npu_cache_dir, const char *bu
     in->gm_preload_s = gm_preload_s;
     in->wbuf_bytes   = npu->dev.stats.wbuf_physical_bytes;
     in->load_s       = mono_sec() - t0;
-    npu->dev.telemetry.cold_to_ready_s = in->load_s;
+    tripi_npu_dev_set_cold_to_ready_s(&npu->dev, in->load_s);
     return npu;
 
 fail:
-    if (mm && mm != MAP_FAILED) munmap(mm, (size_t)st.st_size);
+    if (mm && mm != MAP_FAILED) munmap(mm, mm_sz);
     tripi_npu_g4_close(npu);
     return NULL;
 }
@@ -1843,7 +1900,9 @@ void tripi_npu_g4_close(TriPiNpuGemma4 *npu) {
 }
 
 void tripi_npu_g4_info(const TriPiNpuGemma4 *npu, TriPiNpuG4Info *out) { if (npu && out) *out = npu->info; }
-void tripi_npu_g4_stats(const TriPiNpuGemma4 *npu, TriPiNpuMoeStats *out) { if (npu && out) *out = npu->dev.stats; }
+void tripi_npu_g4_stats(const TriPiNpuGemma4 *npu, TriPiNpuMoeStats *out) {
+    if (npu && out) tripi_npu_dev_get_stats(&npu->dev, out);
+}
 void tripi_npu_g4_telemetry(const TriPiNpuGemma4 *npu, TriPiNpuTelemetry *out) {
     if (npu && out) npu_copy_telemetry(&npu->dev, out);
 }
@@ -1877,8 +1936,12 @@ void *tripi_npu_g4_buf_va(const TriPiNpuGemma4 *npu, int32_t bid, uint64_t *out_
     return npu->dev.bufs[bid].va;
 }
 
-int tripi_npu_g4_is_quarantined(const TriPiNpuGemma4 *npu) { return (!npu || npu->dev.quarantined) ? 1 : 0; }
-int tripi_npu_g4_last_error(const TriPiNpuGemma4 *npu) { return npu ? npu->dev.sticky_err : -1; }
+int tripi_npu_g4_is_quarantined(const TriPiNpuGemma4 *npu) {
+    return (!npu || tripi_npu_dev_is_quarantined(&npu->dev)) ? 1 : 0;
+}
+int tripi_npu_g4_last_error(const TriPiNpuGemma4 *npu) {
+    return npu ? tripi_npu_dev_sticky_err(&npu->dev) : -1;
+}
 
 int tripi_npu_g4_has_kv_min_pos(const TriPiNpuGemma4 *npu) {
     if (!npu || npu->hdr.bid_posb < 0 || (uint32_t)npu->hdr.bid_posb >= npu->dev.n_bufs) return 0;
@@ -1984,12 +2047,17 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                            uint32_t pos, uint32_t seq_len, uint32_t kv_ring_pos,
                            const uint8_t *block_mask_opt, size_t block_mask_bytes,
                            double *out_exec_s) {
-    if (!npu || npu->dev.quarantined) return -2;
+    if (!npu || tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     const TriPiG4GraphDesc *gd = g4_find_graph(npu, kind, real_m);
     if (!gd) return -1;
 
     /* Update persistent posb[16] buffer (pos0, tree flag, optional tree/block_mask entries) */
-    if (npu->hdr.bid_posb >= 0 && (uint32_t)npu->hdr.bid_posb < npu->dev.n_bufs) {
+    if (npu->hdr.bid_posb >= 0) {
+        if ((uint32_t)npu->hdr.bid_posb >= npu->dev.n_bufs ||
+            !npu->dev.bufs[npu->hdr.bid_posb].va ||
+            npu->dev.bufs[npu->hdr.bid_posb].nbytes < 16ULL * sizeof(int32_t)) {
+            return -1;
+        }
         int32_t *pb = (int32_t *)npu->dev.bufs[npu->hdr.bid_posb].va;
         pb[0] = (int32_t)pos;
         if (block_mask_opt) {
@@ -2013,6 +2081,15 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
     /* Apply dynamic runtime patch descriptors before dispatching */
     for (uint32_t p = 0; p < gd->n_patches; p++) {
         const TriPiNpuRuntimePatch *rp = &npu->patches[gd->patch_first + p];
+        if (rp->dst_bid >= npu->dev.n_bufs || !npu->dev.bufs[rp->dst_bid].va) return -1;
+        uint64_t patch_sz = (rp->patch_kind == TRIPI_G4_PATCH_BLOCK_MASK_U8)
+                                ? (uint64_t)(rp->extra > 0 ? rp->extra : 4)
+                                : 4ULL;
+        uint64_t patch_end = 0;
+        if (!u64_add_ok((uint64_t)rp->dst_off, patch_sz, &patch_end) ||
+            patch_end > npu->dev.bufs[rp->dst_bid].nbytes) {
+            return -1;
+        }
         uint8_t *dst = npu->dev.bufs[rp->dst_bid].va + rp->dst_off;
         switch (rp->patch_kind) {
             case TRIPI_G4_PATCH_POS_U32: {
@@ -2031,7 +2108,7 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
                 break;
             }
             case TRIPI_G4_PATCH_BLOCK_MASK_U8: {
-                size_t want = (size_t)(rp->extra > 0 ? rp->extra : 4);
+                size_t want = (size_t)patch_sz;
                 if (block_mask_opt && block_mask_bytes >= want) memcpy(dst, block_mask_opt, want);
                 else memset(dst, 0, want);
                 break;
@@ -2048,8 +2125,7 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
          * with TRIPI_NPU_JOB_FLAG_INDEPENDENT or TRIPI_NPU_JOB_DEP_MASK(...) pipeline. */
         int rc = tripi_npu_dev_run_jobs_dag(&npu->dev, &npu->jobs[gd->job_first], gd->n_jobs, NULL);
         if (rc != 0) {
-            npu->dev.quarantined = true;
-            if (!npu->dev.sticky_err) npu->dev.sticky_err = rc;
+            tripi_npu_dev_quarantine(&npu->dev, rc);
             return rc;
         }
     }
@@ -2072,7 +2148,7 @@ int tripi_npu_g4_run_graph(TriPiNpuGemma4 *npu, int kind, int real_m,
         }
     }
     double dt = mono_sec() - t0;
-    npu->dev.stats.total_exec_s += dt;
+    tripi_npu_dev_add_exec_s(&npu->dev, dt);
     if (out_exec_s) *out_exec_s = dt;
     return 0;
 }

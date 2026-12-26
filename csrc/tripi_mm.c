@@ -29,6 +29,7 @@
 #include "tripi_vision.h"
 #include "tripi_vpu.h"
 
+#define STB_IMAGE_STATIC
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_ONLY_PNG
@@ -44,6 +45,20 @@
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #include "third_party/stb_image.h"
 #pragma GCC diagnostic pop
+
+unsigned char *tripi_stbi_load_from_memory(const unsigned char *buffer, int len,
+                                           int *x, int *y, int *channels_in_file,
+                                           int desired_channels) {
+    return stbi_load_from_memory(buffer, len, x, y, channels_in_file, desired_channels);
+}
+
+void tripi_stbi_image_free(void *retval_from_stbi_load) {
+    stbi_image_free(retval_from_stbi_load);
+}
+
+const char *tripi_stbi_failure_reason(void) {
+    return stbi_failure_reason();
+}
 
 #define MM_CACHE_SLOTS 16
 #define MM_PIPE_SLOTS  3
@@ -1719,27 +1734,47 @@ int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int 
     int step = mm->info.patch_size * mm->info.n_merge;
     if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && target_w <= 0 && target_h <= 0) {
         int def = (mm->default_vision_size > 0) ? mm->default_vision_size : 896;
-        int side = (step > 0) ? (def / step) : 32;
-        int max_t = (side > 0) ? (side * side) : 1024;
-        muse_glimmer_grid_size(src_w, src_h, step, max_t, &tw, &th);
+        int64_t side = (step > 0) ? (int64_t)(def / step) : 32LL;
+        int64_t max_t64 = (side > 0 && side <= 4096LL) ? (side * side) : 1024LL;
+        muse_glimmer_grid_size(src_w, src_h, step, (int)max_t64, &tw, &th);
     } else if (mm->info.arch == TRIPI_VIS_ARCH_QWEN3VL && target_w <= 0 && target_h <= 0) {
         int def = (mm->default_vision_size > 0) ? mm->default_vision_size : 768;
-        int side = (step > 0) ? (def / step) : 24;
-        int max_t = (side > 0) ? (side * side) : 576;
-        tripi_mm_qwen3vl_grid_size(src_w, src_h, step, max_t, &tw, &th);
+        int64_t side = (step > 0) ? (int64_t)(def / step) : 24LL;
+        int64_t max_t64 = (side > 0 && side <= 4096LL) ? (side * side) : 576LL;
+        tripi_mm_qwen3vl_grid_size(src_w, src_h, step, (int)max_t64, &tw, &th);
     } else if (mm->info.arch == TRIPI_VIS_ARCH_LFM3VL && target_w <= 0 && target_h <= 0) {
         int def = (mm->default_vision_size > 0) ? mm->default_vision_size : 512;
-        int side = (step > 0) ? (def / step) : 16;
-        int max_t = (side > 0) ? (side * side) : 256;
-        tripi_mm_lfm3vl_grid_size(src_w, src_h, step, 64, max_t, &tw, &th);
+        int64_t side = (step > 0) ? (int64_t)(def / step) : 16LL;
+        int64_t max_t64 = (side > 0 && side <= 4096LL) ? (side * side) : 256LL;
+        tripi_mm_lfm3vl_grid_size(src_w, src_h, step, 64, (int)max_t64, &tw, &th);
     } else {
         tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
     }
-    int max_tok = (tw / step) * (th / step);
-    if (max_tok <= 0) { set_err(err_buf, err_cap, "aligned grid has 0 visual tokens"); return -EINVAL; }
+    if (step <= 0 || tw <= 0 || th <= 0 || mm->info.proj_dim <= 0) {
+        set_err(err_buf, err_cap, "invalid aligned vision grid dimensions");
+        return -EINVAL;
+    }
+    int64_t gx = (int64_t)(tw / step);
+    int64_t gy = (int64_t)(th / step);
+    int64_t max_tok64 = gx * gy;
+    if (gx <= 0 || gy <= 0 || max_tok64 <= 0 || max_tok64 > INT32_MAX) {
+        set_err(err_buf, err_cap, "aligned grid token count invalid or overflow");
+        return -EINVAL;
+    }
+    int max_tok = (int)max_tok64;
 
-    float *chw = (float *)aligned64_alloc(3u * (size_t)tw * (size_t)th * sizeof(float));
-    float *emb = (float *)aligned64_alloc((size_t)max_tok * (size_t)mm->info.proj_dim * sizeof(float));
+    uint64_t chw_elems = 0ULL, emb_elems = 0ULL;
+    if (__builtin_mul_overflow((uint64_t)tw, (uint64_t)th, &chw_elems) ||
+        __builtin_mul_overflow(chw_elems, 3ULL, &chw_elems) ||
+        chw_elems > (uint64_t)(SIZE_MAX / sizeof(float)) ||
+        __builtin_mul_overflow((uint64_t)max_tok, (uint64_t)mm->info.proj_dim, &emb_elems) ||
+        emb_elems > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        set_err(err_buf, err_cap, "vision buffer size overflow");
+        return -EINVAL;
+    }
+
+    float *chw = (float *)aligned64_alloc((size_t)chw_elems * sizeof(float));
+    float *emb = (float *)aligned64_alloc((size_t)emb_elems * sizeof(float));
     if (!chw || !emb) { free(chw); free(emb); return -ENOMEM; }
 
     double tp0 = mono_sec();
@@ -1816,16 +1851,17 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     if (mm_cache_lookup(mm, key_hex, out)) return 0;
 
     int iw = 0, ih = 0, ic = 0;
-    stbi_uc *rgb = stbi_load_from_memory(raw, (int)raw_len, &iw, &ih, &ic, 3);
+    stbi_uc *rgb = tripi_stbi_load_from_memory(raw, (int)raw_len, &iw, &ih, &ic, 3);
     if (!rgb || iw <= 0 || ih <= 0 || iw > MM_MAX_IMG_DIM || ih > MM_MAX_IMG_DIM) {
-        if (rgb) stbi_image_free(rgb);
-        set_err(err_buf, err_cap, "failed to decode image (%s)", stbi_failure_reason() ? stbi_failure_reason() : "corrupt");
+        if (rgb) tripi_stbi_image_free(rgb);
+        set_err(err_buf, err_cap, "failed to decode image (%s)",
+                tripi_stbi_failure_reason() ? tripi_stbi_failure_reason() : "corrupt");
         return -EINVAL;
     }
 
     int rc = tripi_mm_encode_rgb8(mm, rgb, iw, ih, iw * 3, auto_aspect ? 0 : tw, auto_aspect ? 0 : th,
                                   out, err_buf, err_cap);
-    stbi_image_free(rgb);
+    tripi_stbi_image_free(rgb);
     if (rc == 0) mm_cache_store(mm, key_hex, out);
     return rc;
 }

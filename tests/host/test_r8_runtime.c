@@ -1369,6 +1369,123 @@ static void test_math_neon_parity(void) {
            (double)max_rel);
 }
 
+/* ============================================================================
+ * 12. C5: Consistent Per-Dispatch Partition Snapshot Under Concurrent Mutation
+ * ============================================================================ */
+
+typedef struct {
+    TriPiExecutor *ex;
+    _Atomic int    stop;
+} C5MutatorArg;
+
+static void *c5_mutator_thread(void *arg) {
+    C5MutatorArg *a = (C5MutatorArg *)arg;
+    const double w_a[4] = { 10.0, 1.0, 1.0, 1.0 };
+    const double w_b[4] = { 1.0, 1.0, 1.0, 10.0 };
+    const double w_c[4] = { 3.0, 5.0, 2.0, 4.0 };
+    int iter = 0;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        const double *w = (iter % 3 == 0) ? w_a : ((iter % 3 == 1) ? w_b : w_c);
+        assert(tripi_executor_set_weights(a->ex, w, 4) == 0);
+        int nt = 2 + (iter % 3); /* cycles 2, 3, 4 */
+        int got = tripi_executor_set_active_threads(a->ex, nt);
+        assert(got >= 2 && got <= 4);
+        iter++;
+    }
+    return NULL;
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    int            total;
+    int            align;
+    int            lo[TRIPI_EXEC_MAX_THREADS];
+    int            hi[TRIPI_EXEC_MAX_THREADS];
+    int            seen_nt[TRIPI_EXEC_MAX_THREADS];
+    _Atomic int    ran_count;
+} C5DispatchCtx;
+
+static void c5_split_verify_fn(int tid, int nt, void *p) {
+    C5DispatchCtx *c = (C5DispatchCtx *)p;
+    assert(tid >= 0 && tid < nt && nt <= TRIPI_EXEC_MAX_THREADS);
+    int lo = -1, hi = -1;
+    tripi_executor_split_range(c->ex, tid, nt, c->total, c->align, &lo, &hi);
+    c->lo[tid] = lo;
+    c->hi[tid] = hi;
+    c->seen_nt[tid] = nt;
+    atomic_fetch_add_explicit(&c->ran_count, 1, memory_order_relaxed);
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    int            total;
+    int            align;
+    _Atomic int    bad_splits;
+} C5ParCtx;
+
+static void c5_par_item_fn(int start, int end, int worker_tid, void *p) {
+    C5ParCtx *c = (C5ParCtx *)p;
+    int lo = -1, hi = -1;
+    tripi_executor_split_range(c->ex, worker_tid, 4, c->total, c->align, &lo, &hi);
+    if (start < 0 || end < start || worker_tid < 0 || worker_tid >= 4 ||
+        lo < 0 || hi < lo || hi > c->total) {
+        atomic_fetch_add_explicit(&c->bad_splits, 1, memory_order_relaxed);
+    }
+}
+
+static void test_c5_executor_consistent_partition_snapshot(void) {
+    const double init_w[4] = { 10.0, 1.0, 1.0, 1.0 };
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 4;
+    cfg.weights    = init_w;
+    cfg.spin_limit = 32;
+    cfg.pin_caller = false;
+
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    assert(ex != NULL);
+
+    C5MutatorArg marg = { .ex = ex };
+    atomic_init(&marg.stop, 0);
+    pthread_t mth;
+    assert(pthread_create(&mth, NULL, c5_mutator_thread, &marg) == 0);
+
+    for (int round = 0; round < 350; round++) {
+        C5DispatchCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ex    = ex;
+        ctx.total = 997 + (round % 17);
+        ctx.align = (round & 1) ? 8 : 1;
+        atomic_init(&ctx.ran_count, 0);
+
+        tripi_executor_dispatch(ex, c5_split_verify_fn, &ctx);
+
+        int nt = ctx.seen_nt[0];
+        assert(nt >= 2 && nt <= 4);
+        assert(atomic_load(&ctx.ran_count) == nt);
+        /* Every sibling worker in one dispatch MUST partition [0, total) with 0 gaps & 0 overlaps! */
+        assert(ctx.lo[0] == 0);
+        for (int t = 0; t < nt; t++) {
+            assert(ctx.seen_nt[t] == nt);
+            assert(ctx.lo[t] >= 0 && ctx.hi[t] >= ctx.lo[t] && ctx.hi[t] <= ctx.total);
+            if (t > 0) assert(ctx.lo[t] == ctx.hi[t - 1]);
+        }
+        assert(ctx.hi[nt - 1] == ctx.total);
+    }
+
+    C5ParCtx pctx = { .ex = ex, .total = 512, .align = 4 };
+    atomic_init(&pctx.bad_splits, 0);
+    for (int round = 0; round < 100; round++) {
+        tripi_executor_dispatch_parallel(ex, 16, 1, c5_par_item_fn, &pctx);
+    }
+    assert(atomic_load(&pctx.bad_splits) == 0);
+
+    atomic_store_explicit(&marg.stop, 1, memory_order_release);
+    pthread_join(mth, NULL);
+    tripi_executor_destroy(ex);
+    printf("ok (12) C5 executor consistent per-dispatch partition snapshot under concurrent weight/thread mutation\n");
+}
+
 #include "test_vk_ctx_cases.inc"
 
 int main(void) {
@@ -1384,7 +1501,8 @@ int main(void) {
     test_parallel_active_threads_tid_bound();
     test_64_executors_affinity_and_guard();
     test_math_neon_parity();
+    test_c5_executor_consistent_partition_snapshot();
     test_vk_ctx_cases_all();
-    printf("ALL PASS (r8_runtime_unit: 11/11 groups + 4/4 vk_ctx groups)\n");
+    printf("ALL PASS (r8_runtime_unit: 12/12 groups + 4/4 vk_ctx groups)\n");
     return 0;
 }

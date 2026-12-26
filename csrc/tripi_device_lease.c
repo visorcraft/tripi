@@ -654,7 +654,10 @@ void tripi_dev_lease_finish_vk_shutdown_in(TriPiDeviceLeaseRegistry *reg) {
 TriPiDevLeaseStatus tripi_dev_lease_shared_bank_release(TriPiDeviceLease *lease,
                                                         uint64_t token,
                                                         bool *out_run_deferred_vk_shutdown) {
-    if (out_run_deferred_vk_shutdown) *out_run_deferred_vk_shutdown = false;
+    if (!out_run_deferred_vk_shutdown) {
+        return TRIPI_DEV_LEASE_ERR_INVAL;
+    }
+    *out_run_deferred_vk_shutdown = false;
     if (!lease || !lease->active || lease->id == 0ULL || token == 0ULL) {
         return TRIPI_DEV_LEASE_ERR_INVAL;
     }
@@ -674,7 +677,7 @@ TriPiDevLeaseStatus tripi_dev_lease_shared_bank_release(TriPiDeviceLease *lease,
         r->vk_shutting_down     = true;
         run_deferred = true;
     }
-    if (out_run_deferred_vk_shutdown) *out_run_deferred_vk_shutdown = run_deferred;
+    *out_run_deferred_vk_shutdown = run_deferred;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     return TRIPI_DEV_LEASE_OK;

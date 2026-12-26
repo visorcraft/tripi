@@ -3,6 +3,7 @@
 #include "tripi_stream_policy.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -2207,6 +2208,151 @@ static void test_ple_prewarm_modes_and_unaligned_end(void) {
     close(fd);
 }
 
+/* ----------------------------------------------------------------------------
+ * 26. C6(a,b,c): MMAP_MADVISE expert-ID & mmap bounds checks, O_DIRECT
+ *     short-read/EOF deterministic error (no -EINVAL), and io_uring error drain
+ * ---------------------------------------------------------------------------- */
+static void test_c6_mmap_bounds_odirect_short_read_and_uring_error(void) {
+    /* C6(a): MMAP_MADVISE expert-ID bounds & off_bundle + aligned_bytes <= mmap_size */
+    {
+        const size_t MAP_SZ = 8192u;
+        char tmpl[] = "/tmp/tripi_c6_mmap_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0, "C6a: mkstemp failed");
+        unlink(tmpl);
+
+        uint8_t page_data[8192];
+        memset(page_data, 0x3C, 4096u);
+        memset(page_data + 4096u, 0x5A, 4096u);
+        CHECK(pwrite(fd, page_data, MAP_SZ, 0) == (ssize_t)MAP_SZ, "C6a: pwrite failed");
+
+        TriPiStreamConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.n_layers           = 1;
+        cfg.n_experts          = 2;
+        cfg.max_expert_bytes   = 4096u;
+        cfg.cache_budget_bytes = 8192u;
+        cfg.staging_bytes      = 8192u;
+        cfg.io_backend         = TRIPI_STREAM_IO_MMAP_MADVISE;
+        cfg.mmap_fd            = fd;
+        cfg.mmap_file_size     = MAP_SZ;
+        TriPiStreamStore *st = tripi_stream_create(&cfg);
+        CHECK(st != NULL, "C6a: create MMAP_MADVISE store failed");
+
+        TriPiExpertDesc descs[2];
+        memset(descs, 0, sizeof(descs));
+        /* Expert 0: valid inside [0..8192) */
+        descs[0].fd_gate = fd; descs[0].fd_up = -1; descs[0].fd_down = -1;
+        descs[0].off_bundle = 0u; descs[0].aligned_bytes = 4096u; descs[0].total_bytes = 4096u;
+        descs[0].off_gate = 0u; descs[0].gate_bytes = 4096u;
+        descs[0].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+        /* Expert 1: OOB off_bundle + aligned_bytes > mmap_size (8192 + 4096 > 8192) */
+        descs[1] = descs[0];
+        descs[1].off_bundle = 8192u;
+        CHECK(tripi_stream_set_descs(st, descs, 2) == 0, "C6a: set_descs failed");
+
+        TriPiExpertView views[2];
+        int n_hits = 0;
+        int32_t bad_neg = -1, bad_hi = 2, oob_exp = 1, ok_exp = 0, l0 = 0;
+        CHECK(tripi_stream_begin_batch(st, 0, &bad_neg, 1, 0, views, &n_hits) == -EINVAL,
+              "C6a: MMAP_MADVISE must reject negative expert ID");
+        CHECK(tripi_stream_begin_batch(st, 0, &bad_hi, 1, 0, views, &n_hits) == -EINVAL,
+              "C6a: MMAP_MADVISE must reject expert ID >= n_experts");
+        CHECK(tripi_stream_begin_batch(st, 0, &oob_exp, 1, 0, views, &n_hits) == -EINVAL,
+              "C6a: MMAP_MADVISE must reject OOB off_bundle + aligned_bytes > mmap_size");
+
+        /* Prefetch/prewarm with OOB desc must not crash or issue OOB madvise */
+        tripi_stream_prefetch(st, 0, &oob_exp, 1, 0);
+        tripi_stream_prewarm(st, &l0, &oob_exp, 1);
+
+        CHECK(tripi_stream_begin_batch(st, 0, &ok_exp, 1, 0, views, &n_hits) == 0 && n_hits == 1,
+              "C6a: valid MMAP_MADVISE expert succeeds");
+        CHECK(views[0].gate != NULL && views[0].gate[0] == 0x3Cu && views[0].gate[4095] == 0x3Cu,
+              "C6a: valid MMAP_MADVISE payload exact");
+        tripi_stream_release_batch(st, views, 1);
+
+        tripi_stream_destroy(st);
+        close(fd);
+    }
+
+    /* C6(b) & C6(c): O_DIRECT & io_uring short-read/EOF returns -EIO (never -EINVAL, never hangs) */
+    {
+        char tmpl[] = "/tmp/tripi_c6_short_XXXXXX";
+        int fd = mkstemp(tmpl);
+        CHECK(fd >= 0, "C6bc: mkstemp failed");
+
+        uint8_t data[6144];
+        memset(data, 0x77, 4096u);
+        memset(data + 4096u, 0x99, 2048u);
+        CHECK(pwrite(fd, data, sizeof(data), 0) == (ssize_t)sizeof(data), "C6bc: pwrite 6KiB failed");
+
+        /* Try opening with O_DIRECT; fall back gracefully if filesystem (e.g. tmpfs) rejects O_DIRECT */
+        int io_fd = open(tmpl, O_RDONLY | O_DIRECT);
+        if (io_fd < 0) io_fd = open(tmpl, O_RDONLY);
+        unlink(tmpl);
+        CHECK(io_fd >= 0, "C6bc: reopen fd failed");
+
+        const int backends[2] = { TRIPI_STREAM_IO_PREAD_DIRECT, TRIPI_STREAM_IO_URING_DIRECT };
+        for (int bi = 0; bi < 2; bi++) {
+            TriPiStreamConfig cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.n_layers           = 1;
+            cfg.n_experts          = 3;
+            cfg.max_expert_bytes   = 8192u;
+            cfg.cache_budget_bytes = 32768u;
+            cfg.staging_bytes      = 32768u;
+            cfg.io_backend         = backends[bi];
+            cfg.io_queue_depth     = 4;
+            cfg.verify_crc32c      = 1;
+
+            TriPiStreamStore *st = tripi_stream_create(&cfg);
+            CHECK(st != NULL, "C6bc: store create failed for backend %d", backends[bi]);
+
+            TriPiExpertDesc descs[3];
+            memset(descs, 0, sizeof(descs));
+            /* Expert 0: valid 4 KiB read inside 6 KiB file */
+            descs[0].fd_gate = io_fd; descs[0].fd_up = -1; descs[0].fd_down = -1;
+            descs[0].off_bundle = 0u; descs[0].aligned_bytes = 4096u; descs[0].total_bytes = 4096u;
+            descs[0].off_gate = 0u; descs[0].gate_bytes = 4096u;
+            descs[0].crc32c = tripi_crc32c(0, data, 4096u);
+            descs[0].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+            /* Expert 1: 8 KiB read against 6 KiB file -> guaranteed short read / EOF */
+            descs[1].fd_gate = io_fd; descs[1].fd_up = -1; descs[1].fd_down = -1;
+            descs[1].off_bundle = 0u; descs[1].aligned_bytes = 8192u; descs[1].total_bytes = 8192u;
+            descs[1].off_gate = 0u; descs[1].gate_bytes = 8192u;
+            descs[1].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+            /* Expert 2: invalid fd -> I/O error without hanging waiters */
+            descs[2] = descs[0];
+            descs[2].fd_gate = -1;
+
+            CHECK(tripi_stream_set_descs(st, descs, 3) == 0, "C6bc: set_descs failed");
+
+            int32_t e_ok = 0, e_short = 1, e_badfd = 2;
+            TriPiExpertView view;
+            CHECK(tripi_stream_acquire_batch(st, 0, &e_ok, 1, 0, &view) == 0 &&
+                  view.gate != NULL && view.gate[0] == 0x77u && view.gate[4095] == 0x77u,
+                  "C6bc: valid 4K read succeeds on backend %d", backends[bi]);
+            tripi_stream_release_batch(st, &view, 1);
+
+            int rc_short = tripi_stream_acquire_batch(st, 0, &e_short, 1, 0, &view);
+            CHECK(rc_short == -EIO,
+                  "C6bc: truncated short-read must return -EIO (got %d on backend %d)",
+                  rc_short, backends[bi]);
+            tripi_stream_release_batch(st, &view, 1);
+
+            int rc_badfd = tripi_stream_acquire_batch(st, 0, &e_badfd, 1, 0, &view);
+            CHECK(rc_badfd < 0,
+                  "C6bc: invalid fd fails cleanly without hanging (got %d on backend %d)",
+                  rc_badfd, backends[bi]);
+            tripi_stream_release_batch(st, &view, 1);
+
+            tripi_stream_destroy(st);
+        }
+        close(io_fd);
+        close(fd);
+    }
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -2234,6 +2380,7 @@ int main(void) {
     RUN_TEST(test_ple_reinit_rebind_destroy_cycles);
     RUN_TEST(test_ple_o_direct_large_rows_unaligned_and_eof);
     RUN_TEST(test_ple_prewarm_modes_and_unaligned_end);
+    RUN_TEST(test_c6_mmap_bounds_odirect_short_read_and_uring_error);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

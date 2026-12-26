@@ -25,6 +25,9 @@ struct TriPiNpuAnima {
     int             task_layer;
     int             task_mat;
     int             task_tile;
+    int             done_kind;
+    int             done_mat;
+    int             done_tile;
     bool            busy;
     int             last_err;
     double          last_dt;
@@ -51,16 +54,25 @@ int tripi_npu_anima_validate_buffer(const uint8_t *data, size_t file_size,
         return -4;
     }
     if (h.n_tiles == 0 || h.n_tiles > TRIPI_NPU_ANIMA_MAX_TILES ||
-        h.n_bufs == 0 || h.n_graphs == 0 || h.n_jobs == 0 || h.pack_bytes == 0 || (h.pack_bytes & 4095ULL)) {
+        h.n_bufs == 0 || h.n_bufs > 8192u ||
+        h.n_graphs == 0 || h.n_graphs > 1024u ||
+        h.n_jobs == 0 || h.n_jobs > 65536u ||
+        h.n_relocs > 2000000u ||
+        h.pack_bytes == 0 || h.pack_bytes > 0x80000000ULL || (h.pack_bytes & 4095ULL)) {
         set_err(err_buf, err_cap, "invalid TNPU0005 section counts or pack_bytes");
         return -5;
     }
-    uint64_t end_bufs   = h.off_bufs   + (uint64_t)h.n_bufs   * sizeof(TriPiNpuBufDesc);
-    uint64_t end_relocs = h.off_relocs + (uint64_t)h.n_relocs * sizeof(TriPiNpuReloc);
-    uint64_t end_graphs = h.off_graphs + (uint64_t)h.n_graphs * sizeof(TriPiAnimaGraphDesc);
-    uint64_t end_jobs   = h.off_jobs   + (uint64_t)h.n_jobs   * sizeof(TriPiNpuJobDesc);
-    if (end_bufs > file_size || end_relocs > file_size || end_graphs > file_size ||
-        end_jobs > file_size || h.off_payload > file_size) {
+    uint64_t sb = 0, sr = 0, sgr = 0, sjb = 0;
+    uint64_t end_bufs = 0, end_relocs = 0, end_graphs = 0, end_jobs = 0;
+    if (!u64_mul_ok(h.n_bufs,   sizeof(TriPiNpuBufDesc),     &sb)  ||
+        !u64_mul_ok(h.n_relocs, sizeof(TriPiNpuReloc),       &sr)  ||
+        !u64_mul_ok(h.n_graphs, sizeof(TriPiAnimaGraphDesc), &sgr) ||
+        !u64_mul_ok(h.n_jobs,   sizeof(TriPiNpuJobDesc),     &sjb) ||
+        h.off_bufs   < sizeof(h) || !u64_add_ok(h.off_bufs,   sb,  &end_bufs)   || end_bufs   > file_size ||
+        h.off_relocs < sizeof(h) || !u64_add_ok(h.off_relocs, sr,  &end_relocs) || end_relocs > file_size ||
+        h.off_graphs < sizeof(h) || !u64_add_ok(h.off_graphs, sgr, &end_graphs) || end_graphs > file_size ||
+        h.off_jobs   < sizeof(h) || !u64_add_ok(h.off_jobs,   sjb, &end_jobs)   || end_jobs   > file_size ||
+        h.off_payload < sizeof(h) || h.off_payload > file_size) {
         set_err(err_buf, err_cap, "TNPU0005 section bounds exceed file size %zu", file_size);
         return -6;
     }
@@ -69,33 +81,25 @@ int tripi_npu_anima_validate_buffer(const uint8_t *data, size_t file_size,
         set_err(err_buf, err_cap, "invalid TNPU0005 bid_x_in=%d bid_y_out=%d", h.bid_x_in, h.bid_y_out);
         return -7;
     }
-    const TriPiNpuBufDesc *bufs = (const TriPiNpuBufDesc *)(data + h.off_bufs);
-    uint64_t payload_sz = file_size - h.off_payload;
-    for (uint32_t i = 0; i < h.n_bufs; i++) {
-        if (bufs[i].flags & TRIPI_NPU_BFLAG_HAS_INIT) {
-            if (bufs[i].init_off > payload_sz || bufs[i].init_len > payload_sz - bufs[i].init_off ||
-                bufs[i].init_len > bufs[i].nbytes) {
-                set_err(err_buf, err_cap, "TNPU0005 buf[%u] init out of bounds", i);
-                return -8;
-            }
-        }
-    }
-    const TriPiNpuReloc *relocs = (const TriPiNpuReloc *)(data + h.off_relocs);
-    for (uint32_t r = 0; r < h.n_relocs; r++) {
-        if (relocs[r].dst_bid >= h.n_bufs) {
-            set_err(err_buf, err_cap, "TNPU0005 reloc[%u] dst_bid out of range", r);
-            return -9;
-        }
-        if (relocs[r].src_kind == TRIPI_NPU_RELOC_SLOT_ASID0_U32 && relocs[r].src_id >= TRIPI_NPU_MAX_SLOTS) {
-            set_err(err_buf, err_cap, "TNPU0005 reloc[%u] slot out of range", r);
-            return -10;
-        }
-    }
+    const TriPiNpuBufDesc     *bufs   = (const TriPiNpuBufDesc     *)(data + h.off_bufs);
+    const TriPiNpuReloc       *relocs = (const TriPiNpuReloc       *)(data + h.off_relocs);
     const TriPiAnimaGraphDesc *graphs = (const TriPiAnimaGraphDesc *)(data + h.off_graphs);
+    const TriPiNpuJobDesc     *jobs   = (const TriPiNpuJobDesc     *)(data + h.off_jobs);
+
+    int rc = validate_common_bufs_relocs_jobs(bufs, h.n_bufs, relocs, h.n_relocs, jobs, h.n_jobs,
+                                              h.off_payload, file_size, h.pack_bytes, h.bid_gm,
+                                              h.gm_text_pages, h.preload_tcb_bid, h.preload_tcb_off,
+                                              h.preload_ntasks, err_buf, err_cap);
+    if (rc != 0) return rc;
+
     for (uint32_t g = 0; g < h.n_graphs; g++) {
+        uint64_t j_end = 0;
         if (graphs[g].par < 0 || graphs[g].par >= TRIPI_NPU_MAX_SLOTS ||
             graphs[g].mat_idx < 0 || graphs[g].mat_idx >= TRIPI_ANIMA_MAT_COUNT ||
-            graphs[g].n_jobs == 0 || (uint64_t)graphs[g].job_first + graphs[g].n_jobs > h.n_jobs) {
+            graphs[g].tile_m <= 0 ||
+            graphs[g].n_jobs == 0 ||
+            !u64_add_ok((uint64_t)graphs[g].job_first, (uint64_t)graphs[g].n_jobs, &j_end) ||
+            j_end > h.n_jobs) {
             set_err(err_buf, err_cap, "TNPU0005 graph[%u] invalid", g);
             return -11;
         }
@@ -238,22 +242,31 @@ static void *anima_worker_loop(void *arg) {
         double t0 = mono_sec();
         int rc = (kind == 1) ? dev_slot_map(&npu->dev, layer) : anima_run_graph(npu, layer, mat, tile);
         double dt = mono_sec() - t0;
-        if (kind == 2 && rc == 0) npu->dev.stats.total_exec_s += dt;
+        if (kind == 2 && rc == 0) tripi_npu_dev_add_exec_s(&npu->dev, dt);
         pthread_mutex_lock(&npu->mu);
         npu->last_err = rc;
-        if (rc != 0) { npu->dev.quarantined = true; if (!npu->dev.sticky_err) npu->dev.sticky_err = rc; }
-        npu->last_dt = (kind == 2) ? dt : 0.0;
+        if (rc != 0) { tripi_npu_dev_quarantine(&npu->dev, rc); }
+        npu->last_dt   = (kind == 2) ? dt : 0.0;
+        npu->done_kind = kind;
+        npu->done_mat  = (kind == 2) ? mat  : -1;
+        npu->done_tile = (kind == 2) ? tile : 0;
         npu->busy = false;
         pthread_cond_broadcast(&npu->cv_done);
     }
 }
 
-static int anima_join(TriPiNpuAnima *npu, double *out_dt) {
+static int anima_join(TriPiNpuAnima *npu, double *out_dt, int *out_kind, int *out_mat, int *out_tile) {
     pthread_mutex_lock(&npu->mu);
     while (npu->busy) pthread_cond_wait(&npu->cv_done, &npu->mu);
     int err = npu->last_err;
-    if (out_dt) *out_dt = npu->last_dt;
-    npu->last_err = 0;
+    if (out_dt)   *out_dt   = npu->last_dt;
+    if (out_kind) *out_kind = npu->done_kind;
+    if (out_mat)  *out_mat  = npu->done_mat;
+    if (out_tile) *out_tile = npu->done_tile;
+    npu->last_err  = 0;
+    npu->done_kind = 0;
+    npu->done_mat  = -1;
+    npu->done_tile = 0;
     pthread_mutex_unlock(&npu->mu);
     return err;
 }
@@ -294,8 +307,17 @@ TriPiNpuAnima *tripi_npu_anima_open(const char *npu_cache_dir, char *err_buf, si
     {
         AnimaLoadCtx lctx = { npu, npu_cache_dir, 0, PTHREAD_MUTEX_INITIALIZER, 0 };
         pthread_t th[4];
-        for (int t = 0; t < 4; t++) pthread_create(&th[t], NULL, anima_wbuf_loader, &lctx);
-        for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
+        int n_created = 0;
+        for (int t = 0; t < 4; t++) {
+            if (pthread_create(&th[n_created], NULL, anima_wbuf_loader, &lctx) == 0) {
+                n_created++;
+            }
+        }
+        if (n_created == 0) {
+            anima_wbuf_loader(&lctx);
+        } else {
+            for (int t = 0; t < n_created; t++) pthread_join(th[t], NULL);
+        }
         pthread_mutex_destroy(&lctx.mu);
         if (lctx.err != 0) { set_err(err_buf, err_cap, "Anima NPU weight load failed"); goto fail; }
         tripi_npu_dev_unmap_wbuf_vas(&npu->dev);
@@ -391,34 +413,33 @@ void tripi_npu_anima_info(const TriPiNpuAnima *npu, TriPiNpuAnimaInfo *out) {
 
 void tripi_npu_anima_stats(const TriPiNpuAnima *npu, TriPiNpuMoeStats *out) {
     if (!npu || !out) return;
-    *out = npu->dev.stats;
+    tripi_npu_dev_get_stats(&npu->dev, out);
 }
 
 void tripi_npu_anima_reset_stats(TriPiNpuAnima *npu) {
     if (!npu) return;
-    npu->dev.stats.jobs_submitted = 0;
-    npu->dev.stats.jobs_completed = 0;
-    npu->dev.stats.slot_maps = 0;
-    npu->dev.stats.total_exec_s = 0.0;
-    npu->dev.stats.total_map_s = 0.0;
+    tripi_npu_dev_reset_stats(&npu->dev);
 }
 
 int tripi_npu_anima_is_quarantined(const TriPiNpuAnima *npu) {
-    return (npu && npu->dev.quarantined) ? 1 : 0;
+    return (!npu || tripi_npu_dev_is_quarantined(&npu->dev)) ? 1 : 0;
 }
 
 int tripi_npu_anima_last_error(const TriPiNpuAnima *npu) {
-    return npu ? npu->dev.sticky_err : -1;
+    return npu ? tripi_npu_dev_sticky_err(&npu->dev) : -1;
 }
 
 int tripi_npu_anima_prefetch_async(TriPiNpuAnima *npu, int layer) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl) return -1;
-    if (npu->dev.quarantined) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
+    if (anima_join(npu, NULL, NULL, NULL, NULL) != 0) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     if (npu->dev.slot_layer[layer % TRIPI_NPU_MAX_SLOTS] == layer) return 0;
-    if (anima_join(npu, NULL) != 0) return -2;
     pthread_mutex_lock(&npu->mu);
     npu->task_kind = 1;
     npu->task_layer = layer;
+    npu->task_mat = -1;
+    npu->task_tile = 0;
     npu->busy = true;
     pthread_cond_signal(&npu->cv_go);
     pthread_mutex_unlock(&npu->mu);
@@ -428,8 +449,9 @@ int tripi_npu_anima_prefetch_async(TriPiNpuAnima *npu, int layer) {
 int tripi_npu_anima_submit_async(TriPiNpuAnima *npu, int layer, int mat_idx, int tile_m) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl ||
         mat_idx < 0 || mat_idx >= TRIPI_ANIMA_MAT_COUNT || tile_m <= 0) return -1;
-    if (npu->dev.quarantined) return -2;
-    if (anima_join(npu, NULL) != 0) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
+    if (anima_join(npu, NULL, NULL, NULL, NULL) != 0) return -2;
+    if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     /* Clean x_in on the calling A720 core (where memcpy just populated L1/L2) before waking A520 ioctl thread */
     static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
     int s = MAT_SH[mat_idx];
@@ -449,12 +471,14 @@ int tripi_npu_anima_submit_async(TriPiNpuAnima *npu, int layer, int mat_idx, int
 double tripi_npu_anima_wait(TriPiNpuAnima *npu) {
     if (!npu) return -1.0;
     double dt = 0.0;
-    int err = anima_join(npu, &dt);
-    if (err == 0 && npu->task_mat >= 0 && npu->task_mat < TRIPI_ANIMA_MAT_COUNT && npu->task_tile > 0) {
+    int kind = 0, mat = -1, tile = 0;
+    int err = anima_join(npu, &dt, &kind, &mat, &tile);
+    if (err == 0 && !tripi_npu_dev_is_quarantined(&npu->dev) &&
+        kind == 2 && mat >= 0 && mat < TRIPI_ANIMA_MAT_COUNT && tile > 0) {
         static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
-        int s = MAT_SH[npu->task_mat];
-        size_t y_bytes = (size_t)npu->task_tile * (size_t)npu->hdr.n_npu[s] * sizeof(float);
+        int s = MAT_SH[mat];
+        size_t y_bytes = (size_t)tile * (size_t)npu->hdr.n_npu[s] * sizeof(float);
         anima_dc_inval(npu->info.va_y_out, y_bytes);
     }
-    return (err == 0) ? dt : -1.0;
+    return (err == 0 && !tripi_npu_dev_is_quarantined(&npu->dev)) ? dt : -1.0;
 }

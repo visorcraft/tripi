@@ -104,6 +104,8 @@ typedef struct {
     /* Immutable while state == EXEC_SLOT_ACTIVE (published via release/acquire on state). */
     int                      n_slices;
     _Atomic int              nt_arg;
+    int                      snap_nt;
+    double                   snap_w_pref[TRIPI_EXEC_MAX_THREADS + 1];
     bool                     is_range;
     TriPiExecTaskFn          fn;
     void                    *ctx;
@@ -115,6 +117,17 @@ typedef struct {
 
     _Atomic uint64_t         slice_busy_ns[TRIPI_EXEC_MAX_THREADS];
 } ExecJobSlot;
+
+/* Per-thread active dispatch frame stack so all sibling workers in one dispatch
+ * split ranges using that dispatch's immutable (nt, w_pref[]) snapshot. */
+typedef struct ExecActiveFrame {
+    const TriPiExecutor    *ex;
+    int                     nt;
+    const double           *w_pref;
+    struct ExecActiveFrame *prev;
+} ExecActiveFrame;
+
+static _Thread_local ExecActiveFrame *g_exec_tls_frame = NULL;
 
 struct TriPiExecutor {
     int              spawned_threads;
@@ -280,8 +293,28 @@ static void exec_update_max_imbalance(TriPiExecutor *ex, double ratio) {
  * Lock-Free Work-Stealing Slice Execution
  * ============================================================================ */
 
+static int exec_snapshot_partition(TriPiExecutor *ex, double out_w_pref[TRIPI_EXEC_MAX_THREADS + 1]) {
+    pthread_mutex_lock(&ex->cfg_mu);
+    int nt = atomic_load_explicit(&ex->active_threads, memory_order_relaxed);
+    if (nt < 1) nt = 1;
+    if (nt > TRIPI_EXEC_MAX_THREADS) nt = TRIPI_EXEC_MAX_THREADS;
+    for (int i = 0; i <= nt; i++) {
+        out_w_pref[i] = exec_u64_to_double(
+            atomic_load_explicit(&ex->w_pref_bits[i], memory_order_relaxed));
+    }
+    pthread_mutex_unlock(&ex->cfg_mu);
+    return nt;
+}
+
 static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice, int worker_tid) {
     uint64_t t0 = exec_now_ns();
+    ExecActiveFrame frame;
+    frame.ex     = ex;
+    frame.nt     = slot->snap_nt;
+    frame.w_pref = slot->snap_w_pref;
+    frame.prev   = g_exec_tls_frame;
+    g_exec_tls_frame = &frame;
+
     if (slot->is_range) {
         int start = slice * slot->range_chunk;
         int end   = start + slot->range_chunk;
@@ -290,6 +323,7 @@ static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice,
             slot->range_fn(start, end, worker_tid, slot->ctx);
             atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
         }
+        g_exec_tls_frame = frame.prev;
         uint64_t dt = exec_now_ns() - t0;
         int bucket = (worker_tid >= 0 && worker_tid < TRIPI_EXEC_MAX_THREADS) ? worker_tid : 0;
         atomic_fetch_add_explicit(&slot->slice_busy_ns[bucket], dt, memory_order_relaxed);
@@ -307,6 +341,7 @@ static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice,
         slot->fn(slice, nt, slot->ctx);
         atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
     }
+    g_exec_tls_frame = frame.prev;
     uint64_t dt = exec_now_ns() - t0;
     if (slice >= 0 && slice < TRIPI_EXEC_MAX_THREADS) {
         atomic_fetch_add_explicit(&slot->slice_busy_ns[slice], dt, memory_order_relaxed);
@@ -618,14 +653,33 @@ void tripi_executor_split_range(const TriPiExecutor *ex, int tid, int nt,
     if (tid >= nt) { *lo = total; *hi = total; return; }
 
     int units = total / align;
-    int act_nt = atomic_load_explicit(&((TriPiExecutor *)ex)->active_threads, memory_order_acquire);
-    double p0, p1;
-    if (nt == act_nt && nt <= TRIPI_EXEC_MAX_THREADS) {
-        p0 = exec_u64_to_double(atomic_load_explicit(&((TriPiExecutor *)ex)->w_pref_bits[tid], memory_order_acquire));
-        p1 = exec_u64_to_double(atomic_load_explicit(&((TriPiExecutor *)ex)->w_pref_bits[tid + 1], memory_order_acquire));
-    } else {
-        p0 = (double)tid / (double)nt;
-        p1 = (double)(tid + 1) / (double)nt;
+    double p0 = 0.0, p1 = 0.0;
+    bool from_snapshot = false;
+    for (const ExecActiveFrame *f = g_exec_tls_frame; f != NULL; f = f->prev) {
+        if (f->ex == ex) {
+            if (nt == f->nt && nt <= TRIPI_EXEC_MAX_THREADS && f->w_pref) {
+                p0 = f->w_pref[tid];
+                p1 = f->w_pref[tid + 1];
+            } else {
+                p0 = (double)tid / (double)nt;
+                p1 = (double)(tid + 1) / (double)nt;
+            }
+            from_snapshot = true;
+            break;
+        }
+    }
+    if (!from_snapshot) {
+        TriPiExecutor *m = (TriPiExecutor *)ex;
+        pthread_mutex_lock(&m->cfg_mu);
+        int act_nt = atomic_load_explicit(&m->active_threads, memory_order_relaxed);
+        if (nt == act_nt && nt <= TRIPI_EXEC_MAX_THREADS) {
+            p0 = exec_u64_to_double(atomic_load_explicit(&m->w_pref_bits[tid], memory_order_relaxed));
+            p1 = exec_u64_to_double(atomic_load_explicit(&m->w_pref_bits[tid + 1], memory_order_relaxed));
+        } else {
+            p0 = (double)tid / (double)nt;
+            p1 = (double)(tid + 1) / (double)nt;
+        }
+        pthread_mutex_unlock(&m->cfg_mu);
     }
     int u0 = (int)((double)units * p0 + 0.5);
     int u1 = (int)((double)units * p1 + 0.5);
@@ -676,7 +730,8 @@ static void exec_wake_workers(TriPiExecutor *ex) {
 static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
                                const TriPiExecTaskItem *items, int n_items) {
     if (!ex) return;
-    const int nt = atomic_load_explicit(&ex->active_threads, memory_order_acquire);
+    double snap_w_pref[TRIPI_EXEC_MAX_THREADS + 1];
+    const int nt = exec_snapshot_partition(ex, snap_w_pref);
     const uint64_t t_start = exec_now_ns();
 
     if (ex->pin_caller && ex->cpu_ids[0] >= 0) {
@@ -692,6 +747,8 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
 
     if (nt <= 1 || ex->n_worker_threads == 0) {
         uint64_t t0 = exec_now_ns();
+        ExecActiveFrame frame = { ex, 1, snap_w_pref, g_exec_tls_frame };
+        g_exec_tls_frame = &frame;
         if (items && n_items > 0) {
             for (int k = 0; k < n_items; k++) {
                 if (items[k].fn) items[k].fn(0, 1, items[k].ctx);
@@ -701,6 +758,7 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
             fn(0, 1, ctx);
             atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
         }
+        g_exec_tls_frame = frame.prev;
         uint64_t dt = exec_now_ns() - t0;
         atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
         atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
@@ -711,6 +769,8 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     if (slot_idx < 0) {
         /* Saturated (>64 concurrent active jobs): execute inline cleanly, never deadlock. */
         uint64_t t0 = exec_now_ns();
+        ExecActiveFrame frame = { ex, nt, snap_w_pref, g_exec_tls_frame };
+        g_exec_tls_frame = &frame;
         for (int s = 0; s < nt; s++) {
             if (items && n_items > 0) {
                 for (int k = 0; k < n_items; k++) {
@@ -722,6 +782,7 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
                 atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
             }
         }
+        g_exec_tls_frame = frame.prev;
         uint64_t dt = exec_now_ns() - t0;
         atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
         atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
@@ -731,6 +792,8 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     ExecJobSlot *slot = &ex->slots[slot_idx];
     slot->n_slices    = nt;
     atomic_store_explicit(&slot->nt_arg, nt, memory_order_relaxed);
+    slot->snap_nt     = nt;
+    memcpy(slot->snap_w_pref, snap_w_pref, (size_t)(nt + 1) * sizeof(double));
     slot->is_range    = false;
     slot->fn          = fn;
     slot->ctx         = ctx;
@@ -846,7 +909,8 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
         fn(0, total, 0, ctx);
         return;
     }
-    const int nt = atomic_load_explicit(&ex->active_threads, memory_order_acquire);
+    double snap_w_pref[TRIPI_EXEC_MAX_THREADS + 1];
+    const int nt = exec_snapshot_partition(ex, snap_w_pref);
     const uint64_t t_start = exec_now_ns();
 
     if (ex->pin_caller && ex->cpu_ids[0] >= 0) {
@@ -898,6 +962,8 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     ExecJobSlot *slot = &ex->slots[slot_idx];
     slot->n_slices    = n_chunks;
     atomic_store_explicit(&slot->nt_arg, nt, memory_order_relaxed);
+    slot->snap_nt     = nt;
+    memcpy(slot->snap_w_pref, snap_w_pref, (size_t)(nt + 1) * sizeof(double));
     slot->is_range    = true;
     slot->fn          = NULL;
     slot->ctx         = ctx;
