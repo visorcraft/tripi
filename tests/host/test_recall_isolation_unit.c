@@ -1788,6 +1788,349 @@ static void test_index_walk_errors_deep_paths_and_nsec_mtime(const char *root_di
     tripi_recall_store_close(rs);
 }
 
+/* 11. Stage-0 typed pointer stubs (s/r/t/e/x) + ephemeral vs persistent invalidation + TSan stress */
+typedef struct {
+    TriPiToolArchive *arc;
+    int               tid;
+    atomic_int       *errors;
+} Stage0StressArg;
+
+static void *stage0_stress_worker(void *varg) {
+    Stage0StressArg *a = (Stage0StressArg *)varg;
+    TriPiRecallScope sc;
+    char tbuf[32];
+    snprintf(tbuf, sizeof(tbuf), "stress_t_%d", a->tid);
+    if (tripi_recall_scope_init_conversation(&sc, tbuf, "c0", false) != 0) {
+        atomic_fetch_add(a->errors, 1);
+        return NULL;
+    }
+
+    char payload[512];
+    for (int iter = 0; iter < 40; iter++) {
+        int n = snprintf(payload, sizeof(payload),
+                         "line1_header_t%d_i%d\nERROR: synthetic failure %d\nline3_body\n"
+                         "line4_body\nline5_body\nline6_body\nline7_tail_%d\n",
+                         a->tid, iter, iter, iter);
+        TriPiToolCompressOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.mode = (iter % 2 == 0) ? TRIPI_TOOL_COMPRESS_STAGE0_STUB : TRIPI_TOOL_COMPRESS_SUMMARY;
+        opts.obs_type = (TriPiToolObsType)(TRIPI_TOOL_OBS_SEARCH + (iter % 5));
+        opts.force_stub_below_threshold = true;
+        opts.source_path_opt = (iter % 3 == 0) ? "src/stress.c" : "docs/note.md";
+
+        TriPiToolCompressResult cr;
+        int rc = tripi_tool_archive_compress_scoped_ex(
+            a->arc, &sc, NULL, NULL, NULL,
+            (iter % 2 == 0) ? "read_file" : "pytest", "ERROR",
+            payload, (size_t)n, &opts, &cr);
+        if (rc != 0) {
+            atomic_fetch_add(a->errors, 1);
+            continue;
+        }
+        TriPiToolRangeResult rr;
+        int rrc = tripi_tool_archive_range_scoped(a->arc, &sc, cr.archive_id, 1, 2, &rr);
+        if (rrc == 0) {
+            tripi_tool_range_free(&rr);
+        } else if (rrc != -ENOENT) {
+            atomic_fetch_add(a->errors, 1);
+        }
+        tripi_tool_compress_free(&cr);
+
+        if ((iter % 7) == 0) {
+            uint64_t rgen = 0u;
+            if (tripi_tool_archive_invalidate_persistent(a->arc, "src", &rgen) < 0) {
+                atomic_fetch_add(a->errors, 1);
+            }
+        }
+        if ((iter % 13) == 0) {
+            (void)tripi_tool_archive_delete_scope(a->arc, &sc);
+        }
+    }
+    return NULL;
+}
+
+static void test_stage0_stubs_and_ephemeral_vs_persistent_invalidation(void) {
+    /* Part A: Enum tags, names, parsers, inference, and default invalidation classes */
+    CHECK(tripi_tool_obs_type_tag(TRIPI_TOOL_OBS_SEARCH) == 's' &&
+          tripi_tool_obs_type_tag(TRIPI_TOOL_OBS_READ)   == 'r' &&
+          tripi_tool_obs_type_tag(TRIPI_TOOL_OBS_TEST)   == 't' &&
+          tripi_tool_obs_type_tag(TRIPI_TOOL_OBS_EDIT)   == 'e' &&
+          tripi_tool_obs_type_tag(TRIPI_TOOL_OBS_EXEC)   == 'x',
+          "Stage0: all 5 s/r/t/e/x tags match");
+    CHECK(strcmp(tripi_tool_obs_type_name(TRIPI_TOOL_OBS_SEARCH), "search") == 0 &&
+          strcmp(tripi_tool_obs_type_name(TRIPI_TOOL_OBS_READ),   "read")   == 0 &&
+          strcmp(tripi_tool_obs_type_name(TRIPI_TOOL_OBS_TEST),   "test")   == 0 &&
+          strcmp(tripi_tool_obs_type_name(TRIPI_TOOL_OBS_EDIT),   "edit")   == 0 &&
+          strcmp(tripi_tool_obs_type_name(TRIPI_TOOL_OBS_EXEC),   "exec")   == 0,
+          "Stage0: all 5 obs_type names match");
+
+    TriPiToolObsType parsed_obs = TRIPI_TOOL_OBS_AUTO;
+    CHECK(tripi_tool_obs_type_parse("s", &parsed_obs) == 0 && parsed_obs == TRIPI_TOOL_OBS_SEARCH &&
+          tripi_tool_obs_type_parse("READ", &parsed_obs) == 0 && parsed_obs == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_obs_type_parse("t", &parsed_obs) == 0 && parsed_obs == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_obs_type_parse("edit", &parsed_obs) == 0 && parsed_obs == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_parse("x", &parsed_obs) == 0 && parsed_obs == TRIPI_TOOL_OBS_EXEC &&
+          tripi_tool_obs_type_parse("auto", &parsed_obs) == 0 && parsed_obs == TRIPI_TOOL_OBS_AUTO &&
+          tripi_tool_obs_type_parse("bogus", &parsed_obs) == -EINVAL,
+          "Stage0: obs_type parser accepts aliases and rejects bogus");
+
+    CHECK(tripi_tool_obs_type_infer("ripgrep") == TRIPI_TOOL_OBS_SEARCH &&
+          tripi_tool_obs_type_infer("read_file") == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_obs_type_infer("pytest") == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_obs_type_infer("apply_patch") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_infer("bash") == TRIPI_TOOL_OBS_EXEC,
+          "Stage0: tool-name inference covers s/r/t/e/x");
+
+    CHECK(tripi_tool_inval_class_default(TRIPI_TOOL_OBS_READ)   == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE &&
+          tripi_tool_inval_class_default(TRIPI_TOOL_OBS_EDIT)   == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE &&
+          tripi_tool_inval_class_default(TRIPI_TOOL_OBS_SEARCH) == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT &&
+          tripi_tool_inval_class_default(TRIPI_TOOL_OBS_TEST)   == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT &&
+          tripi_tool_inval_class_default(TRIPI_TOOL_OBS_EXEC)   == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT,
+          "Stage0: default invalidation class splits r/e persistent vs s/t/x ephemeral");
+
+    TriPiToolInvalidationClass parsed_ic = TRIPI_TOOL_INVAL_AUTO;
+    CHECK(tripi_tool_inval_class_parse("ephemeral", &parsed_ic) == 0 &&
+          parsed_ic == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT &&
+          tripi_tool_inval_class_parse("persistent_workspace", &parsed_ic) == 0 &&
+          parsed_ic == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE &&
+          tripi_tool_inval_class_parse("never", &parsed_ic) == -EINVAL,
+          "Stage0: invalidation_class parser");
+
+    TriPiToolCompressMode parsed_mode = TRIPI_TOOL_COMPRESS_SUMMARY;
+    CHECK(tripi_tool_compress_mode_parse("stage0_stub", &parsed_mode) == 0 &&
+          parsed_mode == TRIPI_TOOL_COMPRESS_STAGE0_STUB &&
+          tripi_tool_compress_mode_parse("summary", &parsed_mode) == 0 &&
+          parsed_mode == TRIPI_TOOL_COMPRESS_SUMMARY &&
+          tripi_tool_compress_mode_parse("unknown", &parsed_mode) == -EINVAL,
+          "Stage0: compress mode parser");
+
+    /* Part B: Stage-0 stub formatting, exact range recovery, and legacy SUMMARY preservation */
+    TriPiToolArchive *arc = tripi_tool_archive_create(32u, 4096u, 80u, 512u);
+    CHECK(arc != NULL, "Stage0: create tool archive");
+    CHECK(tripi_tool_archive_repo_gen(arc) == 0u, "Stage0: initial repo_gen == 0");
+
+    TriPiRecallScope sc_repo = tripi_recall_scope_repo();
+    TriPiRecallScope sc_priv;
+    CHECK(tripi_recall_scope_init_conversation(&sc_priv, "t_s0", "c_s0", false) == 0, "Stage0: priv scope");
+
+    /* Fail-closed validation checks */
+    TriPiToolCompressOptions bad_opts;
+    TriPiToolCompressResult cr;
+    memset(&bad_opts, 0, sizeof(bad_opts));
+    bad_opts.mode = (TriPiToolCompressMode)99;
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "bash", NULL,
+                                                "hi", 2u, &bad_opts, &cr) == -EINVAL,
+          "Stage0: invalid mode fails -EINVAL");
+    memset(&bad_opts, 0, sizeof(bad_opts));
+    bad_opts.obs_type = (TriPiToolObsType)99;
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "bash", NULL,
+                                                "hi", 2u, &bad_opts, &cr) == -EINVAL,
+          "Stage0: invalid obs_type fails -EINVAL");
+    memset(&bad_opts, 0, sizeof(bad_opts));
+    bad_opts.invalidation_class = (TriPiToolInvalidationClass)99;
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "bash", NULL,
+                                                "hi", 2u, &bad_opts, &cr) == -EINVAL,
+          "Stage0: invalid invalidation_class fails -EINVAL");
+    memset(&bad_opts, 0, sizeof(bad_opts));
+    bad_opts.source_path_opt = "src/bad path.c";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "read_file", NULL,
+                                                "hi", 2u, &bad_opts, &cr) == -EINVAL,
+          "Stage0: whitespace in source_path fails -EINVAL");
+    bad_opts.source_path_opt = "src/bad]path.c";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "read_file", NULL,
+                                                "hi", 2u, &bad_opts, &cr) == -EINVAL,
+          "Stage0: ']' in source_path fails -EINVAL");
+    char too_long_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 8u];
+    memset(too_long_path, 'a', TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u);
+    too_long_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u] = '\0';
+    bad_opts.source_path_opt = too_long_path;
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "read_file", NULL,
+                                                "hi", 2u, &bad_opts, &cr) == -EINVAL,
+          "Stage0: >127B source_path fails -EINVAL");
+
+    /* Oversized payload (> max_bytes) fails -E2BIG without corrupting archive */
+    char huge[5000];
+    memset(huge, 'X', sizeof(huge));
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "bash", NULL,
+                                                huge, sizeof(huge), NULL, &cr) == -E2BIG,
+          "Stage0: payload > max_bytes fails -E2BIG");
+
+    /* Below-threshold Stage-0 with force_stub=false returns raw text while preserving metadata */
+    TriPiToolCompressOptions s0_noforce;
+    memset(&s0_noforce, 0, sizeof(s0_noforce));
+    s0_noforce.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+    s0_noforce.source_path_opt = "src/small.c";
+    const char *small_txt = "int x = 1;\nint y = 2;\n";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "read_file", NULL,
+                                                small_txt, strlen(small_txt), &s0_noforce, &cr) == 0,
+          "Stage0: below-threshold force_stub=false succeeds");
+    CHECK(!cr.was_compressed && strcmp(cr.compressed_text, small_txt) == 0 &&
+          cr.mode == TRIPI_TOOL_COMPRESS_STAGE0_STUB &&
+          cr.obs_type == TRIPI_TOOL_OBS_READ && cr.obs_type_tag == 'r' &&
+          cr.invalidation_class == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE &&
+          strcmp(cr.source_path, "src/small.c") == 0,
+          "Stage0: below-threshold keeps raw text + typed metadata");
+    tripi_tool_compress_free(&cr);
+
+    /* Below-threshold Stage-0 with force_stub=true emits compact typed stub & sanitizes tool name */
+    TriPiToolCompressOptions s0_force;
+    memset(&s0_force, 0, sizeof(s0_force));
+    s0_force.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+    s0_force.obs_type = TRIPI_TOOL_OBS_READ;
+    s0_force.force_stub_below_threshold = true;
+    s0_force.source_path_opt = "src/mod.c";
+    const char *mod_txt = "line1_alpha\nline2_beta\nline3_gamma\n";
+    char id_r_src[64] = {0};
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_priv, NULL, NULL, NULL, "read]file tool", NULL,
+                                                mod_txt, strlen(mod_txt), &s0_force, &cr) == 0,
+          "Stage0: forced stub for read_file succeeds");
+    CHECK(cr.was_compressed &&
+          strncmp(cr.compressed_text, "[obs:r id=arc_", 14u) == 0 &&
+          strstr(cr.compressed_text, "lines=3 bytes=35 class=persistent tool=read_file_tool path=src/mod.c | /v1/recall/range]") != NULL,
+          "Stage0: exact stub wire format + sanitized tool token (got: %s)", cr.compressed_text);
+    snprintf(id_r_src, sizeof(id_r_src), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    /* Verify exact range recovery + metadata propagation */
+    TriPiToolRangeResult rr;
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_priv, id_r_src, 2, 3, &rr) == 0,
+          "Stage0: range recovery for read_file stub");
+    CHECK(strcmp(rr.text, "line2_beta\nline3_gamma\n") == 0 &&
+          rr.obs_type == TRIPI_TOOL_OBS_READ && rr.obs_type_tag == 'r' &&
+          rr.invalidation_class == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE &&
+          strcmp(rr.source_path, "src/mod.c") == 0 && rr.repo_gen == 0u,
+          "Stage0: range recovery preserves exact bytes & metadata");
+    tripi_tool_range_free(&rr);
+
+    /* Legacy SUMMARY mode above threshold stays byte-compatible with [tool:... archive_id=...] */
+    const char *long_err =
+        "line01_start_padding_xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+        "line02_more_padding_yyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
+        "line03_ERROR: real failure diagnostic token 99123\n"
+        "line04_tail_padding_zzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n";
+    CHECK(tripi_tool_archive_compress_scoped(arc, &sc_repo, NULL, NULL, NULL, "pytest", NULL,
+                                             long_err, strlen(long_err), &cr) == 0,
+          "Stage0: legacy summary compress succeeds");
+    CHECK(cr.was_compressed && cr.mode == TRIPI_TOOL_COMPRESS_SUMMARY &&
+          cr.obs_type == TRIPI_TOOL_OBS_TEST && cr.obs_type_tag == 't' &&
+          cr.invalidation_class == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT &&
+          strncmp(cr.compressed_text, "[tool:pytest archive_id=arc_", 28u) == 0 &&
+          strstr(cr.compressed_text, "ERROR: real failure diagnostic") != NULL,
+          "Stage0: legacy summary format preserved (got: %s)", cr.compressed_text);
+    char id_t_legacy[64] = {0};
+    snprintf(id_t_legacy, sizeof(id_t_legacy), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    /* Part C: Ephemeral vs Persistent invalidation (prefix-boundary + fail-closed empty path + full) */
+    char id_r_src2[64] = {0}, id_e_nopath[64] = {0}, id_e_docs[64] = {0};
+    char id_s_src[64] = {0}, id_x_priv[64] = {0};
+
+    s0_force.obs_type = TRIPI_TOOL_OBS_READ;
+    s0_force.source_path_opt = "src2/other.c";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "read_file", NULL,
+                                                "src2_body\n", 10u, &s0_force, &cr) == 0, "seed src2/other.c");
+    snprintf(id_r_src2, sizeof(id_r_src2), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    s0_force.obs_type = TRIPI_TOOL_OBS_EDIT;
+    s0_force.source_path_opt = NULL; /* empty source_path on persistent entry must invalidate fail-closed! */
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "edit_file", NULL,
+                                                "edit_no_path\n", 13u, &s0_force, &cr) == 0, "seed edit no path");
+    snprintf(id_e_nopath, sizeof(id_e_nopath), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    s0_force.obs_type = TRIPI_TOOL_OBS_EDIT;
+    s0_force.source_path_opt = "docs/guide.md";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_priv, NULL, NULL, NULL, "edit_file", NULL,
+                                                "docs_edit\n", 10u, &s0_force, &cr) == 0, "seed docs/guide.md");
+    snprintf(id_e_docs, sizeof(id_e_docs), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    /* Ephemeral search entry EVEN WITH source_path="src/mod.c" MUST survive repo reindex! */
+    s0_force.obs_type = TRIPI_TOOL_OBS_SEARCH;
+    s0_force.source_path_opt = "src/mod.c";
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_repo, NULL, NULL, NULL, "grep_search", NULL,
+                                                "grep_hit_1\n", 11u, &s0_force, &cr) == 0, "seed ephemeral search");
+    CHECK(cr.invalidation_class == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT &&
+          strncmp(cr.compressed_text, "[obs:s id=arc_", 14u) == 0, "ephemeral search stub");
+    snprintf(id_s_src, sizeof(id_s_src), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    s0_force.obs_type = TRIPI_TOOL_OBS_EXEC;
+    s0_force.source_path_opt = NULL;
+    CHECK(tripi_tool_archive_compress_scoped_ex(arc, &sc_priv, NULL, NULL, NULL, "bash", NULL,
+                                                "exec_stdout\n", 12u, &s0_force, &cr) == 0, "seed ephemeral exec");
+    CHECK(cr.invalidation_class == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT &&
+          strncmp(cr.compressed_text, "[obs:x id=arc_", 14u) == 0, "ephemeral exec stub");
+    snprintf(id_x_priv, sizeof(id_x_priv), "%s", cr.archive_id);
+    tripi_tool_compress_free(&cr);
+
+    /* Invalid prefix rejected with -EINVAL */
+    uint64_t rgen = 0u;
+    CHECK(tripi_tool_archive_invalidate_persistent(arc, "bad prefix", &rgen) == -EINVAL,
+          "Stage0: invalid path_prefix rejected -EINVAL");
+
+    /* Prefix "src" invalidates src/small.c, src/mod.c, and empty-path persistent edit (3 entries),
+     * while preserving src2/other.c, docs/guide.md, and ALL ephemeral entries (including grep on src/mod.c)! */
+    int inv1 = tripi_tool_archive_invalidate_persistent(arc, "src", &rgen);
+    CHECK(inv1 == 3 && rgen == 1u && tripi_tool_archive_repo_gen(arc) == 1u,
+          "Stage0: prefix 'src' invalidated exact 3 persistent entries & bumped repo_gen=1 (got %d gen=%llu)",
+          inv1, (unsigned long long)rgen);
+
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_priv, id_r_src, 1, 1, &rr) == -ENOENT,
+          "Stage0: src/mod.c persistent invalidated");
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_repo, id_e_nopath, 1, 1, &rr) == -ENOENT,
+          "Stage0: empty-path persistent invalidated fail-closed");
+
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_repo, id_r_src2, 1, 1, &rr) == 0,
+          "Stage0: src2/other.c NOT falsely matched by prefix 'src'");
+    tripi_tool_range_free(&rr);
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_priv, id_e_docs, 1, 1, &rr) == 0,
+          "Stage0: docs/guide.md survived prefix 'src'");
+    tripi_tool_range_free(&rr);
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_repo, id_s_src, 1, 1, &rr) == 0 &&
+          strcmp(rr.text, "grep_hit_1\n") == 0,
+          "Stage0: ephemeral search on src/mod.c SURVIVED prefix 'src' reindex");
+    tripi_tool_range_free(&rr);
+
+    /* Full invalidation (NULL prefix) invalidates remaining 2 persistent (src2/other.c, docs/guide.md)
+     * while preserving ALL 3 ephemeral entries (pytest, grep, bash)! */
+    int inv2 = tripi_tool_archive_invalidate_persistent(arc, NULL, &rgen);
+    CHECK(inv2 == 2 && rgen == 2u && tripi_tool_archive_repo_gen(arc) == 2u,
+          "Stage0: full reindex invalidated remaining 2 persistent entries & bumped repo_gen=2 (got %d gen=%llu)",
+          inv2, (unsigned long long)rgen);
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_repo, id_r_src2, 1, 1, &rr) == -ENOENT,
+          "Stage0: src2/other.c invalidated by full reindex");
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_priv, id_e_docs, 1, 1, &rr) == -ENOENT,
+          "Stage0: docs/guide.md invalidated by full reindex");
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_repo, id_t_legacy, 1, 1, &rr) == 0,
+          "Stage0: ephemeral pytest summary SURVIVED full reindex");
+    tripi_tool_range_free(&rr);
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_repo, id_s_src, 1, 1, &rr) == 0,
+          "Stage0: ephemeral grep stub SURVIVED full reindex");
+    tripi_tool_range_free(&rr);
+    CHECK(tripi_tool_archive_range_scoped(arc, &sc_priv, id_x_priv, 1, 1, &rr) == 0 &&
+          strcmp(rr.text, "exec_stdout\n") == 0,
+          "Stage0: ephemeral private bash stub SURVIVED full reindex");
+    tripi_tool_range_free(&rr);
+
+    /* Part D: Multi-threaded TSan stress across compress (stub + summary), range, invalidate, delete_scope */
+    atomic_int stress_errs = 0;
+    pthread_t ths[4];
+    Stage0StressArg sargs[4];
+    for (int i = 0; i < 4; i++) {
+        sargs[i].arc    = arc;
+        sargs[i].tid    = i;
+        sargs[i].errors = &stress_errs;
+        CHECK(pthread_create(&ths[i], NULL, stage0_stress_worker, &sargs[i]) == 0, "Stage0: spawn stress %d", i);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(ths[i], NULL);
+    CHECK(atomic_load(&stress_errs) == 0, "Stage0: concurrent TSan stress zero errors (got %d)",
+          atomic_load(&stress_errs));
+
+    tripi_tool_archive_destroy(arc);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -1807,6 +2150,7 @@ int main(void) {
     test_dual_budget_40_60_and_rollover_and_all_auth_modes(tmp_dir);
     test_scope_table_exhaustion_returns_enospc(tmp_dir);
     test_index_walk_errors_deep_paths_and_nsec_mtime(tmp_dir);
+    test_stage0_stubs_and_ephemeral_vs_persistent_invalidation();
 
     rm_tree(tmp_dir);
 

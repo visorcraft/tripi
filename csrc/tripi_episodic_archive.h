@@ -281,23 +281,30 @@ typedef struct {
     const char             *reasoning_text;           /* NEVER archived; explicitly ignored */
     size_t                  reasoning_len;
     uint64_t                committed_seq;            /* optional monotonic sequence (0 = auto) */
+    /* Stage-0 observation tag & invalidation class (additive tail, 0 = AUTO): */
+    TriPiToolObsType           obs_type;
+    TriPiToolInvalidationClass invalidation_class;
 } TriPiEpisodicTurnInput;
 
 typedef struct {
-    TriPiRecallScope  scope;
-    char              scope_key[TRIPI_RECALL_SCOPE_KEY_LEN];
-    TriPiEpisodicRole role;
-    char              turn_or_tool_id[TRIPI_EPISODIC_TURN_ID_MAX_LEN + 1u];
-    char              tool_name[TRIPI_EPISODIC_TOOL_NAME_MAX_LEN + 1u];
-    char              turn_key[TRIPI_EPISODIC_TURN_KEY_MAX_LEN + 1u];
-    char              ep_doc_id[128];
-    char              content_sha256[TRIPI_SHA256_HEX];
-    uint64_t          committed_seq;
-    char             *text;       /* owned sanitized UTF-8 span; free via tripi_episodic_span_free */
-    size_t            text_len;
-    size_t            text_chars; /* exact UTF-8 codepoint count */
-    bool              stripped_recall;
-    bool              stripped_reasoning;
+    TriPiRecallScope           scope;
+    char                       scope_key[TRIPI_RECALL_SCOPE_KEY_LEN];
+    TriPiEpisodicRole          role;
+    char                       turn_or_tool_id[TRIPI_EPISODIC_TURN_ID_MAX_LEN + 1u];
+    char                       tool_name[TRIPI_EPISODIC_TOOL_NAME_MAX_LEN + 1u];
+    char                       turn_key[TRIPI_EPISODIC_TURN_KEY_MAX_LEN + 1u];
+    char                       ep_doc_id[128];
+    char                       content_sha256[TRIPI_SHA256_HEX];
+    uint64_t                   committed_seq;
+    char                      *text;       /* owned sanitized UTF-8 span; free via tripi_episodic_span_free */
+    size_t                     text_len;
+    size_t                     text_chars; /* exact UTF-8 codepoint count */
+    bool                       stripped_recall;
+    bool                       stripped_reasoning;
+    /* Stage-0 observation tag & invalidation class (additive tail): */
+    TriPiToolObsType           obs_type;
+    char                       obs_type_tag;          /* 's'/'r'/'t'/'e'/'x' for TOOL role, '\0' otherwise */
+    TriPiToolInvalidationClass invalidation_class;
 } TriPiEpisodicSpan;
 
 typedef struct {
@@ -547,6 +554,16 @@ int  tripi_episodic_handle_delete_session_http(TriPiEpisodicArchive *arch,
                                                const TriPiEpisodicDeleteHttpReq *req,
                                                TriPiEpisodicDeleteHttpResp *resp);
 void tripi_episodic_delete_http_resp_free(TriPiEpisodicDeleteHttpResp *resp);
+
+/* Notify episodic archive of a repository reindex / workspace edit:
+ * - Invalidates ONLY PERSISTENT_WORKSPACE entries in ops.tool_archive (preserving immutable
+ *   EPHEMERAL_SNAPSHOT search/test/exec outputs and all private episodic conversation turns!).
+ * - Clears repo-merged (allow_repo == true) entries from the bounded search cache while
+ *   preserving pure-private episodic search cache hits.
+ * Returns count of invalidated persistent tool-archive entries >= 0, or < 0 on error. */
+int  tripi_episodic_on_repo_reindex(TriPiEpisodicArchive *arch,
+                                    const char *path_prefix_opt,
+                                    uint64_t *out_repo_gen);
 
 /* Thread-safe session & service inspection snapshots. */
 int  tripi_episodic_get_session_info(TriPiEpisodicArchive *arch,

@@ -5569,19 +5569,23 @@ int tripi_recall_pack_corpus_stats_turn(
  * 6. Pure-C ToolOutputArchive (/v1/recall/compress & /v1/recall/range)
  * ============================================================================ */
 typedef struct {
-    bool                 valid;
-    bool                 is_private;
-    TriPiRecallScopeMode scope_mode;
-    char                 scope_key[TRIPI_RECALL_SCOPE_KEY_LEN];
-    char                 tenant_id[TRIPI_RECALL_TENANT_MAX_LEN + 1u];
-    char                 conv_id[TRIPI_RECALL_CONV_MAX_LEN + 1u];
-    char                 archive_id[40];
-    char                 tool_name[64];
-    char                *raw;
-    size_t               raw_len;
-    size_t              *line_offs;     /* [n_lines + 1] byte offsets */
-    int32_t              n_lines;
-    uint64_t             lru_tick;
+    bool                       valid;
+    bool                       is_private;
+    TriPiRecallScopeMode       scope_mode;
+    char                       scope_key[TRIPI_RECALL_SCOPE_KEY_LEN];
+    char                       tenant_id[TRIPI_RECALL_TENANT_MAX_LEN + 1u];
+    char                       conv_id[TRIPI_RECALL_CONV_MAX_LEN + 1u];
+    char                       archive_id[40];
+    char                       tool_name[64];
+    TriPiToolObsType           obs_type;
+    TriPiToolInvalidationClass invalidation_class;
+    uint64_t                   repo_gen;
+    char                       source_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    char                      *raw;
+    size_t                     raw_len;
+    size_t                    *line_offs;     /* [n_lines + 1] byte offsets */
+    int32_t                    n_lines;
+    uint64_t                   lru_tick;
 } ArchiveEntry;
 
 struct TriPiToolArchive {
@@ -5594,7 +5598,169 @@ struct TriPiToolArchive {
     size_t          max_summary_chars;
     uint64_t        clock;
     uint64_t        seq;
+    uint64_t        repo_inval_gen;
 };
+
+char tripi_tool_obs_type_tag(TriPiToolObsType t) {
+    switch (t) {
+        case TRIPI_TOOL_OBS_SEARCH: return 's';
+        case TRIPI_TOOL_OBS_READ:   return 'r';
+        case TRIPI_TOOL_OBS_TEST:   return 't';
+        case TRIPI_TOOL_OBS_EDIT:   return 'e';
+        case TRIPI_TOOL_OBS_EXEC:
+        default:                    return 'x';
+    }
+}
+
+const char *tripi_tool_obs_type_name(TriPiToolObsType t) {
+    switch (t) {
+        case TRIPI_TOOL_OBS_SEARCH: return "search";
+        case TRIPI_TOOL_OBS_READ:   return "read";
+        case TRIPI_TOOL_OBS_TEST:   return "test";
+        case TRIPI_TOOL_OBS_EDIT:   return "edit";
+        case TRIPI_TOOL_OBS_EXEC:
+        default:                    return "exec";
+    }
+}
+
+int tripi_tool_obs_type_parse(const char *s, TriPiToolObsType *out) {
+    if (!s || !s[0] || !out) return -EINVAL;
+    if (strcasecmp(s, "auto") == 0)                              { *out = TRIPI_TOOL_OBS_AUTO;   return 0; }
+    if (strcasecmp(s, "s") == 0 || strcasecmp(s, "search") == 0) { *out = TRIPI_TOOL_OBS_SEARCH; return 0; }
+    if (strcasecmp(s, "r") == 0 || strcasecmp(s, "read") == 0)   { *out = TRIPI_TOOL_OBS_READ;   return 0; }
+    if (strcasecmp(s, "t") == 0 || strcasecmp(s, "test") == 0)   { *out = TRIPI_TOOL_OBS_TEST;   return 0; }
+    if (strcasecmp(s, "e") == 0 || strcasecmp(s, "edit") == 0)   { *out = TRIPI_TOOL_OBS_EDIT;   return 0; }
+    if (strcasecmp(s, "x") == 0 || strcasecmp(s, "exec") == 0)   { *out = TRIPI_TOOL_OBS_EXEC;   return 0; }
+    return -EINVAL;
+}
+
+TriPiToolObsType tripi_tool_obs_type_infer(const char *tool_name) {
+    if (!tool_name || !tool_name[0]) return TRIPI_TOOL_OBS_EXEC;
+    if (strcasestr(tool_name, "test") != NULL ||
+        strcasestr(tool_name, "pytest") != NULL ||
+        strcasestr(tool_name, "ctest") != NULL ||
+        strcasestr(tool_name, "jest") != NULL ||
+        strcasestr(tool_name, "vitest") != NULL ||
+        strcasestr(tool_name, "clippy") != NULL ||
+        strcasestr(tool_name, "lint") != NULL) {
+        return TRIPI_TOOL_OBS_TEST;
+    }
+    if (strcasestr(tool_name, "search") != NULL ||
+        strcasestr(tool_name, "grep") != NULL ||
+        strcasestr(tool_name, "ripgrep") != NULL ||
+        strcasecmp(tool_name, "rg") == 0 ||
+        strcasestr(tool_name, "find") != NULL ||
+        strcasestr(tool_name, "glob") != NULL ||
+        strcasestr(tool_name, "query") != NULL ||
+        strcasestr(tool_name, "recall") != NULL ||
+        strcasestr(tool_name, "explore") != NULL) {
+        return TRIPI_TOOL_OBS_SEARCH;
+    }
+    if (strcasestr(tool_name, "edit") != NULL ||
+        strcasestr(tool_name, "write") != NULL ||
+        strcasestr(tool_name, "patch") != NULL ||
+        strcasestr(tool_name, "replace") != NULL) {
+        return TRIPI_TOOL_OBS_EDIT;
+    }
+    if (strcasestr(tool_name, "read") != NULL ||
+        strcasestr(tool_name, "view") != NULL ||
+        strcasecmp(tool_name, "cat") == 0 ||
+        strcasestr(tool_name, "open_file") != NULL ||
+        strcasestr(tool_name, "get_file") != NULL ||
+        strcasestr(tool_name, "mindfall_get") != NULL) {
+        return TRIPI_TOOL_OBS_READ;
+    }
+    return TRIPI_TOOL_OBS_EXEC;
+}
+
+TriPiToolInvalidationClass tripi_tool_inval_class_default(TriPiToolObsType t) {
+    if (t == TRIPI_TOOL_OBS_READ || t == TRIPI_TOOL_OBS_EDIT) {
+        return TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE;
+    }
+    return TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT;
+}
+
+const char *tripi_tool_inval_class_name(TriPiToolInvalidationClass c) {
+    switch (c) {
+        case TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE: return "persistent_workspace";
+        case TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT:
+        default:                                    return "ephemeral_snapshot";
+    }
+}
+
+int tripi_tool_inval_class_parse(const char *s, TriPiToolInvalidationClass *out) {
+    if (!s || !s[0] || !out) return -EINVAL;
+    if (strcasecmp(s, "auto") == 0) {
+        *out = TRIPI_TOOL_INVAL_AUTO;
+        return 0;
+    }
+    if (strcasecmp(s, "ephemeral") == 0 || strcasecmp(s, "ephemeral_snapshot") == 0) {
+        *out = TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT;
+        return 0;
+    }
+    if (strcasecmp(s, "persistent") == 0 || strcasecmp(s, "persistent_workspace") == 0) {
+        *out = TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+const char *tripi_tool_compress_mode_name(TriPiToolCompressMode m) {
+    switch (m) {
+        case TRIPI_TOOL_COMPRESS_STAGE0_STUB: return "stage0_stub";
+        case TRIPI_TOOL_COMPRESS_SUMMARY:
+        default:                              return "summary";
+    }
+}
+
+int tripi_tool_compress_mode_parse(const char *s, TriPiToolCompressMode *out) {
+    if (!s || !s[0] || !out) return -EINVAL;
+    if (strcasecmp(s, "summary") == 0 || strcasecmp(s, "extractive") == 0) {
+        *out = TRIPI_TOOL_COMPRESS_SUMMARY;
+        return 0;
+    }
+    if (strcasecmp(s, "stage0_stub") == 0 || strcasecmp(s, "stage0") == 0 || strcasecmp(s, "stub") == 0) {
+        *out = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+static bool archive_source_path_valid(const char *p) {
+    if (!p || !p[0]) return true;
+    size_t n = 0u;
+    for (; p[n] != '\0'; n++) {
+        if (n >= TRIPI_TOOL_SOURCE_PATH_MAX_LEN) return false;
+        unsigned char c = (unsigned char)p[n];
+        if (c <= 0x20u || c >= 0x7Fu || c == ']') return false;
+    }
+    return true;
+}
+
+static void archive_sanitize_stub_token(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    if (!src || !src[0]) {
+        snprintf(dst, cap, "tool");
+        return;
+    }
+    size_t j = 0u;
+    for (size_t i = 0u; src[i] != '\0' && j + 1u < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        dst[j++] = (c <= 0x20u || c >= 0x7Fu || c == ']') ? '_' : (char)c;
+    }
+    dst[j] = '\0';
+}
+
+static bool archive_path_matches_prefix(const char *entry_path, const char *prefix) {
+    if (!prefix || !prefix[0]) return true;
+    /* Fail closed on unknown/empty source_path for persistent workspace entries. */
+    if (!entry_path || !entry_path[0]) return true;
+    size_t plen = strlen(prefix);
+    if (strncmp(entry_path, prefix, plen) != 0) return false;
+    if (entry_path[plen] == '\0') return true;
+    if (prefix[plen - 1u] == '/' || entry_path[plen] == '/') return true;
+    return false;
+}
 
 TriPiToolArchive *tripi_tool_archive_create(size_t max_entries, size_t max_bytes,
                                             size_t compress_threshold_chars, size_t max_summary_chars) {
@@ -5665,7 +5831,7 @@ static bool line_is_salient(const char *s, size_t len, const char *query_opt) {
     return false;
 }
 
-int tripi_tool_archive_compress_scoped(
+int tripi_tool_archive_compress_scoped_ex(
     TriPiToolArchive *arc,
     const TriPiRecallScope *scope,
     TriPiRecallStore *recall_opt,
@@ -5675,12 +5841,49 @@ int tripi_tool_archive_compress_scoped(
     const char *query_opt,
     const char *text,
     size_t text_len,
+    const TriPiToolCompressOptions *opts_opt,
     TriPiToolCompressResult *out
 ) {
     if (!arc || !tripi_recall_scope_validate(scope) || !text || !out) return -EINVAL;
     memset(out, 0, sizeof(*out));
     const char *tname = (tool_name && tool_name[0]) ? tool_name : "tool";
     if (tripi_recall_doc_id_has_reserved_ep(tname)) return -EPERM;
+
+    TriPiToolCompressMode eff_mode = TRIPI_TOOL_COMPRESS_SUMMARY;
+    TriPiToolObsType req_obs = TRIPI_TOOL_OBS_AUTO;
+    TriPiToolInvalidationClass req_inval = TRIPI_TOOL_INVAL_AUTO;
+    bool force_stub = false;
+    const char *src_path = NULL;
+    if (opts_opt) {
+        if (opts_opt->mode != TRIPI_TOOL_COMPRESS_SUMMARY &&
+            opts_opt->mode != TRIPI_TOOL_COMPRESS_STAGE0_STUB) {
+            return -EINVAL;
+        }
+        if ((int)opts_opt->obs_type < (int)TRIPI_TOOL_OBS_AUTO ||
+            (int)opts_opt->obs_type > (int)TRIPI_TOOL_OBS_EXEC) {
+            return -EINVAL;
+        }
+        if ((int)opts_opt->invalidation_class < (int)TRIPI_TOOL_INVAL_AUTO ||
+            (int)opts_opt->invalidation_class > (int)TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) {
+            return -EINVAL;
+        }
+        if (!archive_source_path_valid(opts_opt->source_path_opt)) {
+            return -EINVAL;
+        }
+        eff_mode   = opts_opt->mode;
+        req_obs    = opts_opt->obs_type;
+        req_inval  = opts_opt->invalidation_class;
+        force_stub = opts_opt->force_stub_below_threshold;
+        src_path   = (opts_opt->source_path_opt && opts_opt->source_path_opt[0])
+                   ? opts_opt->source_path_opt : NULL;
+    }
+
+    TriPiToolObsType eff_obs = (req_obs == TRIPI_TOOL_OBS_AUTO)
+                             ? tripi_tool_obs_type_infer(tname) : req_obs;
+    TriPiToolInvalidationClass eff_inval = (req_inval == TRIPI_TOOL_INVAL_AUTO)
+                                         ? tripi_tool_inval_class_default(eff_obs) : req_inval;
+
+    if (text_len > arc->max_bytes) return -E2BIG;
 
     char skey[TRIPI_RECALL_SCOPE_KEY_LEN];
     if (tripi_recall_scope_derive_key(scope, skey) != 0) return -EINVAL;
@@ -5690,6 +5893,13 @@ int tripi_tool_archive_compress_scoped(
     if (is_priv) pld_opt = NULL;
 
     snprintf(out->tool_name, sizeof(out->tool_name), "%s", tname);
+    out->mode               = eff_mode;
+    out->obs_type           = eff_obs;
+    out->obs_type_tag       = tripi_tool_obs_type_tag(eff_obs);
+    out->invalidation_class = eff_inval;
+    if (src_path) {
+        snprintf(out->source_path, sizeof(out->source_path), "%s", src_path);
+    }
 
     /* Index exact 1-based line boundaries */
     size_t lcap = 64u;
@@ -5718,12 +5928,104 @@ int tripi_tool_archive_compress_scoped(
     char sha[TRIPI_SHA256_HEX];
     tripi_sha256_bytes_hex(text, text_len, sha);
 
+    char *raw_cp = (char *)malloc(text_len + 1u);
+    if (!raw_cp) { free(loffs); return -ENOMEM; }
+    if (text_len > 0) memcpy(raw_cp, text, text_len);
+    raw_cp[text_len] = '\0';
+
     pthread_mutex_lock(&arc->mu);
     uint64_t seq = ++arc->seq;
+    pthread_mutex_unlock(&arc->mu);
     snprintf(out->archive_id, sizeof(out->archive_id), "arc_%llu_%.12s", (unsigned long long)seq, sha);
 
-    /* Store raw text in bounded LRU archive (prefer evicting same-scope oldest first) */
-    while (arc->cur_bytes + text_len > arc->max_bytes) {
+    /* Build compressed representation BEFORE inserting into arc->entries so `loffs` stays
+     * exclusively owned by this thread (zero UAF risk under concurrent eviction/invalidation)
+     * and allocation failure leaves archive state untouched. */
+    const bool below_threshold = (out->original_chars <= arc->compress_threshold);
+    char *comp_text = NULL;
+    size_t comp_bytes = 0u;
+    bool was_compressed = false;
+    if (below_threshold && !(eff_mode == TRIPI_TOOL_COMPRESS_STAGE0_STUB && force_stub)) {
+        comp_text = (char *)malloc(text_len + 1u);
+        if (!comp_text) { free(raw_cp); free(loffs); return -ENOMEM; }
+        if (text_len > 0) memcpy(comp_text, text, text_len);
+        comp_text[text_len] = '\0';
+        comp_bytes = text_len;
+        was_compressed = false;
+    } else if (eff_mode == TRIPI_TOOL_COMPRESS_STAGE0_STUB) {
+        /* Stage-0 zero-cost typed pointer stub (arXiv:2612.12493 Table 5): O(1) masking,
+         * zero line-salience scan; full exact byte/line range recoverable via /v1/recall/range. */
+        char safe_tool[64];
+        archive_sanitize_stub_token(tname, safe_tool, sizeof(safe_tool));
+        const char *cls_short = (eff_inval == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE)
+                              ? "persistent" : "ephemeral";
+        size_t stub_cap = 384u;
+        char *stub = (char *)malloc(stub_cap);
+        if (!stub) { free(raw_cp); free(loffs); return -ENOMEM; }
+        int n = 0;
+        if (src_path) {
+            n = snprintf(stub, stub_cap,
+                         "[obs:%c id=%s lines=%d bytes=%zu class=%s tool=%s path=%s | /v1/recall/range]",
+                         out->obs_type_tag, out->archive_id, nl, text_len,
+                         cls_short, safe_tool, src_path);
+        } else {
+            n = snprintf(stub, stub_cap,
+                         "[obs:%c id=%s lines=%d bytes=%zu class=%s tool=%s | /v1/recall/range]",
+                         out->obs_type_tag, out->archive_id, nl, text_len,
+                         cls_short, safe_tool);
+        }
+        if (n < 0 || (size_t)n >= stub_cap) {
+            free(stub);
+            free(raw_cp);
+            free(loffs);
+            return -ENOMEM;
+        }
+        comp_text = stub;
+        comp_bytes = (size_t)n;
+        was_compressed = true;
+    } else {
+        /* Build salient summary: head(4) + salient failure/error lines (up to 24) + tail(6) + range handle */
+        size_t scap = arc->max_summary_chars + 512u;
+        char *sum = (char *)malloc(scap);
+        if (!sum) { free(raw_cp); free(loffs); return -ENOMEM; }
+        size_t slen = 0;
+        slen += (size_t)snprintf(sum + slen, scap - slen,
+            "[tool:%s archive_id=%s lines=%d bytes=%zu | recover via /v1/recall/range]\n",
+            tname, out->archive_id, nl, text_len);
+
+        bool *emitted = (bool *)calloc((size_t)nl, sizeof(bool));
+        int sal_cnt = 0;
+        for (int32_t i = 0; i < nl && slen + 80u < arc->max_summary_chars; i++) {
+            size_t s0 = loffs[i], s1 = loffs[i + 1];
+            size_t ll = s1 - s0;
+            while (ll > 0 && (text[s0 + ll - 1u] == '\n' || text[s0 + ll - 1u] == '\r')) ll--;
+            bool want = (i < 4) || (i >= nl - 6);
+            if (!want && sal_cnt < 24 && line_is_salient(text + s0, ll, query_opt)) {
+                want = true;
+                sal_cnt++;
+            }
+            if (!want || (emitted && emitted[i])) continue;
+            if (emitted) emitted[i] = true;
+            size_t clip = (ll > 180u) ? tripi_utf8_snap_boundary(text + s0, ll, 180u) : ll;
+            if (slen + clip + 24u >= scap) break;
+            slen += (size_t)snprintf(sum + slen, scap - slen, "L%d: ", i + 1);
+            memcpy(sum + slen, text + s0, clip);
+            slen += clip;
+            sum[slen++] = '\n';
+        }
+        free(emitted);
+        sum[slen] = '\0';
+        comp_text = sum;
+        comp_bytes = slen;
+        was_compressed = true;
+    }
+
+    pthread_mutex_lock(&arc->mu);
+    uint64_t rgen = arc->repo_inval_gen;
+    out->repo_gen = rgen;
+
+    /* Store raw text in bounded LRU archive (overflow-safe; prefer evicting same-scope oldest first) */
+    while (arc->cur_bytes > arc->max_bytes || text_len > arc->max_bytes - arc->cur_bytes) {
         size_t victim = arc->max_entries;
         uint64_t best_same = UINT64_MAX;
         size_t victim_same = arc->max_entries;
@@ -5753,20 +6055,23 @@ int tripi_tool_archive_compress_scoped(
     }
     archive_entry_clear(arc, &arc->entries[slot]);
 
-    char *raw_cp = (char *)malloc(text_len + 1u);
-    if (!raw_cp) { pthread_mutex_unlock(&arc->mu); free(loffs); return -ENOMEM; }
-    if (text_len > 0) memcpy(raw_cp, text, text_len);
-    raw_cp[text_len] = '\0';
-
     ArchiveEntry *e = &arc->entries[slot];
-    e->valid      = true;
-    e->is_private = is_priv;
-    e->scope_mode = scope->mode;
-    snprintf(e->scope_key,  sizeof(e->scope_key),  "%s", skey);
-    snprintf(e->tenant_id,  sizeof(e->tenant_id),  "%s", scope->tenant_id);
-    snprintf(e->conv_id,    sizeof(e->conv_id),    "%s", scope->conv_id);
-    snprintf(e->archive_id, sizeof(e->archive_id), "%s", out->archive_id);
-    snprintf(e->tool_name,  sizeof(e->tool_name),  "%s", tname);
+    e->valid              = true;
+    e->is_private         = is_priv;
+    e->scope_mode         = scope->mode;
+    e->obs_type           = eff_obs;
+    e->invalidation_class = eff_inval;
+    e->repo_gen           = rgen;
+    snprintf(e->scope_key,   sizeof(e->scope_key),   "%s", skey);
+    snprintf(e->tenant_id,   sizeof(e->tenant_id),   "%s", scope->tenant_id);
+    snprintf(e->conv_id,     sizeof(e->conv_id),     "%s", scope->conv_id);
+    snprintf(e->archive_id,  sizeof(e->archive_id),  "%s", out->archive_id);
+    snprintf(e->tool_name,   sizeof(e->tool_name),   "%s", tname);
+    if (src_path) {
+        snprintf(e->source_path, sizeof(e->source_path), "%s", src_path);
+    } else {
+        e->source_path[0] = '\0';
+    }
     e->raw       = raw_cp;
     e->raw_len   = text_len;
     e->line_offs = loffs;
@@ -5785,51 +6090,59 @@ int tripi_tool_archive_compress_scoped(
         if (nc > 0) out->ingested_chunks = nc;
     }
 
-    if (out->original_chars <= arc->compress_threshold) {
-        out->was_compressed   = false;
-        out->compressed_text  = (char *)malloc(text_len + 1u);
-        if (!out->compressed_text) return -ENOMEM;
-        memcpy(out->compressed_text, text, text_len);
-        out->compressed_text[text_len] = '\0';
-        out->compressed_bytes = text_len;
-        return 0;
-    }
-
-    /* Build salient summary: head(4) + salient failure/error lines (up to 24) + tail(6) + range handle */
-    out->was_compressed = true;
-    size_t scap = arc->max_summary_chars + 512u;
-    char *sum = (char *)malloc(scap);
-    if (!sum) return -ENOMEM;
-    size_t slen = 0;
-    slen += (size_t)snprintf(sum + slen, scap - slen,
-        "[tool:%s archive_id=%s lines=%d bytes=%zu | recover via /v1/recall/range]\n",
-        tname, out->archive_id, nl, text_len);
-
-    bool *emitted = (bool *)calloc((size_t)nl, sizeof(bool));
-    int sal_cnt = 0;
-    for (int32_t i = 0; i < nl && slen + 80u < arc->max_summary_chars; i++) {
-        size_t s0 = loffs[i], s1 = loffs[i + 1];
-        size_t ll = s1 - s0;
-        while (ll > 0 && (text[s0 + ll - 1u] == '\n' || text[s0 + ll - 1u] == '\r')) ll--;
-        bool want = (i < 4) || (i >= nl - 6);
-        if (!want && sal_cnt < 24 && line_is_salient(text + s0, ll, query_opt)) {
-            want = true;
-            sal_cnt++;
-        }
-        if (!want || (emitted && emitted[i])) continue;
-        if (emitted) emitted[i] = true;
-        size_t clip = (ll > 180u) ? tripi_utf8_snap_boundary(text + s0, ll, 180u) : ll;
-        if (slen + clip + 24u >= scap) break;
-        slen += (size_t)snprintf(sum + slen, scap - slen, "L%d: ", i + 1);
-        memcpy(sum + slen, text + s0, clip);
-        slen += clip;
-        sum[slen++] = '\n';
-    }
-    free(emitted);
-    sum[slen] = '\0';
-    out->compressed_text  = sum;
-    out->compressed_bytes = slen;
+    out->was_compressed   = was_compressed;
+    out->compressed_text  = comp_text;
+    out->compressed_bytes = comp_bytes;
     return 0;
+}
+
+int tripi_tool_archive_compress_scoped(
+    TriPiToolArchive *arc,
+    const TriPiRecallScope *scope,
+    TriPiRecallStore *recall_opt,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    const char *tool_name,
+    const char *query_opt,
+    const char *text,
+    size_t text_len,
+    TriPiToolCompressResult *out
+) {
+    return tripi_tool_archive_compress_scoped_ex(
+        arc, scope, recall_opt, tok_opt, pld_opt, tool_name, query_opt, text, text_len, NULL, out);
+}
+
+int tripi_tool_archive_invalidate_persistent(TriPiToolArchive *arc,
+                                             const char *path_prefix_opt,
+                                             uint64_t *out_repo_gen) {
+    if (out_repo_gen) *out_repo_gen = 0u;
+    if (!arc) return -EINVAL;
+    if (!archive_source_path_valid(path_prefix_opt)) return -EINVAL;
+
+    int invalidated = 0;
+    pthread_mutex_lock(&arc->mu);
+    uint64_t new_gen = ++arc->repo_inval_gen;
+    for (size_t i = 0; i < arc->max_entries; i++) {
+        ArchiveEntry *e = &arc->entries[i];
+        if (!e->valid) continue;
+        /* Strictly preserve immutable EPHEMERAL_SNAPSHOT observations across repo reindex! */
+        if (e->invalidation_class != TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) continue;
+        if (archive_path_matches_prefix(e->source_path, path_prefix_opt)) {
+            archive_entry_clear(arc, e);
+            invalidated++;
+        }
+    }
+    if (out_repo_gen) *out_repo_gen = new_gen;
+    pthread_mutex_unlock(&arc->mu);
+    return invalidated;
+}
+
+uint64_t tripi_tool_archive_repo_gen(TriPiToolArchive *arc) {
+    if (!arc) return 0u;
+    pthread_mutex_lock(&arc->mu);
+    uint64_t g = arc->repo_inval_gen;
+    pthread_mutex_unlock(&arc->mu);
+    return g;
 }
 
 int tripi_tool_archive_compress(
@@ -5914,15 +6227,20 @@ int tripi_tool_archive_range_scoped(
     cp[n] = '\0';
 
     snprintf(out->archive_id, sizeof(out->archive_id), "%s", found->archive_id);
-    out->start_line     = start_line;
-    out->end_line       = end_line;
-    out->total_lines    = found->n_lines;
-    out->src_byte_start = b0;
-    out->src_byte_end   = b1;
-    out->src_char_start = tripi_utf8_byte_to_char(found->raw, found->raw_len, b0);
-    out->src_char_end   = tripi_utf8_byte_to_char(found->raw, found->raw_len, b1);
-    out->text           = cp;
-    out->text_len       = n;
+    out->start_line         = start_line;
+    out->end_line           = end_line;
+    out->total_lines        = found->n_lines;
+    out->src_byte_start     = b0;
+    out->src_byte_end       = b1;
+    out->src_char_start     = tripi_utf8_byte_to_char(found->raw, found->raw_len, b0);
+    out->src_char_end       = tripi_utf8_byte_to_char(found->raw, found->raw_len, b1);
+    out->text               = cp;
+    out->text_len           = n;
+    out->obs_type           = found->obs_type;
+    out->obs_type_tag       = tripi_tool_obs_type_tag(found->obs_type);
+    out->invalidation_class = found->invalidation_class;
+    out->repo_gen           = found->repo_gen;
+    snprintf(out->source_path, sizeof(out->source_path), "%s", found->source_path);
     pthread_mutex_unlock(&arc->mu);
     return 0;
 }

@@ -2523,6 +2523,172 @@ static void test_repo_delete_cache_invalidation_and_mixed_custom_cacheability(vo
     tripi_episodic_archive_destroy(arch2);
 }
 
+/* ============================================================================
+ * Test 11: Stage-0 Observation Typing & Selective Repo Reindex Invalidation
+ * ============================================================================ */
+static void test_obs_type_invalidation_and_repo_reindex_hook(void) {
+    TriPiRecallScope sc_priv, sc_mix, sc_repo_manual;
+    CHECK(tripi_recall_scope_init_conversation(&sc_priv, "t_obs", "c_obs", false) == 0, "obs priv scope");
+    CHECK(tripi_recall_scope_init_conversation(&sc_mix,  "t_obs", "c_obs", true)  == 0, "obs mix scope");
+    memset(&sc_repo_manual, 0, sizeof(sc_repo_manual));
+    sc_repo_manual.mode = TRIPI_RECALL_SCOPE_REPO; /* intentionally allow_repo=false to verify tracks_repo */
+
+    /* Part A: tripi_episodic_capture_turn observation typing & invalidation defaults */
+    TriPiEpisodicSpan sp;
+    TriPiEpisodicRejectReason rej = TRIPI_EP_REJECT_NONE;
+
+    TriPiEpisodicTurnInput t_user = make_turn(TRIPI_EP_ROLE_USER, "u1", "Check my file");
+    CHECK(tripi_episodic_capture_turn(&sc_priv, &t_user, &sp, &rej) == 0, "capture user turn");
+    CHECK(sp.obs_type == TRIPI_TOOL_OBS_AUTO && sp.obs_type_tag == '\0' &&
+          sp.invalidation_class == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT,
+          "user turn defaults to ephemeral snapshot with auto obs_type");
+    tripi_episodic_span_free(&sp);
+
+    TriPiEpisodicTurnInput t_read = make_turn(TRIPI_EP_ROLE_TOOL, "r1", "int main(void) { return 0; }");
+    t_read.tool_name = "read_file";
+    CHECK(tripi_episodic_capture_turn(&sc_priv, &t_read, &sp, &rej) == 0, "capture read_file tool");
+    CHECK(sp.obs_type == TRIPI_TOOL_OBS_READ && sp.obs_type_tag == 'r' &&
+          sp.invalidation_class == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE,
+          "read_file infers obs='r' + PERSISTENT_WORKSPACE");
+    tripi_episodic_span_free(&sp);
+
+    TriPiEpisodicTurnInput t_test = make_turn(TRIPI_EP_ROLE_TOOL, "t1", "3 passed in 0.12s");
+    t_test.tool_name = "pytest";
+    CHECK(tripi_episodic_capture_turn(&sc_priv, &t_test, &sp, &rej) == 0, "capture pytest tool");
+    CHECK(sp.obs_type == TRIPI_TOOL_OBS_TEST && sp.obs_type_tag == 't' &&
+          sp.invalidation_class == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT,
+          "pytest infers obs='t' + EPHEMERAL_SNAPSHOT");
+    tripi_episodic_span_free(&sp);
+
+    /* Explicit override respected */
+    TriPiEpisodicTurnInput t_ov = make_turn(TRIPI_EP_ROLE_TOOL, "e1", "patched foo.c");
+    t_ov.tool_name = "custom_tool";
+    t_ov.obs_type = TRIPI_TOOL_OBS_EDIT;
+    t_ov.invalidation_class = TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT;
+    CHECK(tripi_episodic_capture_turn(&sc_priv, &t_ov, &sp, &rej) == 0, "capture explicit override");
+    CHECK(sp.obs_type == TRIPI_TOOL_OBS_EDIT && sp.obs_type_tag == 'e' &&
+          sp.invalidation_class == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT,
+          "explicit obs_type & invalidation_class honored");
+    tripi_episodic_span_free(&sp);
+
+    /* Invalid enum fails closed */
+    TriPiEpisodicTurnInput t_bad = make_turn(TRIPI_EP_ROLE_TOOL, "b1", "payload");
+    t_bad.obs_type = (TriPiToolObsType)99;
+    CHECK(tripi_episodic_capture_turn(&sc_priv, &t_bad, &sp, &rej) == -EINVAL &&
+          rej == TRIPI_EP_REJECT_INVALID_INPUT,
+          "invalid obs_type fails closed with -EINVAL");
+
+    /* Part B: tripi_episodic_on_repo_reindex invalidates persistent tool entries + repo/mixed
+     * search cache slots while preserving ephemeral tool entries & pure-private cache hits! */
+    char db_dir[256], state_dir[256];
+    make_tmp_dir(db_dir, sizeof(db_dir), "obs_db");
+    make_tmp_dir(state_dir, sizeof(state_dir), "obs_st");
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 128, NULL);
+    TriPiToolArchive *tarc = tripi_tool_archive_create(32u, 256u * 1024u, 200u, 128u);
+    CHECK(rs != NULL && tarc != NULL, "obs open rs & tarc");
+
+    TriPiEpisodicConfig cfg;
+    tripi_episodic_config_default(&cfg);
+    cfg.enabled = true;
+    snprintf(cfg.state_dir, sizeof(cfg.state_dir), "%s", state_dir);
+
+    TriPiEpisodicBackendOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.recall_store = rs;
+    ops.tool_archive = tarc;
+
+    TriPiEpisodicArchive *arch = tripi_episodic_archive_create(&cfg, &ops, NULL, 0);
+    CHECK(arch != NULL, "obs create episodic archive");
+
+    /* Seed repo doc and private episodic turn */
+    TriPiRecallScope sc_repo = tripi_recall_scope_repo();
+    const char *rdoc = "OBS_REPO_TOKEN_111 repo content\n";
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc_repo, "src/repo.c", rdoc, strlen(rdoc),
+                                          NULL, NULL, 1200, 128) >= 1, "obs seed repo doc");
+    TriPiEpisodicTriggerCtx trig = { .logical_history_tokens = 1800, .effective_ctx_limit = 2048 };
+    TriPiEpisodicTurnInput ep_t = make_turn(TRIPI_EP_ROLE_USER, "priv-1", "OBS_PRIV_TOKEN_222 private episodic");
+    CHECK(tripi_episodic_enqueue_committed(arch, &sc_priv, &ep_t, &trig, NULL) == 0 &&
+          tripi_episodic_archive_flush(arch, 5000u) == 0, "obs enqueue & flush private turn");
+
+    /* Seed 1 persistent read_file stub + 1 ephemeral pytest stub into tarc */
+    TriPiToolCompressOptions co_r, co_t;
+    memset(&co_r, 0, sizeof(co_r));
+    co_r.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+    co_r.obs_type = TRIPI_TOOL_OBS_READ;
+    co_r.force_stub_below_threshold = true;
+    co_r.source_path_opt = "src/repo.c";
+    TriPiToolCompressResult cr_r, cr_t;
+    CHECK(tripi_tool_archive_compress_scoped_ex(tarc, &sc_priv, NULL, NULL, NULL, "read_file", NULL,
+                                                "file_contents_v1\n", 17u, &co_r, &cr_r) == 0, "obs compress r");
+    char id_r[64];
+    snprintf(id_r, sizeof(id_r), "%s", cr_r.archive_id);
+    tripi_tool_compress_free(&cr_r);
+
+    memset(&co_t, 0, sizeof(co_t));
+    co_t.mode = TRIPI_TOOL_COMPRESS_STAGE0_STUB;
+    co_t.obs_type = TRIPI_TOOL_OBS_TEST;
+    co_t.force_stub_below_threshold = true;
+    CHECK(tripi_tool_archive_compress_scoped_ex(tarc, &sc_priv, NULL, NULL, NULL, "pytest", NULL,
+                                                "pytest_pass_log\n", 16u, &co_t, &cr_t) == 0, "obs compress t");
+    char id_t[64];
+    snprintf(id_t, sizeof(id_t), "%s", cr_t.archive_id);
+    tripi_tool_compress_free(&cr_t);
+
+    /* Warm all 3 search cache slots: manual-repo, mixed private+repo, and pure-private */
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_episodic_query_scoped(arch, &sc_repo_manual, "OBS_REPO_TOKEN_111", 18, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "OBS_REPO_TOKEN_111"), "obs warm manual repo cache");
+    tripi_recall_hits_free(hits, nh);
+    CHECK(tripi_episodic_query_scoped(arch, &sc_mix, "OBS_REPO_TOKEN_111", 18, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "OBS_REPO_TOKEN_111"), "obs warm mixed cache");
+    tripi_recall_hits_free(hits, nh);
+    CHECK(tripi_episodic_query_scoped(arch, &sc_priv, "OBS_PRIV_TOKEN_222", 18, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "OBS_PRIV_TOKEN_222"), "obs warm pure-private cache");
+    tripi_recall_hits_free(hits, nh);
+
+    /* Invalid prefix fails closed */
+    uint64_t rgen = 0u;
+    CHECK(tripi_episodic_on_repo_reindex(arch, "bad prefix", &rgen) == -EINVAL,
+          "obs invalid reindex prefix fails -EINVAL");
+
+    TriPiEpisodicStats st_pre, st_post;
+    tripi_episodic_get_stats(arch, &st_pre);
+    int inv = tripi_episodic_on_repo_reindex(arch, NULL, &rgen);
+    CHECK(inv == 1 && rgen == 1u, "obs on_repo_reindex invalidated 1 persistent tool entry (got %d gen=%llu)",
+          inv, (unsigned long long)rgen);
+    tripi_episodic_get_stats(arch, &st_post);
+    CHECK(st_post.search_cache_invalidations == st_pre.search_cache_invalidations + 2u,
+          "obs on_repo_reindex invalidated exact 2 repo-tracking cache slots (before=%llu after=%llu)",
+          (unsigned long long)st_pre.search_cache_invalidations,
+          (unsigned long long)st_post.search_cache_invalidations);
+
+    /* Persistent tool entry gone; ephemeral tool entry intact */
+    TriPiToolRangeResult rr;
+    CHECK(tripi_tool_archive_range_scoped(tarc, &sc_priv, id_r, 1, 1, &rr) == -ENOENT,
+          "obs persistent read_file entry invalidated on reindex");
+    CHECK(tripi_tool_archive_range_scoped(tarc, &sc_priv, id_t, 1, 1, &rr) == 0 &&
+          strcmp(rr.text, "pytest_pass_log\n") == 0,
+          "obs ephemeral pytest entry preserved across reindex");
+    tripi_tool_range_free(&rr);
+
+    /* Pure-private cache slot MUST STILL HIT after repo reindex! */
+    tripi_episodic_get_stats(arch, &st_pre);
+    CHECK(tripi_episodic_query_scoped(arch, &sc_priv, "OBS_PRIV_TOKEN_222", 18, 4, true, &hits, &nh) == 0 &&
+          hits_contain(hits, nh, "OBS_PRIV_TOKEN_222"), "obs pure-private query after reindex");
+    tripi_recall_hits_free(hits, nh);
+    tripi_episodic_get_stats(arch, &st_post);
+    CHECK(st_post.search_cache_hits == st_pre.search_cache_hits + 1u,
+          "obs pure-private search cache slot survived repo reindex!");
+
+    tripi_episodic_archive_destroy(arch);
+    tripi_tool_archive_destroy(tarc);
+    tripi_recall_store_close(rs);
+    rm_tree(db_dir);
+    rm_tree(state_dir);
+}
+
 int main(void) {
     test_config_defaults_and_pressure();
     test_capture_provenance_and_refusals();
@@ -2534,6 +2700,7 @@ int main(void) {
     test_12_turn_recovery_2048_budget_and_nonblocking_owner();
     test_dual_scoped_query_auth_modes_and_rollover();
     test_repo_delete_cache_invalidation_and_mixed_custom_cacheability();
+    test_obs_type_invalidation_and_repo_reindex_hook();
 
     int passed = atomic_load(&g_pass);
     int failed = atomic_load(&g_fail);

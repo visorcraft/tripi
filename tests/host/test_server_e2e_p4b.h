@@ -2141,6 +2141,192 @@ static void run_p4b_scoped_recall_episodic_mcp_suite(const char *workdir, const 
               r.status == 403, "K1 non-admin /v1/recall/reindex -> 403 (got %d)", r.status);
         http_resp_free(&r);
 
+        /* Stage-0 typed pointer stubs (s/r/t/e/x) + strict 400 validation + selective
+         * ephemeral vs persistent invalidation on admin /v1/recall/reindex */
+        {
+            char hdr_adm[256], repo_src_dir[512], repo_file[600];
+            snprintf(hdr_adm, sizeof(hdr_adm), "Authorization: Bearer %s\r\n", k_p4b_key_admin);
+            snprintf(repo_src_dir, sizeof(repo_src_dir), "%s/suite_k1_repo_src", workdir);
+            (void)mkdir(repo_src_dir, 0700);
+            snprintf(repo_file, sizeof(repo_file), "%s/mod.c", repo_src_dir);
+            FILE *rfp = fopen(repo_file, "wb");
+            REQUIRE(rfp != NULL, "K1 write temp repo file");
+            fputs("int tripi_stage0_repo_sentinel = 42;\n", rfp);
+            fclose(rfp);
+
+            /* Strict 400 on malformed Stage-0 parameters */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"read_file\",\"text\":\"abc\",\"mode\":\"invalid_mode\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 400, "K1 invalid mode -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"read_file\",\"text\":\"abc\",\"obs_type\":\"z\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 400, "K1 invalid obs_type -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"read_file\",\"text\":\"abc\",\"invalidation_class\":\"bogus\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 400, "K1 invalid invalidation_class -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"read_file\",\"text\":\"abc\",\"force_stub\":\"yes\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 400, "K1 non-bool force_stub -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"read_file\",\"text\":\"abc\",\"source_path\":\"src/a]b.c\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 400, "K1 invalid source_path -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+
+            /* Compress persistent 'r' (src/mod.c), persistent 'e' (docs/notes.md), ephemeral 't' (pytest) */
+            char id_r[128] = {0}, id_e[128] = {0}, id_t[128] = {0};
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"read_file\",\"mode\":\"stage0_stub\",\"obs_type\":\"r\","
+                                   "\"force_stub\":true,\"source_path\":\"src/mod.c\","
+                                   "\"text\":\"LINE_R1\\nLINE_R2\\n\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 200 && r.body != NULL,
+                  "K1 Stage-0 persistent 'r' compress -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+            if (r.body) {
+                TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                const char *id = jr ? tripi_json_get_str(jr, "archive_id", NULL) : NULL;
+                const char *ct = jr ? tripi_json_get_str(jr, "compressed_text", NULL) : NULL;
+                if (id) snprintf(id_r, sizeof(id_r), "%s", id);
+                CHECK(jr != NULL &&
+                      strcmp(tripi_json_get_str(jr, "mode", ""), "stage0_stub") == 0 &&
+                      strcmp(tripi_json_get_str(jr, "obs_type", ""), "r") == 0 &&
+                      strcmp(tripi_json_get_str(jr, "invalidation_class", ""), "persistent_workspace") == 0 &&
+                      strcmp(tripi_json_get_str(jr, "source_path", ""), "src/mod.c") == 0 &&
+                      tripi_json_get_bool(jr, "was_compressed", false) == true &&
+                      ct != NULL && strncmp(ct, "[obs:r id=arc_", 14u) == 0 &&
+                      strstr(ct, "class=persistent tool=read_file path=src/mod.c | /v1/recall/range]") != NULL,
+                      "K1 Stage-0 'r' metadata & typed pointer stub exact (body=%s)", r.body);
+                tripi_json_free(jr);
+            }
+            http_resp_free(&r);
+            REQUIRE(id_r[0] != '\0', "K1 captured id_r");
+
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"edit_file\",\"mode\":\"stage0_stub\",\"obs_type\":\"e\","
+                                   "\"force_stub\":true,\"source_path\":\"docs/notes.md\","
+                                   "\"text\":\"LINE_E1\\n\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 200 && r.body != NULL,
+                  "K1 Stage-0 persistent 'e' compress -> 200");
+            if (r.body) {
+                TriPiJson *je = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                const char *id = je ? tripi_json_get_str(je, "archive_id", NULL) : NULL;
+                if (id) snprintf(id_e, sizeof(id_e), "%s", id);
+                tripi_json_free(je);
+            }
+            http_resp_free(&r);
+            REQUIRE(id_e[0] != '\0', "K1 captured id_e");
+
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/compress", hdr_a,
+                                   "{\"tool_name\":\"pytest\",\"mode\":\"stage0_stub\",\"obs_type\":\"t\","
+                                   "\"force_stub\":true,\"text\":\"TEST_PASS_1\\nTEST_PASS_2\\n\","
+                                   "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", &r) == 0 &&
+                  r.status == 200 && r.body != NULL,
+                  "K1 Stage-0 ephemeral 't' compress -> 200");
+            if (r.body) {
+                TriPiJson *jt = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                const char *id = jt ? tripi_json_get_str(jt, "archive_id", NULL) : NULL;
+                const char *ct = jt ? tripi_json_get_str(jt, "compressed_text", NULL) : NULL;
+                if (id) snprintf(id_t, sizeof(id_t), "%s", id);
+                CHECK(jt != NULL &&
+                      strcmp(tripi_json_get_str(jt, "obs_type", ""), "t") == 0 &&
+                      strcmp(tripi_json_get_str(jt, "invalidation_class", ""), "ephemeral_snapshot") == 0 &&
+                      ct != NULL && strncmp(ct, "[obs:t id=arc_", 14u) == 0 &&
+                      strstr(ct, "class=ephemeral tool=pytest | /v1/recall/range]") != NULL,
+                      "K1 Stage-0 't' ephemeral stub exact (body=%s)", r.body);
+                tripi_json_free(jt);
+            }
+            http_resp_free(&r);
+            REQUIRE(id_t[0] != '\0', "K1 captured id_t");
+
+            /* Range readback recovers exact bytes + additive metadata before reindex */
+            char rr_buf[512];
+            snprintf(rr_buf, sizeof(rr_buf),
+                     "{\"archive_id\":\"%s\",\"start_line\":1,\"end_line\":2,"
+                     "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", id_r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/range", hdr_a, rr_buf, &r) == 0 &&
+                  r.status == 200 && r.body != NULL &&
+                  strstr(r.body, "LINE_R1\\nLINE_R2\\n") != NULL &&
+                  strstr(r.body, "\"obs_type\":\"r\"") != NULL &&
+                  strstr(r.body, "\"invalidation_class\":\"persistent_workspace\"") != NULL &&
+                  strstr(r.body, "\"source_path\":\"src/mod.c\"") != NULL,
+                  "K1 Stage-0 range readback before reindex (body=%s)", r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* Admin /v1/recall/reindex with invalid invalidate_path_prefix -> 400 */
+            char reidx_buf[1024];
+            snprintf(reidx_buf, sizeof(reidx_buf),
+                     "{\"path\":\"%s\",\"invalidate_path_prefix\":\"bad prefix\"}", repo_src_dir);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm, reidx_buf, &r) == 0 &&
+                  r.status == 400, "K1 admin reindex invalid invalidate_path_prefix -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+
+            /* Prefix-scoped admin reindex ("src"): invalidates id_r ONLY, preserves id_e & id_t */
+            snprintf(reidx_buf, sizeof(reidx_buf),
+                     "{\"path\":\"%s\",\"invalidate_path_prefix\":\"src\"}", repo_src_dir);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm, reidx_buf, &r) == 0 &&
+                  r.status == 200 && r.body != NULL,
+                  "K1 admin prefix reindex -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+            if (r.body) {
+                TriPiJson *jrx = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                CHECK(jrx != NULL &&
+                      tripi_json_get_i64(jrx, "invalidated_persistent_tool_entries", -1) == 1 &&
+                      tripi_json_get_i64(jrx, "archive_repo_gen", 0) == 1,
+                      "K1 prefix reindex reports invalidated=1 repo_gen=1 (body=%s)", r.body);
+                tripi_json_free(jrx);
+            }
+            http_resp_free(&r);
+
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/range", hdr_a, rr_buf, &r) == 0 &&
+                  r.status == 404, "K1 id_r ('r' src/mod.c) invalidated -> 404 (got %d)", r.status);
+            http_resp_free(&r);
+
+            snprintf(rr_buf, sizeof(rr_buf),
+                     "{\"archive_id\":\"%s\",\"start_line\":1,\"end_line\":1,"
+                     "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", id_e);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/range", hdr_a, rr_buf, &r) == 0 &&
+                  r.status == 200, "K1 id_e ('e' docs/notes.md) survived prefix 'src' -> 200 (got %d)", r.status);
+            http_resp_free(&r);
+
+            /* Full admin reindex (no prefix): invalidates id_e, strictly preserves ephemeral id_t! */
+            snprintf(reidx_buf, sizeof(reidx_buf), "{\"path\":\"%s\"}", repo_src_dir);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hdr_adm, reidx_buf, &r) == 0 &&
+                  r.status == 200 && r.body != NULL,
+                  "K1 admin full reindex -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+            if (r.body) {
+                TriPiJson *jrx = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                CHECK(jrx != NULL &&
+                      tripi_json_get_i64(jrx, "invalidated_persistent_tool_entries", -1) == 1 &&
+                      tripi_json_get_i64(jrx, "archive_repo_gen", 0) == 2,
+                      "K1 full reindex reports invalidated=1 repo_gen=2 (body=%s)", r.body);
+                tripi_json_free(jrx);
+            }
+            http_resp_free(&r);
+
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/range", hdr_a, rr_buf, &r) == 0 &&
+                  r.status == 404, "K1 id_e invalidated by full reindex -> 404 (got %d)", r.status);
+            http_resp_free(&r);
+
+            snprintf(rr_buf, sizeof(rr_buf),
+                     "{\"archive_id\":\"%s\",\"start_line\":1,\"end_line\":2,"
+                     "\"scope\":{\"mode\":\"tenant\",\"tenant_id\":\"tenant-a\"}}", id_t);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/range", hdr_a, rr_buf, &r) == 0 &&
+                  r.status == 200 && r.body != NULL &&
+                  strstr(r.body, "TEST_PASS_1\\nTEST_PASS_2\\n") != NULL &&
+                  strstr(r.body, "\"invalidation_class\":\"ephemeral_snapshot\"") != NULL,
+                  "K1 ephemeral 't' SURVIVED full reindex with exact bytes -> 200 (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+        }
+
         /* Chat completion with use_recall=true exercises 40/60 dual episodic/repo readback */
         CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", hdr_a,
                                "{\"model\":\"p4b-recall-qwen\",\"conversation_id\":\"c1\","

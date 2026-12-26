@@ -798,6 +798,13 @@ int tripi_episodic_capture_turn(
         if (out_reason) *out_reason = TRIPI_EP_REJECT_INVALID_INPUT;
         return -EINVAL;
     }
+    if ((int)in->obs_type < (int)TRIPI_TOOL_OBS_AUTO ||
+        (int)in->obs_type > (int)TRIPI_TOOL_OBS_EXEC ||
+        (int)in->invalidation_class < (int)TRIPI_TOOL_INVAL_AUTO ||
+        (int)in->invalidation_class > (int)TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE) {
+        if (out_reason) *out_reason = TRIPI_EP_REJECT_INVALID_INPUT;
+        return -EINVAL;
+    }
 
     char skey[TRIPI_RECALL_SCOPE_KEY_LEN];
     if (tripi_recall_scope_derive_key(scope, skey) != 0) {
@@ -882,6 +889,22 @@ int tripi_episodic_capture_turn(
     out->text_chars         = tripi_utf8_byte_to_char(clean_text, clean_len, clean_len);
     out->stripped_recall    = stripped_recall;
     out->stripped_reasoning = stripped_reason;
+    if (in->role == TRIPI_EP_ROLE_TOOL) {
+        TriPiToolObsType resolved_obs =
+            (in->obs_type != TRIPI_TOOL_OBS_AUTO) ? in->obs_type : tripi_tool_obs_type_infer(tname);
+        out->obs_type           = resolved_obs;
+        out->obs_type_tag       = tripi_tool_obs_type_tag(resolved_obs);
+        out->invalidation_class = (in->invalidation_class != TRIPI_TOOL_INVAL_AUTO)
+                                ? in->invalidation_class
+                                : tripi_tool_inval_class_default(resolved_obs);
+    } else {
+        out->obs_type           = in->obs_type;
+        out->obs_type_tag       = (in->obs_type != TRIPI_TOOL_OBS_AUTO)
+                                ? tripi_tool_obs_type_tag(in->obs_type) : '\0';
+        out->invalidation_class = (in->invalidation_class != TRIPI_TOOL_INVAL_AUTO)
+                                ? in->invalidation_class
+                                : TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT;
+    }
     return 0;
 }
 
@@ -978,6 +1001,7 @@ typedef struct {
     int             top_k;
     bool            allow_fm;
     bool            allow_repo;
+    bool            tracks_repo;
     uint64_t        lru_tick;
     TriPiRecallHit *hits;
     int             n_hits;
@@ -2741,6 +2765,7 @@ int tripi_episodic_query_scoped(
             sl->top_k            = top_k;
             sl->allow_fm         = allow_fm;
             sl->allow_repo       = scope->allow_repo;
+            sl->tracks_repo      = tracks_repo;
             sl->lru_tick         = ++arch->search_cache_clock;
             sl->hits             = cached_copy;
             sl->n_hits           = n_hits;
@@ -3395,6 +3420,45 @@ void tripi_episodic_delete_http_resp_free(TriPiEpisodicDeleteHttpResp *resp) {
     if (!resp) return;
     free(resp->json_body);
     memset(resp, 0, sizeof(*resp));
+}
+
+int tripi_episodic_on_repo_reindex(
+    TriPiEpisodicArchive *arch,
+    const char *path_prefix_opt,
+    uint64_t *out_repo_gen
+) {
+    if (out_repo_gen) *out_repo_gen = 0u;
+    if (!arch) return -EINVAL;
+    if (path_prefix_opt && path_prefix_opt[0]) {
+        for (size_t i = 0u; path_prefix_opt[i] != '\0'; i++) {
+            if (i >= TRIPI_TOOL_SOURCE_PATH_MAX_LEN) return -EINVAL;
+            unsigned char c = (unsigned char)path_prefix_opt[i];
+            if (c <= 0x20u || c >= 0x7Fu || c == ']') return -EINVAL;
+        }
+    }
+
+    int invalidated = 0;
+    /* Strict lock DAG: tool_archive acquires its own mutex, so invoke BEFORE arch->mu. */
+    if (arch->ops.tool_archive) {
+        int rc = tripi_tool_archive_invalidate_persistent(
+            arch->ops.tool_archive, path_prefix_opt, out_repo_gen);
+        if (rc < 0) return rc;
+        invalidated = rc;
+    }
+
+    pthread_mutex_lock(&arch->mu);
+    size_t cleared = 0u;
+    for (size_t i = 0; i < EP_SEARCH_CACHE_SLOTS; i++) {
+        EpSearchCacheSlot *sl = &arch->search_cache[i];
+        if (!sl->valid || !sl->tracks_repo) continue;
+        ep_search_cache_slot_clear(sl);
+        cleared++;
+    }
+    if (cleared > 0u) {
+        arch->stats.search_cache_invalidations += cleared;
+    }
+    pthread_mutex_unlock(&arch->mu);
+    return invalidated;
 }
 
 /* ============================================================================

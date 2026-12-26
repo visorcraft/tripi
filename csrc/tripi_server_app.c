@@ -2473,6 +2473,70 @@ static void handle_recall_compress(ServerState *srv, TriPiHttpConn *conn, const 
         return;
     }
 
+    TriPiToolCompressOptions copts;
+    memset(&copts, 0, sizeof(copts));
+    const TriPiJson *jmode = tripi_json_get(j, "mode");
+    if (jmode && jmode->type != TRIPI_JSON_NULL) {
+        const char *ms = NULL;
+        if (!json_str_clean(jmode, &ms, NULL) ||
+            tripi_tool_compress_mode_parse(ms, &copts.mode) != 0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "mode",
+                                        "mode must be 'summary' or 'stage0_stub'");
+            return;
+        }
+    }
+    const TriPiJson *jobs = tripi_json_get(j, "obs_type");
+    if (jobs && jobs->type != TRIPI_JSON_NULL) {
+        const char *os = NULL;
+        if (!json_str_clean(jobs, &os, NULL) ||
+            tripi_tool_obs_type_parse(os, &copts.obs_type) != 0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "obs_type",
+                                        "obs_type must be 'auto', 's'/'search', 'r'/'read', 't'/'test', 'e'/'edit', or 'x'/'exec'");
+            return;
+        }
+    }
+    const TriPiJson *jinval = tripi_json_get(j, "invalidation_class");
+    if (jinval && jinval->type != TRIPI_JSON_NULL) {
+        const char *is = NULL;
+        if (!json_str_clean(jinval, &is, NULL) ||
+            tripi_tool_inval_class_parse(is, &copts.invalidation_class) != 0) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "invalidation_class",
+                                        "invalidation_class must be 'auto', 'ephemeral_snapshot', or 'persistent_workspace'");
+            return;
+        }
+    }
+    const TriPiJson *jfstub = tripi_json_get(j, "force_stub");
+    if (jfstub && jfstub->type != TRIPI_JSON_NULL) {
+        if (jfstub->type != TRIPI_JSON_BOOL) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "force_stub",
+                                        "force_stub must be a boolean");
+            return;
+        }
+        copts.force_stub_below_threshold = jfstub->v.b;
+    }
+    const TriPiJson *jspath = tripi_json_get(j, "source_path");
+    if (jspath && jspath->type != TRIPI_JSON_NULL) {
+        const char *sp = NULL;
+        size_t sp_len = 0u;
+        bool sp_ok = (json_str_clean(jspath, &sp, &sp_len) &&
+                      sp_len <= TRIPI_TOOL_SOURCE_PATH_MAX_LEN);
+        for (size_t k = 0u; sp_ok && k < sp_len; k++) {
+            unsigned char c = (unsigned char)sp[k];
+            if (c <= 0x20u || c >= 0x7Fu || c == ']') sp_ok = false;
+        }
+        if (!sp_ok) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "source_path",
+                                        "source_path must be a clean ASCII path <= 127 bytes without whitespace or ']'");
+            return;
+        }
+        copts.source_path_opt = sp;
+    }
+
     TriPiModelLease mlease;
     int mhttp = 200;
     char merr[256] = {0};
@@ -2486,17 +2550,25 @@ static void handle_recall_compress(ServerState *srv, TriPiHttpConn *conn, const 
 
     bool is_priv = tripi_recall_scope_is_private(&scope);
     TriPiToolCompressResult res;
-    int rc = tripi_tool_archive_compress_scoped(
+    int rc = tripi_tool_archive_compress_scoped_ex(
         srv->archive, &scope,
         ingest_recall ? srv->recall : NULL,
         rt ? rt->tok : NULL,
         (!is_priv && rt && rt->eng) ? tripi_engine_pld(rt->eng) : NULL,
-        tool_name, query, jt->v.str.s, jt->v.str.len, &res);
+        tool_name, query, jt->v.str.s, jt->v.str.len, &copts, &res);
     if (mlease.active) (void)tripi_server_models_release_lease(srv->models, &mlease);
     tripi_json_free(j);
 
     if (rc == -EPERM) {
         (void)send_http_error(conn, 403, "Forbidden", "forbidden tool archive scope or name");
+        return;
+    }
+    if (rc == -EINVAL) {
+        (void)send_http_error(conn, 400, "Bad Request", "invalid tool archive compression parameter");
+        return;
+    }
+    if (rc == -E2BIG) {
+        (void)send_http_error(conn, 413, "Payload Too Large", "tool output exceeds archive byte capacity");
         return;
     }
     if (rc != 0) {
@@ -2512,11 +2584,23 @@ static void handle_recall_compress(ServerState *srv, TriPiHttpConn *conn, const 
     tripi_metrics_inc_recall_compress(srv->metrics, 1u);
 
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, res.compressed_bytes + 512u);
+    tripi_jb_init(&jb, res.compressed_bytes + 640u);
     tripi_jb_puts(&jb, "{\"archive_id\":");
     tripi_jb_cstr(&jb, res.archive_id);
     tripi_jb_puts(&jb, ",\"tool_name\":");
     tripi_jb_cstr(&jb, res.tool_name);
+    tripi_jb_printf(&jb,
+        ",\"mode\":\"%s\",\"obs_type\":\"%c\",\"obs_type_name\":\"%s\""
+        ",\"invalidation_class\":\"%s\",\"repo_gen\":%llu",
+        tripi_tool_compress_mode_name(res.mode),
+        res.obs_type_tag,
+        tripi_tool_obs_type_name(res.obs_type),
+        tripi_tool_inval_class_name(res.invalidation_class),
+        (unsigned long long)res.repo_gen);
+    if (res.source_path[0]) {
+        tripi_jb_puts(&jb, ",\"source_path\":");
+        tripi_jb_cstr(&jb, res.source_path);
+    }
     tripi_jb_printf(&jb,
         ",\"original_lines\":%d,\"original_bytes\":%zu,\"original_chars\":%zu"
         ",\"compressed_bytes\":%zu,\"was_compressed\":%s,\"ingested_chunks\":%d,\"compressed_text\":",
@@ -2574,9 +2658,20 @@ static void handle_recall_range(ServerState *srv, TriPiHttpConn *conn, const Htt
     }
 
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, res.text_len + 512u);
+    tripi_jb_init(&jb, res.text_len + 640u);
     tripi_jb_puts(&jb, "{\"archive_id\":");
     tripi_jb_cstr(&jb, res.archive_id);
+    tripi_jb_printf(&jb,
+        ",\"obs_type\":\"%c\",\"obs_type_name\":\"%s\""
+        ",\"invalidation_class\":\"%s\",\"repo_gen\":%llu",
+        res.obs_type_tag,
+        tripi_tool_obs_type_name(res.obs_type),
+        tripi_tool_inval_class_name(res.invalidation_class),
+        (unsigned long long)res.repo_gen);
+    if (res.source_path[0]) {
+        tripi_jb_puts(&jb, ",\"source_path\":");
+        tripi_jb_cstr(&jb, res.source_path);
+    }
     tripi_jb_printf(&jb,
         ",\"start_line\":%d,\"end_line\":%d,\"total_lines\":%d"
         ",\"src_byte_start\":%zu,\"src_byte_end\":%zu"
@@ -2623,6 +2718,27 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         return;
     }
 
+    char inval_prefix[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
+    inval_prefix[0] = '\0';
+    const TriPiJson *jip = j ? tripi_json_get(j, "invalidate_path_prefix") : NULL;
+    if (jip && jip->type != TRIPI_JSON_NULL) {
+        const char *ip = NULL;
+        size_t ip_len = 0u;
+        bool ip_ok = (json_str_clean(jip, &ip, &ip_len) &&
+                      ip_len <= TRIPI_TOOL_SOURCE_PATH_MAX_LEN);
+        for (size_t k = 0u; ip_ok && k < ip_len; k++) {
+            unsigned char c = (unsigned char)ip[k];
+            if (c <= 0x20u || c >= 0x7Fu || c == ']') ip_ok = false;
+        }
+        if (!ip_ok) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "invalidate_path_prefix",
+                                        "invalidate_path_prefix must be a clean ASCII path <= 127 bytes without whitespace or ']'");
+            return;
+        }
+        if (ip_len > 0u) memcpy(inval_prefix, ip, ip_len + 1u);
+    }
+
     char path_copy[1024];
     snprintf(path_copy, sizeof(path_copy), "%s", path);
     char model_copy[TRIPI_CATALOG_ID_MAX_LEN + 1u];
@@ -2661,6 +2777,17 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         return;
     }
 
+    int invalidated_persistent = 0;
+    uint64_t archive_repo_gen = 0u;
+    const char *ipref = inval_prefix[0] ? inval_prefix : NULL;
+    if (srv->episodic) {
+        int rrc = tripi_episodic_on_repo_reindex(srv->episodic, ipref, &archive_repo_gen);
+        if (rrc >= 0) invalidated_persistent = rrc;
+    } else if (srv->archive) {
+        int rrc = tripi_tool_archive_invalidate_persistent(srv->archive, ipref, &archive_repo_gen);
+        if (rrc >= 0) invalidated_persistent = rrc;
+    }
+
     pthread_mutex_lock(&srv->stat_mu);
     srv->recall_ingests += ist.files_indexed;
     pthread_mutex_unlock(&srv->stat_mu);
@@ -2674,7 +2801,8 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         ",\"files_scanned\":%llu,\"files_indexed\":%llu,\"files_unchanged\":%llu"
         ",\"files_deleted\":%llu,\"files_skipped\":%llu"
         ",\"chunks_indexed\":%llu,\"bytes_indexed\":%llu"
-        ",\"total_chunks\":%llu,\"elapsed_ms\":%.2f}",
+        ",\"total_chunks\":%llu,\"elapsed_ms\":%.2f"
+        ",\"invalidated_persistent_tool_entries\":%d,\"archive_repo_gen\":%llu}",
         (unsigned long long)ist.files_scanned,
         (unsigned long long)ist.files_indexed,
         (unsigned long long)ist.files_unchanged,
@@ -2683,7 +2811,9 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         (unsigned long long)ist.chunks_indexed,
         (unsigned long long)ist.bytes_indexed,
         (unsigned long long)tripi_recall_store_chunk_count(srv->recall),
-        ist.elapsed_ms);
+        ist.elapsed_ms,
+        invalidated_persistent,
+        (unsigned long long)archive_repo_gen);
     (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }

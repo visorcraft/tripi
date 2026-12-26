@@ -543,31 +543,89 @@ int tripi_recall_pack_user_turn_ex(
 
 /* ============================================================================
  * Pure-C ToolOutputArchive (/v1/recall/compress & /v1/recall/range)
+ *
+ * Supports both legacy extractive head+salient+tail summaries and zero-cost
+ * Stage-0 typed pointer stubs (`s/r/t/e/x`, arXiv:2612.12493 Table 5) with
+ * explicit ephemeral-snapshot vs persistent-workspace invalidation classes.
  * ============================================================================ */
+typedef enum {
+    TRIPI_TOOL_COMPRESS_SUMMARY     = 0, /* Default: extractive head+salient+tail summary */
+    TRIPI_TOOL_COMPRESS_STAGE0_STUB = 1, /* Stage-0 zero-cost typed pointer stub (O(1) masking) */
+} TriPiToolCompressMode;
+
+typedef enum {
+    TRIPI_TOOL_OBS_AUTO   = 0, /* Infer conservatively from tool_name; defaults to 'x' */
+    TRIPI_TOOL_OBS_SEARCH = 1, /* 's': search / grep / recall / query output (ephemeral) */
+    TRIPI_TOOL_OBS_READ   = 2, /* 'r': file / workspace read (persistent workspace) */
+    TRIPI_TOOL_OBS_TEST   = 3, /* 't': test / build / lint output (ephemeral) */
+    TRIPI_TOOL_OBS_EDIT   = 4, /* 'e': edit / patch / write output (persistent workspace) */
+    TRIPI_TOOL_OBS_EXEC   = 5, /* 'x': shell / bash / generic exec output (ephemeral) */
+} TriPiToolObsType;
+
+typedef enum {
+    TRIPI_TOOL_INVAL_AUTO                 = 0, /* Derived from obs_type: 'r'/'e' -> PERSISTENT, 's'/'t'/'x' -> EPHEMERAL */
+    TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT   = 1, /* Immutable snapshot: preserved across repo reindex */
+    TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE = 2, /* Workspace-derived: invalidated on repo reindex */
+} TriPiToolInvalidationClass;
+
+#define TRIPI_TOOL_SOURCE_PATH_MAX_LEN 127u
+
 typedef struct {
-    char     archive_id[40];
-    char     tool_name[64];
-    int32_t  original_lines;
-    size_t   original_bytes;
-    size_t   original_chars;
-    size_t   compressed_bytes;
-    bool     was_compressed;
-    int      ingested_chunks;
-    char    *compressed_text;   /* caller frees via tripi_tool_compress_free */
+    TriPiToolCompressMode      mode;                      /* 0 = SUMMARY, 1 = STAGE0_STUB */
+    TriPiToolObsType           obs_type;                  /* 0 = AUTO, or explicit s/r/t/e/x */
+    TriPiToolInvalidationClass invalidation_class;        /* 0 = AUTO, or explicit class */
+    bool                       force_stub_below_threshold;/* In STAGE0_STUB mode, emit stub even <= threshold */
+    const char                *source_path_opt;           /* Optional sanitized workspace path/target */
+} TriPiToolCompressOptions;
+
+typedef struct {
+    char                       archive_id[40];
+    char                       tool_name[64];
+    int32_t                    original_lines;
+    size_t                     original_bytes;
+    size_t                     original_chars;
+    size_t                     compressed_bytes;
+    bool                       was_compressed;
+    int                        ingested_chunks;
+    char                      *compressed_text;   /* caller frees via tripi_tool_compress_free */
+    /* Stage-0 typed stub & invalidation class metadata (additive tail): */
+    TriPiToolCompressMode      mode;
+    TriPiToolObsType           obs_type;
+    char                       obs_type_tag;      /* 's', 'r', 't', 'e', or 'x' */
+    TriPiToolInvalidationClass invalidation_class;
+    uint64_t                   repo_gen;          /* archive repo_inval_gen when stored */
+    char                       source_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
 } TriPiToolCompressResult;
 
 typedef struct {
-    char     archive_id[40];
-    int32_t  start_line;        /* 1-based inclusive */
-    int32_t  end_line;          /* 1-based inclusive */
-    int32_t  total_lines;
-    size_t   src_byte_start;
-    size_t   src_byte_end;
-    size_t   src_char_start;
-    size_t   src_char_end;
-    char    *text;              /* caller frees via tripi_tool_range_free */
-    size_t   text_len;
+    char                       archive_id[40];
+    int32_t                    start_line;        /* 1-based inclusive */
+    int32_t                    end_line;          /* 1-based inclusive */
+    int32_t                    total_lines;
+    size_t                     src_byte_start;
+    size_t                     src_byte_end;
+    size_t                     src_char_start;
+    size_t                     src_char_end;
+    char                      *text;              /* caller frees via tripi_tool_range_free */
+    size_t                     text_len;
+    /* Stage-0 typed stub & invalidation class metadata (additive tail): */
+    TriPiToolObsType           obs_type;
+    char                       obs_type_tag;      /* 's', 'r', 't', 'e', or 'x' */
+    TriPiToolInvalidationClass invalidation_class;
+    uint64_t                   repo_gen;
+    char                       source_path[TRIPI_TOOL_SOURCE_PATH_MAX_LEN + 1u];
 } TriPiToolRangeResult;
+
+/* Enum label / parser / conservative inference helpers (fail closed on invalid strings). */
+char                       tripi_tool_obs_type_tag(TriPiToolObsType t);
+const char                *tripi_tool_obs_type_name(TriPiToolObsType t);
+int                        tripi_tool_obs_type_parse(const char *s, TriPiToolObsType *out);
+TriPiToolObsType           tripi_tool_obs_type_infer(const char *tool_name);
+TriPiToolInvalidationClass tripi_tool_inval_class_default(TriPiToolObsType t);
+const char                *tripi_tool_inval_class_name(TriPiToolInvalidationClass c);
+int                        tripi_tool_inval_class_parse(const char *s, TriPiToolInvalidationClass *out);
+const char                *tripi_tool_compress_mode_name(TriPiToolCompressMode m);
+int                        tripi_tool_compress_mode_parse(const char *s, TriPiToolCompressMode *out);
 
 TriPiToolArchive *tripi_tool_archive_create(size_t max_entries, size_t max_bytes,
                                             size_t compress_threshold_chars, size_t max_summary_chars);
@@ -598,6 +656,32 @@ int tripi_tool_archive_compress_scoped(
     size_t text_len,
     TriPiToolCompressResult *out
 );
+
+/* Extended scoped compress supporting Stage-0 typed pointer stubs and explicit
+ * ephemeral vs persistent invalidation classes (opts_opt == NULL matches legacy defaults). */
+int tripi_tool_archive_compress_scoped_ex(
+    TriPiToolArchive *arc,
+    const TriPiRecallScope *scope,
+    TriPiRecallStore *recall_opt,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    const char *tool_name,
+    const char *query_opt,
+    const char *text,
+    size_t text_len,
+    const TriPiToolCompressOptions *opts_opt,
+    TriPiToolCompressResult *out
+);
+
+/* Invalidate PERSISTENT_WORKSPACE archive entries on repo reindex / workspace edit while
+ * strictly preserving immutable EPHEMERAL_SNAPSHOT observations (search/test/exec).
+ * When path_prefix_opt is non-empty, invalidates persistent entries matching path_prefix_opt
+ * (exact or directory boundary) plus persistent entries with unknown/empty source_path.
+ * Bumps monotonic repo_inval_gen and returns count invalidated >= 0, or < 0 on error. */
+int      tripi_tool_archive_invalidate_persistent(TriPiToolArchive *arc,
+                                                  const char *path_prefix_opt,
+                                                  uint64_t *out_repo_gen);
+uint64_t tripi_tool_archive_repo_gen(TriPiToolArchive *arc);
 
 int tripi_tool_archive_range(
     TriPiToolArchive *arc,
