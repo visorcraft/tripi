@@ -490,6 +490,8 @@ struct TriPiScheduler {
     /* Slot table (unified across active batch slots and immutable prefix checkpoints) */
     uint8_t               slot_state[TRIPI_SCHED_MAX_SLOTS]; /* 0=FREE, 1=ACTIVE, 2=CHECKPOINT */
     uint64_t              slot_gen[TRIPI_SCHED_MAX_SLOTS];
+    bool                  slot_needs_release[TRIPI_SCHED_MAX_SLOTS]; /* pending MADV_DONTNEED reset */
+    bool                  slot_clean[TRIPI_SCHED_MAX_SLOTS];         /* already MADV_DONTNEED-reset while idle */
     PrefixEntry           prefixes[TRIPI_SCHED_MAX_SLOTS];
 
     /* Active batch (inference thread exclusive; sized to max backend capability e.g. PixelLM B=64) */
@@ -1439,6 +1441,50 @@ static int backend_slot_reset(TriPiScheduler *s, int slot_id) {
     return -1;
 }
 
+/* Release physical KV pages (MADV_DONTNEED via backend_slot_reset) for any freed or evicted
+ * slot that was not immediately re-claimed. Inference-thread exclusive; runs outside s->mu. */
+static void sched_release_idle_slots(TriPiScheduler *s) {
+    if (!s || !s->eng) return;
+    if (s->info.family != TRIPI_FAMILY_QWEN4 &&
+        s->info.family != TRIPI_FAMILY_MOE &&
+        s->info.family != TRIPI_FAMILY_GEMMA4) {
+        return;
+    }
+    int to_release[TRIPI_SCHED_MAX_SLOTS];
+    int n_rel = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int sid = 0; sid < TRIPI_SCHED_MAX_SLOTS; sid++) {
+        if (s->slot_state[sid] == 0 && s->slot_needs_release[sid]) {
+            s->slot_needs_release[sid] = false;
+            to_release[n_rel++] = sid;
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    for (int i = 0; i < n_rel; i++) {
+        int sid = to_release[i];
+        if (backend_slot_reset(s, sid) == 0) {
+            pthread_mutex_lock(&s->mu);
+            if (s->slot_state[sid] == 0 && !s->slot_needs_release[sid]) {
+                s->slot_clean[sid] = true;
+            }
+            pthread_mutex_unlock(&s->mu);
+        }
+    }
+}
+
+static bool sched_has_idle_slots_to_release_locked(const TriPiScheduler *s) {
+    if (!s || !s->eng) return false;
+    if (s->info.family != TRIPI_FAMILY_QWEN4 &&
+        s->info.family != TRIPI_FAMILY_MOE &&
+        s->info.family != TRIPI_FAMILY_GEMMA4) {
+        return false;
+    }
+    for (int sid = 0; sid < TRIPI_SCHED_MAX_SLOTS; sid++) {
+        if (s->slot_state[sid] == 0 && s->slot_needs_release[sid]) return true;
+    }
+    return false;
+}
+
 static int backend_slot_copy(TriPiScheduler *s, int dst_slot, int src_slot) {
     if (s->info.family == TRIPI_FAMILY_QWEN4) return tripi_v4_q4_slot_copy(tripi_engine_v4_q4(s->eng), dst_slot, src_slot);
     if (s->info.family == TRIPI_FAMILY_MOE)   return tripi_v4_moe_slot_copy(tripi_engine_v4_moe(s->eng), dst_slot, src_slot);
@@ -2222,6 +2268,14 @@ static int sched_disk_ckpt_load_for_req(TriPiScheduler *s, TriPiSchedReq *r,
                                            out_key_hex, &n_toks, &blob, &blob_sz, out_total_bytes);
     if (lrc != 1) return lrc;
 
+    /* P1-2: backend_slot_deserialize may mutate KV + recurrent state before length-guard
+     * rejection; mark slot dirty beforehand so fallback cold admission always resets it. */
+    if (r->slot_id >= 0 && r->slot_id < TRIPI_SCHED_MAX_SLOTS) {
+        pthread_mutex_lock(&s->mu);
+        s->slot_clean[r->slot_id] = false;
+        pthread_mutex_unlock(&s->mu);
+    }
+
     int restored_pos = 0;
     int drc = backend_slot_deserialize(s, r->slot_id, blob, blob_sz, &restored_pos);
     free(blob);
@@ -2237,8 +2291,10 @@ static int sched_evict_prefix_idx_locked(TriPiScheduler *s, int victim) {
     free(s->prefixes[victim].tokens);
     memset(&s->prefixes[victim], 0, sizeof(PrefixEntry));
     if (sid >= 0 && sid < TRIPI_SCHED_MAX_SLOTS && s->slot_state[sid] == 2) {
-        s->slot_state[sid] = 0;
-        s->slot_gen[sid]   = 0;
+        s->slot_state[sid]         = 0;
+        s->slot_gen[sid]           = 0;
+        s->slot_needs_release[sid] = true;
+        s->slot_clean[sid]         = false;
     }
     s->stats.prefix_evictions++;
     return sid;
@@ -2293,15 +2349,17 @@ static int sched_alloc_active_slot_locked(TriPiScheduler *s, uint64_t req_gen) {
     int limit = min_i(s->cfg.max_total_slots, TRIPI_SCHED_MAX_SLOTS);
     for (int sid = 0; sid < limit; sid++) {
         if (s->slot_state[sid] == 0) {
-            s->slot_state[sid] = 1;
-            s->slot_gen[sid]   = req_gen;
+            s->slot_state[sid]         = 1;
+            s->slot_gen[sid]           = req_gen;
+            s->slot_needs_release[sid] = false;
             return sid;
         }
     }
     int evicted = sched_evict_one_unpinned_prefix_locked(s);
     if (evicted >= 0 && evicted < limit) {
-        s->slot_state[evicted] = 1;
-        s->slot_gen[evicted]   = req_gen;
+        s->slot_state[evicted]         = 1;
+        s->slot_gen[evicted]           = req_gen;
+        s->slot_needs_release[evicted] = false;
         return evicted;
     }
     return -1;
@@ -2310,8 +2368,10 @@ static int sched_alloc_active_slot_locked(TriPiScheduler *s, uint64_t req_gen) {
 static void sched_free_active_slot_locked(TriPiScheduler *s, int sid, uint64_t req_gen) {
     if (sid < 0 || sid >= TRIPI_SCHED_MAX_SLOTS) return;
     if (s->slot_state[sid] == 1 && s->slot_gen[sid] == req_gen) {
-        s->slot_state[sid] = 0;
-        s->slot_gen[sid]   = 0;
+        s->slot_state[sid]         = 0;
+        s->slot_gen[sid]           = 0;
+        s->slot_needs_release[sid] = true;
+        s->slot_clean[sid]         = false;
     }
 }
 
@@ -2391,8 +2451,10 @@ static int sched_reserve_prefix_slot_locked(TriPiScheduler *s, const char *ctx_k
     if (!tok_cp) return -1;
     memcpy(tok_cp, toks, (size_t)n_toks * sizeof(int32_t));
 
-    s->slot_state[sid] = 2;
-    s->slot_gen[sid]   = 0;
+    s->slot_state[sid]         = 2;
+    s->slot_gen[sid]           = 0;
+    s->slot_needs_release[sid] = false;
+    s->slot_clean[sid]         = false;
     PrefixEntry *pe    = &s->prefixes[eidx];
     memset(pe, 0, sizeof(*pe));
     pe->valid        = true;
@@ -2436,8 +2498,10 @@ static bool sched_transfer_active_to_prefix_locked(TriPiScheduler *s, int active
     if (!tok_cp) return false;
     memcpy(tok_cp, toks, (size_t)n_toks * sizeof(int32_t));
 
-    s->slot_state[active_sid] = 2;
-    s->slot_gen[active_sid]   = 0;
+    s->slot_state[active_sid]         = 2;
+    s->slot_gen[active_sid]           = 0;
+    s->slot_needs_release[active_sid] = false;
+    s->slot_clean[active_sid]         = false;
     PrefixEntry *pe           = &s->prefixes[eidx];
     memset(pe, 0, sizeof(*pe));
     pe->valid        = true;
@@ -3104,6 +3168,7 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
         s->prefixes[r->pinned_entry_idx].pin_count--;
     }
     r->pinned_entry_idx = -1;
+    bool released_slot = false;
     if (r->slot_id >= 0) {
         bool transferred = false;
         if (turn_toks && turn_key[0]) {
@@ -3112,6 +3177,7 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
         }
         if (!transferred) {
             sched_free_active_slot_locked(s, r->slot_id, r->req_gen);
+            released_slot = true;
         }
         r->slot_id = -1;
     }
@@ -3131,8 +3197,13 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
     pthread_mutex_unlock(&s->mu);
     free(turn_toks);
 
-    /* Release scheduler's ref (exact-once per request) */
+    /* Release scheduler's ref (exact-once per request) BEFORE reclaiming idle slot RSS,
+     * and ONLY call sched_release_idle_slots when this (inference) thread freed an active slot
+     * (never from timer or detached-cancel threads where r->slot_id == -1). */
     tripi_sched_req_release(r);
+    if (released_slot && !from_detached_cancel) {
+        sched_release_idle_slots(s);
+    }
 }
 
 static void req_finish(TriPiScheduler *s, TriPiSchedReq *r, int rc, const char *reason_if_empty) {
@@ -3564,7 +3635,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             } else {
                 free(s->prefixes[eidx].tokens);
                 memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
-                s->slot_state[dst_sid] = 0;
+                s->slot_state[dst_sid]         = 0;
+                s->slot_needs_release[dst_sid] = true;
+                s->slot_clean[dst_sid]         = false;
             }
             (void)sched_compute_effective_B_locked(s);
             pthread_mutex_unlock(&s->mu);
@@ -3696,6 +3769,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             pthread_mutex_lock(&s->mu);
             sched_free_active_slot_locked(s, sid, r->req_gen);
             pthread_mutex_unlock(&s->mu);
+            sched_release_idle_slots(s);
         }
         rc = -1;
         snprintf(st.finish_reason, sizeof(st.finish_reason), "error");
@@ -3745,7 +3819,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                     } else {
                         free(s->prefixes[eidx].tokens);
                         memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
-                        s->slot_state[dst_sid] = 0;
+                        s->slot_state[dst_sid]         = 0;
+                        s->slot_needs_release[dst_sid] = true;
+                        s->slot_clean[dst_sid]         = false;
                     }
                     if (s->prefixes[eidx].pin_count > 0) s->prefixes[eidx].pin_count--;
                     (void)sched_compute_effective_B_locked(s);
@@ -4069,6 +4145,9 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
             pthread_mutex_lock(&s->mu);
             int src_sid = s->prefixes[r->pinned_entry_idx].slot_id;
             int32_t np  = s->prefixes[r->pinned_entry_idx].n_tokens;
+            if (r->slot_id >= 0 && r->slot_id < TRIPI_SCHED_MAX_SLOTS) {
+                s->slot_clean[r->slot_id] = false;
+            }
             pthread_mutex_unlock(&s->mu);
 
             if (backend_slot_copy(s, r->slot_id, src_sid) == 0) {
@@ -4114,6 +4193,12 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                     if (pblob &&
                         tripi_prefix_index_lease_read_payload(&lease, pblob, (size_t)lease.payload_bytes, &plen_read) == 0 &&
                         plen_read == (size_t)lease.payload_bytes) {
+                        /* P1-2: clear slot_clean before deserialize can write partial/mismatched state. */
+                        if (r->slot_id >= 0 && r->slot_id < TRIPI_SCHED_MAX_SLOTS) {
+                            pthread_mutex_lock(&s->mu);
+                            s->slot_clean[r->slot_id] = false;
+                            pthread_mutex_unlock(&s->mu);
+                        }
                         int restored_pos = 0;
                         if (backend_slot_deserialize(s, r->slot_id, pblob, plen_read, &restored_pos) == 0 &&
                             restored_pos == lease.n_tokens) {
@@ -4160,7 +4245,9 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                             } else {
                                 free(s->prefixes[eidx].tokens);
                                 memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
-                                s->slot_state[dst_sid] = 0;
+                                s->slot_state[dst_sid]         = 0;
+                                s->slot_needs_release[dst_sid] = true;
+                                s->slot_clean[dst_sid]         = false;
                             }
                             (void)sched_compute_effective_B_locked(s);
                             pthread_mutex_unlock(&s->mu);
@@ -4216,7 +4303,9 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                         } else {
                             free(s->prefixes[eidx].tokens);
                             memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
-                            s->slot_state[dst_sid] = 0;
+                            s->slot_state[dst_sid]         = 0;
+                            s->slot_needs_release[dst_sid] = true;
+                            s->slot_clean[dst_sid]         = false;
                         }
                         (void)sched_compute_effective_B_locked(s);
                         pthread_mutex_unlock(&s->mu);
@@ -4227,7 +4316,14 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                     pthread_mutex_unlock(&s->mu);
                 }
             }
-            if (!restored_disk) {
+            bool already_clean = false;
+            pthread_mutex_lock(&s->mu);
+            if (r->slot_id >= 0 && r->slot_id < TRIPI_SCHED_MAX_SLOTS) {
+                already_clean = s->slot_clean[r->slot_id];
+                s->slot_clean[r->slot_id] = false;
+            }
+            pthread_mutex_unlock(&s->mu);
+            if (!restored_disk && !already_clean) {
                 backend_slot_reset(s, r->slot_id);
             }
         }
@@ -4669,7 +4765,9 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                             } else {
                                 free(s->prefixes[eidx].tokens);
                                 memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
-                                s->slot_state[dst_sid] = 0;
+                                s->slot_state[dst_sid]         = 0;
+                                s->slot_needs_release[dst_sid] = true;
+                                s->slot_clean[dst_sid]         = false;
                             }
                             (void)sched_compute_effective_B_locked(s);
                             pthread_mutex_unlock(&s->mu);
@@ -5304,6 +5402,12 @@ static void *scheduler_main(void *arg) {
         int n_exp = 0;
 
         pthread_mutex_lock(&s->mu);
+        if (!sched_is_stopped(s) && s->n_active == 0 && s->n_waiting == 0 && !s->excl_job &&
+            sched_has_idle_slots_to_release_locked(s)) {
+            pthread_mutex_unlock(&s->mu);
+            sched_release_idle_slots(s);
+            continue;
+        }
         while (!sched_is_stopped(s) && s->n_active == 0 && s->n_waiting == 0 && !s->excl_job) {
             pthread_cond_wait(&s->wake_cv, &s->mu);
         }
@@ -6173,6 +6277,9 @@ bool     tripi_sched_req_mkkv_cite_lock_triggered(const TriPiSchedReq *r) {
 }
 const char *tripi_sched_req_mkkv_cited_chunk_id(const TriPiSchedReq *r) {
     return r ? r->mkkv_cited_chunk_id : "";
+}
+bool     tripi_sched_req_was_hybrid_restored(const TriPiSchedReq *r) {
+    return r ? r->hybrid_restored : false;
 }
 
 bool tripi_sched_req_is_done(const TriPiSchedReq *r_const) {

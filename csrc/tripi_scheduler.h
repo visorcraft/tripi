@@ -247,6 +247,7 @@ bool            tripi_sched_req_mkkv_attn_sculpt_active(const TriPiSchedReq *req
 int32_t         tripi_sched_req_mkkv_decode_pos_shift(const TriPiSchedReq *req);
 bool            tripi_sched_req_mkkv_cite_lock_triggered(const TriPiSchedReq *req);
 const char     *tripi_sched_req_mkkv_cited_chunk_id(const TriPiSchedReq *req);
+bool            tripi_sched_req_was_hybrid_restored(const TriPiSchedReq *req);
 
 /* Pop the next complete UTF-8 token fragment from the non-blocking SSE queue.
  * Returns:

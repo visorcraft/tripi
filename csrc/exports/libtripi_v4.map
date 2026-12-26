@@ -60,7 +60,7 @@ TRIPI_V4_2.0 {
         tripi_kv_cache_write_row;
         tripi_kv_head_bytes;
 
-        /* Hadamard-rotated & hybrid KV cache API (csrc/tripi_kv_hadamard.h) (16 symbols) */
+        /* Hadamard-rotated & hybrid KV cache API (csrc/tripi_kv_hadamard.h) (20 symbols) */
         tripi_fwht_inplace;
         tripi_kv_had_axpy_v;
         tripi_kv_had_dequant_head;
@@ -68,10 +68,14 @@ TRIPI_V4_2.0 {
         tripi_kv_had_head_bytes;
         tripi_kv_had_quant_head;
         tripi_kv_had_resolve_formats;
+        tripi_kv_had_rot_fwd;
+        tripi_kv_had_rot_inv;
+        tripi_kv_had_sign_flip_inplace;
         tripi_kv_hybrid_attn_head;
         tripi_kv_hybrid_compact_rows;
         tripi_kv_hybrid_free;
         tripi_kv_hybrid_init;
+        tripi_kv_hybrid_init_ex;
         tripi_kv_hybrid_memory_bytes;
         tripi_kv_hybrid_read_row;
         tripi_kv_hybrid_reset;

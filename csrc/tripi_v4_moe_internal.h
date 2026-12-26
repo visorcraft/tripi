@@ -11,6 +11,7 @@
 #define TRIPI_V4_MOE_INTERNAL_H
 
 #include "tripi_v4_kernels.h"
+#include "tripi_anon_kv.h"
 #include "tripi_spec_moe_mask.h"
 #include "tripi_moe_prune.h"
 #include "tripi_kv_page.h"
@@ -40,6 +41,7 @@ typedef struct {
     int        gdn_spec_written;
     uint8_t  **k_cache;        /* [nl] (is_conv == 0; FP16 or Q8_0 matching m->kv_type) */
     uint8_t  **v_cache;        /* [nl] */
+    size_t    *kv_map_bytes;   /* [nl] page-rounded anon mmap length for k_cache[l]/v_cache[l] */
     float    **conv_state;     /* [nl] (is_conv == 1 or 2) */
     float    **gdn_state;      /* [nl] (is_conv == 2) */
     float    **conv_snap;      /* [nl] */
@@ -56,6 +58,7 @@ typedef struct {
     TriPiV4MoeMtpSpec spec;
     uint16_t         *k_cache; /* [tmax, NKV * HD] FP16 */
     uint16_t         *v_cache; /* [tmax, NKV * HD] FP16 */
+    size_t            kv_map_bytes;
     float            *eh_in;   /* [max_pf, 2 * H] */
     float            *x;       /* [max_pf, H] */
     float            *e_tmp;   /* [H] */
@@ -117,6 +120,7 @@ struct TriPiV4Moe {
     /* Primary KV caches & bounded-KV ring layout */
     uint8_t        **k_cache;
     uint8_t        **v_cache;
+    size_t          *kv_map_bytes;  /* [nl_mem] page-rounded anon mmap length per KV layer */
     int              kv_type;       /* 0 = FP16, 1 = Q8_0 */
     int              kv_phys_cap;   /* physical rows for non-SWA full-attn layers */
     int              kv_ring_cap;   /* 0 = linear, >0 = bounded ring capacity */

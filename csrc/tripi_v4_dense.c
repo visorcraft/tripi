@@ -15,6 +15,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_v4_kernels.h"
+#include "tripi_anon_kv.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -27,6 +28,7 @@ struct TriPiV4Dense {
     TriPiV4DenseLayer        *layers;
     uint16_t                **k_cache;
     uint16_t                **v_cache;
+    size_t                    kv_map_bytes;
     float                    *rope_cos;
     float                    *rope_sin;
     int                       max_pf;
@@ -58,8 +60,8 @@ static void v4_dense_free_inner(TriPiV4Dense *d) {
     if (!d) return;
     if (d->k_cache || d->v_cache) {
         for (int l = 0; l < d->spec.nl; l++) {
-            if (d->k_cache) free(d->k_cache[l]);
-            if (d->v_cache) free(d->v_cache[l]);
+            if (d->k_cache) tripi_anon_kv_free(d->k_cache[l], d->kv_map_bytes);
+            if (d->v_cache) tripi_anon_kv_free(d->v_cache[l], d->kv_map_bytes);
         }
     }
     free(d->k_cache);
@@ -127,8 +129,11 @@ int tripi_v4_dense_create(TriPiRuntime *rt, const TriPiV4DenseSpec *spec, TriPiV
     d->v_cache = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
     if (!d->k_cache || !d->v_cache) goto oom;
     for (int l = 0; l < nl; l++) {
-        d->k_cache[l] = (uint16_t *)v4_aligned_calloc(kv_bytes);
-        d->v_cache[l] = (uint16_t *)v4_aligned_calloc(kv_bytes);
+        size_t mb_k = 0u, mb_v = 0u;
+        d->k_cache[l] = (uint16_t *)tripi_anon_kv_alloc(kv_bytes, &mb_k);
+        d->v_cache[l] = (uint16_t *)tripi_anon_kv_alloc(kv_bytes, &mb_v);
+        size_t mb = mb_k ? mb_k : mb_v;
+        if (mb > 0u) d->kv_map_bytes = mb;
         if (!d->k_cache[l] || !d->v_cache[l]) goto oom;
     }
 
@@ -214,11 +219,9 @@ int tripi_v4_dense_set_lora_scale(TriPiV4Dense *d, float scale_mult) {
 
 void tripi_v4_dense_reset_kv(TriPiV4Dense *d) {
     if (!d) return;
-    const size_t kv_bytes = (size_t)d->spec.tmax * (size_t)d->spec.NKV *
-                            (size_t)d->spec.HD * sizeof(uint16_t);
     for (int l = 0; l < d->spec.nl; l++) {
-        if (d->k_cache && d->k_cache[l]) memset(d->k_cache[l], 0, kv_bytes);
-        if (d->v_cache && d->v_cache[l]) memset(d->v_cache[l], 0, kv_bytes);
+        if (d->k_cache && d->k_cache[l]) tripi_anon_kv_dontneed(d->k_cache[l], d->kv_map_bytes);
+        if (d->v_cache && d->v_cache[l]) tripi_anon_kv_dontneed(d->v_cache[l], d->kv_map_bytes);
     }
 }
 

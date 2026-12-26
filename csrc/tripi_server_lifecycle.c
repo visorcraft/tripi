@@ -1462,6 +1462,7 @@ int tripi_server_pump_sse(TriPiHttpConn *conn,
                     bool pfx_hit  = src->was_prefix_hit ? src->was_prefix_hit(src_handle) : false;
                     int  cached   = src->cached_tokens  ? src->cached_tokens(src_handle)  : 0;
                     bool mkkv_inj = src->was_mkkv_injected ? src->was_mkkv_injected(src_handle) : false;
+                    bool hyb_rest = src->was_hybrid_restored ? src->was_hybrid_restored(src_handle) : false;
                     if (params->include_stats) {
                         tripi_jb_printf(&tx,
                             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
@@ -1479,6 +1480,9 @@ int tripi_server_pump_sse(TriPiHttpConn *conn,
                                 src->mkkv_tokens ? src->mkkv_tokens(src_handle) : 0,
                                 src->mkkv_dequant_ms ? src->mkkv_dequant_ms(src_handle) : 0.0,
                                 src->mkkv_inject_ms ? src->mkkv_inject_ms(src_handle) : 0.0);
+                        }
+                        if (hyb_rest) {
+                            tripi_jb_puts(&tx, ",\"hybrid_state_restored\":true");
                         }
                         if (st_out->pld_l2_accepted > 0) {
                             tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", st_out->pld_l2_accepted);

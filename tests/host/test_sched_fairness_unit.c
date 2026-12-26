@@ -1426,7 +1426,9 @@ static void test_group5_nonhead_expiry_while_blocked_in_engine(void) {
             CHECK(sb->admit_tags[i] != 902 && sb->admit_tags[i] != 903 && sb->admit_tags[i] != 904,
                   "expired/cancelled tag %d was erroneously admitted to engine!", sb->admit_tags[i]);
         }
-        CHECK(atomic_load(&sb->slot_resets) <= 3,
+        /* 1 initial cold-slot reset + up to 3 post-completion MADV_DONTNEED releases for the
+         * 3 admitted requests (never > 4; expired/cancelled waiters must never allocate slots). */
+        CHECK(atomic_load(&sb->slot_resets) <= 4,
               "slot_resets=%d (expired/cancelled waiters must NEVER allocate slots!)",
               atomic_load(&sb->slot_resets));
     }

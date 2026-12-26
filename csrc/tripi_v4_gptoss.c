@@ -15,6 +15,7 @@
 #include "tripi_v4_internal.h"
 #include "tripi_v4_families.h"
 #include "tripi_v4_kernels.h"
+#include "tripi_anon_kv.h"
 #include "tripi_spec_moe_mask.h"
 
 #include <math.h>
@@ -50,6 +51,7 @@ struct TriPiV4GptOss {
     float                    *rope_sin;     /* [tmax, HD/2] (pre-scaled by YaRN mscale) */
     uint16_t                 *k_cache;      /* [nl, tmax, kv_dim] IEEE-754 binary16 */
     uint16_t                 *v_cache;      /* [nl, tmax, kv_dim] IEEE-754 binary16 */
+    size_t                    kv_map_bytes;
 
     /* Working buffers (up to V4_GO_MAX_PF tokens), 64B-aligned heap */
     float                    *x_buf;        /* [V4_GO_MAX_PF, H] */
@@ -126,6 +128,7 @@ struct TriPiV4Eagle3 {
     float                    *rope_sin;     /* [tmax, HD/2] */
     uint16_t                 *k_cache;      /* [tmax, kv_dim] IEEE-754 binary16 */
     uint16_t                 *v_cache;      /* [tmax, kv_dim] IEEE-754 binary16 */
+    size_t                    kv_map_bytes;
     float                    *cat_buf;      /* [V4_GO_MAX_PF, 2 * H] */
     float                    *q_buf;        /* [V4_GO_MAX_PF, q_dim] */
     float                    *k_buf;        /* [V4_GO_MAX_PF, kv_dim] */
@@ -1112,7 +1115,9 @@ static void v4_go_free_internals(TriPiV4GptOss *go) {
     tripi_v4_fd_scratch_free(&go->fd);
     free(go->layers);
     free(go->rope_cos);     free(go->rope_sin);
-    free(go->k_cache);      free(go->v_cache);
+    tripi_anon_kv_free(go->k_cache, go->kv_map_bytes);
+    tripi_anon_kv_free(go->v_cache, go->kv_map_bytes);
+    go->k_cache = NULL; go->v_cache = NULL; go->kv_map_bytes = 0u;
     free(go->x_buf);        free(go->xn_buf);
     free(go->q_buf);        free(go->k_buf);        free(go->v_buf);
     free(go->attn_buf);     free(go->o_buf);        free(go->moe_out);
@@ -1182,8 +1187,13 @@ int tripi_v4_gptoss_create(TriPiRuntime *rt, const TriPiV4GptOssSpec *spec, TriP
             go->rope_cos, go->rope_sin
         ) != 0) goto fail;
 
-    go->k_cache      = (uint16_t *)v4_aligned_alloc((size_t)nl * (size_t)tmax * (size_t)kv_dim * sizeof(uint16_t));
-    go->v_cache      = (uint16_t *)v4_aligned_alloc((size_t)nl * (size_t)tmax * (size_t)kv_dim * sizeof(uint16_t));
+    {
+        size_t kv_bytes = (size_t)nl * (size_t)tmax * (size_t)kv_dim * sizeof(uint16_t);
+        size_t mb_k = 0u, mb_v = 0u;
+        go->k_cache  = (uint16_t *)tripi_anon_kv_alloc(kv_bytes, &mb_k);
+        go->v_cache  = (uint16_t *)tripi_anon_kv_alloc(kv_bytes, &mb_v);
+        go->kv_map_bytes = mb_k ? mb_k : mb_v;
+    }
     go->x_buf        = (float *)v4_aligned_alloc((size_t)V4_GO_MAX_PF * (size_t)H * sizeof(float));
     go->xn_buf       = (float *)v4_aligned_alloc((size_t)V4_GO_MAX_PF * (size_t)H * sizeof(float));
     go->q_buf        = (float *)v4_aligned_alloc((size_t)V4_GO_MAX_PF * (size_t)q_dim * sizeof(float));
@@ -1236,6 +1246,8 @@ void tripi_v4_gptoss_destroy(TriPiV4GptOss *go) {
 
 void tripi_v4_gptoss_reset_kv(TriPiV4GptOss *go) {
     if (!go || !go->active) return;
+    tripi_anon_kv_dontneed(go->k_cache, go->kv_map_bytes);
+    tripi_anon_kv_dontneed(go->v_cache, go->kv_map_bytes);
     memset(go->markov_valid, 0, sizeof(go->markov_valid));
     memset(go->pred_cnt, 0, sizeof(go->pred_cnt));
     if (go->stream_policy) tripi_stream_policy_reset(go->stream_policy);
@@ -1546,7 +1558,9 @@ static void v4_e3_free_internals(TriPiV4Eagle3 *e3) {
     if (!e3) return;
     tripi_v4_fd_scratch_free(&e3->fd);
     free(e3->rope_cos); free(e3->rope_sin);
-    free(e3->k_cache);  free(e3->v_cache);
+    tripi_anon_kv_free(e3->k_cache, e3->kv_map_bytes);
+    tripi_anon_kv_free(e3->v_cache, e3->kv_map_bytes);
+    e3->k_cache = NULL; e3->v_cache = NULL; e3->kv_map_bytes = 0u;
     free(e3->cat_buf);  free(e3->q_buf);   free(e3->k_buf); free(e3->v_buf);
     free(e3->attn_buf); free(e3->h_buf);
     free(e3->ff_gate);  free(e3->ff_up);
@@ -1598,8 +1612,13 @@ int tripi_v4_eagle3_create(TriPiRuntime *rt, const TriPiV4Eagle3Spec *spec, TriP
             e3->rope_cos, e3->rope_sin
         ) != 0) goto fail;
 
-    e3->k_cache    = (uint16_t *)v4_aligned_alloc((size_t)spec->tmax * (size_t)kv_dim * sizeof(uint16_t));
-    e3->v_cache    = (uint16_t *)v4_aligned_alloc((size_t)spec->tmax * (size_t)kv_dim * sizeof(uint16_t));
+    {
+        size_t kv_bytes = (size_t)spec->tmax * (size_t)kv_dim * sizeof(uint16_t);
+        size_t mb_k = 0u, mb_v = 0u;
+        e3->k_cache = (uint16_t *)tripi_anon_kv_alloc(kv_bytes, &mb_k);
+        e3->v_cache = (uint16_t *)tripi_anon_kv_alloc(kv_bytes, &mb_v);
+        e3->kv_map_bytes = mb_k ? mb_k : mb_v;
+    }
     e3->cat_buf    = (float *)v4_aligned_alloc((size_t)V4_GO_MAX_PF * (size_t)(2 * spec->H) * sizeof(float));
     e3->q_buf      = (float *)v4_aligned_alloc((size_t)V4_GO_MAX_PF * (size_t)q_dim * sizeof(float));
     e3->k_buf      = (float *)v4_aligned_alloc((size_t)V4_GO_MAX_PF * (size_t)kv_dim * sizeof(float));
@@ -1636,8 +1655,9 @@ void tripi_v4_eagle3_destroy(TriPiV4Eagle3 *e3) {
 }
 
 void tripi_v4_eagle3_reset_kv(TriPiV4Eagle3 *e3) {
-    /* Causal KV overwrites on next pos0 = 0 write */
-    (void)e3;
+    if (!e3 || !e3->active) return;
+    tripi_anon_kv_dontneed(e3->k_cache, e3->kv_map_bytes);
+    tripi_anon_kv_dontneed(e3->v_cache, e3->kv_map_bytes);
 }
 
 void tripi_v4_eagle3_encode(TriPiV4Eagle3 *e3, const float *feats_3h, int M, float *out_g) {

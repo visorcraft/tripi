@@ -32,9 +32,15 @@
  *     blk.{i}.attn_v.weight         [H, n_kv_heads * head_dim]
  *     blk.{i}.attn_output.weight    [n_heads * head_dim, H]
  */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "tripi_nemotron_h.h"
+#include "tripi_anon_kv.h"
 
 #include "tripi_executor.h"
 #include "tripi_hybrid_cache.h"
@@ -1588,6 +1594,7 @@ typedef struct {
     uint8_t *k_data; /* [max_seq_len * n_kv_heads * head_bytes] */
     uint8_t *v_data;
     size_t   head_bytes;
+    size_t   data_map_bytes;
 } TriPiNhKvCache;
 
 struct TriPiNemotronH {
@@ -1769,9 +1776,11 @@ static int nh_alloc_runtime(TriPiNemotronH *m, char *err_buf, size_t err_cap) {
         size_t hb = nh_kv_head_bytes(m->opts.kv_type, c->head_dim);
         size_t layer_bytes = (size_t)m->opts.max_seq_len * (size_t)c->n_kv_heads * hb;
         for (int32_t i = 0; i < c->n_attn_layers; i++) {
+            size_t mb_k = 0u, mb_v = 0u;
             m->kv_caches[i].head_bytes = hb;
-            m->kv_caches[i].k_data = (uint8_t *)calloc(layer_bytes, 1);
-            m->kv_caches[i].v_data = (uint8_t *)calloc(layer_bytes, 1);
+            m->kv_caches[i].k_data = (uint8_t *)tripi_anon_kv_alloc(layer_bytes, &mb_k);
+            m->kv_caches[i].v_data = (uint8_t *)tripi_anon_kv_alloc(layer_bytes, &mb_v);
+            m->kv_caches[i].data_map_bytes = mb_k ? mb_k : mb_v;
             if (!m->kv_caches[i].k_data || !m->kv_caches[i].v_data) {
                 nh_set_err(err_buf, err_cap, "OOM allocating KV cache %d", i);
                 return -1;
@@ -2213,8 +2222,8 @@ void tripi_nh_close(TriPiNemotronH *m) {
     }
     if (m->kv_caches) {
         for (int32_t i = 0; i < m->cfg.n_attn_layers; i++) {
-            free(m->kv_caches[i].k_data);
-            free(m->kv_caches[i].v_data);
+            tripi_anon_kv_free(m->kv_caches[i].k_data, m->kv_caches[i].data_map_bytes);
+            tripi_anon_kv_free(m->kv_caches[i].v_data, m->kv_caches[i].data_map_bytes);
         }
         free(m->kv_caches);
     }
@@ -2269,6 +2278,12 @@ void tripi_nh_reset(TriPiNemotronH *m) {
         for (int32_t i = 0; i < c->n_mamba_layers; i++) {
             memset(m->mamba_states[i].conv_state, 0, conv_b);
             memset(m->mamba_states[i].ssm_state,  0, ssm_b);
+        }
+    }
+    if (m->kv_caches) {
+        for (int32_t i = 0; i < c->n_attn_layers; i++) {
+            tripi_anon_kv_dontneed(m->kv_caches[i].k_data, m->kv_caches[i].data_map_bytes);
+            tripi_anon_kv_dontneed(m->kv_caches[i].v_data, m->kv_caches[i].data_map_bytes);
         }
     }
 }

@@ -17,6 +17,7 @@
 #include "tripi_v4_internal.h"
 #include "tripi_v4_families.h"
 #include "tripi_v4_kernels.h"
+#include "tripi_anon_kv.h"
 #include "tripi_qwen4_mhsp.h"
 #include "tripi_spec_moe_mask.h"
 #include "tripi_moe_prune.h"
@@ -47,6 +48,7 @@ typedef struct {
     int       gdn_spec_written;
     uint8_t **k_cache;
     uint8_t **v_cache;
+    size_t    kv_map_bytes;
     float   **idx_k_raw;
     float   **idx_k_pool;
     float   **conv_state;
@@ -86,6 +88,7 @@ struct TriPiV4Q4 {
     // Persistent KV + QSA Indexer caches (allocated for QSA layers in [0..nl + has_mtp))
     uint8_t                  **k_cache;       // [l] -> [tmax, NKV * kv_head_bytes]
     uint8_t                  **v_cache;       // [l] -> [tmax, NKV * kv_head_bytes]
+    size_t                     kv_map_bytes;  // page-rounded anon mmap size per KV tensor
     float                    **idx_k_raw;     // [l] -> [Q4_IDX_RAW_RING, IDX_HD]
     float                    **idx_k_pool;    // [l] -> [tmax / kpool + 2, IDX_HD]
 
@@ -4218,35 +4221,38 @@ int tripi_v4_q4_configure_kv(TriPiV4Q4 *q4, int kv_type) {
         free(new_v);
         return -4;
     }
+    size_t new_mb = 0u;
     for (int l = 0; l < n_all; l++) {
         if (!q4->k_cache[l]) continue;
-        uint8_t *nk = (uint8_t *)v4_aligned_alloc(kv_bytes);
-        uint8_t *nv = (uint8_t *)v4_aligned_alloc(kv_bytes);
+        size_t mb_k = 0u, mb_v = 0u;
+        uint8_t *nk = (uint8_t *)tripi_anon_kv_alloc(kv_bytes, &mb_k);
+        uint8_t *nv = (uint8_t *)tripi_anon_kv_alloc(kv_bytes, &mb_v);
         if (!nk || !nv) {
-            free(nk);
-            free(nv);
+            tripi_anon_kv_free(nk, mb_k);
+            tripi_anon_kv_free(nv, mb_v);
             for (int j = 0; j < l; j++) {
-                free(new_k[j]);
-                free(new_v[j]);
+                tripi_anon_kv_free(new_k[j], new_mb);
+                tripi_anon_kv_free(new_v[j], new_mb);
             }
             free(new_k);
             free(new_v);
             return -4;
         }
-        memset(nk, 0, kv_bytes);
-        memset(nv, 0, kv_bytes);
+        new_mb = mb_k;
         new_k[l] = nk;
         new_v[l] = nv;
     }
+    const size_t old_mb = q4->kv_map_bytes;
     for (int l = 0; l < n_all; l++) {
         if (!q4->k_cache[l]) continue;
-        free(q4->k_cache[l]);
-        free(q4->v_cache[l]);
+        tripi_anon_kv_free(q4->k_cache[l], old_mb);
+        tripi_anon_kv_free(q4->v_cache[l], old_mb);
         q4->k_cache[l] = new_k[l];
         q4->v_cache[l] = new_v[l];
     }
     free(new_k);
     free(new_v);
+    q4->kv_map_bytes = new_mb;
     q4->kv_type = kv_type;
     return 0;
 }
@@ -4256,8 +4262,8 @@ static void q4_free_partial(TriPiV4Q4 *q4) {
     tripi_v4_q4_slot_free_all(q4);
     const int n_all = q4->spec.nl + (q4->spec.has_mtp ? 1 : 0);
     for (int l = 0; l < n_all; l++) {
-        if (q4->k_cache)        free(q4->k_cache[l]);
-        if (q4->v_cache)        free(q4->v_cache[l]);
+        if (q4->k_cache)        tripi_anon_kv_free(q4->k_cache[l], q4->kv_map_bytes);
+        if (q4->v_cache)        tripi_anon_kv_free(q4->v_cache[l], q4->kv_map_bytes);
         if (q4->idx_k_raw)      free(q4->idx_k_raw[l]);
         if (q4->idx_k_pool)     free(q4->idx_k_pool[l]);
         if (q4->conv_state)     free(q4->conv_state[l]);
@@ -4441,15 +4447,18 @@ int tripi_v4_q4_create_kv(TriPiRuntime *rt, const TriPiV4Q4Spec *spec, int kv_ty
             const size_t kv_bytes   = (size_t)tmax * kv_rb;
             const size_t raw_bytes  = (size_t)Q4_IDX_RAW_RING * (size_t)idx_hd * sizeof(float);
             const size_t pool_bytes = (size_t)(tmax / kp_div + 2) * (size_t)idx_hd * sizeof(float);
-            q4->k_cache[l]    = (uint8_t *)v4_aligned_alloc(kv_bytes);
-            q4->v_cache[l]    = (uint8_t *)v4_aligned_alloc(kv_bytes);
+            size_t mb_k = 0u, mb_v = 0u;
+            q4->k_cache[l]    = (uint8_t *)tripi_anon_kv_alloc(kv_bytes, &mb_k);
+            q4->v_cache[l]    = (uint8_t *)tripi_anon_kv_alloc(kv_bytes, &mb_v);
+            {
+                size_t mb = mb_k ? mb_k : mb_v;
+                if (mb > 0u) q4->kv_map_bytes = mb;
+            }
             q4->idx_k_raw[l]  = (float   *)v4_aligned_alloc(raw_bytes > 0 ? raw_bytes : 64u);
             q4->idx_k_pool[l] = (float   *)v4_aligned_alloc(pool_bytes > 0 ? pool_bytes : 64u);
             if (!q4->k_cache[l] || !q4->v_cache[l] || !q4->idx_k_raw[l] || !q4->idx_k_pool[l]) {
                 goto fail;
             }
-            memset(q4->k_cache[l], 0, kv_bytes);
-            memset(q4->v_cache[l], 0, kv_bytes);
             memset(q4->idx_k_raw[l],  0, raw_bytes > 0 ? raw_bytes : 64u);
             memset(q4->idx_k_pool[l], 0, pool_bytes > 0 ? pool_bytes : 64u);
         }
@@ -4698,6 +4707,8 @@ void tripi_v4_q4_reset_kv(TriPiV4Q4 *q4) {
     const size_t gdn_sz  = (size_t)s->gdn_nv * (size_t)s->gdn_dk * (size_t)s->gdn_dv * sizeof(float);
     const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float);
     for (int l = 0; l < n_all; l++) {
+        if (q4->k_cache[l])    tripi_anon_kv_dontneed(q4->k_cache[l], q4->kv_map_bytes);
+        if (q4->v_cache[l])    tripi_anon_kv_dontneed(q4->v_cache[l], q4->kv_map_bytes);
         if (q4->conv_state[l]) memset(q4->conv_state[l], 0, conv_sz);
         if (q4->gdn_state[l])  memset(q4->gdn_state[l],  0, gdn_sz);
         if (q4->conv_snap[l])  memset(q4->conv_snap[l],  0, conv_sz);
@@ -5617,8 +5628,8 @@ static void q4_slot_free_spec(Q4StateSlot *sl) {
 static void q4_slot_free_one(Q4StateSlot *sl) {
     if (!sl->valid && !sl->k_cache) return;
     for (int l = 0; l < sl->n_all; l++) {
-        if (sl->k_cache)    free(sl->k_cache[l]);
-        if (sl->v_cache)    free(sl->v_cache[l]);
+        if (sl->k_cache)    tripi_anon_kv_free(sl->k_cache[l], sl->kv_map_bytes);
+        if (sl->v_cache)    tripi_anon_kv_free(sl->v_cache[l], sl->kv_map_bytes);
         if (sl->idx_k_raw)  free(sl->idx_k_raw[l]);
         if (sl->idx_k_pool) free(sl->idx_k_pool[l]);
         if (sl->conv_state) free(sl->conv_state[l]);
@@ -5690,48 +5701,105 @@ static int q4_slot_ensure_internal(TriPiV4Q4 *q4, int slot_id, int min_cap, int 
         const int keep_trunk = (sl->n_pos > 0 && sl->n_pos <= sl->kv_cap) ? sl->n_pos : 0;
         const int keep_mtp_raw = (sl->mtp_pos > sl->n_pos) ? sl->mtp_pos : sl->n_pos;
         const int keep_mtp = (keep_mtp_raw > 0 && keep_mtp_raw <= sl->kv_cap) ? keep_mtp_raw : keep_trunk;
+        const size_t old_mb = sl->kv_map_bytes;
+        uint8_t **new_k = (uint8_t **)calloc((size_t)n_all, sizeof(uint8_t *));
+        uint8_t **new_v = (uint8_t **)calloc((size_t)n_all, sizeof(uint8_t *));
+        float   **new_p = (float   **)calloc((size_t)n_all, sizeof(float   *));
+        if (!new_k || !new_v || !new_p) {
+            free(new_k); free(new_v); free(new_p);
+            return -4;
+        }
+        size_t new_mb = old_mb;
         for (int l = 0; l < n_all; l++) {
             const int kp_div = q4_layer_pool_stride(q4, l);
             const int keep = (l >= s->nl) ? keep_mtp : keep_trunk;
             const int keep_pool = keep / kp_div;
             if (q4->k_cache[l]) {
-                uint8_t *nk = (uint8_t *)v4_aligned_alloc((size_t)need_cap * kv_rb);
-                uint8_t *nv = (uint8_t *)v4_aligned_alloc((size_t)need_cap * kv_rb);
-                if (!nk || !nv) { free(nk); free(nv); return -4; }
-                memset(nk, 0, (size_t)need_cap * kv_rb);
-                memset(nv, 0, (size_t)need_cap * kv_rb);
+                size_t mb_k = 0u, mb_v = 0u;
+                uint8_t *nk = (uint8_t *)tripi_anon_kv_alloc((size_t)need_cap * kv_rb, &mb_k);
+                uint8_t *nv = (uint8_t *)tripi_anon_kv_alloc((size_t)need_cap * kv_rb, &mb_v);
+                if (!nk || !nv) {
+                    tripi_anon_kv_free(nk, mb_k);
+                    tripi_anon_kv_free(nv, mb_v);
+                    for (int j = 0; j < l; j++) {
+                        tripi_anon_kv_free(new_k[j], new_mb);
+                        tripi_anon_kv_free(new_v[j], new_mb);
+                        free(new_p[j]);
+                    }
+                    free(new_k); free(new_v); free(new_p);
+                    return -4;
+                }
+                new_mb = mb_k;
                 if (keep > 0 && sl->k_cache[l]) {
                     memcpy(nk, sl->k_cache[l], (size_t)keep * kv_rb);
                     memcpy(nv, sl->v_cache[l], (size_t)keep * kv_rb);
                 }
-                free(sl->k_cache[l]); sl->k_cache[l] = nk;
-                free(sl->v_cache[l]); sl->v_cache[l] = nv;
+                new_k[l] = nk;
+                new_v[l] = nv;
             }
             if (q4->idx_k_raw[l]) {
                 const size_t rb_alloc = (raw_ring_bytes > 0) ? raw_ring_bytes : 64u;
                 if (!sl->idx_k_raw[l]) {
                     sl->idx_k_raw[l] = (float *)v4_aligned_alloc(rb_alloc);
-                    if (!sl->idx_k_raw[l]) return -4;
+                    if (!sl->idx_k_raw[l]) {
+                        for (int j = 0; j <= l; j++) {
+                            tripi_anon_kv_free(new_k[j], new_mb);
+                            tripi_anon_kv_free(new_v[j], new_mb);
+                            free(new_p[j]);
+                        }
+                        free(new_k); free(new_v); free(new_p);
+                        return -4;
+                    }
                     memset(sl->idx_k_raw[l], 0, rb_alloc);
                 }
                 const size_t pool_bytes = (size_t)(need_cap / kp_div + 2) * (size_t)idx_hd * sizeof(float);
                 const size_t pool_alloc = (pool_bytes > 0) ? pool_bytes : 64u;
                 float *np = (float *)v4_aligned_alloc(pool_alloc);
-                if (!np) return -4;
+                if (!np) {
+                    for (int j = 0; j <= l; j++) {
+                        tripi_anon_kv_free(new_k[j], new_mb);
+                        tripi_anon_kv_free(new_v[j], new_mb);
+                        free(new_p[j]);
+                    }
+                    free(new_k); free(new_v); free(new_p);
+                    return -4;
+                }
                 memset(np, 0, pool_alloc);
                 if (keep_pool > 0 && idx_hd > 0 && sl->idx_k_pool[l]) {
                     memcpy(np, sl->idx_k_pool[l], (size_t)keep_pool * (size_t)idx_hd * sizeof(float));
                 }
-                free(sl->idx_k_pool[l]); sl->idx_k_pool[l] = np;
+                new_p[l] = np;
             }
         }
         int32_t *nth = (int32_t *)v4_aligned_alloc((size_t)need_cap * sizeof(int32_t));
-        if (!nth) return -4;
+        if (!nth) {
+            for (int j = 0; j < n_all; j++) {
+                tripi_anon_kv_free(new_k[j], new_mb);
+                tripi_anon_kv_free(new_v[j], new_mb);
+                free(new_p[j]);
+            }
+            free(new_k); free(new_v); free(new_p);
+            return -4;
+        }
         if (keep_trunk > 0 && sl->tok_hist) memcpy(nth, sl->tok_hist, (size_t)keep_trunk * sizeof(int32_t));
         for (int i = keep_trunk; i < need_cap; i++) nth[i] = -1;
+        for (int l = 0; l < n_all; l++) {
+            if (new_k[l]) {
+                tripi_anon_kv_free(sl->k_cache[l], old_mb);
+                tripi_anon_kv_free(sl->v_cache[l], old_mb);
+                sl->k_cache[l] = new_k[l];
+                sl->v_cache[l] = new_v[l];
+            }
+            if (new_p[l]) {
+                free(sl->idx_k_pool[l]);
+                sl->idx_k_pool[l] = new_p[l];
+            }
+        }
+        free(new_k); free(new_v); free(new_p);
         free(sl->tok_hist);
         sl->tok_hist = nth;
         sl->kv_cap = need_cap;
+        sl->kv_map_bytes = new_mb;
     }
     if (need_spec && !sl->has_spec) {
         sl->conv_snap      = (float **)calloc((size_t)n_all, sizeof(float *));
@@ -5785,6 +5853,8 @@ int tripi_v4_q4_slot_reset(TriPiV4Q4 *q4, int slot_id) {
     const size_t conv_sz = (size_t)(s->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float);
     const size_t ple_sz  = (size_t)(s->ple_conv_k - 1) * (size_t)s->ple_ngram * (size_t)s->HC * (size_t)s->H * sizeof(float);
     for (int l = 0; l < sl->n_all; l++) {
+        if (sl->k_cache[l])    tripi_anon_kv_dontneed(sl->k_cache[l], sl->kv_map_bytes);
+        if (sl->v_cache[l])    tripi_anon_kv_dontneed(sl->v_cache[l], sl->kv_map_bytes);
         if (sl->conv_state[l]) memset(sl->conv_state[l], 0, conv_sz);
         if (sl->gdn_state[l])  memset(sl->gdn_state[l],  0, gdn_sz);
         if (sl->has_spec) {

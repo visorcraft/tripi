@@ -526,9 +526,38 @@ int     tripi_eng_prefill_moe_hetero(TriPiEngine *e, const int32_t *i, const flo
 bool    tripi_eng_try_lazy_dense27b_init(TriPiEngine *e) { (void)e; return false; }
 bool    tripi_eng_try_lazy_npu_init(TriPiEngine *e) { (void)e; return false; }
 
-/* Hybrid-state CHSP / MHSP engine seam stubs (fail-closed) */
-size_t  tripi_engine_nh_chsp_size(const struct TriPiEngine *e, size_t pc, size_t lp) { (void)e; (void)pc; (void)lp; return 0u; }
-int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], const char *pc, const char *lp, uint8_t *o, size_t c, size_t *ol) { (void)e; (void)m; (void)t; (void)a; (void)p; (void)pc; (void)lp; (void)o; (void)c; (void)ol; return -1; }
+/* Hybrid-state CHSP / MHSP engine seam stubs (supports valid v1 capture/validate/restore) */
+static void syn_wr_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu); }
+static void syn_wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+size_t  tripi_engine_nh_chsp_size(const struct TriPiEngine *e, size_t pc, size_t lp) {
+    (void)pc; (void)lp;
+    if (!e || !e->ops_ctx) return 0u;
+    return 210u + 64u;
+}
+int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], const char *pc, const char *lp, uint8_t *o, size_t c, size_t *ol) {
+    (void)pc; (void)lp;
+    if (!e || !e->ops_ctx || !m || !t || !a || !p || !o || c < 210u + 64u) return -1;
+    const SynBackend *sb = (const SynBackend *)e->ops_ctx;
+    memset(o, 0, 210u + 64u);
+    memcpy(o, "CHSP", 4u);
+    syn_wr_u16_le(o + 4u, TRIPI_HYBRID_VERSION_V1);
+    syn_wr_u16_le(o + 6u, 0u);
+    syn_wr_u32_le(o + 8u, 210u);
+    syn_wr_u32_le(o + 12u, 64u);
+    syn_wr_u32_le(o + 16u, (uint32_t)(sb->live.n_pos > 0 ? sb->live.n_pos : 0));
+    syn_wr_u32_le(o + 20u, (uint32_t)e->info.tmax);
+    memcpy(o + 24u, m, 32u);
+    memcpy(o + 56u, t, 32u);
+    memcpy(o + 88u, a, 32u);
+    memcpy(o + 120u, p, 32u);
+    o[152u + 52u] = 1u;
+    if (ol) *ol = 210u + 64u;
+    return 0;
+}
 int     tripi_engine_nh_chsp_validate(const struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
     if (!e || !b || l < TRIPI_HYBRID_ENVELOPE_BYTES || !m || !t || !a) return -1;
     TriPiHybridEnvelope env;
@@ -539,11 +568,44 @@ int     tripi_engine_nh_chsp_validate(const struct TriPiEngine *e, const uint8_t
         memcmp(env.adapter_fingerprint, a, 32u) != 0) return -1;
     return 0;
 }
-int     tripi_engine_nh_chsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) { (void)e; (void)b; (void)l; (void)m; (void)t; (void)a; (void)er; (void)ec; return -1; }
-void    tripi_engine_nh_chsp_reset(struct TriPiEngine *e) { (void)e; }
-int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *e) { (void)e; return 0; }
-size_t  tripi_engine_q4_mhsp_size(struct TriPiEngine *e, int n) { (void)e; (void)n; return 0u; }
-int     tripi_engine_q4_mhsp_serialize(struct TriPiEngine *e, int n, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol) { (void)e; (void)n; (void)m; (void)t; (void)a; (void)p; (void)o; (void)c; (void)ol; return -1; }
+int     tripi_engine_nh_chsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
+    if (tripi_engine_nh_chsp_validate(e, b, l, m, t, a, er, ec) != 0) return -1;
+    TriPiHybridEnvelope env;
+    if (tripi_hybrid_envelope_parse(b, l, &env, er, ec) != TRIPI_HYBRID_OK) return -1;
+    SynBackend *sb = (SynBackend *)e->ops_ctx;
+    if (!sb) return -1;
+    sb->live.n_pos = (int32_t)env.n_pos;
+    return 0;
+}
+void    tripi_engine_nh_chsp_reset(struct TriPiEngine *e) {
+    if (e && e->ops_ctx) ((SynBackend *)e->ops_ctx)->live.n_pos = 0;
+}
+int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *e) {
+    return (e && e->ops_ctx) ? ((const SynBackend *)e->ops_ctx)->live.n_pos : 0;
+}
+size_t  tripi_engine_q4_mhsp_size(struct TriPiEngine *e, int n) {
+    (void)n;
+    if (!e || !e->ops_ctx) return 0u;
+    return 228u + 64u;
+}
+int     tripi_engine_q4_mhsp_serialize(struct TriPiEngine *e, int n, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol) {
+    if (!e || !e->ops_ctx || !m || !t || !a || !p || !o || c < 228u + 64u) return -1;
+    memset(o, 0, 228u + 64u);
+    memcpy(o, "MHSP", 4u);
+    syn_wr_u16_le(o + 4u, TRIPI_HYBRID_VERSION_V1);
+    syn_wr_u16_le(o + 6u, 0u);
+    syn_wr_u32_le(o + 8u, 228u);
+    syn_wr_u32_le(o + 12u, 64u);
+    syn_wr_u32_le(o + 16u, (uint32_t)(n > 0 ? n : 0));
+    syn_wr_u32_le(o + 20u, (uint32_t)e->info.tmax);
+    memcpy(o + 24u, m, 32u);
+    memcpy(o + 56u, t, 32u);
+    memcpy(o + 88u, a, 32u);
+    memcpy(o + 120u, p, 32u);
+    o[152u + 72u] = 1u;
+    if (ol) *ol = 228u + 64u;
+    return 0;
+}
 int     tripi_engine_q4_mhsp_validate(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
     if (!e || !b || l < TRIPI_HYBRID_ENVELOPE_BYTES || !m || !t || !a) return -1;
     TriPiHybridEnvelope env;
@@ -554,8 +616,19 @@ int     tripi_engine_q4_mhsp_validate(struct TriPiEngine *e, const uint8_t *b, s
         memcmp(env.adapter_fingerprint, a, 32u) != 0) return -1;
     return 0;
 }
-int     tripi_engine_q4_mhsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], int *on, char *er, size_t ec) { (void)e; (void)b; (void)l; (void)m; (void)t; (void)a; (void)on; (void)er; (void)ec; return -1; }
-void    tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *e) { (void)e; }
+int     tripi_engine_q4_mhsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], int *on, char *er, size_t ec) {
+    if (tripi_engine_q4_mhsp_validate(e, b, l, m, t, a, er, ec) != 0) return -1;
+    TriPiHybridEnvelope env;
+    if (tripi_hybrid_envelope_parse(b, l, &env, er, ec) != TRIPI_HYBRID_OK) return -1;
+    SynBackend *sb = (SynBackend *)e->ops_ctx;
+    if (!sb) return -1;
+    sb->live.n_pos = (int32_t)env.n_pos;
+    if (on) *on = (int)env.n_pos;
+    return 0;
+}
+void    tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *e) {
+    if (e && e->ops_ctx) ((SynBackend *)e->ops_ctx)->live.n_pos = 0;
+}
 
 /* Gemma-4 / NPU / Dense27B / Drafter / Flung / Pixel / Stream / Zaya seam stubs */
 void    tripi_gemma4_set_spec_prefill_profile(TriPiGemma4Runner *r, struct TriPiSpecPrefillProfile *p) { (void)r; (void)p; }
@@ -1629,6 +1702,7 @@ static void run_plaintext_e2e_suite(const char *gguf_path) {
               tripi_json_get(j, "supports_literal_hints") != NULL &&
               tripi_json_get(j, "supports_cascade_hybrid_state") != NULL &&
               tripi_json_get(j, "supports_qwen4_hybrid_state") != NULL &&
+              tripi_json_get_bool(j, "reports_hybrid_state_restored", false) == true &&
               tripi_json_get(j, "supports_per_request_lora_scale") != NULL,
               "auth=none /health preserves all capability auto-discovery fields");
         CHECK(j != NULL && tripi_json_get_i64(j, "models_loaded", 0) == 1, "/health models_loaded=1");
@@ -2220,6 +2294,7 @@ static void run_phase1_security_e2e_suite(const char *gguf_path) {
               tripi_json_get(j, "supports_literal_hints") != NULL &&
               tripi_json_get(j, "supports_cascade_hybrid_state") != NULL &&
               tripi_json_get(j, "supports_qwen4_hybrid_state") != NULL &&
+              tripi_json_get_bool(j, "reports_hybrid_state_restored", false) == true &&
               tripi_json_get(j, "supports_per_request_lora_scale") != NULL,
               "authed /health preserves all capability auto-discovery flags");
         tripi_json_free(j);
@@ -5275,6 +5350,165 @@ static void run_p5_video_e2e_suite(const char *workdir, const char *gguf_path) {
     printf("  [PASS] Suite P Phase 5E-Video /v1/videos/generations*\n");
 }
 
+static int hybrid_e2e_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle, TriPiModelRuntime *rt,
+                                   uint64_t *out_actual_bytes, char *err_buf, size_t err_cap, void *user) {
+    int rc = e2e_load_backend(spec, dev_handle, rt, out_actual_bytes, err_buf, err_cap, user);
+    if (rc != 0 || !spec || !rt || !rt->eng) return rc;
+    if (strcmp(spec->id, "cascade-hyb") == 0) {
+        rt->eng->info.family    = TRIPI_FAMILY_NEMOTRON_H;
+        rt->info.family         = TRIPI_FAMILY_NEMOTRON_H;
+        rt->eng->info.can_batch = false;
+        rt->info.can_batch      = false;
+    } else if (strcmp(spec->id, "qwen4-hyb") == 0) {
+        rt->eng->info.family    = TRIPI_FAMILY_QWEN4;
+        rt->info.family         = TRIPI_FAMILY_QWEN4;
+        rt->eng->info.can_batch = false;
+        rt->info.can_batch      = false;
+    }
+    return 0;
+}
+
+static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
+    printf("  [Suite Q] Hybrid-state /health + tripi_stats.hybrid_state_restored wire alignment (Cascade + Qwen4)...\n");
+    static const char k_model_fp[] = "1111111111111111111111111111111111111111111111111111111111111111";
+    static const char k_tok_fp[]   = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    E2eFactoryCtx fc;
+    memset(&fc, 0, sizeof(fc));
+    snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char cat_json[2048], err[256] = {0};
+    snprintf(cat_json, sizeof(cat_json),
+             "{\"ram_budget_bytes\":1073741824,\"models\":["
+             "{\"id\":\"cascade-hyb\",\"model_path\":\"%s\",\"role\":\"chat\","
+             "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+             "{\"id\":\"qwen4-hyb\",\"model_path\":\"%s\",\"role\":\"chat\","
+             "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}",
+             gguf_path, gguf_path);
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+            "Q cat: %s", err);
+
+    TriPiServerBackendFactory bf = {
+        .load_backend = hybrid_e2e_load_backend,
+        .destroy_engine = e2e_destroy_engine,
+        .user = &fc,
+    };
+    TriPiServerAppConfig cfg;
+    tripi_server_app_config_default(&cfg);
+    cfg.catalog = &cat;
+    cfg.backend_factory = &bf;
+    cfg.ignore_env_auth = true;
+    cfg.model_fingerprint = k_model_fp;
+    cfg.tokenizer_fingerprint = k_tok_fp;
+
+    TriPiServerApp *app = NULL;
+    uint16_t port = 0u;
+    REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "Q init: %s", err);
+    tripi_model_catalog_free(&cat);
+    REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "Q start: %s", err);
+
+    HttpResp r;
+    CHECK(e2e_http_request(port, false, NULL, "GET", "/health", NULL, NULL, &r) == 0 && r.status == 200,
+          "Q GET /health -> 200");
+    if (r.body) {
+        TriPiJson *jh = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+        CHECK(jh != NULL && tripi_json_get_bool(jh, "reports_hybrid_state_restored", false) == true,
+              "Q /health reports_hybrid_state_restored == true");
+        tripi_json_free(jh);
+    }
+    http_resp_free(&r);
+
+    /* Non-hybrid request MUST omit hybrid_state_restored from tripi_stats */
+    const char *plain_req =
+        "{\"model\":\"qwen4-hyb\",\"messages\":[{\"role\":\"user\",\"content\":\"hello world\"}],"
+        "\"max_tokens\":4,\"stream\":false,\"include_tripi_stats\":true}";
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, plain_req, &r) == 0 &&
+          r.status == 200, "Q plain chat -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+    if (r.body) {
+        TriPiJson *jp = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+        const TriPiJson *ts = jp ? tripi_json_get(jp, "tripi_stats") : NULL;
+        CHECK(ts != NULL && tripi_json_get(ts, "hybrid_state_restored") == NULL,
+              "Q plain chat omits hybrid_state_restored from tripi_stats");
+        tripi_json_free(jp);
+    }
+    http_resp_free(&r);
+
+    /* Full live capture -> load -> non-stream & SSE chat restore for BOTH Cascade & Qwen4 */
+    const char *fams[2][5] = {
+        { "CHSP", "/v1/hybridstate/cascade/capture", "/v1/hybridstate/cascade/load", "cascade-hyb", "chsp_e2e_1" },
+        { "MHSP", "/v1/hybridstate/qwen4/capture",   "/v1/hybridstate/qwen4/load",   "qwen4-hyb",   "mhsp_e2e_1" },
+    };
+    for (int fi = 0; fi < 2; fi++) {
+        /* 1. Capture valid page using exact packed_evidence + separator + question contract */
+        char cap_req[1024];
+        snprintf(cap_req, sizeof(cap_req),
+                 "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                 "\"packed_evidence\":\"hello world context\","
+                 "\"separator\":\"\\n---\\n\","
+                 "\"question\":\"question?\","
+                 "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                 fams[fi][3]);
+        HttpResp rcap;
+        CHECK(e2e_http_request(port, false, NULL, "POST", fams[fi][1], NULL, cap_req, &rcap) == 0 &&
+              rcap.status == 200 && rcap.body && rcap.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES,
+              "Q %s capture -> 200 (got %d len=%zu body=%s)",
+              fams[fi][0], rcap.status, rcap.body_len,
+              (rcap.status != 200 && rcap.body) ? rcap.body : "");
+        if (rcap.status == 200 && rcap.body && rcap.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES) {
+            /* 2. Load captured page under handle */
+            char lhdrs[256];
+            snprintf(lhdrs, sizeof(lhdrs),
+                     "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\nX-TriPi-Hybrid-Handle: %s\r\n",
+                     fams[fi][3], fams[fi][4]);
+            CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                          lhdrs, (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
+                  r.status == 200, "Q %s load -> 200 (got %d body=%s)",
+                  fams[fi][0], r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* 3. Non-streaming chat continuation -> tripi_stats.hybrid_state_restored == true */
+            char chat_req[1024];
+            snprintf(chat_req, sizeof(chat_req),
+                     "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                     "\"hybrid_state_page_handle\":\"%s\","
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
+                     "\"max_tokens\":4,\"stream\":false,\"include_tripi_stats\":true}",
+                     fams[fi][3], fams[fi][4]);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
+                  r.status == 200, "Q %s non-stream chat -> 200 (got %d body=%s)",
+                  fams[fi][0], r.status, r.body ? r.body : "");
+            if (r.body) {
+                TriPiJson *jc = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                const TriPiJson *ts = jc ? tripi_json_get(jc, "tripi_stats") : NULL;
+                CHECK(ts != NULL && tripi_json_get_bool(ts, "hybrid_state_restored", false) == true,
+                      "Q %s non-stream tripi_stats.hybrid_state_restored == true", fams[fi][0]);
+                tripi_json_free(jc);
+            }
+            http_resp_free(&r);
+
+            /* 4. Streaming SSE chat continuation -> emits tripi_stats.hybrid_state_restored=true */
+            snprintf(chat_req, sizeof(chat_req),
+                     "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                     "\"hybrid_state_page_handle\":\"%s\","
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
+                     "\"max_tokens\":4,\"stream\":true,\"include_tripi_stats\":true}",
+                     fams[fi][3], fams[fi][4]);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
+                  r.status == 200 && r.body &&
+                  strstr(r.body, "\"hybrid_state_restored\":true") != NULL,
+                  "Q %s SSE stream emits tripi_stats.hybrid_state_restored=true (status=%d)",
+                  fams[fi][0], r.status);
+            http_resp_free(&r);
+        }
+        http_resp_free(&rcap);
+    }
+
+    CHECK(tripi_server_app_shutdown(app) == 0, "Q shutdown");
+    printf("  [PASS] Suite Q Hybrid-state wire alignment\n");
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -5317,6 +5551,7 @@ int main(int argc, char **argv) {
     run_p5_imgedit_e2e_suite(workdir, gguf_path);
     run_p5_audio_e2e_suite(workdir, gguf_path);
     run_p5_video_e2e_suite(workdir, gguf_path);
+    run_hybrid_state_restored_e2e_suite(gguf_path);
 
     if (owned_dir[0]) rm_rf(owned_dir);
 

@@ -3,9 +3,15 @@
  *                      per-slot allocator, layout-aware batching predicates,
  *                      and checkpoint layout identity guards (X3).
  */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "tripi_kv_profile.h"
+#include "tripi_anon_kv.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -966,6 +972,8 @@ typedef struct {
     uint32_t           committed_pos;
     char               layout_digest[TRIPI_SHA256_HEX];
     uint8_t           *backing;
+    size_t             backing_map_bytes;
+    bool               backing_is_mmap;
 } KvPoolSlot;
 
 struct TriPiKvSlotPool {
@@ -1060,12 +1068,16 @@ void tripi_kv_slot_pool_destroy(TriPiKvSlotPool *pool) {
     pthread_mutex_lock(&pool->mu);
     for (uint32_t i = 0u; i < pool->cfg.max_slots; i++) {
         if (pool->slots[i].backing) {
-            if (pool->cfg.custom_free) {
+            if (pool->slots[i].backing_is_mmap) {
+                tripi_anon_kv_free(pool->slots[i].backing, pool->slots[i].backing_map_bytes);
+            } else if (pool->cfg.custom_free) {
                 pool->cfg.custom_free(pool->slots[i].backing, pool->cfg.alloc_user);
             } else {
                 free(pool->slots[i].backing);
             }
             pool->slots[i].backing = NULL;
+            pool->slots[i].backing_map_bytes = 0u;
+            pool->slots[i].backing_is_mmap = false;
         }
     }
     free(pool->slots);
@@ -1143,11 +1155,14 @@ int tripi_kv_slot_pool_alloc(
 
     /* Allocate backing storage before mutating pool state (never half-allocate). */
     uint8_t *backing = NULL;
+    size_t backing_map_bytes = 0u;
+    bool backing_is_mmap = false;
     if (pool->cfg.allocate_backing) {
         if (pool->cfg.custom_alloc) {
             backing = (uint8_t *)pool->cfg.custom_alloc(slot_bytes, pool->cfg.alloc_user);
         } else {
-            backing = (uint8_t *)calloc(1u, slot_bytes);
+            backing = (uint8_t *)tripi_anon_kv_alloc(slot_bytes, &backing_map_bytes);
+            backing_is_mmap = (backing != NULL);
         }
         if (!backing) {
             pool->oom_rejections++;
@@ -1163,16 +1178,18 @@ int tripi_kv_slot_pool_alloc(
     /* Commit slot reservation atomically. */
     KvPoolSlot *s = &pool->slots[free_idx];
     memset(s, 0, sizeof(*s));
-    s->active         = true;
-    s->generation     = pool->next_gen++;
+    s->active            = true;
+    s->generation        = pool->next_gen++;
     if (pool->next_gen == 0u) pool->next_gen = 1u;
-    s->profile        = *prof;
+    s->profile           = *prof;
     s->profile.layout_version = effective_layout_version(prof->layout_version);
-    s->reserved_bytes = slot_bytes;
-    s->cur_pos        = 0u;
-    s->committed_pos  = 0u;
+    s->reserved_bytes    = slot_bytes;
+    s->cur_pos           = 0u;
+    s->committed_pos     = 0u;
     memcpy(s->layout_digest, digest, sizeof(digest));
-    s->backing        = backing;
+    s->backing           = backing;
+    s->backing_map_bytes = backing_map_bytes;
+    s->backing_is_mmap   = backing_is_mmap;
 
     pool->active_slots++;
     pool->reserved_bytes = next_reserved;
@@ -1198,10 +1215,14 @@ int tripi_kv_slot_pool_free(TriPiKvSlotPool *pool, TriPiKvSlotHandle handle) {
     }
 
     uint8_t *backing = s->backing;
+    size_t backing_map_bytes = s->backing_map_bytes;
+    bool backing_is_mmap = s->backing_is_mmap;
     size_t freed_bytes = s->reserved_bytes;
 
     s->active = false;
     s->backing = NULL;
+    s->backing_map_bytes = 0u;
+    s->backing_is_mmap = false;
     s->reserved_bytes = 0u;
     s->cur_pos = 0u;
     s->committed_pos = 0u;
@@ -1220,7 +1241,8 @@ int tripi_kv_slot_pool_free(TriPiKvSlotPool *pool, TriPiKvSlotHandle handle) {
     pthread_mutex_unlock(&pool->mu);
 
     if (backing) {
-        if (custom_free) custom_free(backing, alloc_user);
+        if (backing_is_mmap) tripi_anon_kv_free(backing, backing_map_bytes);
+        else if (custom_free) custom_free(backing, alloc_user);
         else free(backing);
     }
     return TRIPI_KV_OK;
@@ -1297,7 +1319,11 @@ int tripi_kv_slot_pool_reset_slot(TriPiKvSlotPool *pool, TriPiKvSlotHandle handl
     s->cur_pos = 0u;
     s->committed_pos = 0u;
     if (s->backing && s->reserved_bytes > 0u) {
-        memset(s->backing, 0, s->reserved_bytes);
+        if (s->backing_is_mmap) {
+            tripi_anon_kv_dontneed(s->backing, s->backing_map_bytes);
+        } else {
+            memset(s->backing, 0, s->reserved_bytes);
+        }
     }
     pthread_mutex_unlock(&pool->mu);
     return TRIPI_KV_OK;

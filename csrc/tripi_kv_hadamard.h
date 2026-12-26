@@ -16,11 +16,26 @@ extern "C" {
 #endif
 
 #define TRIPI_KV_HYBRID_DEFAULT_RECENT_CAP 2048u
+#define TRIPI_KV_HYBRID_DEFAULT_SINK_CAP   16u
 
 // Normalized orthogonal Fast Walsh-Hadamard Transform (1/sqrt(D) scaling).
 // Self-inverse: FWHT(FWHT(x)) == x, inner-product preserving: dot(Hx, Hy) == dot(x, y).
 // D must be a power of two >= 1. Returns 0 on success, -1 on invalid arguments.
 int tripi_fwht_inplace(float *x, int D);
+
+// Deterministic pseudo-random +/-1 diagonal sign flip (NEON veorq_u32 / portable XOR).
+// Self-inverse and orthogonal: S(S(x)) == x, dot(Sx, Sy) == dot(x, y).
+// D must be >= 1. Returns 0 on success, -1 on invalid arguments.
+int tripi_kv_had_sign_flip_inplace(float *x, int D);
+
+// Randomized Hadamard forward rotation used by HAD3/HAD4: R(x) = FWHT(S * x).
+// Breaks Walsh/Hadamard-aligned outliers (e.g. constant vectors) while preserving dot products:
+// dot(R(q), R(k)) == dot(q, k). D must be a power of two >= 1.
+int tripi_kv_had_rot_fwd(float *x, int D);
+
+// Randomized Hadamard inverse rotation used by HAD3/HAD4: R^{-1}(y) = S * FWHT(y).
+// Exact inverse: R^{-1}(R(x)) == x. D must be a power of two >= 1.
+int tripi_kv_had_rot_inv(float *x, int D);
 
 // Bytes required to store one head of dimension head_dim in format fmt.
 // Returns 0 for unsupported/invalid combinations (e.g. composite TRIPI_KV_K8V4_HAD).
@@ -44,7 +59,7 @@ int tripi_kv_had_quant_head(const float *src, int D, TriPiKvFormat fmt, void *ds
 int tripi_kv_had_dequant_head(const void *src, int D, TriPiKvFormat fmt, float *dst);
 
 // Direct rotated-domain dot product: dot(q_rot, dequant_rotated(k_comp)).
-// For HAD3/HAD4, q_rot must already be FWHT-rotated.
+// For HAD3/HAD4, q_rot must already be rotated with tripi_kv_had_rot_fwd().
 // For F16/Q8_0/Q4_0, q_rot is the unrotated query vector.
 // Returns 0.0f on invalid arguments.
 float tripi_kv_had_dot_q_k(
@@ -52,13 +67,15 @@ float tripi_kv_had_dot_q_k(
 );
 
 // Direct rotated-domain weighted accumulation: o_rot[i] += weight * dequant_rotated(v_comp)[i].
-// For HAD3/HAD4, caller inverse-rotates o_rot once after accumulating all cold tokens.
-// No-op on invalid arguments.
+// For HAD3/HAD4, caller inverse-rotates o_rot once with tripi_kv_had_rot_inv()
+// after accumulating all cold tokens. No-op on invalid arguments.
 void tripi_kv_had_axpy_v(
     float *o_rot, float weight, const void *v_comp, int D, TriPiKvFormat fmt
 );
 
-// Hybrid KV Cache: exact BF16 recent-token ring + compressed cold archive.
+// Hybrid KV Cache: pinned exact BF16 attention-sink region [0..sink_cap) +
+// compressed cold archive [sink_cap..sink_cap+cold_len) +
+// exact BF16 recent-token ring [sink_cap+cold_len..len).
 typedef struct {
     uint32_t      kv_heads;
     uint32_t      head_dim;
@@ -69,7 +86,8 @@ typedef struct {
     TriPiKvFormat k_cold_fmt;
     TriPiKvFormat v_cold_fmt;
 
-    // Cold compressed archive: [0 .. cold_len - 1]
+    // Cold compressed archive: logical [sink_cap .. sink_cap + cold_len - 1]
+    // stored at cold indices [0 .. cold_len - 1]
     uint8_t      *k_cold_data;
     uint8_t      *v_cold_data;
     size_t        k_cold_head_stride;
@@ -79,7 +97,8 @@ typedef struct {
     size_t        v_cold_token_stride;
     size_t        v_cold_bytes;
 
-    // Hot exact BF16 recent-token ring: [cold_len .. len - 1] mapped to slot (pos % recent_cap)
+    // Hot exact BF16 recent-token ring: logical [sink_cap + cold_len .. len - 1]
+    // mapped to slot ((pos - sink_cap) % recent_cap)
     uint16_t     *k_hot_data;
     uint16_t     *v_hot_data;
     size_t        hot_head_stride;   // head_dim (uint16_t elements)
@@ -89,12 +108,46 @@ typedef struct {
 
     uint32_t      len;
     uint32_t      cold_len;
+
+    // Pinned exact BF16 attention-sink region: logical [0 .. min(len, sink_cap) - 1].
+    // Tokens in [0 .. sink_cap) are never evicted into cold quantization.
+    uint32_t      sink_cap;
+    uint16_t     *k_sink_data;
+    uint16_t     *v_sink_data;
+    size_t        k_sink_bytes;
+    size_t        v_sink_bytes;
+
+    // Page-rounded anonymous mmap sizes for lazy backing + MADV_DONTNEED on reset.
+    size_t        k_cold_map_bytes;
+    size_t        v_cold_map_bytes;
+    size_t        k_hot_map_bytes;
+    size_t        v_hot_map_bytes;
+    size_t        k_sink_map_bytes;
+    size_t        v_sink_map_bytes;
 } TriPiKvHybridCache;
 
-// Initialize hybrid KV cache.
-// recent_cap == 0 stores all tokens directly in the cold archive.
+// Initialize hybrid KV cache with explicit pinned BF16 attention-sink capacity sink_cap.
+// Logical positions partition as:
+//   [0 .. min(len, sink_cap))            -> pinned exact BF16 attention sinks (never quantized)
+//   [sink_cap .. sink_cap + cold_len)    -> compressed cold archive
+//   [sink_cap + cold_len .. len)         -> exact BF16 recent-token ring
 // Passing k_cold_fmt == TRIPI_KV_K8V4_HAD && v_cold_fmt == TRIPI_KV_K8V4_HAD
 // automatically selects K=TRIPI_KV_Q8_0, V=TRIPI_KV_HAD4.
+// Returns 0 on success, -1 on invalid args, -2 on OOM.
+int tripi_kv_hybrid_init_ex(
+    TriPiKvHybridCache *cache,
+    uint32_t            kv_heads,
+    uint32_t            head_dim,
+    uint32_t            capacity_tokens,
+    uint32_t            sink_cap,
+    uint32_t            recent_cap,
+    TriPiKvFormat       k_cold_fmt,
+    TriPiKvFormat       v_cold_fmt
+);
+
+// Initialize hybrid KV cache with default pinned BF16 attention sinks:
+//   - recent_cap > 0: pins TRIPI_KV_HYBRID_DEFAULT_SINK_CAP (16) BF16 sink tokens [0..16)
+//   - recent_cap == 0: pure cold archive (sink_cap = 0, all tokens stored directly in cold)
 // Returns 0 on success, -1 on invalid args, -2 on OOM.
 int tripi_kv_hybrid_init(
     TriPiKvHybridCache *cache,

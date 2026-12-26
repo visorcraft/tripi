@@ -1541,10 +1541,12 @@ void v4_moe_int_shrink_virtual_states(TriPiV4Moe *m) {
     v4_moe_int_loopres_free_buffers(m);
     if (old_nl_mem > nl) {
         for (int l = nl; l < old_nl_mem; l++) {
-            if (m->k_cache)    { free(m->k_cache[l]);    m->k_cache[l]    = NULL; }
-            if (m->v_cache)    { free(m->v_cache[l]);    m->v_cache[l]    = NULL; }
-            if (m->conv_state) { free(m->conv_state[l]); m->conv_state[l] = NULL; }
-            if (m->gdn_state)  { free(m->gdn_state[l]);  m->gdn_state[l]  = NULL; }
+            size_t mb = m->kv_map_bytes ? m->kv_map_bytes[l] : 0u;
+            if (m->k_cache)      { tripi_anon_kv_free(m->k_cache[l], mb); m->k_cache[l] = NULL; }
+            if (m->v_cache)      { tripi_anon_kv_free(m->v_cache[l], mb); m->v_cache[l] = NULL; }
+            if (m->kv_map_bytes) { m->kv_map_bytes[l] = 0u; }
+            if (m->conv_state)   { free(m->conv_state[l]); m->conv_state[l] = NULL; }
+            if (m->gdn_state)    { free(m->gdn_state[l]);  m->gdn_state[l]  = NULL; }
         }
     }
     m->nl_mem = nl;
@@ -1592,19 +1594,21 @@ int tripi_v4_moe_set_loopres(TriPiV4Moe *m, const TriPiV4LoopResSpec *spec) {
     const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
     const size_t kv_rb = v4_kv_row_bytes(s->NKV, s->HD, m->kv_type);
 
-    uint8_t **nk = (uint8_t **)calloc((size_t)new_nl_mem, sizeof(uint8_t *));
-    uint8_t **nv = (uint8_t **)calloc((size_t)new_nl_mem, sizeof(uint8_t *));
-    float   **nc = (float   **)calloc((size_t)new_nl_mem, sizeof(float   *));
-    float   **ng = (float   **)calloc((size_t)new_nl_mem, sizeof(float   *));
-    if (!nk || !nv || !nc || !ng) {
-        free(nk); free(nv); free(nc); free(ng);
+    uint8_t **nk  = (uint8_t **)calloc((size_t)new_nl_mem, sizeof(uint8_t *));
+    uint8_t **nv  = (uint8_t **)calloc((size_t)new_nl_mem, sizeof(uint8_t *));
+    size_t   *nmb = (size_t   *)calloc((size_t)new_nl_mem, sizeof(size_t));
+    float   **nc  = (float   **)calloc((size_t)new_nl_mem, sizeof(float   *));
+    float   **ng  = (float   **)calloc((size_t)new_nl_mem, sizeof(float   *));
+    if (!nk || !nv || !nmb || !nc || !ng) {
+        free(nk); free(nv); free(nmb); free(nc); free(ng);
         return -1;
     }
     for (int l = 0; l < nl; l++) {
-        nk[l] = m->k_cache[l];
-        nv[l] = m->v_cache[l];
-        nc[l] = m->conv_state[l];
-        ng[l] = m->gdn_state[l];
+        nk[l]  = m->k_cache[l];
+        nv[l]  = m->v_cache[l];
+        nmb[l] = m->kv_map_bytes ? m->kv_map_bytes[l] : 0u;
+        nc[l]  = m->conv_state[l];
+        ng[l]  = m->gdn_state[l];
     }
     int alloc_err = 0;
     for (int lm = nl; lm < new_nl_mem; lm++) {
@@ -1625,27 +1629,30 @@ int tripi_v4_moe_set_loopres(TriPiV4Moe *m, const TriPiV4LoopResSpec *spec) {
         } else {
             const int cap_l = v4_moe_layer_kv_cap(m, &m->layers[pl]);
             const size_t kv_bytes_l = (size_t)cap_l * kv_rb;
-            nk[lm] = (uint8_t *)v4_aligned_alloc(kv_bytes_l);
-            nv[lm] = (uint8_t *)v4_aligned_alloc(kv_bytes_l);
+            size_t mb_k = 0u, mb_v = 0u;
+            nk[lm] = (uint8_t *)tripi_anon_kv_alloc(kv_bytes_l, &mb_k);
+            nv[lm] = (uint8_t *)tripi_anon_kv_alloc(kv_bytes_l, &mb_v);
+            nmb[lm] = mb_k ? mb_k : mb_v;
             if (!nk[lm] || !nv[lm]) { alloc_err = 1; break; }
-            memset(nk[lm], 0, kv_bytes_l);
-            memset(nv[lm], 0, kv_bytes_l);
         }
     }
     const int def_cap = (m->max_pf < TRIPI_V4_MOE_LOOPRES_DEF_CAP) ? m->max_pf : TRIPI_V4_MOE_LOOPRES_DEF_CAP;
     if (alloc_err || v4_loopres_alloc_bank_buffers(m, num_bank, def_cap, H, spec->query_rank) != 0) {
         for (int lm = nl; lm < new_nl_mem; lm++) {
-            free(nk[lm]); free(nv[lm]); free(nc[lm]); free(ng[lm]);
+            tripi_anon_kv_free(nk[lm], nmb[lm]);
+            tripi_anon_kv_free(nv[lm], nmb[lm]);
+            free(nc[lm]); free(ng[lm]);
         }
-        free(nk); free(nv); free(nc); free(ng);
+        free(nk); free(nv); free(nmb); free(nc); free(ng);
         v4_moe_int_loopres_free_buffers(m);
         return -1;
     }
 
-    free(m->k_cache);    m->k_cache    = nk;
-    free(m->v_cache);    m->v_cache    = nv;
-    free(m->conv_state); m->conv_state = nc;
-    free(m->gdn_state);  m->gdn_state  = ng;
+    free(m->k_cache);      m->k_cache      = nk;
+    free(m->v_cache);      m->v_cache      = nv;
+    free(m->kv_map_bytes); m->kv_map_bytes = nmb;
+    free(m->conv_state);   m->conv_state   = nc;
+    free(m->gdn_state);    m->gdn_state    = ng;
 
     m->nl_mem                 = new_nl_mem;
     m->loopres_spec           = *spec;

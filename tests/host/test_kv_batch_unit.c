@@ -468,6 +468,13 @@ static void test_x3_heterogeneous_slot_pool_oom_bounds_rollback(void) {
     CHECK(tripi_kv_slot_pool_reset_slot(pool, h2) == TRIPI_KV_OK, "reset h2");
     CHECK(tripi_kv_slot_pool_inspect(pool, h2, &info) == TRIPI_KV_OK && info.cur_pos == 0u,
           "reset must clear cur_pos");
+    /* Verify lazy anonymous mmap backing + MADV_DONTNEED reset zero-fills touched pages cleanly */
+    CHECK(tripi_kv_slot_pool_write_byte(pool, h2, 4096u, 0x7Eu) == TRIPI_KV_OK, "write h2 page1");
+    CHECK(tripi_kv_slot_pool_read_byte(pool, h2, 4096u, &rb) == TRIPI_KV_OK && rb == 0x7Eu,
+          "read h2 page1=0x7E");
+    CHECK(tripi_kv_slot_pool_reset_slot(pool, h2) == TRIPI_KV_OK, "reset h2 after touch");
+    CHECK(tripi_kv_slot_pool_read_byte(pool, h2, 4096u, &rb) == TRIPI_KV_OK && rb == 0x00u,
+          "h2 page1 zeroed after MADV_DONTNEED reset");
 
     /* Free h1 -> frees bytes -> now h3 (had3) fits cleanly; stale h1 rejected */
     CHECK(tripi_kv_slot_pool_free(pool, h1) == TRIPI_KV_OK, "free h1");

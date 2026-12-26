@@ -586,9 +586,11 @@ static int v4_moe_realloc_kv_caches(TriPiV4Moe *m, int kv_type, int window, int 
     const int nl_mem = v4_moe_nl_mem(m);
     uint8_t **new_k = (uint8_t **)calloc((size_t)nl_mem, sizeof(uint8_t *));
     uint8_t **new_v = (uint8_t **)calloc((size_t)nl_mem, sizeof(uint8_t *));
-    if (!new_k || !new_v) {
+    size_t   *new_mb = (size_t *)calloc((size_t)nl_mem, sizeof(size_t));
+    if (!new_k || !new_v || !new_mb) {
         free(new_k);
         free(new_v);
+        free(new_mb);
         return -4;
     }
     for (int l = 0; l < nl_mem; l++) {
@@ -596,34 +598,44 @@ static int v4_moe_realloc_kv_caches(TriPiV4Moe *m, int kv_type, int window, int 
         if (!v4_moe_layer_has_kv(m->layers[pl].is_conv)) continue;
         const int cap_l = m->layers[pl].is_swa ? ((m->swa_ring_cap > 0) ? m->swa_ring_cap : s->tmax) : phys_cap;
         if (cap_l <= 0 || (size_t)cap_l > SIZE_MAX / rb) {
-            for (int j = 0; j < l; j++) { free(new_k[j]); free(new_v[j]); }
-            free(new_k); free(new_v);
+            for (int j = 0; j < l; j++) {
+                tripi_anon_kv_free(new_k[j], new_mb[j]);
+                tripi_anon_kv_free(new_v[j], new_mb[j]);
+            }
+            free(new_k); free(new_v); free(new_mb);
             return -4;
         }
         const size_t bytes_l = (size_t)cap_l * rb;
-        uint8_t *nk = (uint8_t *)v4_aligned_alloc(bytes_l);
-        uint8_t *nv = (uint8_t *)v4_aligned_alloc(bytes_l);
+        size_t mb_k = 0u, mb_v = 0u;
+        uint8_t *nk = (uint8_t *)tripi_anon_kv_alloc(bytes_l, &mb_k);
+        uint8_t *nv = (uint8_t *)tripi_anon_kv_alloc(bytes_l, &mb_v);
         if (!nk || !nv) {
-            free(nk); free(nv);
-            for (int j = 0; j < l; j++) { free(new_k[j]); free(new_v[j]); }
-            free(new_k); free(new_v);
+            tripi_anon_kv_free(nk, mb_k);
+            tripi_anon_kv_free(nv, mb_v);
+            for (int j = 0; j < l; j++) {
+                tripi_anon_kv_free(new_k[j], new_mb[j]);
+                tripi_anon_kv_free(new_v[j], new_mb[j]);
+            }
+            free(new_k); free(new_v); free(new_mb);
             return -4;
         }
-        memset(nk, 0, bytes_l);
-        memset(nv, 0, bytes_l);
         new_k[l] = nk;
         new_v[l] = nv;
+        new_mb[l] = mb_k;
     }
     for (int l = 0; l < nl_mem; l++) {
         const int pl = v4_moe_phys_layer(m, l);
         if (!v4_moe_layer_has_kv(m->layers[pl].is_conv)) continue;
-        free(m->k_cache[l]);
-        free(m->v_cache[l]);
+        size_t old_mb = m->kv_map_bytes ? m->kv_map_bytes[l] : 0u;
+        tripi_anon_kv_free(m->k_cache[l], old_mb);
+        tripi_anon_kv_free(m->v_cache[l], old_mb);
         m->k_cache[l] = new_k[l];
         m->v_cache[l] = new_v[l];
+        if (m->kv_map_bytes) m->kv_map_bytes[l] = new_mb[l];
     }
     free(new_k);
     free(new_v);
+    free(new_mb);
     m->kv_type = kv_type;
     m->kv_window = eff_win;
     m->kv_sinks = eff_sinks;
@@ -671,8 +683,9 @@ void tripi_v4_moe_destroy(TriPiV4Moe *m) {
     v4_moe_int_free_spec_and_snap(m, nl_mem);
     v4_moe_int_loopres_free_buffers(m);
     for (int l = 0; l < nl_mem; l++) {
-        if (m->k_cache)        free(m->k_cache[l]);
-        if (m->v_cache)        free(m->v_cache[l]);
+        size_t mb = m->kv_map_bytes ? m->kv_map_bytes[l] : 0u;
+        if (m->k_cache)        tripi_anon_kv_free(m->k_cache[l], mb);
+        if (m->v_cache)        tripi_anon_kv_free(m->v_cache[l], mb);
         if (m->conv_state)     free(m->conv_state[l]);
         if (m->gdn_state)      free(m->gdn_state[l]);
         if (m->zaya_spec_qk)   free(m->zaya_spec_qk[l]);
@@ -682,7 +695,7 @@ void tripi_v4_moe_destroy(TriPiV4Moe *m) {
         if (m->router_bf16) free(m->router_bf16[l]);
         if (m->cca_grp_f16) free(m->cca_grp_f16[l]);
     }
-    free(m->k_cache); free(m->v_cache); free(m->conv_state); free(m->gdn_state); free(m->router_bf16);
+    free(m->k_cache); free(m->v_cache); free(m->kv_map_bytes); free(m->conv_state); free(m->gdn_state); free(m->router_bf16);
     free(m->cca_grp_f16); free(m->zaya_spec_qk); free(m->zaya_spec_vdel);
     free(m->cca_qk_raw); free(m->cca_dw_out); free(m->cca_grp_out); free(m->cca_v_tmp);
     free(m->zaya_router_state); free(m->zaya_router_tmp1); free(m->zaya_router_tmp2);
@@ -798,12 +811,13 @@ int tripi_v4_moe_create_kv(
     v4_moe_compute_kv_layout(tmax, m->max_pf, m->kv_window, m->kv_sinks,
                              &m->kv_phys_cap, &m->kv_ring_cap, &m->kv_ring_sinks);
 
-    m->k_cache     = (uint8_t  **)calloc((size_t)nl_mem, sizeof(uint8_t  *));
-    m->v_cache     = (uint8_t  **)calloc((size_t)nl_mem, sizeof(uint8_t  *));
-    m->conv_state  = (float    **)calloc((size_t)nl_mem, sizeof(float    *));
-    m->gdn_state   = (float    **)calloc((size_t)nl_mem, sizeof(float    *));
-    m->router_bf16 = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
-    if (!m->k_cache || !m->v_cache || !m->conv_state || !m->gdn_state || !m->router_bf16) goto fail;
+    m->k_cache      = (uint8_t  **)calloc((size_t)nl_mem, sizeof(uint8_t  *));
+    m->v_cache      = (uint8_t  **)calloc((size_t)nl_mem, sizeof(uint8_t  *));
+    m->kv_map_bytes = (size_t    *)calloc((size_t)nl_mem, sizeof(size_t));
+    m->conv_state   = (float    **)calloc((size_t)nl_mem, sizeof(float    *));
+    m->gdn_state    = (float    **)calloc((size_t)nl_mem, sizeof(float    *));
+    m->router_bf16  = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
+    if (!m->k_cache || !m->v_cache || !m->kv_map_bytes || !m->conv_state || !m->gdn_state || !m->router_bf16) goto fail;
 
     if (has_cca) {
         m->cca_grp_f16    = (uint16_t **)calloc((size_t)nl, sizeof(uint16_t *));
@@ -863,11 +877,11 @@ int tripi_v4_moe_create_kv(
             const int cap_l = v4_moe_layer_kv_cap(m, &m->layers[pl]);
             if (cap_l <= 0 || (size_t)cap_l > SIZE_MAX / kv_rb) goto fail;
             const size_t kv_bytes_l = (size_t)cap_l * kv_rb;
-            m->k_cache[l] = (uint8_t *)v4_aligned_alloc(kv_bytes_l);
-            m->v_cache[l] = (uint8_t *)v4_aligned_alloc(kv_bytes_l);
+            size_t mb_k = 0u, mb_v = 0u;
+            m->k_cache[l] = (uint8_t *)tripi_anon_kv_alloc(kv_bytes_l, &mb_k);
+            m->v_cache[l] = (uint8_t *)tripi_anon_kv_alloc(kv_bytes_l, &mb_v);
+            m->kv_map_bytes[l] = mb_k ? mb_k : mb_v;
             if (!m->k_cache[l] || !m->v_cache[l]) goto fail;
-            memset(m->k_cache[l], 0, kv_bytes_l);
-            memset(m->v_cache[l], 0, kv_bytes_l);
         }
     }
 
@@ -1027,6 +1041,10 @@ void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
             if (m->gdn_state[l])  memset(m->gdn_state[l],  0, (size_t)m->spec.gdn_nv * (size_t)m->spec.gdn_dk * (size_t)m->spec.gdn_dv * sizeof(float));
         } else if (m->layers[pl].is_conv == 3 && m->conv_state[l]) {
             memset(m->conv_state[l], 0, (size_t)m->cca_state_floats * sizeof(float));
+        }
+        if (v4_moe_layer_has_kv(m->layers[pl].is_conv) && m->kv_map_bytes && m->kv_map_bytes[l] > 0u) {
+            if (m->k_cache && m->k_cache[l]) tripi_anon_kv_dontneed(m->k_cache[l], m->kv_map_bytes[l]);
+            if (m->v_cache && m->v_cache[l]) tripi_anon_kv_dontneed(m->v_cache[l], m->kv_map_bytes[l]);
         }
     }
     m->zaya_canvas_start = 0;

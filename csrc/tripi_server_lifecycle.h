@@ -305,6 +305,7 @@ typedef struct {
     int    (*mkkv_tokens)(void *handle);
     double (*mkkv_dequant_ms)(void *handle);
     double (*mkkv_inject_ms)(void *handle);
+    bool   (*was_hybrid_restored)(void *handle);
 } TriPiSsePumpSource;
 
 typedef struct {

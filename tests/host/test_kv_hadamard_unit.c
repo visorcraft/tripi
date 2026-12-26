@@ -2,6 +2,10 @@
  * Host unit test for Hadamard-rotated KV quantization (HAD3, HAD4, K8V4_HAD)
  * and exact BF16 recent-token ring hybrid KV cache (TriPiKvHybridCache).
  */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include "tripi_anon_kv.h"
 #include "tripi_kv.h"
 #include "tripi_kv_hadamard.h"
 
@@ -10,6 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -170,7 +177,7 @@ static void test_rotated_domain_kernels(void) {
         k[i] = rng_gauss(&rng);
         v[i] = rng_gauss(&rng);
     }
-    tripi_fwht_inplace(q_rot, D);
+    tripi_kv_had_rot_fwd(q_rot, D);
 
     const TriPiKvFormat fmts[] = {
         TRIPI_KV_HAD3, TRIPI_KV_HAD4, TRIPI_KV_Q8_0, TRIPI_KV_Q4_0, TRIPI_KV_F16
@@ -193,7 +200,7 @@ static void test_rotated_domain_kernels(void) {
         memset(o_direct, 0, sizeof(o_direct));
         float w = 0.37f;
         tripi_kv_had_axpy_v(o_direct, w, v_buf, D, fmt);
-        if (is_rot) tripi_fwht_inplace(o_direct, D);
+        if (is_rot) tripi_kv_had_rot_inv(o_direct, D);
         float max_v_err = 0.0f;
         for (int i = 0; i < D; i++) {
             float e = fabsf(o_direct[i] - w * v_dq[i]);
@@ -410,8 +417,27 @@ static void test_hybrid_cache_3000_tokens(void) {
             }
         }
         CHECK(cache.len == T, "%s len == %u (got %u)", modes[m].name, T, cache.len);
-        CHECK(cache.cold_len == T - recent_cap, "%s cold_len == %u (got %u)",
-              modes[m].name, T - recent_cap, cache.cold_len);
+        CHECK(cache.sink_cap == TRIPI_KV_HYBRID_DEFAULT_SINK_CAP,
+              "%s default sink_cap == %u (got %u)", modes[m].name,
+              TRIPI_KV_HYBRID_DEFAULT_SINK_CAP, cache.sink_cap);
+        CHECK(cache.cold_len == T - cache.sink_cap - recent_cap, "%s cold_len == %u (got %u)",
+              modes[m].name, T - cache.sink_cap - recent_cap, cache.cold_len);
+
+        // Verify pinned BF16 attention-sink tokens [0..sink_cap) survived 3000 appends unquantized
+        for (uint32_t s = 0u; s < cache.sink_cap; s++) {
+            float rk[256], rv[256];
+            CHECK(tripi_kv_hybrid_read_row(&cache, s, rk, rv) == 0, "%s read sink %u", modes[m].name, s);
+            const float *ek = k_all + (size_t)s * kv_heads * D;
+            const float *ev = v_all + (size_t)s * kv_heads * D;
+            float max_err = 0.0f;
+            for (uint32_t j = 0u; j < kv_heads * D; j++) {
+                float e1 = fabsf(rk[j] - ek[j]);
+                float e2 = fabsf(rv[j] - ev[j]);
+                if (e1 > max_err) max_err = e1;
+                if (e2 > max_err) max_err = e2;
+            }
+            CHECK(max_err < 0.02f, "%s sink %u stayed exact BF16 (max_err=%.4f)", modes[m].name, s, max_err);
+        }
 
         float out0[128], out1[128];
         CHECK(tripi_kv_hybrid_attn_head(&cache, 0u, q, scale, out0) == 0, "%s attn head 0", modes[m].name);
@@ -426,7 +452,7 @@ static void test_hybrid_cache_3000_tokens(void) {
 
         // Speculative rollback inside hot ring: 3000 -> 2990
         CHECK(tripi_kv_hybrid_rollback(&cache, 2990u) == 0, "%s rollback 3000->2990", modes[m].name);
-        CHECK(cache.len == 2990u && cache.cold_len == T - recent_cap,
+        CHECK(cache.len == 2990u && cache.cold_len == T - cache.sink_cap - recent_cap,
               "%s rollback hot state ok", modes[m].name);
         float ref_2990[128], out_2990[128];
         ref_attn_head(k_all, v_all, 2990u, kv_heads, 0u, D, q, scale, ref_2990);
@@ -462,15 +488,16 @@ static void test_hybrid_cache_3000_tokens(void) {
                   "%s compacted row %d exact bit-for-bit BF16 match", modes[m].name, i);
         }
 
-        // Rollback across hot/cold boundary: 2996 -> 2000
-        CHECK(tripi_kv_hybrid_rollback(&cache, 2000u) == 0, "%s rollback 2996->2000", modes[m].name);
-        CHECK(cache.len == 2000u && cache.cold_len == 2000u,
-              "%s rollback across boundary cold_len==2000", modes[m].name);
-        float ref_2000[128], out_2000[128];
-        ref_attn_head(k_all, v_all, 2000u, kv_heads, 0u, D, q, scale, ref_2000);
-        CHECK(tripi_kv_hybrid_attn_head(&cache, 0u, q, scale, out_2000) == 0, "%s attn at 2000", modes[m].name);
-        float cos_2000 = vec_cosine(ref_2000, out_2000, (int)D);
-        CHECK(cos_2000 >= modes[m].min_cos - 0.002f, "%s rollback-2000 cos=%.6f", modes[m].name, cos_2000);
+        // Rollback across hot/cold boundary: 2996 -> 1500 (strictly inside cold archive, keeping sinks pinned)
+        CHECK(tripi_kv_hybrid_rollback(&cache, 1500u) == 0, "%s rollback 2996->1500", modes[m].name);
+        CHECK(cache.len == 1500u && cache.cold_len == 1500u - cache.sink_cap,
+              "%s rollback across boundary cold_len==%u (got %u)",
+              modes[m].name, 1500u - cache.sink_cap, cache.cold_len);
+        float ref_1500[128], out_1500[128];
+        ref_attn_head(k_all, v_all, 1500u, kv_heads, 0u, D, q, scale, ref_1500);
+        CHECK(tripi_kv_hybrid_attn_head(&cache, 0u, q, scale, out_1500) == 0, "%s attn at 1500", modes[m].name);
+        float cos_1500 = vec_cosine(ref_1500, out_1500, (int)D);
+        CHECK(cos_1500 >= modes[m].min_cos - 0.002f, "%s rollback-1500 cos=%.6f", modes[m].name, cos_1500);
 
         tripi_kv_hybrid_free(&cache);
     }
@@ -538,12 +565,286 @@ static void test_error_handling(void) {
     tripi_kv_hybrid_free(NULL);
 }
 
+static void test_had3_norm_matching(void) {
+    uint64_t rng = 0x13572468ABCDE001ULL;
+    const int D = 128;
+    float x[128], dq[128];
+    uint8_t buf[64];
+
+    // 1. All-zero vector -> exact zero output (no NaN / div-by-zero)
+    memset(x, 0, sizeof(x));
+    CHECK(tripi_kv_had_quant_head(x, D, TRIPI_KV_HAD3, buf) == 0, "HAD3 zero quant");
+    CHECK(tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD3, dq) == 0, "HAD3 zero dequant");
+    float zero_err = 0.0f;
+    for (int i = 0; i < D; i++) zero_err += fabsf(dq[i]);
+    CHECK(zero_err == 0.0f, "HAD3 zero vector exact 0.0 (err=%g)", zero_err);
+
+    // 2. Norm preservation across Gaussian, heavy-tailed, and constant-outlier inputs
+    float max_rel_norm_err = 0.0f;
+    for (int t = 0; t < 40; t++) {
+        for (int i = 0; i < D; i++) {
+            float v = rng_gauss(&rng);
+            if (t % 3 == 1 && i == (t % D)) v *= 40.0f;       // sharp outlier
+            else if (t % 3 == 2)            v = 0.5f + 0.1f * v; // biased non-zero-mean
+            x[i] = v;
+        }
+        CHECK(tripi_kv_had_quant_head(x, D, TRIPI_KV_HAD3, buf) == 0, "HAD3 norm quant t=%d", t);
+        CHECK(tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD3, dq) == 0, "HAD3 norm dequant t=%d", t);
+        float n_in = sqrtf(vec_dot(x, x, D));
+        float n_out = sqrtf(vec_dot(dq, dq, D));
+        float rel = fabsf(n_out - n_in) / (n_in + 1e-12f);
+        if (rel > max_rel_norm_err) max_rel_norm_err = rel;
+    }
+    printf("[HAD3 norm-match D=128] max_rel_l2_err=%.5f\n", max_rel_norm_err);
+    CHECK(max_rel_norm_err < 0.005f, "HAD3 norm-match L2 preservation rel_err=%.5f >= 0.005", max_rel_norm_err);
+
+    // Extreme finite rotated-domain spike where sigma / rms(c) exceeds FP16 max (65504.0f):
+    // y[0] = 500000 -> sigma ~ 44194, rms(c) ~ 0.31 -> sigma / rms(c) ~ 142792 > 65504.
+    // Must clamp cleanly to FP16 max without producing +/-Inf or NaN on dequant.
+    memset(x, 0, sizeof(x));
+    x[0] = 500000.0f;
+    CHECK(tripi_kv_had_rot_inv(x, D) == 0, "HAD3 overflow rot_inv prep");
+    CHECK(tripi_kv_had_quant_head(x, D, TRIPI_KV_HAD3, buf) == 0, "HAD3 overflow quant");
+    CHECK(tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD3, dq) == 0, "HAD3 overflow dequant");
+    float max_abs = 0.0f;
+    for (int i = 0; i < D; i++) {
+        CHECK(isfinite(dq[i]), "HAD3 large-scale dequant produced non-finite dq[%d]=%g", i, dq[i]);
+        if (fabsf(dq[i]) > max_abs) max_abs = fabsf(dq[i]);
+    }
+    CHECK(max_abs > 1000.0f, "HAD3 large-scale dequant unexpectedly collapsed: max_abs=%g", max_abs);
+}
+
+static void test_had4_symmetric_no_clip(void) {
+    // Construct a rotated-domain vector with symmetric +/-amax extremes in every 32-elem block.
+    // Under asymmetric Q4_0 (d = vmax_signed / -8), the opposite tail clips at +7 (12.5% error!).
+    // Under symmetric HAD4 (d = amax / 7, q in [-7, +7]), BOTH +amax and -amax recover with < 0.2% error!
+    const int D = 128;
+    float y_target[128], x[128], dq[128], y_dq[128];
+    uint8_t buf[128];
+
+    for (int i = 0; i < D; i++) {
+        y_target[i] = 0.15f * sinf((float)i * 0.31f);
+    }
+    // Put exact +4.0f and -4.0f extremes inside each 32-element block in rotated domain
+    for (int b = 0; b < D / 32; b++) {
+        y_target[b * 32 + 0]  = +4.0f;
+        y_target[b * 32 + 17] = -4.0f;
+    }
+    // Inverse-rotate to get input x such that R_fwd(x) == y_target
+    memcpy(x, y_target, sizeof(x));
+    CHECK(tripi_kv_had_rot_inv(x, D) == 0, "HAD4 rot_inv prep");
+
+    CHECK(tripi_kv_had_quant_head(x, D, TRIPI_KV_HAD4, buf) == 0, "HAD4 quant symmetric extremes");
+    CHECK(tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD4, dq) == 0, "HAD4 dequant symmetric extremes");
+    memcpy(y_dq, dq, sizeof(y_dq));
+    CHECK(tripi_kv_had_rot_fwd(y_dq, D) == 0, "HAD4 rot_fwd check");
+
+    float max_pos_err = 0.0f, max_neg_err = 0.0f;
+    for (int b = 0; b < D / 32; b++) {
+        float ep = fabsf(y_dq[b * 32 + 0]  - 4.0f);
+        float en = fabsf(y_dq[b * 32 + 17] - (-4.0f));
+        if (ep > max_pos_err) max_pos_err = ep;
+        if (en > max_neg_err) max_neg_err = en;
+    }
+    printf("[HAD4 symmetric +/-4.0] max_pos_err=%.5f max_neg_err=%.5f\n", max_pos_err, max_neg_err);
+    CHECK(max_pos_err < 0.01f && max_neg_err < 0.01f,
+          "HAD4 symmetric extremes clipped: pos_err=%.5f neg_err=%.5f", max_pos_err, max_neg_err);
+}
+
+static void test_sign_flip_and_walsh_outliers(void) {
+    uint64_t rng = 0x55AA33CC77EE1199ULL;
+    const int dims[] = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048 };
+    for (size_t di = 0; di < sizeof(dims) / sizeof(dims[0]); di++) {
+        int D = dims[di];
+        float *a = (float *)malloc((size_t)D * sizeof(float));
+        float *b = (float *)malloc((size_t)D * sizeof(float));
+        float *a0 = (float *)malloc((size_t)D * sizeof(float));
+        CHECK(a && b && a0, "alloc D=%d", D);
+        if (!a || !b || !a0) { free(a); free(b); free(a0); continue; }
+        for (int i = 0; i < D; i++) {
+            a[i] = a0[i] = rng_gauss(&rng);
+            b[i] = rng_gauss(&rng);
+        }
+        float dot_before = vec_dot(a, b, D);
+        CHECK(tripi_kv_had_rot_fwd(a, D) == 0, "rot_fwd D=%d", D);
+        CHECK(tripi_kv_had_rot_fwd(b, D) == 0, "rot_fwd b D=%d", D);
+        float dot_after = vec_dot(a, b, D);
+        CHECK(fabsf(dot_after - dot_before) < 1e-3f * (float)D,
+              "rot_fwd inner product D=%d: %.5f vs %.5f", D, dot_before, dot_after);
+        CHECK(tripi_kv_had_rot_inv(a, D) == 0, "rot_inv D=%d", D);
+        float max_err = 0.0f;
+        for (int i = 0; i < D; i++) {
+            float e = fabsf(a[i] - a0[i]);
+            if (e > max_err) max_err = e;
+        }
+        CHECK(max_err < 1e-5f, "rot_inv(rot_fwd(x)) D=%d max_err=%.3e", D, max_err);
+        free(a); free(b); free(a0);
+    }
+
+    // Constant vector [1, 1, ..., 1]: plain FWHT concentrates ALL energy into index 0 (= sqrt(128) = 11.31).
+    // With deterministic +/-1 sign flip before FWHT, energy spreads evenly (max |y_i| <= 3.5) and
+    // both HAD3 and HAD4 achieve high round-trip cosine fidelity!
+    const int D = 128;
+    float ones[128], y[128], dq3[128], dq4[128];
+    uint8_t buf[128];
+    for (int i = 0; i < D; i++) ones[i] = 1.0f;
+    memcpy(y, ones, sizeof(ones));
+    CHECK(tripi_kv_had_rot_fwd(y, D) == 0, "rot_fwd constant vector");
+    float max_peak = 0.0f;
+    for (int i = 0; i < D; i++) {
+        if (fabsf(y[i]) > max_peak) max_peak = fabsf(y[i]);
+    }
+    CHECK(tripi_kv_had_quant_head(ones, D, TRIPI_KV_HAD3, buf) == 0 &&
+          tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD3, dq3) == 0, "HAD3 constant roundtrip");
+    CHECK(tripi_kv_had_quant_head(ones, D, TRIPI_KV_HAD4, buf) == 0 &&
+          tripi_kv_had_dequant_head(buf, D, TRIPI_KV_HAD4, dq4) == 0, "HAD4 constant roundtrip");
+    float cos3 = vec_cosine(ones, dq3, D);
+    float cos4 = vec_cosine(ones, dq4, D);
+    printf("[Walsh constant D=128] signed_peak=%.2f (vs plain 11.31) | HAD3_cos=%.5f | HAD4_cos=%.5f\n",
+           max_peak, cos3, cos4);
+    CHECK(max_peak < 3.5f, "signed Hadamard peak %.2f >= 3.5", max_peak);
+    CHECK(cos3 > 0.985f, "HAD3 constant vector cos=%.5f <= 0.985", cos3);
+    CHECK(cos4 > 0.995f, "HAD4 constant vector cos=%.5f <= 0.995", cos4);
+
+    // Invalid args
+    float tmp[8] = { 0 };
+    CHECK(tripi_kv_had_sign_flip_inplace(NULL, 8) < 0, "sign_flip NULL rejected");
+    CHECK(tripi_kv_had_sign_flip_inplace(tmp, 0) < 0, "sign_flip D=0 rejected");
+    CHECK(tripi_kv_had_rot_fwd(tmp, 12) < 0, "rot_fwd non-pow2 rejected");
+    CHECK(tripi_kv_had_rot_inv(tmp, 12) < 0, "rot_inv non-pow2 rejected");
+}
+
+static void test_hybrid_pinned_sinks(void) {
+    uint64_t rng = 0x778899AABBCCDDEEULL;
+    const uint32_t kv_heads = 2u, D = 64u, sink_cap = 32u, recent_cap = 64u, T = 512u;
+    const float scale = 1.0f / sqrtf((float)D);
+
+    float *k_all = (float *)malloc((size_t)T * kv_heads * D * sizeof(float));
+    float *v_all = (float *)malloc((size_t)T * kv_heads * D * sizeof(float));
+    CHECK(k_all && v_all, "alloc sink test");
+    if (!k_all || !v_all) { free(k_all); free(v_all); return; }
+
+    for (uint32_t t = 0u; t < T; t++) {
+        for (uint32_t h = 0u; h < kv_heads; h++) {
+            float *kt = k_all + ((size_t)t * kv_heads + h) * D;
+            float *vt = v_all + ((size_t)t * kv_heads + h) * D;
+            for (uint32_t d = 0u; d < D; d++) {
+                kt[d] = rng_gauss(&rng) * (t < 4u ? 4.0f : 0.4f); // strong attention sinks at pos 0..3
+                vt[d] = rng_gauss(&rng) * (t < 4u ? 3.0f : 0.4f);
+            }
+        }
+    }
+
+    TriPiKvHybridCache cache;
+    CHECK(tripi_kv_hybrid_init_ex(&cache, kv_heads, D, T, sink_cap, recent_cap,
+                                  TRIPI_KV_HAD3, TRIPI_KV_HAD3) == 0, "init_ex sink=32");
+    CHECK(cache.sink_cap == sink_cap && cache.recent_cap == recent_cap &&
+          cache.cold_cap == T - sink_cap - recent_cap, "init_ex partition ok");
+
+    for (uint32_t t = 0u; t < T; t++) {
+        CHECK(tripi_kv_hybrid_write_row(&cache, t,
+                                        k_all + (size_t)t * kv_heads * D,
+                                        v_all + (size_t)t * kv_heads * D) == 0,
+              "write sink test t=%u", t);
+    }
+    CHECK(cache.len == T && cache.cold_len == T - sink_cap - recent_cap,
+          "sink test counts: len=%u cold_len=%u", cache.len, cache.cold_len);
+
+    // Query aligned with sink token 0 -> attention dominated by pinned BF16 sink must be near-exact!
+    float q[64], ref_out[64], out[64];
+    memcpy(q, k_all, sizeof(q));
+    ref_attn_head(k_all, v_all, T, kv_heads, 0u, D, q, scale, ref_out);
+    CHECK(tripi_kv_hybrid_attn_head(&cache, 0u, q, scale, out) == 0, "sink-dominated attn");
+    float cos_sink = vec_cosine(ref_out, out, (int)D);
+    printf("[pinned-sink P=32 HAD3] sink_dominated_cos=%.6f\n", cos_sink);
+    CHECK(cos_sink > 0.9995f, "pinned BF16 sink attention cos=%.6f <= 0.9995", cos_sink);
+
+    // Rollback inside sink region (< sink_cap) and verify cold_len == 0
+    CHECK(tripi_kv_hybrid_rollback(&cache, 10u) == 0, "rollback into sink region");
+    CHECK(cache.len == 10u && cache.cold_len == 0u, "rollback into sink zeroes cold_len");
+    tripi_kv_hybrid_free(&cache);
+
+    // Also verify sink_cap > 0 with recent_cap == 0 (sinks BF16 + everything else directly cold)
+    CHECK(tripi_kv_hybrid_init_ex(&cache, kv_heads, D, 128u, 16u, 0u,
+                                  TRIPI_KV_HAD3, TRIPI_KV_HAD3) == 0, "init_ex sink=16 recent=0");
+    for (uint32_t t = 0u; t < 128u; t++) {
+        CHECK(tripi_kv_hybrid_write_row(&cache, t,
+                                        k_all + (size_t)t * kv_heads * D,
+                                        v_all + (size_t)t * kv_heads * D) == 0,
+              "write sink+pure-cold t=%u", t);
+    }
+    CHECK(cache.len == 128u && cache.cold_len == 112u, "sink=16 recent=0 -> cold_len=112");
+    tripi_kv_hybrid_free(&cache);
+
+    free(k_all);
+    free(v_all);
+}
+
+static void test_lazy_anon_kv_rss_and_dontneed(void) {
+    const size_t nbytes = 16u * 1024u * 1024u; // 16 MiB
+    size_t map_bytes = 0u;
+    uint8_t *buf = (uint8_t *)tripi_anon_kv_alloc(nbytes, &map_bytes);
+    CHECK(buf != NULL && map_bytes >= nbytes, "tripi_anon_kv_alloc 16 MiB");
+    if (!buf) return;
+
+#if defined(__linux__)
+    size_t ps = tripi_anon_kv_page_size();
+    size_t npages = map_bytes / ps;
+    unsigned char *vec = (unsigned char *)calloc(npages, 1u);
+    CHECK(vec != NULL, "alloc mincore vec");
+    if (vec) {
+        // 1. Fresh lazy mapping must have 0 resident pages
+        if (mincore(buf, map_bytes, vec) == 0) {
+            size_t res0 = 0u;
+            for (size_t i = 0u; i < npages; i++) res0 += (vec[i] & 1u);
+            CHECK(res0 == 0u, "fresh anon kv alloc must have 0 resident pages (got %zu)", res0);
+        }
+
+        // 2. Touch only first 16 pages (64 KiB on 4K pages): untouched tail stays non-resident
+        size_t touch_pages = 16u;
+        for (size_t p = 0u; p < touch_pages; p++) {
+            buf[p * ps] = (uint8_t)(0xA0u + (p & 0x0Fu));
+        }
+        if (mincore(buf, map_bytes, vec) == 0) {
+            size_t res_touched = 0u, res_tail = 0u;
+            for (size_t i = 0u; i < touch_pages; i++) res_touched += (vec[i] & 1u);
+            for (size_t i = touch_pages + 16u; i < npages; i++) res_tail += (vec[i] & 1u);
+            CHECK(res_touched == touch_pages,
+                  "touched pages resident (%zu/%zu)", res_touched, touch_pages);
+            CHECK(res_tail == 0u,
+                  "untouched tail pages stayed non-resident (got %zu)", res_tail);
+        }
+
+        // 3. MADV_DONTNEED releases physical pages back to OS AND returns fresh zero pages
+        tripi_anon_kv_dontneed(buf, map_bytes);
+        if (mincore(buf, map_bytes, vec) == 0) {
+            size_t res_after = 0u;
+            for (size_t i = 0u; i < npages; i++) res_after += (vec[i] & 1u);
+            CHECK(res_after == 0u, "MADV_DONTNEED released all pages (got %zu resident)", res_after);
+        }
+        // Verify zero-fill after MADV_DONTNEED
+        int nonzero = 0;
+        for (size_t p = 0u; p < touch_pages; p++) {
+            if (buf[p * ps] != 0u) nonzero++;
+        }
+        CHECK(nonzero == 0, "MADV_DONTNEED zero-filled %d nonzero pages", nonzero);
+        free(vec);
+    }
+#endif
+    tripi_anon_kv_free(buf, map_bytes);
+}
+
 int main(void) {
     test_enums_and_sizes();
     test_fwht_properties();
     test_rotated_domain_kernels();
     test_heavy_outlier_snr();
+    test_had3_norm_matching();
+    test_had4_symmetric_no_clip();
+    test_sign_flip_and_walsh_outliers();
     test_hybrid_cache_3000_tokens();
+    test_hybrid_pinned_sinks();
+    test_lazy_anon_kv_rss_and_dontneed();
     test_error_handling();
 
     printf("test_kv_hadamard_unit: %d passed, %d failed\n", g_pass, g_fail);

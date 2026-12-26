@@ -1031,6 +1031,8 @@ static void test_req_opts_core_validation_and_abi(void) {
            clone_allocs);
 }
 
+static int noop_exclusive_cb(void *ctx) { (void)ctx; return 0; }
+
 /* ============================================================================
  * Test 2: Canonical v2 context & prefix keys + anti-collision + disk v1 rejection
  * ============================================================================ */
@@ -1279,12 +1281,77 @@ static void test_v2_keys_and_disk_invalidation(void) {
     tripi_sched_req_release(r3);
     tripi_scheduler_destroy(s3);
 
+    /* Restore valid v2 header with a valid-SHA256 payload whose backend_slot_deserialize()
+     * mutates slot state before returning mismatched restored_pos (17 != 18).
+     * Warm up s4 slot 0 so slot_clean[0] == true via idle MADV_DONTNEED release, then submit sub:
+     * disk ckpt load MUST clear slot_clean[0] before deserialize so fallback runs backend_slot_reset()
+     * instead of inheriting poisoned slot state! */
+    {
+        int fd = open(ckpt_path, O_RDWR);
+        CHECK(fd >= 0, "open ckpt_path for poisoned v2");
+        uint8_t hdr[256];
+        SynSlotBlob blob;
+        CHECK(pread(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr), "read hdr v2");
+        CHECK(pread(fd, &blob, sizeof(blob), 256) == (ssize_t)sizeof(blob), "read blob v2");
+        uint32_t v2 = 2u;
+        memcpy(hdr + 8, &v2, sizeof(v2));
+        blob.n_pos = 17; /* mismatch against hdr.n_pos (18) while magic remains valid */
+        blob.state = 0xDEADBEEFCAFEBABEULL;
+        CHECK(pwrite(fd, &blob, sizeof(blob), 256) == (ssize_t)sizeof(blob), "write poisoned blob");
+        TriPiSha256 sh;
+        tripi_sha256_init(&sh);
+        tripi_sha256_update(&sh, &blob, sizeof(blob));
+        tripi_sha256_final(&sh, hdr + 120u); /* payload_sha256 */
+        tripi_sha256_init(&sh);
+        tripi_sha256_update(&sh, hdr, 152u);
+        tripi_sha256_final(&sh, hdr + 152u); /* header_sha256 */
+        CHECK(pwrite(fd, hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr), "write poisoned v2 hdr");
+        close(fd);
+    }
+
+    TriPiScheduler *s4 = tripi_scheduler_create(eng, &scfg);
+    CHECK(s4 != NULL, "create s4");
+    {
+        /* Warm-up request without prefix caching leaves slot 0 idle and slot_clean[0] == true */
+        TriPiSchedSubmit rw_sub;
+        memset(&rw_sub, 0, sizeof(rw_sub));
+        rw_sub.prompt_ids = prompt;
+        rw_sub.n_prompt   = 4;
+        rw_sub.prefix_len = 0;
+        tripi_gen_params_default(&rw_sub.gp);
+        rw_sub.gp.max_new = 1;
+        TriPiSchedReq *rw = tripi_scheduler_submit(s4, &rw_sub);
+        CHECK(rw != NULL, "submit rw");
+        int32_t *idsw = NULL;
+        int nw = 0;
+        CHECK(tripi_sched_req_wait_done(rw, &idsw, &nw, NULL) == 0 && nw == 1, "rw done");
+        free(idsw);
+        tripi_sched_req_release(rw);
+        /* Synchronous barrier on inference thread guarantees sched_release_idle_slots ran */
+        CHECK(tripi_scheduler_run_exclusive(s4, noop_exclusive_cb, NULL) == 0, "s4 barrier");
+    }
+    TriPiSchedReq *r4 = tripi_scheduler_submit(s4, &sub);
+    CHECK(r4 != NULL, "submit r4");
+    int32_t *ids4 = NULL;
+    int n4 = 0;
+    CHECK(tripi_sched_req_wait_done(r4, &ids4, &n4, NULL) == 0 && n4 == 8, "r4 done");
+    CHECK(!tripi_sched_req_was_prefix_hit(r4), "poisoned v2 disk ckpt must NOT hit");
+    CHECK(memcmp(ids1, ids4, 8u * sizeof(int32_t)) == 0,
+          "fallback parity after poisoned disk deserialize on clean slot (slot_clean must be cleared)");
+    TriPiSchedStats st4;
+    tripi_scheduler_stats(s4, &st4);
+    CHECK(st4.disk_ckpt_rejects == 1u && st4.disk_ckpt_hits == 0u,
+          "expected s4 disk_ckpt_rejects==1 (got %llu)", (unsigned long long)st4.disk_ckpt_rejects);
+    free(ids4);
+    tripi_sched_req_release(r4);
+    tripi_scheduler_destroy(s4);
+
     unlink(ckpt_path);
     rmdir(dir);
     free(ids1);
     tripi_req_opts_destroy(&opt_v2);
     syn_engine_destroy(eng);
-    printf("ok (2) v2 ctx/prefix keys: state partitioning, sampling invariance, anti-collision, v2 disk hit & v1 reject\n");
+    printf("ok (2) v2 ctx/prefix keys: state partitioning, sampling invariance, anti-collision, v2 disk hit & v1/poisoned reject\n");
 }
 
 /* ============================================================================

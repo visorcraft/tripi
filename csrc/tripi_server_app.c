@@ -683,6 +683,9 @@ static bool sse_src_mkkv_cite_lock_triggered(void *h) {
 static const char *sse_src_mkkv_cited_chunk_id(void *h) {
     return tripi_sched_req_mkkv_cited_chunk_id((const TriPiSchedReq *)h);
 }
+static bool sse_src_was_hybrid_restored(void *h) {
+    return tripi_sched_req_was_hybrid_restored((const TriPiSchedReq *)h);
+}
 
 static int parse_mkkv_attn_sculpt_json(const TriPiJson *jobj, TriPiMkkvAttnSculpt *out,
                                        char *err, size_t err_cap) {
@@ -1311,6 +1314,7 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                     bool pfx_hit  = sse_src_was_prefix_hit(sreq);
                     int  cached   = sse_src_cached_tokens(sreq);
                     bool mkkv_inj = sse_src_was_mkkv_injected(sreq);
+                    bool hyb_rest = sse_src_was_hybrid_restored(sreq);
                     if (include_stats) {
                         tripi_jb_printf(&tx,
                             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
@@ -1345,6 +1349,9 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                                     tripi_jb_cstr(&tx, cl_id);
                                 }
                             }
+                        }
+                        if (hyb_rest) {
+                            tripi_jb_puts(&tx, ",\"hybrid_state_restored\":true");
                         }
                         if (st_out->pld_l2_accepted > 0) {
                             tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", st_out->pld_l2_accepted);
@@ -1674,7 +1681,9 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
                           hs.primary_info.family == TRIPI_FAMILY_NEMOTRON_H;
         bool qwen4_ok   = fp_ready && hs.has_primary &&
                           hs.primary_info.family == TRIPI_FAMILY_QWEN4;
-        tripi_jb_printf(&jb, ",\"supports_cascade_hybrid_state\":%s,\"supports_qwen4_hybrid_state\":%s",
+        tripi_jb_printf(&jb,
+                        ",\"supports_cascade_hybrid_state\":%s,\"supports_qwen4_hybrid_state\":%s"
+                        ",\"reports_hybrid_state_restored\":true",
                         cascade_ok ? "true" : "false", qwen4_ok ? "true" : "false");
     }
     if (srv->has_model_fingerprint) {
@@ -6465,6 +6474,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     bool prefix_hit = tripi_sched_req_was_prefix_hit(sreq);
     int cached      = tripi_sched_req_cached_tokens(sreq);
     bool mkkv_injected = tripi_sched_req_was_mkkv_injected(sreq);
+    bool hybrid_restored = tripi_sched_req_was_hybrid_restored(sreq);
     int mkkv_toks      = tripi_sched_req_mkkv_tokens(sreq);
     double mkkv_dq_ms  = tripi_sched_req_mkkv_dequant_ms(sreq);
     double mkkv_inj_ms = tripi_sched_req_mkkv_inject_ms(sreq);
@@ -6702,6 +6712,9 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                     tripi_jb_cstr(&jb, mkkv_cited_id);
                 }
             }
+        }
+        if (hybrid_restored) {
+            tripi_jb_puts(&jb, ",\"hybrid_state_restored\":true");
         }
         if (st.pld_l2_accepted > 0) {
             tripi_jb_printf(&jb, ",\"pld_l2_accepted\":%d", st.pld_l2_accepted);

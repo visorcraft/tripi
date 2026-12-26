@@ -629,7 +629,7 @@ static void v4_attn_general_task(int tid, int nt, void *p) {
         const float *q_use = qh;
         if (k_had) {
             memcpy(q_rot, qh, (size_t)HD * sizeof(float));
-            tripi_fwht_inplace(q_rot, HD);
+            tripi_kv_had_rot_fwd(q_rot, HD);
             q_use = q_rot;
         }
 
@@ -683,7 +683,7 @@ static void v4_attn_general_task(int tid, int nt, void *p) {
         }
         const float inv = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
         v4_scale_f32_vec(oh, inv, HD);
-        if (v_had) tripi_fwht_inplace(oh, HD);
+        if (v_had) tripi_kv_had_rot_inv(oh, HD);
     }
 
     free(q_heap);
@@ -747,7 +747,7 @@ static void v4_attn_general_m1_split_task(int tid, int nt, void *p) {
         const float *q_use = qh;
         if (k_had) {
             memcpy(q_rot, qh, (size_t)HD * sizeof(float));
-            tripi_fwht_inplace(q_rot, HD);
+            tripi_kv_had_rot_fwd(q_rot, HD);
             q_use = q_rot;
         }
         float m_run = -1e30f;
@@ -987,7 +987,7 @@ int tripi_v4_attn_exec(
                     tripi_v4_fd_merge_heads(use_fd, params->out_all, params->NH, params->HD, splits);
                     if (v4_gen_is_had(v_fmt)) {
                         for (int h = 0; h < params->NH; h++) {
-                            tripi_fwht_inplace(params->out_all + (size_t)h * (size_t)params->HD, params->HD);
+                            tripi_kv_had_rot_inv(params->out_all + (size_t)h * (size_t)params->HD, params->HD);
                         }
                     }
                 }
