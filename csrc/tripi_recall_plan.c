@@ -1082,24 +1082,35 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
 
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
+        int err = errno ? -errno : -EIO;
         free(payload);
-        return -1;
+        return err;
     }
+    int saved_err = 0;
     int rc = write_all_fd(fd, &hdr, sizeof(hdr));
+    if (rc != 0) saved_err = errno ? -errno : -EIO;
     if (rc == 0 && payload_bytes > 0) {
         rc = write_all_fd(fd, payload, payload_bytes);
+        if (rc != 0) saved_err = errno ? -errno : -EIO;
     }
-    if (rc == 0 && fsync(fd) != 0) rc = -1;
-    if (close(fd) != 0) rc = -1;
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+        saved_err = errno ? -errno : -EIO;
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = -1;
+        saved_err = errno ? -errno : -EIO;
+    }
     free(payload);
 
     if (rc != 0) {
         unlink(tmp_path);
-        return -1;
+        return saved_err ? saved_err : -EIO;
     }
     if (rename(tmp_path, meta_path) != 0) {
+        int err = errno ? -errno : -EIO;
         unlink(tmp_path);
-        return -1;
+        return err;
     }
     return 0;
 }
@@ -1406,16 +1417,32 @@ static int corpus_stats_save_locked(TriPiRecallStore *rs) {
     }
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
+        int err = errno ? -errno : -EIO;
         free(payload);
-        return -1;
+        return err;
     }
+    int saved_err = 0;
     int rc = write_all_fd(fd, &hdr, sizeof(hdr));
-    if (rc == 0 && off > 0u) rc = write_all_fd(fd, payload, off);
-    if (rc == 0 && fsync(fd) != 0) rc = -1;
-    if (close(fd) != 0) rc = -1;
+    if (rc != 0) saved_err = errno ? -errno : -EIO;
+    if (rc == 0 && off > 0u) {
+        rc = write_all_fd(fd, payload, off);
+        if (rc != 0) saved_err = errno ? -errno : -EIO;
+    }
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+        saved_err = errno ? -errno : -EIO;
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = -1;
+        saved_err = errno ? -errno : -EIO;
+    }
     free(payload);
-    if (rc != 0) { unlink(tmp); return -1; }
-    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    if (rc != 0) { unlink(tmp); return saved_err ? saved_err : -EIO; }
+    if (rename(tmp, path) != 0) {
+        int err = errno ? -errno : -EIO;
+        unlink(tmp);
+        return err;
+    }
     return 0;
 }
 
@@ -1766,14 +1793,33 @@ static int scope_registry_save_locked(TriPiRecallStore *rs) {
     hdr.payload_fnv64 = pay_bytes ? fnv1a_bytes64(ents, pay_bytes) : fnv1a_bytes64("", 0);
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) { free(ents); return -1; }
+    if (fd < 0) {
+        int err = errno ? -errno : -EIO;
+        free(ents);
+        return err;
+    }
+    int saved_err = 0;
     int rc = write_all_fd(fd, &hdr, sizeof(hdr));
-    if (rc == 0 && pay_bytes > 0) rc = write_all_fd(fd, ents, pay_bytes);
-    if (rc == 0 && fsync(fd) != 0) rc = -1;
-    if (close(fd) != 0) rc = -1;
+    if (rc != 0) saved_err = errno ? -errno : -EIO;
+    if (rc == 0 && pay_bytes > 0) {
+        rc = write_all_fd(fd, ents, pay_bytes);
+        if (rc != 0) saved_err = errno ? -errno : -EIO;
+    }
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+        saved_err = errno ? -errno : -EIO;
+    }
+    if (close(fd) != 0 && rc == 0) {
+        rc = -1;
+        saved_err = errno ? -errno : -EIO;
+    }
     free(ents);
-    if (rc != 0) { unlink(tmp); return -1; }
-    if (rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    if (rc != 0) { unlink(tmp); return saved_err ? saved_err : -EIO; }
+    if (rename(tmp, path) != 0) {
+        int err = errno ? -errno : -EIO;
+        unlink(tmp);
+        return err;
+    }
     rs->scopes_dirty = false;
     return 0;
 }
@@ -2278,16 +2324,20 @@ TriPiRecallStore *tripi_recall_store_open_ex(
 }
 
 static int recall_store_sync_single(TriPiRecallStore *rs) {
-    if (!rs) return -1;
+    if (!rs) return -EINVAL;
     pthread_rwlock_wrlock(&rs->lock);
     int rc = 0;
     if (rs->table_dirty && rs->mdb_table_flush) {
-        rs->mdb_table_flush(rs->tbl);
-        rs->table_dirty = false;
+        if (rs->mdb_table_flush(rs->tbl) == MDB_OK) {
+            rs->table_dirty = false;
+        } else {
+            rc = -EIO;
+        }
     }
     if (rs->meta_dirty && rs->db_dir[0]) {
-        rc = recall_meta_save_locked(rs);
-        if (rc == 0) rs->meta_dirty = false;
+        int mrc = recall_meta_save_locked(rs);
+        if (mrc == 0) rs->meta_dirty = false;
+        else if (rc == 0) rc = mrc;
     }
     if (rs->corpus_stats_enabled && rs->corpus_stats_dirty && rs->db_dir[0]) {
         int src = corpus_stats_save_locked(rs);
@@ -2299,7 +2349,7 @@ static int recall_store_sync_single(TriPiRecallStore *rs) {
 }
 
 int tripi_recall_plan_sync_all(TriPiRecallStore *rs) {
-    if (!rs) return -1;
+    if (!rs) return -EINVAL;
     int rc = recall_store_sync_single(rs);
     if (!rs->is_partition && rs->scope_mu_init) {
         /* Snapshot refs under scope_mu, then sync each partition without holding scope_mu */
@@ -2307,7 +2357,8 @@ int tripi_recall_plan_sync_all(TriPiRecallStore *rs) {
         size_t n_snap = 0;
         pthread_mutex_lock(&rs->scope_mu);
         if (rs->scopes_dirty) {
-            if (scope_registry_save_locked(rs) != 0 && rc == 0) rc = -1;
+            int rrc = scope_registry_save_locked(rs);
+            if (rrc != 0 && rc == 0) rc = rrc;
         }
         if (rs->n_scopes > 0) {
             snap = (ScopePartition **)malloc(rs->n_scopes * sizeof(ScopePartition *));
@@ -2319,11 +2370,14 @@ int tripi_recall_plan_sync_all(TriPiRecallStore *rs) {
                         snap[n_snap++] = p;
                     }
                 }
+            } else if (rc == 0) {
+                rc = -ENOMEM;
             }
         }
         pthread_mutex_unlock(&rs->scope_mu);
         for (size_t i = 0; i < n_snap; i++) {
-            if (recall_store_sync_single(snap[i]->store) != 0 && rc == 0) rc = -1;
+            int prc = recall_store_sync_single(snap[i]->store);
+            if (prc != 0 && rc == 0) rc = prc;
             scope_part_release(snap[i]);
         }
         free(snap);
@@ -2434,7 +2488,7 @@ static void scan_lines_and_chars(const char *s, size_t from, size_t to,
     *chars_io = ch;
 }
 
-static int tripi_recall_store_ingest_impl(
+static int tripi_recall_store_ingest_impl_ex(
     TriPiRecallStore *rs,
     const char *doc_id,
     const char *text,
@@ -2444,7 +2498,8 @@ static int tripi_recall_store_ingest_impl(
     int chunk_chars,
     int overlap_chars,
     bool flush_now,
-    bool allow_ep_internal
+    bool allow_ep_internal,
+    bool replace_existing
 ) {
     if (!rs || !text || text_len == 0) return -EINVAL;
     if (!allow_ep_internal && doc_id && tripi_recall_doc_id_has_reserved_ep(doc_id)) {
@@ -2495,6 +2550,7 @@ static int tripi_recall_store_ingest_impl(
     int32_t cur_line = 1;
     size_t cur_char = 0;
     int64_t rel_pos = 0;
+    bool phase1_oom = false;
 
     while (off < text_len && n_rows < est_chunks) {
         off = tripi_utf8_snap_boundary(text, text_len, off);
@@ -2543,7 +2599,7 @@ static int tripi_recall_store_ingest_impl(
         if (need_tb > tb_cap) {
             tb_cap = need_tb * 2u + 256u;
             uint8_t *ntb = (uint8_t *)realloc(t_buf, tb_cap);
-            if (!ntb) break;
+            if (!ntb) { phase1_oom = true; break; }
             t_buf = ntb;
         }
         t_off[n_rows] = tb_len;
@@ -2590,10 +2646,31 @@ static int tripi_recall_store_ingest_impl(
         off = next_off;
     }
 
-    /* Phase 2 (locked): rebase IDs/positions, bulk-load into MongrelDB, update DF & chunk metadata. */
+    if (phase1_oom || n_rows == 0u) {
+        free(pos_s); free(pos_e); free(t_off); free(t_len); free(k_off); free(k_len);
+        free(cmeta); free(t_buf); free(k_buf); free(emb_buf);
+        return phase1_oom ? -ENOMEM : -EINVAL;
+    }
+
+    /* Phase 2 (locked): pre-reserve metadata capacity, bulk-load into MongrelDB, then
+     * atomically tombstone replaced doc chunks (C-E1) and publish new chunk metadata. */
     pthread_rwlock_wrlock(&rs->lock);
+    if (rs->n_metas + n_rows > rs->cap_metas) {
+        size_t nc = rs->cap_metas ? (rs->cap_metas * 2u) : 256u;
+        while (nc < rs->n_metas + n_rows) nc *= 2u;
+        ChunkMeta *nm = (ChunkMeta *)realloc(rs->metas, nc * sizeof(ChunkMeta));
+        if (!nm) {
+            pthread_rwlock_unlock(&rs->lock);
+            free(pos_s); free(pos_e); free(t_off); free(t_len); free(k_off); free(k_len);
+            free(cmeta); free(t_buf); free(k_buf); free(emb_buf);
+            return -ENOMEM;
+        }
+        rs->metas     = nm;
+        rs->cap_metas = nc;
+    }
     int64_t base_cid = rs->next_cid;
     int64_t base_pos = rs->next_pos;
+    size_t old_n_metas = rs->n_metas;
     for (size_t i = 0; i < n_rows; i++) {
         cmeta[i].chunk_id = base_cid + (int64_t)i;
         pos_s[i] += base_pos;
@@ -2609,6 +2686,14 @@ static int tripi_recall_store_ingest_impl(
         (size_t)rs->embed_dim, 3 /* 3 Cortex-A520 cores (cpu2..4) */
     );
     if (rc == MDB_OK) {
+        if (replace_existing && doc_id && doc_id[0]) {
+            for (size_t i = 0; i < old_n_metas; i++) {
+                if (!rs->metas[i].deleted && strcmp(rs->metas[i].doc_id, doc_id) == 0) {
+                    rs->metas[i].deleted = 1u;
+                    rs->n_tombstones++;
+                }
+            }
+        }
         for (size_t i = 0; i < n_rows; i++) {
             df_record_chunk(rs, (const char *)(t_buf + t_off[i]), (size_t)t_len[i]);
             meta_push(rs, &cmeta[i]);
@@ -2619,8 +2704,12 @@ static int tripi_recall_store_ingest_impl(
             }
         }
         if (flush_now) {
-            if (rs->mdb_table_flush) rs->mdb_table_flush(rs->tbl);
-            rs->table_dirty = false;
+            if (rs->mdb_table_flush) {
+                if (rs->mdb_table_flush(rs->tbl) == MDB_OK) rs->table_dirty = false;
+                else rs->table_dirty = true;
+            } else {
+                rs->table_dirty = false;
+            }
         } else {
             rs->table_dirty = true;
         }
@@ -2634,6 +2723,23 @@ static int tripi_recall_store_ingest_impl(
     free(pos_s); free(pos_e); free(t_off); free(t_len); free(k_off); free(k_len);
     free(cmeta); free(t_buf); free(k_buf); free(emb_buf);
     return (rc == MDB_OK) ? (int)n_rows : -EIO;
+}
+
+static int tripi_recall_store_ingest_impl(
+    TriPiRecallStore *rs,
+    const char *doc_id,
+    const char *text,
+    size_t text_len,
+    const TriPiTokenizer *tok,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    bool flush_now,
+    bool allow_ep_internal
+) {
+    return tripi_recall_store_ingest_impl_ex(
+        rs, doc_id, text, text_len, tok, pld_opt,
+        chunk_chars, overlap_chars, flush_now, allow_ep_internal, false);
 }
 
 int tripi_recall_store_ingest(
@@ -2832,9 +2938,9 @@ static bool idx_manifest_lookup_copy(TriPiRecallStore *rs, const char *doc_id, F
     return found;
 }
 
-static void idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
-                                int64_t mtime_sec, int64_t mtime_nsec, int64_t file_size,
-                                const char sha[TRIPI_SHA256_HEX]) {
+static int idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
+                               int64_t mtime_sec, int64_t mtime_nsec, int64_t file_size,
+                               const char sha[TRIPI_SHA256_HEX]) {
     pthread_rwlock_wrlock(&rs->lock);
     for (size_t i = 0; i < rs->n_manifest; i++) {
         if (strcmp(rs->manifest[i].doc_id, doc_id) == 0) {
@@ -2845,13 +2951,13 @@ static void idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
             memcpy(rs->manifest[i].sha256_hex, sha, TRIPI_SHA256_HEX);
             rs->meta_dirty = true;
             pthread_rwlock_unlock(&rs->lock);
-            return;
+            return 0;
         }
     }
     if (rs->n_manifest >= rs->cap_manifest) {
         size_t nc = rs->cap_manifest ? (rs->cap_manifest * 2u) : 64u;
         FileManifestEntry *nm = (FileManifestEntry *)realloc(rs->manifest, nc * sizeof(FileManifestEntry));
-        if (!nm) { pthread_rwlock_unlock(&rs->lock); return; }
+        if (!nm) { pthread_rwlock_unlock(&rs->lock); return -ENOMEM; }
         rs->manifest     = nm;
         rs->cap_manifest = nc;
     }
@@ -2865,6 +2971,47 @@ static void idx_manifest_upsert(TriPiRecallStore *rs, const char *doc_id,
     memcpy(e->sha256_hex, sha, TRIPI_SHA256_HEX);
     rs->meta_dirty = true;
     pthread_rwlock_unlock(&rs->lock);
+    return 0;
+}
+
+static int idx_fread_exact(FILE *fp, char *buf, size_t expected_size) {
+    size_t nr = 0u;
+    while (nr < expected_size) {
+        errno = 0;
+        size_t got = fread(buf + nr, 1u, expected_size - nr, fp);
+        if (got > 0u) {
+            nr += got;
+            continue;
+        }
+        if (ferror(fp)) {
+            if (errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            return errno ? -errno : -EIO;
+        }
+        if (feof(fp)) {
+            /* Short read: file shrank or truncated before expected_size bytes. */
+            return -EIO;
+        }
+        return -EIO;
+    }
+    /* Verify EOF immediately follows expected_size so concurrent growth is not indexed truncated. */
+    unsigned char extra = 0u;
+    for (;;) {
+        errno = 0;
+        size_t got = fread(&extra, 1u, 1u, fp);
+        if (got > 0u) return -EIO;
+        if (ferror(fp)) {
+            if (errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            return errno ? -errno : -EIO;
+        }
+        break;
+    }
+    return 0;
 }
 
 static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *rel_path) {
@@ -2908,13 +3055,29 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
     }
 
     FILE *fp = fopen(full_path, "rb");
-    if (!fp) { w->st->files_skipped++; return; }
+    if (!fp) {
+        idx_record_walk_err(w, errno ? -errno : -EIO);
+        w->st->files_skipped++;
+        return;
+    }
     size_t fsz = (size_t)st.st_size;
     char *buf = (char *)malloc(fsz + 1u);
-    if (!buf) { fclose(fp); w->st->files_skipped++; return; }
-    size_t nr = fread(buf, 1, fsz, fp);
+    if (!buf) {
+        fclose(fp);
+        idx_record_walk_err(w, -ENOMEM);
+        w->st->files_skipped++;
+        return;
+    }
+    /* C-E3: loop fread() until exact st.st_size + EOF, checking ferror() so short reads fail cleanly. */
+    int read_rc = idx_fread_exact(fp, buf, fsz);
     fclose(fp);
-    if (nr == 0) { free(buf); w->st->files_skipped++; return; }
+    if (read_rc != 0) {
+        free(buf);
+        idx_record_walk_err(w, read_rc);
+        w->st->files_skipped++;
+        return;
+    }
+    size_t nr = fsz;
     buf[nr] = '\0';
 
     if (idx_buf_looks_binary((const uint8_t *)buf, nr)) {
@@ -2926,20 +3089,21 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
     char sha[TRIPI_SHA256_HEX];
     tripi_sha256_bytes_hex(buf, nr, sha);
     if (w->incremental && had_prev && strcmp(prev.sha256_hex, sha) == 0) {
-        idx_manifest_upsert(w->rs, doc_key, mt_sec, mt_nsec, (int64_t)st.st_size, sha);
+        int mrc = idx_manifest_upsert(w->rs, doc_key, mt_sec, mt_nsec, (int64_t)nr, sha);
+        if (mrc != 0) idx_record_walk_err(w, mrc);
         free(buf);
         w->st->files_unchanged++;
         return;
     }
-    if (had_prev) {
-        (void)tripi_recall_store_delete_doc(w->rs, doc_key);
-    }
 
-    int nc = tripi_recall_store_ingest_impl(
-        w->rs, doc_key, buf, nr, w->tok, w->pld, w->chunk_chars, w->overlap_chars, false, false);
+    /* C-E1: Never delete the previous doc before ingest succeeds; replace atomically under write lock. */
+    int nc = tripi_recall_store_ingest_impl_ex(
+        w->rs, doc_key, buf, nr, w->tok, w->pld, w->chunk_chars, w->overlap_chars,
+        false, false, true);
     free(buf);
     if (nc > 0) {
-        idx_manifest_upsert(w->rs, doc_key, mt_sec, mt_nsec, (int64_t)st.st_size, sha);
+        int mrc = idx_manifest_upsert(w->rs, doc_key, mt_sec, mt_nsec, (int64_t)nr, sha);
+        if (mrc != 0) idx_record_walk_err(w, mrc);
         w->st->files_indexed++;
         w->st->chunks_indexed += (uint64_t)nc;
         w->st->bytes_indexed  += (uint64_t)nr;
@@ -2947,15 +3111,21 @@ static void idx_one_file(RecallIdxWalk *w, const char *full_path, const char *re
             fprintf(stderr, "[tripi-index] %s (%zu bytes -> %d chunks)\n", doc_key, nr, nc);
         }
     } else {
+        idx_record_walk_err(w, (nc < 0) ? nc : -EIO);
         w->st->files_skipped++;
     }
 }
 
 static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
     char dir_path[2048];
-    int dl = (sub && sub[0])
-           ? snprintf(dir_path, sizeof(dir_path), "%s/%s", root, sub)
-           : snprintf(dir_path, sizeof(dir_path), "%s", root);
+    int dl;
+    if (sub && sub[0]) {
+        dl = (root[0] == '/' && root[1] == '\0')
+           ? snprintf(dir_path, sizeof(dir_path), "/%s", sub)
+           : snprintf(dir_path, sizeof(dir_path), "%s/%s", root, sub);
+    } else {
+        dl = snprintf(dir_path, sizeof(dir_path), "%s", root);
+    }
     if (dl <= 0 || (size_t)dl >= sizeof(dir_path)) {
         idx_record_walk_err(w, -ENAMETOOLONG);
         return;
@@ -2981,7 +3151,9 @@ static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
             continue;
         }
         char full[2400], rel[1400];
-        int fl = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        int fl = (dir_path[0] == '/' && dir_path[1] == '\0')
+               ? snprintf(full, sizeof(full), "/%s", ent->d_name)
+               : snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
         if (fl <= 0 || (size_t)fl >= sizeof(full)) {
             idx_record_walk_err(w, -ENAMETOOLONG);
             continue;
@@ -3015,9 +3187,10 @@ static void idx_walk_dir(RecallIdxWalk *w, const char *root, const char *sub) {
     closedir(d);
 }
 
-int tripi_recall_store_index_path(
+int tripi_recall_store_index_path_under_root(
     TriPiRecallStore *rs,
-    const char *path,
+    const char *root_path,
+    const char *target_path,
     const TriPiTokenizer *tok_opt,
     TriPiPld *pld_opt,
     int chunk_chars,
@@ -3028,9 +3201,36 @@ int tripi_recall_store_index_path(
     bool verbose,
     TriPiRecallIndexStats *out_stats
 ) {
-    if (!rs || !path || !path[0]) return -1;
+    if (!rs || !target_path || !target_path[0]) return -EINVAL;
+
+    char real_root[4096];
+    char real_target[4096];
+    const char *walk_root   = target_path;
+    const char *walk_target = target_path;
+    const char *rel_prefix  = "";
+    bool is_full_root       = true;
+
+    if (root_path && root_path[0]) {
+        int rrc = tripi_recall_path_within_root(root_path, NULL, real_root, sizeof(real_root));
+        if (rrc != 0) return rrc;
+        int trc = tripi_recall_path_within_root(real_root, target_path, real_target, sizeof(real_target));
+        if (trc != 0) return trc;
+        walk_root    = real_root;
+        walk_target  = real_target;
+        is_full_root = (strcmp(real_target, real_root) == 0);
+        if (!is_full_root) {
+            if (prune_missing) return -EINVAL;
+            size_t rlen = strlen(real_root);
+            if (rlen == 1u && real_root[0] == '/') {
+                rel_prefix = real_target + 1u;
+            } else {
+                rel_prefix = real_target + rlen + 1u;
+            }
+        }
+    }
+
     struct stat st;
-    if (stat(path, &st) != 0) return -1;
+    if (stat(walk_target, &st) != 0) return errno ? -errno : -ENOENT;
 
     struct timespec ts0, ts1;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -3052,27 +3252,39 @@ int tripi_recall_store_index_path(
 
     bool is_dir = S_ISDIR(st.st_mode);
     if (is_dir) {
-        idx_walk_dir(&w, path, "");
-    } else if (S_ISREG(st.st_mode)) {
-        const char *base = strrchr(path, '/');
-        const char *rel_name = base ? (base + 1) : path;
-        if (tripi_recall_doc_id_has_reserved_ep(rel_name) ||
-            tripi_recall_doc_id_has_reserved_ep(path)) {
+        if (rel_prefix[0] && tripi_recall_doc_id_has_reserved_ep(rel_prefix)) {
             return -EPERM;
         }
-        idx_one_file(&w, path, rel_name);
+        idx_walk_dir(&w, walk_root, rel_prefix);
+    } else if (S_ISREG(st.st_mode)) {
+        const char *rel_name = NULL;
+        if (rel_prefix[0]) {
+            rel_name = rel_prefix;
+        } else {
+            const char *base = strrchr(walk_target, '/');
+            rel_name = base ? (base + 1) : walk_target;
+        }
+        if (tripi_recall_doc_id_has_reserved_ep(rel_name) ||
+            tripi_recall_doc_id_has_reserved_ep(walk_target)) {
+            return -EPERM;
+        }
+        idx_one_file(&w, walk_target, rel_name);
     } else {
-        return -1;
+        return -EINVAL;
     }
 
-    if (is_dir && incremental && prune_missing && w.walk_err == 0) {
+    /* C-E4: Decouple prune_missing from incremental (!overwrite) on full-root walks,
+     * while continuing to forbid pruning on strict subpaths (!is_full_root). */
+    if (is_dir && is_full_root && prune_missing && w.walk_err == 0) {
         /* Collect missing manifest entries under rdlock, then delete */
         char **to_del = NULL;
         size_t n_del = 0;
         pthread_rwlock_rdlock(&rs->lock);
         if (rs->n_manifest > 0) {
             to_del = (char **)malloc(rs->n_manifest * sizeof(char *));
-            if (to_del) {
+            if (!to_del) {
+                idx_record_walk_err(&w, -ENOMEM);
+            } else {
                 for (size_t i = 0; i < rs->n_manifest; i++) {
                     bool found = false;
                     for (size_t j = 0; j < w.n_seen; j++) {
@@ -3080,16 +3292,24 @@ int tripi_recall_store_index_path(
                     }
                     if (!found) {
                         char *cp = strdup(rs->manifest[i].doc_id);
-                        if (cp) to_del[n_del++] = cp;
+                        if (!cp) {
+                            idx_record_walk_err(&w, -ENOMEM);
+                            break;
+                        }
+                        to_del[n_del++] = cp;
                     }
                 }
             }
         }
         pthread_rwlock_unlock(&rs->lock);
-        for (size_t i = 0; i < n_del; i++) {
-            (void)tripi_recall_store_delete_doc(rs, to_del[i]);
-            local_st.files_deleted++;
-            free(to_del[i]);
+        if (w.walk_err == 0) {
+            for (size_t i = 0; i < n_del; i++) {
+                (void)tripi_recall_store_delete_doc(rs, to_del[i]);
+                local_st.files_deleted++;
+                free(to_del[i]);
+            }
+        } else {
+            for (size_t i = 0; i < n_del; i++) free(to_del[i]);
         }
         free(to_del);
     }
@@ -3097,11 +3317,31 @@ int tripi_recall_store_index_path(
     for (size_t i = 0; i < w.n_seen; i++) free(w.seen[i]);
     free(w.seen);
 
-    (void)tripi_recall_store_sync(rs);
+    /* C-E2: Check and propagate store sync errors instead of discarding them. */
+    int sync_rc = tripi_recall_store_sync(rs);
     clock_gettime(CLOCK_MONOTONIC, &ts1);
     local_st.elapsed_ms = ((double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) * 1e-9) * 1e3;
     if (out_stats) *out_stats = local_st;
-    return (w.walk_err != 0) ? w.walk_err : 0;
+    if (w.walk_err != 0) return w.walk_err;
+    return sync_rc;
+}
+
+int tripi_recall_store_index_path(
+    TriPiRecallStore *rs,
+    const char *path,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    size_t max_file_bytes,
+    bool incremental,
+    bool prune_missing,
+    bool verbose,
+    TriPiRecallIndexStats *out_stats
+) {
+    return tripi_recall_store_index_path_under_root(
+        rs, NULL, path, tok_opt, pld_opt, chunk_chars, overlap_chars,
+        max_file_bytes, incremental, prune_missing, verbose, out_stats);
 }
 
 static bool mem_contains_ci(const char *hay, size_t hlen, const char *ndl, size_t nlen);
@@ -4157,6 +4397,29 @@ int tripi_recall_plan_delete_scope(
     return (int)n_det;
 }
 
+int tripi_recall_plan_reindex_scoped_under_root(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *scope,
+    const char *root_path,
+    const char *target_path,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    size_t max_file_bytes,
+    bool incremental,
+    bool prune_missing,
+    bool verbose,
+    TriPiRecallIndexStats *out_stats
+) {
+    if (!rs || rs->is_partition || !tripi_recall_scope_validate(scope)) return -EINVAL;
+    /* R2: Private scopes are NEVER allowed to index client-chosen filesystem paths. */
+    if (tripi_recall_scope_is_private(scope)) return -EPERM;
+    return tripi_recall_store_index_path_under_root(
+        rs, root_path, target_path, tok_opt, pld_opt, chunk_chars, overlap_chars,
+        max_file_bytes, incremental, prune_missing, verbose, out_stats);
+}
+
 int tripi_recall_plan_reindex_scoped(
     TriPiRecallStore *rs,
     const TriPiRecallScope *scope,
@@ -4171,11 +4434,8 @@ int tripi_recall_plan_reindex_scoped(
     bool verbose,
     TriPiRecallIndexStats *out_stats
 ) {
-    if (!rs || rs->is_partition || !tripi_recall_scope_validate(scope)) return -EINVAL;
-    /* R2: Private scopes are NEVER allowed to index client-chosen filesystem paths. */
-    if (tripi_recall_scope_is_private(scope)) return -EPERM;
-    return tripi_recall_store_index_path(
-        rs, path, tok_opt, pld_opt, chunk_chars, overlap_chars,
+    return tripi_recall_plan_reindex_scoped_under_root(
+        rs, scope, NULL, path, tok_opt, pld_opt, chunk_chars, overlap_chars,
         max_file_bytes, incremental, prune_missing, verbose, out_stats);
 }
 
@@ -5718,15 +5978,19 @@ static bool tool_name_is_delim(char c) {
 
 /* Case-insensitive token-boundary alias matcher: prevents substring false positives such as
  * "latest_file" matching "test" or "credit_check" matching "edit", while supporting both
- * single-token ("read", "pytest", "patch") and multi-token ("mindfall_get", "open_file") aliases. */
+ * delimiter-separated ("read_file", "mindfall_get") and lower->upper camelCase ("readFile",
+ * "editFile", "writeFile", "searchCode", "runTests") tool names. */
 static bool tool_name_has_token(const char *name, const char *alias) {
     if (!name || !alias || !alias[0]) return false;
     size_t nlen = strlen(name);
     size_t alen = strlen(alias);
     if (alen > nlen) return false;
     for (size_t i = 0u; i + alen <= nlen; i++) {
-        bool left_ok  = (i == 0u) || tool_name_is_delim(name[i - 1u]);
-        bool right_ok = (i + alen == nlen) || tool_name_is_delim(name[i + alen]);
+        bool left_ok = (i == 0u) || tool_name_is_delim(name[i - 1u]) ||
+                       (islower((unsigned char)name[i - 1u]) && isupper((unsigned char)name[i]));
+        bool right_ok = (i + alen == nlen) || tool_name_is_delim(name[i + alen]) ||
+                        (islower((unsigned char)name[i + alen - 1u]) &&
+                         isupper((unsigned char)name[i + alen]));
         if (!left_ok || !right_ok) continue;
         bool eq = true;
         for (size_t j = 0u; j < alen; j++) {

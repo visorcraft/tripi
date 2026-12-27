@@ -231,12 +231,33 @@ int  tripi_recall_pack_corpus_stats_turn(
 
 /* Recursively index a directory or single file into rs.
  * When incremental=true, unchanged files (matching mtime+size or SHA-256) are skipped,
- * modified files tombstone old chunks before re-ingest, and when prune_missing=true
- * deleted files from a directory root are tombstoned. Syncs sidecar on completion.
+ * modified files replace old chunks atomically only after new chunks ingest cleanly,
+ * and when prune_missing=true deleted files from a full directory root are tombstoned
+ * (even when incremental=false / overwrite=true). Syncs sidecar on completion and
+ * propagates walk or sync errors.
  */
 int tripi_recall_store_index_path(
     TriPiRecallStore *rs,
     const char *path,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    size_t max_file_bytes,
+    bool incremental,
+    bool prune_missing,
+    bool verbose,
+    TriPiRecallIndexStats *out_stats
+);
+
+/* Root-anchored variant of tripi_recall_store_index_path(): canonicalizes root_path and
+ * verifies target_path is contained within root_path so subpath reindexes (directory or
+ * single file) preserve exact root-relative doc_ids (e.g. "csrc/foo.c", never "foo.c").
+ * Rejects prune_missing=true when target_path is a strict subpath of root_path (-EINVAL). */
+int tripi_recall_store_index_path_under_root(
+    TriPiRecallStore *rs,
+    const char *root_path,
+    const char *target_path,
     const TriPiTokenizer *tok_opt,
     TriPiPld *pld_opt,
     int chunk_chars,
@@ -361,6 +382,23 @@ int tripi_recall_plan_reindex_scoped(
     TriPiRecallStore *rs,
     const TriPiRecallScope *scope,
     const char *path,
+    const TriPiTokenizer *tok_opt,
+    TriPiPld *pld_opt,
+    int chunk_chars,
+    int overlap_chars,
+    size_t max_file_bytes,
+    bool incremental,
+    bool prune_missing,
+    bool verbose,
+    TriPiRecallIndexStats *out_stats
+);
+
+/* Root-anchored scoped reindex preserving exact root-relative doc_ids on subpath reindexes. */
+int tripi_recall_plan_reindex_scoped_under_root(
+    TriPiRecallStore *rs,
+    const TriPiRecallScope *scope,
+    const char *root_path,
+    const char *target_path,
     const TriPiTokenizer *tok_opt,
     TriPiPld *pld_opt,
     int chunk_chars,

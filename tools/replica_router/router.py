@@ -62,6 +62,7 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SENSITIVE_HEADER_NAMES: Set[str] = {
     "authorization",
     "x-api-key",
+    "x-goog-api-key",
     "proxy-authorization",
     "cookie",
     "set-cookie",
@@ -146,18 +147,21 @@ class CredentialError(Exception):
 
 def extract_client_credentials(headers: http.client.HTTPMessage) -> Tuple[Optional[str], Optional[str]]:
     """
-    Extract canonical client credential token from Authorization / X-API-Key.
+    Extract canonical client credential token from Authorization / X-API-Key / x-goog-api-key.
 
     Returns (token, scheme_header_used) or (None, None) when no auth headers exist.
     Raises CredentialError(400) on malformed, duplicate, or conflicting credentials.
     """
     auth_vals = headers.get_all("Authorization") or []
     key_vals = headers.get_all("X-API-Key") or []
+    goog_vals = headers.get_all("x-goog-api-key") or []
 
     if len(auth_vals) > 1:
         raise CredentialError(400, "duplicate_authorization", "duplicate Authorization header")
     if len(key_vals) > 1:
         raise CredentialError(400, "duplicate_api_key", "duplicate X-API-Key header")
+    if len(goog_vals) > 1:
+        raise CredentialError(400, "duplicate_goog_api_key", "duplicate x-goog-api-key header")
 
     auth_token: Optional[str] = None
     if auth_vals:
@@ -180,19 +184,34 @@ def extract_client_credentials(headers: http.client.HTTPMessage) -> Tuple[Option
         if not key_token or any(c.isspace() for c in key_token) or len(key_token) > 255:
             raise CredentialError(400, "malformed_api_key", "invalid X-API-Key format")
 
-    if auth_token is not None and key_token is not None:
-        if not hmac.compare_digest(auth_token.encode("utf-8"), key_token.encode("utf-8")):
+    goog_token: Optional[str] = None
+    if goog_vals:
+        raw = goog_vals[0]
+        if has_crlf_or_nul(raw):
+            raise CredentialError(400, "invalid_header", "forbidden control character in x-goog-api-key")
+        goog_token = raw.strip()
+        if not goog_token or any(c.isspace() for c in goog_token) or len(goog_token) > 255:
+            raise CredentialError(400, "malformed_goog_api_key", "invalid x-goog-api-key format")
+
+    present: List[Tuple[str, str]] = []
+    if auth_token is not None:
+        present.append(("authorization", auth_token))
+    if key_token is not None:
+        present.append(("x-api-key", key_token))
+    if goog_token is not None:
+        present.append(("x-goog-api-key", goog_token))
+
+    if not present:
+        return None, None
+    canon_src, canon_tok = present[0]
+    for _src, tok in present[1:]:
+        if not hmac.compare_digest(canon_tok.encode("utf-8"), tok.encode("utf-8")):
             raise CredentialError(
                 400,
                 "conflicting_credentials",
-                "Authorization and X-API-Key headers carry different credentials",
+                "Authorization, X-API-Key, and x-goog-api-key headers carry different credentials",
             )
-        return auth_token, "authorization"
-    if auth_token is not None:
-        return auth_token, "authorization"
-    if key_token is not None:
-        return key_token, "x-api-key"
-    return None, None
+    return canon_tok, canon_src
 
 
 def verify_token_constant_time(token: Optional[str], allowed_sha256_hex: Sequence[str]) -> bool:
@@ -1797,7 +1816,7 @@ def extract_routing_context(
     if verified_tenant is not None:
         tenant = verified_tenant
     else:
-        raw_tenant = (headers.get("X-Tenant-ID") or "").strip()
+        raw_tenant = (headers.get("X-Tenant-ID") or headers.get("X-TriPi-Tenant") or "").strip()
         if raw_tenant and SAFE_ID_RE.match(raw_tenant):
             tenant = raw_tenant
         elif auth_token:
@@ -2280,31 +2299,59 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
         # 3a. Derive verified tenant identity strictly from router's own credential->tenant map
         verified_ckpt_tenant = resolve_verified_ckpt_tenant(token, cfg.key_hash_to_tenant)
 
-        # 3b. Validate X-Tenant-ID and X-Request-ID strictly (case-insensitive via get_all)
+        # 3b. Validate X-Tenant-ID, X-TriPi-Tenant, and X-Request-ID strictly (case-insensitive via get_all)
         tenant_vals = self.headers.get_all("X-Tenant-ID") or []
+        tripi_tenant_vals = self.headers.get_all("X-TriPi-Tenant") or []
         if len(tenant_vals) > 1:
             self._send_error_json(
                 400, "invalid_request_error", "duplicate_tenant", "duplicate X-Tenant-ID header", req_id
             )
             return
+        if len(tripi_tenant_vals) > 1:
+            self._send_error_json(
+                400, "invalid_request_error", "duplicate_tenant", "duplicate X-TriPi-Tenant header", req_id
+            )
+            return
+        tv: Optional[str] = None
         if len(tenant_vals) == 1:
             raw_tv = tenant_vals[0]
-            tv = raw_tv.strip()
-            if has_crlf_or_nul(raw_tv) or not tv or not SAFE_ID_RE.match(tv):
+            cand_tv = raw_tv.strip()
+            if has_crlf_or_nul(raw_tv) or not cand_tv or not SAFE_ID_RE.match(cand_tv):
                 self._send_error_json(
                     400, "invalid_request_error", "invalid_tenant", "invalid X-Tenant-ID header", req_id
                 )
                 return
-            if verified_ckpt_tenant is not None and tv != verified_ckpt_tenant:
-                pool.inc_auth_rejects()
+            tv = cand_tv
+        ttv: Optional[str] = None
+        if len(tripi_tenant_vals) == 1:
+            raw_ttv = tripi_tenant_vals[0]
+            cand_ttv = raw_ttv.strip()
+            if has_crlf_or_nul(raw_ttv) or not cand_ttv or not SAFE_ID_RE.match(cand_ttv):
                 self._send_error_json(
-                    403,
-                    "permission_error",
-                    "tenant_mismatch",
-                    "X-Tenant-ID does not match authenticated credential tenant",
-                    req_id,
+                    400, "invalid_request_error", "invalid_tenant", "invalid X-TriPi-Tenant header", req_id
                 )
                 return
+            ttv = cand_ttv
+        if tv is not None and ttv is not None and tv != ttv:
+            self._send_error_json(
+                400,
+                "invalid_request_error",
+                "conflicting_tenant",
+                "conflicting X-Tenant-ID and X-TriPi-Tenant headers",
+                req_id,
+            )
+            return
+        client_tenant = tv if tv is not None else ttv
+        if client_tenant is not None and verified_ckpt_tenant is not None and client_tenant != verified_ckpt_tenant:
+            pool.inc_auth_rejects()
+            self._send_error_json(
+                403,
+                "permission_error",
+                "tenant_mismatch",
+                "tenant header does not match authenticated credential tenant",
+                req_id,
+            )
+            return
 
         req_id_vals = self.headers.get_all("X-Request-ID") or []
         if len(req_id_vals) > 1:
@@ -2366,7 +2413,15 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
             if (
-                lk in ("authorization", "x-api-key", "x-request-id", "x-tenant-id", "x-tripi-ckpt-handle")
+                lk in (
+                    "authorization",
+                    "x-api-key",
+                    "x-goog-api-key",
+                    "x-request-id",
+                    "x-tenant-id",
+                    "x-tripi-tenant",
+                    "x-tripi-ckpt-handle",
+                )
                 or lk in STRIPPED_CLIENT_CONTROL_HEADERS
             ):
                 continue
@@ -2378,6 +2433,8 @@ class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
         elif token is not None:
             if cred_src == "x-api-key":
                 fwd_headers["X-API-Key"] = token
+            elif cred_src == "x-goog-api-key":
+                fwd_headers["x-goog-api-key"] = token
             else:
                 fwd_headers["Authorization"] = f"Bearer {token}"
 

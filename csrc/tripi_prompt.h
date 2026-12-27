@@ -693,13 +693,21 @@ typedef struct TriPiPromptTiming {
     double decode_tps;
 } TriPiPromptTiming;
 
+typedef struct TriPiPromptExecSubmitError {
+    int  http_status;    /* 0 = unset (caller default, e.g. 503); e.g. 429, 503, 500 */
+    int  retry_after_s;  /* >0 -> emit Retry-After response header */
+    char type[64];       /* optional OpenAI/protocol error type (e.g. "rate_limit_error") */
+    char code[64];       /* optional error code (e.g. "rate_limit_exceeded") */
+} TriPiPromptExecSubmitError;
+
 typedef struct TriPiPromptExecSubmitParams {
-    const TriPiPromptModelCtx *model;
-    const TriPiPromptPrepared *prep;
-    const TriPiGenParams      *gp;
-    const TriPiReqOptions     *opts;
-    bool                       stream;
-    uint64_t                   req_seq;
+    const TriPiPromptModelCtx  *model;
+    const TriPiPromptPrepared  *prep;
+    const TriPiGenParams       *gp;
+    const TriPiReqOptions      *opts;
+    bool                        stream;
+    uint64_t                    req_seq;
+    TriPiPromptExecSubmitError *err_detail; /* Optional out-parameter (may be NULL) */
 } TriPiPromptExecSubmitParams;
 
 typedef struct TriPiPromptExecWaitOut {
@@ -764,6 +772,21 @@ int  tripi_prompt_exec_submit(
     bool stream,
     uint64_t req_seq,
     TriPiPromptExecHandle **out_handle,
+    char *err,
+    size_t err_cap
+);
+
+int  tripi_prompt_exec_submit_ex(
+    const TriPiPromptExecOps *ops,
+    void *ops_user,
+    const TriPiPromptModelCtx *model,
+    const TriPiPromptPrepared *prep,
+    const TriPiGenParams *gp,
+    const TriPiReqOptions *opts,
+    bool stream,
+    uint64_t req_seq,
+    TriPiPromptExecHandle **out_handle,
+    TriPiPromptExecSubmitError *out_err_detail,
     char *err,
     size_t err_cap
 );

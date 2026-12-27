@@ -85,7 +85,7 @@ static const char *http_status_text(int status) {
     }
 }
 
-static void resp_send_err(TriPiHttpConn *conn, const TriPiResponsesError *err) {
+static void resp_send_err_ex(TriPiHttpConn *conn, const TriPiResponsesError *err, int retry_after_s) {
     if (!conn || conn->headers_sent) return;
     int st = (err && err->http_status >= 400 && err->http_status <= 599) ? err->http_status : 400;
     TriPiJsonBuf jb;
@@ -95,10 +95,20 @@ static void resp_send_err(TriPiHttpConn *conn, const TriPiResponsesError *err) {
         return;
     }
     tripi_responses_format_error(&jb, err);
+    char extra[64];
+    extra[0] = '\0';
+    if (retry_after_s > 0) {
+        snprintf(extra, sizeof(extra), "Retry-After: %d\r\n", retry_after_s);
+    }
     if (jb.buf) {
-        (void)tripi_http_conn_send_json(conn, st, http_status_text(st), jb.buf, jb.len);
+        (void)tripi_http_conn_send_json_ex(conn, st, http_status_text(st),
+                                           extra[0] ? extra : NULL, jb.buf, jb.len);
     }
     tripi_jb_free(&jb);
+}
+
+static void resp_send_err(TriPiHttpConn *conn, const TriPiResponsesError *err) {
+    resp_send_err_ex(conn, err, 0);
 }
 
 static char *resp_dup_n(const char *s, size_t len) {
@@ -3490,10 +3500,13 @@ void tripi_responses_handle_post(TriPiHttpConn *conn, const TriPiHttpReq *req, v
     uint64_t req_seq = __atomic_fetch_add(&ctx->req_seq, 1u, __ATOMIC_RELAXED);
 
     TriPiPromptExecHandle *exec_h = NULL;
+    TriPiPromptExecSubmitError serr_detail;
+    memset(&serr_detail, 0, sizeof(serr_detail));
     char serr[256] = {0};
-    if (tripi_prompt_exec_submit(&ctx->backend.exec_ops, ctx->backend.exec_ops_user,
-                                 &model_ctx, &prep, &gp, &opts,
-                                 parsed.stream, req_seq, &exec_h, serr, sizeof(serr)) != 0) {
+    if (tripi_prompt_exec_submit_ex(&ctx->backend.exec_ops, ctx->backend.exec_ops_user,
+                                    &model_ctx, &prep, &gp, &opts,
+                                    parsed.stream, req_seq, &exec_h,
+                                    &serr_detail, serr, sizeof(serr)) != 0) {
         tripi_prompt_prepared_free(&prep);
         tripi_prompt_req_free_owned(&preq);
         tripi_req_opts_destroy(&opts);
@@ -3504,9 +3517,17 @@ void tripi_responses_handle_post(TriPiHttpConn *conn, const TriPiHttpReq *req, v
             ctx->backend.release_model(ctx->backend_user, model_lease);
         }
         tripi_responses_parsed_req_free(&parsed);
-        resp_set_err(&err, 503, "server_error", "execution_submit_failed", NULL,
+        int eff_st = (serr_detail.http_status >= 400 && serr_detail.http_status <= 599)
+                   ? serr_detail.http_status : 503;
+        const char *eff_type = serr_detail.type[0]
+                             ? serr_detail.type
+                             : ((eff_st == 429) ? "rate_limit_error" : "server_error");
+        const char *eff_code = serr_detail.code[0]
+                             ? serr_detail.code
+                             : ((eff_st == 429) ? "rate_limit_exceeded" : "execution_submit_failed");
+        resp_set_err(&err, eff_st, eff_type, eff_code, NULL,
                      "%s", serr[0] ? serr : "failed to submit execution");
-        resp_send_err(conn, &err);
+        resp_send_err_ex(conn, &err, serr_detail.retry_after_s);
         return;
     }
 

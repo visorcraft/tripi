@@ -2895,8 +2895,10 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
 
     TriPiRecallIndexStats ist;
     memset(&ist, 0, sizeof(ist));
-    int rc = tripi_recall_plan_reindex_scoped(
-        srv->recall, &scope, path_copy,
+    /* V2 + C-E4: Root-anchored reindex preserves exact root-relative doc_ids on subpaths
+     * and decouples prune_missing from incremental (!overwrite) on full-root walks. */
+    int rc = tripi_recall_plan_reindex_scoped_under_root(
+        srv->recall, &scope, real_root, path_copy,
         rt ? rt->tok : NULL,
         (rt && rt->eng) ? tripi_engine_pld(rt->eng) : NULL,
         1200, 200, 1024u * 1024u,
@@ -2907,23 +2909,54 @@ static void handle_recall_reindex(ServerState *srv, TriPiHttpConn *conn, const H
         return;
     }
     if (rc != 0) {
-        (void)send_http_error(conn, 400, "Bad Request", "failed to index path (check path exists)");
+        /* C-E2: Surface storage/sync errors as 507/500 instead of collapsing to 400/200. */
+        if (rc == -ENOSPC) {
+            (void)send_http_error(conn, 507, "Insufficient Storage",
+                                  "failed to persist recall index (no space left on device)");
+        } else if (rc == -ENOENT || rc == -ENOTDIR || rc == -EINVAL || rc == -ENAMETOOLONG) {
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  "failed to index path (check path exists)");
+        } else {
+            (void)send_http_error(conn, 500, "Internal Server Error",
+                                  "failed to index or sync recall store");
+        }
         return;
     }
 
     int invalidated_persistent = 0;
     uint64_t archive_repo_gen = 0u;
     const char *ipref = inval_prefix[0] ? inval_prefix : NULL;
+    int inv_rc = 0;
     if (srv->episodic) {
-        int rrc = tripi_episodic_on_repo_reindex(srv->episodic, ipref, &archive_repo_gen);
-        if (rrc >= 0) invalidated_persistent = rrc;
+        inv_rc = tripi_episodic_on_repo_reindex(srv->episodic, ipref, &archive_repo_gen);
+        if (inv_rc >= 0) invalidated_persistent = inv_rc;
     } else if (srv->archive) {
-        int rrc = tripi_tool_archive_invalidate_persistent_ex(
+        inv_rc = tripi_tool_archive_invalidate_persistent_ex(
             srv->archive, ipref, srv->recall, &archive_repo_gen);
-        if (rrc >= 0) invalidated_persistent = rrc;
+        if (inv_rc >= 0) invalidated_persistent = inv_rc;
+    }
+    if (inv_rc < 0) {
+        if (inv_rc == -ENOSPC) {
+            (void)send_http_error(conn, 507, "Insufficient Storage",
+                                  "failed to invalidate persistent tool archive (no space left)");
+        } else {
+            (void)send_http_error(conn, 500, "Internal Server Error",
+                                  "failed to invalidate persistent tool archive after reindex");
+        }
+        return;
     }
     if (srv->recall && (invalidated_persistent > 0 || srv->archive != NULL)) {
-        (void)tripi_recall_plan_sync_all(srv->recall);
+        int sync_rc = tripi_recall_plan_sync_all(srv->recall);
+        if (sync_rc != 0) {
+            if (sync_rc == -ENOSPC) {
+                (void)send_http_error(conn, 507, "Insufficient Storage",
+                                      "failed to sync recall store after archive invalidation (no space left)");
+            } else {
+                (void)send_http_error(conn, 500, "Internal Server Error",
+                                      "failed to sync recall store after archive invalidation");
+            }
+            return;
+        }
     }
 
     pthread_mutex_lock(&srv->stat_mu);
@@ -10374,6 +10407,16 @@ static int server_pexec_submit(void *user, const TriPiPromptExecSubmitParams *pa
                                                &rctx->principal, reserve,
                                                &rctx->quota_lease, &qres) != TRIPI_AUTH_QUOTA_OK) {
             tripi_req_opts_destroy(&eff_opts);
+            if (params->err_detail) {
+                int qst = (qres.http_status >= 400 && qres.http_status <= 599) ? qres.http_status : 429;
+                params->err_detail->http_status   = qst;
+                params->err_detail->retry_after_s = (qres.retry_after_s > 0) ? qres.retry_after_s
+                                                  : ((qst == 429) ? 1 : 0);
+                snprintf(params->err_detail->type, sizeof(params->err_detail->type), "%s",
+                         (qst == 429) ? "rate_limit_error" : "invalid_request_error");
+                snprintf(params->err_detail->code, sizeof(params->err_detail->code), "%s",
+                         (qst == 429) ? "rate_limit_exceeded" : "quota_denied");
+            }
             snprintf(err, err_cap, "%s", qres.message[0] ? qres.message : "tenant quota exceeded");
             return -1;
         }
@@ -10415,8 +10458,16 @@ static int server_pexec_submit(void *user, const TriPiPromptExecSubmitParams *pa
         TriPiMetricsQueueRejectReason qrej = TRIPI_METRICS_QREJECT_SHUTDOWN;
         bool is_to = false;
         const char *st_txt = NULL, *emsg = NULL;
-        (void)tripi_server_models_sched_submit_http_error(sub_st, &retry_after, &qrej,
-                                                          &is_to, &st_txt, &emsg);
+        int sched_http = tripi_server_models_sched_submit_http_error(sub_st, &retry_after, &qrej,
+                                                                     &is_to, &st_txt, &emsg);
+        if (params->err_detail) {
+            params->err_detail->http_status   = (sched_http >= 400 && sched_http <= 599) ? sched_http : 503;
+            params->err_detail->retry_after_s = (retry_after > 0) ? retry_after : 0;
+            snprintf(params->err_detail->type, sizeof(params->err_detail->type), "%s",
+                     (sched_http == 429) ? "rate_limit_error" : "server_error");
+            snprintf(params->err_detail->code, sizeof(params->err_detail->code), "%s",
+                     (sched_http == 429) ? "rate_limit_exceeded" : "execution_submit_failed");
+        }
         snprintf(err, err_cap, "%s", emsg ? emsg : "scheduler rejected request");
         return -1;
     }
@@ -12250,12 +12301,17 @@ static int server_ckpt_import_state_cb(void *user_ctx,
         return 0;
     }
 
-    /* 2. Cascade 3 CHSP v1 / Qwen4 MHSP v1 import -> live srv->hybrid_cache */
+    /* 2. Cascade 3 CHSP v1/v2 / Qwen4 MHSP v1/v2 import -> live srv->hybrid_cache */
     if (manifest->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1 ||
         manifest->state_format == TRIPI_CKPT_FMT_HYBRID_MHSP_V1) {
         if (!srv->hybrid_cache) {
             if (out_http_status) *out_http_status = 503;
             if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "hybrid-state cache unavailable");
+            return -1;
+        }
+        if (!srv->models) {
+            if (out_http_status) *out_http_status = 503;
+            if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "model manager unavailable");
             return -1;
         }
         TriPiCkptHybridPageInfo hpi;
@@ -12265,14 +12321,6 @@ static int server_ckpt_import_state_cb(void *user_ctx,
             if (out_http_status) *out_http_status = 422;
             return -1;
         }
-        TriPiHybridFamily fam = (manifest->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1)
-                                ? TRIPI_HYBRID_FAMILY_CASCADE : TRIPI_HYBRID_FAMILY_QWEN4;
-        TriPiHybridFingerprintPolicy pol;
-        memset(&pol, 0, sizeof(pol));
-        pol.model_fingerprint_hex     = srv->has_model_fingerprint ? srv->model_fingerprint : hpi.model_sha256;
-        pol.tokenizer_fingerprint_hex = srv->has_tokenizer_fingerprint ? srv->tokenizer_fingerprint : hpi.tokenizer_sha256;
-        pol.adapter_fingerprint_hex   = hpi.adapter_nonzero ? hpi.adapter_sha256 : NULL;
-
         char eff_h[TRIPI_CKPT_XFER_HANDLE_MAX];
         if (tripi_ckpt_transfer_effective_handle(manifest, handle_opt, eff_h, sizeof(eff_h)) != TRIPI_CKPT_XFER_OK ||
             !tripi_hybrid_handle_valid(eff_h)) {
@@ -12280,6 +12328,96 @@ static int server_ckpt_import_state_cb(void *user_ctx,
             if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "invalid hybrid checkpoint handle");
             return -1;
         }
+        const TriPiHybridFamily fam = (manifest->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1)
+                                    ? TRIPI_HYBRID_FAMILY_CASCADE : TRIPI_HYBRID_FAMILY_QWEN4;
+        const TriPiModelFamily want_family = (fam == TRIPI_HYBRID_FAMILY_CASCADE)
+                                           ? TRIPI_FAMILY_NEMOTRON_H : TRIPI_FAMILY_QWEN4;
+
+        /* H1(b): Acquire matching loaded model lease and run full family-codec admission via
+         * tripi_hybrid_admit_page() BEFORE inserting into srv->hybrid_cache. */
+        TriPiModelLease mlease;
+        memset(&mlease, 0, sizeof(mlease));
+        int mhttp = 503;
+        int mrc = tripi_server_models_resolve_and_acquire(
+            srv->models, NULL, TRIPI_SRV_OP_CHAT, false,
+            &mlease, &mhttp, NULL, 0u);
+        if (mrc == TRIPI_SRV_MODELS_OK) {
+            TriPiModelRuntime *rt0 = tripi_server_models_lease_runtime(&mlease);
+            if (!rt0 || !rt0->eng || !rt0->sched || rt0->info.family != want_family) {
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                memset(&mlease, 0, sizeof(mlease));
+                mrc = TRIPI_SRV_MODELS_ERR_AMBIGUOUS;
+            }
+        }
+        if (mrc != TRIPI_SRV_MODELS_OK) {
+            TriPiServerRoleMeta metas[32];
+            size_t n_meta = tripi_server_models_list_by_role(
+                srv->models, TRIPI_MODEL_ROLE_CHAT, metas, 32u);
+            for (size_t i = 0u; i < n_meta; i++) {
+                if (!metas[i].loaded) continue;
+                TriPiModelLease cand;
+                memset(&cand, 0, sizeof(cand));
+                int c_http = 503;
+                if (tripi_server_models_resolve_and_acquire(
+                        srv->models, metas[i].id, TRIPI_SRV_OP_CHAT, false,
+                        &cand, &c_http, NULL, 0u) == TRIPI_SRV_MODELS_OK) {
+                    TriPiModelRuntime *crt = tripi_server_models_lease_runtime(&cand);
+                    if (crt && crt->eng && crt->sched && crt->info.family == want_family) {
+                        mlease = cand;
+                        mrc = TRIPI_SRV_MODELS_OK;
+                        break;
+                    }
+                    (void)tripi_server_models_release_lease(srv->models, &cand);
+                }
+            }
+        }
+        if (mrc != TRIPI_SRV_MODELS_OK) {
+            if (out_http_status) *out_http_status = 422;
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap,
+                         "no loaded %s model available to admit imported hybrid checkpoint",
+                         tripi_hybrid_family_name(fam));
+            }
+            return -1;
+        }
+        TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
+
+        TriPiHybridFingerprintPolicy pol;
+        memset(&pol, 0, sizeof(pol));
+        pol.model_fingerprint_hex     = srv->has_model_fingerprint ? srv->model_fingerprint : hpi.model_sha256;
+        pol.tokenizer_fingerprint_hex = srv->has_tokenizer_fingerprint ? srv->tokenizer_fingerprint : hpi.tokenizer_sha256;
+        pol.adapter_fingerprint_hex   = rt->adapter_digest[0] ? rt->adapter_digest : NULL;
+
+        ServerHybridValidateCtx vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.eng    = rt->eng;
+        vctx.sched  = rt->sched;
+        vctx.family = fam;
+        if (!tripi_hybrid_fp_from_hex(pol.model_fingerprint_hex, vctx.model_fp) ||
+            !tripi_hybrid_fp_from_hex(pol.tokenizer_fingerprint_hex, vctx.tok_fp) ||
+            (pol.adapter_fingerprint_hex && !tripi_hybrid_fp_from_hex(pol.adapter_fingerprint_hex, vctx.adapter_fp))) {
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            if (out_http_status) *out_http_status = 422;
+            if (err_buf && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "configured fingerprints must be 64-hex SHA-256 values");
+            }
+            return -1;
+        }
+
+        TriPiHybridPageValidator validator;
+        validator.validate = server_hybrid_admit_validator;
+        validator.user     = &vctx;
+
+        TriPiHybridEnvelope env;
+        memset(&env, 0, sizeof(env));
+        TriPiHybridStatus ast = tripi_hybrid_admit_page(payload_data, payload_len, fam, &pol,
+                                                        &validator, &env, err_buf, err_cap);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        if (ast != TRIPI_HYBRID_OK) {
+            if (out_http_status) *out_http_status = 422;
+            return -1;
+        }
+
         TriPiHybridPageInfo out_info;
         memset(&out_info, 0, sizeof(out_info));
         TriPiHybridStatus hst = tripi_hybrid_cache_put(srv->hybrid_cache, eff_tenant, eff_h,

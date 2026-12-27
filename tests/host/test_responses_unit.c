@@ -262,6 +262,13 @@ typedef struct {
     bool    block_after_first_chunk; /* waits until cancel() for disconnect test */
     const char *inject_recall_text;
 
+    /* Optional scripted submit error (V3(a): 429 + Retry-After propagation) */
+    int  fail_submit_http_status;
+    int  fail_submit_retry_after_s;
+    char fail_submit_type[64];
+    char fail_submit_code[64];
+    char fail_submit_msg[128];
+
     /* Captured last prepared prompt (for exact P6 parity assertions!) */
     char                  *last_rendered_prompt;
     size_t                 last_rendered_len;
@@ -374,8 +381,25 @@ static void mock_attach_recall(void *user, const char *tenant_id, TriPiPromptReq
 
 static int mock_exec_submit(void *user, const TriPiPromptExecSubmitParams *params,
                             void **out_handle, char *err, size_t err_cap) {
-    (void)err; (void)err_cap;
     MockRespBackend *b = (MockRespBackend *)user;
+
+    pthread_mutex_lock(&b->mu);
+    if (b->fail_submit_http_status >= 400) {
+        if (params && params->err_detail) {
+            params->err_detail->http_status   = b->fail_submit_http_status;
+            params->err_detail->retry_after_s = b->fail_submit_retry_after_s;
+            snprintf(params->err_detail->type, sizeof(params->err_detail->type), "%s", b->fail_submit_type);
+            snprintf(params->err_detail->code, sizeof(params->err_detail->code), "%s", b->fail_submit_code);
+        }
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "%s",
+                     b->fail_submit_msg[0] ? b->fail_submit_msg : "scripted submit error");
+        }
+        pthread_mutex_unlock(&b->mu);
+        return -1;
+    }
+    pthread_mutex_unlock(&b->mu);
+
     MockExecHandle *h = (MockExecHandle *)calloc(1u, sizeof(MockExecHandle));
     if (!h) return -1;
     pthread_mutex_init(&h->mu, NULL);
@@ -2395,6 +2419,69 @@ static void test_p6_stream_persist_before_completed_linearizable(const TriPiToke
     printf("  [PASS] test_p6_stream_persist_before_completed_linearizable\n");
 }
 
+/* V3(a): Quota / backpressure submit errors preserve HTTP 429 + Retry-After header
+ * instead of collapsing to 503 execution_submit_failed. */
+static void test_v3a_submit_quota_429_and_retry_after(const TriPiTokenizer *tok) {
+    MockRespBackend mb;
+    mock_backend_init(&mb, tok, "smolswarm-9b", NULL);
+
+    TriPiHttpRouter router;
+    TriPiHttpTransport tp;
+    TriPiResponsesContext rctx;
+    setup_responses_router(&router, &tp, &rctx, &mb, NULL, NULL);
+
+    /* 1. Quota denial -> HTTP 429 + Retry-After: 7 + rate_limit_error / rate_limit_exceeded */
+    pthread_mutex_lock(&mb.mu);
+    mb.fail_submit_http_status   = 429;
+    mb.fail_submit_retry_after_s = 7;
+    snprintf(mb.fail_submit_type, sizeof(mb.fail_submit_type), "rate_limit_error");
+    snprintf(mb.fail_submit_code, sizeof(mb.fail_submit_code), "rate_limit_exceeded");
+    snprintf(mb.fail_submit_msg,  sizeof(mb.fail_submit_msg),  "tenant RPM quota exceeded");
+    pthread_mutex_unlock(&mb.mu);
+
+    HttpTestResp r429 = http_roundtrip(&router, "POST", "/v1/responses", "tenant-q",
+                                       "{\"model\":\"smolswarm-9b\",\"input\":\"hello\"}");
+    CHECKF(r429.status == 429, "V3(a): expected HTTP 429, got %d (raw=%s)",
+           r429.status, r429.raw ? r429.raw : "");
+    CHECK(r429.raw && strstr(r429.raw, "Retry-After: 7\r\n") != NULL,
+          "V3(a): HTTP 429 MUST carry Retry-After: 7 header");
+    CHECK(r429.body && strstr(r429.body, "\"type\":\"rate_limit_error\"") != NULL &&
+          strstr(r429.body, "\"code\":\"rate_limit_exceeded\"") != NULL &&
+          strstr(r429.body, "tenant RPM quota exceeded") != NULL,
+          "V3(a): HTTP 429 JSON carries rate_limit_error + rate_limit_exceeded");
+    http_test_resp_free(&r429);
+
+    /* 2. Streaming request hitting quota denial BEFORE headers -> still 429 + Retry-After */
+    HttpTestResp r429s = http_roundtrip(&router, "POST", "/v1/responses", "tenant-q",
+                                        "{\"model\":\"smolswarm-9b\",\"input\":\"hello\",\"stream\":true}");
+    CHECKF(r429s.status == 429, "V3(a): streaming quota denial expected 429, got %d", r429s.status);
+    CHECK(r429s.raw && strstr(r429s.raw, "Retry-After: 7\r\n") != NULL,
+          "V3(a): streaming 429 carries Retry-After: 7 header");
+    http_test_resp_free(&r429s);
+
+    /* 3. Unstructured submit failure (http_status == 0) still defaults cleanly to 503 */
+    pthread_mutex_lock(&mb.mu);
+    mb.fail_submit_http_status   = 503;
+    mb.fail_submit_retry_after_s = 2;
+    mb.fail_submit_type[0]       = '\0';
+    mb.fail_submit_code[0]       = '\0';
+    snprintf(mb.fail_submit_msg, sizeof(mb.fail_submit_msg), "scheduler busy");
+    pthread_mutex_unlock(&mb.mu);
+
+    HttpTestResp r503 = http_roundtrip(&router, "POST", "/v1/responses", "tenant-q",
+                                       "{\"model\":\"smolswarm-9b\",\"input\":\"hello\"}");
+    CHECKF(r503.status == 503, "V3(a): scheduler busy expected 503, got %d", r503.status);
+    CHECK(r503.raw && strstr(r503.raw, "Retry-After: 2\r\n") != NULL,
+          "V3(a): 503 preserves Retry-After: 2 header");
+    CHECK(r503.body && strstr(r503.body, "\"code\":\"execution_submit_failed\"") != NULL,
+          "V3(a): 503 keeps execution_submit_failed code");
+    http_test_resp_free(&r503);
+
+    tripi_responses_ctx_destroy(&rctx);
+    mock_backend_destroy(&mb);
+    printf("  [PASS] test_v3a_submit_quota_429_and_retry_after\n");
+}
+
 int main(void) {
     printf("=== TriPi P5+P6 OpenAI Responses API & Continuation Store Unit Suite ===\n");
     TriPiTokenizer *tok = build_synthetic_bpe_tok();
@@ -2412,8 +2499,9 @@ int main(void) {
     test_p6_concurrent_tsan_stress();
     test_p5_p6_stream_persist_frag_args_and_schema(tok);
     test_p6_stream_persist_before_completed_linearizable(tok);
+    test_v3a_submit_quota_429_and_retry_after(tok);
 
     tripi_tok_free(tok);
-    printf("=== ALL 13 P5+P6 TESTS PASSED ===\n");
+    printf("=== ALL 14 P5+P6 TESTS PASSED ===\n");
     return 0;
 }

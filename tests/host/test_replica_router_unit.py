@@ -2234,6 +2234,154 @@ class TestReplicaRouter(unittest.TestCase):
         finally:
             h.stop()
 
+    def test_16_v4_tripi_tenant_and_goog_api_key_header_hygiene(self) -> None:
+        # Part A: X-TriPi-Tenant conflict/canonicalization/stripping + x-goog-api-key pass-through
+        h = RouterHarness(tenant_keys={"client-key-alpha": "tenant-alpha"})
+        h.start()
+        try:
+            def raw_exchange(raw_req: bytes) -> bytes:
+                s = socket.create_connection((h.host, h.port), timeout=3.0)
+                try:
+                    s.sendall(raw_req)
+                    chunks: List[bytes] = []
+                    while True:
+                        d = s.recv(4096)
+                        if not d:
+                            break
+                        chunks.append(d)
+                    return b"".join(chunks)
+                finally:
+                    s.close()
+
+            body_bytes = json.dumps({"model": "model-a"}).encode("utf-8")
+
+            # 1. Conflicting X-Tenant-Id vs X-TriPi-Tenant -> 400 conflicting_tenant
+            raw_conf = raw_exchange(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer client-key-alpha\r\n"
+                b"X-Tenant-Id: tenant-alpha\r\n"
+                b"X-TriPi-Tenant: tenant-beta\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_conf.startswith(b"HTTP/1.1 400 "), raw_conf)
+            self.assertIn(b"conflicting_tenant", raw_conf)
+
+            # 2. X-TriPi-Tenant mismatching authenticated credential tenant -> 403 tenant_mismatch
+            raw_mismatch = raw_exchange(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer client-key-alpha\r\n"
+                b"X-TriPi-Tenant: tenant-spoof\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_mismatch.startswith(b"HTTP/1.1 403 "), raw_mismatch)
+            self.assertIn(b"tenant_mismatch", raw_mismatch)
+
+            # 3. Matching X-TriPi-Tenant -> 200, client X-TriPi-Tenant STRIPPED, single canonical X-Tenant-ID forwarded
+            raw_ok = raw_exchange(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer client-key-alpha\r\n"
+                b"X-TriPi-Tenant: tenant-alpha\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_ok.startswith(b"HTTP/1.1 200 "), raw_ok)
+            with h.ctrl1.lock:
+                fwd = list(h.ctrl1.last_raw_headers)
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "x-tripi-tenant"], [])
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "x-tenant-id"], [("X-Tenant-ID", "tenant-alpha")])
+
+            # 4. Duplicate X-TriPi-Tenant -> 400 duplicate_tenant
+            raw_dup_tt = raw_exchange(
+                b"POST /v1/chat/completions HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer client-key-alpha\r\n"
+                b"X-TriPi-Tenant: tenant-alpha\r\n"
+                b"x-tripi-tenant: tenant-alpha\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_dup_tt.startswith(b"HTTP/1.1 400 "), raw_dup_tt)
+            self.assertIn(b"duplicate_tenant", raw_dup_tt)
+
+            # 5. Gemini x-goog-api-key authenticates & forwards canonically when upstream_api_key is unset
+            raw_goog = raw_exchange(
+                b"POST /v1beta/models/model-a:generateContent HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"X-Goog-Api-Key: client-key-alpha\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_goog.startswith(b"HTTP/1.1 200 "), raw_goog)
+            with h.ctrl1.lock:
+                fwd = list(h.ctrl1.last_raw_headers)
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "x-goog-api-key"], [("x-goog-api-key", "client-key-alpha")])
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "authorization"], [])
+
+            # 6. Conflicting Authorization + x-goog-api-key -> 400 conflicting_credentials
+            raw_gconf = raw_exchange(
+                b"POST /v1beta/models/model-a:generateContent HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer client-key-alpha\r\n"
+                b"x-goog-api-key: different-key\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_gconf.startswith(b"HTTP/1.1 400 "), raw_gconf)
+            self.assertIn(b"conflicting_credentials", raw_gconf)
+
+            # 7. Duplicate x-goog-api-key -> 400 duplicate_goog_api_key
+            raw_gdup = raw_exchange(
+                b"POST /v1beta/models/model-a:generateContent HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"x-goog-api-key: client-key-alpha\r\n"
+                b"X-Goog-Api-Key: client-key-alpha\r\n"
+                + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                + body_bytes
+            )
+            self.assertTrue(raw_gdup.startswith(b"HTTP/1.1 400 "), raw_gdup)
+            self.assertIn(b"duplicate_goog_api_key", raw_gdup)
+
+            # 8. Sensitive header redaction covers x-goog-api-key
+            red = rr.redact_headers([("x-goog-api-key", "secret-gemini-key"), ("X-Tenant-ID", "tenant-alpha")])
+            self.assertEqual(red["x-goog-api-key"], "[REDACTED]")
+            self.assertEqual(red["X-Tenant-ID"], "tenant-alpha")
+        finally:
+            h.stop()
+
+        # Part B: When upstream_api_key is configured, client x-goog-api-key MUST be stripped so
+        # upstream tripi-server never sees dual conflicting Authorization + x-goog-api-key!
+        hu = RouterHarness(api_keys=["client-goog-secret-123"])
+        hu.cfg.upstream_api_key = "upstream-master-secret-999"
+        hu.start()
+        try:
+            st, _rh, _rb = hu.request_json(
+                "POST",
+                "/v1beta/models/model-a:generateContent",
+                payload={"model": "model-a"},
+                headers={
+                    "x-goog-api-key": "client-goog-secret-123",
+                    "X-TriPi-Tenant": "tenant-gemini",
+                },
+            )
+            self.assertEqual(st, 200)
+            with hu.ctrl1.lock:
+                fwd = list(hu.ctrl1.last_raw_headers)
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "x-goog-api-key"], [])
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "x-tripi-tenant"], [])
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "authorization"], [("Authorization", "Bearer upstream-master-secret-999")])
+            self.assertEqual([(k, v) for k, v in fwd if k.lower() == "x-tenant-id"], [("X-Tenant-ID", "tenant-gemini")])
+            # Ensure neither client nor upstream raw secret ever appears in router logs
+            log_text = hu.log_handler.all_text()
+            self.assertNotIn("client-goog-secret-123", log_text)
+            self.assertNotIn("upstream-master-secret-999", log_text)
+        finally:
+            hu.stop()
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestReplicaRouter)

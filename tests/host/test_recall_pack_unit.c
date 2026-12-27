@@ -954,6 +954,39 @@ static void test_tool_archive_remediation_and_path_confinement(void) {
           tripi_tool_obs_type_infer("code:search") == TRIPI_TOOL_OBS_SEARCH,
           "R8.6: search aliases preserved");
 
+    /* 13b-2. V6: camelCase lower->upper boundary detection (persistent READ/EDIT, ephemeral SEARCH/TEST,
+     *            while keeping all-lowercase substrings like latest_file / credit_check / latestFile safe!) */
+    CHECK(tripi_tool_obs_type_infer("readFile") == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_inval_class_default(tripi_tool_obs_type_infer("readFile")) == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE,
+          "V6: readFile -> persistent READ");
+    CHECK(tripi_tool_obs_type_infer("ReadFile") == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_obs_type_infer("mcp__readFile") == TRIPI_TOOL_OBS_READ &&
+          tripi_tool_obs_type_infer("viewDocument") == TRIPI_TOOL_OBS_READ,
+          "V6: ReadFile/mcp__readFile/viewDocument -> READ");
+    CHECK(tripi_tool_obs_type_infer("editFile") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_infer("writeFile") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_infer("applyPatch") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_obs_type_infer("fileEditTool") == TRIPI_TOOL_OBS_EDIT &&
+          tripi_tool_inval_class_default(tripi_tool_obs_type_infer("editFile")) == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE &&
+          tripi_tool_inval_class_default(tripi_tool_obs_type_infer("writeFile")) == TRIPI_TOOL_INVAL_PERSISTENT_WORKSPACE,
+          "V6: editFile/writeFile/applyPatch/fileEditTool -> persistent EDIT");
+    CHECK(tripi_tool_obs_type_infer("searchCode") == TRIPI_TOOL_OBS_SEARCH &&
+          tripi_tool_obs_type_infer("codeSearch") == TRIPI_TOOL_OBS_SEARCH &&
+          tripi_tool_inval_class_default(tripi_tool_obs_type_infer("searchCode")) == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT,
+          "V6: searchCode/codeSearch -> ephemeral SEARCH");
+    CHECK(tripi_tool_obs_type_infer("runTests") == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_obs_type_infer("runTest") == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_obs_type_infer("runLinter") == TRIPI_TOOL_OBS_TEST &&
+          tripi_tool_inval_class_default(tripi_tool_obs_type_infer("runTests")) == TRIPI_TOOL_INVAL_EPHEMERAL_SNAPSHOT,
+          "V6: runTests/runTest/runLinter -> ephemeral TEST");
+    CHECK(tripi_tool_obs_type_infer("latestFile") == TRIPI_TOOL_OBS_EXEC &&
+          tripi_tool_obs_type_infer("LATEST_FILE") == TRIPI_TOOL_OBS_EXEC &&
+          tripi_tool_obs_type_infer("creditCheck") == TRIPI_TOOL_OBS_EXEC &&
+          tripi_tool_obs_type_infer("CREDIT_CHECK") == TRIPI_TOOL_OBS_EXEC &&
+          tripi_tool_obs_type_infer("threadDump") == TRIPI_TOOL_OBS_EXEC &&
+          tripi_tool_obs_type_infer("contestRunner") == TRIPI_TOOL_OBS_EXEC,
+          "V6: latestFile/LATEST_FILE/creditCheck/threadDump/contestRunner remain EXEC (no false positives)");
+
     /* 13c. S1 helper: tripi_recall_path_within_root (realpath + strict '/' containment) */
     char base[128];
     snprintf(base, sizeof(base), "/tmp/tripi_s1_root_%ld", (long)getpid());

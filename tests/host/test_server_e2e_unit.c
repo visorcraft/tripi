@@ -555,6 +555,7 @@ int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_
     memcpy(o + 88u, a, 32u);
     memcpy(o + 120u, p, 32u);
     o[152u + 52u] = 1u;
+    o[152u + 53u] = 1u;
     if (ol) *ol = 210u + 64u;
     return 0;
 }
@@ -566,6 +567,16 @@ int     tripi_engine_nh_chsp_validate(const struct TriPiEngine *e, const uint8_t
     if (memcmp(env.model_fingerprint, m, 32u) != 0 ||
         memcmp(env.tokenizer_fingerprint, t, 32u) != 0 ||
         memcmp(env.adapter_fingerprint, a, 32u) != 0) return -1;
+    if (env.header_bytes < 210u || b[152u + 53u] != 1u) {
+        if (er && ec > 0u) snprintf(er, ec, "CHSP last_hidden_valid must be 1");
+        return -1;
+    }
+    if (env.payload_bytes >= 4u &&
+        b[env.header_bytes] == 0xDEu && b[env.header_bytes + 1u] == 0xADu &&
+        b[env.header_bytes + 2u] == 0xBEu && b[env.header_bytes + 3u] == 0xEFu) {
+        if (er && ec > 0u) snprintf(er, ec, "CHSP payload failed family codec validation (non-finite/poisoned KV)");
+        return -1;
+    }
     return 0;
 }
 int     tripi_engine_nh_chsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
@@ -614,6 +625,12 @@ int     tripi_engine_q4_mhsp_validate(struct TriPiEngine *e, const uint8_t *b, s
     if (memcmp(env.model_fingerprint, m, 32u) != 0 ||
         memcmp(env.tokenizer_fingerprint, t, 32u) != 0 ||
         memcmp(env.adapter_fingerprint, a, 32u) != 0) return -1;
+    if (env.payload_bytes >= 4u &&
+        b[env.header_bytes] == 0xDEu && b[env.header_bytes + 1u] == 0xADu &&
+        b[env.header_bytes + 2u] == 0xBEu && b[env.header_bytes + 3u] == 0xEFu) {
+        if (er && ec > 0u) snprintf(er, ec, "MHSP payload failed family codec validation (non-finite/poisoned KV)");
+        return -1;
+    }
     return 0;
 }
 int     tripi_engine_q4_mhsp_restore(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], int *on, char *er, size_t ec) {
@@ -3558,7 +3575,7 @@ static uint8_t *p5_make_hybrid_page(const char magic[4],
     for (size_t i = 0u; i < 32u; i++) buf[120u + i] = (uint8_t)(0xA0u + (i & 0x1Fu));
     if (is_chsp) {
         buf[152u + 52u] = 1u; /* kv_type = Q8_0 */
-        buf[152u + 53u] = 0u; /* last_hidden_valid = 0 */
+        buf[152u + 53u] = 1u; /* last_hidden_valid = 1 (H7(b) merge compat) */
     } else {
         buf[152u + 72u] = 1u; /* kv_type = Q8_0 */
     }
@@ -4031,6 +4048,76 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
                                    dhdrs, NULL, &rb) == 0 &&
                   rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":true") != NULL,
                   "M4 migrated %s live under custom handle in Replica B hybrid cache (got %d body=%s)", fams[fi][0], rb.status, rb.body ? rb.body : "");
+            http_resp_free(&rb);
+
+            /* M4b (H1(b)): Poisoned CHSP/MHSP payload (valid envelope + HMAC, fails family codec validator)
+             * MUST be rejected at /v1/internal/checkpoints/import (422) and NEVER inserted into hybrid_cache! */
+            size_t bad_len = 0u;
+            uint8_t *bad_blob = p5_make_hybrid_page(fams[fi][0], k_model_fp, k_tok_fp, 16u, 4096u, &bad_len);
+            REQUIRE(bad_blob != NULL, "M4b build poisoned %s page", fams[fi][0]);
+            const size_t bad_hdr = (fi == 0) ? 210u : 228u;
+            bad_blob[bad_hdr + 0u] = 0xDEu;
+            bad_blob[bad_hdr + 1u] = 0xADu;
+            bad_blob[bad_hdr + 2u] = 0xBEu;
+            bad_blob[bad_hdr + 3u] = 0xEFu;
+
+            TriPiCkptTransferManifest bm;
+            tripi_ckpt_transfer_manifest_init(&bm);
+            snprintf(bm.tenant_id, sizeof(bm.tenant_id), "tenant-alpha");
+            snprintf(bm.source_peer_id, sizeof(bm.source_peer_id), "replica-a");
+            snprintf(bm.handle, sizeof(bm.handle), "%s_bad_codec", fams[fi][6]);
+            bm.created_unix_ms = p5_now_unix_ms();
+            bm.generation      = (uint64_t)(400 + fi);
+            bm.page_id         = (uint64_t)(4000 + fi);
+            REQUIRE(tripi_ckpt_transfer_seal_hybrid_page(&bm, bad_blob, bad_len, NULL, err, sizeof(err)) == TRIPI_CKPT_XFER_OK,
+                    "M4b seal poisoned %s: %s", fams[fi][0], err);
+            TriPiKvAllocConfig kalloc;
+            memset(&kalloc, 0, sizeof(kalloc));
+            kalloc.n_layers             = 1u;
+            kalloc.kv_heads             = 1u;
+            kalloc.head_dim             = 64u;
+            kalloc.max_tmax             = 4096u;
+            kalloc.supported_codec_mask = TRIPI_KV_CODEC_BIT_ALL;
+            snprintf(kalloc.model_id, sizeof(kalloc.model_id), "%s", fams[fi][5]);
+            TriPiKvSlotProfile kprof;
+            memset(&kprof, 0, sizeof(kprof));
+            snprintf(kprof.name, sizeof(kprof.name), "%s", tripi_kv_codec_name(TRIPI_KV_CODEC_Q8_0));
+            kprof.codec          = TRIPI_KV_CODEC_Q8_0;
+            kprof.tmax           = 4096u;
+            kprof.layout_version = TRIPI_KV_PROFILE_LAYOUT_VERSION;
+            REQUIRE(tripi_ckpt_transfer_bind_kv_profile(&bm, &kalloc, &kprof, 16u) == TRIPI_CKPT_XFER_OK,
+                    "M4b bind kv profile %s", fams[fi][0]);
+            REQUIRE(tripi_ckpt_transfer_sign(&bm, (const uint8_t *)k_secret, strlen(k_secret), err, sizeof(err)) == TRIPI_CKPT_XFER_OK,
+                    "M4b sign poisoned %s: %s", fams[fi][0], err);
+            char mjson[8192];
+            size_t mjson_len = 0u;
+            REQUIRE(tripi_ckpt_transfer_to_json(&bm, mjson, sizeof(mjson), &mjson_len, err, sizeof(err)) == TRIPI_CKPT_XFER_OK,
+                    "M4b manifest json %s: %s", fams[fi][0], err);
+            size_t bframe_len = 20u + mjson_len + bad_len;
+            uint8_t *bframe = (uint8_t *)malloc(bframe_len);
+            REQUIRE(bframe != NULL, "M4b alloc binary frame");
+            memcpy(bframe, "TCXT0001", 8u);
+            p5_wr_u32_le(bframe + 8u, (uint32_t)mjson_len);
+            for (int bi = 0; bi < 8; bi++) bframe[12u + bi] = (uint8_t)(((uint64_t)bad_len >> (bi * 8)) & 0xFFu);
+            memcpy(bframe + 20u, mjson, mjson_len);
+            memcpy(bframe + 20u + mjson_len, bad_blob, bad_len);
+            free(bad_blob);
+
+            CHECK(e2e_http_request_bin_ex(portb, "POST", "/v1/internal/checkpoints/import",
+                                          "application/octet-stream", hdr_adm,
+                                          bframe, bframe_len, false, &rb) == 0 &&
+                  rb.status == 422 && rb.body && strstr(rb.body, "family codec validation") != NULL,
+                  "M4b H1(b) poisoned %s rejected at import -> 422 (got %d body=%s)",
+                  fams[fi][0], rb.status, rb.body ? rb.body : "");
+            http_resp_free(&rb);
+            free(bframe);
+
+            /* Confirm rejected page NEVER entered Replica B's hybrid_cache (DELETE -> deleted:false)! */
+            snprintf(del_path, sizeof(del_path), "%s%s_bad_codec", fams[fi][2], fams[fi][6]);
+            CHECK(e2e_http_request(portb, false, NULL, "DELETE", del_path, dhdrs, NULL, &rb) == 0 &&
+                  rb.status == 200 && rb.body && strstr(rb.body, "\"deleted\":false") != NULL,
+                  "M4b H1(b) rejected %s absent from hybrid_cache -> deleted=false (got %d body=%s)",
+                  fams[fi][0], rb.status, rb.body ? rb.body : "");
             http_resp_free(&rb);
         }
     }
@@ -5444,6 +5531,247 @@ static void run_p5_video_e2e_suite(const char *workdir, const char *gguf_path) {
 
         CHECK(tripi_server_app_shutdown(app) == 0, "P2 shutdown");
     }
+
+    /* P3 (V1(a,b)): Scoped auth + Legacy-key tenant isolation & authentic D4 principal on /v1/videos/generations */
+    {
+        static const char k_va[] = "sk-video-scoped-alpha-01";
+        static const char k_vb[] = "sk-video-scoped-beta-002";
+        char ha[65], hb[65];
+        tripi_sha256_bytes_hex(k_va, strlen(k_va), ha);
+        tripi_sha256_bytes_hex(k_vb, strlen(k_vb), hb);
+        char v_auth_path[512], v_art_dir[512];
+        snprintf(v_auth_path, sizeof(v_auth_path), "%s/p3_video_scoped_auth.json", workdir);
+        snprintf(v_art_dir,   sizeof(v_art_dir),   "%s/p3_video_scoped_arts",      workdir);
+        (void)mkdir(v_art_dir, 0700);
+        FILE *afp = fopen(v_auth_path, "wb");
+        REQUIRE(afp != NULL, "P3 write auth");
+        fprintf(afp,
+                "{\"version\":1,\"keys\":["
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"vid-alpha\",\"key_id\":\"k-va\","
+                "\"scopes\":[\"inference\"],\"rpm\":100,\"max_concurrent\":8,\"tpm\":100000},"
+                "{\"key_sha256\":\"%s\",\"tenant_id\":\"vid-beta\",\"key_id\":\"k-vb\","
+                "\"scopes\":[\"inference\"],\"rpm\":100,\"max_concurrent\":8,\"tpm\":100000}"
+                "]}\n", ha, hb);
+        fclose(afp);
+
+        P5VideoMockCtx vctx; memset(&vctx, 0, sizeof(vctx));
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "p3-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "P3 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog                = &cat;
+        cfg.backend_factory        = &bf;
+        cfg.auth_config_path       = v_auth_path;
+        cfg.artifacts_dir          = v_art_dir;
+        cfg.video_backend_override = p5_video_mock_exec;
+        cfg.video_override_ctx     = &vctx;
+
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "P3 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "P3 start: %s", err);
+
+        char h_a[256], h_b[256], h_a_spoof[256];
+        snprintf(h_a,       sizeof(h_a),       "Authorization: Bearer %s\r\nX-Tenant-Id: vid-alpha\r\n", k_va);
+        snprintf(h_b,       sizeof(h_b),       "Authorization: Bearer %s\r\nX-Tenant-Id: vid-beta\r\n",  k_vb);
+        snprintf(h_a_spoof, sizeof(h_a_spoof), "Authorization: Bearer %s\r\nX-Tenant-Id: vid-beta\r\n",  k_va);
+        HttpResp r;
+
+        /* P3a: Conflicting X-Tenant-Id in scoped mode -> 403 Forbidden */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", h_a_spoof,
+                               "{\"prompt\":\"spoof\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":1,\"async\":false}",
+                               &r) == 0 && r.status == 403,
+              "P3a V1(a) scoped conflicting X-Tenant-Id -> 403 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* P3b: Tenant A sync create -> 200 + D4 URL; Tenant A reads job & D4 file; Tenant B isolated! */
+        char jid[64] = {0}, d4_url[256] = {0};
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", h_a,
+                               "{\"prompt\":\"alpha clip\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":1,\"async\":false}",
+                               &r) == 0 && r.status == 200 && r.body != NULL,
+              "P3b V1(a,b) scoped sync video create -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        if (r.status == 200 && r.body) {
+            TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+            const char *id = jr ? tripi_json_get_str(jr, "id", NULL) : NULL;
+            const char *u  = jr ? tripi_json_get_str(jr, "download_url", NULL) : NULL;
+            if (id) snprintf(jid, sizeof(jid), "%s", id);
+            if (u)  snprintf(d4_url, sizeof(d4_url), "%s", u);
+            tripi_json_free(jr);
+        }
+        http_resp_free(&r);
+        REQUIRE(jid[0] != '\0' && strncmp(d4_url, "/v1/files/file-", 15u) == 0,
+                "P3b scoped job=%s d4_url=%s", jid, d4_url);
+
+        char gpath[128];
+        snprintf(gpath, sizeof(gpath), "/v1/videos/generations/%s", jid);
+        CHECK(e2e_http_request(port, false, NULL, "GET", gpath, h_a, NULL, &r) == 0 && r.status == 200,
+              "P3b Tenant A GET own video job -> 200 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "GET", gpath, h_b, NULL, &r) == 0 && r.status == 404,
+              "P3b Tenant B GET Tenant A video job -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "GET", d4_url, h_a, NULL, &r) == 0 &&
+              r.status == 200 && r.body_len > 16u && memcmp(r.body, "RIFF", 4u) == 0,
+              "P3b Tenant A GET own D4 video artifact -> 200 RIFF (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "GET", d4_url, h_b, NULL, &r) == 0 &&
+              (r.status == 403 || r.status == 404),
+              "P3b Tenant B GET Tenant A D4 video artifact denied (got %d)", r.status);
+        http_resp_free(&r);
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "P3 shutdown");
+    }
+
+    /* P4 (V1(a,b)): Legacy --api-key mode isolates X-Tenant-Id via bearer-hash consistently with /v1/chat/completions
+     * and rejects invalid/oversized X-Tenant-Id with 400! */
+    {
+        static const char k_vleg[] = "sk-video-legacy-master-01";
+        char v_leg_art[512];
+        snprintf(v_leg_art, sizeof(v_leg_art), "%s/p4_video_legacy_arts", workdir);
+        (void)mkdir(v_leg_art, 0700);
+
+        P5VideoMockCtx vctx; memset(&vctx, 0, sizeof(vctx));
+        E2eFactoryCtx fc; memset(&fc, 0, sizeof(fc));
+        snprintf(fc.gguf_path, sizeof(fc.gguf_path), "%s", gguf_path);
+        TriPiModelCatalog cat; tripi_model_catalog_init(&cat);
+        TriPiLegacyModelOpts lo; tripi_legacy_model_opts_default(&lo);
+        lo.model_path = gguf_path; lo.alias = "p4-chat"; lo.role = TRIPI_MODEL_ROLE_CHAT;
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0, "P4 cat");
+        TriPiServerBackendFactory bf = { .load_backend = e2e_load_backend, .destroy_engine = e2e_destroy_engine, .user = &fc };
+        TriPiServerAppConfig cfg; tripi_server_app_config_default(&cfg);
+        cfg.catalog                = &cat;
+        cfg.backend_factory        = &bf;
+        cfg.api_key                = k_vleg;
+        cfg.artifacts_dir          = v_leg_art;
+        cfg.video_backend_override = p5_video_mock_exec;
+        cfg.video_override_ctx     = &vctx;
+
+        TriPiServerApp *app = NULL; uint16_t port = 0u;
+        REQUIRE(tripi_server_app_init(&app, &cfg, err, sizeof(err)) == 0, "P4 init: %s", err);
+        tripi_model_catalog_free(&cat);
+        REQUIRE(tripi_server_app_start_loopback(app, &port, err, sizeof(err)) == 0, "P4 start: %s", err);
+
+        char h_ta[256], h_tb[256], h_none[256], h_bad[256];
+        snprintf(h_ta,   sizeof(h_ta),   "Authorization: Bearer %s\r\nX-Tenant-Id: team-a\r\n", k_vleg);
+        snprintf(h_tb,   sizeof(h_tb),   "Authorization: Bearer %s\r\nX-Tenant-Id: team-b\r\n", k_vleg);
+        snprintf(h_none, sizeof(h_none), "Authorization: Bearer %s\r\n", k_vleg);
+        snprintf(h_bad,  sizeof(h_bad),  "Authorization: Bearer %s\r\nX-Tenant-Id: ../bad-tenant\r\n", k_vleg);
+        HttpResp r;
+
+        /* Invalid tenant header rejected with 400 */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", h_bad,
+                               "{\"prompt\":\"bad\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":1,\"async\":false}",
+                               &r) == 0 && r.status == 400,
+              "P4 V1(a) legacy invalid X-Tenant-Id -> 400 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* team-a creates video job -> team-a sees it; team-b and no-header do NOT see it (404)! */
+        char jid[64] = {0}, d4_url[256] = {0};
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/videos/generations", h_ta,
+                               "{\"prompt\":\"legacy team-a\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":1,\"async\":false}",
+                               &r) == 0 && r.status == 200 && r.body != NULL,
+              "P4 V1(a,b) legacy sync video create -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+        if (r.status == 200 && r.body) {
+            TriPiJson *jr = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+            const char *id = jr ? tripi_json_get_str(jr, "id", NULL) : NULL;
+            const char *u  = jr ? tripi_json_get_str(jr, "download_url", NULL) : NULL;
+            if (id) snprintf(jid, sizeof(jid), "%s", id);
+            if (u)  snprintf(d4_url, sizeof(d4_url), "%s", u);
+            tripi_json_free(jr);
+        }
+        http_resp_free(&r);
+        REQUIRE(jid[0] != '\0', "P4 legacy job id");
+
+        char gpath[128];
+        snprintf(gpath, sizeof(gpath), "/v1/videos/generations/%s", jid);
+        CHECK(e2e_http_request(port, false, NULL, "GET", gpath, h_ta, NULL, &r) == 0 && r.status == 200,
+              "P4 V1(a) legacy team-a GET own job -> 200 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "GET", gpath, h_tb, NULL, &r) == 0 && r.status == 404,
+              "P4 V1(a) legacy team-b isolated from team-a -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "GET", gpath, h_none, NULL, &r) == 0 && r.status == 404,
+              "P4 V1(a) legacy no-header isolated from team-a -> 404 (got %d)", r.status);
+        http_resp_free(&r);
+        if (strncmp(d4_url, "/v1/files/", 10u) == 0) {
+            CHECK(e2e_http_request(port, false, NULL, "GET", d4_url, h_ta, NULL, &r) == 0 && r.status == 200,
+                  "P4 V1(b) legacy authentic principal D4 download -> 200 (got %d)", r.status);
+            http_resp_free(&r);
+        }
+
+        CHECK(tripi_server_app_shutdown(app) == 0, "P4 shutdown");
+    }
+
+    /* P5 (V1(b)): Direct check that NONE mode does NOT fabricate TRIPI_AUTH_MODE_SCOPED to bypass
+     * allow_unscoped_local=false on TriPiArtifactStore! */
+    {
+        char strict_art_dir[512];
+        snprintf(strict_art_dir, sizeof(strict_art_dir), "%s/p5_video_strict_arts", workdir);
+        (void)mkdir(strict_art_dir, 0700);
+        TriPiArtifactStoreConfig acfg;
+        tripi_artifact_store_config_default(&acfg, strict_art_dir);
+        acfg.allow_unscoped_local = false;
+        acfg.sync_on_commit       = false;
+        TriPiArtError aerr = TRIPI_ART_OK;
+        char err[256] = {0};
+        TriPiArtifactStore *strict_arts = tripi_artifact_store_open(&acfg, &aerr, err, sizeof(err));
+        REQUIRE(strict_arts != NULL, "P5 open strict artifact store: %s", err);
+
+        P5VideoMockCtx vctx; memset(&vctx, 0, sizeof(vctx));
+        TriPiHttpTransport tp;
+        memset(&tp, 0, sizeof(tp));
+        tp.stop_efd = -1;
+        tp.max_body_bytes = 1024u * 1024u;
+        TriPiHttpRouter vrouter;
+        tripi_http_router_init(&vrouter, &tp);
+
+        TriPiVideoRouteConfig vcfg;
+        tripi_server_video_config_default(&vcfg);
+        vcfg.artifacts            = strict_arts;
+        vcfg.backend_override     = p5_video_mock_exec;
+        vcfg.backend_override_ctx = &vctx;
+        TriPiVideoRouteState *vst = tripi_server_video_create(&vcfg, err, sizeof(err));
+        REQUIRE(vst != NULL && tripi_server_video_register_routes(&vrouter, vst) == 0, "P5 video routes");
+
+        /* Run unauthenticated sync request through socketpair -> MUST NOT fabricate SCOPED!
+         * Because allow_unscoped_local=false, D4 publish is refused and download_url stays /v1/videos/generations/{id}/content. */
+        int sv[2];
+        REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "P5 socketpair");
+        const char *p5_body =
+            "{\"prompt\":\"anon\",\"width\":32,\"height\":32,\"n_frames\":5,\"steps\":1,\"async\":false}";
+        char req_s[512];
+        int req_n = snprintf(req_s, sizeof(req_s),
+                             "POST /v1/videos/generations HTTP/1.1\r\n"
+                             "Host: localhost\r\n"
+                             "X-Tenant-Id: spoof-anon\r\n"
+                             "Content-Type: application/json\r\n"
+                             "Content-Length: %zu\r\n\r\n%s",
+                             strlen(p5_body), p5_body);
+        REQUIRE(req_n > 0 && (size_t)req_n < sizeof(req_s), "P5 format req");
+        REQUIRE(write(sv[0], req_s, (size_t)req_n) == (ssize_t)req_n, "P5 write");
+        (void)shutdown(sv[0], SHUT_WR);
+        (void)tripi_http_dispatch_fd(&vrouter, sv[1]);
+        close(sv[1]);
+        char rbuf[4096];
+        ssize_t rn = read(sv[0], rbuf, sizeof(rbuf) - 1u);
+        close(sv[0]);
+        rbuf[rn > 0 ? rn : 0] = '\0';
+        CHECK(strstr(rbuf, "200 OK") != NULL &&
+              strstr(rbuf, "\"artifact_id\":null") != NULL &&
+              strstr(rbuf, "/v1/videos/generations/vid-") != NULL &&
+              strstr(rbuf, "/v1/files/") == NULL,
+              "P5 V1(b) unauth NONE request MUST NOT fabricate SCOPED to bypass allow_unscoped_local=false (resp=%s)",
+              rbuf);
+
+        tripi_server_video_destroy(vst);
+        tripi_artifact_store_close(strict_arts);
+    }
     printf("  [PASS] Suite P Phase 5E-Video /v1/videos/generations*\n");
 }
 
@@ -5864,8 +6192,15 @@ static void run_server_sec_remediation_e2e_suite(const char *workdir, const char
               header_contains_ci(r.headers, "retry-after:"),
               "R1 S3 recall 2nd -> 429 + Retry-After (got %d)", r.status);
         http_resp_free(&r);
-        /* Same saturated tenant t-q1 also blocked 429 on /v1/hybridstate/cascade/load, /v1/audio/speech,
-         * /v1/videos/generations, /v1/images/edits, /v1/messages/count_tokens, and :countTokens */
+        /* Same saturated tenant t-q1 also blocked 429 on /v1/responses (V3(a)),
+         * /v1/hybridstate/cascade/load, /v1/audio/speech, /v1/videos/generations, /v1/images/edits */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/responses", hq1,
+                               "{\"model\":\"r-qwen\",\"input\":\"hello\"}", &r) == 0 &&
+              r.status == 429 && header_contains_ci(r.headers, "retry-after:") &&
+              r.body != NULL && strstr(r.body, "rate_limit_exceeded") != NULL,
+              "R1 V3(a) /v1/responses saturated -> 429 + Retry-After (got %d hdr=%s body=%s)",
+              r.status, r.headers ? r.headers : "", r.body ? r.body : "");
+        http_resp_free(&r);
         CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/hybridstate/cascade/load", hq1, "", &r) == 0 &&
               r.status == 429, "R1 S3 hybridstate/load saturated -> 429 (got %d)", r.status);
         http_resp_free(&r);
@@ -6114,6 +6449,83 @@ static void run_server_sec_remediation_e2e_suite(const char *workdir, const char
               "R3 R4 ephemeral pytest tool doc survives reindex in MongrelDB (got %d body=%s)",
               r.status, r.body ? r.body : "");
         http_resp_free(&r);
+
+        /* 6. V2 + C-E4 + C-E2 live E2E: subpath reindex keeps root-relative doc_id ("csrc/foo.c"),
+         *    never clobbers root "foo.c", overwrite=true+prune=true prunes deleted files, and
+         *    read-only recall_dir propagates HTTP 500 instead of 200 OK! */
+        {
+            char csrc_sub[640], f_r_foo[700], f_c_foo[700], f_del[700];
+            snprintf(csrc_sub, sizeof(csrc_sub), "%s/csrc",       idx_dir);
+            snprintf(f_r_foo,  sizeof(f_r_foo),  "%s/foo.c",      idx_dir);
+            snprintf(f_c_foo,  sizeof(f_c_foo),  "%s/foo.c",      csrc_sub);
+            snprintf(f_del,    sizeof(f_del),    "%s/ephem_rm.c", idx_dir);
+            REQUIRE(mkdir(csrc_sub, 0700) == 0, "R3 V2 mkdir csrc");
+            FILE *fp = fopen(f_r_foo, "wb");
+            REQUIRE(fp != NULL, "R3 V2 write root foo.c");
+            fputs("int E2E_ROOT_FOO_KEEP_711 = 711;\n", fp);
+            fclose(fp);
+            fp = fopen(f_c_foo, "wb");
+            REQUIRE(fp != NULL, "R3 V2 write csrc/foo.c");
+            fputs("int E2E_CSRC_FOO_OLD_722 = 722;\n", fp);
+            fclose(fp);
+            fp = fopen(f_del, "wb");
+            REQUIRE(fp != NULL, "R3 C-E4 write ephem_rm.c");
+            fputs("int E2E_DELETE_ME_PRUNE_733 = 733;\n", fp);
+            fclose(fp);
+
+            /* Full-root reindex */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hadm, "{}", &r) == 0 &&
+                  r.status == 200, "R3 V2 full reindex -> 200 (got %d)", r.status);
+            http_resp_free(&r);
+
+            /* Update csrc/foo.c and reindex subpath "csrc" */
+            fp = fopen(f_c_foo, "wb");
+            REQUIRE(fp != NULL, "R3 V2 update csrc/foo.c");
+            fputs("int E2E_CSRC_FOO_NEW_723 = 723;\n", fp);
+            fclose(fp);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hadm,
+                                   "{\"path\":\"csrc\"}", &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"files_indexed\":1") != NULL,
+                  "R3 V2 subpath reindex 'csrc' -> 200 (got %d body=%s)", r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* Query finds csrc/foo.c with exact doc_id "csrc/foo.c", and root "foo.c" is untouched! */
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hadm,
+                                   "{\"query\":\"E2E_CSRC_FOO_NEW_723\",\"top_k\":4,\"allow_repo\":true}", &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"doc_id\":\"csrc/foo.c\"") != NULL,
+                  "R3 V2 subpath reindex preserved doc_id=='csrc/foo.c' (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/query", hadm,
+                                   "{\"query\":\"E2E_ROOT_FOO_KEEP_711\",\"top_k\":4,\"allow_repo\":true}", &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"doc_id\":\"foo.c\"") != NULL,
+                  "R3 V2 root foo.c not clobbered by subpath reindex (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* C-E4: unlink ephem_rm.c -> overwrite=true + prune=true MUST still prune it! */
+            CHECK(unlink(f_del) == 0, "R3 C-E4 unlink ephem_rm.c");
+            CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hadm,
+                                   "{\"overwrite\":true,\"prune\":true}", &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"files_deleted\":1") != NULL,
+                  "R3 C-E4 overwrite=true + prune=true pruned deleted file (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* C-E2: unwritable recall_dir must return HTTP 500 (never silent 200 OK) */
+            if (geteuid() != 0) {
+                fp = fopen(f_c_foo, "wb");
+                if (fp) { fputs("int E2E_CSRC_FOO_SYNC_ERR_724 = 724;\n", fp); fclose(fp); }
+                CHECK(chmod(recall_dir, 0500) == 0, "R3 C-E2 chmod 0500 recall_dir");
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/recall/reindex", hadm,
+                                       "{\"path\":\"csrc/foo.c\"}", &r) == 0 &&
+                      (r.status == 500 || r.status == 507),
+                      "R3 C-E2 sync failure returns 500/507 (got %d body=%s)",
+                      r.status, r.body ? r.body : "");
+                http_resp_free(&r);
+                CHECK(chmod(recall_dir, 0700) == 0, "R3 C-E2 restore chmod 0700 recall_dir");
+            }
+        }
 
         CHECK(tripi_server_app_shutdown(app) == 0, "Suite R3 shutdown");
     }

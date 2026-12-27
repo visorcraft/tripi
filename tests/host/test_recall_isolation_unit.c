@@ -432,9 +432,12 @@ void mongreldb_database_free(void *vdb) {
 char *mongreldb_build_info(void) { return strdup("mock-mongreldb-v0.70.4"); }
 void  mongreldb_free_string(char *s) { free(s); }
 
+static atomic_int g_inject_bulk_load_fail = 0;
+
 int32_t mongreldb_table_bulk_load(void *vtbl, const mdb_row_input_array *batch) {
     MockTable *t = (MockTable *)vtbl;
     if (!t || !batch) return -1;
+    if (atomic_load(&g_inject_bulk_load_fail) != 0) return -1;
     pthread_rwlock_wrlock(&t->lock);
     if (t->n_rows + batch->len > t->cap_rows) {
         size_t nc = t->cap_rows ? t->cap_rows * 2u : 64u;
@@ -2329,6 +2332,190 @@ static void test_invalidation_mongreldb_cleanup_and_race_tsan(const char *tmp_di
     tripi_recall_store_close(rs);
 }
 
+/* 13. v2.0.3 V2 + C-E1 + C-E2 + C-E3 + C-E4:
+ *     - V2: subpath dir & single-file reindex preserves root-relative doc_id ("csrc/foo.c"),
+ *           never clobbers root "foo.c", rejects prune_missing=true on strict subpaths
+ *     - C-E4: overwrite=true (incremental=false) + prune_missing=true on full root still prunes deleted files
+ *     - C-E1: failed ingest (bulk_load error) preserves previous doc untouched (never pre-deleted)
+ *     - C-E2: store sync failure (unwritable db_dir) propagates negative errno instead of returning 0
+ *     - C-E3: unreadable regular file fails walk cleanly and preserves prior indexed doc */
+static void test_v203_subpath_reindex_atomic_replace_prune_and_sync_err(const char *root_dir) {
+    char db_dir[1024], repo_dir[1024], csrc_dir[1152], other_dir[1152];
+    char f_root_foo[1280], f_csrc_foo[1280], f_csrc_bar[1280], f_other_baz[1280];
+    snprintf(db_dir,      sizeof(db_dir),      "%s/db_v203_reidx", root_dir);
+    snprintf(repo_dir,    sizeof(repo_dir),    "%s/repo_v203",     root_dir);
+    snprintf(csrc_dir,    sizeof(csrc_dir),    "%s/csrc",          repo_dir);
+    snprintf(other_dir,   sizeof(other_dir),   "%s/other",         repo_dir);
+    snprintf(f_root_foo,  sizeof(f_root_foo),  "%s/foo.c",         repo_dir);
+    snprintf(f_csrc_foo,  sizeof(f_csrc_foo),  "%s/foo.c",         csrc_dir);
+    snprintf(f_csrc_bar,  sizeof(f_csrc_bar),  "%s/bar.c",         csrc_dir);
+    snprintf(f_other_baz, sizeof(f_other_baz), "%s/baz.c",         other_dir);
+
+    CHECK(mkdir(repo_dir, 0755) == 0 && mkdir(csrc_dir, 0755) == 0 && mkdir(other_dir, 0755) == 0,
+          "V2: mkdir repo layout");
+    {
+        FILE *fp = fopen(f_root_foo, "wb");
+        CHECK(fp != NULL, "V2: create root foo.c");
+        if (fp) { fputs("int ROOT_FOO_MARKER_V1 = 1001;\n", fp); fclose(fp); }
+        fp = fopen(f_csrc_foo, "wb");
+        CHECK(fp != NULL, "V2: create csrc/foo.c");
+        if (fp) { fputs("int CSRC_FOO_MARKER_V1 = 2001;\n", fp); fclose(fp); }
+        fp = fopen(f_csrc_bar, "wb");
+        CHECK(fp != NULL, "V2: create csrc/bar.c");
+        if (fp) { fputs("int CSRC_BAR_MARKER_V1 = 3001;\n", fp); fclose(fp); }
+        fp = fopen(f_other_baz, "wb");
+        CHECK(fp != NULL, "V2: create other/baz.c");
+        if (fp) { fputs("int OTHER_BAZ_MARKER_V1 = 4001;\n", fp); fclose(fp); }
+    }
+
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "V2: open recall store");
+    if (!rs) return;
+
+    TriPiRecallIndexStats st;
+    int rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, repo_dir, NULL, NULL, 1200, 128, 1024u * 1024u, true, true, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 4u, "V2: full-root index 4 files (rc=%d idx=%llu)",
+          rc, (unsigned long long)st.files_indexed);
+
+    /* V2a: Subpath with prune_missing=true MUST fail closed with -EINVAL */
+    rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, csrc_dir, NULL, NULL, 1200, 128, 1024u * 1024u, true, true, false, &st);
+    CHECK(rc == -EINVAL, "V2a: subpath with prune_missing=true rejected with -EINVAL (got %d)", rc);
+
+    /* V2b: Modify csrc/foo.c and reindex ONLY subpath directory "csrc" */
+    {
+        FILE *fp = fopen(f_csrc_foo, "wb");
+        CHECK(fp != NULL, "V2b: update csrc/foo.c");
+        if (fp) { fputs("int CSRC_FOO_MARKER_V2_DIR = 2002;\n", fp); fclose(fp); }
+    }
+    rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, csrc_dir, NULL, NULL, 1200, 128, 1024u * 1024u, true, false, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 1u && st.files_unchanged == 1u,
+          "V2b: subdir reindex updates only csrc/foo.c (rc=%d idx=%llu unch=%llu)",
+          rc, (unsigned long long)st.files_indexed, (unsigned long long)st.files_unchanged);
+
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    CHECK(tripi_recall_store_query(rs, "CSRC_FOO_MARKER_V2_DIR", 22, 4, true, &hits, &nh) == 0 &&
+          nh == 1 && strcmp(hits[0].doc_id, "csrc/foo.c") == 0,
+          "V2b: subdir reindex keeps doc_id=='csrc/foo.c' (nh=%d doc='%s')",
+          nh, nh > 0 ? hits[0].doc_id : "");
+    tripi_recall_hits_free(hits, nh);
+
+    /* Stale V1 content of csrc/foo.c must be tombstoned (zero duplicate hits) */
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "CSRC_FOO_MARKER_V1", 18, 4, true, &hits, &nh) == 0 && nh == 0,
+          "V2b: old csrc/foo.c V1 replaced cleanly (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Root foo.c MUST NOT be overwritten or clobbered! */
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "ROOT_FOO_MARKER_V1", 18, 4, true, &hits, &nh) == 0 &&
+          nh == 1 && strcmp(hits[0].doc_id, "foo.c") == 0,
+          "V2b: root foo.c untouched (nh=%d doc='%s')", nh, nh > 0 ? hits[0].doc_id : "");
+    tripi_recall_hits_free(hits, nh);
+
+    /* V2c: Modify csrc/foo.c again and reindex ONLY single file "csrc/foo.c" */
+    {
+        FILE *fp = fopen(f_csrc_foo, "wb");
+        CHECK(fp != NULL, "V2c: update csrc/foo.c single-file");
+        if (fp) { fputs("int CSRC_FOO_MARKER_V3_SINGLE = 2003;\n", fp); fclose(fp); }
+    }
+    rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, f_csrc_foo, NULL, NULL, 1200, 128, 1024u * 1024u, true, false, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 1u, "V2c: single-file reindex succeeded (rc=%d idx=%llu)",
+          rc, (unsigned long long)st.files_indexed);
+
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "CSRC_FOO_MARKER_V3_SINGLE", 25, 4, true, &hits, &nh) == 0 &&
+          nh == 1 && strcmp(hits[0].doc_id, "csrc/foo.c") == 0,
+          "V2c: single-file reindex keeps doc_id=='csrc/foo.c' (nh=%d doc='%s')",
+          nh, nh > 0 ? hits[0].doc_id : "");
+    tripi_recall_hits_free(hits, nh);
+
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "CSRC_FOO_MARKER_V2_DIR", 22, 4, true, &hits, &nh) == 0 && nh == 0,
+          "V2c: old V2 content replaced cleanly (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "ROOT_FOO_MARKER_V1", 18, 4, true, &hits, &nh) == 0 &&
+          nh == 1 && strcmp(hits[0].doc_id, "foo.c") == 0,
+          "V2c: root foo.c STILL untouched after single-file csrc/foo.c reindex (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* C-E1: Failed ingest during modification MUST preserve prior V3 doc untouched! */
+    {
+        FILE *fp = fopen(f_csrc_foo, "wb");
+        CHECK(fp != NULL, "C-E1: update csrc/foo.c to V4");
+        if (fp) { fputs("int CSRC_FOO_MARKER_V4_FAIL = 2004;\n", fp); fclose(fp); }
+    }
+    atomic_store(&g_inject_bulk_load_fail, 1);
+    rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, f_csrc_foo, NULL, NULL, 1200, 128, 1024u * 1024u, true, false, false, &st);
+    atomic_store(&g_inject_bulk_load_fail, 0);
+    CHECK(rc < 0 && st.files_indexed == 0u,
+          "C-E1: failed bulk_load returns error (rc=%d idx=%llu)", rc, (unsigned long long)st.files_indexed);
+
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "CSRC_FOO_MARKER_V3_SINGLE", 25, 4, true, &hits, &nh) == 0 &&
+          nh == 1 && strcmp(hits[0].doc_id, "csrc/foo.c") == 0,
+          "C-E1: prior V3 doc MUST survive failed replacement ingest (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Now let V4 ingest succeed cleanly */
+    rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, f_csrc_foo, NULL, NULL, 1200, 128, 1024u * 1024u, true, false, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 1u, "C-E1: retry succeeds cleanly (rc=%d)", rc);
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "CSRC_FOO_MARKER_V4_FAIL", 23, 4, true, &hits, &nh) == 0 && nh == 1,
+          "C-E1: retry indexed V4 cleanly (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* C-E4: overwrite=true (incremental=false) + prune_missing=true on full root MUST prune deleted files! */
+    CHECK(unlink(f_other_baz) == 0, "C-E4: unlink other/baz.c");
+    rc = tripi_recall_store_index_path_under_root(
+        rs, repo_dir, repo_dir, NULL, NULL, 1200, 128, 1024u * 1024u,
+        false /* overwrite=true */, true /* prune_missing=true */, false, &st);
+    CHECK(rc == 0 && st.files_indexed == 3u && st.files_deleted == 1u,
+          "C-E4: overwrite=true + prune=true reindexes 3 & prunes 1 deleted (rc=%d idx=%llu del=%llu)",
+          rc, (unsigned long long)st.files_indexed, (unsigned long long)st.files_deleted);
+    hits = NULL; nh = 0;
+    CHECK(tripi_recall_store_query(rs, "OTHER_BAZ_MARKER_V1", 19, 4, true, &hits, &nh) == 0 && nh == 0,
+          "C-E4: deleted other/baz.c pruned even with incremental=false (nh=%d)", nh);
+    tripi_recall_hits_free(hits, nh);
+
+    /* C-E3/C-E2 (non-root): unreadable regular file preserves old doc & fails; read-only db_dir propagates sync err */
+    if (geteuid() != 0) {
+        CHECK(chmod(f_csrc_bar, 0000) == 0, "C-E3: chmod 0000 csrc/bar.c");
+        rc = tripi_recall_store_index_path_under_root(
+            rs, repo_dir, repo_dir, NULL, NULL, 1200, 128, 1024u * 1024u, false, true, false, &st);
+        CHECK(rc < 0 && st.files_deleted == 0u,
+              "C-E3: unreadable regular file fails walk and disables prune (rc=%d del=%llu)",
+              rc, (unsigned long long)st.files_deleted);
+        CHECK(chmod(f_csrc_bar, 0644) == 0, "C-E3: restore chmod 0644 csrc/bar.c");
+        hits = NULL; nh = 0;
+        CHECK(tripi_recall_store_query(rs, "CSRC_BAR_MARKER_V1", 18, 4, true, &hits, &nh) == 0 && nh == 1,
+              "C-E3: previously indexed csrc/bar.c survives read error (nh=%d)", nh);
+        tripi_recall_hits_free(hits, nh);
+
+        /* C-E2: make db_dir read-only so sidecar sync fails with -EACCES -> index_path must return < 0! */
+        {
+            FILE *fp = fopen(f_csrc_bar, "wb");
+            if (fp) { fputs("int CSRC_BAR_MARKER_SYNC_ERR = 3002;\n", fp); fclose(fp); }
+        }
+        CHECK(chmod(db_dir, 0555) == 0, "C-E2: chmod 0555 db_dir");
+        rc = tripi_recall_store_index_path_under_root(
+            rs, repo_dir, f_csrc_bar, NULL, NULL, 1200, 128, 1024u * 1024u, true, false, false, &st);
+        CHECK(rc < 0, "C-E2: read-only db_dir MUST propagate sync failure (got rc=%d)", rc);
+        CHECK(chmod(db_dir, 0755) == 0, "C-E2: restore chmod 0755 db_dir");
+        CHECK(tripi_recall_store_sync(rs) == 0, "C-E2: sync succeeds after restoring db_dir permissions");
+    }
+
+    tripi_recall_store_close(rs);
+}
+
 int main(void) {
     char tmp_dir[256];
     snprintf(tmp_dir, sizeof(tmp_dir), "/tmp/tripi_recall_iso_test_%ld", (long)getpid());
@@ -2350,6 +2537,7 @@ int main(void) {
     test_index_walk_errors_deep_paths_and_nsec_mtime(tmp_dir);
     test_stage0_stubs_and_ephemeral_vs_persistent_invalidation();
     test_invalidation_mongreldb_cleanup_and_race_tsan(tmp_dir);
+    test_v203_subpath_reindex_atomic_replace_prune_and_sync_err(tmp_dir);
 
     rm_tree(tmp_dir);
 

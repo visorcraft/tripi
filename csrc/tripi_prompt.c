@@ -3455,7 +3455,7 @@ static void exec_raw_chunk_cb(int32_t tok_id, const char *data, size_t len, void
     tripi_prompt_stream_feed(&h->sparser, data, len);
 }
 
-int tripi_prompt_exec_submit(
+int tripi_prompt_exec_submit_ex(
     const TriPiPromptExecOps *ops,
     void *ops_user,
     const TriPiPromptModelCtx *model,
@@ -3465,10 +3465,12 @@ int tripi_prompt_exec_submit(
     bool stream,
     uint64_t req_seq,
     TriPiPromptExecHandle **out_handle,
+    TriPiPromptExecSubmitError *out_err_detail,
     char *err,
     size_t err_cap
 ) {
     if (err && err_cap > 0u) err[0] = '\0';
+    if (out_err_detail) memset(out_err_detail, 0, sizeof(*out_err_detail));
     if (out_handle) *out_handle = NULL;
     if (!ops || !ops->submit || !model || !prep || !out_handle) {
         prompt_set_err(err, err_cap, "invalid arguments to tripi_prompt_exec_submit");
@@ -3547,12 +3549,13 @@ int tripi_prompt_exec_submit(
 
     TriPiPromptExecSubmitParams sp;
     memset(&sp, 0, sizeof(sp));
-    sp.model   = model;
-    sp.prep    = prep;
-    sp.gp      = &eff_gp;
-    sp.opts    = opts;
-    sp.stream  = stream;
-    sp.req_seq = req_seq;
+    sp.model      = model;
+    sp.prep       = prep;
+    sp.gp         = &eff_gp;
+    sp.opts       = opts;
+    sp.stream     = stream;
+    sp.req_seq    = req_seq;
+    sp.err_detail = out_err_detail;
 
     if (ops->submit(ops_user, &sp, &h->backend_handle, err, err_cap) != 0) {
         tripi_prompt_exec_release(h);
@@ -3561,6 +3564,24 @@ int tripi_prompt_exec_submit(
 
     *out_handle = h;
     return 0;
+}
+
+int tripi_prompt_exec_submit(
+    const TriPiPromptExecOps *ops,
+    void *ops_user,
+    const TriPiPromptModelCtx *model,
+    const TriPiPromptPrepared *prep,
+    const TriPiGenParams *gp,
+    const TriPiReqOptions *opts,
+    bool stream,
+    uint64_t req_seq,
+    TriPiPromptExecHandle **out_handle,
+    char *err,
+    size_t err_cap
+) {
+    return tripi_prompt_exec_submit_ex(
+        ops, ops_user, model, prep, gp, opts, stream, req_seq,
+        out_handle, NULL, err, err_cap);
 }
 
 int tripi_prompt_exec_wake_fd(const TriPiPromptExecHandle *h) {
