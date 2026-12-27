@@ -2,6 +2,28 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [2.0.3] - 2026-12-27
+
+### Added
+- **Opt-In Hybrid-State v2 Recurrent Quantization Capture (`csrc/tripi_nemotron_h.{h,c}`, `csrc/tripi_qwen4_mhsp.{h,c}`, `csrc/tripi_v4_qwen4.c`, `csrc/tripi_engine_c.c`, `csrc/tripi_server_app.c`, `csrc/exports/libtripi_{v4,runtime_int}.map`):** Added exported `_ex` capture entry points (`tripi_nh_chsp_{size,serialize}_ex`, `tripi_q4_mhsp_{size,serialize}_ex`, `tripi_v4_q4_slot_mhsp_{size,serialize}_ex`, `tripi_engine_{nh_chsp,q4_mhsp}_{size,serialize}_ex`) and an opt-in `"recurrent_quant"` (`"fp32"` default, `"int8_g32"`, `"bf16"`) capture selector on `POST /v1/hybridstate/{cascade,qwen4}/capture` advertising `X-TriPi-Hybrid-Recurrent-Quant`, while preserving all v1 FP32 defaults and the `25`-symbol public `libtripi_engine.map` ABI.
+
+### Fixed
+- **Hybrid-State v2, MHSP/CHSP, Checkpoint Transfer & Export-Map Hygiene (`csrc/tripi_ckpt_transfer.{h,c}`, `csrc/tripi_qwen4_mhsp.{h,c}`, `csrc/tripi_nemotron_h.{h,c}`, `csrc/exports/libtripi_cix.map`):**
+  - Delegated `tripi_ckpt_hybrid_page_inspect()` envelope decoding to `tripi_hybrid_envelope_recurrent_quant()`, enforced `last_hidden_valid == 1` on CHSP pages, derived overflow-safe expanded FP32 recurrent state sizes so compressed v2 (`int8_g32` / `bf16`) pages verify cleanly against `expect->dst_alloc->recurrent_state_bytes`, and cleared stale `TRIPI_CKPT_FLAG_HAS_ADAPTERS` / adapter digests when sealing adapter-free pages into reused manifests.
+  - Enforced canonical `row->layer_id == i` (and explicit trailing MTP row placement) in `mhsp_view_check()` and `mhsp_parse()`, eliminating stack-allocated `seen_id[4096]` arrays and preventing layer-permutation corruption; propagated `err`/`err_cap` diagnostics in `tripi_nh_chsp_serialize_ex()` and added Int8Group32/BF16 overflow boundary unit tests.
+  - Replaced the wildcard `tripi_*;` export in `csrc/exports/libtripi_cix.map` with an explicit `118`-symbol non-wildcard table with zero overlap against `libtripi_runtime_int.map`.
+- **Core Loaders, Anima DiT/NPU, KV Hadamard, NVMe `io_uring`, LoRA Trainer & Wan 2.1 Output Isolation (`csrc/tripi_anima_dit.c`, `csrc/tripi_anima_npu.c`, `csrc/tripi_whisper.c`, `csrc/tripi_kokoro.c`, `csrc/tripi_kv_hadamard.{h,c}`, `csrc/tripi_stream.c`, `csrc/tripi_lora_train.c`, `csrc/tripi_wan21.c`, `csrc/tripi_video_gen.c`):**
+  - Converted `anima_run_linear_npu()` to return explicit error status, executing CPU fallback only when full CPU weights exist and propagating fatal NPU errors cleanly across all 6 DiT block call sites without exposing partial/uninitialized buffers.
+  - Added architectural caps, pre-narrowing `int64_t`/`uint64_t` validation, and `__builtin_mul_overflow` guards across Whisper GGUF/SafeTensors and Kokoro BiLSTM/Conv/config loaders; hardened `tripi_anima_npu.c` opens (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`, `S_ISREG`, `snprintf` truncation) and DMA tile/buffer capacity validation; enforced exact norm/bias tensor sizes, checked wide arithmetic, and pre-allocation `ram_cap` gating in `tripi_lora_train.c`.
+  - Made `tripi_kv_hybrid_init_ex()` transactional (preserving existing cache/side-state on failure, unmapping all 6 old buffers on replace, and keeping `calloc`/`free` outside `g_hybrid_ext_lock`), drained `io_uring_queue_exit()` before waking waiters on terminal `io_uring` errors in `tripi_stream.c`, and isolated Wan 2.1 `png_sequence` outputs into unique per-job/per-run subdirectories with partial-output cleanup on cancel or failure.
+- **Recall Integrity, Server Admission, Video Tenant Isolation, Responses `429` & Router Header Hygiene (`csrc/tripi_recall_plan.{h,c}`, `csrc/tripi_server_app.c`, `csrc/tripi_server_routes_video.c`, `csrc/tripi_prompt.{h,c}`, `csrc/tripi_responses.c`, `tools/replica_router/router.py`):**
+  - Preserved exact root-relative `doc_id`s on subpath reindexes (`tripi_recall_store_index_path_under_root()` / `tripi_recall_plan_reindex_scoped_under_root()`), rejected `prune=true` on subpaths (`HTTP 400`), switched to atomic post-bulk-load tombstoning, looped exact `fread` reads, decoupled `prune_missing` from `overwrite`, propagated `-errno` sync/flush errors (`HTTP 507`/`500`), and added `camelCase` boundary matching to `tool_name_has_token()`.
+  - Validated imported checkpoint CHSP/MHSP pages via `tripi_hybrid_admit_page()` against the leased runtime codec and adapter digest before caching (`HTTP 422` on malformed/poisoned pages), unified tenant resolution and authentic originating principal tracking across all 4 video endpoints, surfaced quota/backpressure rejections on `POST /v1/responses` as `HTTP 429` + `Retry-After` (`tripi_prompt_exec_submit_ex()`), and enforced strict `x-tripi-tenant` / `x-goog-api-key` validation, canonical header stripping, and log redaction in `tools/replica_router/router.py`.
+- **Benchmark Telemetry & Documentation Truth Sync (`csrc/tripi_bench.c`, `README.md`, `docs/BENCHMARKS.md`, `docs/IMAGE_EDITS_AND_VARIATIONS.md`, `docs/ROADMAP.md`, `docs/CI_AND_TESTING.md`):**
+  - Aligned PixelLM default `req_prompt` (`6`) and computed `prompt_len_matched` truthfully in `csrc/tripi_bench.c`, reconciled `docs/BENCHMARKS.md` and `README.md` against `v1.16.2` vs. `v2.0.0` `bench/scoreboard.json` snapshots and `--paired-ab` provenance, and reconciled Ideogram 4 HTTP status (`variations` live, built-in HTTP `edits` `HTTP 501`) and closed KV-Page Scoring Wave 7B records across docs.
+
+---
+
 ## [2.0.2] - 2026-12-27
 
 ### Fixed
