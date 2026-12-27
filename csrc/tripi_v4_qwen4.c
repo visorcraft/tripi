@@ -6155,7 +6155,9 @@ static void q4_mhsp_view_from_slot(
     v->last_h_nextn = sl->last_h_nextn;
 }
 
-size_t tripi_v4_q4_slot_mhsp_size(const TriPiV4Q4 *q4, int slot_id) {
+size_t tripi_v4_q4_slot_mhsp_size_ex(
+    const TriPiV4Q4 *q4, int slot_id, TriPiHybridRecurrentQuant rq
+) {
     if (!q4 || !q4->active || slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !q4->slots[slot_id].valid) return 0;
     const Q4StateSlot *sl = &q4->slots[slot_id];
     const int n_all = q4->spec.nl + (q4->spec.has_mtp ? 1 : 0);
@@ -6163,9 +6165,49 @@ size_t tripi_v4_q4_slot_mhsp_size(const TriPiV4Q4 *q4, int slot_id) {
     if (!layers) return 0;
     TriPiQ4MhspView v;
     q4_mhsp_view_from_slot(q4, &v, layers, sl, sl->n_pos);
-    size_t need = tripi_q4_mhsp_size(&v, NULL, 0);
+    size_t need = tripi_q4_mhsp_size_ex(&v, rq, NULL, 0);
     free(layers);
     return need;
+}
+
+size_t tripi_v4_q4_slot_mhsp_size(const TriPiV4Q4 *q4, int slot_id) {
+    return tripi_v4_q4_slot_mhsp_size_ex(q4, slot_id, TRIPI_HYBRID_RECURRENT_FP32);
+}
+
+int tripi_v4_q4_slot_mhsp_serialize_ex(
+    const TriPiV4Q4 *q4, int slot_id, TriPiHybridRecurrentQuant rq,
+    const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+    const uint8_t *adapter_fp_opt, const uint8_t *prefix_sha_opt,
+    void *buf, size_t buf_cap, size_t *out_bytes,
+    char *err, size_t err_cap
+) {
+    if (out_bytes) *out_bytes = 0;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!q4 || !q4->active || !buf || !model_fp || !tokenizer_fp ||
+        slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !q4->slots[slot_id].valid) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 slot MHSP serialize: invalid argument or inactive slot");
+        return -1;
+    }
+    const Q4StateSlot *src = &q4->slots[slot_id];
+    if (src->mtp_pos != src->n_pos) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 slot MHSP serialize: mtp_pos != n_pos");
+        return -2; /* fail closed: partial MTP state */
+    }
+    const int n_all = q4->spec.nl + (q4->spec.has_mtp ? 1 : 0);
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)n_all, sizeof(TriPiQ4MhspLayer));
+    if (!layers) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 slot MHSP serialize: out of memory");
+        return -3;
+    }
+    TriPiQ4MhspView v;
+    q4_mhsp_view_from_slot(q4, &v, layers, src, src->n_pos);
+    memcpy(v.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(v.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    if (adapter_fp_opt) memcpy(v.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
+    if (prefix_sha_opt) memcpy(v.prefix_token_sha256, prefix_sha_opt, TRIPI_SHA256_BYTES);
+    int rc = tripi_q4_mhsp_serialize_ex(&v, rq, (uint8_t *)buf, buf_cap, out_bytes, err, err_cap);
+    free(layers);
+    return rc == 0 ? 0 : -4;
 }
 
 int tripi_v4_q4_slot_mhsp_serialize(
@@ -6174,24 +6216,9 @@ int tripi_v4_q4_slot_mhsp_serialize(
     const uint8_t *adapter_fp_opt, const uint8_t *prefix_sha_opt,
     void *buf, size_t buf_cap, size_t *out_bytes
 ) {
-    if (out_bytes) *out_bytes = 0;
-    if (!q4 || !q4->active || !buf || !model_fp || !tokenizer_fp ||
-        slot_id < 0 || slot_id >= Q4_MAX_SLOTS || !q4->slots[slot_id].valid) return -1;
-    const Q4StateSlot *src = &q4->slots[slot_id];
-    if (src->mtp_pos != src->n_pos) return -2; /* fail closed: partial MTP state */
-    const int n_all = q4->spec.nl + (q4->spec.has_mtp ? 1 : 0);
-    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)n_all, sizeof(TriPiQ4MhspLayer));
-    if (!layers) return -3;
-    TriPiQ4MhspView v;
-    q4_mhsp_view_from_slot(q4, &v, layers, src, src->n_pos);
-    memcpy(v.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
-    memcpy(v.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
-    if (adapter_fp_opt) memcpy(v.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
-    if (prefix_sha_opt) memcpy(v.prefix_token_sha256, prefix_sha_opt, TRIPI_SHA256_BYTES);
-    char err[160];
-    int rc = tripi_q4_mhsp_serialize(&v, (uint8_t *)buf, buf_cap, out_bytes, err, sizeof(err));
-    free(layers);
-    return rc == 0 ? 0 : -4;
+    return tripi_v4_q4_slot_mhsp_serialize_ex(q4, slot_id, TRIPI_HYBRID_RECURRENT_FP32,
+                                              model_fp, tokenizer_fp, adapter_fp_opt, prefix_sha_opt,
+                                              buf, buf_cap, out_bytes, NULL, 0u);
 }
 
 static int q4_slot_mhsp_restore_common(

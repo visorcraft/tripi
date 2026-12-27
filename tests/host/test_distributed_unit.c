@@ -1226,6 +1226,353 @@ static void test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection(vo
     CHECK(strcmp(h1, h2) == 0 && strcmp(h1, h3) != 0);
 }
 
+/* Build a geometry-populated CHSP v1/v2 wire page with exact derived section lengths. */
+static uint8_t *build_geom_chsp_page(
+    uint16_t version,
+    uint16_t flags,
+    uint32_t n_pos,
+    uint32_t tmax,
+    const uint8_t model_fp[32],
+    const uint8_t tok_fp[32],
+    const uint8_t adapter_fp[32],
+    const uint8_t prefix_fp[32],
+    size_t *out_len,
+    uint64_t *out_expanded_rec_bytes
+) {
+    const uint32_t hidden = 64u, n_mamba = 4u, n_attn = 1u;
+    const uint32_t n_heads = 4u, n_kv_heads = 2u, head_dim = 64u, rope_dim = 32u;
+    const uint32_t ssm_conv_k = 4u, ssm_inner = 64u, ssm_groups = 2u;
+    const uint32_t ssm_state = 32u, ssm_n_heads = 4u, ssm_head_dim = 16u;
+    const uint8_t kv_type = 0u; /* F16 */
+
+    const uint64_t conv_dim = (uint64_t)ssm_inner + 2u * (uint64_t)ssm_groups * (uint64_t)ssm_state;
+    const uint64_t conv_elems = (uint64_t)(ssm_conv_k - 1u) * conv_dim;
+    const uint64_t ssm_elems = (uint64_t)ssm_n_heads * (uint64_t)ssm_head_dim * (uint64_t)ssm_state;
+    uint64_t ssm_wire = 0u;
+    if (version == 1u)      ssm_wire = ssm_elems * 4u;
+    else if (flags == 2u)   ssm_wire = ((ssm_elems + 31u) / 32u) * 2u + ssm_elems;
+    else                    ssm_wire = ssm_elems * 2u;
+
+    const uint64_t mamba_wire = (uint64_t)n_mamba * (conv_elems * 4u + ssm_wire);
+    const uint64_t mamba_fp32 = (uint64_t)n_mamba * (conv_elems * 4u + ssm_elems * 4u);
+    const uint64_t attn_wire = (uint64_t)n_attn * 2u * (uint64_t)n_pos * (uint64_t)n_kv_heads * (uint64_t)head_dim * 2u;
+    const uint64_t payload_bytes = mamba_wire + attn_wire + (uint64_t)hidden * 4u;
+    const uint32_t header_bytes = 152u + 58u + 4u + 5u;
+    const size_t total = (size_t)header_bytes + (size_t)payload_bytes;
+
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return NULL;
+    memcpy(buf + 0u, "CHSP", 4u);
+    wr_u16_le_t(buf + 4u, version);
+    wr_u16_le_t(buf + 6u, flags);
+    wr_u32_le_t(buf + 8u, header_bytes);
+    wr_u32_le_t(buf + 12u, (uint32_t)payload_bytes);
+    wr_u32_le_t(buf + 16u, n_pos);
+    wr_u32_le_t(buf + 20u, tmax);
+    memcpy(buf + 24u, model_fp, 32u);
+    memcpy(buf + 56u, tok_fp, 32u);
+    memcpy(buf + 88u, adapter_fp, 32u);
+    memcpy(buf + 120u, prefix_fp, 32u);
+
+    uint8_t *fh = buf + 152u;
+    wr_u32_le_t(fh + 0u,  hidden);
+    wr_u32_le_t(fh + 4u,  n_mamba);
+    wr_u32_le_t(fh + 8u,  n_attn);
+    wr_u32_le_t(fh + 12u, n_heads);
+    wr_u32_le_t(fh + 16u, n_kv_heads);
+    wr_u32_le_t(fh + 20u, head_dim);
+    wr_u32_le_t(fh + 24u, rope_dim);
+    wr_u32_le_t(fh + 28u, ssm_conv_k);
+    wr_u32_le_t(fh + 32u, ssm_inner);
+    wr_u32_le_t(fh + 36u, ssm_groups);
+    wr_u32_le_t(fh + 40u, ssm_state);
+    wr_u32_le_t(fh + 44u, ssm_n_heads);
+    wr_u32_le_t(fh + 48u, ssm_head_dim);
+    fh[52u] = kv_type;
+    fh[53u] = 1u; /* last_hidden_valid */
+    wr_u16_le_t(fh + 54u, 4u);
+    wr_u16_le_t(fh + 56u, 5u);
+    memcpy(fh + 58u, "pos1", 4u);
+    memcpy(fh + 62u, "MMMM*", 5u);
+
+    for (size_t i = header_bytes; i < total; i++) buf[i] = (uint8_t)((i * 17u + 3u) & 0x3Fu);
+    if (out_len) *out_len = total;
+    if (out_expanded_rec_bytes) *out_expanded_rec_bytes = mamba_fp32;
+    return buf;
+}
+
+/* Build a geometry-populated MHSP v1/v2 wire page with canonical layer table. */
+static uint8_t *build_geom_mhsp_page(
+    uint16_t version,
+    uint16_t flags,
+    uint32_t n_pos,
+    uint32_t tmax,
+    const uint8_t model_fp[32],
+    const uint8_t tok_fp[32],
+    const uint8_t adapter_fp[32],
+    const uint8_t prefix_fp[32],
+    size_t *out_len,
+    uint64_t *out_expanded_rec_bytes
+) {
+    const uint32_t hidden = 16u, n_layers = 4u, n_qsa = 1u, n_gdn = 3u;
+    const uint32_t n_kv_heads = 2u, head_dim = 64u, idx_hd = 4u, idx_kpool = 2u;
+    const uint32_t ple_index = 0u, hc = 2u;
+    const uint32_t gdn_nk = 2u, gdn_nv = 4u, gdn_dk = 16u, gdn_dv = 32u, gdn_dconv = 3u;
+    const uint32_t ple_conv_k = 2u, ple_ngram = 2u, vocab = 256u;
+    const uint8_t kv_type = 0u, has_mtp = 1u;
+    const uint32_t n_rows = n_layers + has_mtp;
+
+    const uint64_t kv_bytes = (uint64_t)n_pos * n_kv_heads * head_dim * 2u;
+    const uint64_t ring_bytes = 64u * idx_hd * 4u;
+    const uint64_t pool_bytes = (uint64_t)(n_pos / idx_kpool) * idx_hd * 4u;
+    const uint64_t gdn_c = 2u * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
+    const uint64_t conv_bytes = (uint64_t)(gdn_dconv - 1u) * gdn_c * 4u;
+    const uint64_t gdn_elems = (uint64_t)gdn_nv * gdn_dk * gdn_dv;
+    uint64_t gdn_wire = 0u;
+    if (version == 1u)    gdn_wire = gdn_elems * 4u;
+    else if (flags == 2u) gdn_wire = ((gdn_elems + 31u) / 32u) * 2u + gdn_elems;
+    else                  gdn_wire = gdn_elems * 2u;
+    const uint64_t gdn_fp32 = gdn_elems * 4u;
+    const uint64_t ple_bytes = (uint64_t)(ple_conv_k - 1u) * ple_ngram * hc * hidden * 4u;
+    const uint64_t tok_bytes = (uint64_t)n_pos * 4u;
+    const uint64_t nextn_bytes = (uint64_t)hc * hidden * 4u;
+
+    /* Row 0: QSA (KV + INDEXER), Rows 1..3: GDN (CONV + GDN), Row 4: MTP (KV) */
+    const uint64_t payload_bytes = (uint64_t)n_rows * 16u +
+                                   2u * (2u * kv_bytes) +
+                                   (ring_bytes + pool_bytes) +
+                                   (uint64_t)n_gdn * (conv_bytes + gdn_wire) +
+                                   ple_bytes + tok_bytes + nextn_bytes;
+    const uint64_t expanded_rec = (uint64_t)n_gdn * (conv_bytes + gdn_fp32) + ple_bytes;
+    const uint32_t header_bytes = 228u;
+    const size_t total = (size_t)header_bytes + (size_t)payload_bytes;
+
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return NULL;
+    memcpy(buf + 0u, "MHSP", 4u);
+    wr_u16_le_t(buf + 4u, version);
+    wr_u16_le_t(buf + 6u, flags);
+    wr_u32_le_t(buf + 8u, header_bytes);
+    wr_u32_le_t(buf + 12u, (uint32_t)payload_bytes);
+    wr_u32_le_t(buf + 16u, n_pos);
+    wr_u32_le_t(buf + 20u, tmax);
+    memcpy(buf + 24u, model_fp, 32u);
+    memcpy(buf + 56u, tok_fp, 32u);
+    memcpy(buf + 88u, adapter_fp, 32u);
+    memcpy(buf + 120u, prefix_fp, 32u);
+
+    uint8_t *fh = buf + 152u;
+    const uint32_t g18[18] = {
+        hidden, n_layers, n_qsa, n_gdn, n_kv_heads, head_dim, idx_hd, idx_kpool,
+        ple_index, hc, gdn_nk, gdn_nv, gdn_dk, gdn_dv, gdn_dconv, ple_conv_k, ple_ngram, vocab
+    };
+    for (int i = 0; i < 18; i++) wr_u32_le_t(fh + (size_t)i * 4u, g18[i]);
+    fh[72u] = kv_type;
+    fh[73u] = has_mtp;
+    fh[74u] = 0u;
+    fh[75u] = 0u;
+
+    uint8_t *rp = buf + 228u;
+    for (uint32_t i = 0u; i < n_rows; i++) {
+        wr_u16_le_t(rp + 0u, (uint16_t)i);
+        if (i == 0u) {
+            rp[2u] = 2u; /* QSA */
+            rp[3u] = 0x03u; /* KV | INDEXER */
+            wr_u32_le_t(rp + 4u, idx_kpool);
+            wr_u32_le_t(rp + 8u, n_pos / idx_kpool);
+        } else if (i < n_layers) {
+            rp[2u] = 1u; /* GDN */
+            rp[3u] = 0x0Cu; /* CONV | GDN */
+            wr_u32_le_t(rp + 4u, 1u);
+            wr_u32_le_t(rp + 8u, n_pos);
+        } else {
+            rp[2u] = 3u; /* MTP */
+            rp[3u] = 0x01u; /* KV */
+            wr_u32_le_t(rp + 4u, 1u);
+            wr_u32_le_t(rp + 8u, n_pos);
+        }
+        wr_u32_le_t(rp + 12u, 0u);
+        rp += 16u;
+    }
+
+    if (out_len) *out_len = total;
+    if (out_expanded_rec_bytes) *out_expanded_rec_bytes = expanded_rec;
+    return buf;
+}
+
+static void test_hybrid_v2_verify_last_hidden_and_reused_manifest_adapter(void) {
+    uint8_t model_fp[32], tok_fp[32], zero_adp[32], nonzero_adp[32], pfx_fp[32];
+    sha256_raw_t("model:hybrid-v2", 15u, model_fp);
+    sha256_raw_t("tok:hybrid-v2", 13u, tok_fp);
+    memset(zero_adp, 0, sizeof(zero_adp));
+    sha256_raw_t("adapter:lora-v2", 15u, nonzero_adp);
+    sha256_raw_t("prefix:hybrid-8", 15u, pfx_fp);
+
+    const uint16_t v2_flags[2] = { 0x0002u, 0x0004u }; /* Int8Group32, Bf16 */
+    char err[256];
+
+    /* 1. H1(a): CHSP v2 & MHSP v2 pages whose wire payload < FP32 dst_alloc->recurrent_state_bytes */
+    for (int kind = 0; kind < 2; kind++) {
+        bool is_mhsp = (kind == 1);
+        for (int fi = 0; fi < 2; fi++) {
+            size_t page_len = 0u;
+            uint64_t expanded_rec = 0u;
+            uint8_t *page = is_mhsp
+                ? build_geom_mhsp_page(2u, v2_flags[fi], 8u, 4096u, model_fp, tok_fp,
+                                       zero_adp, pfx_fp, &page_len, &expanded_rec)
+                : build_geom_chsp_page(2u, v2_flags[fi], 8u, 4096u, model_fp, tok_fp,
+                                       zero_adp, pfx_fp, &page_len, &expanded_rec);
+            CHECK(page != NULL);
+            CHECK(page_len < expanded_rec); /* Confirm wire payload is genuinely smaller than FP32 state! */
+
+            TriPiKvAllocConfig alloc;
+            TriPiKvSlotProfile prof;
+            make_test_kv_cfg(&alloc, &prof);
+            alloc.recurrent_state_bytes = (size_t)expanded_rec;
+
+            TriPiCkptTransferManifest m;
+            tripi_ckpt_transfer_manifest_init(&m);
+            CHECK(tripi_ckpt_transfer_bind_kv_profile(&m, &alloc, &prof, 8u) == TRIPI_CKPT_XFER_OK);
+            TriPiCkptHybridPageInfo hinfo;
+            CHECK(tripi_ckpt_transfer_seal_hybrid_page(&m, page, page_len, &hinfo, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_OK);
+            CHECK(hinfo.version == 2u && hinfo.flags == v2_flags[fi]);
+            CHECK(hinfo.has_geometry_bounds && hinfo.expanded_recurrent_bytes == expanded_rec);
+            CHECK(m.recurrent_state_bytes < (uint64_t)alloc.recurrent_state_bytes);
+
+            snprintf(m.tenant_id, sizeof(m.tenant_id), "tenant-hyb-v2");
+            snprintf(m.source_peer_id, sizeof(m.source_peer_id), "board-v2-a");
+            m.created_unix_ms = 1766400010000ULL;
+            m.generation = (uint64_t)(kind * 2 + fi + 1);
+            m.page_id = (uint64_t)(4000 + kind * 2 + fi);
+            CHECK(tripi_ckpt_transfer_sign(&m, k_peer_secret, sizeof(k_peer_secret), err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_OK);
+
+            TriPiCkptTransferExpect exp;
+            memset(&exp, 0, sizeof(exp));
+            exp.dst_alloc = &alloc;
+            exp.dst_profile = &prof;
+            exp.expected_model_sha256 = hinfo.model_sha256;
+            exp.expected_tokenizer_sha256 = hinfo.tokenizer_sha256;
+            exp.expected_prefix_tokens_sha256 = hinfo.prefix_tokens_sha256;
+            exp.expected_n_tokens = 8u;
+            exp.check_state_format = true;
+            exp.expected_state_format = is_mhsp ? TRIPI_CKPT_FMT_HYBRID_MHSP_V1
+                                                : TRIPI_CKPT_FMT_HYBRID_CHSP_V1;
+            /* Valid v2 page passes verify cleanly against full FP32 dst_alloc->recurrent_state_bytes! */
+            CHECK(tripi_ckpt_transfer_verify(&m, k_peer_secret, sizeof(k_peer_secret),
+                                             &exp, page, page_len, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_OK);
+
+            /* Destination requiring strictly more FP32 recurrent state fails INCOMPLETE_STATE! */
+            alloc.recurrent_state_bytes = (size_t)expanded_rec + 4u;
+            TriPiCkptTransferManifest m_bigger = m;
+            CHECK(tripi_ckpt_transfer_bind_kv_profile(&m_bigger, &alloc, &prof, 8u) == TRIPI_CKPT_XFER_OK);
+            CHECK(tripi_ckpt_transfer_sign(&m_bigger, k_peer_secret, sizeof(k_peer_secret), err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_OK);
+            CHECK(tripi_ckpt_transfer_verify(&m_bigger, k_peer_secret, sizeof(k_peer_secret),
+                                             &exp, page, page_len, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_ERR_INCOMPLETE_STATE);
+
+            /* Truncated payload_bytes in header fails inspect cleanly */
+            uint8_t *trunc = (uint8_t *)malloc(page_len - 8u);
+            CHECK(trunc != NULL);
+            memcpy(trunc, page, page_len - 8u);
+            wr_u32_le_t(trunc + 12u, hinfo.payload_bytes - 8u);
+            CHECK(tripi_ckpt_hybrid_page_inspect(trunc, page_len - 8u, &hinfo, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+            free(trunc);
+
+            /* Invalid v2 flags (0x0000, 0x0006, 0x0008) rejected via shared helper */
+            page[6u] = 0x00u;
+            CHECK(tripi_ckpt_hybrid_page_inspect(page, page_len, &hinfo, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+            page[6u] = 0x06u;
+            CHECK(tripi_ckpt_hybrid_page_inspect(page, page_len, &hinfo, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+            page[6u] = 0x08u;
+            CHECK(tripi_ckpt_hybrid_page_inspect(page, page_len, &hinfo, err, sizeof(err)) ==
+                  TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+
+            free(page);
+        }
+    }
+
+    /* 2. H7(b): CHSP last_hidden_valid == 0 MUST be rejected fail-closed */
+    {
+        size_t chsp_len = 0u;
+        uint64_t exp_rec = 0u;
+        uint8_t *chsp = build_geom_chsp_page(1u, 0u, 8u, 4096u, model_fp, tok_fp,
+                                             zero_adp, pfx_fp, &chsp_len, &exp_rec);
+        CHECK(chsp != NULL);
+        TriPiCkptHybridPageInfo hinfo;
+        CHECK(tripi_ckpt_hybrid_page_inspect(chsp, chsp_len, &hinfo, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+        chsp[152u + 53u] = 0u; /* last_hidden_valid = 0 */
+        CHECK(tripi_ckpt_hybrid_page_inspect(chsp, chsp_len, &hinfo, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+        free(chsp);
+    }
+
+    /* 3. A-E1: Sealing an adapter-free page into a reused manifest clears HAS_ADAPTERS & resets digest */
+    {
+        size_t len_adp = 0u, len_base = 0u;
+        uint64_t rec1 = 0u, rec2 = 0u;
+        uint8_t *pg_adp = build_geom_chsp_page(2u, 0x0002u, 8u, 4096u, model_fp, tok_fp,
+                                               nonzero_adp, pfx_fp, &len_adp, &rec1);
+        uint8_t *pg_base = build_geom_chsp_page(2u, 0x0002u, 8u, 4096u, model_fp, tok_fp,
+                                                zero_adp, pfx_fp, &len_base, &rec2);
+        CHECK(pg_adp != NULL && pg_base != NULL);
+
+        TriPiKvAllocConfig alloc;
+        TriPiKvSlotProfile prof;
+        make_test_kv_cfg(&alloc, &prof);
+        alloc.recurrent_state_bytes = (size_t)rec2;
+
+        TriPiCkptTransferManifest m;
+        tripi_ckpt_transfer_manifest_init(&m);
+        CHECK(tripi_ckpt_transfer_bind_kv_profile(&m, &alloc, &prof, 8u) == TRIPI_CKPT_XFER_OK);
+
+        char empty_adp_hex[TRIPI_SHA256_HEX];
+        CHECK(tripi_ckpt_transfer_adapter_digest(NULL, 0u, empty_adp_hex) == TRIPI_CKPT_XFER_OK);
+
+        /* First seal adapter-bearing page */
+        TriPiCkptHybridPageInfo hi_adp;
+        CHECK(tripi_ckpt_transfer_seal_hybrid_page(&m, pg_adp, len_adp, &hi_adp, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+        CHECK((m.flags & TRIPI_CKPT_FLAG_HAS_ADAPTERS) != 0u);
+        CHECK(strcmp(m.adapter_sha256, hi_adp.adapter_sha256) == 0);
+        CHECK(strcmp(m.adapter_sha256, empty_adp_hex) != 0);
+
+        /* Reuse SAME manifest to seal adapter-free page (no manifest_init!) */
+        TriPiCkptHybridPageInfo hi_base;
+        CHECK(tripi_ckpt_transfer_seal_hybrid_page(&m, pg_base, len_base, &hi_base, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+        CHECK((m.flags & TRIPI_CKPT_FLAG_HAS_ADAPTERS) == 0u);
+        CHECK(strcmp(m.adapter_sha256, empty_adp_hex) == 0);
+
+        snprintf(m.tenant_id, sizeof(m.tenant_id), "tenant-reuse");
+        snprintf(m.source_peer_id, sizeof(m.source_peer_id), "board-reuse-a");
+        m.created_unix_ms = 1766400020000ULL;
+        m.generation = 1ULL;
+        m.page_id = 4099ULL;
+        CHECK(tripi_ckpt_transfer_sign(&m, k_peer_secret, sizeof(k_peer_secret), err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+
+        TriPiCkptTransferExpect exp;
+        memset(&exp, 0, sizeof(exp));
+        exp.dst_alloc = &alloc;
+        exp.dst_profile = &prof;
+        exp.expected_adapter_sha256 = empty_adp_hex;
+        CHECK(tripi_ckpt_transfer_verify(&m, k_peer_secret, sizeof(k_peer_secret),
+                                         &exp, pg_base, len_base, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_OK);
+
+        free(pg_adp);
+        free(pg_base);
+    }
+}
+
 /* ---- 13. S4-F5/F6/F7: Manifest Handle Auth, Derived page_id, Peer-Scoped & Two-Phase Replay Guard ---- */
 
 static void test_handle_page_id_peer_scoped_and_two_phase_guard(void) {
@@ -1347,6 +1694,7 @@ int main(void) {
     RUN_TEST(test_v4_snapshot_tv4s_roundtrip_and_rejections);
     RUN_TEST(test_mkkv_v2_manifest_seal_verify_and_rejections);
     RUN_TEST(test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection);
+    RUN_TEST(test_hybrid_v2_verify_last_hidden_and_reused_manifest_adapter);
     RUN_TEST(test_handle_page_id_peer_scoped_and_two_phase_guard);
 
     printf("Result: %d/%d tests passed (%d failed)\n",

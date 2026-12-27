@@ -244,20 +244,28 @@ int tripi_q4_mhsp_derive(const TriPiQ4MhspGeometry *geom,
 
 /* ---- per-row invariants (shared by capture and restore) ---- */
 
-static int mhsp_row_valid(uint16_t layer_id, uint8_t layer_type, uint8_t presence,
-                          uint32_t pool_stride, uint32_t n_pool, uint32_t reserved,
-                          uint32_t n_pos, uint32_t n_layers, char *err, size_t cap) {
+static int mhsp_row_valid(uint32_t expected_idx, uint16_t layer_id, uint8_t layer_type,
+                          uint8_t presence, uint32_t pool_stride, uint32_t n_pool,
+                          uint32_t reserved, uint32_t n_pos, uint32_t n_layers,
+                          char *err, size_t cap) {
     if (layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_GDN &&
         layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_QSA &&
         layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
         mhsp_err(err, cap, "row has unknown layer_type");
         return -1;
     }
-    if (layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
-        if ((uint32_t)layer_id != n_layers) {
-            mhsp_err(err, cap, "MTP row layer_id must equal n_layers");
+    if ((uint32_t)layer_id != expected_idx) {
+        mhsp_err(err, cap, "row layer_id must match canonical row index");
+        return -1;
+    }
+    if (expected_idx == n_layers) {
+        if (layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
+            mhsp_err(err, cap, "trailing row at n_layers must have MTP layer_type");
             return -1;
         }
+    } else if (layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
+        mhsp_err(err, cap, "MTP row layer_id must equal n_layers");
+        return -1;
     } else if ((uint32_t)layer_id >= n_layers) {
         mhsp_err(err, cap, "row layer_id out of range [0, n_layers)");
         return -1;
@@ -329,8 +337,6 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
         goto overflow;
     }
 
-    uint8_t seen_id[4096];
-    memset(seen_id, 0, sizeof(seen_id));
     uint32_t qsa_rows = 0u, gdn_rows = 0u, mtp_rows = 0u;
     uint64_t payload = 0u, expanded_payload = 0u, tmp = 0u;
     if (mhsp_mul((uint64_t)src->n_rows, (uint64_t)TRIPI_Q4_MHSP_LAYER_ROW_BYTES, &payload) != 0) goto overflow;
@@ -340,15 +346,10 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
         const TriPiQ4MhspLayer *L = &src->layers[i];
         uint32_t n_pool = 0u; /* derived on capture; pool_stride == 0 fails closed below */
         if (L->pool_stride != 0u) n_pool = src->n_pos / L->pool_stride;
-        if (mhsp_row_valid(L->layer_id, L->layer_type, L->presence, L->pool_stride,
+        if (mhsp_row_valid(i, L->layer_id, L->layer_type, L->presence, L->pool_stride,
                            n_pool, 0u, src->n_pos, src->geom.n_layers, err, cap) != 0) {
             return -1;
         }
-        if ((uint32_t)L->layer_id >= 4096u || seen_id[L->layer_id]) {
-            mhsp_err(err, cap, "duplicate or out-of-range layer_id in MHSP view");
-            return -1;
-        }
-        seen_id[L->layer_id] = 1u;
         if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA) qsa_rows++;
         else if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_GDN) gdn_rows++;
         else if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) mtp_rows++;
@@ -725,8 +726,6 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
     }
 
     /* 1. per-layer table + upfront wire & expanded FP32 v1 size ceiling check (<= 256 MiB) */
-    uint8_t seen_id[4096];
-    memset(seen_id, 0, sizeof(seen_id));
     uint32_t qsa_rows = 0u, gdn_rows = 0u, mtp_rows = 0u;
     uint64_t exp_wire = (uint64_t)pg->n_rows * (uint64_t)TRIPI_Q4_MHSP_LAYER_ROW_BYTES;
     uint64_t exp_v1   = exp_wire;
@@ -744,13 +743,8 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         row->pool_stride = mhsp_rd_u32(rp + 4);
         row->n_pool      = mhsp_rd_u32(rp + 8);
         row->reserved    = mhsp_rd_u32(rp + 12);
-        if (mhsp_row_valid(row->layer_id, row->layer_type, row->presence, row->pool_stride,
+        if (mhsp_row_valid(i, row->layer_id, row->layer_type, row->presence, row->pool_stride,
                            row->n_pool, row->reserved, pg->env.n_pos, g.n_layers, err, cap) != 0) goto fail;
-        if ((uint32_t)row->layer_id >= 4096u || seen_id[row->layer_id]) {
-            mhsp_err(err, cap, "duplicate or out-of-range layer_id in per-layer table");
-            goto fail;
-        }
-        seen_id[row->layer_id] = 1u;
         if (expect->layer_types && expect->layer_types[i] != row->layer_type) {
             mhsp_err(err, cap, "row layer_type does not match the served model");
             goto fail;

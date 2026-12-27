@@ -573,14 +573,20 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_nh_chsp_restore;
         tripi_engine_nh_chsp_restore_attn_only;
         tripi_engine_nh_chsp_serialize;
+        tripi_engine_nh_chsp_serialize_ex;
         tripi_engine_nh_chsp_size;
+        tripi_engine_nh_chsp_size_ex;
         tripi_engine_nh_chsp_validate;
         tripi_engine_q4_mhsp_reset_slot;
         tripi_engine_q4_mhsp_restore;
         tripi_engine_q4_mhsp_restore_qsa_only;
         tripi_engine_q4_mhsp_serialize;
+        tripi_engine_q4_mhsp_serialize_ex;
         tripi_engine_q4_mhsp_size;
+        tripi_engine_q4_mhsp_size_ex;
         tripi_engine_q4_mhsp_validate;
+        tripi_nh_chsp_serialize_ex;
+        tripi_nh_chsp_size_ex;
     local:
         *;
 };

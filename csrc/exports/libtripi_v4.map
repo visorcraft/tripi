@@ -387,4 +387,10 @@ TRIPI_V4_2.1 {
         tripi_kv_had_rot_inv;
         tripi_kv_had_sign_flip_inplace;
         tripi_kv_hybrid_init_ex;
+
+        /* Hybrid-state v2 MHSP codec & Qwen4 slot capture helpers (4 symbols) */
+        tripi_q4_mhsp_serialize_ex;
+        tripi_q4_mhsp_size_ex;
+        tripi_v4_q4_slot_mhsp_serialize_ex;
+        tripi_v4_q4_slot_mhsp_size_ex;
 } TRIPI_V4_2.0;

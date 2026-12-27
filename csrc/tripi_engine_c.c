@@ -17,7 +17,19 @@
 #include "tripi_npu.h"
 #include "tripi_v4.h"
 #include "tripi_v4_families.h"
+#include "tripi_qwen4_mhsp.h"
 #include "tripi_cix.h"
+
+#if defined(__GNUC__)
+/* Weak linkage for v2 _ex capture helpers so partial-linkage host unit harnesses
+ * (test_sampler_controls_unit, test_gen_compat_unit, test_head_select_unit) that only
+ * stub v1 non-_ex symbols keep linking with zero changes, while full DSOs resolve
+ * strongly against tripi_nemotron_h.o and libtripi_v4.so.1. */
+extern __typeof__(tripi_nh_chsp_size_ex)              tripi_nh_chsp_size_ex              __attribute__((weak));
+extern __typeof__(tripi_nh_chsp_serialize_ex)         tripi_nh_chsp_serialize_ex         __attribute__((weak));
+extern __typeof__(tripi_v4_q4_slot_mhsp_size_ex)      tripi_v4_q4_slot_mhsp_size_ex      __attribute__((weak));
+extern __typeof__(tripi_v4_q4_slot_mhsp_serialize_ex) tripi_v4_q4_slot_mhsp_serialize_ex __attribute__((weak));
+#endif
 #include "tripi_json.h"
 #include "tripi_stop_match.h"
 
@@ -674,13 +686,59 @@ int tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t
     return TRIPI_OPS_OK;
 }
 
-/* CHSP v1 hybrid-state wrappers. Restore clears nh_logits_ready so a stale
+/* CHSP v1/v2 hybrid-state wrappers. Restore clears nh_logits_ready so a stale
  * head result can never survive a state page being written into the model. */
+size_t tripi_engine_nh_chsp_size_ex(const TriPiEngine *eng,
+                                    TriPiHybridRecurrentQuant rq,
+                                    size_t position_contract_len,
+                                    size_t layer_pattern_len) {
+    if (!eng || !eng->nh_model) return 0u;
+    if (tripi_nh_chsp_size_ex) {
+        return tripi_nh_chsp_size_ex(eng->nh_model, (int)rq, position_contract_len, layer_pattern_len);
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        return tripi_nh_chsp_size(eng->nh_model, position_contract_len, layer_pattern_len);
+    }
+    return 0u;
+}
+
 size_t tripi_engine_nh_chsp_size(const TriPiEngine *eng,
                                size_t position_contract_len,
                                size_t layer_pattern_len) {
     if (!eng || !eng->nh_model) return 0u;
     return tripi_nh_chsp_size(eng->nh_model, position_contract_len, layer_pattern_len);
+}
+
+int tripi_engine_nh_chsp_serialize_ex(const TriPiEngine *eng,
+                                      TriPiHybridRecurrentQuant rq,
+                                      const uint8_t model_fp[32],
+                                      const uint8_t tok_fp[32],
+                                      const uint8_t adapter_fp[32],
+                                      const uint8_t prefix_sha[32],
+                                      const char *position_contract,
+                                      const char *layer_pattern,
+                                      uint8_t *out_buf,
+                                      size_t out_cap,
+                                      size_t *out_len,
+                                      char *err,
+                                      size_t err_cap) {
+    if (out_len) *out_len = 0u;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!eng || !eng->nh_model) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "CHSP: engine has no Nemotron-H model");
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    if (tripi_nh_chsp_serialize_ex) {
+        return tripi_nh_chsp_serialize_ex(eng->nh_model, (int)rq, model_fp, tok_fp, adapter_fp, prefix_sha,
+                                          position_contract, layer_pattern, out_buf, out_cap, out_len,
+                                          err, err_cap);
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        return tripi_nh_chsp_serialize(eng->nh_model, model_fp, tok_fp, adapter_fp, prefix_sha,
+                                       position_contract, layer_pattern, out_buf, out_cap, out_len);
+    }
+    if (err && err_cap > 0u) snprintf(err, err_cap, "CHSP: v2 recurrent quant codec unavailable");
+    return TRIPI_OPS_ERR_UNSUPPORTED;
 }
 
 int tripi_engine_nh_chsp_serialize(const TriPiEngine *eng,
@@ -807,15 +865,72 @@ static int eng_q4_mhsp_stage_restore(struct TriPiEngine *eng,
     return TRIPI_OPS_OK;
 }
 
-size_t tripi_engine_q4_mhsp_size(struct TriPiEngine *eng, int n_pos) {
+size_t tripi_engine_q4_mhsp_size_ex(struct TriPiEngine *eng,
+                                    int n_pos,
+                                    TriPiHybridRecurrentQuant rq) {
     if (!eng || n_pos <= 0) return 0;
     if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) return 0;
     if (!eng_q4_mhsp_scratch_free(eng->v4_q4)) return 0;
     if (eng->h_nextn_buf) tripi_v4_q4_get_h_nextn(eng->v4_q4, -1, eng->h_nextn_buf);
     if (tripi_v4_q4_slot_save(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) return 0;
-    size_t need = tripi_v4_q4_slot_mhsp_size(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    size_t need = 0u;
+    if (tripi_v4_q4_slot_mhsp_size_ex) {
+        need = tripi_v4_q4_slot_mhsp_size_ex(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT, rq);
+    } else if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        need = tripi_v4_q4_slot_mhsp_size(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    }
     (void)tripi_v4_q4_slot_reset(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT);
     return need;
+}
+
+size_t tripi_engine_q4_mhsp_size(struct TriPiEngine *eng, int n_pos) {
+    return tripi_engine_q4_mhsp_size_ex(eng, n_pos, TRIPI_HYBRID_RECURRENT_FP32);
+}
+
+int tripi_engine_q4_mhsp_serialize_ex(struct TriPiEngine *eng,
+                                      int n_pos,
+                                      TriPiHybridRecurrentQuant rq,
+                                      const uint8_t model_fp[32],
+                                      const uint8_t tok_fp[32],
+                                      const uint8_t adapter_fp_opt[32],
+                                      const uint8_t prefix_sha_opt[32],
+                                      uint8_t *out_buf,
+                                      size_t out_cap,
+                                      size_t *out_len,
+                                      char *err,
+                                      size_t err_cap) {
+    if (out_len) *out_len = 0;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!eng || !out_buf || out_cap == 0 || !model_fp || !tok_fp || n_pos <= 0) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: invalid argument");
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: model is not Qwen4");
+        return TRIPI_OPS_ERR_UNSUPPORTED;
+    }
+    if (!tripi_v4_q4_slot_mhsp_serialize_ex && rq != TRIPI_HYBRID_RECURRENT_FP32) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: v2 recurrent quant codec unavailable");
+        return TRIPI_OPS_ERR_UNSUPPORTED;
+    }
+    if (!eng_q4_mhsp_scratch_free(eng->v4_q4)) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "qwen4 hybrid scratch slot busy");
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    if (eng->h_nextn_buf) tripi_v4_q4_get_h_nextn(eng->v4_q4, -1, eng->h_nextn_buf);
+    if (tripi_v4_q4_slot_save(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: failed to save live Qwen4 state");
+        return TRIPI_OPS_ERR_BACKEND;
+    }
+    int rc = tripi_v4_q4_slot_mhsp_serialize_ex
+           ? tripi_v4_q4_slot_mhsp_serialize_ex(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT, rq,
+                                                model_fp, tok_fp, adapter_fp_opt, prefix_sha_opt,
+                                                out_buf, out_cap, out_len, err, err_cap)
+           : tripi_v4_q4_slot_mhsp_serialize(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT,
+                                             model_fp, tok_fp, adapter_fp_opt, prefix_sha_opt,
+                                             out_buf, out_cap, out_len);
+    (void)tripi_v4_q4_slot_reset(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT);
+    return rc == 0 ? TRIPI_OPS_OK : TRIPI_OPS_ERR_BACKEND;
 }
 
 int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
@@ -827,19 +942,9 @@ int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
                                 uint8_t *out_buf,
                                 size_t out_cap,
                                 size_t *out_len) {
-    if (out_len) *out_len = 0;
-    if (!eng || !out_buf || out_cap == 0 || !model_fp || !tok_fp || n_pos <= 0) return TRIPI_OPS_ERR_INVAL;
-    if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) return TRIPI_OPS_ERR_UNSUPPORTED;
-    if (!eng_q4_mhsp_scratch_free(eng->v4_q4)) return TRIPI_OPS_ERR_INVAL;
-    if (eng->h_nextn_buf) tripi_v4_q4_get_h_nextn(eng->v4_q4, -1, eng->h_nextn_buf);
-    if (tripi_v4_q4_slot_save(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT, n_pos, eng->h_nextn_buf) != 0) {
-        return TRIPI_OPS_ERR_BACKEND;
-    }
-    int rc = tripi_v4_q4_slot_mhsp_serialize(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT, model_fp, tok_fp,
-                                             adapter_fp_opt, prefix_sha_opt,
-                                             out_buf, out_cap, out_len);
-    (void)tripi_v4_q4_slot_reset(eng->v4_q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT);
-    return rc == 0 ? TRIPI_OPS_OK : TRIPI_OPS_ERR_BACKEND;
+    return tripi_engine_q4_mhsp_serialize_ex(eng, n_pos, TRIPI_HYBRID_RECURRENT_FP32,
+                                             model_fp, tok_fp, adapter_fp_opt, prefix_sha_opt,
+                                             out_buf, out_cap, out_len, NULL, 0u);
 }
 
 int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,

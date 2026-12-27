@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_ckpt_transfer.h"
+#include "tripi_hybrid_cache.h"
 
 #include <limits.h>
 #include <math.h>
@@ -65,6 +66,12 @@ static bool is_safe_ascii_id(const char *s, size_t cap, bool allow_empty, size_t
 static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
     if (a > UINT64_MAX - b) return false;
     *out = a + b;
+    return true;
+}
+
+static bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0u && b > UINT64_MAX / a) return false;
+    *out = a * b;
     return true;
 }
 
@@ -1063,18 +1070,12 @@ int tripi_ckpt_hybrid_page_inspect(
     uint32_t n_pos         = rd_u32_le(blob + 16u);
     uint32_t tmax          = rd_u32_le(blob + 20u);
 
-    if (version == 1u) {
-        if (flags != 0u) {
-            set_err(err_buf, err_cap, "hybrid page inspect: non-zero v1 flags 0x%04x rejected", (unsigned)flags);
-            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
-        }
-    } else if (version == 2u) {
-        if ((flags & 0x0001u) != 0u || (flags != 0x0002u && flags != 0x0004u)) {
-            set_err(err_buf, err_cap, "hybrid page inspect: invalid v2 flags 0x%04x rejected", (unsigned)flags);
-            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
-        }
-    } else {
-        set_err(err_buf, err_cap, "hybrid page inspect: unsupported version %u", (unsigned)version);
+    TriPiHybridRecurrentQuant rquant = TRIPI_HYBRID_RECURRENT_FP32;
+    char rq_err[128];
+    rq_err[0] = '\0';
+    if (tripi_hybrid_envelope_recurrent_quant(version, flags, &rquant, rq_err, sizeof(rq_err)) != 0) {
+        set_err(err_buf, err_cap, "hybrid page inspect: %s",
+                rq_err[0] ? rq_err : "invalid envelope version/flags");
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
     if (header_bytes < 152u || payload_bytes == 0u || n_pos == 0u || tmax == 0u || n_pos > tmax) {
@@ -1089,6 +1090,10 @@ int tripi_ckpt_hybrid_page_inspect(
     }
 
     uint8_t kv_type = 0u;
+    bool has_geom_bounds = false;
+    uint64_t expanded_rec_bytes = 0u;
+    uint64_t expanded_payload_bytes = (uint64_t)payload_bytes;
+
     if (fmt == TRIPI_CKPT_FMT_HYBRID_CHSP_V1) {
         /* CHSP family header: 13*u32 (52B) + kv_type u8 + last_hidden_valid u8 + pc_len u16 + lp_len u16 = 58B */
         if (header_bytes < 152u + 58u) {
@@ -1096,18 +1101,102 @@ int tripi_ckpt_hybrid_page_inspect(
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
         const uint8_t *fh = blob + 152u;
+        uint32_t hidden          = rd_u32_le(fh + 0u);
+        uint32_t n_mamba         = rd_u32_le(fh + 4u);
+        uint32_t n_attn          = rd_u32_le(fh + 8u);
+        uint32_t n_kv_heads      = rd_u32_le(fh + 16u);
+        uint32_t head_dim        = rd_u32_le(fh + 20u);
+        uint32_t ssm_conv_kernel = rd_u32_le(fh + 28u);
+        uint32_t ssm_inner_size  = rd_u32_le(fh + 32u);
+        uint32_t ssm_n_groups    = rd_u32_le(fh + 36u);
+        uint32_t ssm_state_size  = rd_u32_le(fh + 40u);
+        uint32_t ssm_n_heads     = rd_u32_le(fh + 44u);
+        uint32_t ssm_head_dim    = rd_u32_le(fh + 48u);
         kv_type = fh[52u];
         uint8_t lh_valid = fh[53u];
         uint16_t pc_len = rd_u16_le(fh + 54u);
         uint16_t lp_len = rd_u16_le(fh + 56u);
-        if (kv_type > 1u || lh_valid > 1u) {
-            set_err(err_buf, err_cap, "CHSP inspect: invalid kv_type=%u or last_hidden_valid=%u",
+        if (kv_type > 1u || lh_valid != 1u) {
+            set_err(err_buf, err_cap, "CHSP inspect: invalid kv_type=%u or last_hidden_valid=%u (must be 1)",
                     (unsigned)kv_type, (unsigned)lh_valid);
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
         if ((size_t)header_bytes != 152u + 58u + (size_t)pc_len + (size_t)lp_len) {
             set_err(err_buf, err_cap, "CHSP inspect: header_bytes mismatch with contract/pattern lengths");
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+
+        bool geom_populated = (n_mamba > 0u || n_attn > 0u || ssm_conv_kernel > 0u ||
+                               ssm_inner_size > 0u || ssm_state_size > 0u ||
+                               ssm_n_heads > 0u || ssm_head_dim > 0u ||
+                               head_dim > 0u || n_kv_heads > 0u);
+        if (geom_populated || version == (uint16_t)TRIPI_HYBRID_VERSION_V2) {
+            if (hidden == 0u || head_dim == 0u || n_kv_heads == 0u || ssm_conv_kernel == 0u ||
+                (kv_type == 1u && (head_dim % 32u) != 0u)) {
+                set_err(err_buf, err_cap, "CHSP inspect: invalid family geometry fields");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if (n_mamba > 0u &&
+                (ssm_inner_size == 0u || ssm_state_size == 0u || ssm_n_heads == 0u || ssm_head_dim == 0u)) {
+                set_err(err_buf, err_cap, "CHSP inspect: incomplete Mamba geometry for n_mamba=%u", n_mamba);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            uint64_t head_bytes = 0u;
+            if (kv_type == 1u) {
+                if (!checked_mul_u64((uint64_t)(head_dim / 32u), 34u, &head_bytes)) {
+                    set_err(err_buf, err_cap, "CHSP inspect: Q8_0 head_bytes overflow");
+                    return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                }
+            } else {
+                if (!checked_mul_u64((uint64_t)head_dim, 2u, &head_bytes)) {
+                    set_err(err_buf, err_cap, "CHSP inspect: F16 head_bytes overflow");
+                    return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                }
+            }
+            uint64_t group_term = 0u, conv_dim = 0u, conv_elems = 0u, ssm_elems = 0u;
+            uint64_t ssm_wire = 0u, conv_bytes = 0u, ssm_fp32 = 0u;
+            uint64_t mamba_wire_layer = 0u, mamba_wire_total = 0u;
+            uint64_t mamba_fp32_layer = 0u, mamba_fp32_total = 0u;
+            uint64_t attn_row = 0u, attn_tensor = 0u, attn_layer = 0u, attn_total = 0u;
+            uint64_t hidden_bytes = 0u, exp_wire = 0u, exp_fp32 = 0u, exp_total_fp32 = 0u;
+            if (!checked_mul_u64((uint64_t)ssm_n_groups, (uint64_t)ssm_state_size, &group_term) ||
+                !checked_mul_u64(group_term, 2u, &group_term) ||
+                !checked_add_u64((uint64_t)ssm_inner_size, group_term, &conv_dim) ||
+                !checked_mul_u64((uint64_t)(ssm_conv_kernel - 1u), conv_dim, &conv_elems) ||
+                !checked_mul_u64((uint64_t)ssm_n_heads, (uint64_t)ssm_head_dim, &ssm_elems) ||
+                !checked_mul_u64(ssm_elems, (uint64_t)ssm_state_size, &ssm_elems) ||
+                tripi_hybrid_recurrent_wire_bytes(ssm_elems, rquant, &ssm_wire) != 0 ||
+                !checked_mul_u64(conv_elems, 4u, &conv_bytes) ||
+                !checked_mul_u64(ssm_elems, 4u, &ssm_fp32) ||
+                !checked_add_u64(conv_bytes, ssm_wire, &mamba_wire_layer) ||
+                !checked_mul_u64((uint64_t)n_mamba, mamba_wire_layer, &mamba_wire_total) ||
+                !checked_add_u64(conv_bytes, ssm_fp32, &mamba_fp32_layer) ||
+                !checked_mul_u64((uint64_t)n_mamba, mamba_fp32_layer, &mamba_fp32_total) ||
+                !checked_mul_u64((uint64_t)n_kv_heads, head_bytes, &attn_row) ||
+                !checked_mul_u64((uint64_t)n_pos, attn_row, &attn_tensor) ||
+                !checked_mul_u64(attn_tensor, 2u, &attn_layer) ||
+                !checked_mul_u64((uint64_t)n_attn, attn_layer, &attn_total) ||
+                !checked_mul_u64((uint64_t)hidden, 4u, &hidden_bytes) ||
+                !checked_add_u64(mamba_wire_total, attn_total, &exp_wire) ||
+                !checked_add_u64(exp_wire, hidden_bytes, &exp_wire) ||
+                !checked_add_u64(mamba_fp32_total, attn_total, &exp_fp32) ||
+                !checked_add_u64(exp_fp32, hidden_bytes, &exp_fp32) ||
+                !checked_add_u64((uint64_t)header_bytes, exp_fp32, &exp_total_fp32)) {
+                set_err(err_buf, err_cap, "CHSP inspect: derived payload size overflow");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if (exp_total_fp32 > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+                set_err(err_buf, err_cap, "CHSP inspect: expanded FP32 size exceeds 256 MiB ceiling");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if (exp_wire != (uint64_t)payload_bytes) {
+                set_err(err_buf, err_cap, "CHSP inspect: payload_bytes %u != derived wire size %llu",
+                        payload_bytes, (unsigned long long)exp_wire);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            has_geom_bounds        = true;
+            expanded_rec_bytes     = mamba_fp32_total;
+            expanded_payload_bytes = exp_fp32;
         }
     } else {
         /* MHSP family header: 18*u32 (72B) + kv_type u8 + has_mtp u8 + enable_thinking u8 + reserved u8 = 76B -> 228B */
@@ -1116,6 +1205,22 @@ int tripi_ckpt_hybrid_page_inspect(
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
         const uint8_t *fh = blob + 152u;
+        uint32_t hidden     = rd_u32_le(fh + 0u);
+        uint32_t n_layers   = rd_u32_le(fh + 4u);
+        uint32_t n_qsa      = rd_u32_le(fh + 8u);
+        uint32_t n_gdn      = rd_u32_le(fh + 12u);
+        uint32_t n_kv_heads = rd_u32_le(fh + 16u);
+        uint32_t head_dim   = rd_u32_le(fh + 20u);
+        uint32_t idx_hd     = rd_u32_le(fh + 24u);
+        uint32_t hc         = rd_u32_le(fh + 36u);
+        uint32_t gdn_nk     = rd_u32_le(fh + 40u);
+        uint32_t gdn_nv     = rd_u32_le(fh + 44u);
+        uint32_t gdn_dk     = rd_u32_le(fh + 48u);
+        uint32_t gdn_dv     = rd_u32_le(fh + 52u);
+        uint32_t gdn_dconv  = rd_u32_le(fh + 56u);
+        uint32_t ple_conv_k = rd_u32_le(fh + 60u);
+        uint32_t ple_ngram  = rd_u32_le(fh + 64u);
+        uint32_t vocab      = rd_u32_le(fh + 68u);
         kv_type = fh[72u];
         uint8_t has_mtp = fh[73u];
         uint8_t en_think = fh[74u];
@@ -1124,6 +1229,167 @@ int tripi_ckpt_hybrid_page_inspect(
             set_err(err_buf, err_cap, "MHSP inspect: invalid family flags (kv=%u mtp=%u think=%u rsv=%u)",
                     (unsigned)kv_type, (unsigned)has_mtp, (unsigned)en_think, (unsigned)reserved);
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+
+        bool geom_populated = (n_qsa > 0u || n_gdn > 0u || head_dim > 0u || n_kv_heads > 0u ||
+                               hc > 0u || gdn_nk > 0u || gdn_nv > 0u || gdn_dk > 0u || gdn_dv > 0u ||
+                               gdn_dconv > 0u || ple_conv_k > 0u || vocab > 0u);
+        if (geom_populated || version == (uint16_t)TRIPI_HYBRID_VERSION_V2) {
+            if (hidden == 0u || n_layers == 0u || head_dim == 0u || n_kv_heads == 0u ||
+                hc == 0u || vocab == 0u || gdn_dconv == 0u || ple_conv_k == 0u ||
+                (uint64_t)n_qsa + (uint64_t)n_gdn != (uint64_t)n_layers ||
+                (kv_type == 1u && (head_dim % 32u) != 0u)) {
+                set_err(err_buf, err_cap, "MHSP inspect: invalid family geometry fields");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            uint64_t n_rows64 = (uint64_t)n_layers + (uint64_t)has_mtp;
+            if (n_rows64 == 0u || n_rows64 > 4096u || n_rows64 * 16u > (uint64_t)payload_bytes) {
+                set_err(err_buf, err_cap, "MHSP inspect: invalid or truncated layer table");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            uint64_t head_bytes = 0u, kv_bytes = 0u, tmp = 0u;
+            uint64_t gdn_c = 0u, conv_elems = 0u, gdn_elems = 0u;
+            uint64_t gdn_wire = 0u, gdn_fp32 = 0u, conv_bytes = 0u;
+            uint64_t ple_elems = 0u, ple_bytes = 0u, nextn_elems = 0u, nextn_bytes = 0u;
+            uint64_t ring_elems = 0u, ring_bytes = 0u, tok_bytes = 0u;
+            if (kv_type == 1u) {
+                if (!checked_mul_u64((uint64_t)(head_dim / 32u), 34u, &head_bytes)) {
+                    set_err(err_buf, err_cap, "MHSP inspect: Q8_0 head_bytes overflow");
+                    return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                }
+            } else {
+                if (!checked_mul_u64((uint64_t)head_dim, 2u, &head_bytes)) {
+                    set_err(err_buf, err_cap, "MHSP inspect: F16 head_bytes overflow");
+                    return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                }
+            }
+            if (!checked_mul_u64((uint64_t)n_pos, (uint64_t)n_kv_heads, &kv_bytes) ||
+                !checked_mul_u64(kv_bytes, head_bytes, &kv_bytes) ||
+                !checked_mul_u64((uint64_t)gdn_nk, (uint64_t)gdn_dk, &tmp) ||
+                !checked_mul_u64(tmp, 2u, &tmp) ||
+                !checked_mul_u64((uint64_t)gdn_nv, (uint64_t)gdn_dv, &gdn_c) ||
+                !checked_add_u64(tmp, gdn_c, &gdn_c) ||
+                !checked_mul_u64((uint64_t)(gdn_dconv - 1u), gdn_c, &conv_elems) ||
+                !checked_mul_u64(conv_elems, 4u, &conv_bytes) ||
+                !checked_mul_u64((uint64_t)gdn_nv, (uint64_t)gdn_dk, &gdn_elems) ||
+                !checked_mul_u64(gdn_elems, (uint64_t)gdn_dv, &gdn_elems) ||
+                tripi_hybrid_recurrent_wire_bytes(gdn_elems, rquant, &gdn_wire) != 0 ||
+                !checked_mul_u64(gdn_elems, 4u, &gdn_fp32) ||
+                !checked_mul_u64((uint64_t)(ple_conv_k - 1u), (uint64_t)ple_ngram, &ple_elems) ||
+                !checked_mul_u64(ple_elems, (uint64_t)hc, &ple_elems) ||
+                !checked_mul_u64(ple_elems, (uint64_t)hidden, &ple_elems) ||
+                !checked_mul_u64(ple_elems, 4u, &ple_bytes) ||
+                !checked_mul_u64((uint64_t)hc, (uint64_t)hidden, &nextn_elems) ||
+                !checked_mul_u64(nextn_elems, 4u, &nextn_bytes) ||
+                !checked_mul_u64(64u, (uint64_t)idx_hd, &ring_elems) ||
+                !checked_mul_u64(ring_elems, 4u, &ring_bytes) ||
+                !checked_mul_u64((uint64_t)n_pos, 4u, &tok_bytes)) {
+                set_err(err_buf, err_cap, "MHSP inspect: derived section size overflow");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            uint64_t exp_wire = n_rows64 * 16u;
+            uint64_t exp_fp32 = exp_wire;
+            uint64_t exp_rec  = 0u;
+            uint32_t qsa_rows = 0u, gdn_rows = 0u, mtp_rows = 0u;
+            const uint8_t *row_base = blob + 228u;
+            for (uint32_t i = 0u; i < (uint32_t)n_rows64; i++) {
+                const uint8_t *rp = row_base + (size_t)i * 16u;
+                uint16_t lid = rd_u16_le(rp + 0u);
+                uint8_t ltype = rp[2u];
+                uint8_t pres  = rp[3u];
+                uint32_t pstride = rd_u32_le(rp + 4u);
+                uint32_t npool   = rd_u32_le(rp + 8u);
+                uint32_t rsv     = rd_u32_le(rp + 12u);
+                if ((uint32_t)lid != i || rsv != 0u || (pres & 0xF0u) != 0u ||
+                    pstride == 0u || (uint64_t)npool != (uint64_t)n_pos / (uint64_t)pstride) {
+                    set_err(err_buf, err_cap, "MHSP inspect: invalid layer row %u metadata", i);
+                    return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                }
+                if (i == n_layers) {
+                    if (ltype != 3u) {
+                        set_err(err_buf, err_cap, "MHSP inspect: trailing row must have MTP layer_type");
+                        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                    }
+                    mtp_rows++;
+                } else if (ltype == 1u) {
+                    if ((pres & 0x01u) != 0u) {
+                        set_err(err_buf, err_cap, "MHSP inspect: GDN row %u cannot carry KV", i);
+                        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                    }
+                    gdn_rows++;
+                } else if (ltype == 2u) {
+                    qsa_rows++;
+                } else {
+                    set_err(err_buf, err_cap, "MHSP inspect: invalid layer_type %u at row %u",
+                            (unsigned)ltype, i);
+                    return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                }
+                if ((pres & 0x01u) != 0u) {
+                    uint64_t kv2 = 0u;
+                    if (!checked_mul_u64(kv_bytes, 2u, &kv2) ||
+                        !checked_add_u64(exp_wire, kv2, &exp_wire) ||
+                        !checked_add_u64(exp_fp32, kv2, &exp_fp32)) {
+                        set_err(err_buf, err_cap, "MHSP inspect: KV size overflow");
+                        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                    }
+                }
+                if ((pres & 0x02u) != 0u) {
+                    uint64_t pool_elems = 0u, pool_bytes = 0u;
+                    if (!checked_mul_u64((uint64_t)npool, (uint64_t)idx_hd, &pool_elems) ||
+                        !checked_mul_u64(pool_elems, 4u, &pool_bytes) ||
+                        !checked_add_u64(exp_wire, ring_bytes, &exp_wire) ||
+                        !checked_add_u64(exp_wire, pool_bytes, &exp_wire) ||
+                        !checked_add_u64(exp_fp32, ring_bytes, &exp_fp32) ||
+                        !checked_add_u64(exp_fp32, pool_bytes, &exp_fp32)) {
+                        set_err(err_buf, err_cap, "MHSP inspect: indexer size overflow");
+                        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                    }
+                }
+                if ((pres & 0x08u) != 0u) {
+                    if (!checked_add_u64(exp_wire, conv_bytes, &exp_wire) ||
+                        !checked_add_u64(exp_fp32, conv_bytes, &exp_fp32) ||
+                        !checked_add_u64(exp_rec, conv_bytes, &exp_rec)) {
+                        set_err(err_buf, err_cap, "MHSP inspect: conv size overflow");
+                        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                    }
+                }
+                if ((pres & 0x04u) != 0u) {
+                    if (!checked_add_u64(exp_wire, gdn_wire, &exp_wire) ||
+                        !checked_add_u64(exp_fp32, gdn_fp32, &exp_fp32) ||
+                        !checked_add_u64(exp_rec, gdn_fp32, &exp_rec)) {
+                        set_err(err_buf, err_cap, "MHSP inspect: GDN size overflow");
+                        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+                    }
+                }
+            }
+            if (qsa_rows != n_qsa || gdn_rows != n_gdn || mtp_rows != (uint32_t)has_mtp) {
+                set_err(err_buf, err_cap, "MHSP inspect: layer row counts do not match geometry");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            uint64_t exp_total_fp32 = 0u;
+            if (!checked_add_u64(exp_wire, ple_bytes, &exp_wire) ||
+                !checked_add_u64(exp_wire, tok_bytes, &exp_wire) ||
+                !checked_add_u64(exp_wire, nextn_bytes, &exp_wire) ||
+                !checked_add_u64(exp_fp32, ple_bytes, &exp_fp32) ||
+                !checked_add_u64(exp_fp32, tok_bytes, &exp_fp32) ||
+                !checked_add_u64(exp_fp32, nextn_bytes, &exp_fp32) ||
+                !checked_add_u64(exp_rec, ple_bytes, &exp_rec) ||
+                !checked_add_u64((uint64_t)header_bytes, exp_fp32, &exp_total_fp32)) {
+                set_err(err_buf, err_cap, "MHSP inspect: aggregate payload size overflow");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if (exp_total_fp32 > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+                set_err(err_buf, err_cap, "MHSP inspect: expanded FP32 size exceeds 256 MiB ceiling");
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if (exp_wire != (uint64_t)payload_bytes) {
+                set_err(err_buf, err_cap, "MHSP inspect: payload_bytes %u != derived wire size %llu",
+                        payload_bytes, (unsigned long long)exp_wire);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            has_geom_bounds        = true;
+            expanded_rec_bytes     = exp_rec;
+            expanded_payload_bytes = exp_fp32;
         }
     }
 
@@ -1144,8 +1410,12 @@ int tripi_ckpt_hybrid_page_inspect(
         tripi_sha256_hex(blob + 120u, out_info->prefix_tokens_sha256);
         uint8_t acc = 0u;
         for (size_t i = 0u; i < TRIPI_SHA256_BYTES; i++) acc |= blob[88u + i];
-        out_info->adapter_nonzero = (acc != 0u);
-        out_info->total_bytes   = len;
+        out_info->adapter_nonzero          = (acc != 0u);
+        out_info->total_bytes              = len;
+        out_info->recurrent_quant          = (uint8_t)rquant;
+        out_info->has_geometry_bounds      = has_geom_bounds;
+        out_info->expanded_recurrent_bytes = expanded_rec_bytes;
+        out_info->expanded_payload_bytes   = expanded_payload_bytes;
     }
     return TRIPI_CKPT_XFER_OK;
 }
@@ -1271,6 +1541,9 @@ int tripi_ckpt_transfer_seal_hybrid_page(
     if (info.adapter_nonzero) {
         memcpy(m->adapter_sha256, info.adapter_sha256, TRIPI_SHA256_HEX);
         m->flags |= TRIPI_CKPT_FLAG_HAS_ADAPTERS;
+    } else {
+        m->flags &= ~TRIPI_CKPT_FLAG_HAS_ADAPTERS;
+        (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, m->adapter_sha256);
     }
 
     m->kv_payload_bytes = (uint64_t)info.header_bytes;
@@ -1286,15 +1559,17 @@ int tripi_ckpt_transfer_seal_hybrid_page(
     return TRIPI_CKPT_XFER_OK;
 }
 
-int tripi_ckpt_transfer_validate_payload(
+static int ckpt_validate_payload_impl(
     TriPiCkptStateFormat fmt,
     const TriPiCkptTransferManifest *m_opt,
     const void *payload_data,
     size_t payload_len,
+    TriPiCkptHybridPageInfo *out_hinfo_opt,
     char *err_buf,
     size_t err_cap
 ) {
     if (err_buf && err_cap > 0u) err_buf[0] = '\0';
+    if (out_hinfo_opt) memset(out_hinfo_opt, 0, sizeof(*out_hinfo_opt));
     if (!payload_data || payload_len == 0u || !is_valid_state_format(fmt)) {
         set_err(err_buf, err_cap, "validate_payload: invalid argument or state_format");
         return TRIPI_CKPT_XFER_ERR_INVALID;
@@ -1393,9 +1668,20 @@ int tripi_ckpt_transfer_validate_payload(
             set_err(err_buf, err_cap, "%s embedded prefix_token_sha256 != manifest prefix_tokens_sha256", hinfo.magic);
             return TRIPI_CKPT_XFER_ERR_PREFIX_MISMATCH;
         }
-        if (hinfo.adapter_nonzero && !tripi_ckpt_ct_eq(hinfo.adapter_sha256, m_opt->adapter_sha256, 64u)) {
-            set_err(err_buf, err_cap, "%s embedded adapter_fingerprint != manifest adapter_sha256", hinfo.magic);
-            return TRIPI_CKPT_XFER_ERR_ADAPTER_MISMATCH;
+        if (hinfo.adapter_nonzero) {
+            if ((m_opt->flags & TRIPI_CKPT_FLAG_HAS_ADAPTERS) == 0u ||
+                !tripi_ckpt_ct_eq(hinfo.adapter_sha256, m_opt->adapter_sha256, 64u)) {
+                set_err(err_buf, err_cap, "%s embedded adapter_fingerprint != manifest adapter_sha256", hinfo.magic);
+                return TRIPI_CKPT_XFER_ERR_ADAPTER_MISMATCH;
+            }
+        } else {
+            char empty_adp[TRIPI_SHA256_HEX];
+            (void)tripi_ckpt_transfer_adapter_digest(NULL, 0u, empty_adp);
+            if ((m_opt->flags & TRIPI_CKPT_FLAG_HAS_ADAPTERS) != 0u ||
+                !tripi_ckpt_ct_eq(empty_adp, m_opt->adapter_sha256, 64u)) {
+                set_err(err_buf, err_cap, "%s has no adapter but manifest declares adapter metadata", hinfo.magic);
+                return TRIPI_CKPT_XFER_ERR_ADAPTER_MISMATCH;
+            }
         }
         char rec_hex[TRIPI_SHA256_HEX];
         tripi_sha256_bytes_hex(bytes + hinfo.header_bytes, hinfo.payload_bytes, rec_hex);
@@ -1404,7 +1690,19 @@ int tripi_ckpt_transfer_validate_payload(
             return TRIPI_CKPT_XFER_ERR_AUX_RECURRENT_MISMATCH;
         }
     }
+    if (out_hinfo_opt) *out_hinfo_opt = hinfo;
     return TRIPI_CKPT_XFER_OK;
+}
+
+int tripi_ckpt_transfer_validate_payload(
+    TriPiCkptStateFormat fmt,
+    const TriPiCkptTransferManifest *m_opt,
+    const void *payload_data,
+    size_t payload_len,
+    char *err_buf,
+    size_t err_cap
+) {
+    return ckpt_validate_payload_impl(fmt, m_opt, payload_data, payload_len, NULL, err_buf, err_cap);
 }
 
 int tripi_ckpt_transfer_sign_export_req(
@@ -1699,6 +1997,9 @@ int tripi_ckpt_transfer_verify(
     }
 
     /* 3. Optional full payload byte-length, SHA-256, and live wire-format verification */
+    bool have_hybrid_info = false;
+    TriPiCkptHybridPageInfo hybrid_info;
+    memset(&hybrid_info, 0, sizeof(hybrid_info));
     if (payload_data || payload_len > 0u) {
         if (!payload_data) {
             set_err(err_buf, err_cap, "NULL payload_data with nonzero payload_len");
@@ -1716,10 +2017,14 @@ int tripi_ckpt_transfer_verify(
             set_err(err_buf, err_cap, "payload SHA-256 mismatch");
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_HASH_MISMATCH;
         }
-        rc = tripi_ckpt_transfer_validate_payload(m->state_format, m, payload_data, payload_len,
-                                                  err_buf, err_cap);
+        rc = ckpt_validate_payload_impl(m->state_format, m, payload_data, payload_len,
+                                        &hybrid_info, err_buf, err_cap);
         if (rc != TRIPI_CKPT_XFER_OK) {
             return rc;
+        }
+        if (m->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1 ||
+            m->state_format == TRIPI_CKPT_FMT_HYBRID_MHSP_V1) {
+            have_hybrid_info = true;
         }
     }
 
@@ -1826,15 +2131,33 @@ int tripi_ckpt_transfer_verify(
         if (expect->dst_alloc->recurrent_state_bytes > 0u) {
             bool is_hybrid_page = (m->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1 ||
                                    m->state_format == TRIPI_CKPT_FMT_HYBRID_MHSP_V1);
-            bool rec_ok = ((m->flags & TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE) != 0u) &&
-                          (is_hybrid_page
-                               ? (m->recurrent_state_bytes >= (uint64_t)expect->dst_alloc->recurrent_state_bytes)
-                               : (m->recurrent_state_bytes == (uint64_t)expect->dst_alloc->recurrent_state_bytes));
+            bool has_rec_flag = ((m->flags & TRIPI_CKPT_FLAG_HAS_RECURRENT_STATE) != 0u);
+            uint64_t effective_rec_bytes = m->recurrent_state_bytes;
+            bool rec_ok = false;
+            if (has_rec_flag) {
+                if (is_hybrid_page) {
+                    if (have_hybrid_info && hybrid_info.has_geometry_bounds) {
+                        /* Compare destination's required FP32 recurrent state bytes against the
+                         * exact FP32-expanded recurrent state bytes derived from the validated
+                         * CHSP/MHSP family geometry (handles both v1 FP32 and v2 Int8Group32/BF16
+                         * whose wire payload is 2x-3.76x smaller than FP32). */
+                        effective_rec_bytes = hybrid_info.expanded_recurrent_bytes;
+                        rec_ok = (effective_rec_bytes >= (uint64_t)expect->dst_alloc->recurrent_state_bytes);
+                    } else if (have_hybrid_info) {
+                        effective_rec_bytes = hybrid_info.expanded_payload_bytes;
+                        rec_ok = (effective_rec_bytes >= (uint64_t)expect->dst_alloc->recurrent_state_bytes);
+                    } else {
+                        rec_ok = (m->recurrent_state_bytes >= (uint64_t)expect->dst_alloc->recurrent_state_bytes);
+                    }
+                } else {
+                    rec_ok = (m->recurrent_state_bytes == (uint64_t)expect->dst_alloc->recurrent_state_bytes);
+                }
+            }
             if (!rec_ok) {
                 set_err(err_buf, err_cap,
                         "destination requires %zu recurrent_state_bytes; checkpoint has %llu (incomplete)",
                         expect->dst_alloc->recurrent_state_bytes,
-                        (unsigned long long)m->recurrent_state_bytes);
+                        (unsigned long long)effective_rec_bytes);
                 return TRIPI_CKPT_XFER_ERR_INCOMPLETE_STATE;
             }
         }

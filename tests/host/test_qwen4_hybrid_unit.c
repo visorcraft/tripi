@@ -820,6 +820,50 @@ static void test_v2_and_kv_finiteness_conformance(void) {
             m[HDR_BYTES + 0u] = 99u;
             m[HDR_BYTES + 1u] = 0u;
             expect_reject(m, len, &src, "MHSP out-of-range layer_id");
+            /* H2: Permuted rows (swapping row 0 and row 1 descriptors -> layer_ids [1, 0]) fail closed! */
+            memcpy(m, page, len);
+            memcpy(m + HDR_BYTES, page + HDR_BYTES + ROW_BYTES, ROW_BYTES);
+            memcpy(m + HDR_BYTES + ROW_BYTES, page + HDR_BYTES, ROW_BYTES);
+            expect_reject(m, len, &src, "MHSP permuted layer rows [1, 0]");
+            /* H2: Capture view with permuted layer_ids also fails closed */
+            {
+                TriPiQ4MhspLayer saved0 = src.layers[0], saved1 = src.layers[1];
+                src.layers[0] = saved1;
+                src.layers[1] = saved0;
+                CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+                      "MHSP size rejects permuted view layer_ids");
+                size_t got_p = 0u;
+                CHECK(tripi_q4_mhsp_serialize(&src.v, m, len, &got_p, err, sizeof(err)) != 0 &&
+                      got_p == 0u,
+                      "MHSP serialize rejects permuted view layer_ids");
+                src.layers[0] = saved0;
+                src.layers[1] = saved1;
+            }
+            free(m);
+            free(page);
+        }
+        fixture_free(&src);
+    }
+
+    /* H2: Misplaced MTP row (at non-trailing index or non-MTP at n_layers) fails closed */
+    {
+        Fixture src;
+        fixture_init(&src, n_pos, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
+        fixture_fill(&src, 47u);
+        size_t len = 0u;
+        uint8_t *page = capture(&src, &len);
+        CHECK(page != NULL, "capture for MTP row ordering test");
+        if (page) {
+            uint8_t *m = (uint8_t *)xalloc(len);
+            /* Swap row 0 (QSA) and row 2 (MTP) -> layer_ids [2, 1, 0] */
+            memcpy(m, page, len);
+            memcpy(m + HDR_BYTES, page + HDR_BYTES + 2u * ROW_BYTES, ROW_BYTES);
+            memcpy(m + HDR_BYTES + 2u * ROW_BYTES, page + HDR_BYTES, ROW_BYTES);
+            expect_reject(m, len, &src, "MHSP swapped QSA and MTP rows");
+            /* Change trailing row (id=2) from MTP to QSA */
+            memcpy(m, page, len);
+            m[HDR_BYTES + 2u * ROW_BYTES + 2u] = TRIPI_Q4_MHSP_LAYER_TYPE_QSA;
+            expect_reject(m, len, &src, "MHSP non-MTP layer_type on trailing n_layers row");
             free(m);
             free(page);
         }
@@ -852,12 +896,37 @@ static void test_v2_and_kv_finiteness_conformance(void) {
         CHECK(tripi_q4_mhsp_validate(page, len, &exp, err, sizeof(err)) == 0, "MHSP v2 validate succeeds");
         CHECK(tripi_q4_mhsp_restore(page, len, &exp, &dst.v, err, sizeof(err)) == 0, "MHSP v2 restore succeeds");
 
-        /* Re-encoding restored FP32 state produces byte-identical v2 page */
+        /* H8(b): Re-encoding restored FP32 state preserves exact length & validates cleanly.
+         * Assert byte-exact re-encode ONLY for BF16; for Int8Group32 assert value tolerance
+         * on GDN state and bit-exact preservation on non-GDN tensors. */
         uint8_t *reenc = (uint8_t *)xalloc(need);
         size_t rlen = 0u;
         CHECK(tripi_q4_mhsp_serialize_ex(&dst.v, rq, reenc, need, &rlen, err, sizeof(err)) == 0 &&
-              rlen == len && memcmp(reenc, page, len) == 0,
-              "MHSP v2 restored state re-encodes byte-identically");
+              rlen == len,
+              "MHSP v2 restored state re-encodes with exact length");
+        CHECK(tripi_q4_mhsp_validate(reenc, rlen, &exp, err, sizeof(err)) == 0,
+              "MHSP v2 re-encoded page validates cleanly");
+        CHECK(memcmp(src.ple, dst.ple, (size_t)src.sz.ple_elems * sizeof(float)) == 0 &&
+              memcmp(src.nextn, dst.nextn, (size_t)src.sz.nextn_elems * sizeof(float)) == 0 &&
+              memcmp(src.conv[1], dst.conv[1], (size_t)src.sz.conv_elems * sizeof(float)) == 0 &&
+              memcmp(src.k[0], dst.k[0], (size_t)src.sz.kv_bytes) == 0 &&
+              memcmp(src.vb[0], dst.vb[0], (size_t)src.sz.kv_bytes) == 0,
+              "MHSP v2 preserves non-GDN tensors bit-identically");
+        if (rq == TRIPI_HYBRID_RECURRENT_BF16) {
+            CHECK(memcmp(reenc, page, len) == 0,
+                  "MHSP v2 Bf16 restored state re-encodes byte-identically");
+        } else {
+            float amax = 0.0f;
+            for (uint64_t e = 0u; e < src.sz.gdn_elems; e++) {
+                float ax = fabsf(src.gdn[1][e]);
+                if (ax > amax) amax = ax;
+            }
+            const float tol = (amax / 127.0f) * 1.05f + 1e-4f;
+            for (uint64_t e = 0u; e < src.sz.gdn_elems; e++) {
+                CHECK(fabsf(dst.gdn[1][e] - src.gdn[1][e]) <= tol,
+                      "MHSP v2 Int8Group32 restored GDN value within quantization tolerance");
+            }
+        }
         free(reenc);
 
         /* Locate GDN state offset inside v2 page and test adversarial mutations */
@@ -892,6 +961,59 @@ static void test_v2_and_kv_finiteness_conformance(void) {
         free(page);
         fixture_free(&src);
         fixture_free(&dst);
+    }
+
+    /* 3. H5: Explicit Int8Group32 (8,321,040.0f) & BF16 (3.3961775e38f) overflow boundary checks */
+    {
+        Fixture src;
+        fixture_init(&src, n_pos, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
+        fixture_fill(&src, 73u);
+
+        /* Int8Group32 scale overflow at 8,321,040.0f (65520 * 127) */
+        size_t need_i8 = tripi_q4_mhsp_size_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32, err, sizeof(err));
+        uint8_t *buf_i8 = (uint8_t *)xalloc(need_i8);
+        size_t got = 999u;
+        src.gdn[1][0] = 8321040.0f;
+        CHECK(tripi_q4_mhsp_size_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32, err, sizeof(err)) == need_i8,
+              "MHSP size_ex is capacity-only for finite Int8Group32 overflow value");
+        err[0] = '\0';
+        CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32,
+                                         buf_i8, need_i8, &got, err, sizeof(err)) != 0 &&
+              got == 0u && err[0] != '\0',
+              "MHSP Int8Group32 rejects 8,321,040.0f with diagnostic and out_bytes=0");
+        src.gdn[1][0] = 8321039.0f;
+        CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32,
+                                         buf_i8, need_i8, &got, err, sizeof(err)) == 0 &&
+              got == need_i8,
+              "MHSP Int8Group32 accepts 8,321,039.0f just below FP16 scale overflow");
+        free(buf_i8);
+
+        /* BF16 overflow at +/- 3.3961775e38f (0x7F7F8000 rounds to +Inf) */
+        size_t need_bf = tripi_q4_mhsp_size_ex(&src.v, TRIPI_HYBRID_RECURRENT_BF16, err, sizeof(err));
+        uint8_t *buf_bf = (uint8_t *)xalloc(need_bf);
+        src.gdn[1][0] = 3.3961775e38f;
+        CHECK(tripi_q4_mhsp_size_ex(&src.v, TRIPI_HYBRID_RECURRENT_BF16, err, sizeof(err)) == need_bf,
+              "MHSP size_ex is capacity-only for finite BF16 overflow value");
+        err[0] = '\0';
+        got = 999u;
+        CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_BF16,
+                                         buf_bf, need_bf, &got, err, sizeof(err)) != 0 &&
+              got == 0u && err[0] != '\0',
+              "MHSP BF16 rejects +3.3961775e38f with diagnostic and out_bytes=0");
+        src.gdn[1][0] = -3.3961775e38f;
+        err[0] = '\0';
+        got = 999u;
+        CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_BF16,
+                                         buf_bf, need_bf, &got, err, sizeof(err)) != 0 &&
+              got == 0u && err[0] != '\0',
+              "MHSP BF16 rejects -3.3961775e38f with diagnostic and out_bytes=0");
+        src.gdn[1][0] = 3.3961773e38f;
+        CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_BF16,
+                                         buf_bf, need_bf, &got, err, sizeof(err)) == 0 &&
+              got == need_bf,
+              "MHSP BF16 accepts 3.3961773e38f just below BF16 overflow");
+        free(buf_bf);
+        fixture_free(&src);
     }
 }
 

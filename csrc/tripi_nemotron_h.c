@@ -3400,17 +3400,41 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
                                const char *layer_pattern,
                                uint8_t *out_buf,
                                size_t out_cap,
-                               size_t *out_len) {
+                               size_t *out_len,
+                               char *err,
+                               size_t err_cap) {
     if (out_len) *out_len = 0u;
-    if (!m || !model_fp || !tok_fp || !prefix_sha || !out_buf || !out_len) return -1;
-    if (!position_contract || !layer_pattern) return -1;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!m || !model_fp || !tok_fp || !prefix_sha || !out_buf || !out_len) {
+        nh_set_err(err, err_cap, "CHSP: null argument to serialize");
+        return -1;
+    }
+    if (!position_contract || !layer_pattern) {
+        nh_set_err(err, err_cap, "CHSP: null position_contract or layer_pattern");
+        return -1;
+    }
     if (recurrent_quant < (int)TRIPI_HYBRID_RECURRENT_FP32 ||
-        recurrent_quant > (int)TRIPI_HYBRID_RECURRENT_BF16) return -1;
+        recurrent_quant > (int)TRIPI_HYBRID_RECURRENT_BF16) {
+        nh_set_err(err, err_cap, "CHSP: unsupported recurrent quantization mode %d", recurrent_quant);
+        return -1;
+    }
     const TriPiHybridRecurrentQuant rq = (TriPiHybridRecurrentQuant)recurrent_quant;
-    if (m->pos < 1) return -2;
-    if (m->opts.max_seq_len < 1) return -2;
-    if ((size_t)m->pos > (size_t)m->opts.max_seq_len) return -2;
-    if (!m->last_hidden || !m->last_hidden_valid) return -3;
+    if (m->pos < 1) {
+        nh_set_err(err, err_cap, "CHSP: model position must be >= 1");
+        return -2;
+    }
+    if (m->opts.max_seq_len < 1) {
+        nh_set_err(err, err_cap, "CHSP: model max_seq_len must be >= 1");
+        return -2;
+    }
+    if ((size_t)m->pos > (size_t)m->opts.max_seq_len) {
+        nh_set_err(err, err_cap, "CHSP: model position exceeds max_seq_len");
+        return -2;
+    }
+    if (!m->last_hidden || !m->last_hidden_valid) {
+        nh_set_err(err, err_cap, "CHSP: last_hidden is not valid");
+        return -3;
+    }
 
     const size_t n_pos = (size_t)m->pos;
     const size_t pc_len = strlen(position_contract);
@@ -3419,27 +3443,57 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
     NhChspGeom g;
     NhChspLayout lay;
     size_t total = 0u;
-    if (nh_chsp_geom_from_model(m, &g, NULL, 0) != 0) return -4;
-    if (nh_chsp_layout(&g, n_pos, pc_len, lp_len, rq, &lay, NULL, 0) != 0) return -4;
-    if (nh_chsp_total_bytes(&lay, &total, NULL, 0) != 0) return -4;
-    if (total > out_cap) return -5;
+    if (nh_chsp_geom_from_model(m, &g, err, err_cap) != 0) return -4;
+    if (nh_chsp_layout(&g, n_pos, pc_len, lp_len, rq, &lay, err, err_cap) != 0) return -4;
+    if (nh_chsp_total_bytes(&lay, &total, err, err_cap) != 0) return -4;
+    if (total > out_cap) {
+        nh_set_err(err, err_cap, "CHSP: output buffer too small (need %zu bytes)", total);
+        return -5;
+    }
 
-    if (lay.conv_dim != (size_t)m->conv_dim) return -4;
-    if (g.n_mamba > 0u && !m->mamba_states) return -4;
-    if (g.n_attn > 0u && !m->kv_caches) return -4;
+    if (lay.conv_dim != (size_t)m->conv_dim) {
+        nh_set_err(err, err_cap, "CHSP: derived conv_dim does not match model");
+        return -4;
+    }
+    if (g.n_mamba > 0u && !m->mamba_states) {
+        nh_set_err(err, err_cap, "CHSP: model has no Mamba state");
+        return -4;
+    }
+    if (g.n_attn > 0u && !m->kv_caches) {
+        nh_set_err(err, err_cap, "CHSP: model has no attention KV cache");
+        return -4;
+    }
 
     /* Validate every FP32 & KV section before a single byte is written. */
     for (uint32_t i = 0; i < g.n_mamba; i++) {
-        if (!m->mamba_states[i].conv_state || !m->mamba_states[i].ssm_state) return -4;
-        if (!nh_chsp_f32_all_finite(m->mamba_states[i].conv_state, lay.conv_elems)) return -6;
-        if (!nh_chsp_f32_all_finite(m->mamba_states[i].ssm_state, lay.ssm_elems)) return -6;
+        if (!m->mamba_states[i].conv_state || !m->mamba_states[i].ssm_state) {
+            nh_set_err(err, err_cap, "CHSP: Mamba layer %u state buffer missing", i);
+            return -4;
+        }
+        if (!nh_chsp_f32_all_finite(m->mamba_states[i].conv_state, lay.conv_elems)) {
+            nh_set_err(err, err_cap, "CHSP: non-finite FP32 in Mamba layer %u conv state", i);
+            return -6;
+        }
+        if (!nh_chsp_f32_all_finite(m->mamba_states[i].ssm_state, lay.ssm_elems)) {
+            nh_set_err(err, err_cap, "CHSP: non-finite FP32 in Mamba layer %u SSM state", i);
+            return -6;
+        }
     }
-    if (!nh_chsp_f32_all_finite(m->last_hidden, (size_t)g.hidden)) return -6;
+    if (!nh_chsp_f32_all_finite(m->last_hidden, (size_t)g.hidden)) {
+        nh_set_err(err, err_cap, "CHSP: non-finite FP32 in last_hidden");
+        return -6;
+    }
     for (uint32_t i = 0; i < g.n_attn; i++) {
-        if (!m->kv_caches[i].k_data || !m->kv_caches[i].v_data) return -4;
-        if (m->kv_caches[i].head_bytes != lay.head_bytes) return -4;
-        if (tripi_hybrid_kv_validate_finite(m->kv_caches[i].k_data, lay.attn_tensor_bytes, g.kv_type, NULL, 0u) != 0 ||
-            tripi_hybrid_kv_validate_finite(m->kv_caches[i].v_data, lay.attn_tensor_bytes, g.kv_type, NULL, 0u) != 0) {
+        if (!m->kv_caches[i].k_data || !m->kv_caches[i].v_data) {
+            nh_set_err(err, err_cap, "CHSP: attention layer %u KV buffer missing", i);
+            return -4;
+        }
+        if (m->kv_caches[i].head_bytes != lay.head_bytes) {
+            nh_set_err(err, err_cap, "CHSP: attention layer %u KV head_bytes mismatch", i);
+            return -4;
+        }
+        if (tripi_hybrid_kv_validate_finite(m->kv_caches[i].k_data, lay.attn_tensor_bytes, g.kv_type, err, err_cap) != 0 ||
+            tripi_hybrid_kv_validate_finite(m->kv_caches[i].v_data, lay.attn_tensor_bytes, g.kv_type, err, err_cap) != 0) {
             return -6;
         }
     }
@@ -3503,8 +3557,11 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
         }
         size_t ssm_written = 0u;
         if (tripi_hybrid_recurrent_encode_f32(ssm, (uint64_t)lay.ssm_elems, rq,
-                                              p, lay.ssm_wire_bytes, &ssm_written, NULL, 0u) != 0 ||
-            ssm_written != lay.ssm_wire_bytes) {
+                                              p, lay.ssm_wire_bytes, &ssm_written, err, err_cap) != 0) {
+            return -6;
+        }
+        if (ssm_written != lay.ssm_wire_bytes) {
+            nh_set_err(err, err_cap, "CHSP: Mamba layer %u recurrent encode size mismatch", i);
             return -6;
         }
         p += ssm_written;
@@ -3520,7 +3577,10 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
         p += sizeof(float);
     }
 
-    if ((size_t)(p - out_buf) != total) return -7;
+    if ((size_t)(p - out_buf) != total) {
+        nh_set_err(err, err_cap, "CHSP: internal serialized page length mismatch");
+        return -7;
+    }
     *out_len = total;
     return 0;
 }
@@ -3537,7 +3597,8 @@ int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
                             size_t *out_len) {
     return tripi_nh_chsp_serialize_ex(m, (int)TRIPI_HYBRID_RECURRENT_FP32,
                                       model_fp, tok_fp, adapter_fp, prefix_sha,
-                                      position_contract, layer_pattern, out_buf, out_cap, out_len);
+                                      position_contract, layer_pattern, out_buf, out_cap, out_len,
+                                      NULL, 0u);
 }
 
 typedef struct {

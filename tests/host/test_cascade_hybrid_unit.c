@@ -879,18 +879,18 @@ static void test_v2_and_kv_finiteness_conformance(void) {
         CHECK(m != NULL && m2 != NULL && tripi_nh_prefill(m, prompt, 5, NULL, NULL) == 0,
               "CHSP v2 synthetic models");
         if (m && m2) {
+            char err[256] = {0};
             size_t need = tripi_nh_chsp_size_ex(m, rqs[ri], strlen(k_contract), strlen(k_pattern));
             CHECK(need > 0u, "CHSP v2 size_ex > 0");
             uint8_t *page = (uint8_t *)malloc(need);
             size_t len = 0u;
             CHECK(tripi_nh_chsp_serialize_ex(m, rqs[ri], mfp, tfp, afp, psha, k_contract, k_pattern,
-                                             page, need, &len) == 0 && len == need,
+                                             page, need, &len, err, sizeof(err)) == 0 && len == need,
                   "CHSP v2 serialize_ex succeeds");
             CHECK(rd16(page + 4) == 2u &&
                   rd16(page + 6) == tripi_hybrid_recurrent_flags((TriPiHybridRecurrentQuant)rqs[ri]),
                   "CHSP v2 envelope version=2 & exact quant flags");
 
-            char err[256] = {0};
             CHECK(tripi_nh_chsp_validate(m2, page, len, mfp, tfp, afp, err, sizeof(err)) == 0,
                   "CHSP v2 validate succeeds");
             CHECK(tripi_nh_chsp_restore(m2, page, len, mfp, tfp, afp, err, sizeof(err)) == 0,
@@ -901,7 +901,7 @@ static void test_v2_and_kv_finiteness_conformance(void) {
             uint8_t *reenc = (uint8_t *)malloc(need);
             size_t rlen = 0u;
             CHECK(tripi_nh_chsp_serialize_ex(m2, rqs[ri], mfp, tfp, afp, psha, k_contract, k_pattern,
-                                             reenc, need, &rlen) == 0 && rlen == len,
+                                             reenc, need, &rlen, err, sizeof(err)) == 0 && rlen == len,
                   "CHSP v2 restored model re-encodes with exact length");
             CHECK(tripi_nh_chsp_validate(m2, reenc, rlen, mfp, tfp, afp, err, sizeof(err)) == 0,
                   "CHSP v2 re-encoded page validates cleanly");
@@ -950,6 +950,66 @@ static void test_v2_and_kv_finiteness_conformance(void) {
         }
         if (m) tripi_nh_close(m);
         if (m2) tripi_nh_close(m2);
+    }
+
+    /* 3. H5: Explicit Int8Group32 (8,321,040.0f) & BF16 (3.3961775e38f) overflow boundary checks
+     *        with preserved error diagnostic string on tripi_nh_chsp_serialize_ex() failure. */
+    {
+        TriPiNemotronH *m = make_model(TRIPI_NH_KV_F16, 32, 32);
+        CHECK(m != NULL && tripi_nh_prefill(m, prompt, 5, NULL, NULL) == 0, "CHSP overflow boundary prefill");
+        size_t v1_len = 0u;
+        uint8_t *v1_page = capture_page(m, mfp, tfp, afp, psha, &v1_len);
+        CHECK(v1_page != NULL, "CHSP overflow boundary v1 capture");
+        if (m && v1_page) {
+            Lay lay; compute_layout(m, KV_F16, 5u, &lay);
+            size_t ssm_off = lay.header_bytes + lay.conv_elems * 4u;
+            char err[256] = {0};
+
+            /* Helper values injected cleanly into live SSM state via valid finite FP32 v1 restore */
+            const struct {
+                int         rq;
+                float       val;
+                int         expect_ok;
+                const char *err_substr;
+                const char *label;
+            } cases[] = {
+                { TRIPI_HYBRID_RECURRENT_INT8_G32,  8321040.0f,    0, "Int8Group32 scale overflow", "CHSP Int8Group32 overflow at 8,321,040.0f" },
+                { TRIPI_HYBRID_RECURRENT_INT8_G32,  8321039.0f,    1, NULL,                         "CHSP Int8Group32 accepts 8,321,039.0f" },
+                { TRIPI_HYBRID_RECURRENT_BF16,      3.3961775e38f, 0, "overflow BF16",              "CHSP BF16 overflow at +3.3961775e38f" },
+                { TRIPI_HYBRID_RECURRENT_BF16,     -3.3961775e38f, 0, "overflow BF16",              "CHSP BF16 overflow at -3.3961775e38f" },
+                { TRIPI_HYBRID_RECURRENT_BF16,      3.3961773e38f, 1, NULL,                         "CHSP BF16 accepts 3.3961773e38f" },
+            };
+
+            uint8_t *mut = (uint8_t *)malloc(v1_len);
+            for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+                memcpy(mut, v1_page, v1_len);
+                uint32_t fbits = 0u;
+                memcpy(&fbits, &cases[ci].val, sizeof(fbits));
+                wr32(mut + ssm_off, fbits);
+                CHECK(tripi_nh_chsp_restore(m, mut, v1_len, mfp, tfp, afp, err, sizeof(err)) == 0,
+                      "CHSP v1 restore of finite FP32 boundary value");
+
+                size_t need = tripi_nh_chsp_size_ex(m, cases[ci].rq, strlen(k_contract), strlen(k_pattern));
+                CHECK(need > 0u, "CHSP size_ex is capacity-only for finite FP32 boundary value");
+                uint8_t *out_buf = (uint8_t *)malloc(need);
+                size_t out_len = 999u;
+                err[0] = '\0';
+                int rc = tripi_nh_chsp_serialize_ex(m, cases[ci].rq, mfp, tfp, afp, psha,
+                                                    k_contract, k_pattern,
+                                                    out_buf, need, &out_len, err, sizeof(err));
+                if (cases[ci].expect_ok) {
+                    CHECK(rc == 0 && out_len == need, cases[ci].label);
+                } else {
+                    CHECK(rc < 0 && out_len == 0u && err[0] != '\0' &&
+                          strstr(err, cases[ci].err_substr) != NULL,
+                          cases[ci].label);
+                }
+                free(out_buf);
+            }
+            free(mut);
+        }
+        free(v1_page);
+        if (m) tripi_nh_close(m);
     }
 }
 

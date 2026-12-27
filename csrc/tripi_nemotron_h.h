@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include "tripi_gguf.h"
+#include "tripi_hybrid_cache.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -170,12 +171,23 @@ void tripi_nh_state_free(TriPiNemotronHState *st);
 
 /* Total CHSP byte length for the model's current position (v1 FP32), or 0 when the page
  * cannot be produced (no position, F32 KV, Q8_0 with head_dim % 32 != 0, or a
- * contract/pattern length above the u16 field). */
+ * contract/pattern length above the u16 field). Capacity query only. */
 size_t tripi_nh_chsp_size(const TriPiNemotronH *m,
                           size_t position_contract_len,
                           size_t layer_pattern_len);
 
-/* Total CHSP byte length with explicit recurrent quantization mode (0=v1 FP32, 1=v2 Int8Group32, 2=v2 Bf16). */
+#if defined(__GNUC__) || defined(__clang__)
+#define TRIPI_NH_CHSP_EXPORT __attribute__((visibility("default")))
+#else
+#define TRIPI_NH_CHSP_EXPORT
+#endif
+
+/* Capacity-only CHSP byte length with explicit recurrent quantization mode
+ * (0=v1 FP32, 1=v2 Int8Group32, 2=v2 Bf16). Computes required output buffer
+ * capacity from geometry without quantizing SSM values; finite FP32 states that
+ * overflow the v2 codec range (Int8Group32 scale overflow or BF16 overflow) still
+ * return a non-zero capacity here and fail closed during tripi_nh_chsp_serialize_ex(). */
+TRIPI_NH_CHSP_EXPORT
 size_t tripi_nh_chsp_size_ex(const TriPiNemotronH *m,
                              int recurrent_quant,
                              size_t position_contract_len,
@@ -183,7 +195,8 @@ size_t tripi_nh_chsp_size_ex(const TriPiNemotronH *m,
 
 /* Serialize the live state at m->pos into out_buf (v1 FP32). adapter_fp may be NULL
  * (all-zero adapter fingerprint). Returns 0 on success and writes *out_len;
- * returns <0 and leaves the model untouched on any fail-closed condition. */
+ * returns <0, sets *out_len = 0, leaves the model untouched, and leaves out_buf
+ * contents unspecified on any fail-closed condition. */
 int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
                             const uint8_t model_fp[32],
                             const uint8_t tok_fp[32],
@@ -195,7 +208,13 @@ int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
                             size_t out_cap,
                             size_t *out_len);
 
-/* Serialize the live state at m->pos with explicit recurrent quantization mode (0=v1 FP32, 1=v2 Int8Group32, 2=v2 Bf16). */
+/* Serialize the live state at m->pos with explicit recurrent quantization mode
+ * (0=v1 FP32, 1=v2 Int8Group32, 2=v2 Bf16). Fails closed on any guard violation
+ * or v2 codec overflow (Int8Group32 scale overflow for |x| >= 8,321,040.0f;
+ * BF16 overflow for |x| >= 3.3961775e38f). On error, writes a diagnostic into err
+ * (when non-NULL), sets *out_len = 0, leaves the model untouched, and leaves
+ * out_buf contents unspecified (caller must not consume out_buf on error). */
+TRIPI_NH_CHSP_EXPORT
 int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
                                int recurrent_quant,
                                const uint8_t model_fp[32],
@@ -206,7 +225,34 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
                                const char *layer_pattern,
                                uint8_t *out_buf,
                                size_t out_cap,
-                               size_t *out_len);
+                               size_t *out_len,
+                               char *err,
+                               size_t err_cap);
+
+/* Opt-in v2 recurrent quantization capture helpers on TriPiEngine (preserving
+ * tripi_engine_nh_chsp_size / tripi_engine_nh_chsp_serialize v1 FP32 defaults). */
+struct TriPiEngine;
+
+TRIPI_NH_CHSP_EXPORT
+size_t tripi_engine_nh_chsp_size_ex(const struct TriPiEngine *eng,
+                                    TriPiHybridRecurrentQuant rq,
+                                    size_t position_contract_len,
+                                    size_t layer_pattern_len);
+
+TRIPI_NH_CHSP_EXPORT
+int tripi_engine_nh_chsp_serialize_ex(const struct TriPiEngine *eng,
+                                      TriPiHybridRecurrentQuant rq,
+                                      const uint8_t model_fp[32],
+                                      const uint8_t tok_fp[32],
+                                      const uint8_t adapter_fp[32],
+                                      const uint8_t prefix_sha[32],
+                                      const char *position_contract,
+                                      const char *layer_pattern,
+                                      uint8_t *out_buf,
+                                      size_t out_cap,
+                                      size_t *out_len,
+                                      char *err,
+                                      size_t err_cap);
 
 /* Pure validation of a CHSP page against this model: envelope, page tmax (which must
  * equal the served max_seq_len), model / tokenizer / adapter fingerprints, served

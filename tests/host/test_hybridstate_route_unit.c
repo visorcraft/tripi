@@ -88,9 +88,19 @@ static void test_envelope(void) {
     size_t blen = make_page(bad, "MKKV", 64u, 128u, 8192u, mfp, tfp);
     CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
 
-    /* Version != 1 */
+    /* v2 requires a valid recurrent quant flag (0x0002 or 0x0004); flags == 0 is rejected */
     blen = make_page(bad, "MHSP", 64u, 128u, 8192u, mfp, tfp);
     wr_u16(bad + 4, 2u);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Valid v2 flags (Int8Group32 = 0x0002, Bf16 = 0x0004) parse cleanly; unsupported version 3 fails */
+    wr_u16(bad + 6, (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(env.version == 2u && env.flags == (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32);
+    wr_u16(bad + 6, (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_BF16);
+    CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(env.version == 2u && env.flags == (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_BF16);
+    wr_u16(bad + 4, 3u);
     CHECK(tripi_hybrid_envelope_parse(bad, blen, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
 
     /* enable_thinking bit must be 0 */

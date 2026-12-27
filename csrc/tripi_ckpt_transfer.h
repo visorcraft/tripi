@@ -181,7 +181,7 @@ typedef struct {
     size_t   total_bytes;
 } TriPiCkptMkkvV2Info;
 
-/* Byte-derived summary parsed from a validated Cascade "CHSP" v1 or Qwen4 "MHSP" v1 page. */
+/* Byte-derived summary parsed from a validated Cascade "CHSP" v1/v2 or Qwen4 "MHSP" v1/v2 page. */
 typedef struct {
     TriPiCkptStateFormat state_format; /* TRIPI_CKPT_FMT_HYBRID_CHSP_V1 or _MHSP_V1 */
     char                 magic[5];     /* "CHSP" or "MHSP" */
@@ -198,6 +198,10 @@ typedef struct {
     char                 prefix_tokens_sha256[TRIPI_SHA256_HEX];
     bool                 adapter_nonzero;
     size_t               total_bytes;
+    uint8_t              recurrent_quant;          /* TriPiHybridRecurrentQuant: 0=FP32, 1=Int8G32, 2=BF16 */
+    bool                 has_geometry_bounds;      /* true when family geometry was populated & wire-verified */
+    uint64_t             expanded_recurrent_bytes; /* FP32-expanded recurrent state bytes from family geometry */
+    uint64_t             expanded_payload_bytes;   /* FP32-expanded full payload bytes (>= payload_bytes) */
 } TriPiCkptHybridPageInfo;
 
 /* Cross-board transfer-vs-recompute recommendation. */
