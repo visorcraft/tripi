@@ -79,7 +79,7 @@ struct DFlash2State {
     // Dynamic Best-First Markov Tree state (max_nodes <= 12)
     int             tree_max_nodes, tree_k;
     float           tree_tau, tree_conf_pow;
-    volatile int    tree_n_nodes, tree_exp_node, tree_exp_bi;
+    int             tree_n_nodes, tree_exp_node, tree_exp_bi;
     int32_t        *out_tree_parent;
     int32_t        *out_tree_depth;
     uint32_t       *out_tree_masks;
@@ -162,7 +162,7 @@ struct DFlash2State {
     int     n_cold;
     uint64_t tier2_rows_scanned, tier2_rows_total;
 
-    // Call parameters (no internal barriers: every parallel phase dispatches on TriPiExecutor)
+    // Call parameters (single-dispatch with lightweight atomic sense-reversing df_barrier)
     int          job_mode;      // 0 = append_ctx only, 1 = append_ctx + draft_block, 2 = tree
     const float *in_aux;        // [in_n_aux, 4*H]
     int          in_n_aux;
@@ -224,6 +224,40 @@ void tripi_cix_dflash2_ctx_destroy(void *ctx) {
     if (g_tls_DF == df) g_tls_DF = NULL;
     df_state_free(df);
     free(df);
+}
+
+/* Cache-line-isolated sense-reversing atomic spin barrier (~100 ns across 7 A720 cores).
+ * Always synchronizes strictly on the callback-supplied `nt` (short-circuits for nt <= 1). */
+typedef struct {
+    _Atomic int cnt;
+    _Atomic int sense;
+} __attribute__((aligned(64))) DfBarrier;
+
+static inline void df_barrier_init(DfBarrier *bar) {
+    atomic_init(&bar->cnt, 0);
+    atomic_init(&bar->sense, 0);
+}
+
+static inline void df_barrier_cpu_relax(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    sched_yield();
+#endif
+}
+
+static inline void df_barrier(DfBarrier *bar, int *local_sense, int nt) {
+    if (nt <= 1) return;
+    int s = (*local_sense) ^ 1;
+    *local_sense = s;
+    if (atomic_fetch_add_explicit(&bar->cnt, 1, memory_order_acq_rel) + 1 == nt) {
+        atomic_store_explicit(&bar->cnt, 0, memory_order_relaxed);
+        atomic_store_explicit(&bar->sense, s, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&bar->sense, memory_order_acquire) != s) {
+            df_barrier_cpu_relax();
+        }
+    }
 }
 
 static inline void df_rms_norm_row(const float *x, const float *w, int K, float eps, float *y) {
@@ -686,7 +720,7 @@ static inline void df_gemm_range(const DfQuantScratch *qs, const uint8_t *w, int
 static void df_gemm_run(const TriPiCixCtx *ctx, const DfQuantScratch *qs, const uint8_t *w, int fmt, int N, int K, int M, float *y, int tid, int nt) {
     int n_q = N / 4;
     int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
     df_gemm_range(qs, w, fmt, N, K, M, y, q0, q1);
 }
 
@@ -712,7 +746,7 @@ static inline __attribute__((always_inline)) void df_head_topk_q4_g128_range_T(
     int mp_off = m_off >> 1;
     int n_q = q_hi - q_lo;
     int q0 = q_lo + ((nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5));
-    int q1 = q_lo + ((nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5));
+    int q1 = q_lo + ((nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5));
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
     const int32_t *hids = df->head_ids;
 
@@ -828,7 +862,7 @@ static void df_head_topk_q4_g32(const TriPiCixCtx *ctx, DFlash2State *df, int ti
     int nb = K / 32, n_b2 = K / 64;
     int n_q = df->head_N / 4;
     int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
     const int32_t *hids = df->head_ids;
 
@@ -924,7 +958,7 @@ static void df_head_topk_q8(const TriPiCixCtx *ctx, DFlash2State *df, int tid, i
     int nb = K / 32, n_b2 = nb / 2;
     int n_q = df->head_N / 4;
     int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
     const int32_t *hids = df->head_ids;
 
     for (int m_off = 0; m_off < M; m_off += 8) {
@@ -1190,7 +1224,7 @@ static void df_dspark_markov_argmax_q4_g128(const TriPiCixCtx *ctx, DFlash2State
     int n_g256 = K / 256;
     int n_q = N / 4;
     int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
     const uint8x16_t vmask = vdupq_n_u8(0x0F);
     float bv = -3.4e38f;
     int32_t bi = 0;
@@ -1252,7 +1286,7 @@ static void df_dspark_markov_argmax_q8(const TriPiCixCtx *ctx, DFlash2State *df,
     int nb = K / 32, n_b2 = nb / 2;
     int n_q = N / 4;
     int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
     float bv = -3.4e38f;
     int32_t bi = 0;
 
@@ -1346,7 +1380,7 @@ static inline float df_dspark_conf(DFlash2State *df, int bi, int32_t prev_tok) {
 static void df_dspark_markov_argmax_pruned(const TriPiCixCtx *ctx, DFlash2State *df, int tid, int nt, const float *bl, int N, int K, float pe_norm, float seed_v, int32_t seed_i) {
     int n_q = N / 4;
     int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (nt <= 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
     const float *wn = df->mk_w2_norm;
     const float32x4_t vpn = vdupq_n_f32(pe_norm);
     const int8_t *q1p = df->mk_pe_q8;
@@ -1375,7 +1409,7 @@ static void df_dspark_markov_argmax_pruned(const TriPiCixCtx *ctx, DFlash2State 
 static void df_dspark_markov_topk_pruned(const TriPiCixCtx *ctx, DFlash2State *df, int tid, int nt, const float *bl, const float *blk_bl, int N, int K, int topk, float pe_norm, float seed_k_val) {
     int n_blk = df->mk_n_blk;
     int b0 = (nt <= 1) ? 0 : (int)(n_blk * ctx->w_pref[tid] + 0.5);
-    int b1 = (nt <= 1) ? n_blk : (int)(n_blk * ctx->w_pref[tid + 1] + 0.5);
+    int b1 = (nt <= 1 || tid == nt - 1) ? n_blk : (int)(n_blk * ctx->w_pref[tid + 1] + 0.5);
     const float *wn = df->mk_w2_norm;
     const float *blk_wn = df->mk_w2_blk_max_norm;
     const float32x4_t vpn = vdupq_n_f32(pe_norm);
@@ -1434,74 +1468,25 @@ static size_t df_row_bytes_for_4(int K, int fmt) {
 }
 
 /* =========================================================================
- * Barrier-Free TriPiExecutor Task Callbacks for DFlash2 / DSpark / ZAYA
+ * Single-Dispatch Parallel Phase Helpers for DFlash2 / DSpark / ZAYA
  * ========================================================================= */
-typedef struct {
-    const DfQuantScratch *qs;
-    const float *x;
-    int M, K, fmt;
-} DfTaskQuantArgs;
-
-static void df_task_quant(int tid, int nt, void *arg) {
-    const DfTaskQuantArgs *a = (const DfTaskQuantArgs *)arg;
-    df_quant_x_parallel(a->qs, a->x, a->M, a->K, a->fmt, tid, nt);
-}
-
-typedef struct {
-    const TriPiCixCtx *ctx;
-    const DfQuantScratch *qs;
-    const uint8_t *w;
-    int fmt, N, K, M;
-    float *y;
-} DfTaskGemmArgs;
-
-static void df_task_gemm(int tid, int nt, void *arg) {
-    const DfTaskGemmArgs *a = (const DfTaskGemmArgs *)arg;
-    df_gemm_run(a->ctx, a->qs, a->w, a->fmt, a->N, a->K, a->M, a->y, tid, nt);
-}
-
-typedef struct {
-    const float *x;
-    const float *w;
-    float *y;
-    int rows, K;
-    float eps;
-} DfTaskRmsNormArgs;
-
-static void df_task_rms_norm_rows(int tid, int nt, void *arg) {
-    const DfTaskRmsNormArgs *a = (const DfTaskRmsNormArgs *)arg;
-    for (int r = tid; r < a->rows; r += nt) {
-        df_rms_norm_row(a->x + (size_t)r * a->K, a->w, a->K, a->eps, a->y + (size_t)r * a->K);
+static inline void df_rms_norm_rows_work(const float *x, const float *w, float *y,
+                                         int rows, int K, float eps, int tid, int nt) {
+    for (int r = tid; r < rows; r += nt) {
+        df_rms_norm_row(x + (size_t)r * K, w, K, eps, y + (size_t)r * K);
     }
 }
 
-typedef struct {
-    float *x;
-    const float *h;
-    const float *w;
-    float *y;
-    int rows, row_off, K;
-    float eps;
-} DfTaskResAddRmsArgs;
-
-static void df_task_res_add_rms_rows(int tid, int nt, void *arg) {
-    const DfTaskResAddRmsArgs *a = (const DfTaskResAddRmsArgs *)arg;
-    for (int b = tid; b < a->rows; b += nt) {
-        int sr = b + a->row_off;
-        df_res_add_rms_norm_row(a->x + (size_t)sr * a->K, a->h + (size_t)sr * a->K,
-                                a->w, a->K, a->eps, a->y + (size_t)sr * a->K);
+static inline void df_res_add_rms_rows_work(float *x, const float *h, const float *w, float *y,
+                                            int rows, int row_off, int K, float eps, int tid, int nt) {
+    for (int b = tid; b < rows; b += nt) {
+        int sr = b + row_off;
+        df_res_add_rms_norm_row(x + (size_t)sr * K, h + (size_t)sr * K,
+                                w, K, eps, y + (size_t)sr * K);
     }
 }
 
-typedef struct {
-    DFlash2State *df;
-    int l, pos0, ch;
-} DfTaskStage1KvArgs;
-
-static void df_task_stage1_kv_store(int tid, int nt, void *arg) {
-    const DfTaskStage1KvArgs *a = (const DfTaskStage1KvArgs *)arg;
-    DFlash2State *df = a->df;
-    int l = a->l, pos0 = a->pos0, ch = a->ch;
+static void df_stage1_kv_store_work(DFlash2State *df, int l, int pos0, int ch, int tid, int nt) {
     int NKV = df->NKV, HD = df->HD, kv_dim = NKV * HD;
     float k_tmp[DF_MAX_H] __attribute__((aligned(16)));
     for (int r = tid; r < ch; r += nt) {
@@ -1525,15 +1510,8 @@ static void df_task_stage1_kv_store(int tid, int nt, void *arg) {
     }
 }
 
-typedef struct {
-    DFlash2State *df;
-    int B_run;
-} DfTaskEmbedDsparkArgs;
-
-static void df_task_embed_dspark(int tid, int nt, void *arg) {
-    const DfTaskEmbedDsparkArgs *a = (const DfTaskEmbedDsparkArgs *)arg;
-    DFlash2State *df = a->df;
-    int H = df->H, B_run = a->B_run;
+static void df_embed_dspark_work(DFlash2State *df, int B_run, int tid, int nt) {
+    int H = df->H;
     for (int b = tid; b < B_run; b += nt) {
         float *xb = df->x_buf + (size_t)b * H;
         if (b == 0) {
@@ -1552,42 +1530,7 @@ static void df_task_embed_dspark(int tid, int nt, void *arg) {
     }
 }
 
-typedef struct {
-    const DfQuantScratch *qs;
-    const float *x;
-    const float *kern;
-    const float *base;
-    int B, H, G;
-} DfTaskConvPrepQuantArgs;
-
-static void df_task_conv_prep_quant(int tid, int nt, void *arg) {
-    const DfTaskConvPrepQuantArgs *a = (const DfTaskConvPrepQuantArgs *)arg;
-    df_conv_prep_quant_q4_g128(a->qs, a->x, a->kern, a->base, a->B, a->H, a->G, tid, nt);
-}
-
-typedef struct {
-    const float *x;
-    const float *kern;
-    const float *base;
-    float *out;
-    int phase, B, H, G, is_add;
-} DfTaskGroupedConvArgs;
-
-static void df_task_grouped_conv(int tid, int nt, void *arg) {
-    const DfTaskGroupedConvArgs *a = (const DfTaskGroupedConvArgs *)arg;
-    if (a->is_add) df_grouped_conv_add(a->x, a->kern, a->base, a->phase, a->B, a->H, a->G, a->out, tid, nt);
-    else           df_grouped_conv(a->x, a->kern, a->base, a->phase, a->B, a->H, a->G, a->out, tid, nt);
-}
-
-typedef struct {
-    DFlash2State *df;
-    int l, B_run, ctx_len, anchor_pos;
-} DfTaskQkvRopeArgs;
-
-static void df_task_qkv_rope(int tid, int nt, void *arg) {
-    const DfTaskQkvRopeArgs *a = (const DfTaskQkvRopeArgs *)arg;
-    DFlash2State *df = a->df;
-    int l = a->l, B_run = a->B_run, ctx_len = a->ctx_len, anchor_pos = a->anchor_pos;
+static void df_qkv_rope_work(DFlash2State *df, int l, int B_run, int ctx_len, int anchor_pos, int tid, int nt) {
     int NH = df->NH, NKV = df->NKV, HD = df->HD;
     int kv_dim = NKV * HD, q_dim = NH * HD, qkv_dim = q_dim + 2 * kv_dim;
     float k_tmp[DF_MAX_H] __attribute__((aligned(16)));
@@ -1618,20 +1561,10 @@ static void df_task_qkv_rope(int tid, int nt, void *arg) {
     }
 }
 
-typedef struct {
-    DFlash2State *df;
-    int l, B_run, ctx_len, anchor_pos;
-    float attn_scale;
-} DfTaskAttnArgs;
-
-static void df_task_attn(int tid, int nt, void *arg) {
-    const DfTaskAttnArgs *a = (const DfTaskAttnArgs *)arg;
-    DFlash2State *df = a->df;
-    int l = a->l, B_run = a->B_run, ctx_len = a->ctx_len, anchor_pos = a->anchor_pos;
+static void df_attn_work(DFlash2State *df, int l, int B_run, int ctx_len, int anchor_pos, float attn_scale, int tid, int nt) {
     int NH = df->NH, NKV = df->NKV, HD = df->HD;
     int kv_dim = NKV * HD, q_dim = NH * HD, qkv_dim = q_dim + 2 * kv_dim;
     int n_rep = NH / NKV;
-    float attn_scale = a->attn_scale;
     int T_tot = ctx_len + B_run;
     int swa_w = df->is_swa[l] ? df->W_swa : 0;
     int n_jobs = NKV * B_run;
@@ -1766,52 +1699,35 @@ static void df_task_attn(int tid, int nt, void *arg) {
     }
 }
 
-typedef struct {
-    const DfQuantScratch *qs;
-    const float *gu;
-    float *act;
-    int B, FF, bfmt;
-} DfTaskSiluArgs;
-
-static void df_task_silu(int tid, int nt, void *arg) {
-    const DfTaskSiluArgs *a = (const DfTaskSiluArgs *)arg;
-    if (a->bfmt == 1) {
-        df_silu_quant_q4_g128(a->qs, a->gu, a->B, a->FF, tid, nt);
+static void df_silu_work(const DfQuantScratch *qs, const float *gu, float *act, int B, int FF, int bfmt, int tid, int nt) {
+    if (bfmt == 1) {
+        df_silu_quant_q4_g128(qs, gu, B, FF, tid, nt);
         return;
     }
     const float32x4_t vone = vdupq_n_f32(1.0f);
-    for (int b = tid; b < a->B; b += nt) {
-        const float *g = a->gu + (size_t)b * (2 * a->FF);
-        const float *u = g + a->FF;
-        float *ao = a->act + (size_t)b * a->FF;
-        for (int j = 0; j < a->FF; j += 4) {
+    for (int b = tid; b < B; b += nt) {
+        const float *g = gu + (size_t)b * (2 * FF);
+        const float *u = g + FF;
+        float *ao = act + (size_t)b * FF;
+        for (int j = 0; j < FF; j += 4) {
             float32x4_t gv = vld1q_f32(g + j);
             vst1q_f32(ao + j, vmulq_f32(vdivq_f32(gv, vaddq_f32(vone, df_fast_expf4(vnegq_f32(gv)))), vld1q_f32(u + j)));
         }
     }
 }
 
-typedef struct {
-    const TriPiCixCtx *ctx;
-    DFlash2State *df;
-    const DfQuantScratch *qs;
-    int n_draft, tk_f;
-} DfTaskDsparkHeadFusedArgs;
-
-static void df_task_dspark_head_fused(int tid, int nt, void *arg) {
-    const DfTaskDsparkHeadFusedArgs *a = (const DfTaskDsparkHeadFusedArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    DFlash2State *df = a->df;
-    int n_draft = a->n_draft, tk_f = a->tk_f, H = df->H, n_blk = df->mk_n_blk;
+static void df_dspark_head_fused_work(const TriPiCixCtx *ctx, DFlash2State *df, const DfQuantScratch *qs,
+                                      int n_draft, int tk_f, int tid, int nt) {
+    int H = df->H, n_blk = df->mk_n_blk;
     int b0 = (nt <= 1) ? 0 : (int)(n_blk * ctx->w_pref[tid] + 0.5);
-    int b1 = (nt <= 1) ? n_blk : (int)(n_blk * ctx->w_pref[tid + 1] + 0.5);
+    int b1 = (nt <= 1 || tid == nt - 1) ? n_blk : (int)(n_blk * ctx->w_pref[tid + 1] + 0.5);
     float utv[DF_MAX_B][4];
     int32_t uti[DF_MAX_B][4];
     for (int bi = 0; bi < n_draft; bi++) {
         for (int j = 0; j < tk_f; j++) { utv[bi][j] = -3.4e38f; uti[bi][j] = -1; }
     }
     for (int blk = b0; blk < b1; blk++) {
-        df_gemm_range(a->qs, df->head_w, df->head_fmt, df->head_N, H, n_draft, df->dspark_logits, blk * 16, (blk + 1) * 16);
+        df_gemm_range(qs, df->head_w, df->head_fmt, df->head_N, H, n_draft, df->dspark_logits, blk * 16, (blk + 1) * 16);
         for (int bi = 0; bi < n_draft; bi++) {
             const float *bl = df->dspark_logits + (size_t)bi * df->head_N;
             const float *bp = bl + blk * 64;
@@ -1836,7 +1752,7 @@ static void df_task_dspark_head_fused(int tid, int nt, void *arg) {
         }
     }
     if (tid == nt - 1 && n_blk * 16 < df->head_N / 4) {
-        df_gemm_range(a->qs, df->head_w, df->head_fmt, df->head_N, H, n_draft, df->dspark_logits, n_blk * 16, df->head_N / 4);
+        df_gemm_range(qs, df->head_w, df->head_fmt, df->head_N, H, n_draft, df->dspark_logits, n_blk * 16, df->head_N / 4);
         for (int bi = 0; bi < n_draft; bi++) {
             const float *bl = df->dspark_logits + (size_t)bi * df->head_N;
             for (int r = n_blk * 64; r < df->head_N; r++) {
@@ -1849,23 +1765,11 @@ static void df_task_dspark_head_fused(int tid, int nt, void *arg) {
     }
 }
 
-typedef struct {
-    const TriPiCixCtx *ctx;
-    DFlash2State *df;
-    const float *bl;
-    float *blk_bl;
-    int bi, tk;
-} DfTaskDsparkUnaryScanArgs;
-
-static void df_task_dspark_unary_scan(int tid, int nt, void *arg) {
-    const DfTaskDsparkUnaryScanArgs *a = (const DfTaskDsparkUnaryScanArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    DFlash2State *df = a->df;
-    const float *bl = a->bl;
-    float *blk_bl = a->blk_bl;
-    int bi = a->bi, tk = a->tk, n_blk = df->mk_n_blk;
+static void df_dspark_unary_scan_work(const TriPiCixCtx *ctx, DFlash2State *df,
+                                      const float *bl, float *blk_bl, int bi, int tk, int tid, int nt) {
+    int n_blk = df->mk_n_blk;
     int b0 = (nt <= 1) ? 0 : (int)(n_blk * ctx->w_pref[tid] + 0.5);
-    int b1 = (nt <= 1) ? n_blk : (int)(n_blk * ctx->w_pref[tid + 1] + 0.5);
+    int b1 = (nt <= 1 || tid == nt - 1) ? n_blk : (int)(n_blk * ctx->w_pref[tid + 1] + 0.5);
     float utv[4]; int32_t uti[4];
     for (int j = 0; j < tk; j++) { utv[j] = -3.4e38f; uti[j] = -1; }
     for (int blk = b0; blk < b1; blk++) {
@@ -1897,35 +1801,10 @@ static void df_task_dspark_unary_scan(int tid, int nt, void *arg) {
     for (int j = 0; j < tk; j++) df->unary_topi[bi][tid][j] = uti[j];
 }
 
-typedef struct {
-    const TriPiCixCtx *ctx;
-    DFlash2State *df;
-    const float *bl;
-    const float *blk_bl;
-    int tk;
-    float pe_norm, seed_k_val;
-} DfTaskDsparkMkTopkArgs;
-
-static void df_task_dspark_mk_topk(int tid, int nt, void *arg) {
-    const DfTaskDsparkMkTopkArgs *a = (const DfTaskDsparkMkTopkArgs *)arg;
-    df_dspark_markov_topk_pruned(a->ctx, a->df, tid, nt, a->bl, a->blk_bl,
-                                 a->df->head_N, a->df->rank, a->tk, a->pe_norm, a->seed_k_val);
-}
-
-typedef struct {
-    const TriPiCixCtx *ctx;
-    DFlash2State *df;
-    const float *bl;
-} DfTaskDsparkUnaryArgmaxArgs;
-
-static void df_task_dspark_unary_argmax(int tid, int nt, void *arg) {
-    const DfTaskDsparkUnaryArgmaxArgs *a = (const DfTaskDsparkUnaryArgmaxArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    DFlash2State *df = a->df;
-    const float *bl = a->bl;
+static inline void df_dspark_unary_argmax_work(const TriPiCixCtx *ctx, DFlash2State *df,
+                                               const float *bl, int tid, int nt) {
     int r0 = (nt <= 1) ? 0 : (int)(df->head_N * ctx->w_pref[tid] + 0.5);
-    int r1 = (nt <= 1) ? df->head_N : (int)(df->head_N * ctx->w_pref[tid + 1] + 0.5);
-    if (tid == nt - 1) r1 = df->head_N;
+    int r1 = (nt <= 1 || tid == nt - 1) ? df->head_N : (int)(df->head_N * ctx->w_pref[tid + 1] + 0.5);
     float bv = -3.4e38f;
     int32_t bid = (r0 < r1) ? r0 : 0;
     for (int r = r0; r < r1; r++) {
@@ -1937,57 +1816,24 @@ static void df_task_dspark_unary_argmax(int tid, int nt, void *arg) {
 
 typedef struct {
     const TriPiCixCtx *ctx;
-    DFlash2State *df;
-    const float *bl;
-    int mode; /* 0=pruned, 1=q4_g128, 2=q8 */
-    float pe_norm, seed_val;
-    int32_t seed_id;
-} DfTaskDsparkMkArgmaxArgs;
+    DFlash2State      *df;
+    DfBarrier          bar;
+} DfRunArgs;
 
-static void df_task_dspark_mk_argmax(int tid, int nt, void *arg) {
-    const DfTaskDsparkMkArgmaxArgs *a = (const DfTaskDsparkMkArgmaxArgs *)arg;
-    if (a->mode == 0) {
-        df_dspark_markov_argmax_pruned(a->ctx, a->df, tid, nt, a->bl, a->df->head_N, a->df->rank,
-                                       a->pe_norm, a->seed_val, a->seed_id);
-    } else if (a->mode == 1) {
-        df_dspark_markov_argmax_q4_g128(a->ctx, a->df, tid, nt, a->bl, a->df->head_N, a->df->rank);
-    } else {
-        df_dspark_markov_argmax_q8(a->ctx, a->df, tid, nt, a->bl, a->df->head_N, a->df->rank);
-    }
-}
+static void df_worker_run_dflash2(int tid, int nt, void *arg) {
+    DfRunArgs *ra = (DfRunArgs *)arg;
+    const TriPiCixCtx *ctx = ra->ctx;
+    DFlash2State *df = ra->df;
+    DfBarrier *bar = &ra->bar;
+    int ls = 0;
 
-typedef struct {
-    const TriPiCixCtx *ctx;
-    DFlash2State *df;
-    int q0, q1, M, K, topk, fmt;
-} DfTaskHeadTopkArgs;
-
-static void df_task_head_topk(int tid, int nt, void *arg) {
-    const DfTaskHeadTopkArgs *a = (const DfTaskHeadTopkArgs *)arg;
-    if (a->fmt == 1)      df_head_topk_q4_g128_range(a->ctx, a->df, tid, nt, a->q0, a->q1, a->M, a->K, a->topk);
-    else if (a->fmt == 2) df_head_topk_q4_g32(a->ctx, a->df, tid, nt, a->M, a->K, a->topk);
-    else                  df_head_topk_q8(a->ctx, a->df, tid, nt, a->M, a->K, a->topk);
-}
-
-static inline void df_dispatch_quant(TriPiCixCtx *ctx, const DfQuantScratch *qs, const float *x, int M, int K, int fmt) {
-    DfTaskQuantArgs qa = { qs, x, M, K, fmt };
-    cix_exec_dispatch(ctx, df_task_quant, &qa);
-}
-
-static inline void df_dispatch_gemm(TriPiCixCtx *ctx, const DfQuantScratch *qs, const uint8_t *w, int fmt, int N, int K, int M, float *y) {
-    DfTaskGemmArgs ga = { ctx, qs, w, fmt, N, K, M, y };
-    cix_exec_dispatch(ctx, df_task_gemm, &ga);
-}
-
-static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
-    const int nt = cix_exec_nt(ctx);
     const DfQuantScratch qs = df_quant_scratch(df);
     int H = df->H, FF = df->FF, NH = df->NH, NKV = df->NKV, HD = df->HD, B = df->B, G = df->conv_g;
     int bfmt = df->body_fmt;
     int kv_dim = NKV * HD, q_dim = NH * HD, qkv_dim = q_dim + 2 * kv_dim;
     size_t kv_w_off = (size_t)(q_dim / 4) * df_row_bytes_for_4(H, bfmt);
 
-    double t0 = now_s();
+    double t0 = (tid == 0) ? now_s() : 0.0;
 
     // -----------------------------------------------------------------
     // STAGE 1: Append newly committed target aux hidden states to KV cache
@@ -2002,32 +1848,35 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
             const float *aux_ptr = df->in_aux + (size_t)done * aux_dim;
 
             // fc: [ch, n_aux*H] -> [ch, H]
-            df_dispatch_quant(ctx, &qs, aux_ptr, ch, aux_dim, bfmt);
-            df_dispatch_gemm(ctx, &qs, df->fc_w, bfmt, H, aux_dim, ch, df->fc_buf);
+            df_quant_x_parallel(&qs, aux_ptr, ch, aux_dim, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
+            df_gemm_run(ctx, &qs, df->fc_w, bfmt, H, aux_dim, ch, df->fc_buf, tid, nt);
+            df_barrier(bar, &ls, nt);
 
             // enc.output_norm on ch rows
-            {
-                DfTaskRmsNormArgs na = { df->fc_buf, df->enc_norm, df->h_buf, ch, H, df->eps };
-                cix_exec_dispatch(ctx, df_task_rms_norm_rows, &na);
-            }
+            df_rms_norm_rows_work(df->fc_buf, df->enc_norm, df->h_buf, ch, H, df->eps, tid, nt);
+            df_barrier(bar, &ls, nt);
 
             // Quantize enc_out [ch, H] ONCE for all layers' K,V projections!
-            df_dispatch_quant(ctx, &qs, df->h_buf, ch, H, bfmt);
+            df_quant_x_parallel(&qs, df->h_buf, ch, H, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
 
             for (int l = 0; l < df->nl; l++) {
                 // Project K,V together using tail slice of qkv_w
-                df_dispatch_gemm(ctx, &qs, df->L[l].qkv_w + kv_w_off, bfmt, 2 * kv_dim, H, ch, df->kv_tmp);
+                df_gemm_run(ctx, &qs, df->L[l].qkv_w + kv_w_off, bfmt, 2 * kv_dim, H, ch, df->kv_tmp, tid, nt);
+                df_barrier(bar, &ls, nt);
                 // k_norm + RoPE + store into persistent FP16 k_cache[l], v_cache[l]
-                DfTaskStage1KvArgs ka = { df, l, pos0, ch };
-                cix_exec_dispatch(ctx, df_task_stage1_kv_store, &ka);
+                df_stage1_kv_store_work(df, l, pos0, ch, tid, nt);
+                df_barrier(bar, &ls, nt);
             }
             done += ch;
         }
-        df->ctx_len = df->in_ctx_pos0 + df->in_n_aux;
+        if (tid == 0) df->ctx_len = df->in_ctx_pos0 + df->in_n_aux;
+        df_barrier(bar, &ls, nt);
     }
 
-    double t1 = now_s();
-    df->t_ctx_ms = (t1 - t0) * 1e3;
+    double t1 = (tid == 0) ? now_s() : 0.0;
+    if (tid == 0) df->t_ctx_ms = (t1 - t0) * 1e3;
     if (df->job_mode == 0) return;
 
     // -----------------------------------------------------------------
@@ -2035,9 +1884,8 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
     // -----------------------------------------------------------------
     int B_run = (df->in_B_run > 0 && df->in_B_run <= B) ? df->in_B_run : B;
     if (df->is_dspark) {
-        DfTaskEmbedDsparkArgs ea = { df, B_run };
-        cix_exec_dispatch(ctx, df_task_embed_dspark, &ea);
-    } else {
+        df_embed_dspark_work(df, B_run, tid, nt);
+    } else if (tid == 0) {
         df_dequant_q8_row(df->emb_wq, df->emb_ws, df->in_anchor_tok, H, df->emb_scale, df->x_buf);
         for (int b = 1; b < B_run; b++) {
             int32_t ctok = df->carry_toks[b - 1];
@@ -2051,6 +1899,7 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
             }
         }
     }
+    df_barrier(bar, &ls, nt);
 
     int ctx_len = df->ctx_len;
     int anchor_pos = df->in_anchor_pos;
@@ -2059,91 +1908,97 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
     for (int l = 0; l < df->nl; l++) {
         // 1. input_layernorm (already fused into previous layer's residual / Stage-2 entry when df->is_dspark!)
         if (!df->is_dspark) {
-            DfTaskRmsNormArgs na = { df->x_buf, df->L[l].attn_norm, df->h_buf, B_run, H, df->eps };
-            cix_exec_dispatch(ctx, df_task_rms_norm_rows, &na);
+            df_rms_norm_rows_work(df->x_buf, df->L[l].attn_norm, df->h_buf, B_run, H, df->eps, tid, nt);
+            df_barrier(bar, &ls, nt);
         }
 
         // 2. attn_conv.prepare (DFlash2 only) + 3. Fused QKV [B_run, H] -> [B_run, qkv_dim]
         if (df->is_dspark) {
-            df_dispatch_quant(ctx, &qs, df->h_buf, B_run, H, bfmt);
+            df_quant_x_parallel(&qs, df->h_buf, B_run, H, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
         } else {
-            df_dispatch_quant(ctx, &qs, df->h_buf, B_run, H, bfmt);
-            df_dispatch_gemm(ctx, &qs, df->L[l].attn_conv_w, bfmt, 4 * (H / G), H, B_run, df->conv_k);
+            df_quant_x_parallel(&qs, df->h_buf, B_run, H, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
+            df_gemm_run(ctx, &qs, df->L[l].attn_conv_w, bfmt, 4 * (H / G), H, B_run, df->conv_k, tid, nt);
+            df_barrier(bar, &ls, nt);
             if (bfmt == 1) {
-                DfTaskConvPrepQuantArgs ca = { &qs, df->h_buf, df->conv_k, df->L[l].attn_conv_base, B_run, H, G };
-                cix_exec_dispatch(ctx, df_task_conv_prep_quant, &ca);
+                df_conv_prep_quant_q4_g128(&qs, df->h_buf, df->conv_k, df->L[l].attn_conv_base, B_run, H, G, tid, nt);
+                df_barrier(bar, &ls, nt);
             } else {
-                DfTaskGroupedConvArgs gc = { df->h_buf, df->conv_k, df->L[l].attn_conv_base, df->h2_buf, 0, B_run, H, G, 0 };
-                cix_exec_dispatch(ctx, df_task_grouped_conv, &gc);
-                df_dispatch_quant(ctx, &qs, df->h2_buf, B_run, H, bfmt);
+                df_grouped_conv(df->h_buf, df->conv_k, df->L[l].attn_conv_base, 0, B_run, H, G, df->h2_buf, tid, nt);
+                df_barrier(bar, &ls, nt);
+                df_quant_x_parallel(&qs, df->h2_buf, B_run, H, bfmt, tid, nt);
+                df_barrier(bar, &ls, nt);
             }
         }
-        df_dispatch_gemm(ctx, &qs, df->L[l].qkv_w, bfmt, qkv_dim, H, B_run, df->qkv_buf);
+        df_gemm_run(ctx, &qs, df->L[l].qkv_w, bfmt, qkv_dim, H, B_run, df->qkv_buf, tid, nt);
+        df_barrier(bar, &ls, nt);
 
         // 4. Q norm+RoPE in-place + K norm+RoPE + V store into FP16 cache tail [ctx_len .. ctx_len + B_run)
-        {
-            DfTaskQkvRopeArgs qa = { df, l, B_run, ctx_len, anchor_pos };
-            cix_exec_dispatch(ctx, df_task_qkv_rope, &qa);
-        }
+        df_qkv_rope_work(df, l, B_run, ctx_len, anchor_pos, tid, nt);
+        df_barrier(bar, &ls, nt);
 
         // 5. GQA-Grouped Attention over [lo .. t_end)
-        {
-            DfTaskAttnArgs aa = { df, l, B_run, ctx_len, anchor_pos, attn_scale };
-            cix_exec_dispatch(ctx, df_task_attn, &aa);
-        }
+        df_attn_work(df, l, B_run, ctx_len, anchor_pos, attn_scale, tid, nt);
+        df_barrier(bar, &ls, nt);
 
         // 6. o_proj -> h_buf -> residual add (+ attn_conv.finish for DFlash2)
-        df_dispatch_quant(ctx, &qs, df->attn_buf, B_run, q_dim, bfmt);
-        df_dispatch_gemm(ctx, &qs, df->L[l].o_w, bfmt, H, q_dim, B_run, df->h_buf);
+        df_quant_x_parallel(&qs, df->attn_buf, B_run, q_dim, bfmt, tid, nt);
+        df_barrier(bar, &ls, nt);
+        df_gemm_run(ctx, &qs, df->L[l].o_w, bfmt, H, q_dim, B_run, df->h_buf, tid, nt);
+        df_barrier(bar, &ls, nt);
         if (df->is_dspark) {
-            DfTaskResAddRmsArgs ra = { df->x_buf, df->h_buf, df->L[l].ffn_norm, df->h_buf, B_run, 0, H, df->eps };
-            cix_exec_dispatch(ctx, df_task_res_add_rms_rows, &ra);
-            df_dispatch_quant(ctx, &qs, df->h_buf, B_run, H, bfmt);
+            df_res_add_rms_rows_work(df->x_buf, df->h_buf, df->L[l].ffn_norm, df->h_buf, B_run, 0, H, df->eps, tid, nt);
+            df_barrier(bar, &ls, nt);
+            df_quant_x_parallel(&qs, df->h_buf, B_run, H, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
         } else {
-            DfTaskGroupedConvArgs gc1 = { df->h_buf, df->conv_k, df->L[l].attn_conv_base, df->x_buf, 1, B_run, H, G, 1 };
-            cix_exec_dispatch(ctx, df_task_grouped_conv, &gc1);
+            df_grouped_conv_add(df->h_buf, df->conv_k, df->L[l].attn_conv_base, 1, B_run, H, G, df->x_buf, tid, nt);
+            df_barrier(bar, &ls, nt);
 
             // 7. post_attention_layernorm -> ffn_conv.prepare
-            DfTaskRmsNormArgs na = { df->x_buf, df->L[l].ffn_norm, df->h_buf, B_run, H, df->eps };
-            cix_exec_dispatch(ctx, df_task_rms_norm_rows, &na);
-            df_dispatch_quant(ctx, &qs, df->h_buf, B_run, H, bfmt);
-            df_dispatch_gemm(ctx, &qs, df->L[l].ffn_conv_w, bfmt, 4 * (H / G), H, B_run, df->conv_k);
+            df_rms_norm_rows_work(df->x_buf, df->L[l].ffn_norm, df->h_buf, B_run, H, df->eps, tid, nt);
+            df_barrier(bar, &ls, nt);
+            df_quant_x_parallel(&qs, df->h_buf, B_run, H, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
+            df_gemm_run(ctx, &qs, df->L[l].ffn_conv_w, bfmt, 4 * (H / G), H, B_run, df->conv_k, tid, nt);
+            df_barrier(bar, &ls, nt);
             if (bfmt == 1) {
-                DfTaskConvPrepQuantArgs ca = { &qs, df->h_buf, df->conv_k, df->L[l].ffn_conv_base, B_run, H, G };
-                cix_exec_dispatch(ctx, df_task_conv_prep_quant, &ca);
+                df_conv_prep_quant_q4_g128(&qs, df->h_buf, df->conv_k, df->L[l].ffn_conv_base, B_run, H, G, tid, nt);
+                df_barrier(bar, &ls, nt);
             } else {
-                DfTaskGroupedConvArgs gc2 = { df->h_buf, df->conv_k, df->L[l].ffn_conv_base, df->h2_buf, 0, B_run, H, G, 0 };
-                cix_exec_dispatch(ctx, df_task_grouped_conv, &gc2);
-                df_dispatch_quant(ctx, &qs, df->h2_buf, B_run, H, bfmt);
+                df_grouped_conv(df->h_buf, df->conv_k, df->L[l].ffn_conv_base, 0, B_run, H, G, df->h2_buf, tid, nt);
+                df_barrier(bar, &ls, nt);
+                df_quant_x_parallel(&qs, df->h2_buf, B_run, H, bfmt, tid, nt);
+                df_barrier(bar, &ls, nt);
             }
         }
 
         // 8. Fused Gate+Up -> Fused NEON SiLU(gate)*up + quant -> Down -> residual
-        df_dispatch_gemm(ctx, &qs, df->L[l].gu_w, bfmt, 2 * FF, H, B_run, df->gu_buf);
-        {
-            DfTaskSiluArgs sa = { &qs, df->gu_buf, df->act_buf, B_run, FF, bfmt };
-            cix_exec_dispatch(ctx, df_task_silu, &sa);
-        }
+        df_gemm_run(ctx, &qs, df->L[l].gu_w, bfmt, 2 * FF, H, B_run, df->gu_buf, tid, nt);
+        df_barrier(bar, &ls, nt);
+        df_silu_work(&qs, df->gu_buf, df->act_buf, B_run, FF, bfmt, tid, nt);
+        df_barrier(bar, &ls, nt);
         if (bfmt != 1) {
-            df_dispatch_quant(ctx, &qs, df->act_buf, B_run, FF, bfmt);
+            df_quant_x_parallel(&qs, df->act_buf, B_run, FF, bfmt, tid, nt);
+            df_barrier(bar, &ls, nt);
         }
-        df_dispatch_gemm(ctx, &qs, df->L[l].dn_w, bfmt, H, FF, B_run, df->h_buf);
+        df_gemm_run(ctx, &qs, df->L[l].dn_w, bfmt, H, FF, B_run, df->h_buf, tid, nt);
+        df_barrier(bar, &ls, nt);
 
         if (df->is_dspark) {
             if (l + 1 < df->nl) {
-                DfTaskResAddRmsArgs ra = { df->x_buf, df->h_buf, df->L[l + 1].attn_norm, df->h_buf, B_run, 0, H, df->eps };
-                cix_exec_dispatch(ctx, df_task_res_add_rms_rows, &ra);
+                df_res_add_rms_rows_work(df->x_buf, df->h_buf, df->L[l + 1].attn_norm, df->h_buf, B_run, 0, H, df->eps, tid, nt);
             } else {
                 int row_off_f = df->sample_from_anchor ? 0 : 1;
                 int max_d_f = B_run - row_off_f;
                 int n_draft_f = (df->in_n_draft > 0 && df->in_n_draft <= max_d_f) ? df->in_n_draft : max_d_f;
-                DfTaskResAddRmsArgs ra = { df->x_buf, df->h_buf, df->out_norm, df->h_buf, n_draft_f, row_off_f, H, df->eps };
-                cix_exec_dispatch(ctx, df_task_res_add_rms_rows, &ra);
+                df_res_add_rms_rows_work(df->x_buf, df->h_buf, df->out_norm, df->h_buf, n_draft_f, row_off_f, H, df->eps, tid, nt);
             }
         } else {
-            DfTaskGroupedConvArgs gc3 = { df->h_buf, df->conv_k, df->L[l].ffn_conv_base, df->x_buf, 1, B_run, H, G, 1 };
-            cix_exec_dispatch(ctx, df_task_grouped_conv, &gc3);
+            df_grouped_conv_add(df->h_buf, df->conv_k, df->L[l].ffn_conv_base, 1, B_run, H, G, df->x_buf, tid, nt);
         }
+        df_barrier(bar, &ls, nt);
     }
 
     // Final output_norm: already fused into final layer residual when df->is_dspark!
@@ -2151,34 +2006,37 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
     int max_d = B_run - row_off;
     int n_draft = (df->in_n_draft > 0 && df->in_n_draft <= max_d) ? df->in_n_draft : max_d;
     if (!df->is_dspark) {
-        DfTaskRmsNormArgs na = { df->x_buf + (size_t)row_off * H, df->out_norm, df->h_buf, n_draft, H, df->eps };
-        cix_exec_dispatch(ctx, df_task_rms_norm_rows, &na);
+        df_rms_norm_rows_work(df->x_buf + (size_t)row_off * H, df->out_norm, df->h_buf, n_draft, H, df->eps, tid, nt);
+        df_barrier(bar, &ls, nt);
     }
 
-    double t2 = now_s();
-    df->t_body_ms = (t2 - t1) * 1e3;
+    double t2 = (tid == 0) ? now_s() : 0.0;
+    if (tid == 0) df->t_body_ms = (t2 - t1) * 1e3;
 
     // -----------------------------------------------------------------
     // DSPARK STAGE 3 + 4: Native 32K Draft Head + Sequential Markov + ConfidenceHead!
     // -----------------------------------------------------------------
     if (df->is_dspark) {
-        df_dispatch_quant(ctx, &qs, df->h_buf + (size_t)row_off * H, n_draft, H, df->head_fmt);
+        df_quant_x_parallel(&qs, df->h_buf + (size_t)row_off * H, n_draft, H, df->head_fmt, tid, nt);
+        df_barrier(bar, &ls, nt);
         int fuse_head_tree = (df->job_mode == 2 && df->mk_w2_wq && df->mk_w2_norm && df->mk_w1_wq && df->mk_n_blk > 0);
         if (fuse_head_tree) {
             int tk_f = df->tree_k;
             if (tk_f < 1) tk_f = 1; else if (tk_f > 4) tk_f = 4;
-            DfTaskDsparkHeadFusedArgs ha = { ctx, df, &qs, n_draft, tk_f };
-            cix_exec_dispatch(ctx, df_task_dspark_head_fused, &ha);
+            df_dspark_head_fused_work(ctx, df, &qs, n_draft, tk_f, tid, nt);
         } else {
-            df_dispatch_gemm(ctx, &qs, df->head_w, df->head_fmt, df->head_N, H, n_draft, df->dspark_logits);
+            df_gemm_run(ctx, &qs, df->head_w, df->head_fmt, df->head_N, H, n_draft, df->dspark_logits, tid, nt);
+        }
+        df_barrier(bar, &ls, nt);
+
+        double t3 = (tid == 0) ? now_s() : 0.0;
+        if (tid == 0) {
+            df->t_head_ms = (t3 - t2) * 1e3;
+            df->mk_prev_tok = df->in_anchor_tok;
         }
 
-        double t3 = now_s();
-        df->t_head_ms = (t3 - t2) * 1e3;
-        df->mk_prev_tok = df->in_anchor_tok;
-
         if (df->job_mode == 2 && df->mk_w2_wq && df->mk_w2_norm && df->mk_w1_wq) {
-            // Dynamic Best-First Markov Speculative Tree (stack-local PQ, zero static state!)
+            // Dynamic Best-First Markov Speculative Tree (stack-local PQ on tid=0, zero static state!)
             typedef struct {
                 int32_t tok; int32_t parent; int32_t depth; float prob;
                 float cf; float m01; float gap; int32_t rank; int32_t side;
@@ -2191,24 +2049,27 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
             int tk = df->tree_k;
             if (tk < 1) tk = 1; else if (tk > 4) tk = 4;
 
-            df->out_toks[0]         = df->in_anchor_tok;
-            df->out_tree_parent[0]  = -1;
-            df->out_tree_depth[0]   = 0;
-            df->out_probs[0]        = 1.0f;
-            df->out_tree_masks[0]   = 1u;
-            df->last_tree_cf[0]     = 1.0f;
-            df->last_tree_m01[0]    = 12.0f;
-            df->last_tree_gap[0]    = 0.0f;
-            df->last_tree_rank[0]   = 0;
-            df->last_tree_side[0]   = 0;
-            df->last_tree_mkd[0]    = 0.0f;
-            df->last_tree_uagree[0] = 1.0f;
-            df->last_tree_ent[0]    = 0.0f;
-            df->last_tree_carry[0]  = 0.0f;
-            df->tree_n_nodes        = 1;
-            df->tree_exp_node       = 0;
-            df->tree_exp_bi         = 0;
-            for (int bi = 0; bi < DF_MAX_B; bi++) df->unary_valid[bi] = (fuse_head_tree && bi < n_draft) ? 1 : 0;
+            if (tid == 0) {
+                df->out_toks[0]         = df->in_anchor_tok;
+                df->out_tree_parent[0]  = -1;
+                df->out_tree_depth[0]   = 0;
+                df->out_probs[0]        = 1.0f;
+                df->out_tree_masks[0]   = 1u;
+                df->last_tree_cf[0]     = 1.0f;
+                df->last_tree_m01[0]    = 12.0f;
+                df->last_tree_gap[0]    = 0.0f;
+                df->last_tree_rank[0]   = 0;
+                df->last_tree_side[0]   = 0;
+                df->last_tree_mkd[0]    = 0.0f;
+                df->last_tree_uagree[0] = 1.0f;
+                df->last_tree_ent[0]    = 0.0f;
+                df->last_tree_carry[0]  = 0.0f;
+                df->tree_n_nodes        = 1;
+                df->tree_exp_node       = 0;
+                df->tree_exp_bi         = 0;
+                for (int bi = 0; bi < DF_MAX_B; bi++) df->unary_valid[bi] = (fuse_head_tree && bi < n_draft) ? 1 : 0;
+            }
+            df_barrier(bar, &ls, nt);
 
             while (df->tree_n_nodes < max_nodes) {
                 int exp_n = df->tree_exp_node;
@@ -2217,389 +2078,439 @@ static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
                     const float *bl = df->dspark_logits + (size_t)bi * df->head_N;
                     float *blk_bl = df->dspark_blk_max_bl + (size_t)bi * df->mk_n_blk;
                     if (!df->unary_valid[bi]) {
-                        DfTaskDsparkUnaryScanArgs ua = { ctx, df, bl, blk_bl, bi, tk };
-                        cix_exec_dispatch(ctx, df_task_dspark_unary_scan, &ua);
-                        df->unary_valid[bi] = 1;
-                    }
-                    df_prep_mk_pe(df, df->out_toks[exp_n], df->rank);
-
-                    float stv[4]; int32_t sti[4];
-                    for (int j = 0; j < tk; j++) { stv[j] = -3.4e38f; sti[j] = -1; }
-                    for (int t = 0; t < nt; t++) {
-                        for (int j = 0; j < tk; j++) {
-                            int32_t cid = df->unary_topi[bi][t][j];
-                            if (cid < 0) continue;
-                            float v = bl[cid] + df_dot_q8_q8(df->mk_pe_q8, df->mk_pe_sc, df->mk_w2_wq, df->mk_w2_ws, cid, df->rank);
-                            topk_maybe_insert(stv, sti, tk, v, cid);
-                        }
-                    }
-                    df->mk_seed_k_val = stv[tk - 1] - 1e-4f;
-
-                    DfTaskDsparkMkTopkArgs ma = { ctx, df, bl, blk_bl, tk, df->mk_pe_norm, df->mk_seed_k_val };
-                    cix_exec_dispatch(ctx, df_task_dspark_mk_topk, &ma);
-
-                    float mv[4]; int32_t mi[4];
-                    for (int j = 0; j < tk; j++) { mv[j] = -3.4e38f; mi[j] = -1; }
-                    for (int t = 0; t < nt; t++) {
-                        for (int j = 0; j < tk; j++) {
-                            int32_t cid = df->mk_topi[t][j];
-                            if (cid < 0) continue;
-                            int dup = 0;
-                            for (int u = 0; u < tk; u++) if (mi[u] == cid) { dup = 1; break; }
-                            if (!dup) topk_maybe_insert(mv, mi, tk, df->mk_topv[t][j], cid);
-                        }
-                    }
-                    float cf = df_dspark_conf(df, bi, df->out_toks[exp_n]);
-                    int nc = 0;
-                    while (nc < tk && mi[nc] >= 0) nc++;
-                    int32_t u_top0 = -1;
-                    float u_topv = -3.4e38f;
-                    for (int t = 0; t < nt; t++) {
-                        int32_t uid = df->unary_topi[bi][t][0];
-                        if (uid >= 0 && bl[uid] > u_topv) { u_topv = bl[uid]; u_top0 = uid; }
-                    }
-                    float m01 = (nc > 1) ? (mv[0] - mv[1]) : 12.0f;
-                    if (m01 < 0.0f) m01 = 0.0f; else if (m01 > 12.0f) m01 = 12.0f;
-                    float ent_sum = 0.0f;
-                    float mkd_arr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    float ua_arr[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
-                    float ch_arr[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
-                    int32_t ctok_bi = (bi < DF_MAX_B) ? df->carry_toks[bi] : -1;
-                    for (int j = 0; j < nc; j++) {
-                        float d_e = mv[j] - mv[0];
-                        ent_sum += (d_e > -30.0f) ? expf(d_e) : 0.0f;
-                        float md = mv[j] - bl[mi[j]];
-                        if (md < -12.0f) md = -12.0f; else if (md > 12.0f) md = 12.0f;
-                        mkd_arr[j] = md;
-                        ua_arr[j] = (mi[j] == u_top0) ? 1.0f : 0.0f;
-                        int32_t gtok_j = df->head_ids ? df->head_ids[mi[j]] : mi[j];
-                        ch_arr[j] = (ctok_bi >= 0 && gtok_j == ctok_bi) ? 1.0f : 0.0f;
-                    }
-                    float loc_ent = (ent_sum > 1.0f) ? logf(ent_sum) : 0.0f;
-                    int par_side = (exp_n > 0) ? df->last_tree_side[exp_n] : 0;
-                    float par_cf = (exp_n > 0) ? df->last_tree_cf[exp_n] : 1.0f;
-                    float pk[4]; float sib_sum = 0.0f;
-                    if (df->tree_cal_on == 3 || df->tree_cal_on == 4) {
-                        float cf_c = (cf < 1e-4f) ? 1e-4f : ((cf > 0.9999f) ? 0.9999f : cf);
-                        float lcf = logf(cf_c / (1.0f - cf_c));
-                        const float *w0 = df->tree_lt_w0, *ws = df->tree_lt_ws;
-                        float z0 = w0[0] + w0[1] * lcf + w0[2] * m01 + w0[3] * mkd_arr[0]
-                                 + w0[4] * ua_arr[0] + w0[5] * loc_ent + w0[6] * ch_arr[0]
-                                 + w0[7] * (float)bi + w0[8] * (float)par_side + w0[9] * par_cf;
-                        if (z0 < -20.0f) z0 = -20.0f; else if (z0 > 20.0f) z0 = 20.0f;
-                        float p0 = 1.0f / (1.0f + expf(-z0));
-                        if (p0 > 0.99f) p0 = 0.99f;
-                        pk[0] = p0;
-                        if (df->tree_cal_on == 4) {
-                            float inv_tau = 1.0f / (df->tree_tau > 0.05f ? df->tree_tau : 1.0f);
-                            for (int j = 1; j < nc; j++) {
-                                float d = (mv[j] - mv[0]) * inv_tau;
-                                if (d < -30.0f) d = -30.0f;
-                                pk[j] = p0 * expf(d);
-                                sib_sum += pk[j];
-                            }
-                            float sib_cap = (1.0f - p0) * 0.85f;
-                            if (sib_sum > sib_cap && sib_sum > 1e-9f) {
-                                float sc = sib_cap / sib_sum;
-                                for (int j = 1; j < nc; j++) pk[j] *= sc;
-                            }
-                        } else {
-                            for (int j = 1; j < nc; j++) {
-                                float gap = mv[j] - mv[0];
-                                if (gap < -12.0f) gap = -12.0f; else if (gap > 0.0f) gap = 0.0f;
-                                float zs = ws[0] + ws[1] * lcf + ws[2] * gap + ws[3] * mkd_arr[j]
-                                         + ws[4] * ua_arr[j] + ws[5] * loc_ent + ws[6] * ch_arr[j]
-                                         + ws[7] * (float)bi + ws[8] * (float)par_side + ws[9] * (float)j;
-                                if (zs < -20.0f) zs = -20.0f; else if (zs > 20.0f) zs = 20.0f;
-                                pk[j] = 1.0f / (1.0f + expf(-zs));
-                                sib_sum += pk[j];
-                            }
-                            float sib_cap = (1.0f - p0) * 0.90f;
-                            if (sib_sum > sib_cap && sib_sum > 1e-9f) {
-                                float sc = sib_cap / sib_sum;
-                                for (int j = 1; j < nc; j++) pk[j] *= sc;
-                            }
-                        }
-                    } else if (df->tree_cal_on) {
-                        float cf_c = (cf < 1e-4f) ? 1e-4f : ((cf > 0.9999f) ? 0.9999f : cf);
-                        float lcf = logf(cf_c / (1.0f - cf_c));
-                        const float *w0 = df->tree_cal_w0, *ws = df->tree_cal_ws;
-                        float z0 = w0[0] + w0[1] * lcf + w0[2] * m01 + w0[3] * (float)bi + w0[4] * (float)par_side + w0[5] * par_cf;
-                        if (z0 < -20.0f) z0 = -20.0f; else if (z0 > 20.0f) z0 = 20.0f;
-                        float p0 = 1.0f / (1.0f + expf(-z0));
-                        if (p0 > 0.99f) p0 = 0.99f;
-                        pk[0] = p0;
-                        if (df->tree_cal_on == 2) {
-                            float inv_tau = 1.0f / (df->tree_tau > 0.05f ? df->tree_tau : 1.0f);
-                            for (int j = 1; j < nc; j++) {
-                                float d = (mv[j] - mv[0]) * inv_tau;
-                                if (d < -30.0f) d = -30.0f;
-                                pk[j] = p0 * expf(d);
-                                sib_sum += pk[j];
-                            }
-                            float sib_cap = (1.0f - p0) * 0.85f;
-                            if (sib_sum > sib_cap && sib_sum > 1e-9f) {
-                                float sc = sib_cap / sib_sum;
-                                for (int j = 1; j < nc; j++) pk[j] *= sc;
-                            }
-                        } else {
-                            for (int j = 1; j < nc; j++) {
-                                float gap = mv[j] - mv[0];
-                                if (gap < -12.0f) gap = -12.0f; else if (gap > 0.0f) gap = 0.0f;
-                                float zs = ws[0] + ws[1] * lcf + ws[2] * gap + ws[3] * (float)bi + ws[4] * (float)par_side + ws[5] * (float)j;
-                                if (zs < -20.0f) zs = -20.0f; else if (zs > 20.0f) zs = 20.0f;
-                                pk[j] = 1.0f / (1.0f + expf(-zs));
-                                sib_sum += pk[j];
-                            }
-                            float sib_cap = (1.0f - p0) * 0.92f;
-                            if (sib_sum > sib_cap && sib_sum > 1e-9f) {
-                                float sc = sib_cap / sib_sum;
-                                for (int j = 1; j < nc; j++) pk[j] *= sc;
-                            }
-                        }
+                        df_dspark_unary_scan_work(ctx, df, bl, blk_bl, bi, tk, tid, nt);
+                        if (tid == 0) df_prep_mk_pe(df, df->out_toks[exp_n], df->rank);
+                        df_barrier(bar, &ls, nt);
+                        if (tid == 0) df->unary_valid[bi] = 1;
                     } else {
-                        float p0 = powf(cf > 1e-4f ? cf : 1e-4f, df->tree_conf_pow);
-                        if (p0 > 0.99f) p0 = 0.99f;
-                        float inv_tau = 1.0f / (df->tree_tau > 0.05f ? df->tree_tau : 1.0f);
+                        if (tid == 0) df_prep_mk_pe(df, df->out_toks[exp_n], df->rank);
+                    }
+
+                    if (tid == 0) {
+                        float stv[4]; int32_t sti[4];
+                        for (int j = 0; j < tk; j++) { stv[j] = -3.4e38f; sti[j] = -1; }
+                        for (int t = 0; t < nt; t++) {
+                            for (int j = 0; j < tk; j++) {
+                                int32_t cid = df->unary_topi[bi][t][j];
+                                if (cid < 0) continue;
+                                float v = bl[cid] + df_dot_q8_q8(df->mk_pe_q8, df->mk_pe_sc, df->mk_w2_wq, df->mk_w2_ws, cid, df->rank);
+                                topk_maybe_insert(stv, sti, tk, v, cid);
+                            }
+                        }
+                        df->mk_seed_k_val = stv[tk - 1] - 1e-4f;
+                    }
+                    df_barrier(bar, &ls, nt);
+
+                    df_dspark_markov_topk_pruned(ctx, df, tid, nt, bl, blk_bl, df->head_N, df->rank, tk, df->mk_pe_norm, df->mk_seed_k_val);
+                    df_barrier(bar, &ls, nt);
+
+                    if (tid == 0) {
+                        float mv[4]; int32_t mi[4];
+                        for (int j = 0; j < tk; j++) { mv[j] = -3.4e38f; mi[j] = -1; }
+                        for (int t = 0; t < nt; t++) {
+                            for (int j = 0; j < tk; j++) {
+                                int32_t cid = df->mk_topi[t][j];
+                                if (cid < 0) continue;
+                                int dup = 0;
+                                for (int u = 0; u < tk; u++) if (mi[u] == cid) { dup = 1; break; }
+                                if (!dup) topk_maybe_insert(mv, mi, tk, df->mk_topv[t][j], cid);
+                            }
+                        }
+                        float cf = df_dspark_conf(df, bi, df->out_toks[exp_n]);
+                        int nc = 0;
+                        while (nc < tk && mi[nc] >= 0) nc++;
+                        int32_t u_top0 = -1;
+                        float u_topv = -3.4e38f;
+                        for (int t = 0; t < nt; t++) {
+                            int32_t uid = df->unary_topi[bi][t][0];
+                            if (uid >= 0 && bl[uid] > u_topv) { u_topv = bl[uid]; u_top0 = uid; }
+                        }
+                        float m01 = (nc > 1) ? (mv[0] - mv[1]) : 12.0f;
+                        if (m01 < 0.0f) m01 = 0.0f; else if (m01 > 12.0f) m01 = 12.0f;
+                        float ent_sum = 0.0f;
+                        float mkd_arr[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        float ua_arr[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+                        float ch_arr[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+                        int32_t ctok_bi = (bi < DF_MAX_B) ? df->carry_toks[bi] : -1;
                         for (int j = 0; j < nc; j++) {
-                            if (j == 0) {
-                                pk[0] = p0;
+                            float d_e = mv[j] - mv[0];
+                            ent_sum += (d_e > -30.0f) ? expf(d_e) : 0.0f;
+                            float md = mv[j] - bl[mi[j]];
+                            if (md < -12.0f) md = -12.0f; else if (md > 12.0f) md = 12.0f;
+                            mkd_arr[j] = md;
+                            ua_arr[j] = (mi[j] == u_top0) ? 1.0f : 0.0f;
+                            int32_t gtok_j = df->head_ids ? df->head_ids[mi[j]] : mi[j];
+                            ch_arr[j] = (ctok_bi >= 0 && gtok_j == ctok_bi) ? 1.0f : 0.0f;
+                        }
+                        float loc_ent = (ent_sum > 1.0f) ? logf(ent_sum) : 0.0f;
+                        int par_side = (exp_n > 0) ? df->last_tree_side[exp_n] : 0;
+                        float par_cf = (exp_n > 0) ? df->last_tree_cf[exp_n] : 1.0f;
+                        float pk[4]; float sib_sum = 0.0f;
+                        if (df->tree_cal_on == 3 || df->tree_cal_on == 4) {
+                            float cf_c = (cf < 1e-4f) ? 1e-4f : ((cf > 0.9999f) ? 0.9999f : cf);
+                            float lcf = logf(cf_c / (1.0f - cf_c));
+                            const float *w0 = df->tree_lt_w0, *ws = df->tree_lt_ws;
+                            float z0 = w0[0] + w0[1] * lcf + w0[2] * m01 + w0[3] * mkd_arr[0]
+                                     + w0[4] * ua_arr[0] + w0[5] * loc_ent + w0[6] * ch_arr[0]
+                                     + w0[7] * (float)bi + w0[8] * (float)par_side + w0[9] * par_cf;
+                            if (z0 < -20.0f) z0 = -20.0f; else if (z0 > 20.0f) z0 = 20.0f;
+                            float p0 = 1.0f / (1.0f + expf(-z0));
+                            if (p0 > 0.99f) p0 = 0.99f;
+                            pk[0] = p0;
+                            if (df->tree_cal_on == 4) {
+                                float inv_tau = 1.0f / (df->tree_tau > 0.05f ? df->tree_tau : 1.0f);
+                                for (int j = 1; j < nc; j++) {
+                                    float d = (mv[j] - mv[0]) * inv_tau;
+                                    if (d < -30.0f) d = -30.0f;
+                                    pk[j] = p0 * expf(d);
+                                    sib_sum += pk[j];
+                                }
+                                float sib_cap = (1.0f - p0) * 0.85f;
+                                if (sib_sum > sib_cap && sib_sum > 1e-9f) {
+                                    float sc = sib_cap / sib_sum;
+                                    for (int j = 1; j < nc; j++) pk[j] *= sc;
+                                }
                             } else {
-                                float d = (mv[j] - mv[0]) * inv_tau;
-                                if (d < -30.0f) d = -30.0f;
-                                pk[j] = p0 * expf(d);
-                                sib_sum += pk[j];
+                                for (int j = 1; j < nc; j++) {
+                                    float gap = mv[j] - mv[0];
+                                    if (gap < -12.0f) gap = -12.0f; else if (gap > 0.0f) gap = 0.0f;
+                                    float zs = ws[0] + ws[1] * lcf + ws[2] * gap + ws[3] * mkd_arr[j]
+                                             + ws[4] * ua_arr[j] + ws[5] * loc_ent + ws[6] * ch_arr[j]
+                                             + ws[7] * (float)bi + ws[8] * (float)par_side + ws[9] * (float)j;
+                                    if (zs < -20.0f) zs = -20.0f; else if (zs > 20.0f) zs = 20.0f;
+                                    pk[j] = 1.0f / (1.0f + expf(-zs));
+                                    sib_sum += pk[j];
+                                }
+                                float sib_cap = (1.0f - p0) * 0.90f;
+                                if (sib_sum > sib_cap && sib_sum > 1e-9f) {
+                                    float sc = sib_cap / sib_sum;
+                                    for (int j = 1; j < nc; j++) pk[j] *= sc;
+                                }
+                            }
+                        } else if (df->tree_cal_on) {
+                            float cf_c = (cf < 1e-4f) ? 1e-4f : ((cf > 0.9999f) ? 0.9999f : cf);
+                            float lcf = logf(cf_c / (1.0f - cf_c));
+                            const float *w0 = df->tree_cal_w0, *ws = df->tree_cal_ws;
+                            float z0 = w0[0] + w0[1] * lcf + w0[2] * m01 + w0[3] * (float)bi + w0[4] * (float)par_side + w0[5] * par_cf;
+                            if (z0 < -20.0f) z0 = -20.0f; else if (z0 > 20.0f) z0 = 20.0f;
+                            float p0 = 1.0f / (1.0f + expf(-z0));
+                            if (p0 > 0.99f) p0 = 0.99f;
+                            pk[0] = p0;
+                            if (df->tree_cal_on == 2) {
+                                float inv_tau = 1.0f / (df->tree_tau > 0.05f ? df->tree_tau : 1.0f);
+                                for (int j = 1; j < nc; j++) {
+                                    float d = (mv[j] - mv[0]) * inv_tau;
+                                    if (d < -30.0f) d = -30.0f;
+                                    pk[j] = p0 * expf(d);
+                                    sib_sum += pk[j];
+                                }
+                                float sib_cap = (1.0f - p0) * 0.85f;
+                                if (sib_sum > sib_cap && sib_sum > 1e-9f) {
+                                    float sc = sib_cap / sib_sum;
+                                    for (int j = 1; j < nc; j++) pk[j] *= sc;
+                                }
+                            } else {
+                                for (int j = 1; j < nc; j++) {
+                                    float gap = mv[j] - mv[0];
+                                    if (gap < -12.0f) gap = -12.0f; else if (gap > 0.0f) gap = 0.0f;
+                                    float zs = ws[0] + ws[1] * lcf + ws[2] * gap + ws[3] * (float)bi + ws[4] * (float)par_side + ws[5] * (float)j;
+                                    if (zs < -20.0f) zs = -20.0f; else if (zs > 20.0f) zs = 20.0f;
+                                    pk[j] = 1.0f / (1.0f + expf(-zs));
+                                    sib_sum += pk[j];
+                                }
+                                float sib_cap = (1.0f - p0) * 0.92f;
+                                if (sib_sum > sib_cap && sib_sum > 1e-9f) {
+                                    float sc = sib_cap / sib_sum;
+                                    for (int j = 1; j < nc; j++) pk[j] *= sc;
+                                }
+                            }
+                        } else {
+                            float p0 = powf(cf > 1e-4f ? cf : 1e-4f, df->tree_conf_pow);
+                            if (p0 > 0.99f) p0 = 0.99f;
+                            float inv_tau = 1.0f / (df->tree_tau > 0.05f ? df->tree_tau : 1.0f);
+                            for (int j = 0; j < nc; j++) {
+                                if (j == 0) {
+                                    pk[0] = p0;
+                                } else {
+                                    float d = (mv[j] - mv[0]) * inv_tau;
+                                    if (d < -30.0f) d = -30.0f;
+                                    pk[j] = p0 * expf(d);
+                                    sib_sum += pk[j];
+                                }
+                            }
+                            float sib_cap = (1.0f - p0) * 0.85f;
+                            if (sib_sum > sib_cap && sib_sum > 1e-9f) {
+                                float sc = sib_cap / sib_sum;
+                                for (int j = 1; j < nc; j++) pk[j] *= sc;
                             }
                         }
-                        float sib_cap = (1.0f - p0) * 0.85f;
-                        if (sib_sum > sib_cap && sib_sum > 1e-9f) {
-                            float sc = sib_cap / sib_sum;
-                            for (int j = 1; j < nc; j++) pk[j] *= sc;
+                        float par_p = df->out_probs[exp_n];
+                        for (int j = 0; j < nc && pq_n < 64; j++) {
+                            int32_t gtok = df->head_ids ? df->head_ids[mi[j]] : mi[j];
+                            float gap_j = (j == 0) ? 0.0f : (mv[j] - mv[0]);
+                            pq[pq_n++] = (TreeCand){
+                                gtok, exp_n, bi + 1, par_p * pk[j], cf, m01, gap_j, j,
+                                (par_side || j > 0) ? 1 : 0, mkd_arr[j], ua_arr[j], loc_ent, ch_arr[j]
+                            };
                         }
                     }
-                    float par_p = df->out_probs[exp_n];
-                    for (int j = 0; j < nc && pq_n < 64; j++) {
-                        int32_t gtok = df->head_ids ? df->head_ids[mi[j]] : mi[j];
-                        float gap_j = (j == 0) ? 0.0f : (mv[j] - mv[0]);
-                        pq[pq_n++] = (TreeCand){
-                            gtok, exp_n, bi + 1, par_p * pk[j], cf, m01, gap_j, j,
-                            (par_side || j > 0) ? 1 : 0, mkd_arr[j], ua_arr[j], loc_ent, ch_arr[j]
-                        };
-                    }
-                }
-                if (pq_n <= 0) {
-                    while (df->tree_n_nodes < max_nodes) {
-                        int ni = df->tree_n_nodes++;
-                        df->out_toks[ni]        = df->out_toks[0];
-                        df->out_tree_parent[ni] = 0;
-                        df->out_tree_depth[ni]  = 1;
-                        df->out_probs[ni]       = 0.0f;
-                        df->out_tree_masks[ni]  = 1u | (1u << ni);
-                        df->last_tree_cf[ni]     = 0.0f;
-                        df->last_tree_m01[ni]    = 0.0f;
-                        df->last_tree_gap[ni]    = -12.0f;
-                        df->last_tree_rank[ni]   = 3;
-                        df->last_tree_side[ni]   = 1;
-                        df->last_tree_mkd[ni]    = 0.0f;
-                        df->last_tree_uagree[ni] = 0.0f;
-                        df->last_tree_ent[ni]    = 0.0f;
-                        df->last_tree_carry[ni]  = 0.0f;
-                    }
-                    df->tree_exp_node = -1;
                 } else {
-                    int best_j = 0;
-                    for (int j = 1; j < pq_n; j++) if (pq[j].prob > pq[best_j].prob) best_j = j;
-                    TreeCand c = pq[best_j];
-                    pq[best_j] = pq[--pq_n];
-                    int ni = df->tree_n_nodes++;
-                    df->out_toks[ni]        = c.tok;
-                    df->out_tree_parent[ni] = c.parent;
-                    df->out_tree_depth[ni]  = c.depth;
-                    df->out_probs[ni]       = c.prob;
-                    df->out_tree_masks[ni]  = df->out_tree_masks[c.parent] | (1u << ni);
-                    df->last_tree_cf[ni]     = c.cf;
-                    df->last_tree_m01[ni]    = c.m01;
-                    df->last_tree_gap[ni]    = c.gap;
-                    df->last_tree_rank[ni]   = c.rank;
-                    df->last_tree_side[ni]   = c.side;
-                    df->last_tree_mkd[ni]    = c.mkd;
-                    df->last_tree_uagree[ni] = c.uagree;
-                    df->last_tree_ent[ni]    = c.ent;
-                    df->last_tree_carry[ni]  = c.carry;
-                    if (df->tree_n_nodes < max_nodes && c.depth < n_draft && c.prob > 0.015f) {
-                        df->tree_exp_node = ni;
-                        df->tree_exp_bi   = c.depth;
-                    } else {
+                    /* Ensure all threads finish reading tree_* before tid==0 mutates them. */
+                    df_barrier(bar, &ls, nt);
+                }
+
+                if (tid == 0) {
+                    if (pq_n <= 0) {
+                        while (df->tree_n_nodes < max_nodes) {
+                            int ni = df->tree_n_nodes++;
+                            df->out_toks[ni]         = df->out_toks[0];
+                            df->out_tree_parent[ni]  = 0;
+                            df->out_tree_depth[ni]   = 1;
+                            df->out_probs[ni]        = 0.0f;
+                            df->out_tree_masks[ni]   = 1u | (1u << ni);
+                            df->last_tree_cf[ni]     = 0.0f;
+                            df->last_tree_m01[ni]    = 0.0f;
+                            df->last_tree_gap[ni]    = -12.0f;
+                            df->last_tree_rank[ni]   = 3;
+                            df->last_tree_side[ni]   = 1;
+                            df->last_tree_mkd[ni]    = 0.0f;
+                            df->last_tree_uagree[ni] = 0.0f;
+                            df->last_tree_ent[ni]    = 0.0f;
+                            df->last_tree_carry[ni]  = 0.0f;
+                        }
                         df->tree_exp_node = -1;
+                    } else {
+                        int best_j = 0;
+                        for (int j = 1; j < pq_n; j++) if (pq[j].prob > pq[best_j].prob) best_j = j;
+                        TreeCand c = pq[best_j];
+                        pq[best_j] = pq[--pq_n];
+                        int ni = df->tree_n_nodes++;
+                        df->out_toks[ni]         = c.tok;
+                        df->out_tree_parent[ni]  = c.parent;
+                        df->out_tree_depth[ni]   = c.depth;
+                        df->out_probs[ni]        = c.prob;
+                        df->out_tree_masks[ni]   = df->out_tree_masks[c.parent] | (1u << ni);
+                        df->last_tree_cf[ni]     = c.cf;
+                        df->last_tree_m01[ni]    = c.m01;
+                        df->last_tree_gap[ni]    = c.gap;
+                        df->last_tree_rank[ni]   = c.rank;
+                        df->last_tree_side[ni]   = c.side;
+                        df->last_tree_mkd[ni]    = c.mkd;
+                        df->last_tree_uagree[ni] = c.uagree;
+                        df->last_tree_ent[ni]    = c.ent;
+                        df->last_tree_carry[ni]  = c.carry;
+                        if (df->tree_n_nodes < max_nodes && c.depth < n_draft && c.prob > 0.015f) {
+                            df->tree_exp_node = ni;
+                            df->tree_exp_bi   = c.depth;
+                        } else {
+                            df->tree_exp_node = -1;
+                        }
                     }
                 }
+                df_barrier(bar, &ls, nt);
             }
-            df->t_sel_ms = (now_s() - t3) * 1e3;
+            if (tid == 0) df->t_sel_ms = (now_s() - t3) * 1e3;
             return;
         }
 
         for (int bi = 0; bi < n_draft; bi++) {
             const float *bl = df->dspark_logits + (size_t)bi * df->head_N;
             if (df->in_use_selector && df->mk_w2_wq && df->mk_w2_norm && df->mk_w1_wq) {
-                DfTaskDsparkUnaryArgmaxArgs ua = { ctx, df, bl };
-                cix_exec_dispatch(ctx, df_task_dspark_unary_argmax, &ua);
-                df_prep_mk_pe(df, df->mk_prev_tok, df->rank);
-                float sv = -3.4e38f; int32_t si = 0;
-                for (int t = 0; t < nt; t++) {
-                    int32_t cid = df->mk_best_i[t];
-                    float v = bl[cid] + df_dot_q8_q8(df->mk_pe_q8, df->mk_pe_sc, df->mk_w2_wq, df->mk_w2_ws, cid, df->rank);
-                    if (v > sv) { sv = v; si = cid; }
+                df_dspark_unary_argmax_work(ctx, df, bl, tid, nt);
+                if (tid == 0) df_prep_mk_pe(df, df->mk_prev_tok, df->rank);
+                df_barrier(bar, &ls, nt);
+                if (tid == 0) {
+                    float sv = -3.4e38f; int32_t si = 0;
+                    for (int t = 0; t < nt; t++) {
+                        int32_t cid = df->mk_best_i[t];
+                        float v = bl[cid] + df_dot_q8_q8(df->mk_pe_q8, df->mk_pe_sc, df->mk_w2_wq, df->mk_w2_ws, cid, df->rank);
+                        if (v > sv) { sv = v; si = cid; }
+                    }
+                    df->mk_seed_val = sv;
+                    df->mk_seed_id  = si;
                 }
-                df->mk_seed_val = sv;
-                df->mk_seed_id  = si;
-                DfTaskDsparkMkArgmaxArgs ma = { ctx, df, bl, 0, df->mk_pe_norm, sv, si };
-                cix_exec_dispatch(ctx, df_task_dspark_mk_argmax, &ma);
+                df_barrier(bar, &ls, nt);
+                df_dspark_markov_argmax_pruned(ctx, df, tid, nt, bl, df->head_N, df->rank, df->mk_pe_norm, df->mk_seed_val, df->mk_seed_id);
+                df_barrier(bar, &ls, nt);
             } else if (df->in_use_selector && df->mk_w2_w && df->mk_w1_wq) {
-                df_dequant_q8_row(df->mk_w1_wq, df->mk_w1_ws, df->mk_prev_tok, df->rank, 1.0f, df->mk_pe);
-                df_dispatch_quant(ctx, &qs, df->mk_pe, 1, df->rank, df->mk_fmt);
-                DfTaskDsparkMkArgmaxArgs ma = { ctx, df, bl, (df->mk_fmt == 1) ? 1 : 2, 0.0f, 0.0f, 0 };
-                cix_exec_dispatch(ctx, df_task_dspark_mk_argmax, &ma);
+                if (tid == 0) {
+                    df_dequant_q8_row(df->mk_w1_wq, df->mk_w1_ws, df->mk_prev_tok, df->rank, 1.0f, df->mk_pe);
+                }
+                df_barrier(bar, &ls, nt);
+                df_quant_x_parallel(&qs, df->mk_pe, 1, df->rank, df->mk_fmt, tid, nt);
+                df_barrier(bar, &ls, nt);
+                if (df->mk_fmt == 1) df_dspark_markov_argmax_q4_g128(ctx, df, tid, nt, bl, df->head_N, df->rank);
+                else                 df_dspark_markov_argmax_q8(ctx, df, tid, nt, bl, df->head_N, df->rank);
+                df_barrier(bar, &ls, nt);
             } else {
-                DfTaskDsparkUnaryArgmaxArgs ua = { ctx, df, bl };
-                cix_exec_dispatch(ctx, df_task_dspark_unary_argmax, &ua);
+                df_dspark_unary_argmax_work(ctx, df, bl, tid, nt);
+                df_barrier(bar, &ls, nt);
             }
-            float bv = -3.4e38f; int32_t did = 0;
-            for (int t = 0; t < nt; t++) {
-                if (df->mk_best_v[t] > bv) { bv = df->mk_best_v[t]; did = df->mk_best_i[t]; }
+            if (tid == 0) {
+                float bv = -3.4e38f; int32_t did = 0;
+                for (int t = 0; t < nt; t++) {
+                    if (df->mk_best_v[t] > bv) { bv = df->mk_best_v[t]; did = df->mk_best_i[t]; }
+                }
+                int32_t tid_out = df->head_ids ? df->head_ids[did] : did;
+                df->out_toks[bi] = tid_out;
+                if (df->out_unary) df->out_unary[bi] = tid_out;
+                if (df->out_probs) df->out_probs[bi] = df_dspark_conf(df, bi, df->mk_prev_tok);
+                df->mk_prev_tok = tid_out;
             }
-            int32_t tid_out = df->head_ids ? df->head_ids[did] : did;
-            df->out_toks[bi] = tid_out;
-            if (df->out_unary) df->out_unary[bi] = tid_out;
-            if (df->out_probs) df->out_probs[bi] = df_dspark_conf(df, bi, df->mk_prev_tok);
-            df->mk_prev_tok = tid_out;
+            df_barrier(bar, &ls, nt);
         }
-        df->t_sel_ms = (now_s() - t3) * 1e3;
+        if (tid == 0) df->t_sel_ms = (now_s() - t3) * 1e3;
         return;
     }
 
     // -----------------------------------------------------------------
     // STAGE 3: Draft LM Head Top-16 on n_draft rows (1-tier or 2-tier Hot->Selective Cold!)
     // -----------------------------------------------------------------
-    df_dispatch_quant(ctx, &qs, df->h_buf, n_draft, H, df->head_fmt);
+    df_quant_x_parallel(&qs, df->h_buf, n_draft, H, df->head_fmt, tid, nt);
+    df_barrier(bar, &ls, nt);
 
     int topk = (df->in_use_selector && df->has_selector) ? df->topk : 1;
     int use_2tier = (df->head_fmt == 1 && df->head_hot_N > 0 && df->head_hot_N < df->head_N);
     if (use_2tier) {
-        DfTaskHeadTopkArgs ha1 = { ctx, df, 0, df->head_hot_N / 4, n_draft, H, topk, 1 };
-        cix_exec_dispatch(ctx, df_task_head_topk, &ha1);
+        df_head_topk_q4_g128_range(ctx, df, tid, nt, 0, df->head_hot_N / 4, n_draft, H, topk);
+        df_barrier(bar, &ls, nt);
 
-        df->n_cold = 0;
-        for (int i = 0; i < n_draft; i++) {
-            float *mv = df->tier1_v[i]; int32_t *mi = df->tier1_i[i];
-            for (int k = 0; k < topk; k++) { mv[k] = -3.4e38f; mi[k] = -1; }
-            for (int t = 0; t < nt; t++) {
-                for (int k = 0; k < topk; k++) {
-                    if (df->w_topi[t][i][k] >= 0) topk_maybe_insert(mv, mi, topk, df->w_topv[t][i][k], df->w_topi[t][i][k]);
-                }
-            }
-            float sm = 0.0f;
-            for (int k = 0; k < topk && mi[k] >= 0; k++) sm += expf(mv[k] - mv[0]);
-            float p1 = (sm > 0.0f) ? (1.0f / sm) : 1.0f;
-            df->tier2_rows_total++;
-            if (p1 < df->tier2_thresh) {
-                memcpy(df->h2_buf + (size_t)df->n_cold * H, df->h_buf + (size_t)i * H, (size_t)H * 4);
-                df->cold_map[df->n_cold++] = i;
-                df->tier2_rows_scanned++;
-            }
-        }
-
-        if (df->n_cold > 0) {
-            df_dispatch_quant(ctx, &qs, df->h2_buf, df->n_cold, H, df->head_fmt);
-            DfTaskHeadTopkArgs ha2 = { ctx, df, df->head_hot_N / 4, df->head_N / 4, df->n_cold, H, topk, 1 };
-            cix_exec_dispatch(ctx, df_task_head_topk, &ha2);
-            for (int ci = 0; ci < df->n_cold; ci++) {
-                int row = df->cold_map[ci];
+        if (tid == 0) {
+            df->n_cold = 0;
+            for (int i = 0; i < n_draft; i++) {
+                float *mv = df->tier1_v[i]; int32_t *mi = df->tier1_i[i];
+                for (int k = 0; k < topk; k++) { mv[k] = -3.4e38f; mi[k] = -1; }
                 for (int t = 0; t < nt; t++) {
                     for (int k = 0; k < topk; k++) {
-                        if (df->w_topi[t][ci][k] >= 0) topk_maybe_insert(df->tier1_v[row], df->tier1_i[row], topk, df->w_topv[t][ci][k], df->w_topi[t][ci][k]);
+                        if (df->w_topi[t][i][k] >= 0) topk_maybe_insert(mv, mi, topk, df->w_topv[t][i][k], df->w_topi[t][i][k]);
+                    }
+                }
+                float sm = 0.0f;
+                for (int k = 0; k < topk && mi[k] >= 0; k++) sm += expf(mv[k] - mv[0]);
+                float p1 = (sm > 0.0f) ? (1.0f / sm) : 1.0f;
+                df->tier2_rows_total++;
+                if (p1 < df->tier2_thresh) {
+                    memcpy(df->h2_buf + (size_t)df->n_cold * H, df->h_buf + (size_t)i * H, (size_t)H * 4);
+                    df->cold_map[df->n_cold++] = i;
+                    df->tier2_rows_scanned++;
+                }
+            }
+        }
+        df_barrier(bar, &ls, nt);
+
+        if (df->n_cold > 0) {
+            df_quant_x_parallel(&qs, df->h2_buf, df->n_cold, H, df->head_fmt, tid, nt);
+            df_barrier(bar, &ls, nt);
+            df_head_topk_q4_g128_range(ctx, df, tid, nt, df->head_hot_N / 4, df->head_N / 4, df->n_cold, H, topk);
+            df_barrier(bar, &ls, nt);
+            if (tid == 0) {
+                for (int ci = 0; ci < df->n_cold; ci++) {
+                    int row = df->cold_map[ci];
+                    for (int t = 0; t < nt; t++) {
+                        for (int k = 0; k < topk; k++) {
+                            if (df->w_topi[t][ci][k] >= 0) topk_maybe_insert(df->tier1_v[row], df->tier1_i[row], topk, df->w_topv[t][ci][k], df->w_topi[t][ci][k]);
+                        }
                     }
                 }
             }
+            df_barrier(bar, &ls, nt);
         }
     } else {
-        DfTaskHeadTopkArgs ha = { ctx, df, 0, df->head_N / 4, n_draft, H, topk, df->head_fmt };
-        cix_exec_dispatch(ctx, df_task_head_topk, &ha);
+        if (df->head_fmt == 1)      df_head_topk_q4_g128_range(ctx, df, tid, nt, 0, df->head_N / 4, n_draft, H, topk);
+        else if (df->head_fmt == 2) df_head_topk_q4_g32(ctx, df, tid, nt, n_draft, H, topk);
+        else                        df_head_topk_q8(ctx, df, tid, nt, n_draft, H, topk);
+        df_barrier(bar, &ls, nt);
     }
 
-    double t3 = now_s();
-    df->t_head_ms = (t3 - t2) * 1e3;
+    double t3 = (tid == 0) ? now_s() : 0.0;
+    if (tid == 0) df->t_head_ms = (t3 - t2) * 1e3;
 
     // -----------------------------------------------------------------
     // STAGE 4: CandidateSelector (merge top-16 + bilinear greedy path)
     // -----------------------------------------------------------------
     if (df->in_use_selector && df->has_selector) {
         if (df->head_fmt != 0 || use_2tier) {
-            df_dispatch_quant(ctx, &qs, df->h_buf, n_draft, H, 0);
+            df_quant_x_parallel(&qs, df->h_buf, n_draft, H, 0, tid, nt);
+            df_barrier(bar, &ls, nt);
         }
-        df_dispatch_gemm(ctx, &qs, df->sel_hid_w, 0, df->rank, H, n_draft, df->proj_h);
+        df_gemm_run(ctx, &qs, df->sel_hid_w, 0, df->rank, H, n_draft, df->proj_h, tid, nt);
+        df_barrier(bar, &ls, nt);
     }
 
-    int32_t prev_tok = df->in_anchor_tok;
-    float pred_v[DF_MAX_RANK] __attribute__((aligned(16)));
-    float succ_v[DF_MAX_RANK] __attribute__((aligned(16)));
-    float ctx_v[DF_MAX_RANK]  __attribute__((aligned(16)));
+    if (tid == 0) {
+        int32_t prev_tok = df->in_anchor_tok;
+        float pred_v[DF_MAX_RANK] __attribute__((aligned(16)));
+        float succ_v[DF_MAX_RANK] __attribute__((aligned(16)));
+        float ctx_v[DF_MAX_RANK]  __attribute__((aligned(16)));
 
-    for (int i = 0; i < n_draft; i++) {
-        float   mv_local[DF_MAX_TOPK];
-        int32_t mi_local[DF_MAX_TOPK];
-        float *mv = use_2tier ? df->tier1_v[i] : mv_local;
-        int32_t *mi = use_2tier ? df->tier1_i[i] : mi_local;
-        if (!use_2tier) {
-            for (int k = 0; k < topk; k++) { mv[k] = -3.4e38f; mi[k] = -1; }
-            for (int t = 0; t < nt; t++) {
-                for (int k = 0; k < topk; k++) {
-                    if (df->w_topi[t][i][k] >= 0) topk_maybe_insert(mv, mi, topk, df->w_topv[t][i][k], df->w_topi[t][i][k]);
+        for (int i = 0; i < n_draft; i++) {
+            float   mv_local[DF_MAX_TOPK];
+            int32_t mi_local[DF_MAX_TOPK];
+            float *mv = use_2tier ? df->tier1_v[i] : mv_local;
+            int32_t *mi = use_2tier ? df->tier1_i[i] : mi_local;
+            if (!use_2tier) {
+                for (int k = 0; k < topk; k++) { mv[k] = -3.4e38f; mi[k] = -1; }
+                for (int t = 0; t < nt; t++) {
+                    for (int k = 0; k < topk; k++) {
+                        if (df->w_topi[t][i][k] >= 0) topk_maybe_insert(mv, mi, topk, df->w_topv[t][i][k], df->w_topi[t][i][k]);
+                    }
                 }
             }
-        }
-        if (df->out_unary) df->out_unary[i] = mi[0];
+            if (df->out_unary) df->out_unary[i] = mi[0];
 
-        if (!df->in_use_selector || !df->has_selector) {
-            df->out_toks[i] = mi[0];
+            if (!df->in_use_selector || !df->has_selector) {
+                df->out_toks[i] = mi[0];
+                if (df->out_probs) {
+                    float sm = 0.0f;
+                    for (int k = 0; k < topk && mi[k] >= 0; k++) sm += expf(mv[k] - mv[0]);
+                    df->out_probs[i] = (sm > 0.0f) ? (1.0f / sm) : 1.0f;
+                }
+                prev_tok = mi[0];
+                continue;
+            }
+
+            df_dequant_q8_row(df->sel_pred_wq, df->sel_pred_ws, prev_tok, df->rank, 1.0f, pred_v);
+            const float *ph = df->proj_h + (size_t)i * df->rank;
+            for (int j = 0; j < df->rank; j += 4) {
+                vst1q_f32(ctx_v + j, vmulq_f32(vld1q_f32(pred_v + j), vld1q_f32(ph + j)));
+            }
+            float scs[DF_MAX_TOPK];
+            float best_sc = -3.4e38f;
+            int32_t best_id = mi[0];
+            int n_cand = 0;
+            for (int k = 0; k < topk; k++) {
+                int32_t cid = mi[k];
+                if (cid < 0) break;
+                df_dequant_q8_row(df->sel_succ_wq, df->sel_succ_ws, cid, df->rank, 1.0f, succ_v);
+                float32x4_t acc = vdupq_n_f32(0);
+                for (int j = 0; j < df->rank; j += 4) {
+                    acc = vfmaq_f32(acc, vld1q_f32(ctx_v + j), vld1q_f32(succ_v + j));
+                }
+                float sc = mv[k] + vaddvq_f32(acc);
+                scs[n_cand++] = sc;
+                if (sc > best_sc) { best_sc = sc; best_id = cid; }
+            }
             if (df->out_probs) {
                 float sm = 0.0f;
-                for (int k = 0; k < topk && mi[k] >= 0; k++) sm += expf(mv[k] - mv[0]);
+                for (int k = 0; k < n_cand; k++) sm += expf(scs[k] - best_sc);
                 df->out_probs[i] = (sm > 0.0f) ? (1.0f / sm) : 1.0f;
             }
-            prev_tok = mi[0];
-            continue;
+            df->out_toks[i] = best_id;
+            prev_tok = best_id;
         }
-
-        df_dequant_q8_row(df->sel_pred_wq, df->sel_pred_ws, prev_tok, df->rank, 1.0f, pred_v);
-        const float *ph = df->proj_h + (size_t)i * df->rank;
-        for (int j = 0; j < df->rank; j += 4) {
-            vst1q_f32(ctx_v + j, vmulq_f32(vld1q_f32(pred_v + j), vld1q_f32(ph + j)));
-        }
-        float scs[DF_MAX_TOPK];
-        float best_sc = -3.4e38f;
-        int32_t best_id = mi[0];
-        int n_cand = 0;
-        for (int k = 0; k < topk; k++) {
-            int32_t cid = mi[k];
-            if (cid < 0) break;
-            df_dequant_q8_row(df->sel_succ_wq, df->sel_succ_ws, cid, df->rank, 1.0f, succ_v);
-            float32x4_t acc = vdupq_n_f32(0);
-            for (int j = 0; j < df->rank; j += 4) {
-                acc = vfmaq_f32(acc, vld1q_f32(ctx_v + j), vld1q_f32(succ_v + j));
-            }
-            float sc = mv[k] + vaddvq_f32(acc);
-            scs[n_cand++] = sc;
-            if (sc > best_sc) { best_sc = sc; best_id = cid; }
-        }
-        if (df->out_probs) {
-            float sm = 0.0f;
-            for (int k = 0; k < n_cand; k++) sm += expf(scs[k] - best_sc);
-            df->out_probs[i] = (sm > 0.0f) ? (1.0f / sm) : 1.0f;
-        }
-        df->out_toks[i] = best_id;
-        prev_tok = best_id;
+        df->t_sel_ms = (now_s() - t3) * 1e3;
     }
-    df->t_sel_ms = (now_s() - t3) * 1e3;
+}
+
+static void driver_run_dflash2(TriPiCixCtx *ctx, DFlash2State *df) {
+    DfRunArgs ra;
+    ra.ctx = ctx;
+    ra.df  = df;
+    df_barrier_init(&ra.bar);
+    TriPiExecAffGuard aff_guard;
+    cix_caller_pin_enter(ctx, &aff_guard);
+    cix_exec_dispatch(ctx, df_worker_run_dflash2, &ra);
+    cix_caller_pin_leave(&aff_guard);
 }
 
 // =========================================================================
@@ -3263,7 +3174,7 @@ static void tripi_dflash2_free_ctx(TriPiCixCtx *ctx) {
 
 // =========================================================================
 // ZAYA1.5 single_forward Diffusion Draft Head + Rank-256 Markov Head
-// Shares TriPiExecutor (zero global singletons, barrier-free dispatch!).
+// Shares TriPiExecutor (zero global singletons, single-dispatch df_barrier!).
 // =========================================================================
 struct ZayaDraftState {
     int            active;
@@ -3351,128 +3262,41 @@ static inline uint64_t zd_xorshift64(uint64_t *st) {
 
 typedef struct {
     const TriPiCixCtx *ctx;
-    ZayaDraftState *zd;
-    const float *bl;
-    int has_mk;
-    float inv_t;
-} ZdTaskArgs;
+    ZayaDraftState    *zd;
+    DfBarrier          bar;
+} ZdRunArgs;
 
-static void zd_task_unary_argmax(int tid, int nt, void *arg) {
-    const ZdTaskArgs *a = (const ZdTaskArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    ZayaDraftState *zd = a->zd;
-    int N = zd->head_N;
-    int r0 = (nt <= 1) ? 0 : (int)(N * ctx->w_pref[tid] + 0.5);
-    int r1 = (tid == nt - 1) ? N : (int)(N * ctx->w_pref[tid + 1] + 0.5);
-    const float *bl = a->bl;
-    float ubv = -3.4e38f;
-    int32_t ubi = (r0 < r1) ? r0 : 0;
-    for (int r = r0; r < r1; r++) {
-        if (bl[r] > ubv) { ubv = bl[r]; ubi = r; }
-    }
-    zd->best_v[tid] = ubv;
-    zd->best_i[tid] = ubi;
-}
+static void zd_worker_run_zaya_draft(int tid, int nt, void *arg) {
+    ZdRunArgs *ra = (ZdRunArgs *)arg;
+    const TriPiCixCtx *ctx = ra->ctx;
+    ZayaDraftState *zd = ra->zd;
+    DfBarrier *bar = &ra->bar;
+    int ls = 0;
 
-static void zd_task_mk_argmax_pruned(int tid, int nt, void *arg) {
-    const ZdTaskArgs *a = (const ZdTaskArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    ZayaDraftState *zd = a->zd;
-    int N = zd->head_N, rank = zd->rank;
-    int n_q = N / 4;
-    int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
-    int q1 = (tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
-    const float *bl = a->bl;
-    const float *wn = zd->mk_w2_norm;
-    const float32x4_t vpn = vdupq_n_f32(zd->pe_norm);
-    const int8_t *q1p = zd->pe_q8;
-    const float *s1p = zd->pe_sc;
-    float bv = zd->seed_v;
-    int32_t bid = zd->seed_i;
-    for (int q = q0; q < q1; q++) {
-        int r = q * 4;
-        float32x4_t vbl = vld1q_f32(bl + r);
-        float32x4_t vub = vfmaq_f32(vbl, vpn, vld1q_f32(wn + r));
-        if (__builtin_expect(vmaxvq_f32(vub) <= bv, 1)) continue;
-        float ub[4];
-        vst1q_f32(ub, vub);
-        for (int k = 0; k < 4; k++) {
-            if (ub[k] > bv) {
-                float val = bl[r + k] + df_dot_q8_q8(q1p, s1p, zd->mk_w2_wq, zd->mk_w2_ws, r + k, rank);
-                if (val > bv) { bv = val; bid = r + k; }
-            }
-        }
-    }
-    zd->best_v[tid] = bv;
-    zd->best_i[tid] = bid;
-}
-
-static void zd_task_stoch_logits(int tid, int nt, void *arg) {
-    const ZdTaskArgs *a = (const ZdTaskArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    ZayaDraftState *zd = a->zd;
-    int N = zd->head_N, rank = zd->rank;
-    int r0 = (nt <= 1) ? 0 : (int)(N * ctx->w_pref[tid] + 0.5);
-    int r1 = (tid == nt - 1) ? N : (int)(N * ctx->w_pref[tid + 1] + 0.5);
-    const float *bl = a->bl;
-    const int8_t *q1p = zd->pe_q8;
-    const float *s1p = zd->pe_sc;
-    float inv_t = a->inv_t;
-    int has_mk = a->has_mk;
-    float mx = -3.4e38f;
-    for (int r = r0; r < r1; r++) {
-        float v = bl[r];
-        if (has_mk) v += df_dot_q8_q8(q1p, s1p, zd->mk_w2_wq, zd->mk_w2_ws, r, rank);
-        v *= inv_t;
-        zd->tmp_logits[r] = v;
-        if (v > mx) mx = v;
-    }
-    zd->part_max[tid] = mx;
-}
-
-static void zd_task_stoch_exp(int tid, int nt, void *arg) {
-    const ZdTaskArgs *a = (const ZdTaskArgs *)arg;
-    const TriPiCixCtx *ctx = a->ctx;
-    ZayaDraftState *zd = a->zd;
-    int N = zd->head_N;
-    int r0 = (nt <= 1) ? 0 : (int)(N * ctx->w_pref[tid] + 0.5);
-    int r1 = (tid == nt - 1) ? N : (int)(N * ctx->w_pref[tid + 1] + 0.5);
-    float gm = zd->g_max;
-    float32x4_t vgm = vdupq_n_f32(gm);
-    double lsum = 0.0;
-    int r = r0;
-    for (; r + 4 <= r1; r += 4) {
-        float32x4_t ev = df_fast_expf4(vsubq_f32(vld1q_f32(zd->tmp_logits + r), vgm));
-        vst1q_f32(zd->tmp_logits + r, ev);
-        lsum += (double)vaddvq_f32(ev);
-    }
-    for (; r < r1; r++) {
-        float ev = expf(zd->tmp_logits[r] - gm);
-        zd->tmp_logits[r] = ev;
-        lsum += (double)ev;
-    }
-    zd->part_sum[tid] = lsum;
-}
-
-static void driver_run_zaya_draft(TriPiCixCtx *ctx, ZayaDraftState *zd) {
-    const int nt = cix_exec_nt(ctx);
     int H = zd->H, rank = zd->rank, N = zd->head_N, M = zd->in_n_draft;
     if (M <= 0 || M > 8 || N <= 0) return;
 
     const DfQuantScratch qs = { zd->xq_i8mm, zd->xs_vec, zd->xs_us, zd->xsum_us };
 
-    double t0 = now_s();
-    df_dispatch_quant(ctx, &qs, zd->in_h, M, H, zd->head_fmt);
-    df_dispatch_gemm(ctx, &qs, zd->head_w, zd->head_fmt, N, H, M, zd->base_logits);
+    double t0 = (tid == 0) ? now_s() : 0.0;
+    df_quant_x_parallel(&qs, zd->in_h, M, H, zd->head_fmt, tid, nt);
+    df_barrier(bar, &ls, nt);
+    df_gemm_run(ctx, &qs, zd->head_w, zd->head_fmt, N, H, M, zd->base_logits, tid, nt);
+    df_barrier(bar, &ls, nt);
 
-    double t1 = now_s();
-    zd->t_head_ms = (t1 - t0) * 1e3;
+    double t1 = (tid == 0) ? now_s() : 0.0;
+    if (tid == 0) zd->t_head_ms = (t1 - t0) * 1e3;
 
     int has_mk = (zd->mk_w1_wq && zd->mk_w1_ws && zd->mk_w2_wq && zd->mk_w2_ws && zd->mk_w2_norm && rank > 0);
+    int r0 = (nt <= 1) ? 0 : (int)(N * ctx->w_pref[tid] + 0.5);
+    int r1 = (nt <= 1 || tid == nt - 1) ? N : (int)(N * ctx->w_pref[tid + 1] + 0.5);
+    int n_q = N / 4;
+    int q0 = (nt <= 1) ? 0 : (int)(n_q * ctx->w_pref[tid] + 0.5);
+    int q1 = (nt <= 1 || tid == nt - 1) ? n_q : (int)(n_q * ctx->w_pref[tid + 1] + 0.5);
 
     for (int bi = 0; bi < M; bi++) {
         const float *bl = zd->base_logits + (size_t)bi * N;
-        if (has_mk) {
+        if (tid == 0 && has_mk) {
             int32_t pt = zd->prev_tok;
             if (pt < 0 || pt >= zd->w1_vocab) pt = 0;
             int nb = rank / 32;
@@ -3485,68 +3309,147 @@ static void driver_run_zaya_draft(TriPiCixCtx *ctx, ZayaDraftState *zd) {
         }
 
         if (zd->temp <= 0.0f) {
-            ZdTaskArgs za = { ctx, zd, bl, has_mk, 0.0f };
-            cix_exec_dispatch(ctx, zd_task_unary_argmax, &za);
+            float ubv = -3.4e38f;
+            int32_t ubi = (r0 < r1) ? r0 : 0;
+            for (int r = r0; r < r1; r++) {
+                if (bl[r] > ubv) { ubv = bl[r]; ubi = r; }
+            }
+            zd->best_v[tid] = ubv;
+            zd->best_i[tid] = ubi;
+            df_barrier(bar, &ls, nt);
 
             if (has_mk) {
-                float sv = -3.4e38f;
-                int32_t si = 0;
-                for (int t = 0; t < nt; t++) {
-                    int32_t cid = zd->best_i[t];
-                    float v = bl[cid] + df_dot_q8_q8(zd->pe_q8, zd->pe_sc, zd->mk_w2_wq, zd->mk_w2_ws, cid, rank);
-                    if (v > sv) { sv = v; si = cid; }
+                if (tid == 0) {
+                    float sv = -3.4e38f;
+                    int32_t si = 0;
+                    for (int t = 0; t < nt; t++) {
+                        int32_t cid = zd->best_i[t];
+                        float v = bl[cid] + df_dot_q8_q8(zd->pe_q8, zd->pe_sc, zd->mk_w2_wq, zd->mk_w2_ws, cid, rank);
+                        if (v > sv) { sv = v; si = cid; }
+                    }
+                    zd->seed_v = sv;
+                    zd->seed_i = si;
                 }
-                zd->seed_v = sv;
-                zd->seed_i = si;
-                cix_exec_dispatch(ctx, zd_task_mk_argmax_pruned, &za);
+                df_barrier(bar, &ls, nt);
+
+                const float *wn = zd->mk_w2_norm;
+                const float32x4_t vpn = vdupq_n_f32(zd->pe_norm);
+                const int8_t *q1p = zd->pe_q8;
+                const float *s1p = zd->pe_sc;
+                float bv = zd->seed_v;
+                int32_t bid = zd->seed_i;
+                for (int q = q0; q < q1; q++) {
+                    int r = q * 4;
+                    float32x4_t vbl = vld1q_f32(bl + r);
+                    float32x4_t vub = vfmaq_f32(vbl, vpn, vld1q_f32(wn + r));
+                    if (__builtin_expect(vmaxvq_f32(vub) <= bv, 1)) continue;
+                    float ub[4];
+                    vst1q_f32(ub, vub);
+                    for (int k = 0; k < 4; k++) {
+                        if (ub[k] > bv) {
+                            float val = bl[r + k] + df_dot_q8_q8(q1p, s1p, zd->mk_w2_wq, zd->mk_w2_ws, r + k, rank);
+                            if (val > bv) { bv = val; bid = r + k; }
+                        }
+                    }
+                }
+                zd->best_v[tid] = bv;
+                zd->best_i[tid] = bid;
+                df_barrier(bar, &ls, nt);
             }
 
-            float bv = -3.4e38f;
-            int32_t did = 0;
-            for (int t = 0; t < nt; t++) {
-                if (zd->best_v[t] > bv) { bv = zd->best_v[t]; did = zd->best_i[t]; }
+            if (tid == 0) {
+                float bv = -3.4e38f;
+                int32_t did = 0;
+                for (int t = 0; t < nt; t++) {
+                    if (zd->best_v[t] > bv) { bv = zd->best_v[t]; did = zd->best_i[t]; }
+                }
+                int32_t gtok = zd->head_ids ? zd->head_ids[did] : did;
+                zd->out_toks[bi] = gtok;
+                if (zd->out_q_probs) zd->out_q_probs[bi] = 1.0f;
+                zd->prev_tok = gtok;
             }
-            int32_t gtok = zd->head_ids ? zd->head_ids[did] : did;
-            zd->out_toks[bi] = gtok;
-            if (zd->out_q_probs) zd->out_q_probs[bi] = 1.0f;
-            zd->prev_tok = gtok;
+            df_barrier(bar, &ls, nt);
         } else {
+            df_barrier(bar, &ls, nt);
             float inv_t = 1.0f / (zd->temp * (zd->draft_temp_scale > 1e-4f ? zd->draft_temp_scale : 1.0f));
-            ZdTaskArgs za = { ctx, zd, bl, has_mk, inv_t };
-            cix_exec_dispatch(ctx, zd_task_stoch_logits, &za);
-
-            float gm = -3.4e38f;
-            for (int t = 0; t < nt; t++) if (zd->part_max[t] > gm) gm = zd->part_max[t];
-            zd->g_max = gm;
-
-            cix_exec_dispatch(ctx, zd_task_stoch_exp, &za);
-
-            double tot = 0.0;
-            for (int t = 0; t < nt; t++) tot += zd->part_sum[t];
-            double u = ((double)(zd_xorshift64(zd->rng_state) >> 11) * (1.0 / 9007199254740992.0)) * tot;
-            int win_t = nt - 1;
-            double acc = 0.0;
-            for (int t = 0; t < nt; t++) {
-                if (acc + zd->part_sum[t] >= u) { win_t = t; break; }
-                acc += zd->part_sum[t];
+            const int8_t *q1p = zd->pe_q8;
+            const float *s1p = zd->pe_sc;
+            float mx = -3.4e38f;
+            for (int r = r0; r < r1; r++) {
+                float v = bl[r];
+                if (has_mk) v += df_dot_q8_q8(q1p, s1p, zd->mk_w2_wq, zd->mk_w2_ws, r, rank);
+                v *= inv_t;
+                zd->tmp_logits[r] = v;
+                if (v > mx) mx = v;
             }
-            int wr0 = (nt <= 1) ? 0 : (int)(N * ctx->w_pref[win_t] + 0.5);
-            int wr1 = (win_t == nt - 1) ? N : (int)(N * ctx->w_pref[win_t + 1] + 0.5);
-            int32_t picked = (wr1 > wr0) ? (wr1 - 1) : 0;
-            for (int i = wr0; i < wr1; i++) {
-                acc += (double)zd->tmp_logits[i];
-                if (acc >= u) { picked = i; break; }
+            zd->part_max[tid] = mx;
+            df_barrier(bar, &ls, nt);
+
+            if (tid == 0) {
+                float gm = -3.4e38f;
+                for (int t = 0; t < nt; t++) if (zd->part_max[t] > gm) gm = zd->part_max[t];
+                zd->g_max = gm;
             }
-            int32_t gtok = zd->head_ids ? zd->head_ids[picked] : picked;
-            zd->out_toks[bi] = gtok;
-            if (zd->out_q_probs) {
-                zd->out_q_probs[bi] = (tot > 0.0) ? (float)((double)zd->tmp_logits[picked] / tot) : 0.0f;
+            df_barrier(bar, &ls, nt);
+
+            float gm = zd->g_max;
+            float32x4_t vgm = vdupq_n_f32(gm);
+            double lsum = 0.0;
+            int r = r0;
+            for (; r + 4 <= r1; r += 4) {
+                float32x4_t ev = df_fast_expf4(vsubq_f32(vld1q_f32(zd->tmp_logits + r), vgm));
+                vst1q_f32(zd->tmp_logits + r, ev);
+                lsum += (double)vaddvq_f32(ev);
             }
-            zd->prev_tok = gtok;
+            for (; r < r1; r++) {
+                float ev = expf(zd->tmp_logits[r] - gm);
+                zd->tmp_logits[r] = ev;
+                lsum += (double)ev;
+            }
+            zd->part_sum[tid] = lsum;
+            df_barrier(bar, &ls, nt);
+
+            if (tid == 0) {
+                double tot = 0.0;
+                for (int t = 0; t < nt; t++) tot += zd->part_sum[t];
+                double u = ((double)(zd_xorshift64(zd->rng_state) >> 11) * (1.0 / 9007199254740992.0)) * tot;
+                int win_t = nt - 1;
+                double acc = 0.0;
+                for (int t = 0; t < nt; t++) {
+                    if (acc + zd->part_sum[t] >= u) { win_t = t; break; }
+                    acc += zd->part_sum[t];
+                }
+                int wr0 = (nt <= 1) ? 0 : (int)(N * ctx->w_pref[win_t] + 0.5);
+                int wr1 = (win_t == nt - 1) ? N : (int)(N * ctx->w_pref[win_t + 1] + 0.5);
+                int32_t picked = (wr1 > wr0) ? (wr1 - 1) : 0;
+                for (int i = wr0; i < wr1; i++) {
+                    acc += (double)zd->tmp_logits[i];
+                    if (acc >= u) { picked = i; break; }
+                }
+                int32_t gtok = zd->head_ids ? zd->head_ids[picked] : picked;
+                zd->out_toks[bi] = gtok;
+                if (zd->out_q_probs) {
+                    zd->out_q_probs[bi] = (tot > 0.0) ? (float)((double)zd->tmp_logits[picked] / tot) : 0.0f;
+                }
+                zd->prev_tok = gtok;
+            }
+            df_barrier(bar, &ls, nt);
         }
     }
 
-    zd->t_mk_ms = (now_s() - t1) * 1e3;
+    if (tid == 0) zd->t_mk_ms = (now_s() - t1) * 1e3;
+}
+
+static void driver_run_zaya_draft(TriPiCixCtx *ctx, ZayaDraftState *zd) {
+    if (zd->in_n_draft <= 0 || zd->in_n_draft > 8 || zd->head_N <= 0) return;
+    ZdRunArgs ra;
+    ra.ctx = ctx;
+    ra.zd  = zd;
+    df_barrier_init(&ra.bar);
+    TriPiExecAffGuard aff_guard;
+    cix_caller_pin_enter(ctx, &aff_guard);
+    cix_exec_dispatch(ctx, zd_worker_run_zaya_draft, &ra);
+    cix_caller_pin_leave(&aff_guard);
 }
 
 int tripi_zaya_draft_init(

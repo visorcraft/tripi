@@ -1000,11 +1000,28 @@ static TriPiCixCtx *cix_default_ctx_peek(void) {
 }
 
 static inline int cix_exec_nt(const TriPiCixCtx *ctx) {
-    return (ctx && ctx->exec && ctx->nt > 1) ? ctx->nt : 1;
+    if (!ctx || !ctx->exec || ctx->nt <= 1) return 1;
+    int act = tripi_executor_get_active_threads(ctx->exec);
+    if (act <= 1) return 1;
+    return (act < ctx->nt) ? act : ctx->nt;
+}
+
+static inline void cix_caller_pin_enter(const TriPiCixCtx *ctx, TriPiExecAffGuard *guard) {
+    if (!guard) return;
+    memset(guard, 0, sizeof(*guard));
+    if (!ctx || !ctx->pool_ready || !ctx->exec || ctx->nt <= 1) return;
+    int cid = ctx->cpu_ids[0];
+    if (cid < 0 || cid >= CPU_SETSIZE) return;
+    (void)tripi_executor_aff_guard_enter(cid, guard);
+}
+
+static inline void cix_caller_pin_leave(TriPiExecAffGuard *guard) {
+    if (!guard) return;
+    (void)tripi_executor_aff_guard_leave(guard);
 }
 
 static inline void cix_exec_dispatch(TriPiCixCtx *ctx, TriPiExecTaskFn fn, void *arg) {
-    if (ctx && ctx->exec && ctx->nt > 1) {
+    if (ctx && ctx->exec && ctx->nt > 1 && tripi_executor_get_active_threads(ctx->exec) > 1) {
         tripi_executor_dispatch(ctx->exec, fn, arg);
     } else {
         fn(0, 1, arg);
@@ -4417,8 +4434,11 @@ static void *cix_async_driver_fn(void *arg) {
 
 static void dispatch_async(TriPiCixCtx *ctx, int job) {
     if (!ctx->async_ready) {
+        TriPiExecAffGuard aff_guard;
+        cix_caller_pin_enter(ctx, &aff_guard);
         if (job == ASYNC_JOB_HEAD)       driver_run_head(ctx);
         else if (job == ASYNC_JOB_CHAIN) driver_run_chain(ctx);
+        cix_caller_pin_leave(&aff_guard);
         __atomic_store_n(&ctx->async_done, 1, __ATOMIC_RELEASE);
         return;
     }
@@ -4538,7 +4558,10 @@ static void pack_q4_g128_from_q8_ctx(TriPiCixCtx *ctx,
         pthread_mutex_lock(&ctx->pool_mu);
         if (ctx->pool_ready) {
             CixPackQ4Arg pa = { ctx, wq_src, ws_src, s_col, h_diag, dst, N, K, use_gsq };
+            TriPiExecAffGuard aff_guard;
+            cix_caller_pin_enter(ctx, &aff_guard);
             cix_exec_dispatch(ctx, cix_task_pack_q4, &pa);
+            cix_caller_pin_leave(&aff_guard);
             pthread_mutex_unlock(&ctx->pool_mu);
             return;
         }
@@ -4601,7 +4624,10 @@ static void cix_fp32_logits_common(TriPiCixCtx *ctx, const uint8_t *emb, const f
         pthread_mutex_lock(&ctx->pool_mu);
         if (ctx->pool_ready) {
             CixLogitsTopkArg la = { ctx, emb, hn, out_logits, V, H, fmt, 0, 1.0f, NULL, 0 };
+            TriPiExecAffGuard aff_guard;
+            cix_caller_pin_enter(ctx, &aff_guard);
             cix_exec_dispatch(ctx, cix_task_logits_fp32, &la);
+            cix_caller_pin_leave(&aff_guard);
             pthread_mutex_unlock(&ctx->pool_mu);
             return;
         }
@@ -4647,7 +4673,10 @@ static int cix_fp32_topk_common(TriPiCixCtx *ctx, const uint8_t *emb, const floa
         if (ctx->pool_ready) {
             CixLogitsTopkArg ta = { ctx, emb, hn, NULL, V, H, fmt, k, rp, rec_sorted, n_rec };
             int nt = cix_exec_nt(ctx);
+            TriPiExecAffGuard aff_guard;
+            cix_caller_pin_enter(ctx, &aff_guard);
             cix_exec_dispatch(ctx, cix_task_topk_fp32, &ta);
+            cix_caller_pin_leave(&aff_guard);
 
             CixTopkCand merged[MAX_THREADS * 256];
             int n_merged = 0;
@@ -6690,6 +6719,8 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
     if (!ctx || !ctx->use_mtp) return;
     pthread_mutex_lock(&ctx->pool_mu);
     const int nt = cix_exec_nt(ctx);
+    TriPiExecAffGuard aff_guard;
+    cix_caller_pin_enter(ctx, &aff_guard);
     ctx->mtp_t0 = now_s();
     int K = ctx->mtp_K;
     float hn[1024];
@@ -6739,6 +6770,7 @@ void tripi_mtp_head_run(const float *x_raw, const float *w_out, float eps,
     *out_prob = prob;
     ctx->mtp_last_ms = (now_s() - ctx->mtp_t0) * 1e3;
     if (out_ms) *out_ms = ctx->mtp_last_ms;
+    cix_caller_pin_leave(&aff_guard);
     pthread_mutex_unlock(&ctx->pool_mu);
 }
 
@@ -6861,7 +6893,10 @@ int tripi_mtp_full_chain(int32_t start_tok, const float *h_init, int pos_P, int 
     ctx->mf_T_loc     = pos_P - lo_loc;
     ctx->mf_T_glo     = pos_P;
 
+    TriPiExecAffGuard aff_guard;
+    cix_caller_pin_enter(ctx, &aff_guard);
     driver_run_mtp_full_chain(ctx);
+    cix_caller_pin_leave(&aff_guard);
 
     int n_out_copy = ctx->mf_n_out;
     if (out_kv_ms)   *out_kv_ms   = ctx->mf_kv_ms;
@@ -6960,10 +6995,13 @@ double tripi_cix_ctx_bench_gemm(TriPiCixCtx *ctx, const uint8_t *w_packed, int f
 
     TriPiChainStep st = { (const int8_t *)w_packed, NULL, NULL, ct, K, 0, N, gstride, M, rt, 2, fmt, -1, 0, 0, 0, 1 };
     CixChainStepArg step_arg = { ctx, &st };
+    TriPiExecAffGuard aff_guard;
+    cix_caller_pin_enter(ctx, &aff_guard);
     cix_exec_dispatch(ctx, cix_task_chain_comp, &step_arg);
     double t0 = now_s();
     for (int i = 0; i < reps; i++) cix_exec_dispatch(ctx, cix_task_chain_comp, &step_arg);
     double dt_ms = (now_s() - t0) * 1e3 / (double)reps;
+    cix_caller_pin_leave(&aff_guard);
     pthread_mutex_unlock(&ctx->pool_mu);
 
     for (int col = 0; col < N; col++) {
