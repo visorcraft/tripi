@@ -3398,10 +3398,14 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
 
     double tok_us = 0.0;
     char prompt_hash[TRIPI_SHA256_HEX];
+    int req_prompt = n_prompt;
     int eff_prompt = n_prompt;
     const char *prompt_src = PROMPT_DIVERSE;
     if (info.family == TRIPI_FAMILY_PIXELLM) {
-        if (!(opts && opts->prompt_len_explicit)) eff_prompt = 6;
+        if (!(opts && opts->prompt_len_explicit)) {
+            req_prompt = (int)(sizeof(PROMPT_PIXELLM) - 1u);
+            eff_prompt = req_prompt;
+        }
         prompt_src = PROMPT_PIXELLM;
     }
     int64_t total_tokens = (int64_t)eff_prompt + (int64_t)eff_max_new;
@@ -3793,13 +3797,13 @@ static int run_one_target_json(const BenchTarget *bt, const char *root, int runs
     bench_emit_sampling_json(jb, &gp, &cs, opts);
     {
         int cold_per_req = (eff_batch > 1) ? (cold_st.generated_tokens / eff_batch) : cold_st.generated_tokens;
-        bool prompt_matched = (eff_prompt == n_prompt) || (info.family == TRIPI_FAMILY_PIXELLM && !(opts && opts->prompt_len_explicit));
+        bool prompt_matched = (eff_prompt == req_prompt);
         tripi_jb_printf(jb,
             ",\"effective_controls\":{\"requested_prompt_len\":%d,\"effective_prompt_len\":%d"
             ",\"prompt_len_matched\":%s,\"requested_output_cap\":%d,\"effective_output_cap\":%d"
             ",\"realized_output_med\":%.1f,\"realized_output_min\":%d,\"realized_output_max\":%d"
             ",\"early_stop_runs\":%d,\"cold_output_tokens\":%d,\"cold_finish_reason\":",
-            n_prompt, eff_prompt, prompt_matched ? "true" : "false",
+            req_prompt, eff_prompt, prompt_matched ? "true" : "false",
             eff_max_new, gp.max_new,
             med_gen, realized_min, realized_max, early_stop_runs, cold_per_req);
         tripi_jb_cstr(jb, cold_st.finish_reason[0] ? cold_st.finish_reason : "unknown");
