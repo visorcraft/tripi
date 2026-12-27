@@ -8,10 +8,10 @@
 | :--- | :--- |
 | **Quant / Format** | GGUF `Q4_K_M` (`5.68 GB` on disk; `Q8_0` also supported at `4.58 tok/s` CPU plain) |
 | **Architecture / Params** | `qwen35` (9B hybrid: 32 layers = 24 GDN + 8 Gated Full-Attn 3:1, `H=4096`, `FF=12288`) |
-| **RAM + NPU WBUF Footprint** | NPU+GPU+PLD (recommended): `3,984.2 MiB` (`3.89 GiB`) RSS + `1,600.0 MiB` (`1.56 GiB`) WBUF (`34.0 MiB` `Q8_0` KV @ `tmax=2048`, `2.125 GiB` @ 128K); CPU plain: `5,185.5 MiB` RSS |
+| **RAM + NPU WBUF Footprint** | NPU+GPU+PLD (recommended): `3,965.3 MiB` (`3.87 GiB`) RSS + `1,600.0 MiB` (`1.56 GiB`) WBUF (`34.0 MiB` `Q8_0` KV @ `tmax=2048`, `2.125 GiB` @ 128K); CPU plain: `5,154.2 MiB` (`5.03 GiB`) RSS |
 | **NPU / Stream Prep** | Prebuilt weight-free `tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz` from [`v1.9.0` release](https://github.com/visorcraft/tripi/releases/tag/v1.9.0) + `tripi-pack-npu --mode dense-q4t --ff-npu 5632 --attn-npu 4096 --wo-npu 1536` |
 | **Drafter / Vision / Tools / Streaming** | Two-Level `--pld`, Mali-G720 GPU Head (`--gpu-head-frac 0.25`), vision (`--mmproj mmproj-BF16.gguf`), Qwen3.5 XML tool calling, continuous batching (`--max-batch 4 --ctx-checkpoints 8` for `pi-swarm` -> `23.20 agg tok/s`) |
-| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `27.53` CPU -> **`40.74 tok/s`** NPU+GPU (`+48.0%`) / **`12.57 s`** / **`7.97* tok/s`** CPU+PLD (`6.37*` NPU+PLD, `23.20 agg` `B=4`) |
+| **Best Verified `pp512` / Warm TTFT / `tg` (`runs=3`)** | `31.40` CPU -> **`44.72 tok/s`** NPU+GPU (`+42.4%`) / **`11.45 s`** / **`8.34* tok/s`** NPU+PLD (`8.18` NPU plain, `7.97*` CPU+PLD, `23.20 agg` `B=4`) |
 
 ## Optimal Setup & Commands
 
@@ -30,7 +30,7 @@ gunzip -c tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz \
 ### Recommended `tripi-cli`
 
 ```bash
-# Recommended: 3-Way NPU + Mali-G720 GPU Head + Q8_0 KV + PLD (40.74 pp512 plain / 39.28 pp512 + 6.37* tg128 NPU+PLD; 7.97* tg128 CPU+PLD)
+# Recommended: 3-Way NPU + Mali-G720 GPU Head + Q8_0 KV + PLD (44.72 pp512 / 8.18 tg128 plain; 44.63 pp512 / 8.34* tg128 NPU+PLD)
 ./build/tripi-cli -m /path/to/smolswarm-9b/SmolSwarm-9B-Q4_K_M.gguf \
   --npu-cache /path/to/smolswarm-9b/npu-q4t \
   --gpu-head-frac 0.25 --kv-type q8_0 --pld --threads 7 --tmax 32768 --chat \
@@ -54,14 +54,14 @@ gunzip -c tripi_dense27b_smolswarm-9b_q4t_ff5632_attn4096_wo1536_hdmd0.tnpu.gz \
 
 ## Mode & Speed Trade-Offs
 
-Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.0.0`, `runs=3`, `tmax=2048`, `Q8_0` KV `34.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
+Verified on 32 GB CIX P1 (`./scripts/perf_mode.sh on`, `v2.1.0` at `dee5e3c` for `cpu-plain`/`accel-plain`/`accel-spec` and `v2.0.0` for `cpu-spec`, `runs=3`, `tmax=2048`, `Q8_0` KV `34.0 MiB`, `tg128`) from [`bench/scoreboard.json`](../../bench/scoreboard.json).
 
 | Target | Mode | `pp512` (tok/s) | Warm TTFT | `tg128` Med (`diverse_512`) | `tau` | NPU / GPU | Load | RSS + WBUF (MiB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `smolswarm-9b-cpu-plain` | `8x A720` CPU | `27.53` | `18.60 s` | `7.20` | `1.00` | `0 / 0` | `158 ms` | `5,189.5 + 0` |
-| `smolswarm-9b-cpu-spec` | CPU + PLD | `27.09` | `18.90 s` | **`7.97*`** (`+10.7%`) | **`1.19`** | `0 / 0` | `107 ms` | `5,250.5 + 0` |
-| `smolswarm-9b-accel-plain` | 3-Way NPU+GPU | **`40.74`** (`+48.0%`) | **`12.57 s`** | `4.95` | `1.00` | `8,768 / 128` | `1,949 ms` | `3,880.5 + 1,600.0` |
-| `smolswarm-9b-accel-spec` | 3-Way NPU+GPU+PLD | `39.28` (`+42.7%`) | `13.04 s` | `6.37*` | `1.12` | `7,872 / 114` | `1,469 ms` | `4,001.2 + 1,600.0` |
+| `smolswarm-9b-cpu-plain` | `8x A720` CPU | `31.40` | `16.31 s` | `7.63` | `1.00` | `0 / 0` | `91 ms` | `5,154.2 + 0` |
+| `smolswarm-9b-cpu-spec` | CPU + PLD (`v2.0.0`) | `27.09` | `18.90 s` | `7.97*` (`+4.5%`) | **`1.19`** | `0 / 0` | `107 ms` | `5,250.5 + 0` |
+| `smolswarm-9b-accel-plain` | 3-Way NPU+GPU | **`44.72`** (`+42.4%`) | **`11.45 s`** | `8.18` (`+7.2%`) | `1.00` | `8,768 / 128` | `1,028 ms` | `3,905.7 + 1,600.0` |
+| `smolswarm-9b-accel-spec` | 3-Way NPU+GPU+PLD | `44.63` (`+42.1%`) | `11.47 s` | **`8.34*`** (`+9.3%`) | `1.12` | `7,872 / 114` | `1,022 ms` | `3,965.3 + 1,600.0` |
 
 ## Model-Specific Notes & Gotchas
 

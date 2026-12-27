@@ -10,7 +10,7 @@ Complete guide index for **TriPi** (`v2.0.3`), a C11 and Vulkan SPIR-V 5-complex
 | :--- | :--- |
 | [Fleet Benchmarks (`37` models / `113` targets)](BENCHMARKS.md) | Verified CIX P1 `runs=3` scoreboards, paired ABBA/BAAB comparisons, live `--recall-eval`, and `llama.cpp` / Google LiteRT-LM reference comparisons. |
 | [Per-Model Guides (`37` models)](models/README.md) | Per-model setup, NPU/NVMe preparation, verified speed/RAM trade-offs, and model-specific gotchas for every supported checkpoint. |
-| [`bench/scoreboard.json`](../bench/scoreboard.json) | Machine-readable ARM64 JSON scoreboard covering all `37` models / `113` targets (`96` live `v2.0.0` `runs=3` + `17` historical targets). |
+| [`bench/scoreboard.json`](../bench/scoreboard.json) | Machine-readable ARM64 JSON scoreboard covering all `37` models / `113` targets (`96` live `runs=3` — `86` `v2.0.0` + `10` refreshed `v2.1.0` — `+ 17` historical targets). |
 | [`bench/ruler_128k_pure_c_live_v200.json`](../bench/ruler_128k_pure_c_live_v200.json) | Live `v2.0.0` Pure-C `Gemma 4 E2B` + Cortex-A520 `MongrelDB v0.70.4` RULER 128K evaluation (`0.44%` -> `77.19%` Track B / `89.47%` Track C). |
 | [`bench/litert_lm_op6p_results.json`](../bench/litert_lm_op6p_results.json) | Apples-to-apples Google LiteRT-LM CPU/PanVK reference measurements on CIX P1 hardware. |
 
