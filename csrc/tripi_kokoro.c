@@ -303,6 +303,10 @@ static void kk_conv_transpose1d_worker(int tid, int nt, void *ctx) {
     const uint32_t st     = t->stride;
     const uint32_t pad    = t->pad;
     const uint32_t groups = t->groups;
+    if (groups == 0u || C_in == 0u || C_out == 0u ||
+        (C_in % groups) != 0u || (C_out % groups) != 0u) {
+        return;
+    }
     const uint32_t ic_per_g = C_in / groups;
     const uint32_t oc_per_g = C_out / groups;
 
@@ -338,6 +342,10 @@ static void kk_conv_transpose1d(TriPiExecutor *ex, const float *X, uint32_t C_in
                                 const float *W, const float *b, uint32_t C_out,
                                 uint32_t K, uint32_t stride, uint32_t pad, uint32_t groups,
                                 float *Y, uint32_t T_out) {
+    if (groups == 0u || C_in == 0u || C_out == 0u ||
+        (C_in % groups) != 0u || (C_out % groups) != 0u) {
+        return;
+    }
     KkConvT1dTask task = { X, W, b, Y, C_in, C_out, T_in, T_out, K, stride, pad, groups, ex };
     if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
         (uint64_t)C_out * (uint64_t)(C_in / groups) * (uint64_t)K * (uint64_t)T_in >= 65536ULL) {
@@ -1692,33 +1700,75 @@ static int kk_load_linear(const TriPiSafetensors *st, const char *prefix,
 }
 
 /* Fold PyTorch weight_norm (weight_g + weight_v OR parametrizations.weight.original0 + original1
- * OR already-folded .weight) into a single contiguous FP32 kernel tensor. */
+ * OR already-folded .weight) into a single contiguous FP32 kernel tensor while validating
+ * channel orientation, kernel size, weight_g shape, and exact bias element count. */
 static int kk_load_conv(const TriPiSafetensors *st, const char *prefix,
-                        bool req_bias, uint32_t groups, KkConvW *dst,
+                        uint32_t exp_c_out, uint32_t exp_c_in, uint32_t exp_k,
+                        bool is_transpose, bool req_bias, uint32_t groups, KkConvW *dst,
                         char *err, size_t err_cap) {
+    if (groups == 0u || exp_c_out == 0u || exp_c_in == 0u ||
+        (is_transpose ? ((exp_c_out % groups) != 0u) : ((exp_c_in % groups) != 0u))) {
+        set_err(err, err_cap, "invalid kokoro conv1d geometry for %s (out=%u in=%u groups=%u)",
+                prefix, exp_c_out, exp_c_in, groups);
+        return -1;
+    }
+    const uint32_t exp_d0 = is_transpose ? exp_c_in : exp_c_out;
+    const uint32_t exp_d1 = is_transpose ? (exp_c_out / groups) : (exp_c_in / groups);
+
     char kg[320], kv[320], kw[320], kb[320];
     snprintf(kg, sizeof(kg), "%s.weight_g", prefix);
     snprintf(kv, sizeof(kv), "%s.weight_v", prefix);
     const TriPiStTensor *tg = kk_st_find(st, kg);
     const TriPiStTensor *tv = kk_st_find(st, kv);
-    if (!tg || !tv) {
+    if ((tg != NULL) != (tv != NULL)) {
+        set_err(err, err_cap, "kokoro conv1d %s missing paired weight_g/weight_v", prefix);
+        return -1;
+    }
+    if (!tg && !tv) {
         snprintf(kg, sizeof(kg), "%s.parametrizations.weight.original0", prefix);
         snprintf(kv, sizeof(kv), "%s.parametrizations.weight.original1", prefix);
         tg = kk_st_find(st, kg);
         tv = kk_st_find(st, kv);
+        if ((tg != NULL) != (tv != NULL)) {
+            set_err(err, err_cap, "kokoro conv1d %s missing paired parametrizations original0/original1", prefix);
+            return -1;
+        }
     }
 
     float *w = NULL;
     uint32_t d0 = 0u, d1 = 0u, d2 = 0u;
-    if (tg && tv && tv->ndims == 3) {
+    if (tg && tv) {
+        if (tv->ndims != 3 ||
+            tv->dims[0] == 0ULL || tv->dims[0] > UINT32_MAX ||
+            tv->dims[1] == 0ULL || tv->dims[1] > UINT32_MAX ||
+            tv->dims[2] == 0ULL || tv->dims[2] > UINT32_MAX) {
+            set_err(err, err_cap, "kokoro conv1d %s invalid weight_v rank/shape", prefix);
+            return -1;
+        }
         d0 = (uint32_t)tv->dims[0];
         d1 = (uint32_t)tv->dims[1];
         d2 = (uint32_t)tv->dims[2];
+        if (d0 != exp_d0 || d1 != exp_d1 || (exp_k > 0u && d2 != exp_k)) {
+            set_err(err, err_cap,
+                    "kokoro conv1d %s weight_v shape [%u,%u,%u] != expected [%u,%u,%u]",
+                    prefix, d0, d1, d2, exp_d0, exp_d1, exp_k ? exp_k : d2);
+            return -1;
+        }
+        bool fold_dim0 = (tg->ndims == 3 && tg->dims[0] == d0 && tg->dims[1] == 1ULL && tg->dims[2] == 1ULL) ||
+                         (tg->ndims == 1 && tg->dims[0] == d0);
+        bool fold_dim1 = (!fold_dim0) &&
+                         (tg->ndims == 3 && tg->dims[0] == 1ULL && tg->dims[1] == d1 && tg->dims[2] == 1ULL);
+        if (!fold_dim0 && !fold_dim1) {
+            set_err(err, err_cap,
+                    "kokoro conv1d %s unsupported weight_g shape (ndims=%u, n_elems=%llu)",
+                    prefix, tg->ndims, (unsigned long long)tg->n_elems);
+            return -1;
+        }
         float *g = tripi_st_alloc_f32(tg);
         float *v = tripi_st_alloc_f32(tv);
         if (!g || !v) { free(g); free(v); set_err(err, err_cap, "OOM loading %s", prefix); return -1; }
-        /* Fold weight = g * v / ||v||_2 along dim=0 (or dim=1 if g matches dim=1) */
-        if (tg->n_elems == d0) {
+        /* Fold weight = g * v / ||v||_2 along validated dim=0 or dim=1 */
+        if (fold_dim0) {
             size_t slice = (size_t)d1 * (size_t)d2;
             for (uint32_t i = 0; i < d0; i++) {
                 double n2 = 0.0;
@@ -1727,7 +1777,7 @@ static int kk_load_conv(const TriPiSafetensors *st, const char *prefix,
                 float scale = (n2 > 1e-24) ? (float)((double)g[i] / sqrt(n2)) : 0.0f;
                 for (size_t j = 0; j < slice; j++) vi[j] *= scale;
             }
-        } else if (tg->n_elems == d1) {
+        } else {
             for (uint32_t j = 0; j < d1; j++) {
                 double n2 = 0.0;
                 for (uint32_t i = 0; i < d0; i++) {
@@ -1749,32 +1799,49 @@ static int kk_load_conv(const TriPiSafetensors *st, const char *prefix,
     } else {
         snprintf(kw, sizeof(kw), "%s.weight", prefix);
         const TriPiStTensor *tw = kk_st_find(st, kw);
-        if (!tw || tw->ndims != 3) {
-            set_err(err, err_cap, "missing kokoro conv1d tensor: %s.{weight_g/weight_v|weight}", prefix);
+        if (!tw || tw->ndims != 3 ||
+            tw->dims[0] == 0ULL || tw->dims[0] > UINT32_MAX ||
+            tw->dims[1] == 0ULL || tw->dims[1] > UINT32_MAX ||
+            tw->dims[2] == 0ULL || tw->dims[2] > UINT32_MAX) {
+            set_err(err, err_cap, "missing or invalid kokoro conv1d tensor: %s.{weight_g/weight_v|weight}", prefix);
             return -1;
         }
         d0 = (uint32_t)tw->dims[0];
         d1 = (uint32_t)tw->dims[1];
         d2 = (uint32_t)tw->dims[2];
+        if (d0 != exp_d0 || d1 != exp_d1 || (exp_k > 0u && d2 != exp_k)) {
+            set_err(err, err_cap,
+                    "kokoro conv1d %s weight shape [%u,%u,%u] != expected [%u,%u,%u]",
+                    prefix, d0, d1, d2, exp_d0, exp_d1, exp_k ? exp_k : d2);
+            return -1;
+        }
         w = tripi_st_alloc_f32(tw);
         if (!w) { set_err(err, err_cap, "OOM loading %s", kw); return -1; }
     }
 
     snprintf(kb, sizeof(kb), "%s.bias", prefix);
-    float *b = kk_load_f32(st, kb, 0u, !req_bias, err, err_cap);
-    if (req_bias && !b) { free(w); return -1; }
+    bool has_bias = (kk_st_find(st, kb) != NULL);
+    float *b = kk_load_f32(st, kb, (uint64_t)exp_c_out, !req_bias, err, err_cap);
+    if ((req_bias || has_bias) && !b) { free(w); return -1; }
 
     dst->w      = w;
     dst->b      = b;
-    dst->c_out  = d0; /* Note: for ConvTranspose1d, caller knows dims[0]=c_in, dims[1]=c_out/groups */
-    dst->c_in   = d1 * (groups ? groups : 1u);
+    dst->c_out  = exp_c_out;
+    dst->c_in   = exp_c_in;
     dst->k      = d2;
-    dst->groups = groups ? groups : 1u;
+    dst->groups = groups;
     return 0;
 }
 
 static int kk_load_bilstm(const TriPiSafetensors *st, const char *prefix,
+                          uint32_t exp_in, uint32_t exp_hidden,
                           KkBiLstmW *dst, char *err, size_t err_cap) {
+    uint32_t h4 = 0u;
+    if (exp_in == 0u || exp_hidden == 0u || __builtin_mul_overflow(exp_hidden, 4u, &h4)) {
+        set_err(err, err_cap, "BiLSTM %s invalid expected dims I=%u H=%u", prefix, exp_in, exp_hidden);
+        return -1;
+    }
+
     char kb[320];
     snprintf(kb, sizeof(kb), "%s.weight_ih_l0", prefix);
     const TriPiStTensor *t_ih = kk_st_find(st, kb);
@@ -1785,15 +1852,18 @@ static int kk_load_bilstm(const TriPiSafetensors *st, const char *prefix,
     snprintf(kb, sizeof(kb), "%s.weight_hh_l0_reverse", prefix);
     const TriPiStTensor *t_hhr = kk_st_find(st, kb);
 
-    if (!t_ih || !t_hh || !t_ihr || !t_hhr || t_ih->ndims != 2 || t_hh->ndims != 2) {
-        set_err(err, err_cap, "missing kokoro BiLSTM weights: %s", prefix);
+    if (!t_ih || !t_hh || !t_ihr || !t_hhr ||
+        t_ih->ndims != 2 || t_hh->ndims != 2 || t_ihr->ndims != 2 || t_hhr->ndims != 2) {
+        set_err(err, err_cap, "missing or invalid-rank kokoro BiLSTM weights: %s", prefix);
         return -1;
     }
-    uint32_t h4 = (uint32_t)t_ih->dims[0];
-    uint32_t I  = (uint32_t)t_ih->dims[1];
-    uint32_t H  = (uint32_t)t_hh->dims[1];
-    if (h4 != 4u * H) {
-        set_err(err, err_cap, "BiLSTM %s invalid gate dim %u != 4*%u", prefix, h4, H);
+    if (t_ih->dims[0] != h4 || t_ih->dims[1] != exp_in ||
+        t_hh->dims[0] != h4 || t_hh->dims[1] != exp_hidden ||
+        t_ihr->dims[0] != h4 || t_ihr->dims[1] != exp_in ||
+        t_hhr->dims[0] != h4 || t_hhr->dims[1] != exp_hidden) {
+        set_err(err, err_cap,
+                "BiLSTM %s shape mismatch (expected ih=[%u,%u] hh=[%u,%u])",
+                prefix, h4, exp_in, h4, exp_hidden);
         return -1;
     }
 
@@ -1825,8 +1895,8 @@ static int kk_load_bilstm(const TriPiSafetensors *st, const char *prefix,
     free(bhh_r);
     dst->b_f         = bih_f;
     dst->b_r         = bih_r;
-    dst->input_size  = I;
-    dst->hidden_size = H;
+    dst->input_size  = exp_in;
+    dst->hidden_size = exp_hidden;
     return 0;
 }
 
@@ -1858,20 +1928,20 @@ static int kk_load_adain_resblk1d(const TriPiSafetensors *st, const char *prefix
 
     char kb[320];
     snprintf(kb, sizeof(kb), "%s.conv1", prefix);
-    if (kk_load_conv(st, kb, true, 1u, &dst->conv1, err, err_cap) != 0) return -1;
+    if (kk_load_conv(st, kb, dim_out, dim_in, 3u, false, true, 1u, &dst->conv1, err, err_cap) != 0) return -1;
     snprintf(kb, sizeof(kb), "%s.conv2", prefix);
-    if (kk_load_conv(st, kb, true, 1u, &dst->conv2, err, err_cap) != 0) return -1;
+    if (kk_load_conv(st, kb, dim_out, dim_out, 3u, false, true, 1u, &dst->conv2, err, err_cap) != 0) return -1;
     snprintf(kb, sizeof(kb), "%s.norm1", prefix);
     if (kk_load_adain1d(st, kb, style_dim, dim_in, &dst->norm1, err, err_cap) != 0) return -1;
     snprintf(kb, sizeof(kb), "%s.norm2", prefix);
     if (kk_load_adain1d(st, kb, style_dim, dim_out, &dst->norm2, err, err_cap) != 0) return -1;
     if (dst->learned_sc) {
         snprintf(kb, sizeof(kb), "%s.conv1x1", prefix);
-        if (kk_load_conv(st, kb, false, 1u, &dst->conv1x1, err, err_cap) != 0) return -1;
+        if (kk_load_conv(st, kb, dim_out, dim_in, 1u, false, false, 1u, &dst->conv1x1, err, err_cap) != 0) return -1;
     }
     if (upsample) {
         snprintf(kb, sizeof(kb), "%s.pool", prefix);
-        if (kk_load_conv(st, kb, true, dim_in, &dst->pool, err, err_cap) != 0) return -1;
+        if (kk_load_conv(st, kb, dim_in, dim_in, 3u, true, true, dim_in, &dst->pool, err, err_cap) != 0) return -1;
     }
     return 0;
 }
@@ -1886,9 +1956,9 @@ static int kk_load_resblock1(const TriPiSafetensors *st, const char *prefix,
     char kb[320];
     for (int i = 0; i < 3; i++) {
         snprintf(kb, sizeof(kb), "%s.convs1.%d", prefix, i);
-        if (kk_load_conv(st, kb, true, 1u, &dst->convs1[i], err, err_cap) != 0) return -1;
+        if (kk_load_conv(st, kb, channels, channels, 0u, false, true, 1u, &dst->convs1[i], err, err_cap) != 0) return -1;
         snprintf(kb, sizeof(kb), "%s.convs2.%d", prefix, i);
-        if (kk_load_conv(st, kb, true, 1u, &dst->convs2[i], err, err_cap) != 0) return -1;
+        if (kk_load_conv(st, kb, channels, channels, 0u, false, true, 1u, &dst->convs2[i], err, err_cap) != 0) return -1;
         snprintf(kb, sizeof(kb), "%s.adain1.%d", prefix, i);
         if (kk_load_adain1d(st, kb, style_dim, channels, &dst->adain1[i], err, err_cap) != 0) return -1;
         snprintf(kb, sizeof(kb), "%s.adain2.%d", prefix, i);
@@ -1948,8 +2018,16 @@ TriPiAudioError tripi_kokoro_load_voice_file(TriPiKokoro *k,
     if (!tv && tripi_st_num_tensors(st) == 1u) {
         tv = tripi_st_tensor_at(st, 0u);
     }
-    uint32_t expect_vec = k->cfg.style_dim * 2u;
-    if (!tv || tv->n_elems == 0u || (tv->n_elems % expect_vec) != 0u) {
+    uint32_t expect_vec = 0u;
+    if (k->cfg.style_dim == 0u ||
+        __builtin_mul_overflow(k->cfg.style_dim, 2u, &expect_vec) ||
+        expect_vec == 0u) {
+        tripi_st_close(st);
+        set_err(err, err_cap, "invalid Kokoro style_dim %u", k->cfg.style_dim);
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    if (!tv || tv->n_elems == 0u || (tv->n_elems % expect_vec) != 0u ||
+        (tv->n_elems / expect_vec) > UINT32_MAX) {
         tripi_st_close(st);
         set_err(err, err_cap, "voice '%s' missing valid [N, 1, %u] tensor", voice_id, expect_vec);
         return TRIPI_AUDIO_ERR_BACKEND_FAILED;
@@ -2125,67 +2203,137 @@ static void kk_load_default_vocab(TriPiKokoro *k) {
     k->cfg.vocab_count = (uint32_t)k->n_vocab;
 }
 
-static void kk_parse_config_json(TriPiKokoro *k, const TriPiJson *jc) {
-    if (!jc || jc->type != TRIPI_JSON_OBJECT) return;
+static int kk_json_opt_u32_range(const TriPiJson *obj, const char *key,
+                                 uint32_t min_v, uint32_t max_v, uint32_t *out,
+                                 char *err, size_t err_cap) {
+    const TriPiJson *node = tripi_json_get(obj, key);
+    if (!node) return 0;
+    int64_t v = 0;
+    if (!tripi_json_as_i64_exact(node, &v) ||
+        v < (int64_t)min_v || v > (int64_t)max_v) {
+        set_err(err, err_cap, "kokoro config.json '%s' value %lld out of range [%u, %u]",
+                key, (long long)v, min_v, max_v);
+        return -1;
+    }
+    *out = (uint32_t)v;
+    return 0;
+}
+
+static int kk_parse_config_json(TriPiKokoro *k, const TriPiJson *jc, char *err, size_t err_cap) {
+    if (!jc || jc->type != TRIPI_JSON_OBJECT) {
+        set_err(err, err_cap, "kokoro config.json root must be a JSON object");
+        return -1;
+    }
     TriPiKokoroConfig *c = &k->cfg;
-    int64_t v;
-    if ((v = tripi_json_get_i64(jc, "n_token", -1)) > 0)                  c->n_token = (uint32_t)v;
-    if ((v = tripi_json_get_i64(jc, "hidden_dim", -1)) > 0)               c->hidden_dim = (uint32_t)v;
-    if ((v = tripi_json_get_i64(jc, "style_dim", -1)) > 0)                c->style_dim = (uint32_t)v;
-    if ((v = tripi_json_get_i64(jc, "n_layer", -1)) > 0)                  c->n_layer = (uint32_t)v;
-    if ((v = tripi_json_get_i64(jc, "max_dur", -1)) > 0)                  c->max_dur = (uint32_t)v;
-    if ((v = tripi_json_get_i64(jc, "text_encoder_kernel_size", -1)) > 0) c->text_encoder_kernel_size = (uint32_t)v;
-    if ((v = tripi_json_get_i64(jc, "n_mels", -1)) > 0)                   c->n_mels = (uint32_t)v;
+    if (kk_json_opt_u32_range(jc, "n_token", 1u, 65536u, &c->n_token, err, err_cap) != 0 ||
+        kk_json_opt_u32_range(jc, "hidden_dim", 2u, 16384u, &c->hidden_dim, err, err_cap) != 0 ||
+        kk_json_opt_u32_range(jc, "style_dim", 1u, 16384u, &c->style_dim, err, err_cap) != 0 ||
+        kk_json_opt_u32_range(jc, "n_layer", 1u, 64u, &c->n_layer, err, err_cap) != 0 ||
+        kk_json_opt_u32_range(jc, "max_dur", 1u, 4096u, &c->max_dur, err, err_cap) != 0 ||
+        kk_json_opt_u32_range(jc, "text_encoder_kernel_size", 1u, 65u, &c->text_encoder_kernel_size, err, err_cap) != 0 ||
+        kk_json_opt_u32_range(jc, "n_mels", 1u, 4096u, &c->n_mels, err, err_cap) != 0) {
+        return -1;
+    }
+    if ((c->hidden_dim & 1u) != 0u) {
+        set_err(err, err_cap, "kokoro config.json hidden_dim=%u must be even", c->hidden_dim);
+        return -1;
+    }
 
     const TriPiJson *pb = tripi_json_get(jc, "plbert");
-    if (pb && pb->type == TRIPI_JSON_OBJECT) {
-        if ((v = tripi_json_get_i64(pb, "hidden_size", -1)) > 0)             c->plbert_hidden_size = (uint32_t)v;
-        if ((v = tripi_json_get_i64(pb, "num_attention_heads", -1)) > 0)     c->plbert_num_heads = (uint32_t)v;
-        if ((v = tripi_json_get_i64(pb, "intermediate_size", -1)) > 0)       c->plbert_intermediate_size = (uint32_t)v;
-        if ((v = tripi_json_get_i64(pb, "max_position_embeddings", -1)) > 0) c->plbert_max_pos = (uint32_t)v;
-        if ((v = tripi_json_get_i64(pb, "num_hidden_layers", -1)) > 0)       c->plbert_num_layers = (uint32_t)v;
+    if (pb) {
+        if (pb->type != TRIPI_JSON_OBJECT) {
+            set_err(err, err_cap, "kokoro config.json 'plbert' must be an object");
+            return -1;
+        }
+        if (kk_json_opt_u32_range(pb, "hidden_size", 1u, 16384u, &c->plbert_hidden_size, err, err_cap) != 0 ||
+            kk_json_opt_u32_range(pb, "num_attention_heads", 1u, 256u, &c->plbert_num_heads, err, err_cap) != 0 ||
+            kk_json_opt_u32_range(pb, "intermediate_size", 1u, 65536u, &c->plbert_intermediate_size, err, err_cap) != 0 ||
+            kk_json_opt_u32_range(pb, "max_position_embeddings", 3u, 65536u, &c->plbert_max_pos, err, err_cap) != 0 ||
+            kk_json_opt_u32_range(pb, "num_hidden_layers", 1u, 128u, &c->plbert_num_layers, err, err_cap) != 0) {
+            return -1;
+        }
+    }
+    if ((c->plbert_hidden_size % c->plbert_num_heads) != 0u) {
+        set_err(err, err_cap, "kokoro plbert hidden_size=%u not divisible by num_heads=%u",
+                c->plbert_hidden_size, c->plbert_num_heads);
+        return -1;
     }
 
     const TriPiJson *is = tripi_json_get(jc, "istftnet");
-    if (is && is->type == TRIPI_JSON_OBJECT) {
-        if ((v = tripi_json_get_i64(is, "upsample_initial_channel", -1)) > 0) c->upsample_initial_channel = (uint32_t)v;
-        if ((v = tripi_json_get_i64(is, "gen_istft_n_fft", -1)) > 0)          c->gen_istft_n_fft = (uint32_t)v;
-        if ((v = tripi_json_get_i64(is, "gen_istft_hop_size", -1)) > 0)       c->gen_istft_hop_size = (uint32_t)v;
+    if (is) {
+        if (is->type != TRIPI_JSON_OBJECT) {
+            set_err(err, err_cap, "kokoro config.json 'istftnet' must be an object");
+            return -1;
+        }
+        if (kk_json_opt_u32_range(is, "upsample_initial_channel", 1u, 16384u, &c->upsample_initial_channel, err, err_cap) != 0 ||
+            kk_json_opt_u32_range(is, "gen_istft_n_fft", 2u, 4096u, &c->gen_istft_n_fft, err, err_cap) != 0 ||
+            kk_json_opt_u32_range(is, "gen_istft_hop_size", 1u, 2048u, &c->gen_istft_hop_size, err, err_cap) != 0) {
+            return -1;
+        }
 
         const TriPiJson *ur = tripi_json_get(is, "upsample_rates");
         const TriPiJson *uk = tripi_json_get(is, "upsample_kernel_sizes");
-        if (ur && ur->type == TRIPI_JSON_ARRAY && uk && uk->type == TRIPI_JSON_ARRAY &&
-            ur->v.arr.len > 0u && ur->v.arr.len == uk->v.arr.len &&
-            ur->v.arr.len <= TRIPI_KOKORO_MAX_UPSAMPLES) {
+        if (ur || uk) {
+            if (!ur || !uk || ur->type != TRIPI_JSON_ARRAY || uk->type != TRIPI_JSON_ARRAY ||
+                ur->v.arr.len == 0u || ur->v.arr.len != uk->v.arr.len ||
+                ur->v.arr.len > TRIPI_KOKORO_MAX_UPSAMPLES) {
+                set_err(err, err_cap, "kokoro config.json invalid upsample_rates/upsample_kernel_sizes");
+                return -1;
+            }
             c->n_upsamples = (uint32_t)ur->v.arr.len;
             for (uint32_t i = 0; i < c->n_upsamples; i++) {
-                int64_t r = 1, ks = 3;
-                (void)tripi_json_as_i64_exact(ur->v.arr.items[i], &r);
-                (void)tripi_json_as_i64_exact(uk->v.arr.items[i], &ks);
+                int64_t r = 0, ks = 0;
+                if (!tripi_json_as_i64_exact(ur->v.arr.items[i], &r) || r < 1 || r > 1024 ||
+                    !tripi_json_as_i64_exact(uk->v.arr.items[i], &ks) || ks < 1 || ks > 1024 ||
+                    ks < r) {
+                    set_err(err, err_cap, "kokoro config.json invalid upsample rate/kernel at index %u", i);
+                    return -1;
+                }
                 c->upsample_rates[i]   = (uint32_t)r;
                 c->upsample_kernels[i] = (uint32_t)ks;
             }
         }
         const TriPiJson *rk = tripi_json_get(is, "resblock_kernel_sizes");
         const TriPiJson *rd = tripi_json_get(is, "resblock_dilation_sizes");
-        if (rk && rk->type == TRIPI_JSON_ARRAY && rk->v.arr.len > 0u &&
-            rk->v.arr.len <= TRIPI_KOKORO_MAX_RESBLOCK_KERNELS) {
+        if (rk) {
+            if (rk->type != TRIPI_JSON_ARRAY || rk->v.arr.len == 0u ||
+                rk->v.arr.len > TRIPI_KOKORO_MAX_RESBLOCK_KERNELS) {
+                set_err(err, err_cap, "kokoro config.json invalid resblock_kernel_sizes");
+                return -1;
+            }
             c->n_resblock_kernels = (uint32_t)rk->v.arr.len;
             for (uint32_t i = 0; i < c->n_resblock_kernels; i++) {
-                int64_t ks = 3;
-                (void)tripi_json_as_i64_exact(rk->v.arr.items[i], &ks);
+                int64_t ks = 0;
+                if (!tripi_json_as_i64_exact(rk->v.arr.items[i], &ks) || ks < 1 || ks > 129) {
+                    set_err(err, err_cap, "kokoro config.json invalid resblock kernel at %u", i);
+                    return -1;
+                }
                 c->resblock_kernels[i] = (uint32_t)ks;
-                if (rd && rd->type == TRIPI_JSON_ARRAY && i < rd->v.arr.len &&
-                    rd->v.arr.items[i]->type == TRIPI_JSON_ARRAY &&
-                    rd->v.arr.items[i]->v.arr.len == 3u) {
+                if (rd && rd->type == TRIPI_JSON_ARRAY && i < rd->v.arr.len) {
+                    if (rd->v.arr.items[i]->type != TRIPI_JSON_ARRAY ||
+                        rd->v.arr.items[i]->v.arr.len != 3u) {
+                        set_err(err, err_cap, "kokoro config.json invalid resblock_dilation_sizes[%u]", i);
+                        return -1;
+                    }
                     for (int j = 0; j < 3; j++) {
-                        int64_t dv = 1;
-                        (void)tripi_json_as_i64_exact(rd->v.arr.items[i]->v.arr.items[j], &dv);
+                        int64_t dv = 0;
+                        if (!tripi_json_as_i64_exact(rd->v.arr.items[i]->v.arr.items[j], &dv) ||
+                            dv < 1 || dv > 128) {
+                            set_err(err, err_cap, "kokoro config.json invalid dilation[%u][%d]", i, j);
+                            return -1;
+                        }
                         c->resblock_dilations[i][j] = (uint32_t)dv;
                     }
                 }
             }
         }
+    }
+    if ((c->upsample_initial_channel >> c->n_upsamples) == 0u ||
+        (c->upsample_initial_channel & ((1u << c->n_upsamples) - 1u)) != 0u) {
+        set_err(err, err_cap,
+                "kokoro upsample_initial_channel=%u incompatible with n_upsamples=%u",
+                c->upsample_initial_channel, c->n_upsamples);
+        return -1;
     }
 
     const TriPiJson *jv = tripi_json_get(jc, "vocab");
@@ -2215,6 +2363,7 @@ static void kk_parse_config_json(TriPiKokoro *k, const TriPiJson *jc) {
             c->vocab_count = (uint32_t)cnt;
         }
     }
+    return 0;
 }
 
 static int kk_str_cmp_ptr(const void *a, const void *b) {
@@ -2322,8 +2471,12 @@ TriPiAudioError tripi_kokoro_load(const char *path,
     }
     TriPiJson *jc = tripi_json_parse_file(cfg_path);
     if (jc) {
-        kk_parse_config_json(k, jc);
+        int crc = kk_parse_config_json(k, jc, err, err_cap);
         tripi_json_free(jc);
+        if (crc != 0) {
+            tripi_kokoro_free(k);
+            return TRIPI_AUDIO_ERR_INVALID_ARG;
+        }
     }
 
     /* Open weights safetensors */
@@ -2348,17 +2501,23 @@ TriPiAudioError tripi_kokoro_load(const char *path,
     if (!t_ar) t_ar = kk_st_find(st, "decoder.asr_res.0.weight");
     const TriPiStTensor *t_src = kk_st_find(st, "decoder.generator.m_source.l_linear.weight");
 
-    if (!t_we || t_we->ndims != 2 || !t_enc || !t_ar || !t_src) {
+    if (!t_we || t_we->ndims != 2 || !t_enc || t_enc->ndims != 3 ||
+        !t_ar || t_ar->ndims != 3 || !t_src || t_src->ndims != 2 ||
+        t_we->dims[0] == 0ULL || t_we->dims[0] > 65536ULL ||
+        t_we->dims[1] == 0ULL || t_we->dims[1] > 16384ULL ||
+        t_enc->dims[0] == 0ULL || t_enc->dims[0] > 16384ULL ||
+        t_ar->dims[0] == 0ULL || t_ar->dims[0] > 16384ULL ||
+        t_src->dims[1] == 0ULL || t_src->dims[1] > 1024ULL) {
         tripi_st_close(st);
         tripi_kokoro_free(k);
-        set_err(err, err_cap, "missing core Kokoro SafeTensors keys (bert/decoder.encode/asr_res/m_source)");
+        set_err(err, err_cap, "missing or invalid core Kokoro SafeTensors keys (bert/decoder.encode/asr_res/m_source)");
         return TRIPI_AUDIO_ERR_BACKEND_FAILED;
     }
     k->cfg.n_token                = (uint32_t)t_we->dims[0];
     k->cfg.plbert_emb_dim         = (uint32_t)t_we->dims[1];
     k->cfg.decode_encode_channels = (uint32_t)t_enc->dims[0];
     k->cfg.asr_res_channels       = (uint32_t)t_ar->dims[0];
-    k->cfg.harmonic_num           = (t_src->dims[1] > 0u) ? (uint32_t)(t_src->dims[1] - 1u) : 0u;
+    k->cfg.harmonic_num           = (uint32_t)(t_src->dims[1] - 1ULL);
 
     const TriPiKokoroConfig *c = &k->cfg;
     const uint32_t H = c->hidden_dim;
@@ -2412,14 +2571,14 @@ TriPiAudioError tripi_kokoro_load(const char *path,
     if (!k->te_emb || !k->te_cnn || !k->te_ln_gamma || !k->te_ln_beta) goto fail;
     for (uint32_t i = 0; i < c->n_layer; i++) {
         snprintf(kb, sizeof(kb), "text_encoder.cnn.%u.0", i);
-        if (kk_load_conv(st, kb, true, 1u, &k->te_cnn[i], err, err_cap) != 0) goto fail;
+        if (kk_load_conv(st, kb, H, H, 0u, false, true, 1u, &k->te_cnn[i], err, err_cap) != 0) goto fail;
         snprintf(kb, sizeof(kb), "text_encoder.cnn.%u.1.gamma", i);
         k->te_ln_gamma[i] = kk_load_f32(st, kb, H, false, err, err_cap);
         snprintf(kb, sizeof(kb), "text_encoder.cnn.%u.1.beta", i);
         k->te_ln_beta[i] = kk_load_f32(st, kb, H, false, err, err_cap);
         if (!k->te_ln_gamma[i] || !k->te_ln_beta[i]) goto fail;
     }
-    if (kk_load_bilstm(st, "text_encoder.lstm", &k->te_lstm, err, err_cap) != 0) goto fail;
+    if (kk_load_bilstm(st, "text_encoder.lstm", H, H / 2u, &k->te_lstm, err, err_cap) != 0) goto fail;
 
     /* 4. predictor */
     k->dur_lstms    = (KkBiLstmW *)calloc(c->n_layer, sizeof(KkBiLstmW));
@@ -2427,23 +2586,23 @@ TriPiAudioError tripi_kokoro_load(const char *path,
     if (!k->dur_lstms || !k->dur_adaln_fc) goto fail;
     for (uint32_t i = 0; i < c->n_layer; i++) {
         snprintf(kb, sizeof(kb), "predictor.text_encoder.lstms.%u", 2u * i);
-        if (kk_load_bilstm(st, kb, &k->dur_lstms[i], err, err_cap) != 0) goto fail;
+        if (kk_load_bilstm(st, kb, H + S, H / 2u, &k->dur_lstms[i], err, err_cap) != 0) goto fail;
         snprintf(kb, sizeof(kb), "predictor.text_encoder.lstms.%u.fc", 2u * i + 1u);
         if (kk_load_linear(st, kb, H * 2u, S, true, &k->dur_adaln_fc[i], err, err_cap) != 0) goto fail;
     }
-    if (kk_load_bilstm(st, "predictor.lstm", &k->pred_lstm, err, err_cap) != 0) goto fail;
+    if (kk_load_bilstm(st, "predictor.lstm", H + S, H / 2u, &k->pred_lstm, err, err_cap) != 0) goto fail;
     if (kk_load_linear(st, "predictor.duration_proj.linear_layer", c->max_dur, H, true, &k->dur_proj, err, err_cap) != 0) goto fail;
-    if (kk_load_bilstm(st, "predictor.shared", &k->pred_shared, err, err_cap) != 0) goto fail;
+    if (kk_load_bilstm(st, "predictor.shared", H + S, H / 2u, &k->pred_shared, err, err_cap) != 0) goto fail;
 
     if (kk_load_adain_resblk1d(st, "predictor.F0.0", H, H, S, false, &k->pred_f0[0], err, err_cap) != 0) goto fail;
     if (kk_load_adain_resblk1d(st, "predictor.F0.1", H, H / 2u, S, true, &k->pred_f0[1], err, err_cap) != 0) goto fail;
     if (kk_load_adain_resblk1d(st, "predictor.F0.2", H / 2u, H / 2u, S, false, &k->pred_f0[2], err, err_cap) != 0) goto fail;
-    if (kk_load_conv(st, "predictor.F0_proj", true, 1u, &k->pred_f0_proj, err, err_cap) != 0) goto fail;
+    if (kk_load_conv(st, "predictor.F0_proj", 1u, H / 2u, 1u, false, true, 1u, &k->pred_f0_proj, err, err_cap) != 0) goto fail;
 
     if (kk_load_adain_resblk1d(st, "predictor.N.0", H, H, S, false, &k->pred_n[0], err, err_cap) != 0) goto fail;
     if (kk_load_adain_resblk1d(st, "predictor.N.1", H, H / 2u, S, true, &k->pred_n[1], err, err_cap) != 0) goto fail;
     if (kk_load_adain_resblk1d(st, "predictor.N.2", H / 2u, H / 2u, S, false, &k->pred_n[2], err, err_cap) != 0) goto fail;
-    if (kk_load_conv(st, "predictor.N_proj", true, 1u, &k->pred_n_proj, err, err_cap) != 0) goto fail;
+    if (kk_load_conv(st, "predictor.N_proj", 1u, H / 2u, 1u, false, true, 1u, &k->pred_n_proj, err, err_cap) != 0) goto fail;
 
     /* 5. decoder (iSTFTNet) */
     uint32_t EC = c->decode_encode_channels;
@@ -2455,20 +2614,21 @@ TriPiAudioError tripi_kokoro_load(const char *path,
     }
     if (kk_load_adain_resblk1d(st, "decoder.decode.3", EC + AC + 2u, c->upsample_initial_channel, S, true,
                                &k->dec_decode[3], err, err_cap) != 0) goto fail;
-    if (kk_load_conv(st, "decoder.F0_conv", true, 1u, &k->dec_f0_conv, err, err_cap) != 0) goto fail;
-    if (kk_load_conv(st, "decoder.N_conv",  true, 1u, &k->dec_n_conv,  err, err_cap) != 0) goto fail;
-    if (kk_load_conv(st, "decoder.asr_res.0", true, 1u, &k->dec_asr_res, err, err_cap) != 0) goto fail;
+    if (kk_load_conv(st, "decoder.F0_conv", 1u, 1u, 3u, false, true, 1u, &k->dec_f0_conv, err, err_cap) != 0) goto fail;
+    if (kk_load_conv(st, "decoder.N_conv",  1u, 1u, 3u, false, true, 1u, &k->dec_n_conv,  err, err_cap) != 0) goto fail;
+    if (kk_load_conv(st, "decoder.asr_res.0", AC, H, 1u, false, true, 1u, &k->dec_asr_res, err, err_cap) != 0) goto fail;
 
     if (kk_load_linear(st, "decoder.generator.m_source.l_linear", 1u, c->harmonic_num + 1u,
                        true, &k->gen_source_linear, err, err_cap) != 0) goto fail;
 
     uint32_t static_dils[3] = { 1u, 3u, 5u };
     for (uint32_t i = 0; i < c->n_upsamples; i++) {
-        uint32_t ch = c->upsample_initial_channel >> (i + 1u);
+        uint32_t in_ch = c->upsample_initial_channel >> i;
+        uint32_t ch    = c->upsample_initial_channel >> (i + 1u);
         snprintf(kb, sizeof(kb), "decoder.generator.ups.%u", i);
-        if (kk_load_conv(st, kb, true, 1u, &k->gen_ups[i], err, err_cap) != 0) goto fail;
+        if (kk_load_conv(st, kb, ch, in_ch, c->upsample_kernels[i], true, true, 1u, &k->gen_ups[i], err, err_cap) != 0) goto fail;
         snprintf(kb, sizeof(kb), "decoder.generator.noise_convs.%u", i);
-        if (kk_load_conv(st, kb, true, 1u, &k->gen_noise_convs[i], err, err_cap) != 0) goto fail;
+        if (kk_load_conv(st, kb, ch, c->gen_istft_n_fft + 2u, 0u, false, true, 1u, &k->gen_noise_convs[i], err, err_cap) != 0) goto fail;
         snprintf(kb, sizeof(kb), "decoder.generator.noise_res.%u", i);
         if (kk_load_resblock1(st, kb, ch, S, static_dils, &k->gen_noise_res[i], err, err_cap) != 0) goto fail;
         for (uint32_t j = 0; j < c->n_resblock_kernels; j++) {
@@ -2478,7 +2638,9 @@ TriPiAudioError tripi_kokoro_load(const char *path,
                                   &k->gen_resblocks[ridx], err, err_cap) != 0) goto fail;
         }
     }
-    if (kk_load_conv(st, "decoder.generator.conv_post", true, 1u, &k->gen_conv_post, err, err_cap) != 0) goto fail;
+    if (kk_load_conv(st, "decoder.generator.conv_post", c->gen_istft_n_fft + 2u,
+                     c->upsample_initial_channel >> c->n_upsamples, 0u, false, true, 1u,
+                     &k->gen_conv_post, err, err_cap) != 0) goto fail;
 
     tripi_st_close(st);
 
@@ -3488,7 +3650,11 @@ static TriPiAudioError kk_resolve_voice_style(const TriPiKokoro *k,
         set_err(err, err_cap, "no voices loaded in Kokoro model");
         return TRIPI_AUDIO_ERR_UNKNOWN_VOICE;
     }
-    uint32_t vdim = k->cfg.style_dim * 2u;
+    uint32_t vdim = 0u;
+    if (k->cfg.style_dim == 0u || __builtin_mul_overflow(k->cfg.style_dim, 2u, &vdim) || vdim == 0u) {
+        set_err(err, err_cap, "invalid Kokoro style_dim %u", k->cfg.style_dim);
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
     memset(out_ref_s, 0, (size_t)vdim * sizeof(float));
 
     const char *spec = (voice_spec && voice_spec[0]) ? voice_spec : k->voices[0].voice_id;
@@ -3696,7 +3862,12 @@ TriPiAudioError tripi_kokoro_synthesize_stream(const TriPiKokoro *k,
     uint32_t max_toks = (k->cfg.plbert_max_pos > 2u) ? (k->cfg.plbert_max_pos - 2u) : 1u;
     if (max_toks > TRIPI_KOKORO_MAX_PHONEME_TOKENS) max_toks = TRIPI_KOKORO_MAX_PHONEME_TOKENS;
 
-    float *ref_s = (float *)malloc((size_t)(k->cfg.style_dim * 2u) * sizeof(float));
+    uint32_t vdim = 0u;
+    if (k->cfg.style_dim == 0u || __builtin_mul_overflow(k->cfg.style_dim, 2u, &vdim) || vdim == 0u) {
+        set_err(err, err_cap, "invalid Kokoro style_dim %u", k->cfg.style_dim);
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    float *ref_s = (float *)malloc((size_t)vdim * sizeof(float));
     if (!ref_s) return TRIPI_AUDIO_ERR_OOM;
 
     /* Sentence-split input into chunks safely under ~360 chars, and further split
@@ -3949,8 +4120,14 @@ static TriPiAudioError kk_audio_acoustic_cb(const TriPiTtsAcousticInput *in,
 
     uint32_t max_toks = (k->cfg.plbert_max_pos > 2u) ? (k->cfg.plbert_max_pos - 2u) : 1u;
     if (max_toks > TRIPI_KOKORO_MAX_PHONEME_TOKENS) max_toks = TRIPI_KOKORO_MAX_PHONEME_TOKENS;
+    uint32_t vdim = 0u;
+    if (k->cfg.style_dim == 0u || __builtin_mul_overflow(k->cfg.style_dim, 2u, &vdim) || vdim == 0u) {
+        free(ipa);
+        set_err(err, err_cap, "invalid Kokoro style_dim %u", k->cfg.style_dim);
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
     int32_t *toks = (int32_t *)malloc((size_t)max_toks * sizeof(int32_t));
-    float *ref_s  = (float *)malloc((size_t)(k->cfg.style_dim * 2u) * sizeof(float));
+    float *ref_s  = (float *)malloc((size_t)vdim * sizeof(float));
     if (!toks || !ref_s) { free(ipa); free(toks); free(ref_s); return TRIPI_AUDIO_ERR_OOM; }
 
     size_t n_toks = 0u;

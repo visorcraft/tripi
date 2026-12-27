@@ -2701,8 +2701,56 @@ int tripi_lora_parse_layer_range(const char *spec, int32_t *out_start, int32_t *
     return 0;
 }
 
+static bool lt_u64_add(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_add_overflow(a, b, out);
+}
+
+static bool lt_u64_mul(uint64_t a, uint64_t b, uint64_t *out) {
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static bool lt_u64_mul3(uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
+    uint64_t ab = 0ULL;
+    return lt_u64_mul(a, b, &ab) && lt_u64_mul(ab, c, out);
+}
+
+static bool lt_u64_mul4(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t *out) {
+    uint64_t abc = 0ULL;
+    return lt_u64_mul3(a, b, c, &abc) && lt_u64_mul(abc, d, out);
+}
+
+static bool lt_i64_mul_i32(int64_t a, int64_t b, int32_t *out) {
+    int64_t prod = 0;
+    if (a < 0 || b < 0 || __builtin_mul_overflow(a, b, &prod) || prod > INT32_MAX) return false;
+    *out = (int32_t)prod;
+    return true;
+}
+
+static bool lt_gguf_tensor_ne(const TriPiGgufTensor *t, uint64_t *out_ne) {
+    if (!t || t->ndims == 0u || t->ndims > 4u) return false;
+    uint64_t ne = 1ULL;
+    for (uint32_t i = 0u; i < t->ndims; i++) {
+        if (t->dims[i] == 0ULL) return false;
+        if (__builtin_mul_overflow(ne, t->dims[i], &ne)) return false;
+    }
+    if (out_ne) *out_ne = ne;
+    return true;
+}
+
+static bool lt_check_vec_tensor(const TriPiGgufTensor *t, uint64_t exp_ne,
+                                const char *label, char *err, size_t err_cap) {
+    uint64_t ne = 0ULL;
+    if (!t || !lt_gguf_tensor_ne(t, &ne) || ne != exp_ne) {
+        lt_set_err(err, err_cap,
+                   "tripi_lora_train: tensor '%s' element count mismatch (got %llu, expected %llu)",
+                   label, (unsigned long long)ne, (unsigned long long)exp_ne);
+        return false;
+    }
+    return true;
+}
+
 static int lt_bind_mat(const TriPiGgufTensor *t, int32_t exp_out, int32_t exp_in,
-                       const float *bias_opt, LtFrozenMat *dst,
+                       const float *bias_opt, size_t bias_ne, LtFrozenMat *dst,
                        const char *label, char *err, size_t err_cap) {
     if (!t || !t->ptr) {
         lt_set_err(err, err_cap, "tripi_lora_train: missing required tensor '%s'", label);
@@ -2713,6 +2761,12 @@ static int lt_bind_mat(const TriPiGgufTensor *t, int32_t exp_out, int32_t exp_in
                    "tripi_lora_train: tensor '%s' shape mismatch (got [%llu,%llu], expected [%d,%d])",
                    t->name, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
                    exp_in, exp_out);
+        return -1;
+    }
+    if (bias_opt && bias_ne != (size_t)exp_out) {
+        lt_set_err(err, err_cap,
+                   "tripi_lora_train: bias for '%s' element count mismatch (got %zu, expected %d)",
+                   label, bias_ne, exp_out);
         return -1;
     }
     if (!lt_ggml_row_type_supported(t->ggml_type, exp_in)) {
@@ -2731,8 +2785,11 @@ static int lt_bind_mat(const TriPiGgufTensor *t, int32_t exp_out, int32_t exp_in
 
 static int lt_bind_mat_slice(const TriPiGgufTensor *t, int32_t row_off, int32_t n_rows, int32_t exp_in,
                              LtFrozenMat *dst, const char *label, char *err, size_t err_cap) {
-    if (!t || !t->ptr || t->ndims != 2 || (int64_t)t->dims[0] != (int64_t)exp_in ||
-        (int64_t)(row_off + n_rows) > (int64_t)t->dims[1]) {
+    int64_t end_row = 0;
+    if (!t || !t->ptr || t->ndims != 2 || row_off < 0 || n_rows <= 0 ||
+        (int64_t)t->dims[0] != (int64_t)exp_in ||
+        __builtin_add_overflow((int64_t)row_off, (int64_t)n_rows, &end_row) ||
+        end_row > (int64_t)t->dims[1]) {
         lt_set_err(err, err_cap, "tripi_lora_train: fused tensor '%s' slice mismatch", label);
         return -1;
     }
@@ -2990,25 +3047,26 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
     }
     mt->info.family = fam;
 
-    int32_t nl = (int32_t)tripi_gguf_base_block_count(mt->gguf, NULL);
-    int32_t H  = (int32_t)tripi_gguf_arch_i64(mt->gguf, "embedding_length", 0);
-    int32_t NH = (int32_t)tripi_gguf_arch_i64(mt->gguf, "attention.head_count", 0);
-    int32_t NKV = 0;
+    int64_t nl_i64 = (int64_t)tripi_gguf_base_block_count(mt->gguf, NULL);
+    int64_t H_i64  = tripi_gguf_arch_i64(mt->gguf, "embedding_length", 0);
+    int64_t NH_i64 = tripi_gguf_arch_i64(mt->gguf, "attention.head_count", 0);
+    int64_t NKV_i64 = 0;
     const TriPiGgufKv *kv_nkv = tripi_gguf_arch_kv(mt->gguf, "attention.head_count_kv");
     if (kv_nkv && kv_nkv->vtype == TRIPI_GGUF_TYPE_ARRAY) {
-        for (int32_t l = 0; l < nl && (uint64_t)l < kv_nkv->v.arr.count; l++) {
-            int32_t v = (int32_t)tripi_gguf_arr_i64(&kv_nkv->v.arr, (uint64_t)l);
-            if (v > NKV) NKV = v;
+        for (int64_t l = 0; l < nl_i64 && (uint64_t)l < kv_nkv->v.arr.count; l++) {
+            int64_t v = tripi_gguf_arr_i64(&kv_nkv->v.arr, (uint64_t)l);
+            if (v > NKV_i64) NKV_i64 = v;
         }
     } else {
-        NKV = (int32_t)tripi_gguf_arch_i64(mt->gguf, "attention.head_count_kv", NH);
+        NKV_i64 = tripi_gguf_arch_i64(mt->gguf, "attention.head_count_kv", NH_i64);
     }
-    int32_t HD = (int32_t)tripi_gguf_arch_i64(mt->gguf, "attention.key_length", NH > 0 ? H / NH : 0);
-    int32_t FF = (int32_t)tripi_gguf_arch_i64(mt->gguf, "feed_forward_length", 0);
-    int32_t rope_dim = (int32_t)tripi_gguf_arch_i64(mt->gguf, "rope.dimension_count", HD);
-    if (rope_dim <= 0 || rope_dim > HD) rope_dim = HD;
-    if ((rope_dim & 1) != 0) {
-        lt_set_err(err, err_cap, "tripi_lora_train: odd rope_dim=%d unsupported", rope_dim);
+    int64_t HD_i64 = tripi_gguf_arch_i64(mt->gguf, "attention.key_length",
+                                         NH_i64 > 0 ? (H_i64 / NH_i64) : 0);
+    int64_t FF_i64 = tripi_gguf_arch_i64(mt->gguf, "feed_forward_length", 0);
+    int64_t rope_dim_i64 = tripi_gguf_arch_i64(mt->gguf, "rope.dimension_count", HD_i64);
+    if (rope_dim_i64 <= 0 || rope_dim_i64 > HD_i64) rope_dim_i64 = HD_i64;
+    if ((rope_dim_i64 & 1) != 0) {
+        lt_set_err(err, err_cap, "tripi_lora_train: odd rope_dim=%lld unsupported", (long long)rope_dim_i64);
         goto fail;
     }
 
@@ -3021,47 +3079,96 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
     const TriPiGgufTensor *t_emb = tripi_gguf_find_tensor(mt->gguf, "token_embd.weight");
     const TriPiGgufTensor *t_out = tripi_gguf_find_tensor(mt->gguf, "output.weight");
     if (!t_out) t_out = t_emb;
-    if (!t_emb || t_emb->ndims != 2 || (int64_t)t_emb->dims[0] != (int64_t)H || t_emb->dims[1] == 0) {
+    if (!t_emb || t_emb->ndims != 2 || (int64_t)t_emb->dims[0] != H_i64 ||
+        t_emb->dims[1] == 0ULL || t_emb->dims[1] > (uint64_t)INT32_MAX) {
         lt_set_err(err, err_cap, "tripi_lora_train: missing or invalid token_embd.weight");
         goto fail;
     }
-    int32_t V = (int32_t)t_emb->dims[1];
 
-    if (nl <= 0 || nl > TRIPI_LORA_TRAIN_MAX_LAYER + 1 || H <= 0 || FF <= 0 || V <= 0 ||
-        NH <= 0 || NKV <= 0 || HD <= 0 || (NH % NKV) != 0) {
+    if (nl_i64 <= 0 || nl_i64 > TRIPI_LORA_TRAIN_MAX_LAYER + 1 ||
+        H_i64 <= 0 || H_i64 > INT32_MAX ||
+        FF_i64 <= 0 || FF_i64 > INT32_MAX ||
+        NH_i64 <= 0 || NH_i64 > INT32_MAX ||
+        NKV_i64 <= 0 || NKV_i64 > INT32_MAX ||
+        HD_i64 <= 0 || HD_i64 > INT32_MAX ||
+        (NH_i64 % NKV_i64) != 0) {
         lt_set_err(err, err_cap,
-                   "tripi_lora_train: invalid model dims (nl=%d H=%d NH=%d NKV=%d HD=%d FF=%d V=%d)",
-                   nl, H, NH, NKV, HD, FF, V);
+                   "tripi_lora_train: invalid model dims (nl=%lld H=%lld NH=%lld NKV=%lld HD=%lld FF=%lld V=%llu)",
+                   (long long)nl_i64, (long long)H_i64, (long long)NH_i64,
+                   (long long)NKV_i64, (long long)HD_i64, (long long)FF_i64,
+                   (unsigned long long)t_emb->dims[1]);
         goto fail;
     }
+    const int32_t nl       = (int32_t)nl_i64;
+    const int32_t H        = (int32_t)H_i64;
+    const int32_t NH       = (int32_t)NH_i64;
+    const int32_t NKV      = (int32_t)NKV_i64;
+    const int32_t HD       = (int32_t)HD_i64;
+    const int32_t FF       = (int32_t)FF_i64;
+    const int32_t V        = (int32_t)t_emb->dims[1];
+    const int32_t rope_dim = (int32_t)rope_dim_i64;
 
-    if (lt_bind_mat(t_emb, V, H, NULL, &mt->tok_embd, "token_embd.weight", err, err_cap) != 0 ||
-        lt_bind_mat(t_out, V, H, NULL, &mt->lm_head, "output.weight", err, err_cap) != 0) {
-        goto fail;
-    }
-    mt->out_norm = tripi_gguf_alloc_f32(mt->gguf, "output_norm.weight", NULL);
-    if (!mt->out_norm) {
-        lt_set_err(err, err_cap, "tripi_lora_train: missing output_norm.weight");
+    if (lt_bind_mat(t_emb, V, H, NULL, 0u, &mt->tok_embd, "token_embd.weight", err, err_cap) != 0 ||
+        lt_bind_mat(t_out, V, H, NULL, 0u, &mt->lm_head, "output.weight", err, err_cap) != 0) {
         goto fail;
     }
 
     int32_t fai = 0, gdn_nk = 0, gdn_nv = 0, gdn_dk = 0, gdn_dv = 0, gdn_dconv = 0;
     if (fam == TRIPI_LORA_MODEL_HYBRID_GDN) {
-        fai       = (int32_t)tripi_gguf_arch_i64(mt->gguf, "full_attention_interval", 4);
-        if (fai <= 0) fai = 4;
-        gdn_dconv = (int32_t)tripi_gguf_arch_i64(mt->gguf, "ssm.conv_kernel", 4);
-        gdn_dk    = (int32_t)tripi_gguf_arch_i64(mt->gguf, "ssm.state_size", 128);
-        gdn_nk    = (int32_t)tripi_gguf_arch_i64(mt->gguf, "ssm.group_count", 16);
-        gdn_nv    = (int32_t)tripi_gguf_arch_i64(mt->gguf, "ssm.time_step_rank", 32);
-        int32_t inner = (int32_t)tripi_gguf_arch_i64(mt->gguf, "ssm.inner_size", gdn_nv * gdn_dk);
-        gdn_dv    = (gdn_nv > 0) ? (inner / gdn_nv) : 0;
-        if (gdn_dconv <= 0 || gdn_dk <= 0 || gdn_dv <= 0 || gdn_nk <= 0 || gdn_nv <= 0 ||
-            (gdn_nv % gdn_nk) != 0) {
-            lt_set_err(err, err_cap,
-                       "tripi_lora_train: invalid GDN metadata (nk=%d nv=%d dk=%d dv=%d dconv=%d)",
-                       gdn_nk, gdn_nv, gdn_dk, gdn_dv, gdn_dconv);
+        int64_t fai_i64   = tripi_gguf_arch_i64(mt->gguf, "full_attention_interval", 4);
+        if (fai_i64 <= 0) fai_i64 = 4;
+        int64_t dconv_i64 = tripi_gguf_arch_i64(mt->gguf, "ssm.conv_kernel", 4);
+        int64_t dk_i64    = tripi_gguf_arch_i64(mt->gguf, "ssm.state_size", 128);
+        int64_t nk_i64    = tripi_gguf_arch_i64(mt->gguf, "ssm.group_count", 16);
+        int64_t nv_i64    = tripi_gguf_arch_i64(mt->gguf, "ssm.time_step_rank", 32);
+        int64_t def_inner = 0;
+        if (nv_i64 <= 0 || dk_i64 <= 0 || __builtin_mul_overflow(nv_i64, dk_i64, &def_inner)) {
+            lt_set_err(err, err_cap, "tripi_lora_train: GDN ssm.inner_size overflow");
             goto fail;
         }
+        int64_t inner_i64 = tripi_gguf_arch_i64(mt->gguf, "ssm.inner_size", def_inner);
+        int64_t dv_i64    = (nv_i64 > 0) ? (inner_i64 / nv_i64) : 0;
+        if (fai_i64 > INT32_MAX ||
+            dconv_i64 <= 0 || dconv_i64 > INT32_MAX ||
+            dk_i64 <= 0 || dk_i64 > INT32_MAX ||
+            nk_i64 <= 0 || nk_i64 > INT32_MAX ||
+            nv_i64 <= 0 || nv_i64 > INT32_MAX ||
+            inner_i64 <= 0 || inner_i64 > INT32_MAX ||
+            (inner_i64 % nv_i64) != 0 ||
+            dv_i64 <= 0 || dv_i64 > INT32_MAX ||
+            (nv_i64 % nk_i64) != 0) {
+            lt_set_err(err, err_cap,
+                       "tripi_lora_train: invalid GDN metadata (nk=%lld nv=%lld dk=%lld dv=%lld dconv=%lld)",
+                       (long long)nk_i64, (long long)nv_i64, (long long)dk_i64,
+                       (long long)dv_i64, (long long)dconv_i64);
+            goto fail;
+        }
+        fai       = (int32_t)fai_i64;
+        gdn_dconv = (int32_t)dconv_i64;
+        gdn_dk    = (int32_t)dk_i64;
+        gdn_nk    = (int32_t)nk_i64;
+        gdn_nv    = (int32_t)nv_i64;
+        gdn_dv    = (int32_t)dv_i64;
+    }
+
+    int32_t q_dim = 0, kv_dim = 0, gdn_z = 0, gdn_c = 0;
+    if (!lt_i64_mul_i32((int64_t)NH, (int64_t)HD, &q_dim) ||
+        !lt_i64_mul_i32((int64_t)NKV, (int64_t)HD, &kv_dim)) {
+        lt_set_err(err, err_cap, "tripi_lora_train: derived attention dimension overflow (NH=%d NKV=%d HD=%d)",
+                   NH, NKV, HD);
+        goto fail;
+    }
+    if (fam == TRIPI_LORA_MODEL_HYBRID_GDN) {
+        int64_t nk_dk = 0, two_nk_dk = 0, c64 = 0;
+        if (!lt_i64_mul_i32((int64_t)gdn_nv, (int64_t)gdn_dv, &gdn_z) ||
+            __builtin_mul_overflow((int64_t)gdn_nk, (int64_t)gdn_dk, &nk_dk) ||
+            __builtin_mul_overflow(2LL, nk_dk, &two_nk_dk) ||
+            __builtin_add_overflow(two_nk_dk, (int64_t)gdn_z, &c64) ||
+            c64 <= 0 || c64 > INT32_MAX) {
+            lt_set_err(err, err_cap, "tripi_lora_train: derived GDN dimension overflow");
+            goto fail;
+        }
+        gdn_c = (int32_t)c64;
     }
 
     mt->info.nl             = nl;
@@ -3082,7 +3189,10 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
 
     uint64_t mmap_bytes = 0;
     for (int s = 0; s < tripi_gguf_num_shards(mt->gguf); s++) {
-        mmap_bytes += tripi_gguf_shard_size(mt->gguf, s);
+        if (!lt_u64_add(mmap_bytes, tripi_gguf_shard_size(mt->gguf, s), &mmap_bytes)) {
+            lt_set_err(err, err_cap, "tripi_lora_train: GGUF shard byte total overflow");
+            goto fail;
+        }
     }
     mt->info.mmap_weight_bytes = mmap_bytes;
 
@@ -3095,34 +3205,320 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
         goto fail;
     }
 
-    mt->layers = (LtModelLayer *)calloc((size_t)nl, sizeof(LtModelLayer));
-    if (!mt->layers) {
-        lt_set_err(err, err_cap, "tripi_lora_train: OOM allocating layers");
+    /* Phase 1 (zero heap allocation): inspect tensor shapes, validate norm/bias/GDN
+     * vector element counts, enumerate LoRA pairs, and enforce ram_cap BEFORE
+     * allocating out_norm, mt->layers, layer norms/biases, or GDN parameter vectors. */
+    const TriPiGgufTensor *t_out_norm = tripi_gguf_find_tensor(mt->gguf, "output_norm.weight");
+    if (!t_out_norm) {
+        lt_set_err(err, err_cap, "tripi_lora_train: missing output_norm.weight");
+        goto fail;
+    }
+    if (!lt_check_vec_tensor(t_out_norm, (uint64_t)H, "output_norm.weight", err, err_cap)) {
         goto fail;
     }
 
-    const int32_t q_dim  = NH * HD;
-    const int32_t kv_dim = NKV * HD;
-    const int32_t gdn_c  = 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
-    const int32_t gdn_z  = gdn_nv * gdn_dv;
+    uint64_t param_vec_bytes = 0ULL;
+    uint64_t layers_arr_bytes = 0ULL;
+    if (!lt_u64_mul((uint64_t)H, sizeof(float), &param_vec_bytes) ||
+        !lt_u64_mul((uint64_t)nl, sizeof(LtModelLayer), &layers_arr_bytes)) {
+        lt_set_err(err, err_cap, "tripi_lora_train: layer metadata size overflow");
+        goto fail;
+    }
+
     int32_t max_K = H;
     if (FF > max_K) max_K = FF;
     if (q_dim > max_K) max_K = q_dim;
     if (gdn_z > max_K) max_K = gdn_z;
     if (gdn_c > max_K) max_K = gdn_c;
     bool any_attn_gated = false;
+    int32_t n_pairs = 0;
+    uint64_t total_param_elems = 0ULL;
+
+    for (int32_t l = 0; l < nl; l++) {
+        const TriPiGgufTensor *t_an = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_norm.weight", l);
+        const TriPiGgufTensor *t_fn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ffn_norm.weight", l);
+        if (!t_fn) t_fn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.post_attention_norm.weight", l);
+        if (!t_an || !t_fn) {
+            lt_set_err(err, err_cap, "tripi_lora_train: missing norm weights at layer %d", l);
+            goto fail;
+        }
+        uint64_t add_b = 0ULL;
+        if (!lt_check_vec_tensor(t_an, (uint64_t)H, "attn_norm.weight", err, err_cap) ||
+            !lt_check_vec_tensor(t_fn, (uint64_t)H, "ffn_norm.weight", err, err_cap) ||
+            !lt_u64_mul3(2ULL, (uint64_t)H, sizeof(float), &add_b) ||
+            !lt_u64_add(param_vec_bytes, add_b, &param_vec_bytes)) {
+            goto fail;
+        }
+
+        bool is_gdn = (fam == TRIPI_LORA_MODEL_HYBRID_GDN && ((l + 1) % fai != 0));
+        bool is_gated = false;
+        if (is_gdn) {
+            mt->info.n_gdn_layers++;
+            const TriPiGgufTensor *t_cv = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ssm_conv1d.weight", l);
+            const TriPiGgufTensor *t_sa = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ssm_a", l);
+            const TriPiGgufTensor *t_sb = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ssm_dt.bias", l);
+            const TriPiGgufTensor *t_sn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ssm_norm.weight", l);
+            uint64_t conv_ne = 0ULL, gdn_vec_elems = 0ULL, gdn_vec_b = 0ULL;
+            if (!lt_u64_mul((uint64_t)gdn_dconv, (uint64_t)gdn_c, &conv_ne) ||
+                !lt_check_vec_tensor(t_cv, conv_ne, "ssm_conv1d.weight", err, err_cap) ||
+                !lt_check_vec_tensor(t_sa, (uint64_t)gdn_nv, "ssm_a", err, err_cap) ||
+                !lt_check_vec_tensor(t_sb, (uint64_t)gdn_nv, "ssm_dt.bias", err, err_cap) ||
+                !lt_check_vec_tensor(t_sn, (uint64_t)gdn_dv, "ssm_norm.weight", err, err_cap) ||
+                !lt_u64_add(conv_ne, (uint64_t)gdn_nv, &gdn_vec_elems) ||
+                !lt_u64_add(gdn_vec_elems, (uint64_t)gdn_nv, &gdn_vec_elems) ||
+                !lt_u64_add(gdn_vec_elems, (uint64_t)gdn_dv, &gdn_vec_elems) ||
+                !lt_u64_mul(gdn_vec_elems, sizeof(float), &gdn_vec_b) ||
+                !lt_u64_add(param_vec_bytes, gdn_vec_b, &param_vec_bytes)) {
+                goto fail;
+            }
+        } else {
+            mt->info.n_attn_layers++;
+            const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q.weight", l);
+            int32_t q_out = q_dim;
+            if (fam == TRIPI_LORA_MODEL_HYBRID_GDN && tq && tq->ndims == 2) {
+                int64_t q2 = 0;
+                if (__builtin_mul_overflow((int64_t)q_dim, 2LL, &q2)) {
+                    lt_set_err(err, err_cap, "tripi_lora_train: gated Q dimension overflow");
+                    goto fail;
+                }
+                if ((int64_t)tq->dims[1] == q2) {
+                    if (q2 > INT32_MAX) {
+                        lt_set_err(err, err_cap, "tripi_lora_train: gated Q dimension exceeds INT32_MAX");
+                        goto fail;
+                    }
+                    is_gated = true;
+                    any_attn_gated = true;
+                    q_out = (int32_t)q2;
+                }
+            }
+            const TriPiGgufTensor *t_qn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q_norm.weight", l);
+            const TriPiGgufTensor *t_kn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_k_norm.weight", l);
+            const TriPiGgufTensor *t_bq = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q.bias", l);
+            const TriPiGgufTensor *t_bk = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_k.bias", l);
+            const TriPiGgufTensor *t_bv = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_v.bias", l);
+            const TriPiGgufTensor *t_bo = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_output.bias", l);
+            uint64_t opt_elems = 0ULL, opt_b = 0ULL;
+            if (t_qn) {
+                if (!lt_check_vec_tensor(t_qn, (uint64_t)HD, "attn_q_norm.weight", err, err_cap) ||
+                    !lt_u64_add(opt_elems, (uint64_t)HD, &opt_elems)) goto fail;
+            }
+            if (t_kn) {
+                if (!lt_check_vec_tensor(t_kn, (uint64_t)HD, "attn_k_norm.weight", err, err_cap) ||
+                    !lt_u64_add(opt_elems, (uint64_t)HD, &opt_elems)) goto fail;
+            }
+            if (t_bq) {
+                if (!lt_check_vec_tensor(t_bq, (uint64_t)q_out, "attn_q.bias", err, err_cap) ||
+                    !lt_u64_add(opt_elems, (uint64_t)q_out, &opt_elems)) goto fail;
+            }
+            if (t_bk) {
+                if (!lt_check_vec_tensor(t_bk, (uint64_t)kv_dim, "attn_k.bias", err, err_cap) ||
+                    !lt_u64_add(opt_elems, (uint64_t)kv_dim, &opt_elems)) goto fail;
+            }
+            if (t_bv) {
+                if (!lt_check_vec_tensor(t_bv, (uint64_t)kv_dim, "attn_v.bias", err, err_cap) ||
+                    !lt_u64_add(opt_elems, (uint64_t)kv_dim, &opt_elems)) goto fail;
+            }
+            if (t_bo) {
+                if (!lt_check_vec_tensor(t_bo, (uint64_t)H, "attn_output.bias", err, err_cap) ||
+                    !lt_u64_add(opt_elems, (uint64_t)H, &opt_elems)) goto fail;
+            }
+            if (!lt_u64_mul(opt_elems, sizeof(float), &opt_b) ||
+                !lt_u64_add(param_vec_bytes, opt_b, &param_vec_bytes)) {
+                lt_set_err(err, err_cap, "tripi_lora_train: attention vector byte total overflow");
+                goto fail;
+            }
+        }
+
+        if (l >= l_start && l <= l_end) {
+            const TriPiLoraSlot slots_order[] = {
+                TRIPI_LORA_Q, TRIPI_LORA_K, TRIPI_LORA_V, TRIPI_LORA_O,
+                TRIPI_LORA_ALPHA, TRIPI_LORA_BETA,
+                TRIPI_LORA_FFN_GATE, TRIPI_LORA_FFN_UP, TRIPI_LORA_FFN_DOWN
+            };
+            for (size_t si = 0; si < sizeof(slots_order) / sizeof(slots_order[0]); si++) {
+                TriPiLoraSlot s = slots_order[si];
+                if ((cfg->target_slot_mask & (1u << (unsigned)s)) == 0u) continue;
+                if (!lt_pair_peft_module_name(is_gdn, s)) continue;
+                int32_t in_d = 0, out_d = 0;
+                if (is_gdn) {
+                    switch (s) {
+                        case TRIPI_LORA_Q:        in_d = H;     out_d = gdn_c;  break;
+                        case TRIPI_LORA_K:        in_d = H;     out_d = gdn_z;  break;
+                        case TRIPI_LORA_ALPHA:    in_d = H;     out_d = gdn_nv; break;
+                        case TRIPI_LORA_BETA:     in_d = H;     out_d = gdn_nv; break;
+                        case TRIPI_LORA_O:        in_d = gdn_z; out_d = H;      break;
+                        case TRIPI_LORA_FFN_GATE: in_d = H;     out_d = FF;     break;
+                        case TRIPI_LORA_FFN_UP:   in_d = H;     out_d = FF;     break;
+                        case TRIPI_LORA_FFN_DOWN: in_d = FF;    out_d = H;      break;
+                        default: continue;
+                    }
+                } else {
+                    switch (s) {
+                        case TRIPI_LORA_Q:        in_d = H;     out_d = is_gated ? (2 * q_dim) : q_dim; break;
+                        case TRIPI_LORA_K:        in_d = H;     out_d = kv_dim; break;
+                        case TRIPI_LORA_V:        in_d = H;     out_d = kv_dim; break;
+                        case TRIPI_LORA_O:        in_d = q_dim; out_d = H;      break;
+                        case TRIPI_LORA_FFN_GATE: in_d = H;     out_d = FF;     break;
+                        case TRIPI_LORA_FFN_UP:   in_d = H;     out_d = FF;     break;
+                        case TRIPI_LORA_FFN_DOWN: in_d = FF;    out_d = H;      break;
+                        default: continue;
+                    }
+                }
+                uint64_t pa = 0ULL, pb = 0ULL, pab = 0ULL;
+                if (!lt_u64_mul((uint64_t)cfg->rank, (uint64_t)in_d, &pa) ||
+                    !lt_u64_mul((uint64_t)out_d, (uint64_t)cfg->rank, &pb) ||
+                    !lt_u64_add(pa, pb, &pab) ||
+                    !lt_u64_add(total_param_elems, pab, &total_param_elems) ||
+                    n_pairs == INT32_MAX) {
+                    lt_set_err(err, err_cap, "tripi_lora_train: trainable parameter count overflow");
+                    goto fail;
+                }
+                n_pairs++;
+            }
+        }
+    }
+    if (n_pairs == 0) {
+        lt_set_err(err, err_cap, "tripi_lora_train: no trainable LoRA pairs matched --target-modules/--layers");
+        goto fail;
+    }
+
+    const int32_t Tmax = cfg->seq_len;
+    const int32_t C_chk = mt->cfg.gdn_chunk_size;
+    const int32_t max_n_chk = (Tmax + C_chk - 1) / C_chk;
+    size_t gdn_t_floats = 0;
+    if (mt->info.n_gdn_layers > 0) {
+        uint64_t s_el = 0ULL, t1 = 0ULL, t2 = 0ULL, tf64 = 0ULL;
+        uint64_t chk_cnt = (uint64_t)max_n_chk + (uint64_t)C_chk + 2ULL;
+        uint64_t v_cnt   = 4ULL * (uint64_t)C_chk + 5ULL;
+        if (!lt_u64_mul((uint64_t)gdn_dv, (uint64_t)gdn_dk, &s_el) ||
+            !lt_u64_mul(chk_cnt, s_el, &t1) ||
+            !lt_u64_mul(v_cnt, (uint64_t)gdn_dv, &t2) ||
+            !lt_u64_add(t1, t2, &tf64) ||
+            tf64 > (uint64_t)SIZE_MAX) {
+            lt_set_err(err, err_cap, "tripi_lora_train: GDN scratch size overflow");
+            goto fail;
+        }
+        gdn_t_floats = (size_t)tf64;
+    }
+    mt->gdn_thread_floats = gdn_t_floats;
+
+    /* Compute exact overflow-checked working RAM budget BEFORE any heap allocations */
+    uint64_t work_bytes = 0ULL, term = 0ULL;
+    if (!lt_u64_add(layers_arr_bytes, param_vec_bytes, &work_bytes) ||
+        !lt_u64_mul3(total_param_elems, 4ULL, sizeof(float), &term) ||
+        !lt_u64_add(work_bytes, term, &work_bytes) ||
+        !lt_u64_mul4((uint64_t)nl + 1ULL, (uint64_t)Tmax, (uint64_t)H, sizeof(float), &term) ||
+        !lt_u64_add(work_bytes, term, &work_bytes) ||
+        !lt_u64_mul4(6ULL, (uint64_t)Tmax, (uint64_t)H, sizeof(float), &term) ||
+        !lt_u64_add(work_bytes, term, &work_bytes) ||
+        !lt_u64_mul4(6ULL, (uint64_t)Tmax, (uint64_t)FF, sizeof(float), &term) ||
+        !lt_u64_add(work_bytes, term, &work_bytes)) {
+        lt_set_err(err, err_cap, "tripi_lora_train: working RAM budget overflow");
+        goto fail;
+    }
+    if (mt->info.n_attn_layers > 0) {
+        uint64_t q7 = 0ULL, kv5 = 0ULL, qkv = 0ULL, hd_b = 0ULL;
+        if (!lt_u64_mul(7ULL, (uint64_t)q_dim, &q7) ||
+            !lt_u64_mul(5ULL, (uint64_t)kv_dim, &kv5) ||
+            !lt_u64_add(q7, kv5, &qkv) ||
+            !lt_u64_mul3((uint64_t)Tmax, qkv, sizeof(float), &term) ||
+            !lt_u64_add(work_bytes, term, &work_bytes) ||
+            !lt_u64_mul((uint64_t)HD, sizeof(float), &hd_b) ||
+            !lt_u64_add(work_bytes, hd_b, &work_bytes)) {
+            lt_set_err(err, err_cap, "tripi_lora_train: attention workspace budget overflow");
+            goto fail;
+        }
+        if (any_attn_gated) {
+            if (!lt_u64_mul4(6ULL, (uint64_t)Tmax, (uint64_t)q_dim, sizeof(float), &term) ||
+                !lt_u64_add(work_bytes, term, &work_bytes)) {
+                lt_set_err(err, err_cap, "tripi_lora_train: gated Q workspace budget overflow");
+                goto fail;
+            }
+        }
+    }
+    if (mt->info.n_gdn_layers > 0) {
+        uint64_t c6 = 0ULL, z4 = 0ULL, nv4 = 0ULL, gsum = 0ULL, dk_b = 0ULL, pool_b = 0ULL;
+        if (!lt_u64_mul(6ULL, (uint64_t)gdn_c, &c6) ||
+            !lt_u64_mul(4ULL, (uint64_t)gdn_z, &z4) ||
+            !lt_u64_mul(4ULL, (uint64_t)gdn_nv, &nv4) ||
+            !lt_u64_add(c6, z4, &gsum) ||
+            !lt_u64_add(gsum, nv4, &gsum) ||
+            !lt_u64_mul3((uint64_t)Tmax, gsum, sizeof(float), &term) ||
+            !lt_u64_add(work_bytes, term, &work_bytes) ||
+            !lt_u64_mul((uint64_t)gdn_dk, sizeof(float), &dk_b) ||
+            !lt_u64_add(work_bytes, dk_b, &work_bytes) ||
+            !lt_u64_mul3((uint64_t)mt->n_threads, (uint64_t)gdn_t_floats, sizeof(float), &pool_b) ||
+            !lt_u64_add(work_bytes, pool_b, &work_bytes)) {
+            lt_set_err(err, err_cap, "tripi_lora_train: GDN workspace budget overflow");
+            goto fail;
+        }
+    }
+    {
+        uint64_t v_plus_2h = 0ULL, two_h = 0ULL, head_b = 0ULL;
+        if (!lt_u64_mul4(2ULL, (uint64_t)Tmax, (uint64_t)cfg->rank, sizeof(float), &term) ||
+            !lt_u64_add(work_bytes, term, &work_bytes) ||
+            !lt_u64_mul3((uint64_t)mt->n_threads + (uint64_t)LT_BWD_ROW_TILE, (uint64_t)max_K, sizeof(float), &term) ||
+            !lt_u64_add(work_bytes, term, &work_bytes) ||
+            !lt_u64_mul(2ULL, (uint64_t)H, &two_h) ||
+            !lt_u64_add((uint64_t)V, two_h, &v_plus_2h) ||
+            !lt_u64_mul3((uint64_t)LT_HEAD_TOK_CHUNK, v_plus_2h, sizeof(float), &head_b) ||
+            !lt_u64_add(work_bytes, head_b, &work_bytes)) {
+            lt_set_err(err, err_cap, "tripi_lora_train: tail workspace budget overflow");
+            goto fail;
+        }
+    }
+
+    uint64_t total_rss_est = 0ULL;
+    if (!lt_u64_add(work_bytes, mmap_bytes, &total_rss_est)) {
+        lt_set_err(err, err_cap, "tripi_lora_train: total RSS budget overflow");
+        goto fail;
+    }
+
+    uint64_t ram_cap = (cfg->max_ram_bytes > 0) ? cfg->max_ram_bytes : TRIPI_LORA_MODEL_DEFAULT_MAX_RAM;
+    mt->info.num_lora_pairs      = n_pairs;
+    mt->info.trainable_params    = total_param_elems;
+    mt->info.working_ram_bytes   = work_bytes;
+    mt->info.total_rss_est_bytes = total_rss_est;
+
+    if (mt->info.total_rss_est_bytes > ram_cap) {
+        lt_set_err(err, err_cap,
+                   "tripi_lora_train: RAM budget exceeded (est_rss=%llu B [mmap=%llu + work=%llu] > cap=%llu B)",
+                   (unsigned long long)mt->info.total_rss_est_bytes,
+                   (unsigned long long)mmap_bytes,
+                   (unsigned long long)work_bytes,
+                   (unsigned long long)ram_cap);
+        goto fail;
+    }
+
+    /* Phase 2 (budget admitted): allocate out_norm, layer array, norms, biases & GDN vectors */
+    {
+        size_t out_norm_ne = 0u;
+        mt->out_norm = tripi_gguf_alloc_f32(mt->gguf, "output_norm.weight", &out_norm_ne);
+        if (!mt->out_norm || out_norm_ne != (size_t)H) {
+            lt_set_err(err, err_cap, "tripi_lora_train: invalid output_norm.weight (ne=%zu, expected %d)",
+                       out_norm_ne, H);
+            goto fail;
+        }
+    }
+
+    mt->layers = (LtModelLayer *)calloc((size_t)nl, sizeof(LtModelLayer));
+    if (!mt->layers) {
+        lt_set_err(err, err_cap, "tripi_lora_train: OOM allocating layers");
+        goto fail;
+    }
 
     for (int32_t l = 0; l < nl; l++) {
         LtModelLayer *L = &mt->layers[l];
         for (int s = 0; s < TRIPI_LORA_SLOT_COUNT; s++) L->lora_idx[s] = -1;
 
-        L->attn_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_norm.weight", l);
-        L->ffn_norm  = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.ffn_norm.weight", l);
+        size_t an_ne = 0u, fn_ne = 0u;
+        L->attn_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, &an_ne, "blk.%d.attn_norm.weight", l);
+        L->ffn_norm  = tripi_gguf_alloc_f32_fmt(mt->gguf, &fn_ne, "blk.%d.ffn_norm.weight", l);
         if (!L->ffn_norm) {
-            L->ffn_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.post_attention_norm.weight", l);
+            L->ffn_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, &fn_ne, "blk.%d.post_attention_norm.weight", l);
         }
-        if (!L->attn_norm || !L->ffn_norm) {
-            lt_set_err(err, err_cap, "tripi_lora_train: missing norm weights at layer %d", l);
+        if (!L->attn_norm || !L->ffn_norm || an_ne != (size_t)H || fn_ne != (size_t)H) {
+            lt_set_err(err, err_cap, "tripi_lora_train: missing/invalid norm weights at layer %d", l);
             goto fail;
         }
 
@@ -3130,7 +3526,6 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
         L->is_gdn = is_gdn;
 
         if (is_gdn) {
-            mt->info.n_gdn_layers++;
             const TriPiGgufTensor *tqkv = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_qkv.weight", l);
             const TriPiGgufTensor *tgat = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_gate.weight", l);
             const TriPiGgufTensor *tqz  = (!tqkv || !tgat)
@@ -3142,8 +3537,8 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
                 ? tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ssm_beta_alpha.weight", l) : NULL;
 
             if (tqkv && tgat) {
-                if (lt_bind_mat(tqkv, gdn_c, H, NULL, &L->w_qkv, "attn_qkv.weight", err, err_cap) != 0 ||
-                    lt_bind_mat(tgat, gdn_z, H, NULL, &L->w_z,   "attn_gate.weight", err, err_cap) != 0) {
+                if (lt_bind_mat(tqkv, gdn_c, H, NULL, 0u, &L->w_qkv, "attn_qkv.weight", err, err_cap) != 0 ||
+                    lt_bind_mat(tgat, gdn_z, H, NULL, 0u, &L->w_z,   "attn_gate.weight", err, err_cap) != 0) {
                     goto fail;
                 }
             } else if (tqz) {
@@ -3157,8 +3552,8 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
             }
 
             if (ta && tb) {
-                if (lt_bind_mat(ta, gdn_nv, H, NULL, &L->w_alpha, "ssm_alpha.weight", err, err_cap) != 0 ||
-                    lt_bind_mat(tb, gdn_nv, H, NULL, &L->w_beta,  "ssm_beta.weight",  err, err_cap) != 0) {
+                if (lt_bind_mat(ta, gdn_nv, H, NULL, 0u, &L->w_alpha, "ssm_alpha.weight", err, err_cap) != 0 ||
+                    lt_bind_mat(tb, gdn_nv, H, NULL, 0u, &L->w_beta,  "ssm_beta.weight",  err, err_cap) != 0) {
                     goto fail;
                 }
             } else if (tba) {
@@ -3172,7 +3567,7 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
                 goto fail;
             }
 
-            if (lt_bind_mat(tout, H, gdn_z, NULL, &L->w_out, "ssm_out.weight", err, err_cap) != 0) {
+            if (lt_bind_mat(tout, H, gdn_z, NULL, 0u, &L->w_out, "ssm_out.weight", err, err_cap) != 0) {
                 goto fail;
             }
 
@@ -3191,18 +3586,49 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
             L->ssm_dt_bias = tripi_gguf_alloc_f32_fmt(mt->gguf, &nb_ne, "blk.%d.ssm_dt.bias", l);
             L->ssm_norm    = tripi_gguf_alloc_f32_fmt(mt->gguf, &nn_ne, "blk.%d.ssm_norm.weight", l);
             if (!L->ssm_a || !L->ssm_dt_bias || !L->ssm_norm ||
-                (int32_t)na_ne != gdn_nv || (int32_t)nb_ne != gdn_nv || (int32_t)nn_ne != gdn_dv) {
+                na_ne != (size_t)gdn_nv || nb_ne != (size_t)gdn_nv || nn_ne != (size_t)gdn_dv) {
                 lt_set_err(err, err_cap, "tripi_lora_train: missing/invalid GDN ssm params at layer %d", l);
                 goto fail;
             }
         } else {
-            mt->info.n_attn_layers++;
-            L->q_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_q_norm.weight", l);
-            L->k_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_k_norm.weight", l);
-            L->bq = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_q.bias", l);
-            L->bk = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_k.bias", l);
-            L->bv = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_v.bias", l);
-            L->bo = tripi_gguf_alloc_f32_fmt(mt->gguf, NULL, "blk.%d.attn_output.bias", l);
+            size_t qn_ne = 0u, kn_ne = 0u, bq_ne = 0u, bk_ne = 0u, bv_ne = 0u, bo_ne = 0u;
+            const TriPiGgufTensor *t_qn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q_norm.weight", l);
+            const TriPiGgufTensor *t_kn = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_k_norm.weight", l);
+            const TriPiGgufTensor *t_bq = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q.bias", l);
+            const TriPiGgufTensor *t_bk = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_k.bias", l);
+            const TriPiGgufTensor *t_bv = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_v.bias", l);
+            const TriPiGgufTensor *t_bo = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_output.bias", l);
+
+            if (t_qn) {
+                L->q_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, &qn_ne, "blk.%d.attn_q_norm.weight", l);
+                if (!L->q_norm || qn_ne != (size_t)HD) {
+                    lt_set_err(err, err_cap, "tripi_lora_train: invalid attn_q_norm.weight at layer %d", l);
+                    goto fail;
+                }
+            }
+            if (t_kn) {
+                L->k_norm = tripi_gguf_alloc_f32_fmt(mt->gguf, &kn_ne, "blk.%d.attn_k_norm.weight", l);
+                if (!L->k_norm || kn_ne != (size_t)HD) {
+                    lt_set_err(err, err_cap, "tripi_lora_train: invalid attn_k_norm.weight at layer %d", l);
+                    goto fail;
+                }
+            }
+            if (t_bq) {
+                L->bq = tripi_gguf_alloc_f32_fmt(mt->gguf, &bq_ne, "blk.%d.attn_q.bias", l);
+                if (!L->bq) { lt_set_err(err, err_cap, "tripi_lora_train: OOM loading attn_q.bias"); goto fail; }
+            }
+            if (t_bk) {
+                L->bk = tripi_gguf_alloc_f32_fmt(mt->gguf, &bk_ne, "blk.%d.attn_k.bias", l);
+                if (!L->bk) { lt_set_err(err, err_cap, "tripi_lora_train: OOM loading attn_k.bias"); goto fail; }
+            }
+            if (t_bv) {
+                L->bv = tripi_gguf_alloc_f32_fmt(mt->gguf, &bv_ne, "blk.%d.attn_v.bias", l);
+                if (!L->bv) { lt_set_err(err, err_cap, "tripi_lora_train: OOM loading attn_v.bias"); goto fail; }
+            }
+            if (t_bo) {
+                L->bo = tripi_gguf_alloc_f32_fmt(mt->gguf, &bo_ne, "blk.%d.attn_output.bias", l);
+                if (!L->bo) { lt_set_err(err, err_cap, "tripi_lora_train: OOM loading attn_output.bias"); goto fail; }
+            }
 
             const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q.weight", l);
             const TriPiGgufTensor *tk = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_k.weight", l);
@@ -3211,15 +3637,14 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
 
             int32_t q_out = q_dim;
             if (fam == TRIPI_LORA_MODEL_HYBRID_GDN && tq && tq->ndims == 2 &&
-                (int64_t)tq->dims[1] == (int64_t)(2 * q_dim)) {
+                (int64_t)tq->dims[1] == 2LL * (int64_t)q_dim) {
                 L->attn_q_gated = true;
-                any_attn_gated = true;
                 q_out = 2 * q_dim;
             }
-            if (lt_bind_mat(tq, q_out,  H,     L->bq, &L->wq, "attn_q.weight",      err, err_cap) != 0 ||
-                lt_bind_mat(tk, kv_dim, H,     L->bk, &L->wk, "attn_k.weight",      err, err_cap) != 0 ||
-                lt_bind_mat(tv, kv_dim, H,     L->bv, &L->wv, "attn_v.weight",      err, err_cap) != 0 ||
-                lt_bind_mat(to, H,      q_dim, L->bo, &L->wo, "attn_output.weight", err, err_cap) != 0) {
+            if (lt_bind_mat(tq, q_out,  H,     L->bq, bq_ne, &L->wq, "attn_q.weight",      err, err_cap) != 0 ||
+                lt_bind_mat(tk, kv_dim, H,     L->bk, bk_ne, &L->wk, "attn_k.weight",      err, err_cap) != 0 ||
+                lt_bind_mat(tv, kv_dim, H,     L->bv, bv_ne, &L->wv, "attn_v.weight",      err, err_cap) != 0 ||
+                lt_bind_mat(to, H,      q_dim, L->bo, bo_ne, &L->wo, "attn_output.weight", err, err_cap) != 0) {
                 goto fail;
             }
         }
@@ -3227,107 +3652,11 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
         const TriPiGgufTensor *tg = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ffn_gate.weight", l);
         const TriPiGgufTensor *tu = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ffn_up.weight", l);
         const TriPiGgufTensor *td = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.ffn_down.weight", l);
-        if (lt_bind_mat(tg, FF, H,  NULL, &L->w_gate, "ffn_gate.weight", err, err_cap) != 0 ||
-            lt_bind_mat(tu, FF, H,  NULL, &L->w_up,   "ffn_up.weight",   err, err_cap) != 0 ||
-            lt_bind_mat(td, H,  FF, NULL, &L->w_down, "ffn_down.weight", err, err_cap) != 0) {
+        if (lt_bind_mat(tg, FF, H,  NULL, 0u, &L->w_gate, "ffn_gate.weight", err, err_cap) != 0 ||
+            lt_bind_mat(tu, FF, H,  NULL, 0u, &L->w_up,   "ffn_up.weight",   err, err_cap) != 0 ||
+            lt_bind_mat(td, H,  FF, NULL, 0u, &L->w_down, "ffn_down.weight", err, err_cap) != 0) {
             goto fail;
         }
-    }
-
-    /* Enumerate trainable LoRA pairs and estimate peak working RAM BEFORE allocation */
-    int32_t n_pairs = 0;
-    uint64_t total_param_elems = 0;
-    for (int32_t l = l_start; l <= l_end; l++) {
-        const LtModelLayer *L = &mt->layers[l];
-        const TriPiLoraSlot slots_order[] = {
-            TRIPI_LORA_Q, TRIPI_LORA_K, TRIPI_LORA_V, TRIPI_LORA_O,
-            TRIPI_LORA_ALPHA, TRIPI_LORA_BETA,
-            TRIPI_LORA_FFN_GATE, TRIPI_LORA_FFN_UP, TRIPI_LORA_FFN_DOWN
-        };
-        for (size_t si = 0; si < sizeof(slots_order) / sizeof(slots_order[0]); si++) {
-            TriPiLoraSlot s = slots_order[si];
-            if ((cfg->target_slot_mask & (1u << (unsigned)s)) == 0u) continue;
-            if (!lt_pair_peft_module_name(L->is_gdn, s)) continue;
-            int32_t in_d = 0, out_d = 0;
-            if (L->is_gdn) {
-                switch (s) {
-                    case TRIPI_LORA_Q:        in_d = H;     out_d = gdn_c;  break;
-                    case TRIPI_LORA_K:        in_d = H;     out_d = gdn_z;  break;
-                    case TRIPI_LORA_ALPHA:    in_d = H;     out_d = gdn_nv; break;
-                    case TRIPI_LORA_BETA:     in_d = H;     out_d = gdn_nv; break;
-                    case TRIPI_LORA_O:        in_d = gdn_z; out_d = H;      break;
-                    case TRIPI_LORA_FFN_GATE: in_d = H;     out_d = FF;     break;
-                    case TRIPI_LORA_FFN_UP:   in_d = H;     out_d = FF;     break;
-                    case TRIPI_LORA_FFN_DOWN: in_d = FF;    out_d = H;      break;
-                    default: continue;
-                }
-            } else {
-                switch (s) {
-                    case TRIPI_LORA_Q:        in_d = H;     out_d = L->attn_q_gated ? (2 * q_dim) : q_dim; break;
-                    case TRIPI_LORA_K:        in_d = H;     out_d = kv_dim; break;
-                    case TRIPI_LORA_V:        in_d = H;     out_d = kv_dim; break;
-                    case TRIPI_LORA_O:        in_d = q_dim; out_d = H;      break;
-                    case TRIPI_LORA_FFN_GATE: in_d = H;     out_d = FF;     break;
-                    case TRIPI_LORA_FFN_UP:   in_d = H;     out_d = FF;     break;
-                    case TRIPI_LORA_FFN_DOWN: in_d = FF;    out_d = H;      break;
-                    default: continue;
-                }
-            }
-            total_param_elems += (uint64_t)cfg->rank * (uint64_t)in_d + (uint64_t)out_d * (uint64_t)cfg->rank;
-            n_pairs++;
-        }
-    }
-    if (n_pairs == 0) {
-        lt_set_err(err, err_cap, "tripi_lora_train: no trainable LoRA pairs matched --target-modules/--layers");
-        goto fail;
-    }
-
-    const int32_t Tmax = cfg->seq_len;
-    const int32_t C_chk = mt->cfg.gdn_chunk_size;
-    const int32_t max_n_chk = (Tmax + C_chk - 1) / C_chk;
-    size_t gdn_t_floats = 0;
-    if (mt->info.n_gdn_layers > 0) {
-        size_t s_el = (size_t)gdn_dv * (size_t)gdn_dk;
-        gdn_t_floats = ((size_t)max_n_chk + (size_t)C_chk + 2u) * s_el
-                     + (size_t)(4 * C_chk + 5) * (size_t)gdn_dv;
-    }
-    mt->gdn_thread_floats = gdn_t_floats;
-
-    /* Compute exact working RAM budget before heap allocation */
-    uint64_t work_bytes = total_param_elems * 4ULL * sizeof(float); /* A,B + dA,dB + m + v */
-    work_bytes += (uint64_t)(nl + 1) * (uint64_t)Tmax * (uint64_t)H * sizeof(float); /* ckpt_x */
-    work_bytes += 6ULL * (uint64_t)Tmax * (uint64_t)H * sizeof(float);               /* h/x/o/d */
-    work_bytes += 6ULL * (uint64_t)Tmax * (uint64_t)FF * sizeof(float);              /* FFN */
-    if (mt->info.n_attn_layers > 0) {
-        work_bytes += (uint64_t)Tmax * (uint64_t)(7 * q_dim + 5 * kv_dim) * sizeof(float);
-        work_bytes += (uint64_t)HD * sizeof(float);
-        if (any_attn_gated) {
-            work_bytes += (uint64_t)Tmax * (uint64_t)(6 * q_dim) * sizeof(float);
-        }
-    }
-    if (mt->info.n_gdn_layers > 0) {
-        work_bytes += (uint64_t)Tmax * (uint64_t)(6 * gdn_c + 4 * gdn_z + 4 * gdn_nv) * sizeof(float);
-        work_bytes += (uint64_t)gdn_dk * sizeof(float);
-        work_bytes += (uint64_t)mt->n_threads * (uint64_t)gdn_t_floats * sizeof(float);
-    }
-    work_bytes += 2ULL * (uint64_t)Tmax * (uint64_t)cfg->rank * sizeof(float);
-    work_bytes += ((uint64_t)mt->n_threads + LT_BWD_ROW_TILE) * (uint64_t)max_K * sizeof(float);
-    work_bytes += (uint64_t)LT_HEAD_TOK_CHUNK * ((uint64_t)V + 2ULL * (uint64_t)H) * sizeof(float);
-
-    uint64_t ram_cap = (cfg->max_ram_bytes > 0) ? cfg->max_ram_bytes : TRIPI_LORA_MODEL_DEFAULT_MAX_RAM;
-    mt->info.num_lora_pairs      = n_pairs;
-    mt->info.trainable_params    = total_param_elems;
-    mt->info.working_ram_bytes   = work_bytes;
-    mt->info.total_rss_est_bytes = work_bytes + mmap_bytes;
-
-    if (mt->info.total_rss_est_bytes > ram_cap) {
-        lt_set_err(err, err_cap,
-                   "tripi_lora_train: RAM budget exceeded (est_rss=%llu B [mmap=%llu + work=%llu] > cap=%llu B)",
-                   (unsigned long long)mt->info.total_rss_est_bytes,
-                   (unsigned long long)mmap_bytes,
-                   (unsigned long long)work_bytes,
-                   (unsigned long long)ram_cap);
-        goto fail;
     }
 
     /* Allocate and initialize trainable LoRA pairs deterministically */

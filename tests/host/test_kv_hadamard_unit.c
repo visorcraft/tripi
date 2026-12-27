@@ -962,6 +962,112 @@ static void test_had4_fp16_clamp_nonfinite_and_subnormal_rounding(void) {
     }
 }
 
+static int count_self_maps_lines(void) {
+#if defined(__linux__)
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) return -1;
+    int lines = 0;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), fp) != NULL) lines++;
+    fclose(fp);
+    return lines;
+#else
+    return -1;
+#endif
+}
+
+static void test_m5_reinit_transactional_and_oom_preserves_cache(void) {
+    /* 1. Repeated in-place re-init on same address must unmap ALL 6 old buffers
+     *    (k/v_sink + k/v_cold + k/v_hot) with zero VMA/anon-mmap leak! */
+    TriPiKvHybridCache cache;
+    memset(&cache, 0, sizeof(cache));
+    float row_k[2 * 64], row_v[2 * 64], out_k[2 * 64], out_v[2 * 64];
+    for (int i = 0; i < 2 * 64; i++) {
+        row_k[i] = 0.05f * (float)(i + 1);
+        row_v[i] = -0.04f * (float)(i + 1);
+    }
+
+    /* Warm up once so any initial runtime mappings settle */
+    CHECK(tripi_kv_hybrid_init_ex(&cache, 2u, 64u, 64u, 8u, 16u,
+                                  TRIPI_KV_HAD4, TRIPI_KV_HAD4) == 0,
+          "M5: initial init_ex");
+    int maps_before = count_self_maps_lines();
+
+    for (int iter = 0; iter < 50; iter++) {
+        uint32_t cap = (iter % 2 == 0) ? 96u : 64u;
+        uint32_t sc  = (iter % 3 == 0) ? 8u  : 4u;
+        uint32_t rc  = (iter % 2 == 0) ? 24u : 16u;
+        CHECK(tripi_kv_hybrid_init_ex(&cache, 2u, 64u, cap, sc, rc,
+                                      TRIPI_KV_HAD4, TRIPI_KV_HAD4) == 0,
+              "M5: re-init iteration %d", iter);
+        CHECK(tripi_kv_hybrid_write_row(&cache, 0u, row_k, row_v) == 0,
+              "M5: write after re-init %d", iter);
+    }
+    int maps_after = count_self_maps_lines();
+    if (maps_before > 0 && maps_after > 0) {
+        /* Without unmapping cold+hot on re-init, 50 iterations leak ~200 VMAs. */
+        CHECK(maps_after - maps_before < 20,
+              "M5: re-init leaked anon-mmap VMAs (before=%d after=%d delta=%d)",
+              maps_before, maps_after, maps_after - maps_before);
+    }
+
+    /* 2. Transactional preservation on invalid args (-1) AND OOM (-2) [B-E4]:
+     *    Populate sink [0..3], cold [4..7], hot [8..11], then fail re-init! */
+    CHECK(tripi_kv_hybrid_init_ex(&cache, 2u, 64u, 16u, 4u, 4u,
+                                  TRIPI_KV_Q8_0, TRIPI_KV_Q8_0) == 0,
+          "M5/B-E4: init populated cache");
+    for (uint32_t pos = 0u; pos < 12u; pos++) {
+        for (int i = 0; i < 2 * 64; i++) {
+            row_k[i] = (float)(pos + 1u) + 0.01f * (float)i;
+            row_v[i] = -((float)(pos + 1u) + 0.02f * (float)i);
+        }
+        CHECK(tripi_kv_hybrid_write_row(&cache, pos, row_k, row_v) == 0,
+              "M5/B-E4: populate row %u", pos);
+    }
+    const TriPiKvHybridCache saved_hdr = cache;
+    const size_t saved_mem = tripi_kv_hybrid_memory_bytes(&cache);
+    CHECK(cache.len == 12u && cache.cold_len == 4u, "M5/B-E4: pre-failure len/cold_len");
+
+    /* Invalid-arg re-init must return -1 and leave existing *cache & side-state untouched */
+    CHECK(tripi_kv_hybrid_init_ex(&cache, 2u, 0u, 16u, 4u, 4u,
+                                  TRIPI_KV_Q8_0, TRIPI_KV_Q8_0) == -1,
+          "M5: invalid-arg re-init returns -1");
+    CHECK(memcmp(&cache, &saved_hdr, sizeof(cache)) == 0 &&
+          tripi_kv_hybrid_memory_bytes(&cache) == saved_mem,
+          "M5: invalid-arg re-init leaves cache & side-state untouched");
+
+    /* B-E4 OOM case A: cold allocation fails mmap -> returns -2, preserves old cache */
+    CHECK(tripi_kv_hybrid_init_ex(&cache, 1u << 18, 128u, 1u << 26, 0u, 0u,
+                                  TRIPI_KV_Q8_0, TRIPI_KV_Q8_0) == -2,
+          "B-E4: huge cold anon-mmap triggers OOM (-2)");
+    CHECK(memcmp(&cache, &saved_hdr, sizeof(cache)) == 0 &&
+          tripi_kv_hybrid_memory_bytes(&cache) == saved_mem,
+          "B-E4: cold OOM preserves existing cache struct & side-state");
+
+    /* B-E4 OOM case B: cold alloc succeeds (1 token), hot alloc fails mmap -> unwinds new cold & preserves old cache! */
+    CHECK(tripi_kv_hybrid_init_ex(&cache, 1u << 16, 64u, (1u << 26) + 2u, 1u, 1u << 26,
+                                  TRIPI_KV_Q8_0, TRIPI_KV_Q8_0) == -2,
+          "B-E4: partial alloc (cold ok, hot huge) triggers OOM (-2)");
+    CHECK(memcmp(&cache, &saved_hdr, sizeof(cache)) == 0 &&
+          tripi_kv_hybrid_memory_bytes(&cache) == saved_mem,
+          "B-E4: partial OOM preserves existing cache struct & side-state");
+
+    /* Verify ALL 12 rows (sink 0..3, cold 4..7, hot 8..11) still read back accurately! */
+    for (uint32_t pos = 0u; pos < 12u; pos++) {
+        CHECK(tripi_kv_hybrid_read_row(&cache, pos, out_k, out_v) == 0,
+              "B-E4: read preserved row %u after failed re-inits", pos);
+        float exp_k0 = (float)(pos + 1u);
+        float exp_v0 = -(float)(pos + 1u);
+        CHECK(fabsf(out_k[0] - exp_k0) < 0.25f && fabsf(out_v[0] - exp_v0) < 0.25f,
+              "B-E4: preserved row %u values intact (got k=%.3f v=%.3f want %.1f/%.1f)",
+              pos, out_k[0], out_v[0], exp_k0, exp_v0);
+    }
+
+    tripi_kv_hybrid_free(&cache);
+    CHECK(cache.k_cold_data == NULL && cache.k_hot_data == NULL && cache.len == 0u,
+          "M5: final free zeroes cache cleanly");
+}
+
 int main(void) {
     test_enums_and_sizes();
     test_fwht_properties();
@@ -975,6 +1081,7 @@ int main(void) {
     test_abi_layout_and_legacy_no_sink_theft();
     test_had4_fp16_clamp_nonfinite_and_subnormal_rounding();
     test_lazy_anon_kv_rss_and_dontneed();
+    test_m5_reinit_transactional_and_oom_preserves_cache();
     test_error_handling();
 
     printf("test_kv_hadamard_unit: %d passed, %d failed\n", g_pass, g_fail);

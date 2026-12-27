@@ -1056,6 +1056,10 @@ static void kv_axpy_bf16(float *o, float weight, const uint16_t *v_bf16, uint32_
 typedef struct {
     const TriPiKvHybridCache *key;
     uint32_t                  sink_cap;
+    uint8_t                  *k_cold_data;
+    uint8_t                  *v_cold_data;
+    uint16_t                 *k_hot_data;
+    uint16_t                 *v_hot_data;
     uint16_t                 *k_sink_data;
     uint16_t                 *v_sink_data;
     size_t                    k_sink_bytes;
@@ -1091,53 +1095,89 @@ static inline size_t kv_ext_hash_idx(const TriPiKvHybridCache *key, size_t cap) 
     return (size_t)h & (cap - 1u);
 }
 
-static int kv_ext_rehash_locked(size_t new_cap) {
-    KvHybridExt *ntab = (KvHybridExt *)calloc(new_cap, sizeof(*ntab));
-    if (!ntab) return -2;
-    size_t mask = new_cap - 1u;
-    for (size_t i = 0u; i < g_hybrid_ext_cap; i++) {
-        if (!g_hybrid_ext_tab[i].key) continue;
-        size_t pos = kv_ext_hash_idx(g_hybrid_ext_tab[i].key, new_cap);
-        while (ntab[pos].key != NULL) {
-            pos = (pos + 1u) & mask;
-        }
-        ntab[pos] = g_hybrid_ext_tab[i];
-    }
-    free(g_hybrid_ext_tab);
-    g_hybrid_ext_tab = ntab;
-    g_hybrid_ext_cap = new_cap;
-    return 0;
+static void kv_ext_unmap_all(const KvHybridExt *ext) {
+    if (!ext) return;
+    tripi_anon_kv_free(ext->k_cold_data, ext->k_cold_map_bytes);
+    tripi_anon_kv_free(ext->v_cold_data, ext->v_cold_map_bytes);
+    tripi_anon_kv_free(ext->k_hot_data,  ext->k_hot_map_bytes);
+    tripi_anon_kv_free(ext->v_hot_data,  ext->v_hot_map_bytes);
+    tripi_anon_kv_free(ext->k_sink_data, ext->k_sink_map_bytes);
+    tripi_anon_kv_free(ext->v_sink_data, ext->v_sink_map_bytes);
 }
 
 static int kv_ext_put(const TriPiKvHybridCache *key, const KvHybridExt *val,
                       KvHybridExt *out_old, int *out_replaced) {
     if (out_replaced) *out_replaced = 0;
-    kv_ext_lock();
-    if (g_hybrid_ext_cap == 0u || (g_hybrid_ext_len + 1u) * 2u > g_hybrid_ext_cap) {
-        size_t new_cap = (g_hybrid_ext_cap == 0u) ? 16u : (g_hybrid_ext_cap * 2u);
-        if (new_cap < g_hybrid_ext_cap || kv_ext_rehash_locked(new_cap) != 0) {
-            kv_ext_unlock();
-            return -2;
+    KvHybridExt *spare_tab = NULL;
+    size_t spare_cap = 0u;
+    KvHybridExt *old_tab_to_free = NULL;
+
+    for (;;) {
+        kv_ext_lock();
+        /* In-place replacement of an existing entry never needs table growth. */
+        if (g_hybrid_ext_cap > 0u) {
+            size_t mask = g_hybrid_ext_cap - 1u;
+            size_t pos = kv_ext_hash_idx(key, g_hybrid_ext_cap);
+            while (g_hybrid_ext_tab[pos].key != NULL) {
+                if (g_hybrid_ext_tab[pos].key == key) {
+                    if (out_old) *out_old = g_hybrid_ext_tab[pos];
+                    if (out_replaced) *out_replaced = 1;
+                    g_hybrid_ext_tab[pos] = *val;
+                    g_hybrid_ext_tab[pos].key = key;
+                    kv_ext_unlock();
+                    free(spare_tab);
+                    return 0;
+                }
+                pos = (pos + 1u) & mask;
+            }
         }
-    }
-    size_t mask = g_hybrid_ext_cap - 1u;
-    size_t pos = kv_ext_hash_idx(key, g_hybrid_ext_cap);
-    while (g_hybrid_ext_tab[pos].key != NULL) {
-        if (g_hybrid_ext_tab[pos].key == key) {
-            if (out_old) *out_old = g_hybrid_ext_tab[pos];
-            if (out_replaced) *out_replaced = 1;
-            g_hybrid_ext_tab[pos] = *val;
-            g_hybrid_ext_tab[pos].key = key;
-            kv_ext_unlock();
-            return 0;
+
+        /* Grow table with pre-allocation strictly OUTSIDE the spinlock. */
+        if (g_hybrid_ext_cap == 0u || (g_hybrid_ext_len + 1u) * 2u > g_hybrid_ext_cap) {
+            size_t need_cap = (g_hybrid_ext_cap == 0u) ? 16u : (g_hybrid_ext_cap * 2u);
+            if (need_cap < g_hybrid_ext_cap || need_cap > SIZE_MAX / sizeof(KvHybridExt)) {
+                kv_ext_unlock();
+                free(spare_tab);
+                return -2;
+            }
+            if (!spare_tab || spare_cap < need_cap) {
+                kv_ext_unlock();
+                free(spare_tab);
+                spare_tab = (KvHybridExt *)calloc(need_cap, sizeof(*spare_tab));
+                if (!spare_tab) return -2;
+                spare_cap = need_cap;
+                continue;
+            }
+            size_t nmask = spare_cap - 1u;
+            for (size_t i = 0u; i < g_hybrid_ext_cap; i++) {
+                if (!g_hybrid_ext_tab[i].key) continue;
+                size_t npos = kv_ext_hash_idx(g_hybrid_ext_tab[i].key, spare_cap);
+                while (spare_tab[npos].key != NULL) {
+                    npos = (npos + 1u) & nmask;
+                }
+                spare_tab[npos] = g_hybrid_ext_tab[i];
+            }
+            old_tab_to_free  = g_hybrid_ext_tab;
+            g_hybrid_ext_tab = spare_tab;
+            g_hybrid_ext_cap = spare_cap;
+            spare_tab        = NULL;
+            spare_cap        = 0u;
         }
-        pos = (pos + 1u) & mask;
+
+        size_t mask = g_hybrid_ext_cap - 1u;
+        size_t pos = kv_ext_hash_idx(key, g_hybrid_ext_cap);
+        while (g_hybrid_ext_tab[pos].key != NULL) {
+            pos = (pos + 1u) & mask;
+        }
+        g_hybrid_ext_tab[pos] = *val;
+        g_hybrid_ext_tab[pos].key = key;
+        g_hybrid_ext_len++;
+        kv_ext_unlock();
+
+        free(old_tab_to_free);
+        free(spare_tab);
+        return 0;
     }
-    g_hybrid_ext_tab[pos] = *val;
-    g_hybrid_ext_tab[pos].key = key;
-    g_hybrid_ext_len++;
-    kv_ext_unlock();
-    return 0;
 }
 
 static int kv_ext_snapshot(const TriPiKvHybridCache *key, KvHybridExt *out) {
@@ -1163,6 +1203,7 @@ static int kv_ext_snapshot(const TriPiKvHybridCache *key, KvHybridExt *out) {
 static int kv_ext_remove(const TriPiKvHybridCache *key, KvHybridExt *out) {
     memset(out, 0, sizeof(*out));
     if (!key) return 0;
+    KvHybridExt *tab_to_free = NULL;
     kv_ext_lock();
     if (g_hybrid_ext_cap == 0u) {
         kv_ext_unlock();
@@ -1186,11 +1227,12 @@ static int kv_ext_remove(const TriPiKvHybridCache *key, KvHybridExt *out) {
             memset(&g_hybrid_ext_tab[hole], 0, sizeof(g_hybrid_ext_tab[hole]));
             g_hybrid_ext_len--;
             if (g_hybrid_ext_len == 0u) {
-                free(g_hybrid_ext_tab);
+                tab_to_free      = g_hybrid_ext_tab;
                 g_hybrid_ext_tab = NULL;
                 g_hybrid_ext_cap = 0u;
             }
             kv_ext_unlock();
+            free(tab_to_free);
             return 1;
         }
         pos = (pos + 1u) & mask;
@@ -1264,8 +1306,10 @@ int tripi_kv_hybrid_init_ex(
         sink_bytes = (size_t)eff_sink * bf16_tok_bytes;
     }
 
-    uint8_t  *k_cold_data = NULL, *v_cold_data = NULL;
-    uint16_t *k_hot_data  = NULL, *v_hot_data  = NULL;
+    // Build new cache and side-state transactionally in local temps so ANY
+    // error leaves caller's existing *cache and side-state untouched.
+    TriPiKvHybridCache tmp;
+    memset(&tmp, 0, sizeof(tmp));
     KvHybridExt ext;
     memset(&ext, 0, sizeof(ext));
     ext.sink_cap     = eff_sink;
@@ -1273,14 +1317,14 @@ int tripi_kv_hybrid_init_ex(
     ext.v_sink_bytes = sink_bytes;
 
     if (cold_cap > 0u) {
-        k_cold_data = (uint8_t *)tripi_anon_kv_alloc(k_cold_bytes, &ext.k_cold_map_bytes);
-        v_cold_data = (uint8_t *)tripi_anon_kv_alloc(v_cold_bytes, &ext.v_cold_map_bytes);
-        if (!k_cold_data || !v_cold_data) goto oom;
+        ext.k_cold_data = (uint8_t *)tripi_anon_kv_alloc(k_cold_bytes, &ext.k_cold_map_bytes);
+        ext.v_cold_data = (uint8_t *)tripi_anon_kv_alloc(v_cold_bytes, &ext.v_cold_map_bytes);
+        if (!ext.k_cold_data || !ext.v_cold_data) goto oom;
     }
     if (eff_recent > 0u) {
-        k_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &ext.k_hot_map_bytes);
-        v_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &ext.v_hot_map_bytes);
-        if (!k_hot_data || !v_hot_data) goto oom;
+        ext.k_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &ext.k_hot_map_bytes);
+        ext.v_hot_data = (uint16_t *)tripi_anon_kv_alloc(hot_bytes, &ext.v_hot_map_bytes);
+        if (!ext.k_hot_data || !ext.v_hot_data) goto oom;
     }
     if (eff_sink > 0u) {
         ext.k_sink_data = (uint16_t *)tripi_anon_kv_alloc(sink_bytes, &ext.k_sink_map_bytes);
@@ -1288,46 +1332,41 @@ int tripi_kv_hybrid_init_ex(
         if (!ext.k_sink_data || !ext.v_sink_data) goto oom;
     }
 
+    tmp.kv_heads            = kv_heads;
+    tmp.head_dim            = head_dim;
+    tmp.capacity_tokens     = capacity_tokens;
+    tmp.recent_cap          = eff_recent;
+    tmp.cold_cap            = cold_cap;
+    tmp.k_cold_fmt          = k_cold_fmt;
+    tmp.v_cold_fmt          = v_cold_fmt;
+    tmp.k_cold_data         = ext.k_cold_data;
+    tmp.v_cold_data         = ext.v_cold_data;
+    tmp.k_cold_head_stride  = kh_b;
+    tmp.k_cold_token_stride = k_cold_tok_stride;
+    tmp.k_cold_bytes        = k_cold_bytes;
+    tmp.v_cold_head_stride  = vh_b;
+    tmp.v_cold_token_stride = v_cold_tok_stride;
+    tmp.v_cold_bytes        = v_cold_bytes;
+    tmp.k_hot_data          = ext.k_hot_data;
+    tmp.v_hot_data          = ext.v_hot_data;
+    tmp.hot_head_stride     = (size_t)head_dim;
+    tmp.hot_token_stride    = hot_tok_elems;
+    tmp.k_hot_bytes         = hot_bytes;
+    tmp.v_hot_bytes         = hot_bytes;
+
     KvHybridExt old_ext;
+    memset(&old_ext, 0, sizeof(old_ext));
     int replaced = 0;
     if (kv_ext_put(cache, &ext, &old_ext, &replaced) != 0) goto oom;
     if (replaced) {
-        tripi_anon_kv_free(old_ext.k_sink_data, old_ext.k_sink_map_bytes);
-        tripi_anon_kv_free(old_ext.v_sink_data, old_ext.v_sink_map_bytes);
+        kv_ext_unmap_all(&old_ext);
     }
 
-    memset(cache, 0, sizeof(*cache));
-    cache->kv_heads            = kv_heads;
-    cache->head_dim            = head_dim;
-    cache->capacity_tokens     = capacity_tokens;
-    cache->recent_cap          = eff_recent;
-    cache->cold_cap            = cold_cap;
-    cache->k_cold_fmt          = k_cold_fmt;
-    cache->v_cold_fmt          = v_cold_fmt;
-    cache->k_cold_data         = k_cold_data;
-    cache->v_cold_data         = v_cold_data;
-    cache->k_cold_head_stride  = kh_b;
-    cache->k_cold_token_stride = k_cold_tok_stride;
-    cache->k_cold_bytes        = k_cold_bytes;
-    cache->v_cold_head_stride  = vh_b;
-    cache->v_cold_token_stride = v_cold_tok_stride;
-    cache->v_cold_bytes        = v_cold_bytes;
-    cache->k_hot_data          = k_hot_data;
-    cache->v_hot_data          = v_hot_data;
-    cache->hot_head_stride     = (size_t)head_dim;
-    cache->hot_token_stride    = hot_tok_elems;
-    cache->k_hot_bytes         = hot_bytes;
-    cache->v_hot_bytes         = hot_bytes;
+    *cache = tmp;
     return 0;
 
 oom:
-    tripi_anon_kv_free(k_cold_data,     ext.k_cold_map_bytes);
-    tripi_anon_kv_free(v_cold_data,     ext.v_cold_map_bytes);
-    tripi_anon_kv_free(k_hot_data,      ext.k_hot_map_bytes);
-    tripi_anon_kv_free(v_hot_data,      ext.v_hot_map_bytes);
-    tripi_anon_kv_free(ext.k_sink_data, ext.k_sink_map_bytes);
-    tripi_anon_kv_free(ext.v_sink_data, ext.v_sink_map_bytes);
-    memset(cache, 0, sizeof(*cache));
+    kv_ext_unmap_all(&ext);
     return -2;
 }
 
@@ -1350,13 +1389,9 @@ int tripi_kv_hybrid_init(
 void tripi_kv_hybrid_free(TriPiKvHybridCache *cache) {
     if (!cache) return;
     KvHybridExt ext;
-    (void)kv_ext_remove(cache, &ext);
-    tripi_anon_kv_free(cache->k_cold_data, ext.k_cold_map_bytes);
-    tripi_anon_kv_free(cache->v_cold_data, ext.v_cold_map_bytes);
-    tripi_anon_kv_free(cache->k_hot_data,  ext.k_hot_map_bytes);
-    tripi_anon_kv_free(cache->v_hot_data,  ext.v_hot_map_bytes);
-    tripi_anon_kv_free(ext.k_sink_data,    ext.k_sink_map_bytes);
-    tripi_anon_kv_free(ext.v_sink_data,    ext.v_sink_map_bytes);
+    if (kv_ext_remove(cache, &ext)) {
+        kv_ext_unmap_all(&ext);
+    }
     memset(cache, 0, sizeof(*cache));
 }
 

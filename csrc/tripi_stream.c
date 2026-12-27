@@ -912,8 +912,14 @@ static void *stream_io_worker(void *arg) {
                 }
                 if ((!skip_blocking_wait && wrc < 0) ||
                     (skip_blocking_wait && wrc < 0 && wrc != -EAGAIN)) {
-                    /* Terminal io_uring wait/peek failure: retire damaged ring and fail all
-                     * in-flight SLOT_LOADING slots so waiters and teardown never hang. */
+                    /* Terminal io_uring wait/peek failure: tear down the ring outside st->mu
+                     * FIRST so the kernel cancels and drains any in-flight SQEs before slots
+                     * become reusable or unmapped, then fail all in-flight SLOT_LOADING slots
+                     * so waiters fall back cleanly to pread without hanging. */
+                    io_uring_queue_exit(&ring);
+                    ring_ok = 0;
+                    poll_armed = 0;
+                    poll_supported = 0;
                     pthread_mutex_lock(&st->mu);
                     for (int idx = 0; idx < 256; idx++) {
                         if (inflight_used[idx]) {
@@ -922,14 +928,10 @@ static void *stream_io_worker(void *arg) {
                         }
                     }
                     in_flight_cnt = 0;
-                    poll_armed = 0;
-                    poll_supported = 0;
                     st->io_uring_inflight = 0;
                     st->uring_active = 0;
                     pthread_cond_broadcast(&st->cv_done);
                     pthread_mutex_unlock(&st->mu);
-                    io_uring_queue_exit(&ring);
-                    ring_ok = 0;
                     continue;
                 }
                 while (wrc == 0 && cqe) {

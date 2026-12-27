@@ -855,6 +855,11 @@ static size_t build_valid_anima_tnpu(uint8_t *buf, size_t cap,
     h->header_bytes    = (uint32_t)sizeof(TriPiAnimaBundleHeader);
     h->nl              = 2;
     h->fmt             = TRIPI_NPU_ANIMA_FMT_Q8;
+    for (int s = 0; s < 4; s++) {
+        h->k_dim[s] = 16;
+        h->n_npu[s] = 16;
+        h->n_cpu[s] = 0;
+    }
     h->pack_bytes      = 4096ULL;
     h->n_bufs          = 3u;
     h->n_relocs        = 1u;
@@ -1084,6 +1089,148 @@ static void test_c4_g4_dma_bounds_and_c8_concurrent_stats_quarantine(void) {
     printf("ok (7) C4 Gemma-4 DMA bounds & C8(a) concurrent atomic quarantine + stats TSan safety\n");
 }
 
+static void test_m6_anima_npu_hardening(void) {
+    uint8_t img[4096];
+    TriPiAnimaBundleHeader *h = NULL;
+    TriPiNpuBufDesc *bufs = NULL;
+    TriPiNpuReloc *relocs = NULL;
+    TriPiAnimaGraphDesc *graphs = NULL;
+    TriPiNpuJobDesc *jobs = NULL;
+    char err[256] = {0};
+
+    /* 1. Undersized bid_x_in / bid_y_out against max_tile * max(k_dim/n_npu) * 4 */
+    size_t sz = build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    /* max_tile=48, k_dim=16 -> 3072B required; shrink to 3071B */
+    bufs[1].nbytes = 3071u;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "M6: undersized bid_x_in rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    bufs[2].nbytes = 3071u;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "M6: undersized bid_y_out rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    h->k_dim[0] = 0;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "M6: zero k_dim rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    h->n_npu[2] = 0;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "M6: zero n_npu rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    h->tiles[0] = 0;
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "M6: zero tile_m in tiles[] rejected");
+
+    build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+    graphs[0].tile_m = 96; /* > max_tile=48 */
+    CHECK(tripi_npu_anima_validate_buffer(img, sz, NULL, err, sizeof(err)) != 0,
+          "M6: graph tile_m > max_tile rejected");
+
+    /* 2. File-open hardening: non-regular FIFO / directory + path truncation */
+    {
+        char tmp_dir[] = "/tmp/tripi_m6_anima_XXXXXX";
+        CHECK(mkdtemp(tmp_dir) != NULL, "M6: mkdtemp");
+
+        /* FIFO at tripi_anima.tnpu must fail immediately without blocking (O_NONBLOCK + S_ISREG) */
+        char tnpu_path[512];
+        snprintf(tnpu_path, sizeof(tnpu_path), "%s/tripi_anima.tnpu", tmp_dir);
+        CHECK(mkfifo(tnpu_path, 0600) == 0, "M6: mkfifo tripi_anima.tnpu");
+        CHECK(tripi_npu_anima_validate_dir(tmp_dir, NULL, err, sizeof(err)) != 0,
+              "M6: validate_dir rejects FIFO tripi_anima.tnpu without hanging");
+        unlink(tnpu_path);
+
+        /* Valid tripi_anima.tnpu + FIFO at L0_npu.bin must fail S_ISREG check without hanging */
+        build_valid_anima_tnpu(img, sizeof(img), &h, &bufs, &relocs, &graphs, &jobs);
+        h->nl = 1;
+        FILE *fp = fopen(tnpu_path, "wb");
+        CHECK(fp != NULL && fwrite(img, 1u, sz, fp) == sz, "M6: write valid tripi_anima.tnpu");
+        fclose(fp);
+        char w0_path[512];
+        snprintf(w0_path, sizeof(w0_path), "%s/L0_npu.bin", tmp_dir);
+        CHECK(mkfifo(w0_path, 0600) == 0, "M6: mkfifo L0_npu.bin");
+        CHECK(tripi_npu_anima_validate_dir(tmp_dir, NULL, err, sizeof(err)) != 0,
+              "M6: validate_dir rejects FIFO L0_npu.bin without hanging");
+        unlink(w0_path);
+
+        /* Overly long directory path triggers snprintf truncation rejection */
+        char long_dir[1100];
+        memset(long_dir, 'a', sizeof(long_dir) - 1u);
+        long_dir[0] = '/';
+        long_dir[sizeof(long_dir) - 1u] = '\0';
+        CHECK(tripi_npu_anima_validate_dir(long_dir, NULL, err, sizeof(err)) != 0,
+              "M6: validate_dir rejects truncated path");
+
+        unlink(tnpu_path);
+        rmdir(tmp_dir);
+    }
+
+    /* 3. submit_async & wait validate tile_m in (0, max_tile] */
+    {
+        TriPiNpuAnima npu;
+        memset(&npu, 0, sizeof(npu));
+        tripi_npu_dev_init(&npu.dev, NULL);
+        pthread_mutex_init(&npu.mu, NULL);
+        pthread_cond_init(&npu.cv_go, NULL);
+        pthread_cond_init(&npu.cv_done, NULL);
+        npu.hdr.nl = 2;
+        npu.hdr.bid_x_in = 0;
+        npu.hdr.bid_y_out = 1;
+        for (int s = 0; s < 4; s++) {
+            npu.hdr.k_dim[s] = 16;
+            npu.hdr.n_npu[s] = 16;
+        }
+        npu.info.max_tile = 48;
+        float xbuf[48 * 16];
+        float ybuf[48 * 16];
+        memset(xbuf, 0, sizeof(xbuf));
+        memset(ybuf, 0, sizeof(ybuf));
+        npu.info.va_x_in  = xbuf;
+        npu.info.va_y_out = ybuf;
+        NpuBuf dev_bufs[2];
+        memset(dev_bufs, 0, sizeof(dev_bufs));
+        dev_bufs[0].va = (uint8_t *)xbuf; dev_bufs[0].nbytes = sizeof(xbuf);
+        dev_bufs[1].va = (uint8_t *)ybuf; dev_bufs[1].nbytes = sizeof(ybuf);
+        npu.dev.bufs   = dev_bufs;
+        npu.dev.n_bufs = 2;
+
+        CHECK(tripi_npu_anima_submit_async(&npu, 0, TRIPI_ANIMA_MAT_QKV, 0) == -1,
+              "M6: submit_async rejects tile_m == 0");
+        CHECK(tripi_npu_anima_submit_async(&npu, 0, TRIPI_ANIMA_MAT_QKV, -12) == -1,
+              "M6: submit_async rejects negative tile_m");
+        CHECK(tripi_npu_anima_submit_async(&npu, 0, TRIPI_ANIMA_MAT_QKV, 49) == -1,
+              "M6: submit_async rejects tile_m > max_tile");
+
+        /* Simulate corrupted done_tile > max_tile in wait() */
+        npu.done_kind = 2;
+        npu.done_mat  = TRIPI_ANIMA_MAT_QKV;
+        npu.done_tile = 96;
+        npu.last_dt   = 0.001;
+        CHECK(tripi_npu_anima_wait(&npu) < 0.0,
+              "M6: wait rejects done_tile > max_tile");
+
+        /* Valid done_tile <= max_tile succeeds */
+        npu.done_kind = 2;
+        npu.done_mat  = TRIPI_ANIMA_MAT_QKV;
+        npu.done_tile = 48;
+        npu.last_dt   = 0.002;
+        CHECK(tripi_npu_anima_wait(&npu) > 0.0,
+              "M6: wait accepts valid done_tile <= max_tile");
+
+        npu.dev.bufs = NULL;
+        npu.dev.n_bufs = 0;
+        pthread_mutex_destroy(&npu.mu);
+        pthread_cond_destroy(&npu.cv_go);
+        pthread_cond_destroy(&npu.cv_done);
+        tripi_npu_dev_close(&npu.dev);
+    }
+
+    printf("ok (8) M6 Anima NPU X/Y DMA capacity validation, FIFO/path hardening & tile_m bounds\n");
+}
+
 int main(void) {
     test_core_alloc_reloc_and_slot_map();
     test_wait_fallback_timeout_and_quarantine();
@@ -1092,6 +1239,7 @@ int main(void) {
     test_g4_attn_sculpt_posb_contract();
     test_c3_anima_validator_and_submit_tcb_bounds();
     test_c4_g4_dma_bounds_and_c8_concurrent_stats_quarantine();
-    printf("ALL PASS (7 groups)\n");
+    test_m6_anima_npu_hardening();
+    printf("ALL PASS (8 groups)\n");
     return 0;
 }

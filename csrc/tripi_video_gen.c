@@ -8,12 +8,15 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tripi_video_gen.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1124,6 +1127,7 @@ void tripi_video_queue_config_default(TriPiVideoJobQueueConfig *cfg) {
 typedef struct {
     bool                  in_use;
     bool                  completion_committed;
+    bool                  owns_job_output_dir;
     uint32_t              waiter_pins;
     uint64_t              seq;
     TriPiVideoCancelToken cancel;
@@ -1157,6 +1161,27 @@ struct TriPiVideoJobQueue {
     bool                     worker_started;
     bool                     stopping;
 };
+
+static void video_cleanup_png_seq_dir(const char *dir) {
+    if (!dir || !dir[0] || strstr(dir, "..") != NULL) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *ent = NULL;
+    char fpath[TRIPI_VIDEO_PATH_MAX + 260u];
+    while ((ent = readdir(dp)) != NULL) {
+        const char *name = ent->d_name;
+        size_t nl = strlen(name);
+        if (nl > 10u && strncmp(name, "frame_", 6u) == 0 &&
+            strcmp(name + nl - 4u, ".png") == 0) {
+            int n = snprintf(fpath, sizeof(fpath), "%s/%s", dir, name);
+            if (n > 0 && (size_t)n < sizeof(fpath)) {
+                (void)unlink(fpath);
+            }
+        }
+    }
+    closedir(dp);
+    (void)rmdir(dir);
+}
 
 static void video_job_entry_clear(VideoJobEntry *e) {
     if (!e) return;
@@ -1261,6 +1286,9 @@ static void *video_queue_worker_main(void *arg) {
 
         /* Snapshot request pointers (immutable while job is running) */
         TriPiVideoAsyncReq req_copy = e->req;
+        bool owns_out_dir = e->owns_job_output_dir;
+        char job_out_dir_copy[TRIPI_VIDEO_PATH_MAX];
+        memcpy(job_out_dir_copy, e->output_dir, sizeof(job_out_dir_copy));
         TriPiVideoCancelToken *cancel_ptr = &e->cancel;
         char job_id_copy[TRIPI_VIDEO_JOB_ID_MAX];
         char tenant_copy[TRIPI_VIDEO_TENANT_ID_MAX];
@@ -1345,10 +1373,26 @@ static void *video_queue_worker_main(void *arg) {
             e->snap.teacache_skipped      = e->output.teacache_skipped;
             e->completion_committed       = false;
         } else {
-            e->snap.finished_at = (int64_t)time(NULL);
+            char cleanup_dir[TRIPI_VIDEO_PATH_MAX];
+            cleanup_dir[0] = '\0';
+            if (req_copy.format == TRIPI_VIDEO_FMT_PNG_SEQ) {
+                if (out.output_dir[0]) {
+                    snprintf(cleanup_dir, sizeof(cleanup_dir), "%s", out.output_dir);
+                } else if (owns_out_dir && job_out_dir_copy[0]) {
+                    snprintf(cleanup_dir, sizeof(cleanup_dir), "%s", job_out_dir_copy);
+                }
+            }
+            bool was_cancelled = (rc == TRIPI_VIDEO_ERR_CANCELLED || q->stopping ||
+                                  tripi_video_cancel_is_set(&e->cancel));
             tripi_video_async_output_free(&out);
-            if (rc == TRIPI_VIDEO_ERR_CANCELLED || q->stopping ||
-                tripi_video_cancel_is_set(&e->cancel)) {
+            if (cleanup_dir[0]) {
+                pthread_mutex_unlock(&q->mu);
+                video_cleanup_png_seq_dir(cleanup_dir);
+                pthread_mutex_lock(&q->mu);
+                e = &q->jobs[slot];
+            }
+            e->snap.finished_at = (int64_t)time(NULL);
+            if (was_cancelled || q->stopping || tripi_video_cancel_is_set(&e->cancel)) {
                 e->snap.status = TRIPI_VIDEO_JOB_CANCELLED;
                 snprintf(e->snap.error_message, sizeof(e->snap.error_message), "%s",
                          err_buf[0] ? err_buf : "video job cancelled");
@@ -1492,6 +1536,24 @@ static TriPiVideoError video_queue_submit_internal(TriPiVideoJobQueue *q,
         return TRIPI_VIDEO_ERR_CODEC_UNSUPPORTED;
     }
 
+    char clean_out_base[TRIPI_VIDEO_PATH_MAX];
+    clean_out_base[0] = '\0';
+    if (req->output_dir && req->output_dir[0]) {
+        if (strstr(req->output_dir, "..") != NULL) {
+            set_err(err, err_cap, "invalid output_dir path traversal");
+            return TRIPI_VIDEO_ERR_INVALID_ARG;
+        }
+        size_t olen = strlen(req->output_dir);
+        while (olen > 1u && req->output_dir[olen - 1u] == '/') olen--;
+        size_t reserve = (req->format == TRIPI_VIDEO_FMT_PNG_SEQ) ? 38u : 1u; /* "/vid-<32hex>\0" */
+        if (olen >= TRIPI_VIDEO_PATH_MAX || olen + reserve > TRIPI_VIDEO_PATH_MAX) {
+            set_err(err, err_cap, "output_dir path too long");
+            return TRIPI_VIDEO_ERR_INVALID_ARG;
+        }
+        memcpy(clean_out_base, req->output_dir, olen);
+        clean_out_base[olen] = '\0';
+    }
+
     /* Pre-load unified LPDDR5 budget admission BEFORE queueing */
     TriPiVideoJobRequest breq;
     memset(&breq, 0, sizeof(breq));
@@ -1557,15 +1619,32 @@ static TriPiVideoError video_queue_submit_internal(TriPiVideoJobQueue *q,
     e->req                 = *req;
     e->req.prompt          = e->prompt;
     e->req.negative_prompt = e->negative_prompt;
-    if (req->output_dir && req->output_dir[0]) {
-        snprintf(e->output_dir, sizeof(e->output_dir), "%s", req->output_dir);
-        e->req.output_dir = e->output_dir;
-    } else {
-        e->output_dir[0]  = '\0';
-        e->req.output_dir = NULL;
-    }
 
     video_gen_job_id(seq, e->snap.job_id);
+    if (clean_out_base[0]) {
+        if (req->format == TRIPI_VIDEO_FMT_PNG_SEQ) {
+            size_t blen = strlen(clean_out_base);
+            size_t jlen = strlen(e->snap.job_id);
+            if (strcmp(clean_out_base, "/") == 0) {
+                e->output_dir[0] = '/';
+                memcpy(e->output_dir + 1u, e->snap.job_id, jlen + 1u);
+            } else {
+                memcpy(e->output_dir, clean_out_base, blen);
+                e->output_dir[blen] = '/';
+                memcpy(e->output_dir + blen + 1u, e->snap.job_id, jlen + 1u);
+            }
+            e->owns_job_output_dir = true;
+        } else {
+            size_t blen = strlen(clean_out_base);
+            memcpy(e->output_dir, clean_out_base, blen + 1u);
+            e->owns_job_output_dir = false;
+        }
+        e->req.output_dir = e->output_dir;
+    } else {
+        e->output_dir[0]       = '\0';
+        e->owns_job_output_dir = false;
+        e->req.output_dir      = NULL;
+    }
     snprintf(e->snap.tenant_id, sizeof(e->snap.tenant_id), "%s",
              (req->tenant_id && req->tenant_id[0]) ? req->tenant_id : "default");
     snprintf(e->snap.model_id, sizeof(e->snap.model_id), "%s",

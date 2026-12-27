@@ -1832,6 +1832,358 @@ static void test_codex_s5_audio_fixes(const char *tmp_root, const TriPiWhisper *
     }
 }
 
+/* ============================================================================
+ * M1 + B-E2 (Whisper GGUF & SafeTensors Overflow/Cap Guards)
+ * M4 + B-E3 (Kokoro BiLSTM, Conv1d Orientation/Bias/weight_g, Config & Voice)
+ * ============================================================================ */
+
+static bool write_overflow_whisper_gguf(const char *path, int case_id) {
+    const uint32_t D = 16u, M = 80u, V = 32u, MS = 16u, MT = 16u;
+    float *emb = NULL, *dpos = NULL;
+    build_tiny_whisper_weights(&emb, &dpos, V, D, MT, false);
+
+    StBuilder sb;
+    memset(&sb, 0, sizeof(sb));
+    uint64_t s2[2], s3[3];
+    s3[0] = 3u; s3[1] = M; s3[2] = D;
+    stb_add_const(&sb, "encoder.conv1.weight", 0, 3, s3, 0.0f);
+    s2[0] = D; s2[1] = MS;
+    stb_add_const(&sb, "encoder.positional_embedding", 0, 2, s2, 0.0f);
+    s2[0] = D; s2[1] = V;
+    stb_add(&sb, "decoder.token_embedding.weight", 0, 2, s2, emb);
+    s2[0] = D; s2[1] = MT;
+    stb_add(&sb, "decoder.positional_embedding", 0, 2, s2, dpos);
+
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { stb_free(&sb); free(emb); free(dpos); return false; }
+    fwrite("GGUF", 1u, 4u, fp);
+    gg_wr_u32(fp, 3u);
+    gg_wr_u64(fp, (uint64_t)sb.len);
+    gg_wr_u64(fp, 10u);
+
+    uint32_t kv_d = D, kv_m = M, kv_s = MS, kv_t = MT;
+    if (case_id == 0) kv_d = 0x40000001u; /* overflows d_model * 4u AND > WH_MAX_D_MODEL */
+    if (case_id == 1) kv_d = 70000u;      /* exceeds WH_MAX_D_MODEL */
+    if (case_id == 2) kv_m = 50000u;      /* exceeds WH_MAX_N_MELS */
+    if (case_id == 3) kv_s = 100000u;     /* exceeds WH_MAX_SRC_POS */
+    if (case_id == 4) kv_t = 100000u;     /* exceeds WH_MAX_TGT_POS */
+
+    gg_wr_kv_str(fp, "general.architecture", "whisper");
+    gg_wr_kv_u32(fp, "whisper.n_audio_state", kv_d);
+    gg_wr_kv_u32(fp, "whisper.n_audio_head",  2u);
+    gg_wr_kv_u32(fp, "whisper.n_audio_layer", 1u);
+    gg_wr_kv_u32(fp, "whisper.n_text_head",   2u);
+    gg_wr_kv_u32(fp, "whisper.n_text_layer",  1u);
+    gg_wr_kv_u32(fp, "whisper.n_mels",        kv_m);
+    gg_wr_kv_u32(fp, "whisper.n_vocab",       V);
+    gg_wr_kv_u32(fp, "whisper.n_audio_ctx",   kv_s);
+    gg_wr_kv_u32(fp, "whisper.n_text_ctx",    kv_t);
+
+    uint64_t off = 0u;
+    for (size_t i = 0; i < sb.len; i++) {
+        const StBuildTensor *t = &sb.items[i];
+        gg_wr_str(fp, t->name);
+        gg_wr_u32(fp, (uint32_t)t->ndims);
+        for (int d = 0; d < t->ndims; d++) gg_wr_u64(fp, t->dims[d]);
+        gg_wr_u32(fp, 0u);
+        gg_wr_u64(fp, off);
+        off += (uint64_t)((t->nbytes + 31u) & ~(size_t)31u);
+    }
+    long cur = ftell(fp);
+    size_t pad = (32u - ((size_t)cur & 31u)) & 31u;
+    uint8_t zeros[32] = {0};
+    if (pad > 0u) fwrite(zeros, 1u, pad, fp);
+    for (size_t i = 0; i < sb.len; i++) {
+        const StBuildTensor *t = &sb.items[i];
+        fwrite(t->bytes, 1u, t->nbytes, fp);
+        size_t tpad = (32u - (t->nbytes & 31u)) & 31u;
+        if (tpad > 0u) fwrite(zeros, 1u, tpad, fp);
+    }
+    fclose(fp);
+    stb_free(&sb);
+    free(emb);
+    free(dpos);
+    return true;
+}
+
+static void test_m1_whisper_overflow_and_bounds(const char *tmp_root) {
+    /* 1. GGUF overflow & architectural cap negative tests */
+    for (int c = 0; c < 5; c++) {
+        char gpath[512];
+        snprintf(gpath, sizeof(gpath), "%s/whisper_m1_ovf_%d.gguf", tmp_root, c);
+        CHECK(write_overflow_whisper_gguf(gpath, c), "M1: write Whisper GGUF overflow fixture");
+        TriPiWhisper *w = NULL;
+        char err[256] = {0};
+        TriPiAudioError rc = tripi_whisper_load(gpath, NULL, &w, err, sizeof(err));
+        CHECK(rc == TRIPI_AUDIO_ERR_INVALID_ARG && w == NULL,
+              "M1: Whisper GGUF oversized/overflowing dim rejected cleanly");
+        tripi_whisper_free(w);
+    }
+
+    /* 2. B-E2: SafeTensors config.json overflow & architectural cap negative tests */
+    static const char *const k_bad_st_cfgs[] = {
+        /* d_model * 4u 32-bit wrap */
+        "{\"model_type\":\"whisper\",\"d_model\":1073741825,\"encoder_layers\":1,\"decoder_layers\":1,"
+        "\"encoder_attention_heads\":1,\"decoder_attention_heads\":1,\"num_mel_bins\":80,\"vocab_size\":32}",
+        /* d_model > WH_MAX_D_MODEL */
+        "{\"model_type\":\"whisper\",\"d_model\":70000,\"encoder_layers\":1,\"decoder_layers\":1,"
+        "\"encoder_attention_heads\":2,\"decoder_attention_heads\":2,\"num_mel_bins\":80,\"vocab_size\":32}",
+        /* negative d_model */
+        "{\"model_type\":\"whisper\",\"d_model\":-16,\"encoder_layers\":1,\"decoder_layers\":1,"
+        "\"encoder_attention_heads\":2,\"decoder_attention_heads\":2,\"num_mel_bins\":80,\"vocab_size\":32}",
+        /* huge num_mel_bins */
+        "{\"model_type\":\"whisper\",\"d_model\":16,\"encoder_layers\":1,\"decoder_layers\":1,"
+        "\"encoder_attention_heads\":2,\"decoder_attention_heads\":2,\"num_mel_bins\":100000,\"vocab_size\":32}",
+        /* huge max_source_positions */
+        "{\"model_type\":\"whisper\",\"d_model\":16,\"encoder_layers\":1,\"decoder_layers\":1,"
+        "\"encoder_attention_heads\":2,\"decoder_attention_heads\":2,\"max_source_positions\":200000,\"vocab_size\":32}",
+        /* 64-bit narrowing wrap on encoder_ffn_dim (4294967360 -> 64 if unchecked!) */
+        "{\"model_type\":\"whisper\",\"d_model\":16,\"encoder_layers\":1,\"decoder_layers\":1,"
+        "\"encoder_attention_heads\":2,\"decoder_attention_heads\":2,\"encoder_ffn_dim\":4294967360,\"vocab_size\":32}"
+    };
+    char st_dir[512], cfg_p[600];
+    snprintf(st_dir, sizeof(st_dir), "%s/whisper_be2_st", tmp_root);
+    CHECK(write_tiny_whisper_hf_dir(st_dir, 0, 80u, 16u, 1u, 1u, 2u, 64u, 16u, 16u, false),
+          "B-E2: create base Whisper SafeTensors fixture");
+    snprintf(cfg_p, sizeof(cfg_p), "%s/config.json", st_dir);
+    for (size_t i = 0; i < sizeof(k_bad_st_cfgs) / sizeof(k_bad_st_cfgs[0]); i++) {
+        CHECK(write_text_file(cfg_p, k_bad_st_cfgs[i]), "B-E2: write malicious config.json");
+        TriPiWhisper *w = NULL;
+        char err[256] = {0};
+        TriPiAudioError rc = tripi_whisper_load(st_dir, NULL, &w, err, sizeof(err));
+        CHECK(rc == TRIPI_AUDIO_ERR_INVALID_ARG && w == NULL,
+              "B-E2: Whisper SafeTensors malformed/overflowing config.json rejected");
+        tripi_whisper_free(w);
+    }
+}
+
+/* Helper to build a synthetic Kokoro checkpoint with one targeted corruption mode:
+ *   mode 0: BiLSTM forward weight_hh_l0 gate count mismatch (dims[0] != 4*H)
+ *   mode 1: BiLSTM reverse weight_ih_l0_reverse wrong shape
+ *   mode 2: BiLSTM reverse weight_hh_l0_reverse 1D rank (invalid rank)
+ *   mode 3: BiLSTM predictor.lstm wrong input dim (I != H + S)
+ *   mode 4: Conv1d wrong .bias element count
+ *   mode 5: ConvTranspose1d wrong channel orientation (swapped d0/d1)
+ *   mode 6: B-E3 unsupported weight_g shape [1,1,k] (must fail, never silently keep unfused weight_v)
+ */
+static bool write_corrupt_kokoro_dir(const char *dir, int mode) {
+    mkdir(dir, 0700);
+    const uint32_t NT = 178u, PE = 8u, PH = 8u, PI = 16u, MP = 64u;
+    const uint32_t H = 8u, S = 4u, EC = 16u, AC = 4u, UP0 = 8u;
+    const uint32_t NFFT = 8u, HOP = 2u;
+
+    char cfg_json[1024];
+    snprintf(cfg_json, sizeof(cfg_json),
+             "{\"n_token\":%u,\"hidden_dim\":%u,\"style_dim\":%u,\"n_layer\":3,\"max_dur\":4,"
+             "\"text_encoder_kernel_size\":5,\"n_mels\":16,"
+             "\"plbert\":{\"hidden_size\":%u,\"num_attention_heads\":2,\"intermediate_size\":%u,"
+             "\"max_position_embeddings\":%u,\"num_hidden_layers\":2},"
+             "\"istftnet\":{\"upsample_initial_channel\":%u,\"upsample_rates\":[4,2],"
+             "\"upsample_kernel_sizes\":[8,4],\"gen_istft_n_fft\":%u,\"gen_istft_hop_size\":%u,"
+             "\"resblock_kernel_sizes\":[3,5,7],"
+             "\"resblock_dilation_sizes\":[[1,3,5],[1,3,5],[1,3,5]]}}",
+             NT, H, S, PH, PI, MP, UP0, NFFT, HOP);
+    char p[640];
+    snprintf(p, sizeof(p), "%.512s/config.json", dir);
+    if (!write_text_file(p, cfg_json)) return false;
+
+    StBuilder sb;
+    memset(&sb, 0, sizeof(sb));
+    uint64_t s1[1], s2[2], s3[3];
+
+    s2[0] = NT; s2[1] = PE; stb_add_pattern(&sb, "bert.embeddings.word_embeddings.weight", 0, 2, s2, 0.1f, 1u);
+    s2[0] = MP; s2[1] = PE; stb_add_pattern(&sb, "bert.embeddings.position_embeddings.weight", 0, 2, s2, 0.05f, 2u);
+    s2[0] = 2;  s2[1] = PE; stb_add_const(&sb, "bert.embeddings.token_type_embeddings.weight", 0, 2, s2, 0.0f);
+    s1[0] = PE; stb_add_const(&sb, "bert.embeddings.LayerNorm.weight", 0, 1, s1, 1.0f);
+    stb_add_const(&sb, "bert.embeddings.LayerNorm.bias", 0, 1, s1, 0.0f);
+    add_linear(&sb, "bert.encoder.embedding_hidden_mapping_in", PH, PE, 3u);
+    const char *ap = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+    char k[256];
+    snprintf(k, sizeof(k), "%s.attention.query", ap); add_linear(&sb, k, PH, PH, 4u);
+    snprintf(k, sizeof(k), "%s.attention.key", ap);   add_linear(&sb, k, PH, PH, 5u);
+    snprintf(k, sizeof(k), "%s.attention.value", ap); add_linear(&sb, k, PH, PH, 6u);
+    snprintf(k, sizeof(k), "%s.attention.dense", ap); add_linear(&sb, k, PH, PH, 7u);
+    s1[0] = PH;
+    snprintf(k, sizeof(k), "%s.attention.LayerNorm.weight", ap); stb_add_const(&sb, k, 0, 1, s1, 1.0f);
+    snprintf(k, sizeof(k), "%s.attention.LayerNorm.bias", ap);   stb_add_const(&sb, k, 0, 1, s1, 0.0f);
+    snprintf(k, sizeof(k), "%s.ffn", ap);        add_linear(&sb, k, PI, PH, 8u);
+    snprintf(k, sizeof(k), "%s.ffn_output", ap); add_linear(&sb, k, PH, PI, 9u);
+    snprintf(k, sizeof(k), "%s.full_layer_layer_norm.weight", ap); stb_add_const(&sb, k, 0, 1, s1, 1.0f);
+    snprintf(k, sizeof(k), "%s.full_layer_layer_norm.bias", ap);   stb_add_const(&sb, k, 0, 1, s1, 0.0f);
+    add_linear(&sb, "bert_encoder", H, PH, 11u);
+
+    s2[0] = NT; s2[1] = H; stb_add_pattern(&sb, "text_encoder.embedding.weight", 0, 2, s2, 0.1f, 12u);
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.0", i);
+        if (i == 0 && mode == 4) {
+            /* Conv1d with wrong bias count (H + 2 instead of H) */
+            add_wn_conv(&sb, k, H, H, 5, false, 20u);
+            s1[0] = H + 2u;
+            stb_add_const(&sb, "text_encoder.cnn.0.0.bias", 0, 1, s1, 0.0f);
+        } else if (i == 0 && mode == 6) {
+            /* B-E3: unsupported weight_g shape [1, 1, 5] */
+            uint64_t shg_bad[3] = { 1, 1, 5 };
+            uint64_t shv[3] = { H, H, 5 };
+            s1[0] = H;
+            stb_add_const(&sb, "text_encoder.cnn.0.0.weight_g", 0, 3, shg_bad, 0.5f);
+            stb_add_pattern(&sb, "text_encoder.cnn.0.0.weight_v", 0, 3, shv, 0.1f, 20u);
+            stb_add_const(&sb, "text_encoder.cnn.0.0.bias", 0, 1, s1, 0.0f);
+        } else {
+            add_wn_conv(&sb, k, H, H, 5, true, 20u + (uint32_t)i);
+        }
+        s1[0] = H;
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.1.gamma", i); stb_add_const(&sb, k, 0, 1, s1, 1.0f);
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.1.beta", i);  stb_add_const(&sb, k, 0, 1, s1, 0.0f);
+    }
+
+    if (mode == 0 || mode == 1 || mode == 2) {
+        uint64_t hd = H / 2u, h4 = 4u * hd;
+        uint64_t sh_ih[2] = { h4, H };
+        uint64_t sh_hh[2] = { (mode == 0) ? (h4 + 4u) : h4, hd };
+        uint64_t sh_ihr[2] = { h4, (mode == 1) ? (H + 2u) : H };
+        uint64_t sh_hhr[2] = { h4, hd };
+        uint64_t sh_b[1] = { h4 };
+        stb_add_pattern(&sb, "text_encoder.lstm.weight_ih_l0", 0, 2, sh_ih, 0.05f, 30u);
+        stb_add_pattern(&sb, "text_encoder.lstm.weight_hh_l0", 0, 2, sh_hh, 0.05f, 31u);
+        stb_add_const(&sb, "text_encoder.lstm.bias_ih_l0", 0, 1, sh_b, 0.0f);
+        stb_add_const(&sb, "text_encoder.lstm.bias_hh_l0", 0, 1, sh_b, 0.0f);
+        stb_add_pattern(&sb, "text_encoder.lstm.weight_ih_l0_reverse", 0, 2, sh_ihr, 0.05f, 32u);
+        if (mode == 2) {
+            uint64_t sh_1d[1] = { h4 * hd };
+            stb_add_pattern(&sb, "text_encoder.lstm.weight_hh_l0_reverse", 0, 1, sh_1d, 0.05f, 33u);
+        } else {
+            stb_add_pattern(&sb, "text_encoder.lstm.weight_hh_l0_reverse", 0, 2, sh_hhr, 0.05f, 33u);
+        }
+        stb_add_const(&sb, "text_encoder.lstm.bias_ih_l0_reverse", 0, 1, sh_b, 0.0f);
+        stb_add_const(&sb, "text_encoder.lstm.bias_hh_l0_reverse", 0, 1, sh_b, 0.0f);
+    } else {
+        add_bilstm(&sb, "text_encoder.lstm", H, H / 2u, 30u);
+    }
+
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "predictor.text_encoder.lstms.%d", 2 * i);
+        add_bilstm(&sb, k, H + S, H / 2u, 40u + (uint32_t)i * 4u);
+        snprintf(k, sizeof(k), "predictor.text_encoder.lstms.%d.fc", 2 * i + 1);
+        add_linear(&sb, k, H * 2u, S, 60u + (uint32_t)i);
+    }
+    add_bilstm(&sb, "predictor.lstm", (mode == 3) ? H : (H + S), H / 2u, 70u);
+    add_linear(&sb, "predictor.duration_proj.linear_layer", 4u, H, 75u);
+    add_bilstm(&sb, "predictor.shared", H + S, H / 2u, 80u);
+    add_adain_resblk1d(&sb, "predictor.F0.0", H, H, S, false, 90u);
+    add_adain_resblk1d(&sb, "predictor.F0.1", H, H / 2u, S, true, 100u);
+    add_adain_resblk1d(&sb, "predictor.F0.2", H / 2u, H / 2u, S, false, 110u);
+    s3[0] = 1; s3[1] = H / 2u; s3[2] = 1;
+    stb_add_pattern(&sb, "predictor.F0_proj.weight", 0, 3, s3, 0.1f, 115u);
+    s1[0] = 1; stb_add_const(&sb, "predictor.F0_proj.bias", 0, 1, s1, 220.0f);
+    add_adain_resblk1d(&sb, "predictor.N.0", H, H, S, false, 120u);
+    add_adain_resblk1d(&sb, "predictor.N.1", H, H / 2u, S, true, 130u);
+    add_adain_resblk1d(&sb, "predictor.N.2", H / 2u, H / 2u, S, false, 140u);
+    stb_add_pattern(&sb, "predictor.N_proj.weight", 0, 3, s3, 0.1f, 145u);
+    stb_add_const(&sb, "predictor.N_proj.bias", 0, 1, s1, 0.0f);
+
+    add_adain_resblk1d(&sb, "decoder.encode", H + 2u, EC, S, false, 150u);
+    add_adain_resblk1d(&sb, "decoder.decode.0", EC + AC + 2u, EC, S, false, 160u);
+    add_adain_resblk1d(&sb, "decoder.decode.1", EC + AC + 2u, EC, S, false, 170u);
+    add_adain_resblk1d(&sb, "decoder.decode.2", EC + AC + 2u, EC, S, false, 180u);
+    add_adain_resblk1d(&sb, "decoder.decode.3", EC + AC + 2u, UP0, S, true, 190u);
+    add_wn_conv(&sb, "decoder.F0_conv", 1, 1, 3, true, 200u);
+    add_wn_conv(&sb, "decoder.N_conv",  1, 1, 3, true, 201u);
+    add_wn_conv(&sb, "decoder.asr_res.0", AC, H, 1, true, 202u);
+    add_linear(&sb, "decoder.generator.m_source.l_linear", 1u, 9u, 210u);
+
+    if (mode == 5) {
+        /* Swapped ConvTranspose1d orientation [c_out, c_in, k] instead of [c_in, c_out, k] */
+        add_wn_convt(&sb, "decoder.generator.ups.0", UP0 / 2u, UP0, 8u, UP0 / 2u, 220u);
+    } else {
+        add_wn_convt(&sb, "decoder.generator.ups.0", UP0, UP0 / 2u, 8u, UP0 / 2u, 220u);
+    }
+    add_wn_convt(&sb, "decoder.generator.ups.1", UP0 / 2u, UP0 / 4u, 4u, UP0 / 4u, 225u);
+    s3[0] = UP0 / 2u; s3[1] = NFFT + 2u; s3[2] = 4u;
+    stb_add_pattern(&sb, "decoder.generator.noise_convs.0.weight", 0, 3, s3, 0.05f, 230u);
+    s1[0] = UP0 / 2u; stb_add_const(&sb, "decoder.generator.noise_convs.0.bias", 0, 1, s1, 0.0f);
+    s3[0] = UP0 / 4u; s3[1] = NFFT + 2u; s3[2] = 1u;
+    stb_add_pattern(&sb, "decoder.generator.noise_convs.1.weight", 0, 3, s3, 0.05f, 231u);
+    s1[0] = UP0 / 4u; stb_add_const(&sb, "decoder.generator.noise_convs.1.bias", 0, 1, s1, 0.0f);
+    add_resblock1(&sb, "decoder.generator.noise_res.0", UP0 / 2u, 7u, S, 240u);
+    add_resblock1(&sb, "decoder.generator.noise_res.1", UP0 / 4u, 11u, S, 260u);
+    const uint64_t rks[3] = { 3u, 5u, 7u };
+    for (int i = 0; i < 2; i++) {
+        uint64_t ch = UP0 >> (i + 1);
+        for (int j = 0; j < 3; j++) {
+            snprintf(k, sizeof(k), "decoder.generator.resblocks.%d", i * 3 + j);
+            add_resblock1(&sb, k, ch, rks[j], S, 300u + (uint32_t)(i * 3 + j) * 20u);
+        }
+    }
+    add_wn_conv(&sb, "decoder.generator.conv_post", NFFT + 2u, UP0 / 4u, 7u, true, 500u);
+
+    snprintf(p, sizeof(p), "%.512s/kokoro-v1_0.safetensors", dir);
+    bool ok = stb_write_file(&sb, p);
+    stb_free(&sb);
+    return ok;
+}
+
+static void test_m4_kokoro_validation_and_bounds(const char *tmp_root, TriPiKokoro *valid_k) {
+    static const char *const k_mode_msgs[7] = {
+        "M4: BiLSTM forward weight_hh_l0 gate count mismatch rejected",
+        "M4: BiLSTM reverse weight_ih_l0_reverse shape mismatch rejected",
+        "M4: BiLSTM reverse weight_hh_l0_reverse 1D rank rejected",
+        "M4: BiLSTM predictor.lstm caller I/H mismatch rejected",
+        "M4: Conv1d wrong .bias element count rejected",
+        "M4: ConvTranspose1d wrong channel orientation rejected",
+        "B-E3: Conv1d unsupported weight_g shape rejected (never kept unfused)"
+    };
+    for (int mode = 0; mode < 7; mode++) {
+        char kdir[512];
+        snprintf(kdir, sizeof(kdir), "%s/kokoro_m4_bad_%d", tmp_root, mode);
+        CHECK(write_corrupt_kokoro_dir(kdir, mode), "M4: write corrupt Kokoro fixture");
+        TriPiKokoro *bad_k = NULL;
+        char err[256] = {0};
+        TriPiAudioError rc = tripi_kokoro_load(kdir, NULL, &bad_k, err, sizeof(err));
+        CHECK(rc != TRIPI_AUDIO_OK && bad_k == NULL, k_mode_msgs[mode]);
+        tripi_kokoro_free(bad_k);
+    }
+
+    /* Config.json int64 narrowing overflow / negative / out-of-range tests */
+    char cfg_dir[512], cfg_p[600];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/kokoro_m4_badcfg", tmp_root);
+    CHECK(write_tiny_kokoro_dir(cfg_dir, NULL), "M4: write base Kokoro fixture for config tests");
+    snprintf(cfg_p, sizeof(cfg_p), "%s/config.json", cfg_dir);
+
+    static const char *const k_bad_kcfgs[] = {
+        "{\"style_dim\": 4294967296}",  /* wraps to 0 on uint32_t cast */
+        "{\"style_dim\": 2147483648}",  /* wraps style_dim * 2u to 0 */
+        "{\"hidden_dim\": -8}",         /* negative */
+        "{\"hidden_dim\": 7}",          /* odd */
+        "{\"n_layer\": 4294967299}",    /* > UINT32_MAX */
+        "{\"istftnet\":{\"upsample_initial_channel\":8,\"upsample_rates\":[0,2],\"upsample_kernel_sizes\":[4,4]}}",
+        "{\"istftnet\":{\"upsample_initial_channel\":8,\"upsample_rates\":[4,2],\"upsample_kernel_sizes\":[2,4]}}"
+    };
+    for (size_t i = 0; i < sizeof(k_bad_kcfgs) / sizeof(k_bad_kcfgs[0]); i++) {
+        CHECK(write_text_file(cfg_p, k_bad_kcfgs[i]), "M4: write bad Kokoro config.json");
+        TriPiKokoro *bad_k = NULL;
+        char err[256] = {0};
+        TriPiAudioError rc = tripi_kokoro_load(cfg_dir, NULL, &bad_k, err, sizeof(err));
+        CHECK(rc == TRIPI_AUDIO_ERR_INVALID_ARG && bad_k == NULL,
+              "M4: invalid/overflowing Kokoro config.json rejected");
+        tripi_kokoro_free(bad_k);
+    }
+
+    /* Voice tensor element count not divisible by 2 * style_dim rejected cleanly */
+    if (valid_k) {
+        char bad_v[512];
+        snprintf(bad_v, sizeof(bad_v), "%s/bad_voice.safetensors", tmp_root);
+        StBuilder vsb;
+        memset(&vsb, 0, sizeof(vsb));
+        uint64_t sh[1] = { 3u }; /* not divisible by 2*style_dim=8 */
+        stb_add_const(&vsb, "voice", 0, 1, sh, 0.1f);
+        CHECK(stb_write_file(&vsb, bad_v), "M4: write bad voice safetensors");
+        stb_free(&vsb);
+        char err[256] = {0};
+        CHECK(tripi_kokoro_load_voice_file(valid_k, "bad_v", bad_v, err, sizeof(err)) != TRIPI_AUDIO_OK,
+              "M4: voice tensor indivisible by 2*style_dim rejected");
+    }
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wk_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -1840,10 +2192,12 @@ int main(void) {
 
     test_whisper_safetensors_and_gguf(tmp_root);
     test_c2_whisper_gguf_negative_guards(tmp_root);
+    test_m1_whisper_overflow_and_bounds(tmp_root);
     test_kokoro_g2p(tmp_root);
 
     TriPiKokoro *k = NULL;
     test_kokoro_e2e(tmp_root, &k);
+    test_m4_kokoro_validation_and_bounds(tmp_root, k);
 
     char wdir[512];
     snprintf(wdir, sizeof(wdir), "%s/whisper_f32_80", tmp_root);

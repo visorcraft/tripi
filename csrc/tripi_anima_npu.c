@@ -92,11 +92,60 @@ int tripi_npu_anima_validate_buffer(const uint8_t *data, size_t file_size,
                                               h.preload_ntasks, err_buf, err_cap);
     if (rc != 0) return rc;
 
+    int32_t max_tile = 0;
+    for (uint32_t i = 0; i < h.n_tiles; i++) {
+        if (h.tiles[i] <= 0 || h.tiles[i] > 4096) {
+            set_err(err_buf, err_cap, "TNPU0005 invalid tiles[%u]=%d", i, h.tiles[i]);
+            return -8;
+        }
+        if (h.tiles[i] > max_tile) max_tile = h.tiles[i];
+    }
+
+    int32_t max_k = 0, max_n = 0;
+    for (int s = 0; s < 4; s++) {
+        if (h.k_dim[s] <= 0 || h.k_dim[s] > 65536 ||
+            h.n_npu[s] <= 0 || h.n_npu[s] > 65536 ||
+            h.n_cpu[s] < 0  || h.n_cpu[s] > 65536) {
+            set_err(err_buf, err_cap, "TNPU0005 invalid shape[%d] k_dim=%d n_npu=%d n_cpu=%d",
+                    s, h.k_dim[s], h.n_npu[s], h.n_cpu[s]);
+            return -8;
+        }
+        if (h.k_dim[s] > max_k) max_k = h.k_dim[s];
+        if (h.n_npu[s] > max_n) max_n = h.n_npu[s];
+    }
+
+    for (int m = 0; m < TRIPI_ANIMA_MAT_COUNT; m++) {
+        uint64_t mend = 0;
+        if (!u64_add_ok(h.mat_off[m], h.mat_sz[m], &mend) || mend > h.pack_bytes) {
+            set_err(err_buf, err_cap, "TNPU0005 mat[%d] range exceeds pack_bytes", m);
+            return -8;
+        }
+    }
+
+    uint64_t x_elems = 0, x_need = 0, y_elems = 0, y_need = 0;
+    if (!u64_mul_ok((uint64_t)max_tile, (uint64_t)max_k, &x_elems) ||
+        !u64_mul_ok(x_elems, sizeof(float), &x_need) ||
+        !u64_mul_ok((uint64_t)max_tile, (uint64_t)max_n, &y_elems) ||
+        !u64_mul_ok(y_elems, sizeof(float), &y_need)) {
+        set_err(err_buf, err_cap, "TNPU0005 X/Y DMA capacity overflow");
+        return -9;
+    }
+    if (bufs[h.bid_x_in].nbytes < x_need) {
+        set_err(err_buf, err_cap, "TNPU0005 bid_x_in too small (%llu < %llu)",
+                (unsigned long long)bufs[h.bid_x_in].nbytes, (unsigned long long)x_need);
+        return -9;
+    }
+    if (bufs[h.bid_y_out].nbytes < y_need) {
+        set_err(err_buf, err_cap, "TNPU0005 bid_y_out too small (%llu < %llu)",
+                (unsigned long long)bufs[h.bid_y_out].nbytes, (unsigned long long)y_need);
+        return -10;
+    }
+
     for (uint32_t g = 0; g < h.n_graphs; g++) {
         uint64_t j_end = 0;
         if (graphs[g].par < 0 || graphs[g].par >= TRIPI_NPU_MAX_SLOTS ||
             graphs[g].mat_idx < 0 || graphs[g].mat_idx >= TRIPI_ANIMA_MAT_COUNT ||
-            graphs[g].tile_m <= 0 ||
+            graphs[g].tile_m <= 0 || graphs[g].tile_m > max_tile ||
             graphs[g].n_jobs == 0 ||
             !u64_add_ok((uint64_t)graphs[g].job_first, (uint64_t)graphs[g].n_jobs, &j_end) ||
             j_end > h.n_jobs) {
@@ -108,12 +157,62 @@ int tripi_npu_anima_validate_buffer(const uint8_t *data, size_t file_size,
     return 0;
 }
 
+static int anima_open_reg_ro(const char *path, struct stat *out_st, char *err_buf, size_t err_cap) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        set_err(err_buf, err_cap, "missing or unreadable %s", path);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        set_err(err_buf, err_cap, "not a regular file: %s", path);
+        return -1;
+    }
+    if (out_st) *out_st = st;
+    return fd;
+}
+
+static int anima_pread_exact_reg(const char *path, uint8_t *dst, uint64_t nbytes) {
+    struct stat st;
+    int fd = anima_open_reg_ro(path, &st, NULL, 0);
+    if (fd < 0) return -1;
+    if (st.st_size < 0 || (uint64_t)st.st_size < nbytes) {
+        close(fd);
+        return -1;
+    }
+    uint64_t off = 0;
+    while (off < nbytes) {
+        size_t chunk = (size_t)((nbytes - off > (64ULL << 20)) ? (64ULL << 20) : (nbytes - off));
+        ssize_t n = pread(fd, dst + off, chunk, (off_t)off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        off += (uint64_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
 static int npu_anima_stat_weights(const char *dir, const TriPiAnimaBundleHeader *h, char *err_buf, size_t err_cap) {
     char path[1024];
     for (int l = 0; l < h->nl; l++) {
-        snprintf(path, sizeof(path), "%s/L%d_npu.bin", dir, l);
+        int pn = snprintf(path, sizeof(path), "%s/L%d_npu.bin", dir, l);
+        if (pn < 0 || (size_t)pn >= sizeof(path)) {
+            set_err(err_buf, err_cap, "Anima NPU weight path truncated");
+            return -1;
+        }
         struct stat st;
-        if (stat(path, &st) != 0 || (uint64_t)st.st_size < h->pack_bytes) {
+        int fd = anima_open_reg_ro(path, &st, err_buf, err_cap);
+        if (fd < 0) return -1;
+        close(fd);
+        if (st.st_size < 0 || (uint64_t)st.st_size < h->pack_bytes) {
             set_err(err_buf, err_cap, "missing or truncated %s (need %llu bytes)",
                     path, (unsigned long long)h->pack_bytes);
             return -1;
@@ -126,11 +225,20 @@ int tripi_npu_anima_validate_dir(const char *npu_cache_dir,
                                  TriPiAnimaBundleHeader *out_hdr, char *err_buf, size_t err_cap) {
     if (!npu_cache_dir || !npu_cache_dir[0]) return -1;
     char bp[1024];
-    snprintf(bp, sizeof(bp), "%s/tripi_anima.tnpu", npu_cache_dir);
-    int fd = open(bp, O_RDONLY);
-    if (fd < 0) { set_err(err_buf, err_cap, "missing %s", bp); return -1; }
+    int pn = snprintf(bp, sizeof(bp), "%s/tripi_anima.tnpu", npu_cache_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(bp)) {
+        set_err(err_buf, err_cap, "Anima NPU cache path truncated");
+        return -1;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(TriPiAnimaBundleHeader)) { close(fd); return -1; }
+    int fd = anima_open_reg_ro(bp, &st, err_buf, err_cap);
+    if (fd < 0) return -1;
+    if (st.st_size < (off_t)sizeof(TriPiAnimaBundleHeader) ||
+        (uint64_t)st.st_size > 0x40000000ULL) {
+        close(fd);
+        set_err(err_buf, err_cap, "invalid %s file size", bp);
+        return -1;
+    }
     uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mm == MAP_FAILED) return -1;
@@ -163,8 +271,9 @@ static void *anima_wbuf_loader(void *arg) {
         if (err != 0 || l >= npu->hdr.nl) return NULL;
 
         uint8_t *base = (uint8_t *)npu->dev.wbufs[l].va;
-        snprintf(path, sizeof(path), "%s/L%d_npu.bin", ctx->dir, l);
-        if (pread_exact(path, base, npu->hdr.pack_bytes) != 0) {
+        int pn = snprintf(path, sizeof(path), "%s/L%d_npu.bin", ctx->dir, l);
+        if (pn < 0 || (size_t)pn >= sizeof(path) ||
+            anima_pread_exact_reg(path, base, npu->hdr.pack_bytes) != 0) {
             pthread_mutex_lock(&ctx->mu);
             ctx->err = -1;
             pthread_mutex_unlock(&ctx->mu);
@@ -276,11 +385,20 @@ TriPiNpuAnima *tripi_npu_anima_open(const char *npu_cache_dir, char *err_buf, si
     if (!npu_cache_dir || !npu_cache_dir[0]) return NULL;
     TriPiAnimaBundleHeader h;
     char bp[1024];
-    snprintf(bp, sizeof(bp), "%s/tripi_anima.tnpu", npu_cache_dir);
-    int fd = open(bp, O_RDONLY);
-    if (fd < 0) { set_err(err_buf, err_cap, "missing %s", bp); return NULL; }
+    int pn = snprintf(bp, sizeof(bp), "%s/tripi_anima.tnpu", npu_cache_dir);
+    if (pn < 0 || (size_t)pn >= sizeof(bp)) {
+        set_err(err_buf, err_cap, "Anima NPU cache path truncated");
+        return NULL;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(TriPiAnimaBundleHeader)) { close(fd); return NULL; }
+    int fd = anima_open_reg_ro(bp, &st, err_buf, err_cap);
+    if (fd < 0) return NULL;
+    if (st.st_size < (off_t)sizeof(TriPiAnimaBundleHeader) ||
+        (uint64_t)st.st_size > 0x40000000ULL) {
+        close(fd);
+        set_err(err_buf, err_cap, "invalid %s file size", bp);
+        return NULL;
+    }
     uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mm == MAP_FAILED) return NULL;
@@ -448,15 +566,22 @@ int tripi_npu_anima_prefetch_async(TriPiNpuAnima *npu, int layer) {
 
 int tripi_npu_anima_submit_async(TriPiNpuAnima *npu, int layer, int mat_idx, int tile_m) {
     if (!npu || layer < 0 || layer >= npu->hdr.nl ||
-        mat_idx < 0 || mat_idx >= TRIPI_ANIMA_MAT_COUNT || tile_m <= 0) return -1;
+        mat_idx < 0 || mat_idx >= TRIPI_ANIMA_MAT_COUNT ||
+        tile_m <= 0 || tile_m > npu->info.max_tile) return -1;
+    static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
+    int s = MAT_SH[mat_idx];
+    if (npu->hdr.k_dim[s] <= 0 || !npu->info.va_x_in) return -1;
+    uint64_t x_elems = 0, x_bytes = 0;
+    if (!u64_mul_ok((uint64_t)tile_m, (uint64_t)npu->hdr.k_dim[s], &x_elems) ||
+        !u64_mul_ok(x_elems, sizeof(float), &x_bytes)) return -1;
+    if (npu->dev.bufs && npu->hdr.bid_x_in >= 0 &&
+        (uint32_t)npu->hdr.bid_x_in < npu->dev.n_bufs &&
+        x_bytes > npu->dev.bufs[npu->hdr.bid_x_in].nbytes) return -1;
     if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     if (anima_join(npu, NULL, NULL, NULL, NULL) != 0) return -2;
     if (tripi_npu_dev_is_quarantined(&npu->dev)) return -2;
     /* Clean x_in on the calling A720 core (where memcpy just populated L1/L2) before waking A520 ioctl thread */
-    static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
-    int s = MAT_SH[mat_idx];
-    size_t x_bytes = (size_t)tile_m * (size_t)npu->hdr.k_dim[s] * sizeof(float);
-    anima_dc_clean(npu->info.va_x_in, x_bytes);
+    anima_dc_clean(npu->info.va_x_in, (size_t)x_bytes);
     pthread_mutex_lock(&npu->mu);
     npu->task_kind = 2;
     npu->task_layer = layer;
@@ -473,12 +598,20 @@ double tripi_npu_anima_wait(TriPiNpuAnima *npu) {
     double dt = 0.0;
     int kind = 0, mat = -1, tile = 0;
     int err = anima_join(npu, &dt, &kind, &mat, &tile);
-    if (err == 0 && !tripi_npu_dev_is_quarantined(&npu->dev) &&
-        kind == 2 && mat >= 0 && mat < TRIPI_ANIMA_MAT_COUNT && tile > 0) {
+    if (err != 0 || tripi_npu_dev_is_quarantined(&npu->dev)) return -1.0;
+    if (kind == 2) {
+        if (mat < 0 || mat >= TRIPI_ANIMA_MAT_COUNT ||
+            tile <= 0 || tile > npu->info.max_tile) return -1.0;
         static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
         int s = MAT_SH[mat];
-        size_t y_bytes = (size_t)tile * (size_t)npu->hdr.n_npu[s] * sizeof(float);
-        anima_dc_inval(npu->info.va_y_out, y_bytes);
+        if (npu->hdr.n_npu[s] <= 0 || !npu->info.va_y_out) return -1.0;
+        uint64_t y_elems = 0, y_bytes = 0;
+        if (!u64_mul_ok((uint64_t)tile, (uint64_t)npu->hdr.n_npu[s], &y_elems) ||
+            !u64_mul_ok(y_elems, sizeof(float), &y_bytes)) return -1.0;
+        if (npu->dev.bufs && npu->hdr.bid_y_out >= 0 &&
+            (uint32_t)npu->hdr.bid_y_out < npu->dev.n_bufs &&
+            y_bytes > npu->dev.bufs[npu->hdr.bid_y_out].nbytes) return -1.0;
+        anima_dc_inval(npu->info.va_y_out, (size_t)y_bytes);
     }
-    return (err == 0 && !tripi_npu_dev_is_quarantined(&npu->dev)) ? dt : -1.0;
+    return dt;
 }

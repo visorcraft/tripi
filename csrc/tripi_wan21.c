@@ -36,6 +36,7 @@
 #include <math.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2946,6 +2947,139 @@ TriPiVideoError tripi_wan21_mux_avi_mjpeg(const uint8_t *frames_rgb24,
     return TRIPI_VIDEO_OK;
 }
 
+static void w21_cleanup_png_seq_dir(const char *dir, bool remove_dir) {
+    if (!dir || !dir[0] || strstr(dir, "..") != NULL) return;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *ent = NULL;
+    char fpath[1024];
+    while ((ent = readdir(dp)) != NULL) {
+        const char *name = ent->d_name;
+        size_t nl = strlen(name);
+        if (nl > 10u && strncmp(name, "frame_", 6u) == 0 &&
+            strcmp(name + nl - 4u, ".png") == 0) {
+            int n = snprintf(fpath, sizeof(fpath), "%s/%s", dir, name);
+            if (n > 0 && (size_t)n < sizeof(fpath)) {
+                (void)unlink(fpath);
+            }
+        }
+    }
+    closedir(dp);
+    if (remove_dir) {
+        (void)rmdir(dir);
+    }
+}
+
+static bool w21_has_vid_job_suffix(const char *path) {
+    if (!path || !path[0]) return false;
+    const char *slash = strrchr(path, '/');
+    const char *leaf  = slash ? (slash + 1) : path;
+    if (strncmp(leaf, "vid-", 4u) != 0 || strlen(leaf) != 36u) return false;
+    for (size_t i = 4u; i < 36u; i++) {
+        unsigned char c = (unsigned char)leaf[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static _Atomic uint64_t g_w21_png_run_seq = 0u;
+
+static TriPiVideoError w21_prepare_png_job_dir(const char *cfg_output_dir,
+                                               char out_job_dir[TRIPI_VIDEO_PATH_MAX],
+                                               bool *out_created_dir,
+                                               char *err,
+                                               size_t err_cap) {
+    if (out_created_dir) *out_created_dir = false;
+    out_job_dir[0] = '\0';
+    if (!cfg_output_dir || !cfg_output_dir[0] || strstr(cfg_output_dir, "..") != NULL) {
+        w21_set_err(err, err_cap, "invalid PNG output directory path");
+        return TRIPI_VIDEO_ERR_INVALID_ARG;
+    }
+
+    size_t len = strlen(cfg_output_dir);
+    while (len > 1u && cfg_output_dir[len - 1u] == '/') len--;
+    if (len >= TRIPI_VIDEO_PATH_MAX) {
+        w21_set_err(err, err_cap, "PNG output directory path too long");
+        return TRIPI_VIDEO_ERR_INVALID_ARG;
+    }
+    char trimmed[TRIPI_VIDEO_PATH_MAX];
+    memcpy(trimmed, cfg_output_dir, len);
+    trimmed[len] = '\0';
+
+    if (w21_has_vid_job_suffix(trimmed)) {
+        /* Per-job subdirectory (<output_dir>/<job_id>) already isolated by TriPiVideoJobQueue */
+        const char *slash = strrchr(trimmed, '/');
+        if (slash && slash > trimmed) {
+            char parent[TRIPI_VIDEO_PATH_MAX];
+            size_t plen = (size_t)(slash - trimmed);
+            memcpy(parent, trimmed, plen);
+            parent[plen] = '\0';
+            if (!w21_dir_exists(parent)) {
+                if (mkdir(parent, 0755) != 0 && errno != EEXIST) {
+                    w21_set_err(err, err_cap, "cannot create PNG parent dir %s: %s", parent, strerror(errno));
+                    return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                }
+            }
+        }
+        if (mkdir(trimmed, 0755) != 0) {
+            w21_set_err(err, err_cap, "cannot create isolated PNG job dir %s: %s", trimmed, strerror(errno));
+            return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+        }
+        snprintf(out_job_dir, TRIPI_VIDEO_PATH_MAX, "%s", trimmed);
+        if (out_created_dir) *out_created_dir = true;
+        return TRIPI_VIDEO_OK;
+    }
+
+    /* Direct tripi_wan21_generate() or default_output_dir fallback: create a unique per-run subdir */
+    if (!w21_dir_exists(trimmed)) {
+        if (mkdir(trimmed, 0755) != 0 && errno != EEXIST) {
+            w21_set_err(err, err_cap, "cannot create PNG output root %s: %s", trimmed, strerror(errno));
+            return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+        }
+    }
+
+    for (int attempt = 0; attempt < 16; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_w21_png_run_seq, 1u, memory_order_relaxed) + 1u;
+        uint8_t rnd[8];
+        tripi_csprng_bytes(rnd, sizeof(rnd));
+        char hex[17];
+        static const char k_hex[] = "0123456789abcdef";
+        for (int i = 0; i < 8; i++) {
+            hex[2 * i]     = k_hex[(rnd[i] >> 4) & 0xFu];
+            hex[2 * i + 1] = k_hex[rnd[i] & 0xFu];
+        }
+        hex[16] = '\0';
+
+        int n;
+        if (strcmp(trimmed, "/") == 0) {
+            n = snprintf(out_job_dir, TRIPI_VIDEO_PATH_MAX, "/run-%ld-%llu-%s",
+                         (long)getpid(), (unsigned long long)seq, hex);
+        } else {
+            n = snprintf(out_job_dir, TRIPI_VIDEO_PATH_MAX, "%s/run-%ld-%llu-%s",
+                         trimmed, (long)getpid(), (unsigned long long)seq, hex);
+        }
+        if (n <= 0 || (size_t)n >= TRIPI_VIDEO_PATH_MAX) {
+            out_job_dir[0] = '\0';
+            w21_set_err(err, err_cap, "isolated PNG run dir path too long");
+            return TRIPI_VIDEO_ERR_INVALID_ARG;
+        }
+        if (mkdir(out_job_dir, 0755) == 0) {
+            if (out_created_dir) *out_created_dir = true;
+            return TRIPI_VIDEO_OK;
+        }
+        if (errno != EEXIST) {
+            w21_set_err(err, err_cap, "cannot create isolated PNG run dir %s: %s",
+                        out_job_dir, strerror(errno));
+            out_job_dir[0] = '\0';
+            return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+        }
+    }
+    out_job_dir[0] = '\0';
+    w21_set_err(err, err_cap, "failed creating unique PNG run dir after retries");
+    return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+}
+
 TriPiVideoError tripi_wan21_export_png_sequence(const uint8_t *frames_rgb24,
                                                 uint32_t n_frames,
                                                 uint32_t width,
@@ -2962,30 +3096,52 @@ TriPiVideoError tripi_wan21_export_png_sequence(const uint8_t *frames_rgb24,
         w21_set_err(err, err_cap, "invalid output directory path");
         return TRIPI_VIDEO_ERR_INVALID_ARG;
     }
+    if (tripi_video_cancel_is_set(cancel)) {
+        w21_set_err(err, err_cap, "PNG sequence export cancelled before start");
+        return TRIPI_VIDEO_ERR_CANCELLED;
+    }
+    bool created_dir = false;
     if (!w21_dir_exists(out_dir)) {
-        if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) {
+        if (mkdir(out_dir, 0755) == 0) {
+            created_dir = true;
+        } else if (errno != EEXIST) {
             w21_set_err(err, err_cap, "cannot create PNG output dir %s: %s", out_dir, strerror(errno));
             return TRIPI_VIDEO_ERR_BACKEND_FAILED;
         }
     }
 
     size_t frame_bytes = (size_t)width * (size_t)height * 3u;
+    uint32_t written = 0u;
+    TriPiVideoError fail_rc = TRIPI_VIDEO_OK;
     for (uint32_t f = 0u; f < n_frames; f++) {
         if (tripi_video_cancel_is_set(cancel)) {
             w21_set_err(err, err_cap, "PNG sequence export cancelled at frame %u/%u", f, n_frames);
-            return TRIPI_VIDEO_ERR_CANCELLED;
+            fail_rc = TRIPI_VIDEO_ERR_CANCELLED;
+            break;
         }
         char fpath[1024];
         int n = snprintf(fpath, sizeof(fpath), "%s/frame_%04u.png", out_dir, f);
         if (n <= 0 || (size_t)n >= sizeof(fpath)) {
             w21_set_err(err, err_cap, "PNG frame path too long");
-            return TRIPI_VIDEO_ERR_INVALID_ARG;
+            fail_rc = TRIPI_VIDEO_ERR_INVALID_ARG;
+            break;
         }
         if (tripi_png_write_file(fpath, frames_rgb24 + (size_t)f * frame_bytes,
                                  (int)width, (int)height, 3) != 0) {
             w21_set_err(err, err_cap, "failed to write %s", fpath);
-            return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+            fail_rc = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+            break;
         }
+        written = f + 1u;
+    }
+    if (fail_rc != TRIPI_VIDEO_OK) {
+        for (uint32_t f = 0u; f < written; f++) {
+            char fpath[1024];
+            int n = snprintf(fpath, sizeof(fpath), "%s/frame_%04u.png", out_dir, f);
+            if (n > 0 && (size_t)n < sizeof(fpath)) (void)unlink(fpath);
+        }
+        if (created_dir) (void)rmdir(out_dir);
+        return fail_rc;
     }
     return TRIPI_VIDEO_OK;
 }
@@ -3456,10 +3612,19 @@ TriPiVideoError tripi_wan21_generate(const char *model_dir,
         snprintf(out->content_type, sizeof(out->content_type), "%s", "video/x-msvideo");
         snprintf(out->filename, sizeof(out->filename), "%s", "wan21_video.avi");
     } else if (cfg->format == TRIPI_VIDEO_FMT_PNG_SEQ) {
+        char job_dir[TRIPI_VIDEO_PATH_MAX];
+        job_dir[0] = '\0';
+        bool created_job_dir = false;
         if (cfg->output_dir && cfg->output_dir[0]) {
-            rc = tripi_wan21_export_png_sequence(rgb_u8, eff_frames, (uint32_t)out_w, (uint32_t)out_h,
-                                                 cfg->output_dir, cfg->cancel, err, err_cap);
-            snprintf(out->output_dir, sizeof(out->output_dir), "%s", cfg->output_dir);
+            rc = w21_prepare_png_job_dir(cfg->output_dir, job_dir, &created_job_dir, err, err_cap);
+            if (rc == TRIPI_VIDEO_OK) {
+                rc = tripi_wan21_export_png_sequence(rgb_u8, eff_frames, (uint32_t)out_w, (uint32_t)out_h,
+                                                     job_dir, cfg->cancel, err, err_cap);
+            }
+            if (rc == TRIPI_VIDEO_OK && tripi_video_cancel_is_set(cfg->cancel)) {
+                rc = TRIPI_VIDEO_ERR_CANCELLED;
+                w21_set_err(err, err_cap, "PNG sequence generation cancelled");
+            }
         } else {
             rc = TRIPI_VIDEO_OK;
         }
@@ -3470,7 +3635,14 @@ TriPiVideoError tripi_wan21_generate(const char *model_dir,
             } else {
                 snprintf(out->content_type, sizeof(out->content_type), "%s", "image/png");
                 snprintf(out->filename, sizeof(out->filename), "%s", "frame_0000.png");
+                if (job_dir[0]) {
+                    snprintf(out->output_dir, sizeof(out->output_dir), "%s", job_dir);
+                }
             }
+        }
+        if (rc != TRIPI_VIDEO_OK && created_job_dir && job_dir[0]) {
+            w21_cleanup_png_seq_dir(job_dir, true);
+            out->output_dir[0] = '\0';
         }
     } else if (cfg->format == TRIPI_VIDEO_FMT_MP4_FFMPEG) {
         char tmp_mp4[512];

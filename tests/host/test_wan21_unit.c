@@ -1909,6 +1909,240 @@ static void test_suite8_c8f_bounds_memlimits_and_mp4_temp(const char *model_dir,
     }
 }
 
+/* ============================================================================
+ * Suite 9: V1(d) Per-Job Isolated PNG-Sequence Subdirectories & Cancel Cleanup
+ * ============================================================================ */
+
+static int count_png_frames_in_dir(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (!dp) return -1;
+    int cnt = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        size_t nl = strlen(ent->d_name);
+        if (nl > 10u && strncmp(ent->d_name, "frame_", 6u) == 0 &&
+            strcmp(ent->d_name + nl - 4u, ".png") == 0) {
+            cnt++;
+        }
+    }
+    closedir(dp);
+    return cnt;
+}
+
+typedef struct {
+    const char *model_dir;
+    const char *out_root;
+    uint32_t    n_frames;
+    char        out_job_dir[TRIPI_VIDEO_PATH_MAX];
+    TriPiVideoError rc;
+} V1dConcurrentGenArg;
+
+static void *v1d_concurrent_gen_thread(void *arg) {
+    V1dConcurrentGenArg *a = (V1dConcurrentGenArg *)arg;
+    char err[256] = {0};
+    TriPiWan21GenConfig cfg;
+    tripi_wan21_config_default(&cfg);
+    cfg.prompt       = "a cat sunset";
+    cfg.width        = 32u;
+    cfg.height       = 32u;
+    cfg.n_frames     = a->n_frames;
+    cfg.fps          = 16u;
+    cfg.steps        = 1u;
+    cfg.cfg_scale    = 1.0f;
+    cfg.text_max_len = 8u;
+    cfg.n_threads    = 1;
+    cfg.format       = TRIPI_VIDEO_FMT_PNG_SEQ;
+    cfg.output_dir   = a->out_root;
+
+    TriPiVideoAsyncOutput out;
+    memset(&out, 0, sizeof(out));
+    a->rc = tripi_wan21_generate(a->model_dir, &cfg, &out, NULL, err, sizeof(err));
+    if (a->rc == TRIPI_VIDEO_OK) {
+        snprintf(a->out_job_dir, sizeof(a->out_job_dir), "%s", out.output_dir);
+    }
+    tripi_video_async_output_free(&out);
+    return NULL;
+}
+
+typedef struct {
+    bool fail_after_partial;
+    char observed_dir[TRIPI_VIDEO_PATH_MAX];
+} V1dPartialBackendCtx;
+
+static TriPiVideoError v1d_partial_png_backend(const TriPiVideoAsyncReq *req,
+                                               const TriPiVideoCancelToken *cancel,
+                                               TriPiVideoProgressFn on_progress,
+                                               void *progress_ctx,
+                                               TriPiVideoAsyncOutput *out,
+                                               void *backend_ctx,
+                                               char *err,
+                                               size_t err_cap) {
+    (void)cancel; (void)on_progress; (void)progress_ctx;
+    V1dPartialBackendCtx *ctx = (V1dPartialBackendCtx *)backend_ctx;
+    if (!req->output_dir || !req->output_dir[0]) return TRIPI_VIDEO_ERR_INVALID_ARG;
+    snprintf(ctx->observed_dir, sizeof(ctx->observed_dir), "%s", req->output_dir);
+
+    /* Create per-job dir and write a partial frame_0000.png before failing/cancelling */
+    uint8_t dummy_rgb[32 * 32 * 3];
+    memset(dummy_rgb, 0x42, sizeof(dummy_rgb));
+    TriPiVideoError erc = tripi_wan21_export_png_sequence(dummy_rgb, 1u, 32u, 32u,
+                                                          req->output_dir, NULL, err, err_cap);
+    if (erc != TRIPI_VIDEO_OK) return erc;
+    snprintf(out->output_dir, sizeof(out->output_dir), "%s", req->output_dir);
+    if (ctx->fail_after_partial) {
+        snprintf(err, err_cap, "simulated mid-job failure");
+        return TRIPI_VIDEO_ERR_BACKEND_FAILED;
+    }
+    snprintf(err, err_cap, "simulated mid-job cancel");
+    return TRIPI_VIDEO_ERR_CANCELLED;
+}
+
+static void test_suite9_v1d_png_sequence_isolation_and_cleanup(const char *model_dir, const char *tmp_root) {
+    char err[256] = {0};
+
+    /* 1. Sequential queue png_sequence jobs with shared output_dir isolate into <output_dir>/<job_id>
+     *    so a 5-frame job followed by a 1-frame job never clobbers or leaves stale trailing frames! */
+    {
+        char shared_root[768];
+        snprintf(shared_root, sizeof(shared_root), "%s/v1d_queue_png", tmp_root);
+        CHECK(mkdir(shared_root, 0755) == 0, "V1d: create shared queue png root");
+
+        TriPiWan21QueueBackendCtx bctx;
+        memset(&bctx, 0, sizeof(bctx));
+        snprintf(bctx.model_dir, sizeof(bctx.model_dir), "%s", model_dir);
+        bctx.n_threads = 1;
+        tripi_video_mem_limits_default(&bctx.mem_limits);
+        tripi_video_codec_policy_default(&bctx.codec_policy);
+
+        TriPiVideoJobQueueConfig qcfg;
+        tripi_video_queue_config_default(&qcfg);
+        qcfg.exec_fn     = tripi_wan21_queue_backend_exec;
+        qcfg.backend_ctx = &bctx;
+        TriPiVideoJobQueue *q = tripi_video_queue_create(&qcfg, err, sizeof(err));
+        CHECK(q != NULL, "V1d: create queue for png_sequence isolation");
+
+        TriPiVideoAsyncReq req;
+        memset(&req, 0, sizeof(req));
+        req.prompt     = "a cat sunset";
+        req.width      = 32u;
+        req.height     = 32u;
+        req.n_frames   = 5u;
+        req.fps        = 16u;
+        req.steps      = 1u;
+        req.cfg_scale  = 1.0f;
+        req.format     = TRIPI_VIDEO_FMT_PNG_SEQ;
+        req.output_dir = shared_root;
+
+        TriPiVideoJobSnapshot snap1, snap2;
+        CHECK(tripi_video_queue_run_sync(q, &req, &snap1, err, sizeof(err)) == TRIPI_VIDEO_OK &&
+              snap1.status == TRIPI_VIDEO_JOB_COMPLETED,
+              "V1d: 5-frame png_sequence job 1 completed");
+
+        req.n_frames = 1u;
+        CHECK(tripi_video_queue_run_sync(q, &req, &snap2, err, sizeof(err)) == TRIPI_VIDEO_OK &&
+              snap2.status == TRIPI_VIDEO_JOB_COMPLETED,
+              "V1d: 1-frame png_sequence job 2 completed");
+        CHECK(strcmp(snap1.job_id, snap2.job_id) != 0, "V1d: distinct job IDs");
+
+        char dir1[1024], dir2[1024];
+        snprintf(dir1, sizeof(dir1), "%s/%s", shared_root, snap1.job_id);
+        snprintf(dir2, sizeof(dir2), "%s/%s", shared_root, snap2.job_id);
+        CHECK(count_png_frames_in_dir(shared_root) == 0,
+              "V1d: no frame_*.png written directly into shared root");
+        CHECK(count_png_frames_in_dir(dir1) == 5,
+              "V1d: job 1 isolated subdir retains all 5 frames untouched");
+        CHECK(count_png_frames_in_dir(dir2) == 1,
+              "V1d: job 2 isolated subdir has exact 1 frame (zero stale trailing frames)");
+
+        tripi_video_queue_destroy(q);
+    }
+
+    /* 2. Concurrent direct tripi_wan21_generate() calls sharing output_dir produce distinct subdirs */
+    {
+        char direct_root[768];
+        snprintf(direct_root, sizeof(direct_root), "%s/v1d_direct_png", tmp_root);
+        CHECK(mkdir(direct_root, 0755) == 0, "V1d: create direct png root");
+
+        V1dConcurrentGenArg a1 = { model_dir, direct_root, 5u, {0}, TRIPI_VIDEO_ERR_BACKEND_FAILED };
+        V1dConcurrentGenArg a2 = { model_dir, direct_root, 1u, {0}, TRIPI_VIDEO_ERR_BACKEND_FAILED };
+        pthread_t t1, t2;
+        CHECK(pthread_create(&t1, NULL, v1d_concurrent_gen_thread, &a1) == 0 &&
+              pthread_create(&t2, NULL, v1d_concurrent_gen_thread, &a2) == 0,
+              "V1d: spawn concurrent png_sequence generators");
+        pthread_join(t1, NULL);
+        pthread_join(t2, NULL);
+
+        CHECK(a1.rc == TRIPI_VIDEO_OK && a2.rc == TRIPI_VIDEO_OK,
+              "V1d: both concurrent direct png_sequence generations succeeded");
+        CHECK(a1.out_job_dir[0] != '\0' && a2.out_job_dir[0] != '\0' &&
+              strcmp(a1.out_job_dir, a2.out_job_dir) != 0 &&
+              strcmp(a1.out_job_dir, direct_root) != 0 &&
+              strcmp(a2.out_job_dir, direct_root) != 0,
+              "V1d: concurrent direct runs wrote to distinct per-run subdirectories");
+        CHECK(count_png_frames_in_dir(a1.out_job_dir) == 5 &&
+              count_png_frames_in_dir(a2.out_job_dir) == 1,
+              "V1d: concurrent runs preserved exact per-run frame counts without clobber");
+    }
+
+    /* 3. Cancelled/failed png_sequence jobs clean up partial per-job output directories */
+    {
+        char clean_root[768];
+        snprintf(clean_root, sizeof(clean_root), "%s/v1d_cleanup_png", tmp_root);
+        CHECK(mkdir(clean_root, 0755) == 0, "V1d: create cleanup png root");
+
+        for (int mode = 0; mode < 2; mode++) {
+            V1dPartialBackendCtx pctx;
+            memset(&pctx, 0, sizeof(pctx));
+            pctx.fail_after_partial = (mode == 1);
+
+            TriPiVideoJobQueueConfig qcfg;
+            tripi_video_queue_config_default(&qcfg);
+            qcfg.exec_fn     = v1d_partial_png_backend;
+            qcfg.backend_ctx = &pctx;
+            TriPiVideoJobQueue *q = tripi_video_queue_create(&qcfg, err, sizeof(err));
+            CHECK(q != NULL, "V1d: create partial-cleanup queue");
+
+            TriPiVideoAsyncReq req;
+            memset(&req, 0, sizeof(req));
+            req.prompt     = "cleanup check";
+            req.width      = 32u;
+            req.height     = 32u;
+            req.n_frames   = 5u;
+            req.fps        = 16u;
+            req.steps      = 1u;
+            req.cfg_scale  = 1.0f;
+            req.format     = TRIPI_VIDEO_FMT_PNG_SEQ;
+            req.output_dir = clean_root;
+
+            TriPiVideoJobSnapshot snap;
+            TriPiVideoError rc = tripi_video_queue_run_sync(q, &req, &snap, err, sizeof(err));
+            CHECK(rc == (mode == 0 ? TRIPI_VIDEO_ERR_CANCELLED : TRIPI_VIDEO_ERR_BACKEND_FAILED),
+                  "V1d: partial png_sequence job returned expected cancel/fail error");
+            CHECK(pctx.observed_dir[0] != '\0' && strstr(pctx.observed_dir, snap.job_id) != NULL,
+                  "V1d: queue isolated partial job into <output_dir>/<job_id>");
+            struct stat st;
+            CHECK(stat(pctx.observed_dir, &st) != 0,
+                  "V1d: partial per-job png_sequence dir removed cleanly on cancel/failure");
+            tripi_video_queue_destroy(q);
+        }
+
+        /* Also verify direct tripi_wan21_export_png_sequence honors cancel and leaves no dir */
+        char cancel_dir[800];
+        snprintf(cancel_dir, sizeof(cancel_dir), "%s/direct_cancel_dir", clean_root);
+        TriPiVideoCancelToken ctok;
+        tripi_video_cancel_init(&ctok);
+        tripi_video_cancel_signal(&ctok);
+        uint8_t dummy_rgb[32 * 32 * 3];
+        memset(dummy_rgb, 0, sizeof(dummy_rgb));
+        CHECK(tripi_wan21_export_png_sequence(dummy_rgb, 1u, 32u, 32u, cancel_dir, &ctok,
+                                              err, sizeof(err)) == TRIPI_VIDEO_ERR_CANCELLED,
+              "V1d: direct export_png_sequence fails fast on cancel");
+        struct stat st;
+        CHECK(stat(cancel_dir, &st) != 0,
+              "V1d: direct cancelled export_png_sequence leaves no stale output dir");
+    }
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wan21_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -1928,6 +2162,7 @@ int main(void) {
     test_suite6_http_routes_async_sync_d4_cancel(model_dir, tmp_root);
     test_suite7_codex_s5_video_queue_fixes(tmp_root);
     test_suite8_c8f_bounds_memlimits_and_mp4_temp(model_dir, tmp_root);
+    test_suite9_v1d_png_sequence_isolation_and_cleanup(model_dir, tmp_root);
 
     rm_rf_dir(tmp_root);
 

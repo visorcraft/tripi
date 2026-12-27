@@ -1949,6 +1949,116 @@ static void test_codex_s4_lora_metadata_norm_io(void) {
            gc_wide.max_rel_err);
 }
 
+/* ============================================================================
+ * 13. M7 + B-E5: Exact Norm/Bias Element Counts, Overflow & Pre-Alloc RAM Cap
+ * ============================================================================ */
+
+/* Build a 1-layer dense Qwen3 GGUF with one targeted corruption mode:
+ *   0: output_norm.weight wrong ne (H - 1)
+ *   1: blk.0.attn_norm.weight wrong ne (H + 2)
+ *   2: blk.0.ffn_norm.weight wrong ne (H - 2)
+ *   3: blk.0.attn_q_norm.weight wrong ne (HD - 1)
+ *   4: blk.0.attn_k_norm.weight wrong ne (HD + 1)
+ *   5: blk.0.attn_q.bias wrong ne (q_dim - 1)
+ *   6: blk.0.attn_output.bias wrong ne (H + 1)
+ *   7: NH * HD int32 overflow in metadata (NH=65536, HD=65536)
+ */
+static void build_m7_bad_dense_gguf(const char *path, int mode) {
+    const int32_t H = 32, NH = 4, NKV = 2, HD = 8, FF = 64, V = 64;
+    const int32_t q_dim = NH * HD, kv_dim = NKV * HD;
+    uint64_t rng = 0x4D370001ULL + (uint64_t)mode;
+    float tmp[64 * 64];
+
+    SynthGguf g;
+    sgguf_init(&g);
+    sgguf_kv_str(&g, "general.architecture", "qwen3");
+    sgguf_kv_u32(&g, "general.alignment", 32u);
+    sgguf_kv_u32(&g, "qwen3.block_count", 1u);
+    sgguf_kv_u32(&g, "qwen3.embedding_length", (uint32_t)H);
+    sgguf_kv_u32(&g, "qwen3.attention.head_count", (mode == 7) ? 65536u : (uint32_t)NH);
+    sgguf_kv_u32(&g, "qwen3.attention.head_count_kv", (mode == 7) ? 65536u : (uint32_t)NKV);
+    sgguf_kv_u32(&g, "qwen3.attention.key_length", (mode == 7) ? 65536u : (uint32_t)HD);
+    sgguf_kv_u32(&g, "qwen3.feed_forward_length", (uint32_t)FF);
+    sgguf_kv_f32(&g, "qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+    sgguf_kv_f32(&g, "qwen3.rope.freq_base", 10000.0f);
+    sgguf_kv_u32(&g, "qwen3.rope.dimension_count", (uint32_t)HD);
+    sgguf_add_tiny_vocab(&g, V);
+
+    fill_rand_f32(tmp, (size_t)V * (size_t)H, &rng, 0.2f);
+    sgguf_add_tensor(&g, "token_embd.weight", 2, (uint64_t)H, (uint64_t)V, 0, tmp);
+    sgguf_add_tensor(&g, "output.weight",     2, (uint64_t)H, (uint64_t)V, 0, tmp);
+
+    fill_norm_f32(tmp, (size_t)(H + 4), &rng);
+    sgguf_add_tensor(&g, "output_norm.weight", 1, (uint64_t)(mode == 0 ? H - 1 : H), 1, 0, tmp);
+    sgguf_add_tensor(&g, "blk.0.attn_norm.weight", 1, (uint64_t)(mode == 1 ? H + 2 : H), 1, 0, tmp);
+    sgguf_add_tensor(&g, "blk.0.ffn_norm.weight",  1, (uint64_t)(mode == 2 ? H - 2 : H), 1, 0, tmp);
+    sgguf_add_tensor(&g, "blk.0.attn_q_norm.weight", 1, (uint64_t)(mode == 3 ? HD - 1 : HD), 1, 0, tmp);
+    sgguf_add_tensor(&g, "blk.0.attn_k_norm.weight", 1, (uint64_t)(mode == 4 ? HD + 1 : HD), 1, 0, tmp);
+
+    if (mode == 5) {
+        sgguf_add_tensor(&g, "blk.0.attn_q.bias", 1, (uint64_t)(q_dim - 1), 1, 0, tmp);
+    }
+    if (mode == 6) {
+        sgguf_add_tensor(&g, "blk.0.attn_output.bias", 1, (uint64_t)(H + 1), 1, 0, tmp);
+    }
+
+    fill_rand_f32(tmp, (size_t)q_dim * (size_t)H, &rng, 0.2f);
+    sgguf_add_tensor(&g, "blk.0.attn_q.weight",      2, (uint64_t)H, (uint64_t)q_dim,  0, tmp);
+    sgguf_add_tensor(&g, "blk.0.attn_k.weight",      2, (uint64_t)H, (uint64_t)kv_dim, 0, tmp);
+    sgguf_add_tensor(&g, "blk.0.attn_v.weight",      2, (uint64_t)H, (uint64_t)kv_dim, 0, tmp);
+    sgguf_add_tensor(&g, "blk.0.attn_output.weight", 2, (uint64_t)q_dim, (uint64_t)H,  0, tmp);
+    sgguf_add_tensor(&g, "blk.0.ffn_gate.weight",    2, (uint64_t)H, (uint64_t)FF,     0, tmp);
+    sgguf_add_tensor(&g, "blk.0.ffn_up.weight",      2, (uint64_t)H, (uint64_t)FF,     0, tmp);
+    sgguf_add_tensor(&g, "blk.0.ffn_down.weight",    2, (uint64_t)FF, (uint64_t)H,     0, tmp);
+
+    sgguf_write(&g, path);
+    sgguf_free(&g);
+}
+
+static void test_m7_lora_tensor_ne_overflow_and_prealloc_budget(void) {
+    char tmp_dir[] = "/tmp/tripi_m7_lora_XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL);
+
+    for (int mode = 0; mode < 8; mode++) {
+        char gpath[320];
+        snprintf(gpath, sizeof(gpath), "%s/bad_%d.gguf", tmp_dir, mode);
+        build_m7_bad_dense_gguf(gpath, mode);
+
+        char err[512] = {0};
+        TriPiLoraModelConfig cfg;
+        tripi_lora_model_config_default(&cfg);
+        cfg.model_path = gpath;
+        cfg.seq_len = 8;
+        CHECK(tripi_lora_parse_target_modules("q_proj,k_proj,v_proj,o_proj",
+                                              &cfg.target_slot_mask, err, sizeof(err)) == 0);
+        TriPiLoraModelTrainer *mt = tripi_lora_model_create(&cfg, err, sizeof(err));
+        CHECK(mt == NULL);
+        CHECK(err[0] != '\0');
+        unlink(gpath);
+    }
+
+    /* B-E5: Valid GGUF with tight ram_cap rejected strictly BEFORE allocating norms/layers */
+    {
+        char gpath[320];
+        snprintf(gpath, sizeof(gpath), "%s/tight_cap.gguf", tmp_dir);
+        build_synth_dense_gqa_gguf(gpath, "qwen3", 2, true, false, 0xBE5BEEF0ULL);
+        char err[512] = {0};
+        TriPiLoraModelConfig cfg;
+        tripi_lora_model_config_default(&cfg);
+        cfg.model_path = gpath;
+        cfg.seq_len = 16;
+        cfg.max_ram_bytes = 4096ULL;
+        CHECK(tripi_lora_parse_target_modules("q_proj,o_proj",
+                                              &cfg.target_slot_mask, err, sizeof(err)) == 0);
+        CHECK(tripi_lora_model_create(&cfg, err, sizeof(err)) == NULL);
+        CHECK(strstr(err, "RAM budget exceeded") != NULL);
+        unlink(gpath);
+    }
+
+    rmdir(tmp_dir);
+    printf("[PASS] test_m7_lora_tensor_ne_overflow_and_prealloc_budget (M7 + B-E5)\n");
+}
+
 int main(void) {
     printf("=== TriPi Wave 8 Track 4 + Phase 5D Unit Suite (T2 + X6) ===\n");
     test_lora_budget_enforcement();
@@ -1963,6 +2073,7 @@ int main(void) {
     test_phase5d_hybrid_gdn_chunked_bptt_gradcheck_train_reload();
     test_phase5d_fail_closed_guards();
     test_codex_s4_lora_metadata_norm_io();
+    test_m7_lora_tensor_ne_overflow_and_prealloc_budget();
     printf("=== ALL T2+X6+P5D TESTS PASSED ===\n");
     return 0;
 }

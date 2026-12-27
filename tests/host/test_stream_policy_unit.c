@@ -2353,6 +2353,129 @@ static void test_c6_mmap_bounds_odirect_short_read_and_uring_error(void) {
     }
 }
 
+/* ----------------------------------------------------------------------------
+ * 27. M2: Concurrent io_uring error fallback & teardown stress (ASan + TSan)
+ * ---------------------------------------------------------------------------- */
+typedef struct {
+    TriPiStreamStore *st;
+    int               tid;
+    int               ok_reads;
+    int               err_reads;
+    int               mismatches;
+} M2UringWorkerArg;
+
+static void *m2_uring_reader_thread(void *arg) {
+    M2UringWorkerArg *a = (M2UringWorkerArg *)arg;
+    for (int iter = 0; iter < 32; iter++) {
+        /* Mix valid experts (0..3), short-read expert (4), invalid-fd expert (5) */
+        int32_t eids[2] = { (a->tid + iter) % 4, (iter % 3 == 0) ? 5 : ((iter % 3 == 1) ? 4 : ((a->tid + iter + 1) % 4)) };
+        int32_t pf_id = (a->tid + iter + 2) % 4;
+        tripi_stream_prefetch(a->st, 0, &pf_id, 1, 1);
+
+        TriPiExpertView views[2];
+        int rc = tripi_stream_acquire_batch(a->st, 0, eids, 2, (iter & 1), views);
+        if (rc == 0) {
+            for (int j = 0; j < 2; j++) {
+                uint8_t expect = (uint8_t)(0x20u + eids[j]);
+                if (!views[j].gate || views[j].gate[0] != expect || views[j].gate[4095] != expect) {
+                    a->mismatches++;
+                }
+            }
+            a->ok_reads++;
+        } else {
+            a->err_reads++;
+        }
+        tripi_stream_release_batch(a->st, views, 2);
+    }
+    return NULL;
+}
+
+static void test_m2_uring_error_fallback_and_teardown_tsan(void) {
+    char tmpl[] = "/tmp/tripi_m2_uring_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "M2: mkstemp failed");
+
+    uint8_t page[4096];
+    for (int e = 0; e < 4; e++) {
+        memset(page, (uint8_t)(0x20u + e), sizeof(page));
+        CHECK(pwrite(fd, page, sizeof(page), (off_t)e * 4096) == 4096, "M2: pwrite expert");
+    }
+    int io_fd = open(tmpl, O_RDONLY | O_DIRECT);
+    if (io_fd < 0) io_fd = open(tmpl, O_RDONLY);
+    unlink(tmpl);
+    CHECK(io_fd >= 0, "M2: reopen io_fd");
+
+    TriPiStreamConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_layers           = 1;
+    cfg.n_experts          = 6;
+    cfg.max_expert_bytes   = 8192u;
+    cfg.cache_budget_bytes = 2ULL * 8192u; /* tight cache -> continuous evictions & re-reads */
+    cfg.staging_bytes      = 8ULL * 8192u;
+    cfg.io_backend         = TRIPI_STREAM_IO_URING_DIRECT;
+    cfg.io_queue_depth     = 8;
+    cfg.verify_crc32c      = 1;
+
+    TriPiStreamStore *st = tripi_stream_create(&cfg);
+    CHECK(st != NULL, "M2: create io_uring store");
+
+    TriPiExpertDesc descs[6];
+    memset(descs, 0, sizeof(descs));
+    for (int e = 0; e < 4; e++) {
+        memset(page, (uint8_t)(0x20u + e), sizeof(page));
+        descs[e].fd_gate = io_fd; descs[e].fd_up = -1; descs[e].fd_down = -1;
+        descs[e].off_bundle = (uint64_t)e * 4096u;
+        descs[e].aligned_bytes = 4096u;
+        descs[e].total_bytes = 4096u;
+        descs[e].off_gate = 0u;
+        descs[e].gate_bytes = 4096u;
+        descs[e].crc32c = tripi_crc32c(0, page, 4096u);
+        descs[e].flags = TRIPI_EXP_FLAG_CONTIGUOUS;
+    }
+    /* Expert 4: short read past EOF (8 KiB at offset 12 KiB of 16 KiB file) */
+    descs[4] = descs[0];
+    descs[4].off_bundle = 12288u;
+    descs[4].aligned_bytes = 8192u;
+    descs[4].total_bytes = 8192u;
+    descs[4].gate_bytes = 8192u;
+    descs[4].crc32c = 0u;
+    /* Expert 5: bad fd */
+    descs[5] = descs[0];
+    descs[5].fd_gate = -1;
+
+    CHECK(tripi_stream_set_descs(st, descs, 6) == 0, "M2: set_descs");
+
+    pthread_t th[4];
+    M2UringWorkerArg args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i] = (M2UringWorkerArg){ st, i, 0, 0, 0 };
+        CHECK(pthread_create(&th[i], NULL, m2_uring_reader_thread, &args[i]) == 0, "M2: create thread");
+    }
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+
+    int total_ok = 0, total_err = 0, total_mis = 0;
+    for (int i = 0; i < 4; i++) {
+        total_ok  += args[i].ok_reads;
+        total_err += args[i].err_reads;
+        total_mis += args[i].mismatches;
+    }
+    CHECK(total_mis == 0, "M2: zero payload mismatches across concurrent threads (got %d)", total_mis);
+    CHECK(total_ok > 0 && total_err > 0, "M2: observed both valid reads (%d) and error paths (%d)",
+          total_ok, total_err);
+
+    /* Final valid read proves store stayed healthy after concurrent errors */
+    int32_t e0 = 0;
+    TriPiExpertView v;
+    CHECK(tripi_stream_acquire_batch(st, 0, &e0, 1, 0, &v) == 0 &&
+          v.gate != NULL && v.gate[0] == 0x20u,
+          "M2: valid read succeeds cleanly after concurrent error burst");
+    tripi_stream_release_batch(st, &v, 1);
+
+    tripi_stream_destroy(st);
+    close(io_fd);
+    close(fd);
+}
+
 int main(void) {
     printf("Running W10 stream policy unit tests...\n");
     RUN_TEST(test_observer_transition_and_precision_recall);
@@ -2381,6 +2504,7 @@ int main(void) {
     RUN_TEST(test_ple_o_direct_large_rows_unaligned_and_eof);
     RUN_TEST(test_ple_prewarm_modes_and_unaligned_end);
     RUN_TEST(test_c6_mmap_bounds_odirect_short_read_and_uring_error);
+    RUN_TEST(test_m2_uring_error_fallback_and_teardown_tsan);
 
     if (g_tests_failed == 0) {
         printf("ALL PASS (%d/%d tests)\n", g_tests_run, g_tests_run);

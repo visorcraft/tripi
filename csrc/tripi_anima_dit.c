@@ -26,6 +26,7 @@
 
 #include <arm_neon.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -727,25 +728,60 @@ static int anima_pick_npu_tile(const TriPiNpuAnimaInfo *info, int rem_m) {
     return best;
 }
 
-static void anima_run_linear_npu(TriPiAnimaDit *dit, int layer, int mat_idx,
-                                 const AnimaLinear *cpu_lin, int M,
-                                 const float *x, float *y, TriPiAnimaDitStats *stats) {
-    if (!dit->npu) {
+static int anima_fallback_linear_cpu(TriPiAnimaDit *dit, const AnimaLinear *cpu_lin,
+                                     int M, int K, int N_tot,
+                                     const float *x, float *y, TriPiAnimaDitStats *stats) {
+    if (stats) stats->npu_fallbacks++;
+    if (cpu_lin && cpu_lin->data && cpu_lin->N == N_tot && cpu_lin->K == K) {
         anima_run_linear(dit, cpu_lin, M, x, y);
-        return;
+        return 0;
     }
+    return -1;
+}
+
+static int anima_run_linear_npu(TriPiAnimaDit *dit, int layer, int mat_idx,
+                                const AnimaLinear *cpu_lin, int M,
+                                const float *x, float *y, TriPiAnimaDitStats *stats) {
+    if (M <= 0) return 0;
+    if (!dit->npu) {
+        if (!cpu_lin || !cpu_lin->data || cpu_lin->N <= 0 || cpu_lin->K <= 0) return -1;
+        anima_run_linear(dit, cpu_lin, M, x, y);
+        return 0;
+    }
+    if (mat_idx < 0 || mat_idx >= TRIPI_ANIMA_MAT_COUNT) return -1;
     static const int MAT_SH[6] = { 0, 1, 1, 1, 2, 3 };
     const int s = MAT_SH[mat_idx];
     const int N_npu = dit->npu_info.n_npu[s];
     const int N_cpu = dit->npu_info.n_cpu[s];
     const int K     = dit->npu_info.k_dim[s];
+    if (N_npu < 0 || N_cpu < 0 || K <= 0 || N_npu > INT_MAX - N_cpu) return -1;
     const int N_tot = N_npu + N_cpu;
+    if (N_tot == 0) return 0;
+
+    if (N_npu == 0) {
+        if (!cpu_lin || !cpu_lin->data || cpu_lin->N != N_tot || cpu_lin->K != K) return -1;
+        anima_run_linear(dit, cpu_lin, M, x, y);
+        return 0;
+    }
+    if (tripi_npu_anima_is_quarantined(dit->npu)) {
+        return anima_fallback_linear_cpu(dit, cpu_lin, M, K, N_tot, x, y, stats);
+    }
 
     float *cpu_tmp = (N_cpu > 0) ? dit->buf_cpu_tmp : NULL;
+    if (N_cpu > 0 && (!cpu_tmp || !cpu_lin || !cpu_lin->data ||
+                      cpu_lin->N != N_cpu || cpu_lin->K != K || N_cpu > ANIMA_FF)) {
+        return -1;
+    }
+    if (!dit->npu_info.va_x_in || !dit->npu_info.va_y_out || dit->npu_info.max_tile <= 0) {
+        return anima_fallback_linear_cpu(dit, cpu_lin, M, K, N_tot, x, y, stats);
+    }
 
     for (int m0 = 0; m0 < M; ) {
         int rem = M - m0;
         int tm  = anima_pick_npu_tile(&dit->npu_info, rem);
+        if (tm <= 0 || tm > dit->npu_info.max_tile) {
+            return anima_fallback_linear_cpu(dit, cpu_lin, M, K, N_tot, x, y, stats);
+        }
         int mc  = (rem < tm) ? rem : tm;
 
         float *x_npu = (float *)dit->npu_info.va_x_in;
@@ -755,8 +791,7 @@ static void anima_run_linear_npu(TriPiAnimaDit *dit, int layer, int mat_idx,
         }
 
         if (tripi_npu_anima_submit_async(dit->npu, layer, mat_idx, tm) != 0) {
-            if (stats) stats->npu_fallbacks++;
-            return;
+            return anima_fallback_linear_cpu(dit, cpu_lin, M, K, N_tot, x, y, stats);
         }
 
         /* Overlap: compute N_cpu columns on Cortex-A720 while Zhouyi V3 NPU computes N_npu columns! */
@@ -766,8 +801,7 @@ static void anima_run_linear_npu(TriPiAnimaDit *dit, int layer, int mat_idx,
 
         double npu_dt = tripi_npu_anima_wait(dit->npu);
         if (npu_dt < 0.0) {
-            if (stats) stats->npu_fallbacks++;
-            return;
+            return anima_fallback_linear_cpu(dit, cpu_lin, M, K, N_tot, x, y, stats);
         }
         if (stats) stats->npu_jobs++;
 
@@ -787,6 +821,7 @@ static void anima_run_linear_npu(TriPiAnimaDit *dit, int layer, int mat_idx,
     if (mat_idx == TRIPI_ANIMA_MAT_MLP2 && layer + 1 < ANIMA_NL) {
         (void)tripi_npu_anima_prefetch_async(dit->npu, layer + 1);
     }
+    return 0;
 }
 
 /* Small FP32 matvec: y[N] = W[N, K] * x[K] */
@@ -1745,7 +1780,10 @@ static int anima_dit_step_internal(
             anima_pool_run(dit->pool, adaln_norm_task, &nc1);
 
             double tg0 = anima_now_ms();
-            anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_QKV, &blk->sa_qkv, tot_tok, dit->buf_norm, dit->buf_qkv, stats);
+            if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_QKV, &blk->sa_qkv, tot_tok, dit->buf_norm, dit->buf_qkv, stats) != 0) {
+                free(x_in_copy);
+                return -1;
+            }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
             QkvPrepCtx qp = {
@@ -1798,7 +1836,10 @@ static int anima_dit_step_internal(
             if (stats) stats->self_attn_ms += anima_now_ms() - ta0;
 
             tg0 = anima_now_ms();
-            anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_SAO, &blk->sa_out, tot_tok, dit->buf_attn, dit->buf_norm, stats);
+            if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_SAO, &blk->sa_out, tot_tok, dit->buf_attn, dit->buf_norm, stats) != 0) {
+                free(x_in_copy);
+                return -1;
+            }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
             GateResCtx gr1 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok };
@@ -1810,7 +1851,10 @@ static int anima_dit_step_internal(
             anima_pool_run(dit->pool, adaln_norm_task, &nc2);
 
             tg0 = anima_now_ms();
-            anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_CAQ, &blk->ca_q, tot_tok, dit->buf_norm, dit->buf_q, stats);
+            if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_CAQ, &blk->ca_q, tot_tok, dit->buf_norm, dit->buf_q, stats) != 0) {
+                free(x_in_copy);
+                return -1;
+            }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
             /* Per-head RMSNorm on cross-attn Q */
@@ -1838,7 +1882,10 @@ static int anima_dit_step_internal(
             if (stats) stats->cross_attn_ms += anima_now_ms() - tc0;
 
             tg0 = anima_now_ms();
-            anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_CAO, &blk->ca_out, tot_tok, dit->buf_attn, dit->buf_norm, stats);
+            if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_CAO, &blk->ca_out, tot_tok, dit->buf_attn, dit->buf_norm, stats) != 0) {
+                free(x_in_copy);
+                return -1;
+            }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
             GateResCtx gr2 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok };
@@ -1850,10 +1897,16 @@ static int anima_dit_step_internal(
             anima_pool_run(dit->pool, adaln_norm_task, &nc3);
 
             tg0 = anima_now_ms();
-            anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_MLP1, &blk->mlp_w1, tot_tok, dit->buf_norm, dit->buf_ff, stats);
+            if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_MLP1, &blk->mlp_w1, tot_tok, dit->buf_norm, dit->buf_ff, stats) != 0) {
+                free(x_in_copy);
+                return -1;
+            }
             GeluCtx gc = { dit->buf_ff, (size_t)tot_tok * ANIMA_FF };
             anima_pool_run(dit->pool, gelu_exact_task, &gc);
-            anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_MLP2, &blk->mlp_w2, tot_tok, dit->buf_ff, dit->buf_norm, stats);
+            if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_MLP2, &blk->mlp_w2, tot_tok, dit->buf_ff, dit->buf_norm, stats) != 0) {
+                free(x_in_copy);
+                return -1;
+            }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
             GateResCtx gr3 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok };
@@ -2126,6 +2179,7 @@ int tripi_anima_dit_denoise_ex(
         if (anima_dit_step_internal(dit, lat_batched, B, lat_h, lat_w, sigma, &kv, rc, rs,
                                     vel_batched, params->teacache_thresh, allow_tc,
                                     tc_prev_mod, tc_prev_res, &tc_accum, &tc_has_prev, &st) != 0) {
+            if (stats_out) *stats_out = st;
             anima_cross_kv_free(&kv);
             free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
             free(eps_img2img); free(x0_prev); free(tc_prev_mod); free(tc_prev_res);

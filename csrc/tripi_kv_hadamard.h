@@ -75,7 +75,12 @@ void tripi_kv_had_axpy_v(
 
 // Hybrid KV Cache: exact BF16 recent-token ring + compressed cold archive.
 // Layout is frozen to the TriPi v2.0 ABI (152 bytes on LP64); optional pinned
-// attention-sink and lazy anon-mmap metadata are kept in internal side-state.
+// attention-sink and lazy anon-mmap metadata are kept in internal side-state
+// keyed by the TriPiKvHybridCache* address.
+//
+// ADDRESS STABILITY CONTRACT: An initialized TriPiKvHybridCache MUST NOT be
+// bitwise-moved, copied (memcpy), or reallocated (realloc) while initialized;
+// always call tripi_kv_hybrid_free() before relocating or destroying its storage.
 typedef struct {
     uint32_t      kv_heads;
     uint32_t      head_dim;
@@ -127,6 +132,9 @@ _Static_assert(sizeof(TriPiKvHybridCache) == 152u,
 //   [sink_cap + cold_len .. len)         -> exact BF16 recent-token ring
 // Passing k_cold_fmt == TRIPI_KV_K8V4_HAD && v_cold_fmt == TRIPI_KV_K8V4_HAD
 // automatically selects K=TRIPI_KV_Q8_0, V=TRIPI_KV_HAD4.
+// Re-initializing an already-initialized cache at the same address is transactional:
+// on any error (-1 invalid args or -2 OOM), the existing *cache and its side-state
+// remain intact and untouched; on success, all previous backing mappings are released.
 // Returns 0 on success, -1 on invalid args, -2 on OOM.
 int tripi_kv_hybrid_init_ex(
     TriPiKvHybridCache *cache,
