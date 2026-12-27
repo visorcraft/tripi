@@ -1002,6 +1002,8 @@ static TriPiCixCtx *cix_default_ctx_peek(void) {
 static inline int cix_exec_nt(const TriPiCixCtx *ctx) {
     if (!ctx || !ctx->exec || ctx->nt <= 1) return 1;
     int act = tripi_executor_get_active_threads(ctx->exec);
+    int sp  = tripi_executor_get_spawned_threads(ctx->exec);
+    if (sp < act) act = sp;
     if (act <= 1) return 1;
     return (act < ctx->nt) ? act : ctx->nt;
 }
@@ -1020,8 +1022,22 @@ static inline void cix_caller_pin_leave(TriPiExecAffGuard *guard) {
     (void)tripi_executor_aff_guard_leave(guard);
 }
 
+static inline void cix_exec_destroy_preserve_aff(TriPiCixCtx *ctx) {
+    if (!ctx || !ctx->exec) return;
+    /* ctx->exec runs with pin_caller=false (caller pinning is strictly scoped via
+     * cix_caller_pin_enter/leave); preserve the caller's live affinity mask across
+     * tripi_executor_destroy() so teardown never clobbers a sibling TriPiRuntime pin
+     * or restores a stale pre-destroy snapshot. */
+    cpu_set_t cur_aff;
+    CPU_ZERO(&cur_aff);
+    int have_aff = (pthread_getaffinity_np(pthread_self(), sizeof(cur_aff), &cur_aff) == 0);
+    tripi_executor_destroy(ctx->exec);
+    ctx->exec = NULL;
+    if (have_aff) (void)pthread_setaffinity_np(pthread_self(), sizeof(cur_aff), &cur_aff);
+}
+
 static inline void cix_exec_dispatch(TriPiCixCtx *ctx, TriPiExecTaskFn fn, void *arg) {
-    if (ctx && ctx->exec && ctx->nt > 1 && tripi_executor_get_active_threads(ctx->exec) > 1) {
+    if (cix_exec_nt(ctx) > 1) {
         tripi_executor_dispatch(ctx->exec, fn, arg);
     } else {
         fn(0, 1, arg);
@@ -5005,8 +5021,7 @@ fail:
         ctx->async_ready = 0;
     }
     if (ctx->exec) {
-        tripi_executor_destroy(ctx->exec);
-        ctx->exec = NULL;
+        cix_exec_destroy_preserve_aff(ctx);
     }
     free(ctx->chain_xq_i8mm);  ctx->chain_xq_i8mm  = NULL;
     free(ctx->chain_xs);       ctx->chain_xs       = NULL;
@@ -7062,8 +7077,7 @@ static void cix_ctx_destroy_after_shb_begin(TriPiCixCtx *ctx) {
             ctx->async_ready = 0;
         }
         if (ctx->exec) {
-            tripi_executor_destroy(ctx->exec);
-            ctx->exec = NULL;
+            cix_exec_destroy_preserve_aff(ctx);
         }
         if (ctx->dn_blks_total > 0) {
             fprintf(stderr, "[tripi_hetero] Magnitude GeGLU dn block sparsity (thresh=%.3f): skipped %llu / %llu (%.1f%%)\n",

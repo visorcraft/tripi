@@ -2447,11 +2447,236 @@ static void test_suite_14d_merge_npu_delta_layer_parity(void) {
     printf("  [PASS] Suite 14d: tripi_v4_moe_merge_npu_delta_layer (& folded) n=1 vs n>1 & nt=1 vs nt=4 parity\n");
 }
 
+typedef struct {
+    _Atomic int cnt;
+    _Atomic int sense;
+} __attribute__((aligned(64))) Suite14eBarrier;
+
+static void suite14e_barrier(Suite14eBarrier *bar, int *ls, int nt) {
+    if (nt <= 1) return;
+    int s = (*ls) ^ 1;
+    *ls = s;
+    if (atomic_fetch_add_explicit(&bar->cnt, 1, memory_order_acq_rel) + 1 == nt) {
+        atomic_store_explicit(&bar->cnt, 0, memory_order_relaxed);
+        atomic_store_explicit(&bar->sense, s, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&bar->sense, memory_order_acquire) != s) {
+            sched_yield();
+        }
+    }
+}
+
+typedef struct {
+    Suite14eBarrier bar;
+    int             n_phases;
+    int             expected_cix_cpu;
+    pthread_t       caller_thread;
+    int             phase_buf[TRIPI_EXEC_MAX_THREADS];
+    _Atomic int     mismatch;
+    _Atomic int     aff_ok;
+    _Atomic int     steals;
+} Suite14eDfCtx;
+
+static void suite14e_df_barrier_fn(int tid, int nt, void *p) {
+    Suite14eDfCtx *c = (Suite14eDfCtx *)p;
+    int ls = 0;
+    if (tid > 0 && pthread_equal(pthread_self(), c->caller_thread)) {
+        atomic_fetch_add_explicit(&c->steals, 1, memory_order_relaxed);
+    }
+    if (tid == 0 && c->expected_cix_cpu >= 0) {
+        cpu_set_t cur;
+        CPU_ZERO(&cur);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+            CPU_COUNT(&cur) == 1 && CPU_ISSET(c->expected_cix_cpu, &cur)) {
+            atomic_store_explicit(&c->aff_ok, 1, memory_order_relaxed);
+        }
+    }
+    for (int ph = 0; ph < c->n_phases; ph++) {
+        c->phase_buf[tid] = (ph + 1) * 100 + tid;
+        suite14e_barrier(&c->bar, &ls, nt);
+        if (tid == 0) {
+            for (int t = 0; t < nt; t++) {
+                if (c->phase_buf[t] != (ph + 1) * 100 + t) {
+                    atomic_fetch_add_explicit(&c->mismatch, 1, memory_order_relaxed);
+                }
+            }
+        }
+        suite14e_barrier(&c->bar, &ls, nt);
+    }
+}
+
+typedef struct {
+    TriPiExecutor *cix_exec;
+    int            cix_cpu;
+    int            rt_cpu;
+    _Atomic int    nested_ok;
+} Suite14eCrossExecCtx;
+
+static void suite14e_cross_exec_outer_fn(int tid, int nt, void *p) {
+    (void)nt;
+    if (tid != 0) return;
+    Suite14eCrossExecCtx *cc = (Suite14eCrossExecCtx *)p;
+    Suite14eDfCtx dfc;
+    memset(&dfc, 0, sizeof(dfc));
+    atomic_init(&dfc.bar.cnt, 0);
+    atomic_init(&dfc.bar.sense, 0);
+    dfc.n_phases         = 65;
+    dfc.expected_cix_cpu = cc->cix_cpu;
+    dfc.caller_thread    = pthread_self();
+    atomic_init(&dfc.mismatch, 0);
+    atomic_init(&dfc.aff_ok, 0);
+    atomic_init(&dfc.steals, 0);
+
+    TriPiExecAffGuard guard;
+    int g_rc = tripi_executor_aff_guard_enter(cc->cix_cpu, &guard);
+    tripi_executor_dispatch(cc->cix_exec, suite14e_df_barrier_fn, &dfc);
+    (void)tripi_executor_aff_guard_leave(&guard);
+
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    int aff_back = (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+                    CPU_COUNT(&cur) == 1 && CPU_ISSET(cc->rt_cpu, &cur));
+    if (g_rc == 0 && aff_back &&
+        atomic_load(&dfc.aff_ok) == 1 &&
+        atomic_load(&dfc.mismatch) == 0 &&
+        atomic_load(&dfc.steals) == 0) {
+        atomic_store_explicit(&cc->nested_ok, 1, memory_order_release);
+    }
+}
+
+static void suite14e_destroy_exec_preserve_aff(TriPiExecutor *ex) {
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    int have = (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0);
+    tripi_executor_destroy(ex);
+    if (have) (void)pthread_setaffinity_np(pthread_self(), sizeof(cur), &cur);
+}
+
+static void test_suite_14e_cross_slice_cix_dflash_and_affinity_handoff(void) {
+    cpu_set_t orig;
+    CPU_ZERO(&orig);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(orig), &orig) != 0) {
+        printf("  [PASS] Suite 14e: Cross-slice RC #2/#3/#4 handoff (skipped: getaffinity unavailable)\n");
+        return;
+    }
+    int avail[2] = { -1, -1 };
+    int n_avail = 0;
+    for (int c = 0; c < CPU_SETSIZE && n_avail < 2; c++) {
+        if (CPU_ISSET(c, &orig)) avail[n_avail++] = c;
+    }
+    CHECK(n_avail >= 1, "14e at least 1 CPU available");
+    int c0 = avail[0];
+    int c1 = (n_avail >= 2) ? avail[1] : avail[0];
+    unsetenv("TRIPI_NO_PIN");
+
+    /* 1. RC #2 (V4TlsPinState -> c0) x RC #4 (scoped TriPiExecAffGuard -> c1) x RC #3 (static DfBarrier):
+     *    both direct dispatch and cross-executor nested dispatch (g_exec_tls_frame != NULL on rt->exec). */
+    TriPiRuntime *rt = mk_pinned_runtime(2u, c0, c1);
+    TriPiExecutorConfig ccfg;
+    tripi_executor_config_default(&ccfg);
+    ccfg.n_threads  = 4;
+    ccfg.spin_limit = 64;
+    ccfg.pin_caller = false;
+    TriPiExecutor *cix_exec = tripi_executor_create(&ccfg);
+    CHECK(cix_exec != NULL, "14e create cix_exec");
+    CHECK(tripi_executor_get_spawned_threads(cix_exec) == 4 &&
+          tripi_executor_get_active_threads(cix_exec) == 4, "14e cix_exec thread counts");
+
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_COUNT(&cur) == 1 && CPU_ISSET(c0, &cur), "14e rt pinned to c0");
+
+    /* Direct 65-phase DfBarrier dispatch under scoped TriPiExecAffGuard(c1) */
+    Suite14eDfCtx dfc;
+    memset(&dfc, 0, sizeof(dfc));
+    atomic_init(&dfc.bar.cnt, 0);
+    atomic_init(&dfc.bar.sense, 0);
+    dfc.n_phases         = 65;
+    dfc.expected_cix_cpu = c1;
+    dfc.caller_thread    = pthread_self();
+    atomic_init(&dfc.mismatch, 0);
+    atomic_init(&dfc.aff_ok, 0);
+    atomic_init(&dfc.steals, 0);
+
+    TriPiExecAffGuard guard;
+    CHECK(tripi_executor_aff_guard_enter(c1, &guard) == 0, "14e guard enter c1");
+    tripi_executor_dispatch(cix_exec, suite14e_df_barrier_fn, &dfc);
+    CHECK(tripi_executor_aff_guard_leave(&guard) == 0, "14e guard leave");
+    CHECK(atomic_load(&dfc.aff_ok) == 1, "14e caller pinned to c1 inside cix_exec dispatch");
+    CHECK(atomic_load(&dfc.mismatch) == 0, "14e 65-phase DfBarrier zero phase mismatch");
+    CHECK(atomic_load(&dfc.steals) == 0, "14e static dispatch zero caller steals");
+
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_COUNT(&cur) == 1 && CPU_ISSET(c0, &cur),
+          "14e guard leave must restore rt pin c0 without leaking c1 or orig");
+
+    /* Cross-executor nested dispatch: inside an outer TriPiExecutor callback
+     * (g_exec_tls_frame != NULL, f->ex == outer_exec != cix_exec), dispatching onto
+     * cix_exec must stay static and never deadlock DfBarrier while preserving rt's c0 pin! */
+    TriPiExecutor *outer_exec = tripi_executor_create(&ccfg);
+    CHECK(outer_exec != NULL, "14e create outer_exec");
+    Suite14eCrossExecCtx cc = { .cix_exec = cix_exec, .cix_cpu = c1, .rt_cpu = c0 };
+    atomic_init(&cc.nested_ok, 0);
+    tripi_executor_dispatch(outer_exec, suite14e_cross_exec_outer_fn, &cc);
+    CHECK(atomic_load(&cc.nested_ok) == 1,
+          "14e cross-executor nested DfBarrier + scoped affinity handoff succeeded");
+    suite14e_destroy_exec_preserve_aff(outer_exec);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_COUNT(&cur) == 1 && CPU_ISSET(c0, &cur),
+          "14e outer_exec destroy preserved live rt pin c0");
+
+    /* Teardown Order A: destroy(rt) -> orig, then destroy(cix_exec) must keep orig (no stale c0 leak!) */
+    tripi_runtime_destroy(rt);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14e Order A after destroy(rt) restored orig");
+    suite14e_destroy_exec_preserve_aff(cix_exec);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14e Order A after destroy(cix_exec) kept orig");
+
+    /* Teardown Order B: create(cix_exec) while orig -> create(rt: c0) -> destroy(cix_exec) keeps c0 -> destroy(rt) restores orig */
+    cix_exec = tripi_executor_create(&ccfg);
+    CHECK(cix_exec != NULL, "14e Order B create cix_exec");
+    rt = mk_pinned_runtime(2u, c0, c1);
+    suite14e_destroy_exec_preserve_aff(cix_exec);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_COUNT(&cur) == 1 && CPU_ISSET(c0, &cur),
+          "14e Order B destroy(cix_exec) must preserve live rt pin c0");
+    tripi_runtime_destroy(rt);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14e Order B destroy(rt) restored orig");
+
+    /* 2. Pinned rt1(c0) + unpinned rt2(-1) FIFO teardown must NEVER clobber orig back to stale c0 */
+    TriPiRuntime *rt1 = mk_pinned_runtime(2u, c0, c1);
+    TriPiRuntime *rt2 = mk_runtime(2u); /* cpu_ids[0] = -1 (unpinned) */
+    tripi_runtime_destroy(rt1);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14e FIFO pinned+unpinned after destroy(rt1) restored orig");
+    tripi_runtime_restore_caller_affinity(rt2);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14e restore on unpinned rt2 must keep orig");
+    tripi_runtime_destroy(rt2);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14e destroy(unpinned rt2) must keep orig (no stale c0 clobber)");
+
+    printf("  [PASS] Suite 14e: Cross-slice RC #2/#3/#4 DfBarrier + V4TlsPinState/AffGuard handoff & teardown isolation\n");
+}
+
 static void test_suite_14_rc123_guards(void) {
     test_suite_14a_static_slice_tid_and_no_caller_steal();
     test_suite_14b_concurrent_static_and_range_stress();
     test_suite_14c_runtime_caller_pin_and_restore();
     test_suite_14d_merge_npu_delta_layer_parity();
+    test_suite_14e_cross_slice_cix_dflash_and_affinity_handoff();
 }
 
 int main(void) {

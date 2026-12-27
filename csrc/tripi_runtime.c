@@ -219,8 +219,18 @@ int tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out) {
 
 void tripi_runtime_destroy(TriPiRuntime *rt) {
     if (!rt) return;
-    tripi_executor_destroy(rt->exec);
-    rt->exec = NULL;
+    if (rt->exec) {
+        /* rt->exec runs with pin_caller=false; TriPiRuntime owns caller affinity via
+         * rt->aff_entries / g_v4_tls_pin. Preserve caller affinity across executor
+         * teardown so destroying an unpinned or already-restored runtime never clobbers
+         * caller affinity back to a stale snapshot captured while another runtime was pinned. */
+        cpu_set_t cur_aff;
+        CPU_ZERO(&cur_aff);
+        int have_aff = (pthread_getaffinity_np(pthread_self(), sizeof(cur_aff), &cur_aff) == 0);
+        tripi_executor_destroy(rt->exec);
+        rt->exec = NULL;
+        if (have_aff) (void)pthread_setaffinity_np(pthread_self(), sizeof(cur_aff), &cur_aff);
+    }
     tripi_runtime_restore_caller_affinity(rt);
     if (g_v4_tls_pin.depth > 0) {
         v4_repin_self_cpu(g_v4_tls_pin.stack[g_v4_tls_pin.depth - 1].cpu_id);
@@ -365,8 +375,6 @@ void tripi_runtime_restore_caller_affinity(TriPiRuntime *rt) {
             /* Overflow (> V4_TLS_PIN_MAX simultaneous runtimes): fall back to per-entry guard. */
             (void)tripi_executor_aff_guard_leave(&g);
         }
-    } else if (rt->exec && g_v4_tls_pin.depth == 0) {
-        (void)tripi_executor_restore_caller_affinity(rt->exec);
     }
 }
 
