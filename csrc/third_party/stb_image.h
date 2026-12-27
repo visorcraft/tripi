@@ -6576,6 +6576,8 @@ static stbi_uc *stbi__process_gif_raster(stbi__context *s, stbi__gif *g)
 
 // this function is designed to support animated gifs, although stb_image doesn't support it
 // two back is the image from two frames ago, used for a very specific disposal format
+static stbi_uc stbi__gif_eoi_marker;
+
 static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, int req_comp, stbi_uc *saved)
 {
    int dispose, first_frame;
@@ -6704,7 +6706,7 @@ static stbi_uc *stbi__gif_load_next(stbi__context *s, stbi__gif *g, int *comp, i
          }
 
          case 0x3B: // gif stream termination code
-            return (stbi_uc *) s; // using '1' causes warning on some compilers
+            return &stbi__gif_eoi_marker; // static sentinel avoids GCC LTO -Wreturn-local-addr
 
          default:
             return stbi__errpuc("unknown code", "Corrupt GIF");
@@ -6752,7 +6754,7 @@ static void *stbi__load_gif_main(stbi__context *s, int **delays, int *x, int *y,
          ok = 0;
          break;
       }
-      if (pixels == (stbi_uc*)s) // end of animated gif marker
+      if (pixels == &stbi__gif_eoi_marker) // end of animated gif marker
          break;
 
       *x = g->w;
@@ -6845,7 +6847,7 @@ static void *stbi__gif_load(stbi__context *s, int *x, int *y, int *comp, int req
    STBI_NOTUSED(ri);
 
    u = stbi__gif_load_next(s, g, comp, req_comp, 0);
-   if (u == (stbi_uc *) s) u = 0;  // end of animated gif marker
+   if (u == &stbi__gif_eoi_marker) u = 0;  // end of animated gif marker
    if (u) {
       *x = g->w;
       *y = g->h;
