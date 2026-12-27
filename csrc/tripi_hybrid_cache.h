@@ -15,9 +15,12 @@
  * This module never touches a live decode slot: it validates and stores bytes only.
  */
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "tripi_hash.h"
 
@@ -27,7 +30,12 @@ extern "C" {
 
 #define TRIPI_HYBRID_ENVELOPE_BYTES        152u
 #define TRIPI_HYBRID_VERSION_V1            1u
+#define TRIPI_HYBRID_VERSION_V2            2u
 #define TRIPI_HYBRID_FLAG_ENABLE_THINKING  0x0001u
+#define TRIPI_HYBRID_FLAG_RECURRENT_MASK   0x000Eu
+#define TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32 0x0002u
+#define TRIPI_HYBRID_FLAG_RECURRENT_BF16   0x0004u
+#define TRIPI_HYBRID_GROUP_SIZE            32u
 #define TRIPI_HYBRID_MAX_PAGE_BYTES        (256u * 1024u * 1024u)
 #define TRIPI_HYBRID_HANDLE_MAX_LEN        64u
 #define TRIPI_HYBRID_TENANT_MAX_LEN        63u
@@ -39,6 +47,12 @@ typedef enum {
     TRIPI_HYBRID_FAMILY_CASCADE = 0, /* magic "CHSP" */
     TRIPI_HYBRID_FAMILY_QWEN4   = 1, /* magic "MHSP" */
 } TriPiHybridFamily;
+
+typedef enum {
+    TRIPI_HYBRID_RECURRENT_FP32     = 0, /* v1: exact FP32 recurrent state */
+    TRIPI_HYBRID_RECURRENT_INT8_G32 = 1, /* v2: disk-only per-group-32 INT8 + FP16 scale */
+    TRIPI_HYBRID_RECURRENT_BF16     = 2, /* v2: disk-only BF16 */
+} TriPiHybridRecurrentQuant;
 
 typedef enum {
     TRIPI_HYBRID_OK                 =  0,
@@ -138,6 +152,455 @@ typedef struct TriPiHybridCacheStats {
 
 typedef struct TriPiHybridCache TriPiHybridCache;
 typedef struct TriPiHybridEntry TriPiHybridPageRef;
+
+/* ---- Shared pure-C11 header-inline v1/v2 codec & security helpers ----
+ * Header-inline so libtripi_runtime_int (CHSP), libtripi_v4 (MHSP), and server
+ * modules share identical normative math with zero extra DSO exports and zero -lm dependency. */
+
+static inline bool tripi_hybrid_ct_eq32(const uint8_t a[32], const uint8_t b[32]) {
+    volatile uint8_t diff = 0u;
+    for (size_t i = 0u; i < 32u; i++) {
+        diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
+    }
+    return diff == 0u;
+}
+
+static inline uint16_t tripi_hybrid_recurrent_version(TriPiHybridRecurrentQuant rq) {
+    return (rq == TRIPI_HYBRID_RECURRENT_FP32) ? (uint16_t)TRIPI_HYBRID_VERSION_V1
+                                               : (uint16_t)TRIPI_HYBRID_VERSION_V2;
+}
+
+static inline uint16_t tripi_hybrid_recurrent_flags(TriPiHybridRecurrentQuant rq) {
+    if (rq == TRIPI_HYBRID_RECURRENT_INT8_G32) return (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32;
+    if (rq == TRIPI_HYBRID_RECURRENT_BF16)     return (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_BF16;
+    return 0u;
+}
+
+/* Decode envelope (version, flags) -> TriPiHybridRecurrentQuant.
+ * Enforces MHSP-v2.md / CHSP-v2.md §2 strictly:
+ *   - bit 0 (enable_thinking) MUST be 0
+ *   - v1: flags MUST be 0x0000
+ *   - v2: flags MUST be 0x0002 (Int8Group32) or 0x0004 (Bf16); no unknown bits */
+static inline int tripi_hybrid_envelope_recurrent_quant(uint16_t version,
+                                                        uint16_t flags,
+                                                        TriPiHybridRecurrentQuant *out,
+                                                        char *err,
+                                                        size_t err_cap) {
+    if ((flags & (uint16_t)TRIPI_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "enable_thinking must be 0 on a hybrid-state page");
+        return -1;
+    }
+    if (version == (uint16_t)TRIPI_HYBRID_VERSION_V1) {
+        if (flags != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "reserved envelope flag bits must be zero");
+            return -1;
+        }
+        if (out) *out = TRIPI_HYBRID_RECURRENT_FP32;
+        return 0;
+    }
+    if (version == (uint16_t)TRIPI_HYBRID_VERSION_V2) {
+        const uint16_t known = (uint16_t)(TRIPI_HYBRID_FLAG_ENABLE_THINKING | TRIPI_HYBRID_FLAG_RECURRENT_MASK);
+        if ((flags & (uint16_t)(~known)) != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "reserved envelope flag bits must be zero");
+            return -1;
+        }
+        uint16_t qbits = (uint16_t)(flags & (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_MASK);
+        if (qbits == (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32) {
+            if (out) *out = TRIPI_HYBRID_RECURRENT_INT8_G32;
+            return 0;
+        }
+        if (qbits == (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_BF16) {
+            if (out) *out = TRIPI_HYBRID_RECURRENT_BF16;
+            return 0;
+        }
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v2 envelope requires valid recurrent quant flag (0x0002 or 0x0004)");
+        return -1;
+    }
+    if (err && err_cap > 0u) snprintf(err, err_cap, "unsupported envelope version");
+    return -1;
+}
+
+static inline uint32_t tripi_hs_f32_bits(float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline float tripi_hs_bits_f32(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline bool tripi_hs_f32_finite(float f) {
+    return (tripi_hs_f32_bits(f) & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline int tripi_hs_f16_to_f32_finite(uint16_t bits, float *out) {
+    if ((bits & 0x7C00u) == 0x7C00u) return -1;
+    uint32_t sign = ((uint32_t)(bits & 0x8000u)) << 16;
+    uint32_t exp  = ((uint32_t)bits >> 10) & 0x1Fu;
+    uint32_t mant = (uint32_t)(bits & 0x03FFu);
+    uint32_t u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            exp = 1u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else {
+        u = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    *out = tripi_hs_bits_f32(u);
+    return 0;
+}
+
+static inline int tripi_hs_f32_to_f16_finite(float val, uint16_t *out) {
+    uint32_t u = tripi_hs_f32_bits(val);
+    if ((u & 0x7F800000u) == 0x7F800000u) return -1;
+    uint16_t sign = (uint16_t)((u >> 16) & 0x8000u);
+    int32_t  exp  = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) {
+            *out = sign;
+            return 0;
+        }
+        mant |= 0x00800000u;
+        uint32_t shift     = (uint32_t)(14 - exp);
+        uint32_t round_bit = 1u << (shift - 1u);
+        uint32_t sticky    = mant & (round_bit - 1u);
+        uint32_t half_m    = mant >> shift;
+        if ((mant & round_bit) != 0u && (sticky != 0u || (half_m & 1u) != 0u)) half_m++;
+        *out = (uint16_t)(sign | (uint16_t)half_m);
+        return 0;
+    }
+    if (exp >= 31) return -1; /* FP16 overflow */
+    uint32_t round_bit = 0x00001000u;
+    uint32_t sticky    = mant & 0x00000FFFu;
+    uint32_t half_m    = mant >> 13;
+    if ((mant & round_bit) != 0u && (sticky != 0u || (half_m & 1u) != 0u)) {
+        half_m++;
+        if (half_m == 0x0400u) {
+            half_m = 0u;
+            exp++;
+            if (exp >= 31) return -1;
+        }
+    }
+    *out = (uint16_t)(sign | ((uint16_t)exp << 10) | (uint16_t)half_m);
+    return 0;
+}
+
+static inline int tripi_hs_bf16_to_f32_finite(uint16_t bits, float *out) {
+    if ((bits & 0x7F80u) == 0x7F80u) return -1;
+    *out = tripi_hs_bits_f32(((uint32_t)bits) << 16);
+    return 0;
+}
+
+static inline int tripi_hs_f32_to_bf16_finite(float val, uint16_t *out) {
+    uint32_t u = tripi_hs_f32_bits(val);
+    if ((u & 0x7F800000u) == 0x7F800000u) return -1;
+    uint32_t rounded = u + (0x7FFFu + ((u >> 16) & 1u));
+    uint16_t bits = (uint16_t)(rounded >> 16);
+    if ((bits & 0x7F80u) == 0x7F80u) return -1;
+    *out = bits;
+    return 0;
+}
+
+static inline int tripi_hs_round_ties_even_clamp_i8(float x) {
+    if (x <= -127.0f) return -127;
+    if (x >=  127.0f) return  127;
+    if (x >= 0.0f) {
+        int t = (int)x;
+        float frac = x - (float)t;
+        if (frac > 0.5f) return t + 1;
+        if (frac < 0.5f) return t;
+        return ((t & 1) != 0) ? (t + 1) : t;
+    } else {
+        float ax = -x;
+        int t = (int)ax;
+        float frac = ax - (float)t;
+        int mag = (frac > 0.5f) ? (t + 1) : ((frac < 0.5f) ? t : (((t & 1) != 0) ? (t + 1) : t));
+        return -mag;
+    }
+}
+
+/* Validate every F16 element (kv_type=0) or Q8_0 block FP16 scale (kv_type=1) is finite. */
+static inline int tripi_hybrid_kv_validate_finite(const uint8_t *kv,
+                                                  uint64_t kv_bytes,
+                                                  uint8_t kv_type,
+                                                  char *err,
+                                                  size_t err_cap) {
+    if (kv_bytes == 0u) return 0;
+    if (!kv) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "null KV buffer");
+        return -1;
+    }
+    if (kv_type == 0u) { /* F16 */
+        if ((kv_bytes % 2u) != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "misaligned F16 KV buffer");
+            return -1;
+        }
+        for (uint64_t off = 0u; off < kv_bytes; off += 2u) {
+            uint16_t bits = (uint16_t)((uint16_t)kv[off] | ((uint16_t)kv[off + 1u] << 8));
+            if ((bits & 0x7C00u) == 0x7C00u) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite F16 value in KV cache");
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (kv_type == 1u) { /* Q8_0: 2B LE FP16 scale + 32B i8 */
+        if ((kv_bytes % 34u) != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "misaligned Q8_0 KV buffer");
+            return -1;
+        }
+        for (uint64_t off = 0u; off < kv_bytes; off += 34u) {
+            uint16_t sb = (uint16_t)((uint16_t)kv[off] | ((uint16_t)kv[off + 1u] << 8));
+            if ((sb & 0x7C00u) == 0x7C00u) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite FP16 scale in Q8_0 KV cache");
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (err && err_cap > 0u) snprintf(err, err_cap, "unsupported hybrid kv_type");
+    return -1;
+}
+
+static inline int tripi_hybrid_recurrent_wire_bytes(uint64_t n_elems,
+                                                    TriPiHybridRecurrentQuant rq,
+                                                    uint64_t *out_bytes) {
+    if (!out_bytes) return -1;
+    if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        if (n_elems > UINT64_MAX / 4u) return -1;
+        *out_bytes = n_elems * 4u;
+        return 0;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_BF16) {
+        if (n_elems > UINT64_MAX / 2u) return -1;
+        *out_bytes = n_elems * 2u;
+        return 0;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_INT8_G32) {
+        uint64_t n_groups = (n_elems == 0u) ? 0u : ((n_elems - 1u) / (uint64_t)TRIPI_HYBRID_GROUP_SIZE + 1u);
+        if (n_groups > UINT64_MAX / 2u) return -1;
+        uint64_t scale_bytes = n_groups * 2u;
+        if (n_elems > UINT64_MAX - scale_bytes) return -1;
+        *out_bytes = scale_bytes + n_elems;
+        return 0;
+    }
+    return -1;
+}
+
+/* Validate and optionally decode (when dst != NULL) a recurrent state tensor (FP32 / BF16 / Int8Group32). */
+static inline int tripi_hybrid_recurrent_decode_f32(const uint8_t *src,
+                                                    uint64_t n_elems,
+                                                    TriPiHybridRecurrentQuant rq,
+                                                    float *dst,
+                                                    char *err,
+                                                    size_t err_cap) {
+    if (n_elems == 0u) return 0;
+    if (!src) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "null recurrent state buffer");
+        return -1;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        for (uint64_t i = 0u; i < n_elems; i++) {
+            const uint8_t *p = src + i * 4u;
+            uint32_t bits = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            float v = tripi_hs_bits_f32(bits);
+            if (!tripi_hs_f32_finite(v)) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite FP32 in recurrent state");
+                return -1;
+            }
+            if (dst) dst[i] = v;
+        }
+        return 0;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_BF16) {
+        for (uint64_t i = 0u; i < n_elems; i++) {
+            uint16_t bits = (uint16_t)((uint16_t)src[i * 2u] | ((uint16_t)src[i * 2u + 1u] << 8));
+            float v = 0.0f;
+            if (tripi_hs_bf16_to_f32_finite(bits, &v) != 0) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite BF16 in recurrent state");
+                return -1;
+            }
+            if (dst) dst[i] = v;
+        }
+        return 0;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_INT8_G32) {
+        uint64_t cursor = 0u;
+        uint64_t out_pos = 0u;
+        uint64_t rem = n_elems;
+        while (rem > 0u) {
+            uint64_t glen = (rem < (uint64_t)TRIPI_HYBRID_GROUP_SIZE)
+                          ? rem : (uint64_t)TRIPI_HYBRID_GROUP_SIZE;
+            uint16_t sb = (uint16_t)((uint16_t)src[cursor] | ((uint16_t)src[cursor + 1u] << 8));
+            cursor += 2u;
+            if ((sb & 0x8000u) != 0u) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "negative FP16 scale in Int8Group32 recurrent state");
+                return -1;
+            }
+            float sc = 0.0f;
+            if (tripi_hs_f16_to_f32_finite(sb, &sc) != 0) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite FP16 scale in Int8Group32 recurrent state");
+                return -1;
+            }
+            for (uint64_t j = 0u; j < glen; j++) {
+                int8_t q = (int8_t)src[cursor + j];
+                if (q == INT8_MIN) {
+                    if (err && err_cap > 0u) snprintf(err, err_cap, "non-canonical q=-128 in Int8Group32 recurrent state");
+                    return -1;
+                }
+                if (sb == 0u && q != 0) {
+                    if (err && err_cap > 0u) snprintf(err, err_cap, "zero scale with non-zero q in Int8Group32 recurrent state");
+                    return -1;
+                }
+                float v = (float)q * sc;
+                if (!tripi_hs_f32_finite(v)) {
+                    if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite dequantized Int8Group32 recurrent value");
+                    return -1;
+                }
+                if (dst) dst[out_pos + j] = v;
+            }
+            cursor  += glen;
+            out_pos += glen;
+            rem     -= glen;
+        }
+        return 0;
+    }
+    if (err && err_cap > 0u) snprintf(err, err_cap, "unsupported recurrent quantization mode");
+    return -1;
+}
+
+static inline int tripi_hybrid_recurrent_validate(const uint8_t *src,
+                                                  uint64_t n_elems,
+                                                  TriPiHybridRecurrentQuant rq,
+                                                  char *err,
+                                                  size_t err_cap) {
+    return tripi_hybrid_recurrent_decode_f32(src, n_elems, rq, NULL, err, err_cap);
+}
+
+static inline int tripi_hybrid_recurrent_encode_f32(const float *src,
+                                                    uint64_t n_elems,
+                                                    TriPiHybridRecurrentQuant rq,
+                                                    uint8_t *dst,
+                                                    size_t dst_cap,
+                                                    size_t *out_bytes,
+                                                    char *err,
+                                                    size_t err_cap) {
+    if (out_bytes) *out_bytes = 0u;
+    uint64_t need = 0u;
+    if (tripi_hybrid_recurrent_wire_bytes(n_elems, rq, &need) != 0) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "recurrent wire size overflow");
+        return -1;
+    }
+    if ((uint64_t)dst_cap < need) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "recurrent output buffer too small");
+        return -1;
+    }
+    if (n_elems == 0u) return 0;
+    if (!src || !dst) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "null recurrent encode buffer");
+        return -1;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        for (uint64_t i = 0u; i < n_elems; i++) {
+            if (!tripi_hs_f32_finite(src[i])) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite FP32 in recurrent state");
+                return -1;
+            }
+            uint32_t u = tripi_hs_f32_bits(src[i]);
+            dst[i * 4u + 0u] = (uint8_t)(u & 0xFFu);
+            dst[i * 4u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+            dst[i * 4u + 2u] = (uint8_t)((u >> 16) & 0xFFu);
+            dst[i * 4u + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+        }
+        if (out_bytes) *out_bytes = (size_t)need;
+        return 0;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_BF16) {
+        for (uint64_t i = 0u; i < n_elems; i++) {
+            uint16_t b = 0u;
+            if (tripi_hs_f32_to_bf16_finite(src[i], &b) != 0) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite or overflow BF16 in recurrent state");
+                return -1;
+            }
+            dst[i * 2u + 0u] = (uint8_t)(b & 0xFFu);
+            dst[i * 2u + 1u] = (uint8_t)((b >> 8) & 0xFFu);
+        }
+        if (out_bytes) *out_bytes = (size_t)need;
+        return 0;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_INT8_G32) {
+        uint64_t pos = 0u;
+        size_t woff = 0u;
+        while (pos < n_elems) {
+            uint64_t glen = ((n_elems - pos) < (uint64_t)TRIPI_HYBRID_GROUP_SIZE)
+                          ? (n_elems - pos) : (uint64_t)TRIPI_HYBRID_GROUP_SIZE;
+            const float *chunk = src + pos;
+            float amax = 0.0f;
+            for (uint64_t j = 0u; j < glen; j++) {
+                if (!tripi_hs_f32_finite(chunk[j])) {
+                    if (err && err_cap > 0u) snprintf(err, err_cap, "non-finite FP32 in recurrent state");
+                    return -1;
+                }
+                float ax = tripi_hs_bits_f32(tripi_hs_f32_bits(chunk[j]) & 0x7FFFFFFFu);
+                if (ax > amax) amax = ax;
+            }
+            if (amax == 0.0f) {
+                dst[woff] = 0u;
+                dst[woff + 1u] = 0u;
+                memset(dst + woff + 2u, 0, (size_t)glen);
+                woff += 2u + (size_t)glen;
+                pos  += glen;
+                continue;
+            }
+            uint16_t sb = 0u;
+            float s_eff = 0.0f;
+            if (tripi_hs_f32_to_f16_finite(amax / 127.0f, &sb) != 0 ||
+                tripi_hs_f16_to_f32_finite(sb, &s_eff) != 0) {
+                if (err && err_cap > 0u) snprintf(err, err_cap, "Int8Group32 scale overflow");
+                return -1;
+            }
+            if (s_eff == 0.0f) {
+                sb = 0x0001u; /* smallest positive FP16 subnormal 2^-24 */
+                (void)tripi_hs_f16_to_f32_finite(sb, &s_eff);
+            }
+            uint8_t qbuf[TRIPI_HYBRID_GROUP_SIZE];
+            bool any_nz = false;
+            for (uint64_t j = 0u; j < glen; j++) {
+                int qi = tripi_hs_round_ties_even_clamp_i8(chunk[j] / s_eff);
+                if (qi != 0) any_nz = true;
+                qbuf[j] = (uint8_t)(int8_t)qi;
+            }
+            if (!any_nz) {
+                dst[woff] = 0u;
+                dst[woff + 1u] = 0u;
+                memset(dst + woff + 2u, 0, (size_t)glen);
+            } else {
+                dst[woff]      = (uint8_t)(sb & 0xFFu);
+                dst[woff + 1u] = (uint8_t)((sb >> 8) & 0xFFu);
+                memcpy(dst + woff + 2u, qbuf, (size_t)glen);
+            }
+            woff += 2u + (size_t)glen;
+            pos  += glen;
+        }
+        if (out_bytes) *out_bytes = woff;
+        return 0;
+    }
+    if (err && err_cap > 0u) snprintf(err, err_cap, "unsupported recurrent quantization mode");
+    return -1;
+}
 
 /* ---- Field validators & labels ---- */
 

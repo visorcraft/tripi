@@ -1117,7 +1117,10 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
     const int hd = (int)layer->head_dim;
     const size_t row_elems = (size_t)n_kv_heads * (size_t)hd;
 #if TRIPI_MKKV_HAS_ARM64_FP16_NEON
-    {
+    /* Use NEON direct-to-FP16 fast path when delta_pos == 0; when delta_pos != 0,
+     * fall through to the exact FP64-trig-before-FP16-narrowing loop below so ARM64
+     * matches MKKV-v2.md §6 and portable x86/CPU at 0 ULP (no double FP16 rounding). */
+    if (delta_pos == 0) {
         const size_t total_elems = (size_t)n_tokens * row_elems;
         const size_t dst_off = (size_t)pos_offset * row_elems;
         if (dequant_contiguous_to_f16_neon(layer->k_data, layer->k_scales_f16, layer->quant,
@@ -1129,73 +1132,6 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
                                            total_elems, dst_v_f16 + dst_off, err, err_cap,
                                            layer->layer_id) != 0) {
             return -1;
-        }
-        if (delta_pos == 0) {
-            return 0;
-        }
-        if (rope_dim < 0 || (rope_dim % 2) != 0 || rope_dim > hd ||
-            !isfinite(rope_base) || rope_base <= 1.0) {
-            mkkv_set_err(err, err_cap, "MKKV invalid RoPE params (rope_dim=%d hd=%d)", rope_dim, hd);
-            return -1;
-        }
-        const int half = hd / 2;
-        const int pairs = rope_dim / 2;
-        float cos_f[TRIPI_MKKV_MAX_HEAD_DIM / 2];
-        float sin_f[TRIPI_MKKV_MAX_HEAD_DIM / 2];
-        const double dp = (double)delta_pos;
-        for (int j = 0; j < pairs; j++) {
-            double theta = dp * pow(rope_base, -(2.0 * (double)j) / (double)hd);
-            cos_f[j] = (float)cos(theta);
-            sin_f[j] = (float)sin(theta);
-        }
-        const uint16x4_t exp_mask4 = vdup_n_u16(0x7C00u);
-        for (uint32_t t = 0; t < n_tokens; t++) {
-            size_t dst_row = ((size_t)pos_offset + (size_t)t) * row_elems;
-            for (uint16_t h = 0; h < n_kv_heads; h++) {
-                uint16_t *k_row = dst_k_f16 + dst_row + (size_t)h * (size_t)hd;
-                int j = 0;
-                for (; j + 4 <= pairs; j += 4) {
-                    float32x4_t x0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_row + j)));
-                    float32x4_t x1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_row + half + j)));
-                    float32x4_t cv = vld1q_f32(cos_f + j);
-                    float32x4_t sv = vld1q_f32(sin_f + j);
-                    float32x4_t r0 = vsubq_f32(vmulq_f32(x0, cv), vmulq_f32(x1, sv));
-                    float32x4_t r1 = vaddq_f32(vmulq_f32(x0, sv), vmulq_f32(x1, cv));
-                    uint16x4_t b0 = vreinterpret_u16_f16(vcvt_f16_f32(r0));
-                    uint16x4_t b1 = vreinterpret_u16_f16(vcvt_f16_f32(r1));
-                    uint16x4_t nf0 = vceq_u16(vand_u16(b0, exp_mask4), exp_mask4);
-                    uint16x4_t nf1 = vceq_u16(vand_u16(b1, exp_mask4), exp_mask4);
-                    if (vmaxv_u16(vorr_u16(nf0, nf1)) != 0u) {
-                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE",
-                                     (unsigned)layer->layer_id);
-                        return -1;
-                    }
-                    vst1_u16(k_row + j, b0);
-                    vst1_u16(k_row + half + j, b1);
-                }
-                for (; j < pairs; j++) {
-                    float x0 = tripi_mkkv_f16_to_f32(k_row[j]);
-                    float x1 = tripi_mkkv_f16_to_f32(k_row[half + j]);
-                    float cv = cos_f[j];
-                    float sv = sin_f[j];
-                    float r0 = x0 * cv - x1 * sv;
-                    float r1 = x0 * sv + x1 * cv;
-                    if (!isfinite(r0) || !isfinite(r1)) {
-                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE",
-                                     (unsigned)layer->layer_id);
-                        return -1;
-                    }
-                    uint16_t b0 = tripi_mkkv_f32_to_f16_bits(r0);
-                    uint16_t b1 = tripi_mkkv_f32_to_f16_bits(r1);
-                    if ((b0 & 0x7C00u) == 0x7C00u || (b1 & 0x7C00u) == 0x7C00u) {
-                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE",
-                                     (unsigned)layer->layer_id);
-                        return -1;
-                    }
-                    k_row[j] = b0;
-                    k_row[half + j] = b1;
-                }
-            }
         }
         return 0;
     }

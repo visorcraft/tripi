@@ -198,16 +198,7 @@ TriPiHybridStatus tripi_hybrid_envelope_parse(const uint8_t *body,
     memcpy(env.prefix_token_sha256,   body + 120, TRIPI_SHA256_BYTES);
     env.body_len = body_len;
 
-    if (env.version != TRIPI_HYBRID_VERSION_V1) {
-        hs_set_err(err, err_cap, "unsupported envelope version");
-        return TRIPI_HYBRID_ERR_INVALID;
-    }
-    if ((env.flags & TRIPI_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
-        hs_set_err(err, err_cap, "enable_thinking must be 0 on a hybrid-state page");
-        return TRIPI_HYBRID_ERR_INVALID;
-    }
-    if (env.flags != 0u) {
-        hs_set_err(err, err_cap, "reserved envelope flag bits must be zero");
+    if (tripi_hybrid_envelope_recurrent_quant(env.version, env.flags, NULL, err, err_cap) != 0) {
         return TRIPI_HYBRID_ERR_INVALID;
     }
     if (env.header_bytes < TRIPI_HYBRID_ENVELOPE_BYTES) {
@@ -222,6 +213,10 @@ TriPiHybridStatus tripi_hybrid_envelope_parse(const uint8_t *body,
     }
     if (declared > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
         hs_set_err(err, err_cap, "declared page length exceeds the 256 MiB transport ceiling");
+        return TRIPI_HYBRID_ERR_INVALID;
+    }
+    if (env.n_pos == 0u || env.tmax == 0u) {
+        hs_set_err(err, err_cap, "n_pos and tmax must be >= 1");
         return TRIPI_HYBRID_ERR_INVALID;
     }
     if (env.n_pos > env.tmax) {
@@ -261,8 +256,8 @@ TriPiHybridStatus tripi_hybrid_envelope_validate(const uint8_t *body,
         hs_set_err(err, err_cap, "configured fingerprint is not a 64-hex SHA-256");
         return TRIPI_HYBRID_ERR_NOT_CONFIGURED;
     }
-    if (memcmp(want_model, env.model_fingerprint, TRIPI_SHA256_BYTES) != 0 ||
-        memcmp(want_tok, env.tokenizer_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+    if (!tripi_hybrid_ct_eq32(want_model, env.model_fingerprint) ||
+        !tripi_hybrid_ct_eq32(want_tok, env.tokenizer_fingerprint)) {
         hs_set_err(err, err_cap, "page fingerprint does not match the served model/tokenizer");
         return TRIPI_HYBRID_ERR_FINGERPRINT;
     }
@@ -278,7 +273,7 @@ TriPiHybridStatus tripi_hybrid_envelope_validate(const uint8_t *body,
     } else {
         memset(want_adapter, 0, sizeof(want_adapter));
     }
-    if (memcmp(want_adapter, env.adapter_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+    if (!tripi_hybrid_ct_eq32(want_adapter, env.adapter_fingerprint)) {
         hs_set_err(err, err_cap, "page adapter fingerprint does not match the loaded adapter");
         return TRIPI_HYBRID_ERR_FINGERPRINT;
     }
@@ -890,9 +885,9 @@ TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
         hs_set_err(err, err_cap, "resident page family does not match the requested route");
         return TRIPI_HYBRID_ERR_CROSS_FAMILY;
     }
-    if (memcmp(want_model, e->env.model_fingerprint, TRIPI_SHA256_BYTES) != 0 ||
-        memcmp(want_tok, e->env.tokenizer_fingerprint, TRIPI_SHA256_BYTES) != 0 ||
-        memcmp(want_adapter, e->env.adapter_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+    if (!tripi_hybrid_ct_eq32(want_model, e->env.model_fingerprint) ||
+        !tripi_hybrid_ct_eq32(want_tok, e->env.tokenizer_fingerprint) ||
+        !tripi_hybrid_ct_eq32(want_adapter, e->env.adapter_fingerprint)) {
         pthread_mutex_unlock(&cache->mu);
         hs_set_err(err, err_cap, "resident page fingerprint does not match the served model/adapter");
         return TRIPI_HYBRID_ERR_FINGERPRINT;

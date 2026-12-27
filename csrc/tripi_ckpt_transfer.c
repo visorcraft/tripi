@@ -1063,12 +1063,18 @@ int tripi_ckpt_hybrid_page_inspect(
     uint32_t n_pos         = rd_u32_le(blob + 16u);
     uint32_t tmax          = rd_u32_le(blob + 20u);
 
-    if (version != 1u) {
+    if (version == 1u) {
+        if (flags != 0u) {
+            set_err(err_buf, err_cap, "hybrid page inspect: non-zero v1 flags 0x%04x rejected", (unsigned)flags);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    } else if (version == 2u) {
+        if ((flags & 0x0001u) != 0u || (flags != 0x0002u && flags != 0x0004u)) {
+            set_err(err_buf, err_cap, "hybrid page inspect: invalid v2 flags 0x%04x rejected", (unsigned)flags);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+    } else {
         set_err(err_buf, err_cap, "hybrid page inspect: unsupported version %u", (unsigned)version);
-        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
-    }
-    if (flags != 0u) {
-        set_err(err_buf, err_cap, "hybrid page inspect: non-zero flags 0x%04x rejected", (unsigned)flags);
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
     if (header_bytes < 152u || payload_bytes == 0u || n_pos == 0u || tmax == 0u || n_pos > tmax) {

@@ -43,14 +43,16 @@ typedef struct {
 } MhspRow;
 
 typedef struct {
-    TriPiHybridEnvelope env;
-    TriPiQ4MhspGeometry geom;
-    MhspSizes           sz;
-    uint32_t            n_rows;
-    MhspRow            *rows;
-    const uint8_t      *ple;
-    const uint8_t      *tok;
-    const uint8_t      *nextn;
+    TriPiHybridEnvelope       env;
+    TriPiHybridRecurrentQuant rquant;
+    TriPiQ4MhspGeometry       geom;
+    MhspSizes                 sz;
+    uint64_t                  gdn_wire_bytes;
+    uint32_t                  n_rows;
+    MhspRow                  *rows;
+    const uint8_t            *ple;
+    const uint8_t            *tok;
+    const uint8_t            *nextn;
 } MhspPage;
 
 static void mhsp_err(char *err, size_t cap, const char *msg) {
@@ -244,11 +246,20 @@ int tripi_q4_mhsp_derive(const TriPiQ4MhspGeometry *geom,
 
 static int mhsp_row_valid(uint16_t layer_id, uint8_t layer_type, uint8_t presence,
                           uint32_t pool_stride, uint32_t n_pool, uint32_t reserved,
-                          uint32_t n_pos, char *err, size_t cap) {
+                          uint32_t n_pos, uint32_t n_layers, char *err, size_t cap) {
     if (layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_GDN &&
         layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_QSA &&
         layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
         mhsp_err(err, cap, "row has unknown layer_type");
+        return -1;
+    }
+    if (layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
+        if ((uint32_t)layer_id != n_layers) {
+            mhsp_err(err, cap, "MTP row layer_id must equal n_layers");
+            return -1;
+        }
+    } else if ((uint32_t)layer_id >= n_layers) {
+        mhsp_err(err, cap, "row layer_id out of range [0, n_layers)");
         return -1;
     }
     if (reserved != 0u) {
@@ -272,16 +283,22 @@ static int mhsp_row_valid(uint16_t layer_id, uint8_t layer_type, uint8_t presenc
         mhsp_err(err, cap, "row n_pool must equal n_pos / pool_stride");
         return -1;
     }
-    (void)layer_id;
     return 0;
 }
 
 /* ---- capture ---- */
 
-static int mhsp_view_check(const TriPiQ4MhspView *src, MhspSizes *sz, uint64_t *total_out,
+static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant rq,
+                           MhspSizes *sz, uint64_t *gdn_wire_out, uint64_t *total_out,
                            char *err, size_t cap) {
     if (!src || !src->layers || !src->ple_conv || !src->tok_hist || !src->last_h_nextn) {
         mhsp_err(err, cap, "null view or view buffer");
+        return -1;
+    }
+    if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
+        rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
+        rq != TRIPI_HYBRID_RECURRENT_BF16) {
+        mhsp_err(err, cap, "unsupported MHSP recurrent quantization");
         return -1;
     }
     if (src->n_pos == 0u) {
@@ -301,27 +318,52 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, MhspSizes *sz, uint64_t *
         mhsp_err(err, cap, "row count must equal n_layers + has_mtp");
         return -1;
     }
+    if (src->n_rows == 0u || src->n_rows > 4096u) {
+        mhsp_err(err, cap, "implausible per-layer row count");
+        return -1;
+    }
 
-    uint32_t mtp_rows = 0u;
-    uint64_t payload = 0u, tmp = 0u;
+    uint64_t gdn_wire = 0u, gdn_v1 = 0u;
+    if (tripi_hybrid_recurrent_wire_bytes(sz->gdn_elems, rq, &gdn_wire) != 0 ||
+        mhsp_mul(sz->gdn_elems, 4u, &gdn_v1) != 0) {
+        goto overflow;
+    }
+
+    uint8_t seen_id[4096];
+    memset(seen_id, 0, sizeof(seen_id));
+    uint32_t qsa_rows = 0u, gdn_rows = 0u, mtp_rows = 0u;
+    uint64_t payload = 0u, expanded_payload = 0u, tmp = 0u;
     if (mhsp_mul((uint64_t)src->n_rows, (uint64_t)TRIPI_Q4_MHSP_LAYER_ROW_BYTES, &payload) != 0) goto overflow;
+    expanded_payload = payload;
 
     for (uint32_t i = 0u; i < src->n_rows; i++) {
         const TriPiQ4MhspLayer *L = &src->layers[i];
         uint32_t n_pool = 0u; /* derived on capture; pool_stride == 0 fails closed below */
         if (L->pool_stride != 0u) n_pool = src->n_pos / L->pool_stride;
         if (mhsp_row_valid(L->layer_id, L->layer_type, L->presence, L->pool_stride,
-                           n_pool, 0u, src->n_pos, err, cap) != 0) {
+                           n_pool, 0u, src->n_pos, src->geom.n_layers, err, cap) != 0) {
             return -1;
         }
-        if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) mtp_rows++;
+        if ((uint32_t)L->layer_id >= 4096u || seen_id[L->layer_id]) {
+            mhsp_err(err, cap, "duplicate or out-of-range layer_id in MHSP view");
+            return -1;
+        }
+        seen_id[L->layer_id] = 1u;
+        if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA) qsa_rows++;
+        else if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_GDN) gdn_rows++;
+        else if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) mtp_rows++;
         if ((L->presence & TRIPI_Q4_MHSP_PRESENCE_KV) != 0u) {
             if (!L->k_bytes || !L->v_bytes) {
                 mhsp_err(err, cap, "KV presence without K/V buffers");
                 return -1;
             }
+            if (tripi_hybrid_kv_validate_finite(L->k_bytes, sz->kv_bytes, src->geom.kv_type, err, cap) != 0 ||
+                tripi_hybrid_kv_validate_finite(L->v_bytes, sz->kv_bytes, src->geom.kv_type, err, cap) != 0) {
+                return -1;
+            }
             if (mhsp_mul(sz->kv_bytes, 2u, &tmp) != 0) goto overflow;
             if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+            if (mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
         }
         if ((L->presence & TRIPI_Q4_MHSP_PRESENCE_INDEXER) != 0u) {
             if (!L->idx_ring || !L->idx_pooled) {
@@ -330,9 +372,11 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, MhspSizes *sz, uint64_t *
             }
             if (mhsp_mul(sz->ring_elems, 4u, &tmp) != 0) goto overflow;
             if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+            if (mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
             uint64_t pooled = (uint64_t)(src->n_pos / L->pool_stride) * (uint64_t)src->geom.idx_hd;
             if (mhsp_mul(pooled, 4u, &tmp) != 0) goto overflow;
             if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+            if (mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
             if (mhsp_f32_span_finite((const uint8_t *)L->idx_ring, sz->ring_elems) != 0 ||
                 mhsp_f32_span_finite((const uint8_t *)L->idx_pooled, pooled) != 0) {
                 mhsp_err(err, cap, "non-finite FP32 in indexer state");
@@ -346,6 +390,7 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, MhspSizes *sz, uint64_t *
             }
             if (mhsp_mul(sz->conv_elems, 4u, &tmp) != 0) goto overflow;
             if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+            if (mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
             if (mhsp_f32_span_finite((const uint8_t *)L->conv_state, sz->conv_elems) != 0) {
                 mhsp_err(err, cap, "non-finite FP32 in GDN conv state");
                 return -1;
@@ -356,25 +401,26 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, MhspSizes *sz, uint64_t *
                 mhsp_err(err, cap, "GDN presence without state buffer");
                 return -1;
             }
-            if (mhsp_mul(sz->gdn_elems, 4u, &tmp) != 0) goto overflow;
-            if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+            if (mhsp_add(payload, gdn_wire, &payload) != 0) goto overflow;
+            if (mhsp_add(expanded_payload, gdn_v1, &expanded_payload) != 0) goto overflow;
             if (mhsp_f32_span_finite((const uint8_t *)L->gdn_state, sz->gdn_elems) != 0) {
                 mhsp_err(err, cap, "non-finite FP32 in GDN state");
                 return -1;
             }
         }
     }
-    if (mtp_rows != (uint32_t)src->geom.has_mtp) {
-        mhsp_err(err, cap, "MTP row count must equal has_mtp");
+    if (qsa_rows != src->geom.n_qsa || gdn_rows != src->geom.n_gdn ||
+        mtp_rows != (uint32_t)src->geom.has_mtp) {
+        mhsp_err(err, cap, "QSA/GDN/MTP row counts must match geometry");
         return -1;
     }
 
     if (mhsp_mul(sz->ple_elems, 4u, &tmp) != 0) goto overflow;
-    if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+    if (mhsp_add(payload, tmp, &payload) != 0 || mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
     if (mhsp_mul((uint64_t)src->n_pos, 4u, &tmp) != 0) goto overflow;
-    if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+    if (mhsp_add(payload, tmp, &payload) != 0 || mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
     if (mhsp_mul(sz->nextn_elems, 4u, &tmp) != 0) goto overflow;
-    if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+    if (mhsp_add(payload, tmp, &payload) != 0 || mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
 
     if (mhsp_f32_span_finite((const uint8_t *)src->ple_conv, sz->ple_elems) != 0) {
         mhsp_err(err, cap, "non-finite FP32 in PLE conv state");
@@ -396,11 +442,15 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, MhspSizes *sz, uint64_t *
     }
 
     uint64_t total = (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
-    if (mhsp_add(total, payload, &total) != 0) goto overflow;
-    if (total > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+    uint64_t expanded_total = (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
+    if (mhsp_add(total, payload, &total) != 0 ||
+        mhsp_add(expanded_total, expanded_payload, &expanded_total) != 0) goto overflow;
+    if (total > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES ||
+        expanded_total > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
         mhsp_err(err, cap, "page exceeds the 256 MiB ceiling");
         return -1;
     }
+    if (gdn_wire_out) *gdn_wire_out = gdn_wire;
     *total_out = total;
     return 0;
 
@@ -409,27 +459,36 @@ overflow:
     return -1;
 }
 
-size_t tripi_q4_mhsp_size(const TriPiQ4MhspView *src, char *err, size_t err_cap) {
+size_t tripi_q4_mhsp_size_ex(const TriPiQ4MhspView *src,
+                             TriPiHybridRecurrentQuant rq,
+                             char *err,
+                             size_t err_cap) {
     MhspSizes sz;
     uint64_t  total = 0u;
-    if (mhsp_view_check(src, &sz, &total, err, err_cap) != 0) return 0u;
+    if (mhsp_view_check(src, rq, &sz, NULL, &total, err, err_cap) != 0) return 0u;
     return (size_t)total;
+}
+
+size_t tripi_q4_mhsp_size(const TriPiQ4MhspView *src, char *err, size_t err_cap) {
+    return tripi_q4_mhsp_size_ex(src, TRIPI_HYBRID_RECURRENT_FP32, err, err_cap);
 }
 
 static void mhsp_put_f32_span(uint8_t *p, const float *f, uint64_t elems) {
     for (uint64_t i = 0u; i < elems; i++) mhsp_wr_f32(p + i * 4u, f[i]);
 }
 
-int tripi_q4_mhsp_serialize(const TriPiQ4MhspView *src,
-                            uint8_t *buf,
-                            size_t buf_cap,
-                            size_t *out_bytes,
-                            char *err,
-                            size_t err_cap) {
+int tripi_q4_mhsp_serialize_ex(const TriPiQ4MhspView *src,
+                               TriPiHybridRecurrentQuant rq,
+                               uint8_t *buf,
+                               size_t buf_cap,
+                               size_t *out_bytes,
+                               char *err,
+                               size_t err_cap) {
     if (out_bytes) *out_bytes = 0u;
     MhspSizes sz;
+    uint64_t  gdn_wire = 0u;
     uint64_t  total = 0u;
-    if (mhsp_view_check(src, &sz, &total, err, err_cap) != 0) return -1;
+    if (mhsp_view_check(src, rq, &sz, &gdn_wire, &total, err, err_cap) != 0) return -1;
     if (!buf) {
         mhsp_err(err, err_cap, "null output buffer");
         return -1;
@@ -444,8 +503,8 @@ int tripi_q4_mhsp_serialize(const TriPiQ4MhspView *src,
 
     /* Common envelope: magic, version, flags, sizes, positions, fingerprints. */
     memcpy(p, "MHSP", 4u);
-    mhsp_wr_u16(p + 4, (uint16_t)TRIPI_HYBRID_VERSION_V1);
-    mhsp_wr_u16(p + 6, 0u); /* flags: enable_thinking bit and all reserved bits zero */
+    mhsp_wr_u16(p + 4, tripi_hybrid_recurrent_version(rq));
+    mhsp_wr_u16(p + 6, tripi_hybrid_recurrent_flags(rq));
     mhsp_wr_u32(p + 8, (uint32_t)TRIPI_Q4_MHSP_HEADER_BYTES);
     mhsp_wr_u32(p + 12, (uint32_t)payload_bytes);
     mhsp_wr_u32(p + 16, src->n_pos);
@@ -510,8 +569,13 @@ int tripi_q4_mhsp_serialize(const TriPiQ4MhspView *src,
             p += sz.conv_elems * 4u;
         }
         if ((L->presence & TRIPI_Q4_MHSP_PRESENCE_GDN) != 0u) {
-            mhsp_put_f32_span(p, L->gdn_state, sz.gdn_elems);
-            p += sz.gdn_elems * 4u;
+            size_t written = 0u;
+            if (tripi_hybrid_recurrent_encode_f32(L->gdn_state, sz.gdn_elems, rq,
+                                                  p, (size_t)gdn_wire, &written, err, err_cap) != 0 ||
+                (uint64_t)written != gdn_wire) {
+                return -1;
+            }
+            p += written;
         }
     }
     /* 5. PLE conv state */
@@ -532,6 +596,16 @@ int tripi_q4_mhsp_serialize(const TriPiQ4MhspView *src,
     }
     if (out_bytes) *out_bytes = (size_t)total;
     return 0;
+}
+
+int tripi_q4_mhsp_serialize(const TriPiQ4MhspView *src,
+                            uint8_t *buf,
+                            size_t buf_cap,
+                            size_t *out_bytes,
+                            char *err,
+                            size_t err_cap) {
+    return tripi_q4_mhsp_serialize_ex(src, TRIPI_HYBRID_RECURRENT_FP32, buf, buf_cap,
+                                      out_bytes, err, err_cap);
 }
 
 /* ---- parse + validate ---- */
@@ -570,6 +644,9 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         mhsp_err(err, cap, "page magic is not MHSP");
         return -1;
     }
+    if (tripi_hybrid_envelope_recurrent_quant(pg->env.version, pg->env.flags, &pg->rquant, err, cap) != 0) {
+        return -1;
+    }
     if (pg->env.header_bytes != TRIPI_Q4_MHSP_HEADER_BYTES) {
         mhsp_err(err, cap, "header_bytes must be 228");
         return -1;
@@ -603,9 +680,15 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         return -1;
     }
     if (mhsp_derive_sizes(&g, pg->env.n_pos, &pg->sz, err, cap) != 0) return -1;
+    uint64_t gdn_v1_bytes = 0u;
+    if (tripi_hybrid_recurrent_wire_bytes(pg->sz.gdn_elems, pg->rquant, &pg->gdn_wire_bytes) != 0 ||
+        mhsp_mul(pg->sz.gdn_elems, 4u, &gdn_v1_bytes) != 0) {
+        mhsp_err(err, cap, "MHSP GDN wire size overflow");
+        return -1;
+    }
     pg->geom = g;
 
-    /* Served-model expectations. */
+    /* Served-model expectations (constant-time fingerprint checks). */
     if (!mhsp_geom_equal(&g, &expect->geom)) {
         mhsp_err(err, cap, "page geometry does not match the served model");
         return -1;
@@ -614,13 +697,13 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         mhsp_err(err, cap, "page tmax does not match the served model");
         return -1;
     }
-    if (memcmp(pg->env.model_fingerprint, expect->model_fingerprint, TRIPI_SHA256_BYTES) != 0 ||
-        memcmp(pg->env.tokenizer_fingerprint, expect->tokenizer_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+    if (!tripi_hybrid_ct_eq32(pg->env.model_fingerprint, expect->model_fingerprint) ||
+        !tripi_hybrid_ct_eq32(pg->env.tokenizer_fingerprint, expect->tokenizer_fingerprint)) {
         mhsp_err(err, cap, "page fingerprint does not match the served model/tokenizer");
         return -1;
     }
     if (expect->check_adapter &&
-        memcmp(pg->env.adapter_fingerprint, expect->adapter_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+        !tripi_hybrid_ct_eq32(pg->env.adapter_fingerprint, expect->adapter_fingerprint)) {
         mhsp_err(err, cap, "page adapter fingerprint mismatch");
         return -1;
     }
@@ -641,7 +724,13 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         return -1;
     }
 
-    /* 1. per-layer table */
+    /* 1. per-layer table + upfront wire & expanded FP32 v1 size ceiling check (<= 256 MiB) */
+    uint8_t seen_id[4096];
+    memset(seen_id, 0, sizeof(seen_id));
+    uint32_t qsa_rows = 0u, gdn_rows = 0u, mtp_rows = 0u;
+    uint64_t exp_wire = (uint64_t)pg->n_rows * (uint64_t)TRIPI_Q4_MHSP_LAYER_ROW_BYTES;
+    uint64_t exp_v1   = exp_wire;
+    uint64_t tmp      = 0u;
     for (uint32_t i = 0u; i < pg->n_rows; i++) {
         const uint8_t *rp = NULL;
         if (mhsp_take(&r, TRIPI_Q4_MHSP_LAYER_ROW_BYTES, &rp) != 0) {
@@ -656,30 +745,90 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         row->n_pool      = mhsp_rd_u32(rp + 8);
         row->reserved    = mhsp_rd_u32(rp + 12);
         if (mhsp_row_valid(row->layer_id, row->layer_type, row->presence, row->pool_stride,
-                           row->n_pool, row->reserved, pg->env.n_pos, err, cap) != 0) goto fail;
+                           row->n_pool, row->reserved, pg->env.n_pos, g.n_layers, err, cap) != 0) goto fail;
+        if ((uint32_t)row->layer_id >= 4096u || seen_id[row->layer_id]) {
+            mhsp_err(err, cap, "duplicate or out-of-range layer_id in per-layer table");
+            goto fail;
+        }
+        seen_id[row->layer_id] = 1u;
         if (expect->layer_types && expect->layer_types[i] != row->layer_type) {
             mhsp_err(err, cap, "row layer_type does not match the served model");
             goto fail;
         }
+        if (row->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA) qsa_rows++;
+        else if (row->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_GDN) gdn_rows++;
+        else if (row->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) mtp_rows++;
+
+        if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_KV) != 0u) {
+            if (mhsp_mul(pg->sz.kv_bytes, 2u, &tmp) != 0 ||
+                mhsp_add(exp_wire, tmp, &exp_wire) != 0 ||
+                mhsp_add(exp_v1, tmp, &exp_v1) != 0) {
+                mhsp_err(err, cap, "MHSP KV payload size overflow");
+                goto fail;
+            }
+        }
+        if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_INDEXER) != 0u) {
+            uint64_t pooled = 0u;
+            if (mhsp_mul((uint64_t)row->n_pool, (uint64_t)g.idx_hd, &pooled) != 0 ||
+                mhsp_mul(pg->sz.ring_elems, 4u, &tmp) != 0 ||
+                mhsp_add(exp_wire, tmp, &exp_wire) != 0 ||
+                mhsp_add(exp_v1, tmp, &exp_v1) != 0 ||
+                mhsp_mul(pooled, 4u, &tmp) != 0 ||
+                mhsp_add(exp_wire, tmp, &exp_wire) != 0 ||
+                mhsp_add(exp_v1, tmp, &exp_v1) != 0) {
+                mhsp_err(err, cap, "MHSP indexer payload size overflow");
+                goto fail;
+            }
+        }
+        if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_CONV) != 0u) {
+            if (mhsp_mul(pg->sz.conv_elems, 4u, &tmp) != 0 ||
+                mhsp_add(exp_wire, tmp, &exp_wire) != 0 ||
+                mhsp_add(exp_v1, tmp, &exp_v1) != 0) {
+                mhsp_err(err, cap, "MHSP conv payload size overflow");
+                goto fail;
+            }
+        }
+        if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_GDN) != 0u) {
+            if (mhsp_add(exp_wire, pg->gdn_wire_bytes, &exp_wire) != 0 ||
+                mhsp_add(exp_v1, gdn_v1_bytes, &exp_v1) != 0) {
+                mhsp_err(err, cap, "MHSP GDN payload size overflow");
+                goto fail;
+            }
+        }
     }
-    {
-        uint32_t mtp_rows = 0u;
-        for (uint32_t i = 0u; i < pg->n_rows; i++) {
-            if (pg->rows[i].layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) mtp_rows++;
-        }
-        if (mtp_rows != (uint32_t)g.has_mtp) {
-            mhsp_err(err, cap, "MTP row count must equal has_mtp");
-            goto fail;
-        }
+    if (qsa_rows != g.n_qsa || gdn_rows != g.n_gdn || mtp_rows != (uint32_t)g.has_mtp) {
+        mhsp_err(err, cap, "QSA/GDN/MTP row counts must match geometry");
+        goto fail;
+    }
+    if (mhsp_mul(pg->sz.ple_elems, 4u, &tmp) != 0 ||
+        mhsp_add(exp_wire, tmp, &exp_wire) != 0 || mhsp_add(exp_v1, tmp, &exp_v1) != 0 ||
+        mhsp_mul((uint64_t)pg->env.n_pos, 4u, &tmp) != 0 ||
+        mhsp_add(exp_wire, tmp, &exp_wire) != 0 || mhsp_add(exp_v1, tmp, &exp_v1) != 0 ||
+        mhsp_mul(pg->sz.nextn_elems, 4u, &tmp) != 0 ||
+        mhsp_add(exp_wire, tmp, &exp_wire) != 0 || mhsp_add(exp_v1, tmp, &exp_v1) != 0) {
+        mhsp_err(err, cap, "MHSP aggregate payload size overflow");
+        goto fail;
+    }
+    if ((uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES + exp_v1 > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
+        mhsp_err(err, cap, "expanded MHSP FP32 size exceeds the 256 MiB ceiling");
+        goto fail;
+    }
+    if (exp_wire != (uint64_t)pg->env.payload_bytes) {
+        mhsp_err(err, cap, "MHSP payload_bytes does not match derived section lengths");
+        goto fail;
     }
 
-    /* 2. KV */
+    /* 2. KV (strictly validate F16 elements / Q8_0 FP16 scales are finite!) */
     for (uint32_t i = 0u; i < pg->n_rows; i++) {
         MhspRow *row = &pg->rows[i];
         if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_KV) == 0u) continue;
         if (mhsp_take(&r, pg->sz.kv_bytes, &row->k) != 0 ||
             mhsp_take(&r, pg->sz.kv_bytes, &row->v) != 0) {
             mhsp_err(err, cap, "truncated KV payload");
+            goto fail;
+        }
+        if (tripi_hybrid_kv_validate_finite(row->k, pg->sz.kv_bytes, g.kv_type, err, cap) != 0 ||
+            tripi_hybrid_kv_validate_finite(row->v, pg->sz.kv_bytes, g.kv_type, err, cap) != 0) {
             goto fail;
         }
     }
@@ -713,12 +862,11 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
             }
         }
         if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_GDN) != 0u) {
-            if (mhsp_take(&r, pg->sz.gdn_elems * 4u, &row->gdn) != 0) {
+            if (mhsp_take(&r, pg->gdn_wire_bytes, &row->gdn) != 0) {
                 mhsp_err(err, cap, "truncated GDN state payload");
                 goto fail;
             }
-            if (mhsp_f32_span_finite(row->gdn, pg->sz.gdn_elems) != 0) {
-                mhsp_err(err, cap, "non-finite FP32 in GDN state");
+            if (tripi_hybrid_recurrent_validate(row->gdn, pg->sz.gdn_elems, pg->rquant, err, cap) != 0) {
                 goto fail;
             }
         }
@@ -857,7 +1005,8 @@ int tripi_q4_mhsp_restore(const uint8_t *page, size_t len, const TriPiQ4MhspExpe
             memset(L->conv_state, 0, (size_t)pg.sz.conv_elems * sizeof(float));
         }
         if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_GDN) != 0u) {
-            mhsp_get_f32_span(L->gdn_state, row->gdn, pg.sz.gdn_elems);
+            (void)tripi_hybrid_recurrent_decode_f32(row->gdn, pg.sz.gdn_elems, pg.rquant,
+                                                    L->gdn_state, NULL, 0u);
         } else if (L->gdn_state) {
             memset(L->gdn_state, 0, (size_t)pg.sz.gdn_elems * sizeof(float));
         }

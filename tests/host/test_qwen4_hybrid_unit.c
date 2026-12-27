@@ -189,9 +189,27 @@ static void fixture_fill(Fixture *f, unsigned seed) {
     for (uint32_t i = 0; i < f->v.n_rows; i++) {
         TriPiQ4MhspLayer *L = &f->layers[i];
         if (L->k_bytes) {
-            for (size_t b = 0; b < (size_t)f->sz.kv_bytes; b++) {
-                L->k_bytes[b] = (uint8_t)((seed + 7u * i + b) & 0xFFu);
-                L->v_bytes[b] = (uint8_t)((seed + 13u * i + b * 3u) & 0xFFu);
+            if (f->v.geom.kv_type == TRIPI_Q4_MHSP_KV_TYPE_F16) {
+                for (size_t b = 0; b + 1u < (size_t)f->sz.kv_bytes; b += 2u) {
+                    uint8_t lo_k = (uint8_t)((seed + 7u * i + b) & 0xFFu);
+                    uint8_t hi_k = (uint8_t)(((seed + 7u * i + b + 1u) & 0x3Bu) | 0x04u); /* finite FP16 exponent [1..14] */
+                    uint8_t lo_v = (uint8_t)((seed + 13u * i + b * 3u) & 0xFFu);
+                    uint8_t hi_v = (uint8_t)(((seed + 13u * i + (b + 1u) * 3u) & 0x3Bu) | 0x04u);
+                    L->k_bytes[b] = lo_k; L->k_bytes[b + 1u] = hi_k;
+                    L->v_bytes[b] = lo_v; L->v_bytes[b + 1u] = hi_v;
+                }
+            } else {
+                for (size_t b = 0; b < (size_t)f->sz.kv_bytes; b++) {
+                    size_t off = b % 34u;
+                    uint8_t kv_k = (uint8_t)((seed + 7u * i + b) & 0xFFu);
+                    uint8_t kv_v = (uint8_t)((seed + 13u * i + b * 3u) & 0xFFu);
+                    if (off == 1u) {
+                        kv_k = (uint8_t)((kv_k & 0x3Bu) | 0x04u); /* finite Q8_0 FP16 scale */
+                        kv_v = (uint8_t)((kv_v & 0x3Bu) | 0x04u);
+                    }
+                    L->k_bytes[b] = kv_k;
+                    L->v_bytes[b] = kv_v;
+                }
             }
         }
         if (L->idx_ring) {
@@ -772,6 +790,111 @@ static void test_admission_never_caches(void) {
     fixture_free(&src);
 }
 
+static void test_v2_and_kv_finiteness_conformance(void) {
+    const uint32_t n_pos = 8u;
+    char err[160];
+
+    /* 1. F16 KV NaN and Q8_0 KV +Inf scale fail closed (v1 & v2) */
+    for (int kvt = 0; kvt <= 1; kvt++) {
+        Fixture src;
+        fixture_init(&src, n_pos, 0, kvt);
+        fixture_fill(&src, (kvt == 0) ? 31u : 41u);
+        size_t len = 0u;
+        uint8_t *page = capture(&src, &len);
+        CHECK(page != NULL, "capture for KV finiteness test");
+        if (page) {
+            Layout L = layout_of(&src.v.geom, &src.sz, n_pos, src.layers, src.v.n_rows);
+            uint8_t *m = (uint8_t *)xalloc(len);
+            memcpy(m, page, len);
+            /* Inject FP16 NaN (0x7E00) in K[0] (or Q8_0 block 0 FP16 scale) */
+            m[L.kv + 0u] = 0x00u;
+            m[L.kv + 1u] = (kvt == 0) ? 0x7Eu : 0x7Cu;
+            expect_reject(m, len, &src, (kvt == 0) ? "MHSP F16 KV NaN" : "MHSP Q8_0 KV +Inf scale");
+            /* Duplicate layer_id fails closed */
+            memcpy(m, page, len);
+            m[HDR_BYTES + ROW_BYTES + 0u] = 0u;
+            m[HDR_BYTES + ROW_BYTES + 1u] = 0u;
+            expect_reject(m, len, &src, "MHSP duplicate layer_id");
+            /* Out-of-range layer_id fails closed */
+            memcpy(m, page, len);
+            m[HDR_BYTES + 0u] = 99u;
+            m[HDR_BYTES + 1u] = 0u;
+            expect_reject(m, len, &src, "MHSP out-of-range layer_id");
+            free(m);
+            free(page);
+        }
+        fixture_free(&src);
+    }
+
+    /* 2. MHSP v2 Int8Group32 & Bf16 roundtrip + canonical Int8Group32 negative checks */
+    const TriPiHybridRecurrentQuant rqs[2] = {
+        TRIPI_HYBRID_RECURRENT_INT8_G32, TRIPI_HYBRID_RECURRENT_BF16
+    };
+    for (int ri = 0; ri < 2; ri++) {
+        TriPiHybridRecurrentQuant rq = rqs[ri];
+        Fixture src, dst;
+        fixture_init(&src, n_pos, 1, (ri == 0) ? TRIPI_Q4_MHSP_KV_TYPE_Q8_0 : TRIPI_Q4_MHSP_KV_TYPE_F16);
+        fixture_init(&dst, n_pos, 1, (ri == 0) ? TRIPI_Q4_MHSP_KV_TYPE_Q8_0 : TRIPI_Q4_MHSP_KV_TYPE_F16);
+        fixture_fill(&src, (ri == 0) ? 51u : 61u);
+        fixture_fill(&dst, 200u);
+
+        size_t need = tripi_q4_mhsp_size_ex(&src.v, rq, err, sizeof(err));
+        CHECK(need > 0u, "MHSP v2 size_ex > 0");
+        uint8_t *page = (uint8_t *)xalloc(need);
+        size_t len = 0u;
+        CHECK(tripi_q4_mhsp_serialize_ex(&src.v, rq, page, need, &len, err, sizeof(err)) == 0 && len == need,
+              "MHSP v2 serialize_ex succeeds");
+        CHECK(page[4] == 2u && page[5] == 0u && page[6] == (uint8_t)tripi_hybrid_recurrent_flags(rq),
+              "MHSP v2 envelope version=2 & exact quant flags");
+
+        TriPiQ4MhspExpect exp;
+        fixture_expect(&src, &exp);
+        CHECK(tripi_q4_mhsp_validate(page, len, &exp, err, sizeof(err)) == 0, "MHSP v2 validate succeeds");
+        CHECK(tripi_q4_mhsp_restore(page, len, &exp, &dst.v, err, sizeof(err)) == 0, "MHSP v2 restore succeeds");
+
+        /* Re-encoding restored FP32 state produces byte-identical v2 page */
+        uint8_t *reenc = (uint8_t *)xalloc(need);
+        size_t rlen = 0u;
+        CHECK(tripi_q4_mhsp_serialize_ex(&dst.v, rq, reenc, need, &rlen, err, sizeof(err)) == 0 &&
+              rlen == len && memcmp(reenc, page, len) == 0,
+              "MHSP v2 restored state re-encodes byte-identically");
+        free(reenc);
+
+        /* Locate GDN state offset inside v2 page and test adversarial mutations */
+        Layout L = layout_of(&src.v.geom, &src.sz, n_pos, src.layers, src.v.n_rows);
+        const size_t gdn_off = L.gdn + (size_t)src.sz.conv_elems * 4u;
+        uint8_t *m = (uint8_t *)xalloc(len);
+        if (rq == TRIPI_HYBRID_RECURRENT_INT8_G32) {
+            /* q == -128 */
+            memcpy(m, page, len);
+            m[gdn_off + 2u] = (uint8_t)(int8_t)-128;
+            expect_reject(m, len, &src, "MHSP v2 Int8Group32 q == -128");
+            /* negative FP16 scale */
+            memcpy(m, page, len);
+            m[gdn_off + 0u] = 0x00u; m[gdn_off + 1u] = 0xBCu; /* -1.0 */
+            expect_reject(m, len, &src, "MHSP v2 Int8Group32 negative scale");
+            /* zero scale with non-zero q */
+            memcpy(m, page, len);
+            m[gdn_off + 0u] = 0x00u; m[gdn_off + 1u] = 0x00u;
+            m[gdn_off + 2u] = 1u;
+            expect_reject(m, len, &src, "MHSP v2 Int8Group32 zero scale with non-zero q");
+            /* NaN FP16 scale */
+            memcpy(m, page, len);
+            m[gdn_off + 0u] = 0x00u; m[gdn_off + 1u] = 0x7Eu;
+            expect_reject(m, len, &src, "MHSP v2 Int8Group32 NaN scale");
+        } else {
+            /* BF16 NaN (0x7FC0) */
+            memcpy(m, page, len);
+            m[gdn_off + 0u] = 0xC0u; m[gdn_off + 1u] = 0x7Fu;
+            expect_reject(m, len, &src, "MHSP v2 Bf16 NaN");
+        }
+        free(m);
+        free(page);
+        fixture_free(&src);
+        fixture_free(&dst);
+    }
+}
+
 int main(void) {
     test_derive();
     test_roundtrip(8u, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
@@ -783,6 +906,7 @@ int main(void) {
     test_capture_failures();
     test_qsa_only();
     test_admission_never_caches();
+    test_v2_and_kv_finiteness_conformance();
 
     if (g_failures != 0) {
         fprintf(stderr, "qwen4 hybrid unit: %d failure(s)\n", g_failures);

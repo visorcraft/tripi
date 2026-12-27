@@ -841,8 +841,120 @@ static void test_admission_never_caches(void) {
     tripi_nh_close(m);
 }
 
+static void test_v2_and_kv_finiteness_conformance(void) {
+    uint8_t mfp[32], tfp[32], afp[32], psha[32];
+    fill_fp(mfp, 0x15); fill_fp(tfp, 0x25); fill_fp(afp, 0x35); fill_fp(psha, 0x45);
+    const int32_t prompt[5] = { 3, 17, 5, 41, 12 };
+
+    /* 1. F16 KV NaN in CHSP v1 fails closed */
+    {
+        TriPiNemotronH *m = make_model(TRIPI_NH_KV_F16, 32, 32);
+        CHECK(m != NULL && tripi_nh_prefill(m, prompt, 5, NULL, NULL) == 0, "CHSP F16 KV NaN prefill");
+        size_t len = 0u;
+        uint8_t *page = capture_page(m, mfp, tfp, afp, psha, &len);
+        CHECK(page != NULL, "CHSP F16 KV NaN capture");
+        if (page) {
+            Lay lay; compute_layout(m, KV_F16, 5u, &lay);
+            uint8_t *mut = (uint8_t *)malloc(len);
+            memcpy(mut, page, len);
+            size_t kv_off = lay.header_bytes + lay.mamba_total;
+            mut[kv_off + 0u] = 0x00u; mut[kv_off + 1u] = 0x7Eu; /* FP16 NaN in K */
+            expect_restore_fail(m, mut, len, mfp, tfp, "CHSP v1 F16 K NaN rejected");
+            memcpy(mut, page, len);
+            mut[kv_off + lay.attn_tensor_bytes + 0u] = 0x00u;
+            mut[kv_off + lay.attn_tensor_bytes + 1u] = 0x7Cu; /* FP16 +Inf in V */
+            expect_restore_fail(m, mut, len, mfp, tfp, "CHSP v1 F16 V +Inf rejected");
+            free(mut);
+            free(page);
+        }
+        tripi_nh_close(m);
+    }
+
+    /* 2. CHSP v2 Int8Group32 & Bf16 roundtrip + Q8_0 KV +Inf scale + canonical Int8Group32 negatives */
+    const int rqs[2] = { TRIPI_HYBRID_RECURRENT_INT8_G32, TRIPI_HYBRID_RECURRENT_BF16 };
+    const TriPiNemotronHKvType kvs[2] = { TRIPI_NH_KV_Q8_0, TRIPI_NH_KV_F16 };
+    for (int ri = 0; ri < 2; ri++) {
+        TriPiNemotronH *m = make_model(kvs[ri], 32, 32);
+        TriPiNemotronH *m2 = make_model(kvs[ri], 32, 32);
+        CHECK(m != NULL && m2 != NULL && tripi_nh_prefill(m, prompt, 5, NULL, NULL) == 0,
+              "CHSP v2 synthetic models");
+        if (m && m2) {
+            size_t need = tripi_nh_chsp_size_ex(m, rqs[ri], strlen(k_contract), strlen(k_pattern));
+            CHECK(need > 0u, "CHSP v2 size_ex > 0");
+            uint8_t *page = (uint8_t *)malloc(need);
+            size_t len = 0u;
+            CHECK(tripi_nh_chsp_serialize_ex(m, rqs[ri], mfp, tfp, afp, psha, k_contract, k_pattern,
+                                             page, need, &len) == 0 && len == need,
+                  "CHSP v2 serialize_ex succeeds");
+            CHECK(rd16(page + 4) == 2u &&
+                  rd16(page + 6) == tripi_hybrid_recurrent_flags((TriPiHybridRecurrentQuant)rqs[ri]),
+                  "CHSP v2 envelope version=2 & exact quant flags");
+
+            char err[256] = {0};
+            CHECK(tripi_nh_chsp_validate(m2, page, len, mfp, tfp, afp, err, sizeof(err)) == 0,
+                  "CHSP v2 validate succeeds");
+            CHECK(tripi_nh_chsp_restore(m2, page, len, mfp, tfp, afp, err, sizeof(err)) == 0,
+                  "CHSP v2 restore succeeds");
+
+            /* Re-encoding restored model preserves exact length & validates cleanly
+             * (Bf16 is 100% byte-identical; Int8Group32 keeps last_hidden bit-exact and valid). */
+            uint8_t *reenc = (uint8_t *)malloc(need);
+            size_t rlen = 0u;
+            CHECK(tripi_nh_chsp_serialize_ex(m2, rqs[ri], mfp, tfp, afp, psha, k_contract, k_pattern,
+                                             reenc, need, &rlen) == 0 && rlen == len,
+                  "CHSP v2 restored model re-encodes with exact length");
+            CHECK(tripi_nh_chsp_validate(m2, reenc, rlen, mfp, tfp, afp, err, sizeof(err)) == 0,
+                  "CHSP v2 re-encoded page validates cleanly");
+            CHECK(memcmp(tripi_nh_last_hidden(m), tripi_nh_last_hidden(m2),
+                         (size_t)tripi_nh_config(m)->hidden_size * sizeof(float)) == 0,
+                  "CHSP v2 preserves last_hidden bit-identically");
+            if (rqs[ri] == TRIPI_HYBRID_RECURRENT_BF16) {
+                CHECK(memcmp(reenc, page, len) == 0,
+                      "CHSP v2 Bf16 restored model re-encodes byte-identically");
+            }
+            free(reenc);
+
+            Lay lay; compute_layout(m, (kvs[ri] == TRIPI_NH_KV_Q8_0) ? KV_Q8_0 : KV_F16, 5u, &lay);
+            uint64_t ssm_wire = 0u;
+            (void)tripi_hybrid_recurrent_wire_bytes(lay.ssm_elems, (TriPiHybridRecurrentQuant)rqs[ri], &ssm_wire);
+            size_t ssm_off = lay.header_bytes + lay.conv_elems * 4u;
+            size_t kv_off  = lay.header_bytes + 2u * (lay.conv_elems * 4u + (size_t)ssm_wire);
+            uint8_t *mut = (uint8_t *)malloc(len);
+
+            if (rqs[ri] == TRIPI_HYBRID_RECURRENT_INT8_G32) {
+                /* Q8_0 KV +Inf scale */
+                memcpy(mut, page, len);
+                mut[kv_off + 0u] = 0x00u; mut[kv_off + 1u] = 0x7Cu;
+                expect_restore_fail(m2, mut, len, mfp, tfp, "CHSP v2 Q8_0 KV +Inf scale rejected");
+                /* Int8Group32 q == -128 */
+                memcpy(mut, page, len);
+                mut[ssm_off + 2u] = (uint8_t)(int8_t)-128;
+                expect_restore_fail(m2, mut, len, mfp, tfp, "CHSP v2 Int8Group32 q == -128 rejected");
+                /* Int8Group32 negative scale */
+                memcpy(mut, page, len);
+                mut[ssm_off + 0u] = 0x00u; mut[ssm_off + 1u] = 0xBCu;
+                expect_restore_fail(m2, mut, len, mfp, tfp, "CHSP v2 Int8Group32 negative scale rejected");
+                /* Int8Group32 zero scale with non-zero q */
+                memcpy(mut, page, len);
+                mut[ssm_off + 0u] = 0x00u; mut[ssm_off + 1u] = 0x00u;
+                mut[ssm_off + 2u] = 1u;
+                expect_restore_fail(m2, mut, len, mfp, tfp, "CHSP v2 Int8Group32 zero scale non-zero q rejected");
+            } else {
+                /* Bf16 NaN in SSM */
+                memcpy(mut, page, len);
+                mut[ssm_off + 0u] = 0xC0u; mut[ssm_off + 1u] = 0x7Fu;
+                expect_restore_fail(m2, mut, len, mfp, tfp, "CHSP v2 Bf16 SSM NaN rejected");
+            }
+            free(mut);
+            free(page);
+        }
+        if (m) tripi_nh_close(m);
+        if (m2) tripi_nh_close(m2);
+    }
+}
+
 int main(void) {
-    printf("=== CHSP v1 hybrid-state codec unit tests ===\n");
+    printf("=== CHSP v1/v2 hybrid-state codec unit tests ===\n");
     test_round_trip(TRIPI_NH_KV_F16, KV_F16);
     test_round_trip(TRIPI_NH_KV_Q8_0, KV_Q8_0);
     test_fail_closed();
@@ -852,6 +964,7 @@ int main(void) {
     test_validate_pure();
     test_restore_rejects_tmax_mismatch();
     test_admission_never_caches();
+    test_v2_and_kv_finiteness_conformance();
 
     printf("passed=%d failed=%d\n", g_pass, g_fail);
     if (g_fail != 0) {

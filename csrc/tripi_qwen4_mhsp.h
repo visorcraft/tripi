@@ -143,16 +143,31 @@ int tripi_q4_mhsp_derive(const TriPiQ4MhspGeometry *geom,
                          char *err,
                          size_t err_cap);
 
-/* Total page bytes for src, or 0 when src violates an invariant. */
+/* Total page bytes for src (v1 FP32), or 0 when src violates an invariant. */
 size_t tripi_q4_mhsp_size(const TriPiQ4MhspView *src, char *err, size_t err_cap);
 
-/* Capture. Fails closed unless mtp_pos == n_pos and every invariant holds. */
+/* Total page bytes for src with explicit recurrent quantization (v1 FP32, or v2 Int8Group32/Bf16). */
+size_t tripi_q4_mhsp_size_ex(const TriPiQ4MhspView *src,
+                             TriPiHybridRecurrentQuant rq,
+                             char *err,
+                             size_t err_cap);
+
+/* Capture (v1 FP32). Fails closed unless mtp_pos == n_pos and every invariant holds. */
 int tripi_q4_mhsp_serialize(const TriPiQ4MhspView *src,
                             uint8_t *buf,
                             size_t buf_cap,
                             size_t *out_bytes,
                             char *err,
                             size_t err_cap);
+
+/* Capture with explicit recurrent quantization (v1 FP32, or v2 Int8Group32/Bf16). */
+int tripi_q4_mhsp_serialize_ex(const TriPiQ4MhspView *src,
+                               TriPiHybridRecurrentQuant rq,
+                               uint8_t *buf,
+                               size_t buf_cap,
+                               size_t *out_bytes,
+                               char *err,
+                               size_t err_cap);
 
 /* Full page validation against the served-model expectations. Mutates nothing. */
 int tripi_q4_mhsp_validate(const uint8_t *page,

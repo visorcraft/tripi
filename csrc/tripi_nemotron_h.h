@@ -168,14 +168,20 @@ void tripi_nh_state_free(TriPiNemotronHState *st);
  * Every length is bounds-checked before a copy and every rejection fails closed.
  */
 
-/* Total CHSP byte length for the model's current position, or 0 when the page
+/* Total CHSP byte length for the model's current position (v1 FP32), or 0 when the page
  * cannot be produced (no position, F32 KV, Q8_0 with head_dim % 32 != 0, or a
  * contract/pattern length above the u16 field). */
 size_t tripi_nh_chsp_size(const TriPiNemotronH *m,
                           size_t position_contract_len,
                           size_t layer_pattern_len);
 
-/* Serialize the live state at m->pos into out_buf. adapter_fp may be NULL
+/* Total CHSP byte length with explicit recurrent quantization mode (0=v1 FP32, 1=v2 Int8Group32, 2=v2 Bf16). */
+size_t tripi_nh_chsp_size_ex(const TriPiNemotronH *m,
+                             int recurrent_quant,
+                             size_t position_contract_len,
+                             size_t layer_pattern_len);
+
+/* Serialize the live state at m->pos into out_buf (v1 FP32). adapter_fp may be NULL
  * (all-zero adapter fingerprint). Returns 0 on success and writes *out_len;
  * returns <0 and leaves the model untouched on any fail-closed condition. */
 int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
@@ -188,6 +194,19 @@ int tripi_nh_chsp_serialize(const TriPiNemotronH *m,
                             uint8_t *out_buf,
                             size_t out_cap,
                             size_t *out_len);
+
+/* Serialize the live state at m->pos with explicit recurrent quantization mode (0=v1 FP32, 1=v2 Int8Group32, 2=v2 Bf16). */
+int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
+                               int recurrent_quant,
+                               const uint8_t model_fp[32],
+                               const uint8_t tok_fp[32],
+                               const uint8_t adapter_fp[32],
+                               const uint8_t prefix_sha[32],
+                               const char *position_contract,
+                               const char *layer_pattern,
+                               uint8_t *out_buf,
+                               size_t out_cap,
+                               size_t *out_len);
 
 /* Pure validation of a CHSP page against this model: envelope, page tmax (which must
  * equal the served max_seq_len), model / tokenizer / adapter fingerprints, served

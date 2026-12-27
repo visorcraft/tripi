@@ -1055,8 +1055,73 @@ static void test_remediation_caps_ttl_family_and_tenant_gens(void) {
     }
 }
 
+static void test_v2_envelope_and_recurrent_codecs(void) {
+    uint8_t mfp[32], tfp[32], page[512];
+    fill_fp(mfp, 0x21);
+    fill_fp(tfp, 0x42);
+    char err[256];
+    TriPiHybridEnvelope env;
+    TriPiHybridRecurrentQuant rq = TRIPI_HYBRID_RECURRENT_FP32;
+
+    /* Valid v2 Int8Group32 (0x0002) and Bf16 (0x0004) envelopes */
+    size_t len = make_page(page, "MHSP", 64u, 128u, 8192u, mfp, tfp);
+    wr_u16(page + 4, TRIPI_HYBRID_VERSION_V2);
+    wr_u16(page + 6, TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_envelope_recurrent_quant(env.version, env.flags, &rq, err, sizeof(err)) == 0 &&
+          rq == TRIPI_HYBRID_RECURRENT_INT8_G32);
+
+    wr_u16(page + 6, TRIPI_HYBRID_FLAG_RECURRENT_BF16);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+    CHECK(tripi_hybrid_envelope_recurrent_quant(env.version, env.flags, &rq, err, sizeof(err)) == 0 &&
+          rq == TRIPI_HYBRID_RECURRENT_BF16);
+
+    /* Invalid v2 flag combinations fail closed */
+    wr_u16(page + 6, 0x0000u);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+    wr_u16(page + 6, 0x0006u);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+    wr_u16(page + 6, 0x0003u); /* enable_thinking set */
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+    wr_u16(page + 6, 0x0012u); /* unknown reserved bit */
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+    wr_u16(page + 4, 3u);
+    wr_u16(page + 6, TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* n_pos == 0 and tmax == 0 fail closed in envelope parse */
+    len = make_page(page, "CHSP", 64u, 0u, 8192u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+    len = make_page(page, "CHSP", 64u, 0u, 0u, mfp, tfp);
+    CHECK(tripi_hybrid_envelope_parse(page, len, &env, err, sizeof(err)) == TRIPI_HYBRID_ERR_INVALID);
+
+    /* Partial-tail (37 elems) + subnormal clamp (0x0001 = 2^-24) + canonical zero block */
+    float vals[37], out[37];
+    memset(vals, 0, sizeof(vals));
+    vals[0]  = 1.0e-6f; /* tiny -> amax/127 underflows FP16 -> subnormal clamp 0x0001! */
+    vals[32] = 0.0f;    /* tail group all zero -> canonical zero block 0x0000 */
+    uint8_t enc[64];
+    size_t elen = 0u;
+    uint64_t want_len = 0u;
+    CHECK(tripi_hybrid_recurrent_wire_bytes(37u, TRIPI_HYBRID_RECURRENT_INT8_G32, &want_len) == 0 &&
+          want_len == 41u); /* 2 groups * 2B + 37B */
+    CHECK(tripi_hybrid_recurrent_encode_f32(vals, 37u, TRIPI_HYBRID_RECURRENT_INT8_G32,
+                                            enc, sizeof(enc), &elen, err, sizeof(err)) == 0 &&
+          elen == 41u);
+    CHECK(enc[0] == 0x01u && enc[1] == 0x00u); /* subnormal clamp 0x0001 */
+    CHECK(enc[34] == 0x00u && enc[35] == 0x00u); /* canonical zero block on tail */
+    CHECK(tripi_hybrid_recurrent_decode_f32(enc, 37u, TRIPI_HYBRID_RECURRENT_INT8_G32,
+                                            out, err, sizeof(err)) == 0);
+    CHECK(out[0] > 0.0f && out[32] == 0.0f);
+
+    /* Constant-time 32-byte compare */
+    CHECK(tripi_hybrid_ct_eq32(mfp, mfp));
+    CHECK(!tripi_hybrid_ct_eq32(mfp, tfp));
+}
+
 int main(void) {
     test_envelope();
+    test_v2_envelope_and_recurrent_codecs();
     test_handle_alphabet();
     test_cache();
     test_batch_b1();
