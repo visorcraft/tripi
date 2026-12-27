@@ -5552,24 +5552,95 @@ static void q4_merge_npu_task(int tid, int nt, void *p) {
         const float *it = c->inj + (size_t)t * (size_t)HC;
 #if defined(__aarch64__)
         if (HC == 4 && dt) {
-            float *X0 = Xt + (size_t)0 * (size_t)H, *X1 = Xt + (size_t)1 * (size_t)H;
-            float *X2 = Xt + (size_t)2 * (size_t)H, *X3 = Xt + (size_t)3 * (size_t)H;
+            float * restrict X0 = Xt + (size_t)0 * (size_t)H;
+            float * restrict X1 = Xt + (size_t)1 * (size_t)H;
+            float * restrict X2 = Xt + (size_t)2 * (size_t)H;
+            float * restrict X3 = Xt + (size_t)3 * (size_t)H;
             float32x4_t w0 = vdupq_n_f32(it[0]), w1 = vdupq_n_f32(it[1]);
             float32x4_t w2 = vdupq_n_f32(it[2]), w3 = vdupq_n_f32(it[3]);
-            for (int j = 0; j < H; j += 4) {
+            int j = 0;
+            for (; j + 16 <= H; j += 16) {
+                float32x4x4_t d4 = vld1q_f32_x4(dt + j);
+                float32x4x4_t m4 = vld1q_f32_x4(mt + j);
+                float32x4x4_t y4;
+                y4.val[0] = vaddq_f32(m4.val[0], d4.val[0]);
+                y4.val[1] = vaddq_f32(m4.val[1], d4.val[1]);
+                y4.val[2] = vaddq_f32(m4.val[2], d4.val[2]);
+                y4.val[3] = vaddq_f32(m4.val[3], d4.val[3]);
+                float32x4x4_t x0 = vld1q_f32_x4(X0 + j);
+                x0.val[0] = vfmaq_f32(x0.val[0], y4.val[0], w0);
+                x0.val[1] = vfmaq_f32(x0.val[1], y4.val[1], w0);
+                x0.val[2] = vfmaq_f32(x0.val[2], y4.val[2], w0);
+                x0.val[3] = vfmaq_f32(x0.val[3], y4.val[3], w0);
+                vst1q_f32_x4(X0 + j, x0);
+                float32x4x4_t x1 = vld1q_f32_x4(X1 + j);
+                x1.val[0] = vfmaq_f32(x1.val[0], y4.val[0], w1);
+                x1.val[1] = vfmaq_f32(x1.val[1], y4.val[1], w1);
+                x1.val[2] = vfmaq_f32(x1.val[2], y4.val[2], w1);
+                x1.val[3] = vfmaq_f32(x1.val[3], y4.val[3], w1);
+                vst1q_f32_x4(X1 + j, x1);
+                float32x4x4_t x2 = vld1q_f32_x4(X2 + j);
+                x2.val[0] = vfmaq_f32(x2.val[0], y4.val[0], w2);
+                x2.val[1] = vfmaq_f32(x2.val[1], y4.val[1], w2);
+                x2.val[2] = vfmaq_f32(x2.val[2], y4.val[2], w2);
+                x2.val[3] = vfmaq_f32(x2.val[3], y4.val[3], w2);
+                vst1q_f32_x4(X2 + j, x2);
+                float32x4x4_t x3 = vld1q_f32_x4(X3 + j);
+                x3.val[0] = vfmaq_f32(x3.val[0], y4.val[0], w3);
+                x3.val[1] = vfmaq_f32(x3.val[1], y4.val[1], w3);
+                x3.val[2] = vfmaq_f32(x3.val[2], y4.val[2], w3);
+                x3.val[3] = vfmaq_f32(x3.val[3], y4.val[3], w3);
+                vst1q_f32_x4(X3 + j, x3);
+            }
+            for (; j + 4 <= H; j += 4) {
                 float32x4_t y = vaddq_f32(vld1q_f32(mt + j), vld1q_f32(dt + j));
                 vst1q_f32(X0 + j, vfmaq_f32(vld1q_f32(X0 + j), y, w0));
                 vst1q_f32(X1 + j, vfmaq_f32(vld1q_f32(X1 + j), y, w1));
                 vst1q_f32(X2 + j, vfmaq_f32(vld1q_f32(X2 + j), y, w2));
                 vst1q_f32(X3 + j, vfmaq_f32(vld1q_f32(X3 + j), y, w3));
             }
+            for (; j < H; j++) {
+                float y = mt[j] + dt[j];
+                X0[j] += y * it[0];
+                X1[j] += y * it[1];
+                X2[j] += y * it[2];
+                X3[j] += y * it[3];
+            }
         } else {
             for (int s = 0; s < HC; s++) {
-                float *Xs = Xt + (size_t)s * (size_t)H;
+                float * restrict Xs = Xt + (size_t)s * (size_t)H;
                 float32x4_t vw = vdupq_n_f32(it[s]);
-                for (int j = 0; j < H; j += 4) {
-                    float32x4_t y = dt ? vaddq_f32(vld1q_f32(mt + j), vld1q_f32(dt + j)) : vld1q_f32(mt + j);
-                    vst1q_f32(Xs + j, vfmaq_f32(vld1q_f32(Xs + j), y, vw));
+                int j = 0;
+                if (dt) {
+                    for (; j + 16 <= H; j += 16) {
+                        float32x4x4_t d4 = vld1q_f32_x4(dt + j);
+                        float32x4x4_t m4 = vld1q_f32_x4(mt + j);
+                        float32x4x4_t xs = vld1q_f32_x4(Xs + j);
+                        xs.val[0] = vfmaq_f32(xs.val[0], vaddq_f32(m4.val[0], d4.val[0]), vw);
+                        xs.val[1] = vfmaq_f32(xs.val[1], vaddq_f32(m4.val[1], d4.val[1]), vw);
+                        xs.val[2] = vfmaq_f32(xs.val[2], vaddq_f32(m4.val[2], d4.val[2]), vw);
+                        xs.val[3] = vfmaq_f32(xs.val[3], vaddq_f32(m4.val[3], d4.val[3]), vw);
+                        vst1q_f32_x4(Xs + j, xs);
+                    }
+                    for (; j + 4 <= H; j += 4) {
+                        float32x4_t y = vaddq_f32(vld1q_f32(mt + j), vld1q_f32(dt + j));
+                        vst1q_f32(Xs + j, vfmaq_f32(vld1q_f32(Xs + j), y, vw));
+                    }
+                    for (; j < H; j++) Xs[j] += (mt[j] + dt[j]) * it[s];
+                } else {
+                    for (; j + 16 <= H; j += 16) {
+                        float32x4x4_t m4 = vld1q_f32_x4(mt + j);
+                        float32x4x4_t xs = vld1q_f32_x4(Xs + j);
+                        xs.val[0] = vfmaq_f32(xs.val[0], m4.val[0], vw);
+                        xs.val[1] = vfmaq_f32(xs.val[1], m4.val[1], vw);
+                        xs.val[2] = vfmaq_f32(xs.val[2], m4.val[2], vw);
+                        xs.val[3] = vfmaq_f32(xs.val[3], m4.val[3], vw);
+                        vst1q_f32_x4(Xs + j, xs);
+                    }
+                    for (; j + 4 <= H; j += 4) {
+                        vst1q_f32(Xs + j, vfmaq_f32(vld1q_f32(Xs + j), vld1q_f32(mt + j), vw));
+                    }
+                    for (; j < H; j++) Xs[j] += mt[j] * it[s];
                 }
             }
         }

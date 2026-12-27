@@ -2,13 +2,48 @@
 #define _GNU_SOURCE
 #include "tripi_v4_internal.h"
 
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 
+#define V4_TLS_PIN_MAX 64
+
 typedef struct {
     pthread_t         thread_id;
+    uint64_t          pin_id;
     TriPiExecAffGuard guard;
 } V4RuntimeAffEntry;
+
+typedef struct {
+    uint64_t pin_id;
+    int      cpu_id;
+} V4TlsPinRec;
+
+typedef struct {
+    TriPiExecAffGuard base_guard;
+    int               depth;
+    V4TlsPinRec       stack[V4_TLS_PIN_MAX];
+} V4TlsPinState;
+
+static _Atomic uint64_t      g_v4_rt_pin_seq = 0;
+static _Thread_local V4TlsPinState g_v4_tls_pin;
+
+static int v4_runtime_pin_disabled(void) {
+    const char *e = getenv("TRIPI_NO_PIN");
+    if (e && e[0] != '\0' && strcmp(e, "0") != 0 &&
+        strcmp(e, "off") != 0 && strcmp(e, "false") != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void v4_repin_self_cpu(int cpu_id) {
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu_id, &set);
+    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+}
 
 typedef struct {
     TriPiV4TaskFn fn;
@@ -175,15 +210,21 @@ int tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out) {
     rt->n_spawned = spawned;
     atomic_init(&rt->nt, spawned);
     rt->initialized = 1;
+    if (rt->cpu_ids[0] >= 0 && !v4_runtime_pin_disabled()) {
+        tripi_runtime_pin_caller(rt);
+    }
     *out = rt;
     return TRIPI_OK;
 }
 
 void tripi_runtime_destroy(TriPiRuntime *rt) {
     if (!rt) return;
-    tripi_runtime_restore_caller_affinity(rt);
     tripi_executor_destroy(rt->exec);
     rt->exec = NULL;
+    tripi_runtime_restore_caller_affinity(rt);
+    if (g_v4_tls_pin.depth > 0) {
+        v4_repin_self_cpu(g_v4_tls_pin.stack[g_v4_tls_pin.depth - 1].cpu_id);
+    }
     if (rt->aff_mu_init) {
         pthread_mutex_lock(&rt->aff_mu);
         free(rt->aff_entries);
@@ -217,15 +258,28 @@ int tripi_runtime_get_spawned_threads(const TriPiRuntime *rt) {
 
 void tripi_runtime_pin_caller(TriPiRuntime *rt) {
     if (!rt || !rt->initialized || rt->cpu_ids[0] < 0) return;
+    if (v4_runtime_pin_disabled()) return;
     pthread_t self = pthread_self();
 
     pthread_mutex_lock(&rt->aff_mu);
     V4RuntimeAffEntry *ents = (V4RuntimeAffEntry *)rt->aff_entries;
     for (size_t i = 0; i < rt->aff_len; i++) {
         if (pthread_equal(ents[i].thread_id, self)) {
-            /* Already saved original affinity for this thread; re-pin to cpu_ids[0]. */
-            TriPiExecAffGuard dummy;
-            (void)tripi_executor_aff_guard_enter(rt->cpu_ids[0], &dummy);
+            /* Already saved original affinity for this thread; re-pin to cpu_ids[0]
+             * and promote to top of this thread's active runtime pin stack. */
+            uint64_t pid = ents[i].pin_id;
+            v4_repin_self_cpu(rt->cpu_ids[0]);
+            for (int k = 0; k < g_v4_tls_pin.depth; k++) {
+                if (g_v4_tls_pin.stack[k].pin_id == pid) {
+                    V4TlsPinRec rec = g_v4_tls_pin.stack[k];
+                    rec.cpu_id = rt->cpu_ids[0];
+                    for (int m = k; m + 1 < g_v4_tls_pin.depth; m++) {
+                        g_v4_tls_pin.stack[m] = g_v4_tls_pin.stack[m + 1];
+                    }
+                    g_v4_tls_pin.stack[g_v4_tls_pin.depth - 1] = rec;
+                    break;
+                }
+            }
             pthread_mutex_unlock(&rt->aff_mu);
             return;
         }
@@ -247,16 +301,28 @@ void tripi_runtime_pin_caller(TriPiRuntime *rt) {
         rt->aff_entries = grown;
         rt->aff_cap = new_cap;
     }
+    uint64_t pid = atomic_fetch_add_explicit(&g_v4_rt_pin_seq, 1u, memory_order_relaxed) + 1u;
     ents[rt->aff_len].thread_id = self;
+    ents[rt->aff_len].pin_id    = pid;
     ents[rt->aff_len].guard     = g;
     rt->aff_len++;
     pthread_mutex_unlock(&rt->aff_mu);
+
+    if (g_v4_tls_pin.depth == 0) {
+        g_v4_tls_pin.base_guard = g;
+    }
+    if (g_v4_tls_pin.depth < V4_TLS_PIN_MAX) {
+        g_v4_tls_pin.stack[g_v4_tls_pin.depth].pin_id = pid;
+        g_v4_tls_pin.stack[g_v4_tls_pin.depth].cpu_id = rt->cpu_ids[0];
+        g_v4_tls_pin.depth++;
+    }
 }
 
 void tripi_runtime_restore_caller_affinity(TriPiRuntime *rt) {
     if (!rt || !rt->aff_mu_init) return;
     pthread_t self = pthread_self();
     TriPiExecAffGuard g;
+    uint64_t pid = 0u;
     int found = 0;
 
     pthread_mutex_lock(&rt->aff_mu);
@@ -264,7 +330,8 @@ void tripi_runtime_restore_caller_affinity(TriPiRuntime *rt) {
     for (size_t i = rt->aff_len; i > 0u; i--) {
         size_t idx = i - 1u;
         if (pthread_equal(ents[idx].thread_id, self)) {
-            g = ents[idx].guard;
+            g     = ents[idx].guard;
+            pid   = ents[idx].pin_id;
             found = 1;
             for (size_t j = idx; j + 1u < rt->aff_len; j++) {
                 ents[j] = ents[j + 1u];
@@ -276,8 +343,29 @@ void tripi_runtime_restore_caller_affinity(TriPiRuntime *rt) {
     pthread_mutex_unlock(&rt->aff_mu);
 
     if (found) {
-        (void)tripi_executor_aff_guard_leave(&g);
-    } else if (rt->exec) {
+        int stack_idx = -1;
+        for (int k = g_v4_tls_pin.depth - 1; k >= 0; k--) {
+            if (g_v4_tls_pin.stack[k].pin_id == pid) {
+                stack_idx = k;
+                break;
+            }
+        }
+        if (stack_idx >= 0) {
+            for (int m = stack_idx; m + 1 < g_v4_tls_pin.depth; m++) {
+                g_v4_tls_pin.stack[m] = g_v4_tls_pin.stack[m + 1];
+            }
+            g_v4_tls_pin.depth--;
+            if (g_v4_tls_pin.depth > 0) {
+                /* Another runtime on this thread is still pinned (handles both LIFO & FIFO). */
+                v4_repin_self_cpu(g_v4_tls_pin.stack[g_v4_tls_pin.depth - 1].cpu_id);
+            } else {
+                (void)tripi_executor_aff_guard_leave(&g_v4_tls_pin.base_guard);
+            }
+        } else {
+            /* Overflow (> V4_TLS_PIN_MAX simultaneous runtimes): fall back to per-entry guard. */
+            (void)tripi_executor_aff_guard_leave(&g);
+        }
+    } else if (rt->exec && g_v4_tls_pin.depth == 0) {
         (void)tripi_executor_restore_caller_affinity(rt->exec);
     }
 }

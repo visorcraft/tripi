@@ -1267,6 +1267,15 @@ static void v4_npu_add_task(int tid, int nt, void *p) {
     for (uintptr_t p0 = a; p0 < end; p0 += 64u) __asm__ volatile("dc civac, %0" :: "r"(p0) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     int i = i0;
+    for (; i + 16 <= i1; i += 16) {
+        float32x4x4_t n4 = vld1q_f32_x4(c->npu_va + i);
+        float32x4x4_t s4 = vld1q_f32_x4(c->cpu_src + i);
+        n4.val[0] = vaddq_f32(n4.val[0], s4.val[0]);
+        n4.val[1] = vaddq_f32(n4.val[1], s4.val[1]);
+        n4.val[2] = vaddq_f32(n4.val[2], s4.val[2]);
+        n4.val[3] = vaddq_f32(n4.val[3], s4.val[3]);
+        vst1q_f32_x4(c->npu_va + i, n4);
+    }
     for (; i + 4 <= i1; i += 4) {
         vst1q_f32(c->npu_va + i, vaddq_f32(vld1q_f32(c->npu_va + i), vld1q_f32(c->cpu_src + i)));
     }

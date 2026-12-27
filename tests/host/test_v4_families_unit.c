@@ -30,18 +30,21 @@
 
 #include "tripi_v4.h"
 #include "tripi_v4_families.h"
+#include "tripi_executor.h"
 #include "tripi_kv.h"
 #include "tripi_kv_hadamard.h"
 #include "tripi_quant_common.h"
 
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* GGML type codes used by libtripi_v4 */
 #define GGML_T_F32   0
@@ -1945,6 +1948,512 @@ static void test_suite_13_concurrent_dual_runtimes(void) {
     printf("  [PASS] Suite 13: Concurrent Dual TriPiRuntime (MatMul + Flash-Decode + 4 Families x 4 iters)\n");
 }
 
+/* ============================================================================
+ * Suite 14: RC #1/#2/#3 Regression Guard Suite (ASan + UBSan + LSan + TSan)
+ *   (a) Static slice==worker_tid determinism & zero caller stealing on fixed-width dispatches
+ *   (b) Concurrent multi-caller static + range dispatches on a shared executor (deadlock/TSan)
+ *   (c) tripi_runtime_create/destroy caller pinning & LIFO/FIFO/TRIPI_NO_PIN affinity restore
+ *   (d) tripi_v4_moe_merge_npu_delta_layer (& NPU merge helpers) parity across n=1 and n>1
+ * ============================================================================ */
+
+typedef struct {
+    pthread_t   caller_thread;
+    pthread_t   slice_owner[TRIPI_EXEC_MAX_THREADS];
+    int         slice_runs[TRIPI_EXEC_MAX_THREADS];
+    _Atomic int caller_extra_steals;
+    int         delay_workers;
+} StaticPinProbeCtx;
+
+static void static_pin_probe_fn(int tid, int nt, void *p) {
+    StaticPinProbeCtx *c = (StaticPinProbeCtx *)p;
+    CHECK(tid >= 0 && tid < nt && nt <= TRIPI_EXEC_MAX_THREADS, "static probe tid=%d nt=%d", tid, nt);
+    pthread_t self = pthread_self();
+    if (tid > 0 && c->delay_workers) {
+        /* Delay workers so caller finishes tid==0 first; caller MUST NOT steal tid>0! */
+        volatile uint64_t spin = 0;
+        for (int k = 0; k < 20000; k++) spin += (uint64_t)(k ^ tid);
+        (void)spin;
+        if (tid == 2) usleep(150);
+    }
+    if (tid > 0 && pthread_equal(self, c->caller_thread)) {
+        atomic_fetch_add_explicit(&c->caller_extra_steals, 1, memory_order_relaxed);
+    }
+    c->slice_owner[tid] = self;
+    c->slice_runs[tid]++;
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    _Atomic int    inner_runs;
+} Suite14NestedCtx;
+
+static void suite14_nested_inner_fn(int tid, int nt, void *p) {
+    (void)tid; (void)nt;
+    _Atomic int *cnt = (_Atomic int *)p;
+    atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed);
+}
+
+static void suite14_nested_outer_fn(int tid, int nt, void *p) {
+    (void)tid; (void)nt;
+    Suite14NestedCtx *nc = (Suite14NestedCtx *)p;
+    tripi_executor_dispatch(nc->ex, suite14_nested_inner_fn, &nc->inner_runs);
+}
+
+static void test_suite_14a_static_slice_tid_and_no_caller_steal(void) {
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 4;
+    cfg.spin_limit = 64;
+    cfg.pin_caller = false;
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    CHECK(ex != NULL, "14a create executor");
+
+    /* AGENTS.md §2: callback-supplied nt<=1 must short-circuit to [0, total) */
+    int lo = -1, hi = -1;
+    tripi_executor_split_range(ex, 0, 1, 137, 4, &lo, &hi);
+    CHECK(lo == 0 && hi == 137, "14a split_range nt=1 short-circuit");
+
+    /* Warmup dispatch establishes the deterministic thread identity for each slice 0..3 */
+    StaticPinProbeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.caller_thread = pthread_self();
+    atomic_init(&ctx.caller_extra_steals, 0);
+    tripi_executor_dispatch(ex, static_pin_probe_fn, &ctx);
+
+    pthread_t expected[4];
+    CHECK(pthread_equal(ctx.slice_owner[0], ctx.caller_thread), "14a slice 0 must run on caller");
+    for (int s = 0; s < 4; s++) {
+        CHECK(ctx.slice_runs[s] == 1, "14a warmup slice %d runs=%d", s, ctx.slice_runs[s]);
+        expected[s] = ctx.slice_owner[s];
+        for (int prev = 0; prev < s; prev++) {
+            CHECK(!pthread_equal(expected[s], expected[prev]),
+                  "14a slices %d and %d must run on distinct threads", prev, s);
+        }
+    }
+    CHECK(atomic_load(&ctx.caller_extra_steals) == 0, "14a warmup zero caller steals");
+
+    /* 40 fixed-width dispatches with worker delays: slice k MUST stay pinned to expected[k] */
+    for (int round = 0; round < 40; round++) {
+        memset(ctx.slice_runs, 0, sizeof(ctx.slice_runs));
+        ctx.delay_workers = (round < 6) ? 1 : 0;
+        tripi_executor_dispatch(ex, static_pin_probe_fn, &ctx);
+        for (int s = 0; s < 4; s++) {
+            CHECK(ctx.slice_runs[s] == 1, "14a round %d slice %d runs=%d", round, s, ctx.slice_runs[s]);
+            CHECK(pthread_equal(ctx.slice_owner[s], expected[s]),
+                  "14a round %d slice %d drifted off static worker thread", round, s);
+        }
+    }
+    CHECK(atomic_load(&ctx.caller_extra_steals) == 0, "14a zero caller steals across 40 rounds");
+
+    /* Coarse dispatch preserves exact static slice==worker_tid too */
+    memset(ctx.slice_runs, 0, sizeof(ctx.slice_runs));
+    ctx.delay_workers = 0;
+    TriPiExecTaskItem items[3] = {
+        { static_pin_probe_fn, &ctx },
+        { static_pin_probe_fn, &ctx },
+        { static_pin_probe_fn, &ctx },
+    };
+    tripi_executor_dispatch_coarse(ex, items, 3);
+    for (int s = 0; s < 4; s++) {
+        CHECK(ctx.slice_runs[s] == 3, "14a coarse slice %d runs=%d", s, ctx.slice_runs[s]);
+        CHECK(pthread_equal(ctx.slice_owner[s], expected[s]), "14a coarse static mapping");
+    }
+
+    /* Active-thread scaling down to 2 preserves static slice==worker_tid for 0..1 */
+    CHECK(tripi_executor_set_active_threads(ex, 2) == 2, "14a scale to 2");
+    for (int round = 0; round < 10; round++) {
+        memset(ctx.slice_runs, 0, sizeof(ctx.slice_runs));
+        tripi_executor_dispatch(ex, static_pin_probe_fn, &ctx);
+        CHECK(ctx.slice_runs[0] == 1 && ctx.slice_runs[1] == 1 &&
+              ctx.slice_runs[2] == 0 && ctx.slice_runs[3] == 0, "14a act=2 runs");
+        CHECK(pthread_equal(ctx.slice_owner[0], expected[0]) &&
+              pthread_equal(ctx.slice_owner[1], expected[1]), "14a act=2 static owners");
+    }
+    CHECK(tripi_executor_set_active_threads(ex, 4) == 4, "14a restore to 4");
+
+    /* Nested dispatch inside static workers falls back to dynamic stealing without deadlock */
+    Suite14NestedCtx nc = { .ex = ex };
+    atomic_init(&nc.inner_runs, 0);
+    tripi_executor_dispatch(ex, suite14_nested_outer_fn, &nc);
+    CHECK(atomic_load(&nc.inner_runs) == 16, "14a nested dispatch ran 4x4=16 slices");
+
+    tripi_executor_destroy(ex);
+    printf("  [PASS] Suite 14a: Static slice==worker_tid determinism, zero caller stealing & nested fallback\n");
+}
+
+typedef struct {
+    TriPiExecutor *ex;
+    pthread_t      caller_tid;
+    int            total;
+    int           *hits;
+    _Atomic int    caller_steals;
+} MixedStaticJobCtx;
+
+static void mixed_static_fn(int tid, int nt, void *p) {
+    MixedStaticJobCtx *c = (MixedStaticJobCtx *)p;
+    if (tid > 0 && pthread_equal(pthread_self(), c->caller_tid)) {
+        atomic_fetch_add_explicit(&c->caller_steals, 1, memory_order_relaxed);
+    }
+    int lo = 0, hi = 0;
+    tripi_executor_split_range(c->ex, tid, nt, c->total, 4, &lo, &hi);
+    for (int i = lo; i < hi; i++) c->hits[i] += 1;
+}
+
+typedef struct {
+    int        *hits;
+    int         max_nt;
+    _Atomic int bad_tid;
+} MixedRangeJobCtx;
+
+static void mixed_range_fn(int start, int end, int worker_tid, void *p) {
+    MixedRangeJobCtx *c = (MixedRangeJobCtx *)p;
+    if (worker_tid < 0 || worker_tid >= c->max_nt) {
+        atomic_fetch_add_explicit(&c->bad_tid, 1, memory_order_relaxed);
+    }
+    for (int i = start; i < end; i++) c->hits[i] += 1;
+}
+
+typedef struct {
+    TriPiExecutor     *ex;
+    pthread_barrier_t *bar;
+    int                is_range_lane;
+    int                rounds;
+    _Atomic int       *failures;
+} MixedLaneArg;
+
+static void *mixed_lane_thread(void *arg) {
+    MixedLaneArg *a = (MixedLaneArg *)arg;
+    pthread_barrier_wait(a->bar);
+    if (!a->is_range_lane) {
+        int hits[256];
+        for (int r = 0; r < a->rounds; r++) {
+            memset(hits, 0, sizeof(hits));
+            MixedStaticJobCtx jc = { a->ex, pthread_self(), 256, hits, 0 };
+            tripi_executor_dispatch(a->ex, mixed_static_fn, &jc);
+            if (atomic_load(&jc.caller_steals) != 0) {
+                atomic_fetch_add(a->failures, 1);
+            }
+            for (int i = 0; i < 256; i++) {
+                if (hits[i] != 1) {
+                    atomic_fetch_add(a->failures, 1);
+                    break;
+                }
+            }
+        }
+    } else {
+        int hits[512];
+        for (int r = 0; r < a->rounds; r++) {
+            memset(hits, 0, sizeof(hits));
+            MixedRangeJobCtx rc = { hits, 4, 0 };
+            tripi_executor_dispatch_parallel(a->ex, 512, 16, mixed_range_fn, &rc);
+            if (atomic_load(&rc.bad_tid) != 0) {
+                atomic_fetch_add(a->failures, 1);
+            }
+            for (int i = 0; i < 512; i++) {
+                if (hits[i] != 1) {
+                    atomic_fetch_add(a->failures, 1);
+                    break;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_suite_14b_concurrent_static_and_range_stress(void) {
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = 4;
+    cfg.spin_limit = 32;
+    cfg.pin_caller = false;
+    TriPiExecutor *ex = tripi_executor_create(&cfg);
+    CHECK(ex != NULL, "14b create shared executor");
+
+    pthread_barrier_t bar;
+    CHECK(pthread_barrier_init(&bar, NULL, 4) == 0, "14b barrier init");
+    _Atomic int failures = 0;
+    MixedLaneArg args[4] = {
+        { ex, &bar, 0, 80, &failures },
+        { ex, &bar, 0, 80, &failures },
+        { ex, &bar, 1, 80, &failures },
+        { ex, &bar, 1, 80, &failures },
+    };
+    pthread_t th[4];
+    for (int i = 0; i < 4; i++) {
+        CHECK(pthread_create(&th[i], NULL, mixed_lane_thread, &args[i]) == 0, "14b spawn %d", i);
+    }
+    for (int i = 0; i < 4; i++) {
+        CHECK(pthread_join(th[i], NULL) == 0, "14b join %d", i);
+    }
+    pthread_barrier_destroy(&bar);
+    CHECK(atomic_load(&failures) == 0, "14b concurrent static+range failures=%d", atomic_load(&failures));
+
+    tripi_executor_destroy(ex);
+    printf("  [PASS] Suite 14b: Concurrent multi-caller static + range dispatch stress (4 callers x 80 rounds)\n");
+}
+
+static TriPiRuntime *mk_pinned_runtime(uint32_t workers, int c0, int c1) {
+    TriPiRuntimeConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version  = TRIPI_V4_ABI_VERSION;
+    cfg.struct_size  = sizeof(cfg);
+    cfg.worker_count = workers;
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) cfg.cpu_ids[i] = -1;
+    cfg.cpu_ids[0] = c0;
+    if (workers > 1u) cfg.cpu_ids[1] = c1;
+    TriPiRuntime *rt = NULL;
+    CHECK(tripi_runtime_create(&cfg, &rt) == TRIPI_OK && rt != NULL, "mk_pinned_runtime");
+    return rt;
+}
+
+static void test_suite_14c_runtime_caller_pin_and_restore(void) {
+    cpu_set_t orig;
+    CPU_ZERO(&orig);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(orig), &orig) != 0) {
+        printf("  [PASS] Suite 14c: TriPiRuntime caller pin/restore (skipped: getaffinity unavailable)\n");
+        return;
+    }
+    int avail[2] = { -1, -1 };
+    int n_avail = 0;
+    for (int c = 0; c < CPU_SETSIZE && n_avail < 2; c++) {
+        if (CPU_ISSET(c, &orig)) avail[n_avail++] = c;
+    }
+    CHECK(n_avail >= 1, "14c at least 1 CPU available");
+    int c0 = avail[0];
+    int c1 = (n_avail >= 2) ? avail[1] : avail[0];
+    unsetenv("TRIPI_NO_PIN");
+
+    /* 1. Single runtime create pins caller to cpu_ids[0]; destroy restores orig */
+    TriPiRuntime *rt = mk_pinned_runtime(2u, c0, c1);
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0, "14c getaffinity pinned");
+    CHECK(CPU_COUNT(&cur) == 1 && CPU_ISSET(c0, &cur), "14c create must pin caller to cpu_ids[0]=%d", c0);
+    tripi_runtime_destroy(rt);
+
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0, "14c getaffinity restored");
+    CHECK(CPU_EQUAL(&orig, &cur), "14c destroy must restore original affinity");
+
+    /* 2. Explicit tripi_runtime_restore_caller_affinity (server tripi_scheduler pattern) */
+    rt = mk_pinned_runtime(2u, c0, c1);
+    tripi_runtime_restore_caller_affinity(rt);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0, "14c explicit restore");
+    CHECK(CPU_EQUAL(&orig, &cur), "14c explicit restore returns orig");
+    tripi_runtime_restore_caller_affinity(rt); /* idempotent second call */
+    tripi_runtime_destroy(rt);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 && CPU_EQUAL(&orig, &cur),
+          "14c destroy after explicit restore keeps orig");
+
+    /* 3. Multi-instance LIFO and FIFO destroy order (requires >= 2 distinct CPUs) */
+    if (n_avail >= 2) {
+        /* LIFO: create(rt1: c0), create(rt2: c1), destroy(rt2) -> c0, destroy(rt1) -> orig */
+        TriPiRuntime *rt1 = mk_pinned_runtime(2u, c0, c1);
+        TriPiRuntime *rt2 = mk_pinned_runtime(2u, c1, c0);
+        CPU_ZERO(&cur);
+        CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+              CPU_COUNT(&cur) == 1 && CPU_ISSET(c1, &cur), "14c LIFO rt2 pinned to c1");
+        tripi_runtime_destroy(rt2);
+        CPU_ZERO(&cur);
+        CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+              CPU_COUNT(&cur) == 1 && CPU_ISSET(c0, &cur), "14c LIFO after destroy(rt2) pinned to c0");
+        tripi_runtime_destroy(rt1);
+        CPU_ZERO(&cur);
+        CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+              CPU_EQUAL(&orig, &cur), "14c LIFO after destroy(rt1) restored to orig");
+
+        /* FIFO: create(rt1: c0), create(rt2: c1), destroy(rt1) -> stays c1, destroy(rt2) -> orig */
+        rt1 = mk_pinned_runtime(2u, c0, c1);
+        rt2 = mk_pinned_runtime(2u, c1, c0);
+        tripi_runtime_destroy(rt1);
+        CPU_ZERO(&cur);
+        CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+              CPU_COUNT(&cur) == 1 && CPU_ISSET(c1, &cur), "14c FIFO after destroy(rt1) stays on c1");
+        tripi_runtime_destroy(rt2);
+        CPU_ZERO(&cur);
+        CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+              CPU_EQUAL(&orig, &cur), "14c FIFO after destroy(rt2) restored to orig");
+    }
+
+    /* 4. TRIPI_NO_PIN=1 opt-out preserves caller affinity untouched */
+    CHECK(setenv("TRIPI_NO_PIN", "1", 1) == 0, "14c setenv TRIPI_NO_PIN");
+    rt = mk_pinned_runtime(2u, c0, c1);
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14c TRIPI_NO_PIN=1 must skip caller pin");
+    tripi_runtime_destroy(rt);
+    unsetenv("TRIPI_NO_PIN");
+    CPU_ZERO(&cur);
+    CHECK(pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) == 0 &&
+          CPU_EQUAL(&orig, &cur), "14c post-TRIPI_NO_PIN orig");
+
+    printf("  [PASS] Suite 14c: TriPiRuntime caller pin & LIFO/FIFO/explicit/TRIPI_NO_PIN restore\n");
+}
+
+static void test_suite_14d_merge_npu_delta_layer_parity(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x14D0CAFEBEEF0001ULL;
+    TriPiRuntime *rt = mk_runtime(4u);
+
+    /* Build 3-layer MoE with H=256 (so N=17 -> 4352 >= 4096 exercises all parallel NPU merge paths):
+     *   layer 0: ffn_res_hs + ffn_res_s + ffn_res_b (ZAYA1.5 with bias)
+     *   layer 1: ffn_res_hs + ffn_res_s, ffn_res_b == NULL (ZAYA1.5 without bias)
+     *   layer 2: no ffn_res_hs/s (delegates to tripi_v4_moe_merge_npu_delta) */
+    const int nl = 3, H = 256, NH = 4, NKV = 2, HD = 64, NE = 2, TOPK = 1, FF = 64, V = 16, tmax = 32;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+    const size_t gate_rb = tripi_ggml_row_bytes(GGML_T_Q8_0, H);
+    const size_t down_rb = tripi_ggml_row_bytes(GGML_T_Q8_0, FF);
+
+    TriPiV4MoeLayer *layers = (TriPiV4MoeLayer *)bag_calloc(&bag, (size_t)nl * sizeof(*layers));
+    for (int l = 0; l < nl; l++) {
+        TriPiV4MoeLayer *L = &layers[l];
+        L->attn_norm = mk_ones(&bag, (size_t)H, 1.0f);
+        L->ffn_norm  = mk_ones(&bag, (size_t)H, 1.0f);
+        L->use_rope  = 1;
+        L->ff_exp    = FF;
+        L->wq = mk_q8_0(&bag, &rng, q_dim, H, 0.08f);  L->tq = GGML_T_Q8_0;
+        L->wk = mk_q8_0(&bag, &rng, kv_dim, H, 0.08f); L->tk = GGML_T_Q8_0;
+        L->wv = mk_q8_0(&bag, &rng, kv_dim, H, 0.08f); L->tv = GGML_T_Q8_0;
+        L->wo = mk_q8_0(&bag, &rng, H, q_dim, 0.08f);  L->to = GGML_T_Q8_0;
+        L->router_w    = mk_f32(&bag, &rng, (size_t)NE * (size_t)H, 0.1f);
+        L->gate_stride = (uint64_t)FF * (uint64_t)gate_rb;
+        L->up_stride   = (uint64_t)FF * (uint64_t)gate_rb;
+        L->down_stride = (uint64_t)H  * (uint64_t)down_rb;
+        L->wgate_exps  = mk_q8_0(&bag, &rng, NE * FF, H, 0.08f); L->tgate = GGML_T_Q8_0;
+        L->wup_exps    = mk_q8_0(&bag, &rng, NE * FF, H, 0.08f); L->tup   = GGML_T_Q8_0;
+        L->wdown_exps  = mk_q8_0(&bag, &rng, NE * H, FF, 0.08f); L->tdown = GGML_T_Q8_0;
+        if (l == 0 || l == 1) {
+            L->ffn_res_hs = mk_f32(&bag, &rng, (size_t)H, 1.25f);
+            L->ffn_res_s  = mk_f32(&bag, &rng, (size_t)H, 1.25f);
+            if (l == 0) L->ffn_res_b = mk_f32(&bag, &rng, (size_t)H, 0.25f);
+        }
+    }
+    TriPiV4MoeSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.nl = nl; spec.H = H; spec.NH = NH; spec.NKV = NKV; spec.HD = HD;
+    spec.NE = NE; spec.TOPK = TOPK; spec.FF = FF; spec.vocab = V; spec.tmax = tmax;
+    spec.rope_type = 1; spec.eps = 1e-5f; spec.rope_theta = 10000.0f;
+    spec.tok_embd = mk_q8_0(&bag, &rng, V, H, 0.2f); spec.tok_embd_type = GGML_T_Q8_0;
+    spec.out_norm = mk_ones(&bag, (size_t)H, 1.0f);
+    spec.output_w = mk_q8_0(&bag, &rng, V, H, 0.1f); spec.output_type = GGML_T_Q8_0;
+    spec.layers   = layers;
+
+    TriPiV4Moe *m = NULL;
+    CHECK(tripi_v4_moe_create_kv(rt, &spec, 0, 0, 0, &m) == TRIPI_OK && m != NULL, "14d moe create");
+
+    /* Capture raw x_buf rows via final aux hook */
+    const int32_t aux_id = nl;
+    tripi_v4_moe_set_aux_layers(m, &aux_id, 1);
+
+    const int N = 17; /* odd prime > nt=4; N*H = 4352 >= 4096 */
+    float *x_init    = mk_f32(&bag, &rng, (size_t)N * (size_t)H, 2.0f);
+    float *npu_delta = mk_f32(&bag, &rng, (size_t)N * (size_t)H, 1.5f);
+    float *ref_rows  = (float *)bag_calloc(&bag, (size_t)N * (size_t)H * sizeof(float));
+    float *got_rows  = (float *)bag_calloc(&bag, (size_t)N * (size_t)H * sizeof(float));
+    int32_t top_ids[17];
+    float   top_wts[17];
+    for (int t = 0; t < N; t++) { top_ids[t] = t & 1; top_wts[t] = 1.0f; }
+
+    /* Part 1: exact n=1 vs n=17 parity (and analytic formula check) across layers 0, 1, 2
+     *         with both npu_delta != NULL and npu_delta == NULL */
+    for (int l = 0; l < nl; l++) {
+        for (int with_npu = 0; with_npu <= 1; with_npu++) {
+            const float *nd = with_npu ? npu_delta : NULL;
+
+            /* Run n=1 row-by-row (single-row fast path) with zero cpu moe_out */
+            for (int t = 0; t < N; t++) {
+                tripi_v4_moe_embed_override(m, x_init + (size_t)t * (size_t)H, 1);
+                tripi_v4_moe_run_cpu_exps_cur(m, l, 1, &top_ids[t], &top_wts[t], 0, 0);
+                tripi_v4_moe_merge_npu_delta_layer(m, l, 1, nd ? (nd + (size_t)t * (size_t)H) : NULL);
+                tripi_v4_moe_capture_final_aux(m, 1);
+                CHECK(tripi_v4_moe_get_aux(m, ref_rows + (size_t)t * (size_t)H, 1) == 1, "14d get_aux n=1");
+            }
+
+            /* Run n=17 in one parallel call (nt=4) */
+            tripi_v4_moe_embed_override(m, x_init, N);
+            tripi_v4_moe_run_cpu_exps_cur(m, l, N, top_ids, top_wts, 0, 0);
+            tripi_v4_moe_merge_npu_delta_layer(m, l, N, nd);
+            tripi_v4_moe_capture_final_aux(m, N);
+            CHECK(tripi_v4_moe_get_aux(m, got_rows, N) == N, "14d get_aux n=17");
+
+            CHECK(max_abs_diff(got_rows, ref_rows, (size_t)N * (size_t)H) < 1e-6f,
+                  "14d layer=%d with_npu=%d n=1 vs n=17 mismatch", l, with_npu);
+
+            /* Analytic closed-form check */
+            for (int t = 0; t < N; t++) {
+                const float *x0 = x_init + (size_t)t * (size_t)H;
+                const float *d0 = nd ? (nd + (size_t)t * (size_t)H) : NULL;
+                const float *g0 = got_rows + (size_t)t * (size_t)H;
+                for (int i = 0; i < H; i++) {
+                    float exp_v;
+                    if (layers[l].ffn_res_hs && layers[l].ffn_res_s) {
+                        float mv = d0 ? d0[i] : 0.0f;
+                        exp_v = mv * layers[l].ffn_res_hs[i] + x0[i] * layers[l].ffn_res_s[i];
+                        if (layers[l].ffn_res_b) exp_v += layers[l].ffn_res_b[i];
+                    } else {
+                        exp_v = x0[i] + (d0 ? d0[i] : 0.0f);
+                    }
+                    CHECK(fabsf(g0[i] - exp_v) < 1e-5f,
+                          "14d analytic l=%d npu=%d t=%d i=%d got=%g exp=%g", l, with_npu, t, i, g0[i], exp_v);
+                }
+            }
+        }
+    }
+
+    /* Part 2: non-zero cpu moe_out parity between nt=1 fast path and nt=4 parallel path */
+    for (int l = 0; l < 2; l++) {
+        CHECK(tripi_runtime_set_active_threads(rt, 1) == 1, "14d set nt=1");
+        tripi_v4_moe_embed_override(m, x_init, N);
+        tripi_v4_moe_dense_attn_start(m, l, N, 0, NULL);
+        tripi_v4_moe_run_cpu_exps_cur(m, l, N, top_ids, top_wts, 0, NE);
+        tripi_v4_moe_merge_npu_delta_layer(m, l, N, npu_delta);
+        tripi_v4_moe_capture_final_aux(m, N);
+        CHECK(tripi_v4_moe_get_aux(m, ref_rows, N) == N, "14d get_aux nt=1");
+
+        CHECK(tripi_runtime_set_active_threads(rt, 4) == 4, "14d set nt=4");
+        tripi_v4_moe_embed_override(m, x_init, N);
+        tripi_v4_moe_dense_attn_start(m, l, N, 0, NULL);
+        tripi_v4_moe_run_cpu_exps_cur(m, l, N, top_ids, top_wts, 0, NE);
+        tripi_v4_moe_merge_npu_delta_layer(m, l, N, npu_delta);
+        tripi_v4_moe_capture_final_aux(m, N);
+        CHECK(tripi_v4_moe_get_aux(m, got_rows, N) == N, "14d get_aux nt=4");
+
+        CHECK(max_abs_diff(got_rows, ref_rows, (size_t)N * (size_t)H) < 1e-5f,
+              "14d non-zero moe_out layer=%d nt=1 vs nt=4 parity", l);
+    }
+
+    /* Part 3: folded merge (g_fold=3) & npu_xb parity across nt=1 vs nt=4 */
+    float *folded = mk_f32(&bag, &rng, 3u * (size_t)N * (size_t)H, 0.75f);
+    CHECK(tripi_runtime_set_active_threads(rt, 1) == 1, "14d fold nt=1");
+    tripi_v4_moe_embed_override(m, x_init, N);
+    tripi_v4_moe_run_cpu_exps_cur(m, 0, N, top_ids, top_wts, 0, 0);
+    tripi_v4_moe_merge_npu_delta_folded(m, N, 3, folded);
+    tripi_v4_moe_capture_final_aux(m, N);
+    CHECK(tripi_v4_moe_get_aux(m, ref_rows, N) == N, "14d fold ref");
+
+    CHECK(tripi_runtime_set_active_threads(rt, 4) == 4, "14d fold nt=4");
+    tripi_v4_moe_embed_override(m, x_init, N);
+    tripi_v4_moe_run_cpu_exps_cur(m, 0, N, top_ids, top_wts, 0, 0);
+    tripi_v4_moe_merge_npu_delta_folded(m, N, 3, folded);
+    tripi_v4_moe_capture_final_aux(m, N);
+    CHECK(tripi_v4_moe_get_aux(m, got_rows, N) == N, "14d fold got");
+    CHECK(max_abs_diff(got_rows, ref_rows, (size_t)N * (size_t)H) < 1e-6f, "14d folded merge parity");
+
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 14d: tripi_v4_moe_merge_npu_delta_layer (& folded) n=1 vs n>1 & nt=1 vs nt=4 parity\n");
+}
+
+static void test_suite_14_rc123_guards(void) {
+    test_suite_14a_static_slice_tid_and_no_caller_steal();
+    test_suite_14b_concurrent_static_and_range_stress();
+    test_suite_14c_runtime_caller_pin_and_restore();
+    test_suite_14d_merge_npu_delta_layer_parity();
+}
+
 int main(void) {
     printf("=== TriPi libtripi_v4 Comprehensive Families & Concurrency Suite ===\n");
     test_suite_1_packers_linear_and_verify();
@@ -1960,6 +2469,7 @@ int main(void) {
     test_suite_11_qwen4_mtp_mhsp_batching();
     test_suite_12_gptoss_and_eagle3();
     test_suite_13_concurrent_dual_runtimes();
-    printf("test_v4_families_unit: ALL 13 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
+    test_suite_14_rc123_guards();
+    printf("test_v4_families_unit: ALL 14 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
     return 0;
 }
