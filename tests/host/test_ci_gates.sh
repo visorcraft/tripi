@@ -342,7 +342,8 @@ uint32_t tripi_v4_abi_version(void) {
     return TRIPI_V4_ABI_VERSION;
 }
 
-static void noop_sig(int sig) { (void)sig; }
+static volatile sig_atomic_t g_got_sig = 0;
+static void noop_sig(int sig) { (void)sig; g_got_sig = 1; }
 
 /* Behavior-controlled teardown test cases driven by TRIPI_GATE_TEST_MODE:
  *   term_ok  : child exits 0 on SIGTERM
@@ -378,6 +379,11 @@ int test_json(void) {
         if (pid < 0) return -1;
         if (pid == 0) {
             close(ready_pipe[0]);
+            g_got_sig = 0;
+            sigset_t mask, oldmask;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGTERM);
+            sigprocmask(SIG_BLOCK, &mask, &oldmask);
             struct sigaction sa;
             memset(&sa, 0, sizeof(sa));
             sa.sa_handler = noop_sig;
@@ -385,7 +391,9 @@ int test_json(void) {
             char c = 'R';
             ssize_t wn = write(ready_pipe[1], &c, 1); (void)wn;
             close(ready_pipe[1]);
-            pause();
+            while (!g_got_sig) {
+                sigsuspend(&oldmask);
+            }
             _exit(0);
         }
         close(ready_pipe[1]);
@@ -405,7 +413,12 @@ int test_json(void) {
         if (pid < 0) return -1;
         if (pid == 0) {
             close(ready_pipe[0]);
+            g_got_sig = 0;
             signal(SIGTERM, SIG_IGN);
+            sigset_t mask, oldmask;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGINT);
+            sigprocmask(SIG_BLOCK, &mask, &oldmask);
             struct sigaction sa;
             memset(&sa, 0, sizeof(sa));
             sa.sa_handler = noop_sig;
@@ -413,7 +426,9 @@ int test_json(void) {
             char c = 'R';
             ssize_t wn = write(ready_pipe[1], &c, 1); (void)wn;
             close(ready_pipe[1]);
-            pause();
+            while (!g_got_sig) {
+                sigsuspend(&oldmask);
+            }
             _exit(0);
         }
         close(ready_pipe[1]);
@@ -511,11 +526,13 @@ else
     fail "4b. Matching --filter substring failed"
 fi
 
-# 5a. Safe teardown: normal SIGTERM exit
+# 5a. Safe teardown: normal SIGTERM exit (must exit cleanly without escalating to SIGINT)
 if TRIPI_GATE_TEST_MODE=term_ok ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" UBSAN_OPTIONS="halt_on_error=1" \
-    "$TMP/tripi_test_gate_harness" --filter json_parser_writer_fuzz >"$TMP/pos5a.log" 2>&1; then
+    "$TMP/tripi_test_gate_harness" --filter json_parser_writer_fuzz >"$TMP/pos5a.log" 2>&1 \
+    && ! grep -q "sending SIGINT" "$TMP/pos5a.log"; then
     pass "5a. Safe teardown: clean SIGTERM exit passes"
 else
+    cat "$TMP/pos5a.log" >&2 || true
     fail "5a. Safe teardown: clean SIGTERM exit failed"
 fi
 

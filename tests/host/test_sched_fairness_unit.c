@@ -887,7 +887,8 @@ static void test_group1_equal_priority_tenant_alternation(void) {
 
         tripi_scheduler_tenant_counts(sched, "tenant_a", &pa, &qa, &aa);
         tripi_scheduler_tenant_counts(sched, "tenant_b", &pb, &qb, &ab);
-        CHECK(pa == 0 && qa == 0 && aa == 0 && pb == 0 && qb == 0 && ab == 0, "zero counts after drain");
+        CHECK(pa == 0 && qa == 0 && aa == 0 && pb == 0 && qb == 0 && ab == 0,
+              "zero counts after drain: A=(%d,%d,%d) B=(%d,%d,%d)", pa, qa, aa, pb, qb, ab);
 
         /* 1b. Late-arriving tenant C joins A & B: gets 1 immediate fair turn, then rotates C,A,B! */
         pthread_mutex_lock(&sb->log_mu);
@@ -1392,9 +1393,14 @@ static void test_group5_nonhead_expiry_while_blocked_in_engine(void) {
               "expired req must report TRIPI_FINISH_TIMEOUT & !cancelled (fr=%d reason=%s)",
               (int)tripi_sched_req_finish_reason(r_nh), st_nh.finish_reason);
         CHECK(tripi_sched_req_drain_chunks(r_nh, NULL, NULL) == -1, "expired stream drain -> -1");
-        /* Borrowed MKKV ref stays alive until caller drops its ref, then released EXACTLY ONCE! */
+        /* Borrowed MKKV ref stays alive until caller drops its ref, then released EXACTLY ONCE!
+         * Note: the scheduler drops its own ref immediately after signaling r->done, so wait
+         * briefly for that trailing ref release under TSan scheduling jitter. */
         CHECK(atomic_load(&tm_exp.release_count) == 0, "MKKV ref must survive until caller release");
         tripi_sched_req_release(r_nh);
+        for (int spin = 0; spin < 2000 && atomic_load(&tm_exp.release_count) == 0; spin++) {
+            usleep(1000);
+        }
         CHECK(atomic_load(&tm_exp.release_count) == 1, "MKKV ref must be released EXACTLY ONCE (got %d)",
               atomic_load(&tm_exp.release_count));
 

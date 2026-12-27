@@ -3127,10 +3127,7 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
 
     r->finish_reason = fin;
     r->status_rc     = rc;
-    r->done          = true;
-    pthread_cond_broadcast(&r->done_cv);
     pthread_mutex_unlock(&r->mu);
-    efd_signal(r->wake_efd);
 
     /* Discard any unconsumed disk prefetch strictly OUTSIDE s->mu */
     sched_disk_prefetch_discard(s, r->req_gen);
@@ -3161,6 +3158,9 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
         }
     }
 
+    /* Commit tenant active_count, slot release/prefix transfer, and terminal stats under s->mu
+     * BEFORE publishing r->done = true so callers checking tripi_scheduler_tenant_counts() or
+     * tripi_scheduler_stats() immediately after tripi_sched_req_wait_done() see drained state. */
     pthread_mutex_lock(&s->mu);
     sched_q_mark_finished_locked(s, r);
     if (r->pinned_entry_idx >= 0 && r->pinned_entry_idx < TRIPI_SCHED_MAX_SLOTS &&
@@ -3190,12 +3190,23 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
         s->stats.total_completed++;
     }
     (void)sched_compute_effective_B_locked(s);
-    if (from_detached_cancel) {
-        if (s->in_flight_cancels > 0) s->in_flight_cancels--;
-        if (s->in_flight_cancels == 0) pthread_cond_broadcast(&s->excl_cv);
-    }
     pthread_mutex_unlock(&s->mu);
     free(turn_toks);
+
+    /* Publish terminal completion strictly after scheduler accounting & prefix transfer commit. */
+    pthread_mutex_lock(&r->mu);
+    r->done = true;
+    pthread_cond_broadcast(&r->done_cv);
+    pthread_mutex_unlock(&r->mu);
+    efd_signal(r->wake_efd);
+
+    /* Complete detached-cancel barrier only after r->done is signaled so stop() never races it. */
+    if (from_detached_cancel) {
+        pthread_mutex_lock(&s->mu);
+        if (s->in_flight_cancels > 0) s->in_flight_cancels--;
+        if (s->in_flight_cancels == 0) pthread_cond_broadcast(&s->excl_cv);
+        pthread_mutex_unlock(&s->mu);
+    }
 
     /* Release scheduler's ref (exact-once per request) BEFORE reclaiming idle slot RSS,
      * and ONLY call sched_release_idle_slots when this (inference) thread freed an active slot
@@ -4331,6 +4342,7 @@ static void sched_finish_active_slot(TriPiScheduler *s, int idx, int rc, const c
     pthread_mutex_lock(&s->mu);
     TriPiSchedReq *r = s->active[idx];
     s->active[idx] = NULL;
+    if (r && s->stats.active_requests > 0) s->stats.active_requests--;
     pthread_mutex_unlock(&s->mu);
     if (r) req_finish(s, r, rc, reason);
 }
