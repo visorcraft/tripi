@@ -2,6 +2,15 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [2.0.2] - 2026-12-27
+
+### Fixed
+- **ARM64 GCC 16 LTO `WERROR=1` Compatibility (`csrc/third_party/stb_image.h`):** Replaced `stb_image`'s stack-address GIF EOI sentinel (`(stbi_uc *)s`) with a static sentinel object (`&stbi__gif_eoi_marker`), eliminating a GCC 16 `-flto=auto` `-Werror=return-local-addr` failure in `tripi_stbi_load_from_memory()` (`libtripi_runtime_int.so.1`) while preserving `STB_IMAGE_STATIC` symbol isolation.
+- **Scheduler Drain-Accounting Ordering (`csrc/tripi_scheduler.c`, `tests/host/test_sched_fairness_unit.c`):** Committed `sched_q_mark_finished_locked()` (tenant `active_count--`), slot release/prefix-cache transfer, and terminal counters under `s->mu` strictly *before* publishing `r->done = true` and broadcasting `r->done_cv` in `req_finish_ex()`, decremented `s->stats.active_requests` in `sched_finish_active_slot()`, and kept the detached-cancel `in_flight_cancels` barrier held until after `r->done` is signaled. Eliminated the drain-accounting race observed under TSan in `test-sched-fairness-unit`.
+- **Race-Free Safe-Teardown Signal Harness (`tests/host/test_ci_gates.sh`):** Replaced `write('R')` + `pause()` in safe-teardown self-tests `5a` (`term_ok`) and `5b` (`int_ok`) with POSIX `sigprocmask(SIG_BLOCK)` + `sigsuspend()` and verified `5a` exits cleanly on `SIGTERM` without `SIGINT` escalation.
+
+---
+
 ## [2.0.1] - 2026-12-27
 
 ### Added
