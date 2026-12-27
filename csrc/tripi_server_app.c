@@ -81,6 +81,7 @@
 #include "tripi_mkkv_cache.h"
 #include "tripi_mkkv_route.h"
 #include "tripi_hybrid_cache.h"
+#include "tripi_qwen4_mhsp.h"
 #include "tripi_mm.h"
 #include "tripi_ollama.h"
 #include "tripi_pld.h"
@@ -9173,18 +9174,25 @@ static int server_hybrid_decode_one(void *user, int32_t tok_id, const char **out
 }
 
 typedef struct {
-    TriPiModelRuntime *rt;
-    TriPiHybridFamily  family;
-    const int32_t     *ids;
-    int32_t            n_pos;
-    uint8_t            model_fp[TRIPI_SHA256_BYTES];
-    uint8_t            tok_fp[TRIPI_SHA256_BYTES];
-    uint8_t            adapter_fp[TRIPI_SHA256_BYTES]; /* all-zero when no adapter is loaded */
-    uint8_t            prefix_sha[TRIPI_SHA256_BYTES];
-    uint8_t           *buf;
-    size_t             len;
-    char               err[256];
+    TriPiModelRuntime        *rt;
+    TriPiHybridFamily         family;
+    TriPiHybridRecurrentQuant rquant;
+    const int32_t            *ids;
+    int32_t                   n_pos;
+    uint8_t                   model_fp[TRIPI_SHA256_BYTES];
+    uint8_t                   tok_fp[TRIPI_SHA256_BYTES];
+    uint8_t                   adapter_fp[TRIPI_SHA256_BYTES]; /* all-zero when no adapter is loaded */
+    uint8_t                   prefix_sha[TRIPI_SHA256_BYTES];
+    uint8_t                  *buf;
+    size_t                    len;
+    char                      err[256];
 } ServerHybridCaptureCtx;
+
+static const char *server_hybrid_rquant_name(TriPiHybridRecurrentQuant rq) {
+    if (rq == TRIPI_HYBRID_RECURRENT_INT8_G32) return "int8_g32";
+    if (rq == TRIPI_HYBRID_RECURRENT_BF16)     return "bf16";
+    return "fp32";
+}
 
 static const char k_hybrid_position_contract[] = "prefix_only";
 static const char k_hybrid_layer_pattern[]     = "hybrid_state_v1";
@@ -9202,8 +9210,12 @@ static int server_hybrid_capture_cb(void *vctx) {
             snprintf(c->err, sizeof(c->err), "cascade prefix prefill failed");
             goto done;
         }
-        size_t need = tripi_engine_nh_chsp_size(eng, strlen(k_hybrid_position_contract),
-                                             strlen(k_hybrid_layer_pattern));
+        size_t need = (c->rquant == TRIPI_HYBRID_RECURRENT_FP32)
+                    ? tripi_engine_nh_chsp_size(eng, strlen(k_hybrid_position_contract),
+                                                strlen(k_hybrid_layer_pattern))
+                    : tripi_engine_nh_chsp_size_ex(eng, c->rquant,
+                                                   strlen(k_hybrid_position_contract),
+                                                   strlen(k_hybrid_layer_pattern));
         if (need == 0u) {
             snprintf(c->err, sizeof(c->err), "cascade page size could not be derived");
             goto done;
@@ -9213,10 +9225,16 @@ static int server_hybrid_capture_cb(void *vctx) {
             snprintf(c->err, sizeof(c->err), "out of memory allocating the cascade page");
             goto done;
         }
-        if (tripi_engine_nh_chsp_serialize(eng, c->model_fp, c->tok_fp, c->adapter_fp, c->prefix_sha,
-                                        k_hybrid_position_contract, k_hybrid_layer_pattern,
-                                        c->buf, need, &c->len) != 0) {
-            snprintf(c->err, sizeof(c->err), "cascade page serialization failed");
+        int ser_rc = (c->rquant == TRIPI_HYBRID_RECURRENT_FP32)
+                   ? tripi_engine_nh_chsp_serialize(eng, c->model_fp, c->tok_fp, c->adapter_fp, c->prefix_sha,
+                                                    k_hybrid_position_contract, k_hybrid_layer_pattern,
+                                                    c->buf, need, &c->len)
+                   : tripi_engine_nh_chsp_serialize_ex(eng, c->rquant, c->model_fp, c->tok_fp,
+                                                       c->adapter_fp, c->prefix_sha,
+                                                       k_hybrid_position_contract, k_hybrid_layer_pattern,
+                                                       c->buf, need, &c->len, c->err, sizeof(c->err));
+        if (ser_rc != 0) {
+            if (!c->err[0]) snprintf(c->err, sizeof(c->err), "cascade page serialization failed");
             goto done;
         }
     } else {
@@ -9225,7 +9243,9 @@ static int server_hybrid_capture_cb(void *vctx) {
             snprintf(c->err, sizeof(c->err), "qwen4 prefix prefill failed");
             goto done;
         }
-        size_t need = tripi_engine_q4_mhsp_size(eng, c->n_pos);
+        size_t need = (c->rquant == TRIPI_HYBRID_RECURRENT_FP32)
+                    ? tripi_engine_q4_mhsp_size(eng, c->n_pos)
+                    : tripi_engine_q4_mhsp_size_ex(eng, c->n_pos, c->rquant);
         if (need == 0u) {
             snprintf(c->err, sizeof(c->err), "qwen4 page size could not be derived");
             goto done;
@@ -9235,9 +9255,15 @@ static int server_hybrid_capture_cb(void *vctx) {
             snprintf(c->err, sizeof(c->err), "out of memory allocating the qwen4 page");
             goto done;
         }
-        if (tripi_engine_q4_mhsp_serialize(eng, c->n_pos, c->model_fp, c->tok_fp, c->adapter_fp, c->prefix_sha,
-                                        c->buf, need, &c->len) != 0) {
-            snprintf(c->err, sizeof(c->err), "qwen4 page serialization failed");
+        int ser_rc = (c->rquant == TRIPI_HYBRID_RECURRENT_FP32)
+                   ? tripi_engine_q4_mhsp_serialize(eng, c->n_pos, c->model_fp, c->tok_fp,
+                                                    c->adapter_fp, c->prefix_sha,
+                                                    c->buf, need, &c->len)
+                   : tripi_engine_q4_mhsp_serialize_ex(eng, c->n_pos, c->rquant, c->model_fp, c->tok_fp,
+                                                       c->adapter_fp, c->prefix_sha,
+                                                       c->buf, need, &c->len, c->err, sizeof(c->err));
+        if (ser_rc != 0) {
+            if (!c->err[0]) snprintf(c->err, sizeof(c->err), "qwen4 page serialization failed");
             goto done;
         }
     }
@@ -9311,6 +9337,32 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
                                     "speculation must be false or omitted on a capture request");
         return;
     }
+    /* Optional disk-only v2 recurrent state quantization selector (default: fp32 v1). */
+    TriPiHybridRecurrentQuant rquant = TRIPI_HYBRID_RECURRENT_FP32;
+    const TriPiJson *jrq = tripi_json_get(j, "recurrent_quant");
+    if (jrq && jrq->type != TRIPI_JSON_NULL) {
+        const char *rqs = NULL;
+        size_t rql = 0u;
+        if (!json_str_clean(jrq, &rqs, &rql)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "recurrent_quant",
+                                        "recurrent_quant must be one of: fp32, int8_g32, bf16");
+            return;
+        }
+        if (rql == 4u && memcmp(rqs, "fp32", 4u) == 0) {
+            rquant = TRIPI_HYBRID_RECURRENT_FP32;
+        } else if (rql == 8u && memcmp(rqs, "int8_g32", 8u) == 0) {
+            rquant = TRIPI_HYBRID_RECURRENT_INT8_G32;
+        } else if (rql == 4u && memcmp(rqs, "bf16", 4u) == 0) {
+            rquant = TRIPI_HYBRID_RECURRENT_BF16;
+        } else {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "recurrent_quant",
+                                        "recurrent_quant must be one of: fp32, int8_g32, bf16");
+            return;
+        }
+    }
+
     const TriPiJson *jtmax = tripi_json_get(j, "tmax");
     if (jtmax && jtmax->type == TRIPI_JSON_NUMBER && jtmax->v.num <= 0.0) {
         tripi_json_free(j);
@@ -9557,6 +9609,7 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
     memset(&cctx, 0, sizeof(cctx));
     cctx.rt     = rt;
     cctx.family = family;
+    cctx.rquant = rquant;
     cctx.ids    = prep.prompt_ids;
     cctx.n_pos  = (int32_t)n_pos;
     memcpy(cctx.prefix_sha, prefix_sha, sizeof(prefix_sha));
@@ -9600,9 +9653,10 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
              "X-TriPi-Hybrid-Model: %s\r\n"
              "X-TriPi-Hybrid-Sha256: %s\r\n"
              "X-TriPi-Hybrid-N-Pos: %u\r\n"
-             "X-TriPi-Hybrid-Prefix-Sha256: %s\r\n",
+             "X-TriPi-Hybrid-Prefix-Sha256: %s\r\n"
+             "X-TriPi-Hybrid-Recurrent-Quant: %s\r\n",
              tripi_hybrid_family_name(family), rt->model_id, body_sha_hex,
-             (unsigned)n_pos, prefix_hex);
+             (unsigned)n_pos, prefix_hex, server_hybrid_rquant_name(rquant));
 
     (void)tripi_http_conn_send_text_ex(conn, 200, "OK", "application/octet-stream",
                                        hdrs, (const char *)cctx.buf, cctx.len);

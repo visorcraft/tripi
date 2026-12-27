@@ -60,6 +60,7 @@
 #include "tripi_gguf.h"
 #include "tripi_hash.h"
 #include "tripi_hybrid_cache.h"
+#include "tripi_qwen4_mhsp.h"
 #include "tripi_ideogram4.h"
 #include "tripi_image_edit.h"
 #include "tripi_json.h"
@@ -533,19 +534,29 @@ static void syn_wr_u32_le(uint8_t *p, uint32_t v) {
     p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-size_t  tripi_engine_nh_chsp_size(const struct TriPiEngine *e, size_t pc, size_t lp) {
+size_t  tripi_engine_nh_chsp_size_ex(const struct TriPiEngine *e, TriPiHybridRecurrentQuant rq, size_t pc, size_t lp) {
     (void)pc; (void)lp;
     if (!e || !e->ops_ctx) return 0u;
+    if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
+        rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
+        rq != TRIPI_HYBRID_RECURRENT_BF16) return 0u;
     return 210u + 64u;
 }
-int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], const char *pc, const char *lp, uint8_t *o, size_t c, size_t *ol) {
+size_t  tripi_engine_nh_chsp_size(const struct TriPiEngine *e, size_t pc, size_t lp) {
+    return tripi_engine_nh_chsp_size_ex(e, TRIPI_HYBRID_RECURRENT_FP32, pc, lp);
+}
+int     tripi_engine_nh_chsp_serialize_ex(const struct TriPiEngine *e, TriPiHybridRecurrentQuant rq, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], const char *pc, const char *lp, uint8_t *o, size_t c, size_t *ol, char *er, size_t ec) {
     (void)pc; (void)lp;
+    if (er && ec > 0u) er[0] = '\0';
     if (!e || !e->ops_ctx || !m || !t || !a || !p || !o || c < 210u + 64u) return -1;
+    if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
+        rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
+        rq != TRIPI_HYBRID_RECURRENT_BF16) return -1;
     const SynBackend *sb = (const SynBackend *)e->ops_ctx;
     memset(o, 0, 210u + 64u);
     memcpy(o, "CHSP", 4u);
-    syn_wr_u16_le(o + 4u, TRIPI_HYBRID_VERSION_V1);
-    syn_wr_u16_le(o + 6u, 0u);
+    syn_wr_u16_le(o + 4u, tripi_hybrid_recurrent_version(rq));
+    syn_wr_u16_le(o + 6u, tripi_hybrid_recurrent_flags(rq));
     syn_wr_u32_le(o + 8u, 210u);
     syn_wr_u32_le(o + 12u, 64u);
     syn_wr_u32_le(o + 16u, (uint32_t)(sb->live.n_pos > 0 ? sb->live.n_pos : 0));
@@ -558,6 +569,9 @@ int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_
     o[152u + 53u] = 1u;
     if (ol) *ol = 210u + 64u;
     return 0;
+}
+int     tripi_engine_nh_chsp_serialize(const struct TriPiEngine *e, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], const char *pc, const char *lp, uint8_t *o, size_t c, size_t *ol) {
+    return tripi_engine_nh_chsp_serialize_ex(e, TRIPI_HYBRID_RECURRENT_FP32, m, t, a, p, pc, lp, o, c, ol, NULL, 0u);
 }
 int     tripi_engine_nh_chsp_validate(const struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
     if (!e || !b || l < TRIPI_HYBRID_ENVELOPE_BYTES || !m || !t || !a) return -1;
@@ -594,17 +608,27 @@ void    tripi_engine_nh_chsp_reset(struct TriPiEngine *e) {
 int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *e) {
     return (e && e->ops_ctx) ? ((const SynBackend *)e->ops_ctx)->live.n_pos : 0;
 }
-size_t  tripi_engine_q4_mhsp_size(struct TriPiEngine *e, int n) {
+size_t  tripi_engine_q4_mhsp_size_ex(struct TriPiEngine *e, int n, TriPiHybridRecurrentQuant rq) {
     (void)n;
     if (!e || !e->ops_ctx) return 0u;
+    if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
+        rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
+        rq != TRIPI_HYBRID_RECURRENT_BF16) return 0u;
     return 228u + 64u;
 }
-int     tripi_engine_q4_mhsp_serialize(struct TriPiEngine *e, int n, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol) {
+size_t  tripi_engine_q4_mhsp_size(struct TriPiEngine *e, int n) {
+    return tripi_engine_q4_mhsp_size_ex(e, n, TRIPI_HYBRID_RECURRENT_FP32);
+}
+int     tripi_engine_q4_mhsp_serialize_ex(struct TriPiEngine *e, int n, TriPiHybridRecurrentQuant rq, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol, char *er, size_t ec) {
+    if (er && ec > 0u) er[0] = '\0';
     if (!e || !e->ops_ctx || !m || !t || !a || !p || !o || c < 228u + 64u) return -1;
+    if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
+        rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
+        rq != TRIPI_HYBRID_RECURRENT_BF16) return -1;
     memset(o, 0, 228u + 64u);
     memcpy(o, "MHSP", 4u);
-    syn_wr_u16_le(o + 4u, TRIPI_HYBRID_VERSION_V1);
-    syn_wr_u16_le(o + 6u, 0u);
+    syn_wr_u16_le(o + 4u, tripi_hybrid_recurrent_version(rq));
+    syn_wr_u16_le(o + 6u, tripi_hybrid_recurrent_flags(rq));
     syn_wr_u32_le(o + 8u, 228u);
     syn_wr_u32_le(o + 12u, 64u);
     syn_wr_u32_le(o + 16u, (uint32_t)(n > 0 ? n : 0));
@@ -616,6 +640,9 @@ int     tripi_engine_q4_mhsp_serialize(struct TriPiEngine *e, int n, const uint8
     o[152u + 72u] = 1u;
     if (ol) *ol = 228u + 64u;
     return 0;
+}
+int     tripi_engine_q4_mhsp_serialize(struct TriPiEngine *e, int n, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol) {
+    return tripi_engine_q4_mhsp_serialize_ex(e, n, TRIPI_HYBRID_RECURRENT_FP32, m, t, a, p, o, c, ol, NULL, 0u);
 }
 int     tripi_engine_q4_mhsp_validate(struct TriPiEngine *e, const uint8_t *b, size_t l, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], char *er, size_t ec) {
     if (!e || !b || l < TRIPI_HYBRID_ENVELOPE_BYTES || !m || !t || !a) return -1;
@@ -6047,7 +6074,73 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                   r.status == 400, "Q %s post-revoke chat fails closed -> 400 (got %d)", fams[fi][0], r.status);
             http_resp_free(&r);
         }
+        CHECK(rcap.headers && strstr(rcap.headers, "X-TriPi-Hybrid-Recurrent-Quant: fp32") != NULL,
+              "Q %s default capture advertises fp32 recurrent_quant", fams[fi][0]);
+        if (rcap.body && rcap.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES) {
+            TriPiHybridEnvelope cenv;
+            CHECK(tripi_hybrid_envelope_parse((const uint8_t *)rcap.body, rcap.body_len, &cenv, NULL, 0u) == TRIPI_HYBRID_OK &&
+                  cenv.version == TRIPI_HYBRID_VERSION_V1 && cenv.flags == 0u,
+                  "Q %s default capture emits v1 FP32 envelope", fams[fi][0]);
+        }
         http_resp_free(&rcap);
+
+        /* 7. H3 opt-in v2 recurrent_quant capture (int8_g32, bf16) + invalid selector rejection */
+        const char *rq_modes[2] = { "int8_g32", "bf16" };
+        const uint16_t rq_flags[2] = {
+            (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32,
+            (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_BF16
+        };
+        for (int rqi = 0; rqi < 2; rqi++) {
+            char cap_v2[1024];
+            snprintf(cap_v2, sizeof(cap_v2),
+                     "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                     "\"recurrent_quant\":\"%s\","
+                     "\"packed_evidence\":\"hello world context\","
+                     "\"separator\":\"\\n---\\n\","
+                     "\"question\":\"question?\","
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                     fams[fi][4], rq_modes[rqi]);
+            HttpResp rv2;
+            CHECK(e2e_http_request(port, false, NULL, "POST", fams[fi][1], NULL, cap_v2, &rv2) == 0 &&
+                  rv2.status == 200 && rv2.body && rv2.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES,
+                  "Q %s v2 capture (%s) -> 200 (got %d)", fams[fi][0], rq_modes[rqi], rv2.status);
+            char want_hdr[80];
+            snprintf(want_hdr, sizeof(want_hdr), "X-TriPi-Hybrid-Recurrent-Quant: %s", rq_modes[rqi]);
+            CHECK(rv2.headers && strstr(rv2.headers, want_hdr) != NULL,
+                  "Q %s v2 capture advertises %s header", fams[fi][0], rq_modes[rqi]);
+            if (rv2.body && rv2.body_len >= TRIPI_HYBRID_ENVELOPE_BYTES) {
+                TriPiHybridEnvelope venv;
+                CHECK(tripi_hybrid_envelope_parse((const uint8_t *)rv2.body, rv2.body_len, &venv, NULL, 0u) == TRIPI_HYBRID_OK &&
+                      venv.version == TRIPI_HYBRID_VERSION_V2 && venv.flags == rq_flags[rqi],
+                      "Q %s v2 capture (%s) emits v2 envelope with flags=0x%04x",
+                      fams[fi][0], rq_modes[rqi], (unsigned)rq_flags[rqi]);
+                char v2_hdrs[320];
+                snprintf(v2_hdrs, sizeof(v2_hdrs),
+                         "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\n"
+                         "X-TriPi-Hybrid-Handle: %s_%s\r\n",
+                         fams[fi][4], fams[fi][5], rq_modes[rqi]);
+                CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                              v2_hdrs, (const uint8_t *)rv2.body, rv2.body_len, false, &r) == 0 &&
+                      r.status == 200, "Q %s v2 page (%s) loads -> 200 (got %d)",
+                      fams[fi][0], rq_modes[rqi], r.status);
+                http_resp_free(&r);
+            }
+            http_resp_free(&rv2);
+        }
+        {
+            char cap_bad[1024];
+            snprintf(cap_bad, sizeof(cap_bad),
+                     "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                     "\"recurrent_quant\":\"int4\","
+                     "\"packed_evidence\":\"hello world context\","
+                     "\"separator\":\"\\n---\\n\","
+                     "\"question\":\"question?\","
+                     "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                     fams[fi][4]);
+            CHECK(e2e_http_request(port, false, NULL, "POST", fams[fi][1], NULL, cap_bad, &r) == 0 &&
+                  r.status == 400, "Q %s invalid recurrent_quant -> 400 (got %d)", fams[fi][0], r.status);
+            http_resp_free(&r);
+        }
     }
 
     CHECK(tripi_server_app_shutdown(app) == 0, "Q shutdown");
