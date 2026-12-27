@@ -2332,7 +2332,7 @@ static void test_invalidation_mongreldb_cleanup_and_race_tsan(const char *tmp_di
     tripi_recall_store_close(rs);
 }
 
-/* 13. v2.0.3 V2 + C-E1 + C-E2 + C-E3 + C-E4:
+/* 13. v2.1.0 V2 + C-E1 + C-E2 + C-E3 + C-E4:
  *     - V2: subpath dir & single-file reindex preserves root-relative doc_id ("csrc/foo.c"),
  *           never clobbers root "foo.c", rejects prune_missing=true on strict subpaths
  *     - C-E4: overwrite=true (incremental=false) + prune_missing=true on full root still prunes deleted files
