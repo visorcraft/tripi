@@ -6045,6 +6045,72 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                   fams[fi][0], r.status);
             http_resp_free(&r);
 
+            /* 4b. Fail-closed security invariants: thinking/reasoning, FIM, MKKV mutual exclusion,
+             *     and non-string hybrid_state_family MUST all reject with HTTP 400! */
+            {
+                char bad_req[1024];
+                snprintf(bad_req, sizeof(bad_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\",\"enable_thinking\":true,"
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_req, &r) == 0 &&
+                      r.status == 400, "Q %s hybrid continuation + enable_thinking=true -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+
+                snprintf(bad_req, sizeof(bad_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\","
+                         "\"chat_template_kwargs\":{\"enable_thinking\":true},"
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_req, &r) == 0 &&
+                      r.status == 400, "Q %s hybrid continuation + chat_template_kwargs.enable_thinking -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+
+                snprintf(bad_req, sizeof(bad_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\",\"reasoning_effort\":\"high\","
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_req, &r) == 0 &&
+                      r.status == 400, "Q %s hybrid continuation + reasoning_effort=high -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+
+                snprintf(bad_req, sizeof(bad_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\",\"hybrid_state_family\":123,"
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_req, &r) == 0 &&
+                      r.status == 400, "Q %s hybrid continuation + non-string hybrid_state_family -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+
+                snprintf(bad_req, sizeof(bad_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\",\"mongrel_kv_page_handle\":\"mkkv_h1\","
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}]}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_req, &r) == 0 &&
+                      r.status == 400, "Q %s hybrid continuation + mongrel_kv_page_handle -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+
+                snprintf(bad_req, sizeof(bad_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\","
+                         "\"prompt\":\"hello world\",\"suffix\":\"end\"}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/completions", NULL, bad_req, &r) == 0 &&
+                      r.status == 400, "Q %s hybrid continuation + FIM suffix -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+            }
+
             /* 5. Re-attach a 2nd lease then force-revoke via X-TriPi-Hybrid-Revoke: 1 -> deleted=true */
             CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
                                           lhdrs_lease, NULL, 0u, false, &r) == 0 && r.status == 200,

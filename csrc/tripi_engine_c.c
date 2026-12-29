@@ -27,6 +27,7 @@
  * strongly against tripi_nemotron_h.o and libtripi_v4.so.1. */
 extern __typeof__(tripi_nh_chsp_size_ex)              tripi_nh_chsp_size_ex              __attribute__((weak));
 extern __typeof__(tripi_nh_chsp_serialize_ex)         tripi_nh_chsp_serialize_ex         __attribute__((weak));
+extern __typeof__(tripi_nh_chsp_layer_pattern)        tripi_nh_chsp_layer_pattern        __attribute__((weak));
 extern __typeof__(tripi_v4_q4_slot_mhsp_size_ex)      tripi_v4_q4_slot_mhsp_size_ex      __attribute__((weak));
 extern __typeof__(tripi_v4_q4_slot_mhsp_serialize_ex) tripi_v4_q4_slot_mhsp_serialize_ex __attribute__((weak));
 #endif
@@ -688,6 +689,12 @@ int tripi_eng_nh_ops_step(void *ctx, int32_t tok, int pos, float *out_h, int32_t
 
 /* CHSP v1/v2 hybrid-state wrappers. Restore clears nh_logits_ready so a stale
  * head result can never survive a state page being written into the model. */
+size_t tripi_engine_nh_chsp_layer_pattern(const TriPiEngine *eng, char *out, size_t cap) {
+    if (out && cap > 0u) out[0] = '\0';
+    if (!eng || !eng->nh_model || !tripi_nh_chsp_layer_pattern) return 0u;
+    return tripi_nh_chsp_layer_pattern(eng->nh_model, out, cap);
+}
+
 size_t tripi_engine_nh_chsp_size_ex(const TriPiEngine *eng,
                                     TriPiHybridRecurrentQuant rq,
                                     size_t position_contract_len,

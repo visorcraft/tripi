@@ -14,6 +14,7 @@
 typedef struct {
     uint64_t head_bytes;
     uint64_t kv_bytes;
+    uint64_t kv_f32_bytes;
     uint64_t ring_elems;
     uint64_t conv_elems;
     uint64_t gdn_elems;
@@ -160,6 +161,14 @@ static int mhsp_geom_valid(const TriPiQ4MhspGeometry *g, char *err, size_t cap) 
         mhsp_err(err, cap, "gdn_dconv and ple_conv_k must be >= 1");
         return -1;
     }
+    if (g->ple_index >= g->n_layers) {
+        mhsp_err(err, cap, "ple_index must be < n_layers");
+        return -1;
+    }
+    if (g->ple_ngram > 64u) {
+        mhsp_err(err, cap, "ple_ngram must be <= 64");
+        return -1;
+    }
     if ((uint64_t)g->n_qsa + (uint64_t)g->n_gdn != (uint64_t)g->n_layers) {
         mhsp_err(err, cap, "n_qsa + n_gdn must equal n_layers");
         return -1;
@@ -207,13 +216,19 @@ static int mhsp_derive_sizes(const TriPiQ4MhspGeometry *g, uint32_t n_pos, MhspS
     if (mhsp_mul_n(&kv, (uint64_t)g->n_kv_heads) != 0) goto overflow;
     if (mhsp_mul_n(&kv, head) != 0) goto overflow;
 
-    out->head_bytes  = head;
-    out->kv_bytes    = kv;
-    out->ring_elems  = ring;
-    out->conv_elems  = conv;
-    out->gdn_elems   = gdn;
-    out->ple_elems   = ple;
-    out->nextn_elems = nextn;
+    uint64_t kv_f32 = (uint64_t)n_pos;
+    if (mhsp_mul_n(&kv_f32, (uint64_t)g->n_kv_heads) != 0) goto overflow;
+    if (mhsp_mul_n(&kv_f32, (uint64_t)g->head_dim) != 0) goto overflow;
+    if (mhsp_mul_n(&kv_f32, 4u) != 0) goto overflow;
+
+    out->head_bytes   = head;
+    out->kv_bytes     = kv;
+    out->kv_f32_bytes = kv_f32;
+    out->ring_elems   = ring;
+    out->conv_elems   = conv;
+    out->gdn_elems    = gdn;
+    out->ple_elems    = ple;
+    out->nextn_elems  = nextn;
     return 0;
 
 overflow:
@@ -246,8 +261,9 @@ int tripi_q4_mhsp_derive(const TriPiQ4MhspGeometry *geom,
 
 static int mhsp_row_valid(uint32_t expected_idx, uint16_t layer_id, uint8_t layer_type,
                           uint8_t presence, uint32_t pool_stride, uint32_t n_pool,
-                          uint32_t reserved, uint32_t n_pos, uint32_t n_layers,
+                          uint32_t reserved, uint32_t n_pos, const TriPiQ4MhspGeometry *g,
                           char *err, size_t cap) {
+    const uint32_t n_layers = g->n_layers;
     if (layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_GDN &&
         layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_QSA &&
         layer_type != TRIPI_Q4_MHSP_LAYER_TYPE_MTP) {
@@ -278,14 +294,32 @@ static int mhsp_row_valid(uint32_t expected_idx, uint16_t layer_id, uint8_t laye
         mhsp_err(err, cap, "row has unknown presence bits");
         return -1;
     }
-    if ((presence & TRIPI_Q4_MHSP_PRESENCE_KV) != 0u &&
-        layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_GDN) {
-        mhsp_err(err, cap, "GDN row cannot carry KV");
+    uint8_t allowed_presence = 0u;
+    if (layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_GDN) {
+        allowed_presence = (uint8_t)(TRIPI_Q4_MHSP_PRESENCE_CONV | TRIPI_Q4_MHSP_PRESENCE_GDN);
+    } else if (layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA) {
+        allowed_presence = (uint8_t)(TRIPI_Q4_MHSP_PRESENCE_KV | TRIPI_Q4_MHSP_PRESENCE_INDEXER);
+    } else {
+        allowed_presence = (uint8_t)TRIPI_Q4_MHSP_PRESENCE_KV;
+    }
+    if ((presence & (uint8_t)(~allowed_presence)) != 0u) {
+        mhsp_err(err, cap, "row presence bits invalid for layer_type");
         return -1;
     }
     if (pool_stride == 0u) {
         mhsp_err(err, cap, "row pool_stride must be >= 1");
         return -1;
+    }
+    if ((presence & TRIPI_Q4_MHSP_PRESENCE_INDEXER) != 0u) {
+        if (g->idx_hd == 0u) {
+            mhsp_err(err, cap, "indexer row requires idx_hd >= 1");
+            return -1;
+        }
+        if (g->idx_kpool == 0u || pool_stride > TRIPI_Q4_MHSP_INDEXER_RING_ENTRIES ||
+            pool_stride != g->idx_kpool) {
+            mhsp_err(err, cap, "indexer row pool_stride must be in [1, 64] and match idx_kpool");
+            return -1;
+        }
     }
     if ((uint64_t)n_pool != (uint64_t)n_pos / (uint64_t)pool_stride) {
         mhsp_err(err, cap, "row n_pool must equal n_pos / pool_stride");
@@ -347,7 +381,7 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
         uint32_t n_pool = 0u; /* derived on capture; pool_stride == 0 fails closed below */
         if (L->pool_stride != 0u) n_pool = src->n_pos / L->pool_stride;
         if (mhsp_row_valid(i, L->layer_id, L->layer_type, L->presence, L->pool_stride,
-                           n_pool, 0u, src->n_pos, src->geom.n_layers, err, cap) != 0) {
+                           n_pool, 0u, src->n_pos, &src->geom, err, cap) != 0) {
             return -1;
         }
         if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA) qsa_rows++;
@@ -364,6 +398,7 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
             }
             if (mhsp_mul(sz->kv_bytes, 2u, &tmp) != 0) goto overflow;
             if (mhsp_add(payload, tmp, &payload) != 0) goto overflow;
+            if (mhsp_mul(sz->kv_f32_bytes, 2u, &tmp) != 0) goto overflow;
             if (mhsp_add(expanded_payload, tmp, &expanded_payload) != 0) goto overflow;
         }
         if ((L->presence & TRIPI_Q4_MHSP_PRESENCE_INDEXER) != 0u) {
@@ -434,6 +469,14 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
     for (uint32_t i = 0u; i < src->n_pos; i++) {
         if (src->tok_hist[i] < 0 || (uint64_t)src->tok_hist[i] >= (uint64_t)src->geom.vocab) {
             mhsp_err(err, cap, "tok_hist id outside [0, vocab)");
+            return -1;
+        }
+    }
+    {
+        uint8_t want_sha[TRIPI_SHA256_BYTES];
+        tripi_hybrid_prefix_token_sha256(src->tok_hist, src->n_pos, want_sha);
+        if (!tripi_hybrid_ct_eq32(want_sha, src->prefix_token_sha256)) {
+            mhsp_err(err, cap, "prefix_token_sha256 does not match SHA256(le32(tok_hist))");
             return -1;
         }
     }
@@ -744,7 +787,7 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         row->n_pool      = mhsp_rd_u32(rp + 8);
         row->reserved    = mhsp_rd_u32(rp + 12);
         if (mhsp_row_valid(i, row->layer_id, row->layer_type, row->presence, row->pool_stride,
-                           row->n_pool, row->reserved, pg->env.n_pos, g.n_layers, err, cap) != 0) goto fail;
+                           row->n_pool, row->reserved, pg->env.n_pos, &g, err, cap) != 0) goto fail;
         if (expect->layer_types && expect->layer_types[i] != row->layer_type) {
             mhsp_err(err, cap, "row layer_type does not match the served model");
             goto fail;
@@ -754,9 +797,11 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         else if (row->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_MTP) mtp_rows++;
 
         if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_KV) != 0u) {
+            uint64_t kv2_f32 = 0u;
             if (mhsp_mul(pg->sz.kv_bytes, 2u, &tmp) != 0 ||
+                mhsp_mul(pg->sz.kv_f32_bytes, 2u, &kv2_f32) != 0 ||
                 mhsp_add(exp_wire, tmp, &exp_wire) != 0 ||
-                mhsp_add(exp_v1, tmp, &exp_v1) != 0) {
+                mhsp_add(exp_v1, kv2_f32, &exp_v1) != 0) {
                 mhsp_err(err, cap, "MHSP KV payload size overflow");
                 goto fail;
             }
@@ -883,6 +928,17 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         int32_t tok = (int32_t)mhsp_rd_u32(pg->tok + (size_t)i * 4u);
         if (tok < 0 || (uint64_t)tok >= (uint64_t)g.vocab) {
             mhsp_err(err, cap, "tok_hist id outside [0, vocab)");
+            goto fail;
+        }
+    }
+    {
+        uint8_t got_sha[TRIPI_SHA256_BYTES];
+        TriPiSha256 shac;
+        tripi_sha256_init(&shac);
+        tripi_sha256_update(&shac, pg->tok, (size_t)pg->env.n_pos * 4u);
+        tripi_sha256_final(&shac, got_sha);
+        if (!tripi_hybrid_ct_eq32(got_sha, pg->env.prefix_token_sha256)) {
+            mhsp_err(err, cap, "prefix_token_sha256 does not match SHA256(le32(tok_hist))");
             goto fail;
         }
     }

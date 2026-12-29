@@ -568,6 +568,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_png_write_file;
 
         /* Internal hybrid-state engine helpers */
+        tripi_engine_nh_chsp_layer_pattern;
         tripi_engine_nh_chsp_pos;
         tripi_engine_nh_chsp_reset;
         tripi_engine_nh_chsp_restore;
@@ -585,6 +586,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_q4_mhsp_size;
         tripi_engine_q4_mhsp_size_ex;
         tripi_engine_q4_mhsp_validate;
+        tripi_nh_chsp_layer_pattern;
         tripi_nh_chsp_serialize_ex;
         tripi_nh_chsp_size_ex;
     local:

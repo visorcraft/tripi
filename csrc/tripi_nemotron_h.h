@@ -234,6 +234,12 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
 struct TriPiEngine;
 
 TRIPI_NH_CHSP_EXPORT
+size_t tripi_nh_chsp_layer_pattern(const TriPiNemotronH *m, char *out, size_t cap);
+
+TRIPI_NH_CHSP_EXPORT
+size_t tripi_engine_nh_chsp_layer_pattern(const struct TriPiEngine *eng, char *out, size_t cap);
+
+TRIPI_NH_CHSP_EXPORT
 size_t tripi_engine_nh_chsp_size_ex(const struct TriPiEngine *eng,
                                     TriPiHybridRecurrentQuant rq,
                                     size_t position_contract_len,

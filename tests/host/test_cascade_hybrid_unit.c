@@ -1008,6 +1008,54 @@ static void test_v2_and_kv_finiteness_conformance(void) {
             }
             free(mut);
         }
+
+        /* 4. CHSP-v2.md §3 strict conformance: canonical layer_pattern helper, invalid pattern,
+         *    NUL/non-printable position_contract, and ssm_inner_size mismatch. */
+        {
+            char err[256] = {0};
+            char lp_buf[32] = {0};
+            size_t lp_n = tripi_nh_chsp_layer_pattern(m, lp_buf, sizeof(lp_buf));
+            CHECK(lp_n == 4u && strcmp(lp_buf, "ME*M") == 0,
+                  "tripi_nh_chsp_layer_pattern emits exact canonical ME*M pattern");
+
+            /* Serialize rejects invalid layer_pattern (e.g. "hybrid_state_v1" or wrong M count) */
+            size_t bad_need = tripi_nh_chsp_size_ex(m, TRIPI_HYBRID_RECURRENT_FP32,
+                                                    strlen(k_contract), strlen("hybrid_state_v1"));
+            uint8_t *tmp_buf = (uint8_t *)malloc(bad_need > 0u ? bad_need : 4096u);
+            size_t tmp_len = 0u;
+            err[0] = '\0';
+            CHECK(tripi_nh_chsp_serialize_ex(m, TRIPI_HYBRID_RECURRENT_FP32, mfp, tfp, afp, psha,
+                                             k_contract, "hybrid_state_v1",
+                                             tmp_buf, bad_need, &tmp_len, err, sizeof(err)) < 0,
+                  "CHSP serialize rejects invalid layer_pattern 'hybrid_state_v1'");
+            CHECK(tripi_nh_chsp_serialize_ex(m, TRIPI_HYBRID_RECURRENT_FP32, mfp, tfp, afp, psha,
+                                             k_contract, "MEEM",
+                                             tmp_buf, bad_need, &tmp_len, err, sizeof(err)) < 0,
+                  "CHSP serialize rejects layer_pattern with wrong attn count");
+            CHECK(tripi_nh_chsp_serialize_ex(m, TRIPI_HYBRID_RECURRENT_FP32, mfp, tfp, afp, psha,
+                                             "bad\x01""contract", k_pattern,
+                                             tmp_buf, bad_need, &tmp_len, err, sizeof(err)) < 0,
+                  "CHSP serialize rejects control byte in position_contract");
+            free(tmp_buf);
+
+            /* Parse/validate rejects embedded NUL in position_contract & invalid layer_pattern */
+            uint8_t *mut = (uint8_t *)malloc(v1_len);
+            memcpy(mut, v1_page, v1_len);
+            mut[ENVELOPE_BYTES + FAMILY_FIXED + 2u] = '\0';
+            CHECK(tripi_nh_chsp_validate(m, mut, v1_len, mfp, tfp, afp, err, sizeof(err)) != 0,
+                  "CHSP validate rejects embedded NUL in position_contract");
+
+            memcpy(mut, v1_page, v1_len);
+            mut[ENVELOPE_BYTES + FAMILY_FIXED + strlen(k_contract) + 0u] = 'X';
+            CHECK(tripi_nh_chsp_validate(m, mut, v1_len, mfp, tfp, afp, err, sizeof(err)) != 0,
+                  "CHSP validate rejects invalid char in layer_pattern");
+
+            memcpy(mut, v1_page, v1_len);
+            mut[ENVELOPE_BYTES + FAMILY_FIXED + strlen(k_contract) + 2u] = 'E'; /* drops '*' */
+            CHECK(tripi_nh_chsp_validate(m, mut, v1_len, mfp, tfp, afp, err, sizeof(err)) != 0,
+                  "CHSP validate rejects layer_pattern count mismatch");
+            free(mut);
+        }
         free(v1_page);
         if (m) tripi_nh_close(m);
     }

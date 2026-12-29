@@ -6151,9 +6151,15 @@ int tripi_v4_q4_slot_deserialize(
 static void q4_mhsp_geom_from_spec(const TriPiV4Q4 *q4, TriPiQ4MhspGeometry *g) {
     const TriPiV4Q4Spec *s = &q4->spec;
     memset(g, 0, sizeof(*g));
-    uint32_t n_qsa = 0, n_gdn = 0;
+    uint32_t n_qsa = 0, n_gdn = 0, ple_idx = 0;
+    int eff_kpool = s->idx_kpool;
     for (int l = 0; l < s->nl; l++) {
-        if (q4->layers[l].is_recr) n_gdn++; else n_qsa++;
+        if (q4->layers[l].is_recr) n_gdn++;
+        else {
+            n_qsa++;
+            if (eff_kpool <= 0 && q4->layers[l].qsa_kpool > 0) eff_kpool = q4->layers[l].qsa_kpool;
+        }
+        if (q4->layers[l].is_ple) ple_idx = (uint32_t)l;
     }
     g->hidden     = (uint32_t)s->H;
     g->n_layers   = (uint32_t)s->nl;
@@ -6162,8 +6168,8 @@ static void q4_mhsp_geom_from_spec(const TriPiV4Q4 *q4, TriPiQ4MhspGeometry *g) 
     g->n_kv_heads = (uint32_t)s->NKV;
     g->head_dim   = (uint32_t)s->HD;
     g->idx_hd     = (uint32_t)s->idx_hd;
-    g->idx_kpool  = (uint32_t)((s->idx_kpool > 0) ? s->idx_kpool : 4);
-    g->ple_index  = 0u;
+    g->idx_kpool  = (uint32_t)((eff_kpool > 0) ? eff_kpool : 4);
+    g->ple_index  = ple_idx;
     g->hc         = (uint32_t)s->HC;
     g->gdn_nk     = (uint32_t)s->gdn_nk;
     g->gdn_nv     = (uint32_t)s->gdn_nv;
@@ -6207,10 +6213,13 @@ static void q4_mhsp_view_from_slot(
             L->k_bytes   = sl->k_cache[l];
             L->v_bytes   = sl->v_cache[l];
         }
-        if (q4->idx_k_raw[l] && sl->idx_k_raw[l] && sl->idx_k_pool[l] && n_pos > 0) {
-            L->presence   |= TRIPI_Q4_MHSP_PRESENCE_INDEXER;
+        if (L->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA && s->idx_hd > 0 &&
+            q4->idx_k_raw[l] && sl->idx_k_raw[l] && sl->idx_k_pool[l] && n_pos > 0) {
             L->idx_ring    = sl->idx_k_raw[l];
             L->idx_pooled  = sl->idx_k_pool[l];
+            if (q4->layers[l].idx_k_w != NULL) {
+                L->presence |= TRIPI_Q4_MHSP_PRESENCE_INDEXER;
+            }
         }
         if (q4->conv_state[l] && sl->conv_state[l]) {
             L->presence   |= TRIPI_Q4_MHSP_PRESENCE_CONV;
@@ -6224,6 +6233,9 @@ static void q4_mhsp_view_from_slot(
     v->ple_conv     = sl->ple_conv_state;
     v->tok_hist     = sl->tok_hist;
     v->last_h_nextn = sl->last_h_nextn;
+    if (sl->tok_hist && n_pos > 0) {
+        tripi_hybrid_prefix_token_sha256(sl->tok_hist, (uint32_t)n_pos, v->prefix_token_sha256);
+    }
 }
 
 size_t tripi_v4_q4_slot_mhsp_size_ex(
@@ -6275,7 +6287,11 @@ int tripi_v4_q4_slot_mhsp_serialize_ex(
     memcpy(v.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
     memcpy(v.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
     if (adapter_fp_opt) memcpy(v.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
-    if (prefix_sha_opt) memcpy(v.prefix_token_sha256, prefix_sha_opt, TRIPI_SHA256_BYTES);
+    if (prefix_sha_opt) {
+        memcpy(v.prefix_token_sha256, prefix_sha_opt, TRIPI_SHA256_BYTES);
+    } else if (src->tok_hist && src->n_pos > 0) {
+        tripi_hybrid_prefix_token_sha256(src->tok_hist, (uint32_t)src->n_pos, v.prefix_token_sha256);
+    }
     int rc = tripi_q4_mhsp_serialize_ex(&v, rq, (uint8_t *)buf, buf_cap, out_bytes, err, err_cap);
     free(layers);
     return rc == 0 ? 0 : -4;

@@ -173,6 +173,7 @@ static void fixture_init(Fixture *f, uint32_t n_pos, int has_mtp, int kv_type) {
     f->v.ple_conv      = f->ple;
     f->v.tok_hist      = f->tok;
     f->v.last_h_nextn  = f->nextn;
+    tripi_hybrid_prefix_token_sha256(f->tok, f->v.n_pos, f->v.prefix_token_sha256);
 }
 
 static void fixture_free(Fixture *f) {
@@ -233,6 +234,7 @@ static void fixture_fill(Fixture *f, unsigned seed) {
     for (uint32_t i = 0; i < f->kv_cap; i++) {
         f->tok[i] = (i < f->v.n_pos) ? (int32_t)((seed + i) % f->v.geom.vocab) : 12345;
     }
+    tripi_hybrid_prefix_token_sha256(f->tok, f->v.n_pos, f->v.prefix_token_sha256);
 }
 
 static void fixture_expect(const Fixture *f, TriPiQ4MhspExpect *e) {
@@ -574,6 +576,7 @@ static void test_capture_failures(void) {
     CHECK(tripi_q4_mhsp_serialize(&src.v, buf, need, &got, err, sizeof(err)) != 0,
           "serialize fails on tok_hist >= vocab");
     src.tok[2] = (int32_t)src.v.geom.vocab - 1;
+    tripi_hybrid_prefix_token_sha256(src.tok, src.v.n_pos, src.v.prefix_token_sha256);
     CHECK(tripi_q4_mhsp_serialize(&src.v, buf, need, &got, err, sizeof(err)) == 0,
           "tok_hist == vocab - 1 is legal");
 
@@ -1013,6 +1016,68 @@ static void test_v2_and_kv_finiteness_conformance(void) {
               got == need_bf,
               "MHSP BF16 accepts 3.3961773e38f just below BF16 overflow");
         free(buf_bf);
+        fixture_free(&src);
+    }
+
+    /* 4. MHSP-v2.md §3/§4 strict conformance guards: prefix_token_sha256, ple_index,
+     *    ple_ngram, layer_type<->presence matrix, and indexer idx_hd / pool_stride. */
+    {
+        Fixture src;
+        fixture_init(&src, n_pos, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
+        fixture_fill(&src, 89u);
+        size_t need = tripi_q4_mhsp_size(&src.v, err, sizeof(err));
+        CHECK(need > 0u, "MHSP v1 size for conformance checks");
+        uint8_t *page = (uint8_t *)xalloc(need);
+        size_t len = 0u;
+        CHECK(tripi_q4_mhsp_serialize(&src.v, page, need, &len, err, sizeof(err)) == 0 && len == need,
+              "MHSP v1 serialize for conformance checks");
+        uint8_t *m = (uint8_t *)xalloc(len);
+
+        /* prefix_token_sha256 mismatch on parse AND on capture */
+        memcpy(m, page, len);
+        m[120] ^= 0x01u;
+        expect_reject(m, len, &src, "MHSP prefix_token_sha256 mismatch on parse");
+        src.v.prefix_token_sha256[0] ^= 0x01u;
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP capture rejects prefix_token_sha256 mismatch");
+        src.v.prefix_token_sha256[0] ^= 0x01u;
+
+        /* ple_index >= n_layers */
+        src.v.geom.ple_index = src.v.geom.n_layers;
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP rejects ple_index >= n_layers");
+        src.v.geom.ple_index = 0u;
+
+        /* ple_ngram > 64 */
+        src.v.geom.ple_ngram = 65u;
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP rejects ple_ngram > 64");
+        src.v.geom.ple_ngram = 3u;
+
+        /* QSA carrying GDN/CONV presence bit, MTP carrying INDEXER, GDN carrying INDEXER */
+        src.layers[0].presence |= TRIPI_Q4_MHSP_PRESENCE_GDN;
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP rejects QSA row with GDN presence");
+        src.layers[0].presence &= (uint8_t)(~TRIPI_Q4_MHSP_PRESENCE_GDN);
+
+        src.layers[2].presence |= TRIPI_Q4_MHSP_PRESENCE_INDEXER;
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP rejects MTP row with INDEXER presence");
+        src.layers[2].presence &= (uint8_t)(~TRIPI_Q4_MHSP_PRESENCE_INDEXER);
+
+        /* PRESENCE_INDEXER with pool_stride != idx_kpool or idx_hd == 0 */
+        src.layers[0].pool_stride = 4u; /* idx_kpool is 2 */
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP rejects indexer pool_stride != idx_kpool");
+        src.layers[0].pool_stride = 2u;
+
+        src.v.geom.idx_hd = 0u;
+        CHECK(tripi_q4_mhsp_size(&src.v, err, sizeof(err)) == 0u,
+              "MHSP rejects PRESENCE_INDEXER with idx_hd == 0");
+        src.v.geom.idx_hd = 8u;
+
+        free(m);
+        free(page);
         fixture_free(&src);
     }
 }

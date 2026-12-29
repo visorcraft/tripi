@@ -595,15 +595,35 @@ static inline void v4_kv_quant_head_q8_0(const float *src, int HD, uint8_t *dst)
             if (a > amax) amax = a;
         }
 #endif
-        float d = amax / 127.0f;
-        float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-        uint16_t dh = tripi_f32_to_fp16(d);
+        if (amax == 0.0f) {
+            memset(dst, 0, 34u);
+            dst += 34u;
+            continue;
+        }
+        uint16_t dh = tripi_f32_to_fp16(amax / 127.0f);
+        float s_eff = tripi_fp16_to_f32(dh);
+        if (s_eff == 0.0f) {
+            dh = 0x0001u; /* smallest positive FP16 subnormal 2^-24 per MHSP-v2.md §4.2 */
+            s_eff = tripi_fp16_to_f32(dh);
+        }
         memcpy(dst, &dh, 2);
         int8_t *qs = (int8_t *)(dst + 2);
         for (int i = 0; i < 32; i++) {
-            int v = (int)lrintf(x[i] * id);
-            if (v > 127) v = 127;
-            else if (v < -127) v = -127;
+            float qf = x[i] / s_eff;
+            int v;
+            if (qf <= -127.0f) v = -127;
+            else if (qf >= 127.0f) v = 127;
+            else if (qf >= 0.0f) {
+                int t = (int)qf;
+                float frac = qf - (float)t;
+                v = (frac > 0.5f) ? (t + 1) : ((frac < 0.5f) ? t : (((t & 1) != 0) ? (t + 1) : t));
+            } else {
+                float ax = -qf;
+                int t = (int)ax;
+                float frac = ax - (float)t;
+                int mag = (frac > 0.5f) ? (t + 1) : ((frac < 0.5f) ? t : (((t & 1) != 0) ? (t + 1) : t));
+                v = -mag;
+            }
             qs[i] = (int8_t)v;
         }
         dst += 34u;

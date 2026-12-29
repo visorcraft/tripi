@@ -31,6 +31,7 @@
 #include "tripi_v4.h"
 #include "tripi_v4_families.h"
 #include "tripi_executor.h"
+#include "tripi_hybrid_cache.h"
 #include "tripi_kv.h"
 #include "tripi_kv_hadamard.h"
 #include "tripi_quant_common.h"
@@ -1671,11 +1672,27 @@ static void test_suite_11_qwen4_mtp_mhsp_batching(void) {
     size_t mhsp_sz = tripi_v4_q4_slot_mhsp_size(q4, 0);
     CHECK(mhsp_sz > 0u, "q4 slot_mhsp_size=%zu", mhsp_sz);
     uint8_t *mhsp_buf = (uint8_t *)bag_calloc(&bag, mhsp_sz);
-    uint8_t mfp[32], tfp[32], afp[32], psha[32], out_psha[32];
-    memset(mfp, 0xA1, 32); memset(tfp, 0xB2, 32); memset(afp, 0xC3, 32); memset(psha, 0xD4, 32);
+    uint8_t mfp[32], tfp[32], afp[32], psha[32], bad_psha[32], out_psha[32];
+    memset(mfp, 0xA1, 32); memset(tfp, 0xB2, 32); memset(afp, 0xC3, 32);
+    const int32_t q4_hist7[7] = { toks[0], toks[1], toks[2], toks[3], toks[4], toks[5], t_pf };
+    tripi_hybrid_prefix_token_sha256(q4_hist7, 7u, psha);
+    memcpy(bad_psha, psha, 32); bad_psha[0] ^= 0xFFu;
     size_t mhsp_written = 0;
+    /* Mismatched prefix_token_sha256 MUST fail closed on serialize */
+    CHECK(tripi_v4_q4_slot_mhsp_serialize(q4, 0, mfp, tfp, afp, bad_psha, mhsp_buf, mhsp_sz, &mhsp_written) != 0,
+          "q4 mhsp_serialize rejects mismatched prefix_sha");
+    /* NULL prefix_sha_opt auto-computes canonical SHA256(le32(tok_hist)) */
+    CHECK(tripi_v4_q4_slot_mhsp_serialize(q4, 0, mfp, tfp, afp, NULL, mhsp_buf, mhsp_sz, &mhsp_written) == 0
+          && mhsp_written > 0u && memcmp(mhsp_buf + 120u, psha, 32u) == 0,
+          "q4 mhsp_serialize NULL prefix_sha auto-computes canonical digest");
     CHECK(tripi_v4_q4_slot_mhsp_serialize(q4, 0, mfp, tfp, afp, psha, mhsp_buf, mhsp_sz, &mhsp_written) == 0
           && mhsp_written > 0u, "q4 mhsp_serialize");
+    /* Verify ple_index in family header (offset 152 + 32 = 184): 0 when model has no is_ple layer */
+    {
+        uint32_t wire_ple_idx = (uint32_t)mhsp_buf[184] | ((uint32_t)mhsp_buf[185] << 8) |
+                                ((uint32_t)mhsp_buf[186] << 16) | ((uint32_t)mhsp_buf[187] << 24);
+        CHECK(wire_ple_idx == 0u, "q4 mhsp header ple_index=%u (0 when no is_ple layer)", wire_ple_idx);
+    }
     char err[128] = {0};
     CHECK(tripi_v4_q4_mhsp_validate(q4, mhsp_buf, mhsp_written, mfp, tfp, afp, err, sizeof(err)) == 0,
           "q4 mhsp_validate: %s", err);
@@ -1708,6 +1725,52 @@ static void test_suite_11_qwen4_mtp_mhsp_batching(void) {
     CHECK(tripi_v4_q4_batch_mtp_step(q4, 2, sids, mpos, barg, bhn, bmtp_next, bmtp_fin,
                                      0, 32, bmtp_ids, bmtp_vals) == 0, "q4 batch_mtp_step");
     CHECK(bmtp_ids[0] == bmtp_ids[1] && bmtp_ids[0] >= 0, "q4 batch_mtp_step parity");
+
+    /* Also verify q4_mhsp_geom_from_spec emits ple_index == 1 when layer 1 sets is_ple = 1:
+     * flip ple_index=1 in a copy of mhsp_buf -> q4 (ple_index=0) rejects, q4_ple (ple_index=1)
+     * validates, restores, and re-serializes with header ple_index == 1! */
+    {
+        TriPiV4Q4Layer pl[3];
+        memset(pl, 0, sizeof(pl));
+        pl[0].is_recr = 1;
+        pl[1].is_recr = 0;
+        pl[1].is_ple  = 1;
+        pl[2].is_recr = 0; /* MTP */
+        TriPiV4Q4Spec ps;
+        memset(&ps, 0, sizeof(ps));
+        ps.nl = 2; ps.has_mtp = 1;
+        ps.H = 64; ps.HC = 4; ps.HC_LR = 16;
+        ps.NH = 4; ps.NKV = 2; ps.HD = 32; ps.rope_dim = 16;
+        ps.NE = 4; ps.TOPK = 2; ps.FF = 64; ps.vocab = 32; ps.tmax = 64;
+        ps.gdn_nk = 2; ps.gdn_nv = 4; ps.gdn_dk = 16; ps.gdn_dv = 16; ps.gdn_dconv = 4;
+        ps.eps = 1e-5f; ps.rope_theta = 10000.0f;
+        ps.ple_fd = -1; ps.ple_conv_k = 2; ps.ple_ngram = 2;
+        ps.ple_hpn = 1; ps.ple_head_dim = 16; ps.ple_row_bytes = 32;
+        ps.layers = pl;
+        TriPiV4Q4 *q4_ple = NULL;
+        CHECK(tripi_v4_q4_create_kv(rt, &ps, 1 /* Q8_0 KV */, &q4_ple) == 0 && q4_ple != NULL, "q4_ple create");
+        uint8_t *ple_page = (uint8_t *)bag_calloc(&bag, mhsp_written);
+        memcpy(ple_page, mhsp_buf, mhsp_written);
+        ple_page[184] = 1u; ple_page[185] = 0u; ple_page[186] = 0u; ple_page[187] = 0u;
+        CHECK(tripi_v4_q4_mhsp_validate(q4, ple_page, mhsp_written, mfp, tfp, afp, err, sizeof(err)) != 0,
+              "q4 (ple_index=0) rejects ple_index=1 page");
+        CHECK(tripi_v4_q4_mhsp_validate(q4_ple, ple_page, mhsp_written, mfp, tfp, afp, err, sizeof(err)) == 0,
+              "q4_ple (ple_index=1) accepts ple_index=1 page: %s", err);
+        int ple_pos = 0;
+        CHECK(tripi_v4_q4_slot_mhsp_restore(q4_ple, 0, ple_page, mhsp_written, mfp, tfp, NULL, &ple_pos) == 0 &&
+              ple_pos == 7, "q4_ple slot_mhsp_restore");
+        size_t psz = tripi_v4_q4_slot_mhsp_size(q4_ple, 0);
+        CHECK(psz == mhsp_written, "q4_ple slot_mhsp_size=%zu", psz);
+        uint8_t *pbuf = (uint8_t *)bag_calloc(&bag, psz);
+        size_t pwr = 0u;
+        CHECK(tripi_v4_q4_slot_mhsp_serialize(q4_ple, 0, mfp, tfp, afp, NULL, pbuf, psz, &pwr) == 0 && pwr == psz,
+              "q4_ple mhsp_serialize");
+        uint32_t wire_ple_idx = (uint32_t)pbuf[184] | ((uint32_t)pbuf[185] << 8) |
+                                ((uint32_t)pbuf[186] << 16) | ((uint32_t)pbuf[187] << 24);
+        CHECK(wire_ple_idx == 1u, "q4_ple mhsp header ple_index=%u == 1", wire_ple_idx);
+        tripi_v4_q4_slot_free_all(q4_ple);
+        tripi_v4_q4_destroy(q4_ple);
+    }
 
     tripi_v4_q4_slot_free_all(q4);
     tripi_v4_q4_destroy(q4);

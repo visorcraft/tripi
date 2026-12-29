@@ -1651,6 +1651,7 @@ static int validate_single_token_blob(TriPiMkkvQuant q, uint16_t bf16_val,
     } else if (q == TRIPI_MKKV_QUANT_INT8_G32) {
         uint8_t *ks = (uint8_t *)lv->k_scales_f16;
         put_u16_le(ks, scale_f16);
+        memset(kd, 0, 32u);
         ((int8_t *)kd)[0] = qval;
     } else {
         uint8_t *ks = (uint8_t *)lv->k_scales_f16;
@@ -1684,10 +1685,19 @@ static void test_mkkv_validate_numeric_bit_exact_fast_bounds(void) {
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0x7F80u, 0u, 0) != 0);
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_BF16, 0x7FC0u, 0u, 0) != 0);
 
-    /* Real MKKV blob INT8_G32 boundary scale tests (0x5FFF = 511.75, 0x6000 = 512.0). */
-    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x5FFFu, -128) == 0);
-    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0xDFFFu, -128) == 0);
+    /* Real MKKV blob INT8_G32 boundary & canonical tests (MKKV-v2.md §5.2):
+     * - Negative scale (bit 15 set, incl. -0.0 0x8000) MUST fail closed.
+     * - Non-canonical q == -128 (INT8_MIN) MUST fail closed at EVERY scale.
+     * - Zero scale (0x0000) with q != 0 MUST fail closed; (0x0000, q == 0) is valid.
+     * - 0x6000 (512.0) * 127 = 65024.0 <= 65504.0 (valid); 0x6010 (516.0) * 127 > 65504.0 (overflow). */
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x5FFFu, -127) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x5FFFu, -128) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0xDFFFu, -127) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x8000u, 0) != 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x0000u, 0) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x0000u, 1) != 0);
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x6000u, 127) == 0);
+    assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x6010u, 127) != 0);
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x6000u, -128) != 0);
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT8_G32, 0u, 0x7C00u, 0) != 0);
 
@@ -1921,6 +1931,81 @@ static void test_mkkv_attn_sculpt_and_cite_lock(void) {
     printf("ok p10b MKKV attention sculpt math, post-cite lock, 7-state DFA & strict validation\n");
 }
 
+static void test_mkkv_v2_conformance_hardening(void) {
+    /* 1. Canonical Int8Group32 quantizer: all-zero emits 0x3C00 (1.0); subnormal clamps to 0x0001. */
+    uint16_t zeros[32] = {0};
+    uint8_t q8[32] = {0}, sc8[2] = {0};
+    assert(tripi_mkkv_quantize_f16_to_int8_g32(zeros, 32u, q8, sc8) == 0);
+    assert(((uint16_t)sc8[0] | ((uint16_t)sc8[1] << 8)) == 0x3C00u);
+    for (int i = 0; i < 32; i++) assert(q8[i] == 0u);
+
+    uint16_t tiny[32] = {0};
+    tiny[0] = 0x0001u; /* smallest positive FP16 subnormal 2^-24: /127 underflows -> clamp 0x0001 */
+    assert(tripi_mkkv_quantize_f16_to_int8_g32(tiny, 32u, q8, sc8) == 0);
+    assert(((uint16_t)sc8[0] | ((uint16_t)sc8[1] << 8)) == 0x0001u);
+    assert((int8_t)q8[0] == 1);
+
+    uint8_t q4[16] = {0}, sc4[2] = {0};
+    assert(tripi_mkkv_quantize_f16_to_int4_g32(zeros, 32u, q4, sc4) == 0);
+    assert(((uint16_t)sc4[0] | ((uint16_t)sc4[1] << 8)) == 0x3C00u);
+    assert(tripi_mkkv_quantize_f16_to_int4_g32(tiny, 32u, q4, sc4) == 0);
+    assert(((uint16_t)sc4[0] | ((uint16_t)sc4[1] << 8)) == 0x0001u);
+
+    /* 2. RoPE delta_pos > 2^53 - 1 fails closed; NaN input fails closed atomically even at delta=0. */
+    float keys[16];
+    for (int i = 0; i < 16; i++) keys[i] = (float)(i + 1) * 0.25f;
+    assert(tripi_mkkv_rebase_proportional_rope_f32(keys, 2u, 8, 4, 1e6, 9007199254740992LL) != 0);
+    assert(tripi_mkkv_rebase_proportional_rope_f32(keys, 2u, 8, 4, 1e6, -9007199254740992LL) != 0);
+    assert(tripi_mkkv_rebase_proportional_rope_f32(keys, 2u, 8, 4, 1e6, 9007199254740991LL) == 0);
+    float orig0 = keys[0];
+    keys[15] = NAN;
+    assert(tripi_mkkv_rebase_proportional_rope_f32(keys, 2u, 8, 4, 1e6, 0) != 0);
+    assert(tripi_mkkv_rebase_proportional_rope_f32(keys, 2u, 8, 4, 1e6, 4) != 0);
+    assert(keys[0] == orig0);
+
+    /* 3. Expanded FP32 K+V > 256 MiB ceiling rejected by tripi_mkkv_parse even when wire INT4 < 256 MiB. */
+    /* fa_5_11_17_23: 4 layers * 2 kv_heads * 512 hd * 2(K+V) * 4B = 32,768 B/tok expanded FP32.
+     * 8193 tokens => 268,468,224 B > 256 MiB expanded, while wire INT4 is only ~35.6 MiB! */
+    {
+        const uint32_t n_tok = 8193u;
+        const size_t elems = (size_t)n_tok * 2u * 512u;
+        const size_t dlen = elems / 2u;
+        const size_t slen = (elems / 32u) * 2u;
+        const size_t total = TRIPI_MKKV_HEADER_BYTES + 4u * (TRIPI_MKKV_V2_DESC_BYTES + 2u * dlen + 2u * slen);
+        assert(total < TRIPI_MKKV_MAX_BLOB_BYTES);
+        uint8_t *bomb = (uint8_t *)calloc(1u, total);
+        assert(bomb != NULL);
+        memcpy(bomb, TRIPI_MKKV_MAGIC, 4u);
+        put_u16_le(bomb + 4, TRIPI_MKKV_VERSION_V2);
+        bomb[6] = TRIPI_MKKV_SCOPE_FA_5_11_17_23;
+        bomb[7] = TRIPI_MKKV_QUANT_MIXED_V2;
+        put_u16_le(bomb + 10, 2u);
+        put_u32_le(bomb + 12, n_tok);
+        put_u16_le(bomb + 16, 4u);
+        static const uint16_t lids[4] = { 5, 11, 17, 23 };
+        size_t pos = TRIPI_MKKV_HEADER_BYTES;
+        for (int li = 0; li < 4; li++) {
+            uint8_t *d = bomb + pos;
+            put_u16_le(d + 0, lids[li]);
+            put_u16_le(d + 2, 512u);
+            d[4] = 3u;
+            d[5] = 32u;
+            put_u32_le(d + 8, (uint32_t)dlen);
+            put_u32_le(d + 12, (uint32_t)dlen);
+            put_u32_le(d + 16, (uint32_t)slen);
+            put_u32_le(d + 20, (uint32_t)slen);
+            pos += TRIPI_MKKV_V2_DESC_BYTES + 2u * dlen + 2u * slen;
+        }
+        TriPiMkkvParsed mp;
+        char err[256] = {0};
+        assert(tripi_mkkv_parse(bomb, total, &mp, err, sizeof(err)) != 0);
+        assert(strstr(err, "256 MiB") != NULL);
+        free(bomb);
+    }
+
+    printf("ok MKKV v2 conformance hardening (canonical int8, subnormal clamp, RoPE 2^53, 256 MiB FP32 ceiling)\n");
+}
+
 int main(void) {
     test_f16_bf16_roundtrip();
     test_mkkv_validate_numeric_bit_exact_fast_bounds();
@@ -1928,6 +2013,7 @@ int main(void) {
     test_proportional_rope_rebase();
     test_encode_decode_roundtrip();
     test_dequant_rope_rebase_all_quants();
+    test_mkkv_v2_conformance_hardening();
     test_pld_l2_only();
     test_pld_hint_local_vs_private_guard();
     test_mkkv_cache();

@@ -1692,17 +1692,21 @@ static void nh_kv_store_vec(uint8_t *dst, const float *src, int32_t head_dim, Tr
                 float a = fabsf(sb[j]);
                 if (a > amax) amax = a;
             }
-            float d = amax / 127.0f;
-            float id = d > 0.0f ? (1.0f / d) : 0.0f;
-            uint16_t dh = nh_f32_to_fp16(d);
             uint8_t *blk = dst + (size_t)b * 34;
+            if (amax == 0.0f) {
+                memset(blk, 0, 34u);
+                continue;
+            }
+            uint16_t dh = nh_f32_to_fp16(amax / 127.0f);
+            float s_eff = nh_fp16_to_f32(dh);
+            if (s_eff == 0.0f) {
+                dh = 0x0001u; /* smallest positive FP16 subnormal 2^-24 per CHSP-v2.md §4 */
+                s_eff = nh_fp16_to_f32(dh);
+            }
             memcpy(blk, &dh, 2);
             int8_t *qs = (int8_t *)(blk + 2);
             for (int j = 0; j < 32; j++) {
-                int q = (int)lrintf(sb[j] * id);
-                if (q > 127) q = 127;
-                if (q < -127) q = -127;
-                qs[j] = (int8_t)q;
+                qs[j] = (int8_t)tripi_hs_round_ties_even_clamp_i8(sb[j] / s_eff);
             }
         }
         return;
@@ -3225,6 +3229,56 @@ static int nh_chsp_geom_from_model(const TriPiNemotronH *m, NhChspGeom *g,
     return 0;
 }
 
+/* Validate CHSP position_contract (printable ASCII 0x20..=0x7E) and layer_pattern
+ * (closed grammar {'M','A','*','E','-'}; when non-empty, count('M')==n_mamba and
+ * count('A')+count('*')==n_attn) per CHSP-v2.md §3. */
+static int nh_chsp_validate_contract_and_pattern(const uint8_t *pc, size_t pc_len,
+                                                 const uint8_t *lp, size_t lp_len,
+                                                 uint32_t n_mamba, uint32_t n_attn,
+                                                 char *err, size_t err_cap) {
+    for (size_t i = 0u; i < pc_len; i++) {
+        if (pc[i] < 0x20u || pc[i] > 0x7Eu) {
+            nh_set_err(err, err_cap, "CHSP: position_contract contains non-printable or NUL byte");
+            return -1;
+        }
+    }
+    uint32_t m_cnt = 0u, a_cnt = 0u;
+    for (size_t i = 0u; i < lp_len; i++) {
+        uint8_t ch = lp[i];
+        if (ch == 'M') {
+            m_cnt++;
+        } else if (ch == 'A' || ch == '*') {
+            a_cnt++;
+        } else if (ch != 'E' && ch != '-') {
+            nh_set_err(err, err_cap, "CHSP: layer_pattern contains invalid character");
+            return -1;
+        }
+    }
+    if (lp_len > 0u && (m_cnt != n_mamba || a_cnt != n_attn)) {
+        nh_set_err(err, err_cap, "CHSP: layer_pattern counts (M=%u, A/*=%u) do not match (n_mamba=%u, n_attn=%u)",
+                   m_cnt, a_cnt, n_mamba, n_attn);
+        return -1;
+    }
+    return 0;
+}
+
+size_t tripi_nh_chsp_layer_pattern(const TriPiNemotronH *m, char *out, size_t cap) {
+    if (out && cap > 0u) out[0] = '\0';
+    if (!m || m->cfg.n_layers <= 0 || m->cfg.n_layers > TRIPI_NH_MAX_LAYERS) return 0u;
+    const size_t n = (size_t)m->cfg.n_layers;
+    if (out) {
+        if (cap <= n) return 0u;
+        for (size_t i = 0u; i < n; i++) {
+            TriPiNemotronHLayerType lt = m->cfg.layer_types[i];
+            if (lt == TRIPI_NH_LAYER_MAMBA2) out[i] = 'M';
+            else if (lt == TRIPI_NH_LAYER_ATTN) out[i] = '*';
+            else out[i] = 'E';
+        }
+        out[n] = '\0';
+    }
+    return n;
+}
+
 /* Derive every section length with overflow-safe math (for v1 FP32 or v2 disk-quantized SSM).
  * Fails closed on F32 KV, on Q8_0 with head_dim % 32 != 0, and on contract/pattern > u16. */
 static int nh_chsp_layout(const NhChspGeom *g, size_t n_pos, size_t pc_len, size_t lp_len,
@@ -3234,9 +3288,28 @@ static int nh_chsp_layout(const NhChspGeom *g, size_t n_pos, size_t pc_len, size
         nh_set_err(err, err_cap, "CHSP: hidden, head_dim, and n_kv_heads must be >= 1");
         return -1;
     }
+    if (g->n_mamba > 65536u || g->n_attn > 65536u) {
+        nh_set_err(err, err_cap, "CHSP: n_mamba or n_attn exceeds 65536");
+        return -1;
+    }
+    if (g->rope_dim > 0u && ((g->rope_dim % 2u) != 0u || g->rope_dim > g->head_dim)) {
+        nh_set_err(err, err_cap, "CHSP: non-zero rope_dim must be even and <= head_dim");
+        return -1;
+    }
     if (g->ssm_conv_kernel == 0u) {
         nh_set_err(err, err_cap, "CHSP: ssm_conv_kernel must be >= 1");
         return -1;
+    }
+    if (g->n_mamba > 0u) {
+        if (g->ssm_inner_size == 0u || g->ssm_state_size == 0u ||
+            g->ssm_n_heads == 0u || g->ssm_head_dim == 0u) {
+            nh_set_err(err, err_cap, "CHSP: Mamba geometry dimensions must be >= 1 when n_mamba > 0");
+            return -1;
+        }
+        if ((uint64_t)g->ssm_n_heads * (uint64_t)g->ssm_head_dim != (uint64_t)g->ssm_inner_size) {
+            nh_set_err(err, err_cap, "CHSP: ssm_inner_size must equal ssm_n_heads * ssm_head_dim");
+            return -1;
+        }
     }
     if (pc_len > 0xFFFFu || lp_len > 0xFFFFu) {
         nh_set_err(err, err_cap, "CHSP: position contract / layer pattern exceeds the u16 length field");
@@ -3304,10 +3377,16 @@ static int nh_chsp_layout(const NhChspGeom *g, size_t n_pos, size_t pc_len, size
     }
 
     size_t row = 0u, tensor = 0u, attn_layer = 0u, attn_total = 0u;
+    size_t row_f32 = 0u, tensor_f32 = 0u, attn_layer_f32 = 0u, attn_total_f32 = 0u;
     if (nh_chsp_mul_size((size_t)g->n_kv_heads, head_bytes, &row) != 0 ||
         nh_chsp_mul_size(n_pos, row, &tensor) != 0 ||
         nh_chsp_mul_size(tensor, 2u, &attn_layer) != 0 ||
-        nh_chsp_mul_size((size_t)g->n_attn, attn_layer, &attn_total) != 0) {
+        nh_chsp_mul_size((size_t)g->n_attn, attn_layer, &attn_total) != 0 ||
+        nh_chsp_mul_size((size_t)g->head_dim, sizeof(float), &row_f32) != 0 ||
+        nh_chsp_mul_size((size_t)g->n_kv_heads, row_f32, &row_f32) != 0 ||
+        nh_chsp_mul_size(n_pos, row_f32, &tensor_f32) != 0 ||
+        nh_chsp_mul_size(tensor_f32, 2u, &attn_layer_f32) != 0 ||
+        nh_chsp_mul_size((size_t)g->n_attn, attn_layer_f32, &attn_total_f32) != 0) {
         nh_set_err(err, err_cap, "CHSP: attention payload length overflow");
         return -1;
     }
@@ -3316,7 +3395,7 @@ static int nh_chsp_layout(const NhChspGeom *g, size_t n_pos, size_t pc_len, size
     if (nh_chsp_mul_size((size_t)g->hidden, sizeof(float), &hidden_bytes) != 0 ||
         nh_chsp_add_size(mamba_total, attn_total, &payload) != 0 ||
         nh_chsp_add_size(payload, hidden_bytes, &payload) != 0 ||
-        nh_chsp_add_size(mamba_v1_total, attn_total, &expanded_payload) != 0 ||
+        nh_chsp_add_size(mamba_v1_total, attn_total_f32, &expanded_payload) != 0 ||
         nh_chsp_add_size(expanded_payload, hidden_bytes, &expanded_payload) != 0) {
         nh_set_err(err, err_cap, "CHSP: payload length overflow");
         return -1;
@@ -3444,6 +3523,9 @@ int tripi_nh_chsp_serialize_ex(const TriPiNemotronH *m,
     NhChspLayout lay;
     size_t total = 0u;
     if (nh_chsp_geom_from_model(m, &g, err, err_cap) != 0) return -4;
+    if (nh_chsp_validate_contract_and_pattern((const uint8_t *)position_contract, pc_len,
+                                              (const uint8_t *)layer_pattern, lp_len,
+                                              g.n_mamba, g.n_attn, err, err_cap) != 0) return -4;
     if (nh_chsp_layout(&g, n_pos, pc_len, lp_len, rq, &lay, err, err_cap) != 0) return -4;
     if (nh_chsp_total_bytes(&lay, &total, err, err_cap) != 0) return -4;
     if (total > out_cap) {
@@ -3724,6 +3806,11 @@ static int nh_chsp_parse_and_check(const TriPiNemotronH *m,
 
     if (pc_len + lp_len + (size_t)NH_CHSP_FAMILY_FIXED_BYTES != fam_len) {
         nh_set_err(err, err_cap, "CHSP: family header length does not match header_bytes");
+        return -1;
+    }
+    if (nh_chsp_validate_contract_and_pattern(fam + NH_CHSP_FAMILY_FIXED_BYTES, pc_len,
+                                              fam + NH_CHSP_FAMILY_FIXED_BYTES + pc_len, lp_len,
+                                              pg.n_mamba, pg.n_attn, err, err_cap) != 0) {
         return -1;
     }
     if (pg.kv_type == NH_CHSP_KV_F32_REJECTED) {

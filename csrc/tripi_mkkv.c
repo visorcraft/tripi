@@ -4,12 +4,34 @@
  */
 #include "tripi_mkkv.h"
 
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Exact IEEE-754 FP64 integer position delta bound (MKKV-v2.md §6: 2^53 - 1). */
+#define TRIPI_MKKV_MAX_ROPE_DELTA_POS 9007199254740991LL
+
+static inline int mkkv_round_ties_even_clamp(float x, int lo, int hi) {
+    if (x <= (float)lo) return lo;
+    if (x >= (float)hi) return hi;
+    if (x >= 0.0f) {
+        int t = (int)x;
+        float frac = x - (float)t;
+        if (frac > 0.5f) return t + 1;
+        if (frac < 0.5f) return t;
+        return ((t & 1) != 0) ? (t + 1) : t;
+    } else {
+        float ax = -x;
+        int t = (int)ax;
+        float frac = ax - (float)t;
+        int mag = (frac > 0.5f) ? (t + 1) : ((frac < 0.5f) ? t : (((t & 1) != 0) ? (t + 1) : t));
+        return -mag;
+    }
+}
 
 #if defined(__LP64__)
 _Static_assert(sizeof(TriPiMkkvParsed) == 1944u,
@@ -326,6 +348,7 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
     }
 
     size_t pos = TRIPI_MKKV_HEADER_BYTES;
+    size_t expanded_fp32 = 0;
     const size_t desc_sz = is_v2 ? TRIPI_MKKV_V2_DESC_BYTES : TRIPI_MKKV_V1_DESC_BYTES;
     for (size_t i = 0; i < exp_n_layers; i++) {
         size_t desc_end = 0;
@@ -393,6 +416,15 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
         size_t exp_data_len = 0, exp_scales_len = 0;
         if (expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim, &exp_data_len, &exp_scales_len) != 0) {
             mkkv_set_err(err, err_cap, "MKKV layer %u dimension overflow", (unsigned)layer_id);
+            return -1;
+        }
+        size_t layer_elems = 0, layer_fp32_kv = 0;
+        if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &layer_elems) ||
+            mul_overflow_size(layer_elems, (size_t)head_dim, &layer_elems) ||
+            mul_overflow_size(layer_elems, 8u, &layer_fp32_kv) ||
+            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
+            expanded_fp32 > TRIPI_MKKV_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap, "MKKV expanded FP32 K+V exceeds 256 MiB ceiling");
             return -1;
         }
         if (k_len != exp_data_len || v_len != exp_data_len) {
@@ -475,7 +507,19 @@ int tripi_mkkv_rebase_proportional_rope_f32(float *keys, size_t n_vecs, int head
     }
     if (rope_dim < 0 || (rope_dim % 2) != 0 || rope_dim > head_dim) return -1;
     if (!isfinite(rope_base) || rope_base <= 1.0) return -1;
-    if (delta_pos == 0 || rope_dim == 0 || n_vecs == 0) return 0;
+    if (delta_pos > TRIPI_MKKV_MAX_ROPE_DELTA_POS || delta_pos < -TRIPI_MKKV_MAX_ROPE_DELTA_POS) {
+        return -1;
+    }
+    if (n_vecs == 0) return 0;
+
+    /* Validate all input values are finite atomically before mutating any element. */
+    for (size_t v = 0; v < n_vecs; v++) {
+        const float *k = keys + v * (size_t)head_dim;
+        for (int i = 0; i < head_dim; i++) {
+            if (!isfinite(k[i])) return -1;
+        }
+    }
+    if (delta_pos == 0 || rope_dim == 0) return 0;
 
     int half  = head_dim / 2;
     int pairs = rope_dim / 2;
@@ -485,8 +529,25 @@ int tripi_mkkv_rebase_proportional_rope_f32(float *keys, size_t n_vecs, int head
     for (int j = 0; j < pairs; j++) {
         double exponent = -(2.0 * (double)j) / (double)head_dim;
         double theta = dp * pow(rope_base, exponent);
+        if (!isfinite(theta)) return -1;
         cos_t[j] = cos(theta);
         sin_t[j] = sin(theta);
+        if (!isfinite(cos_t[j]) || !isfinite(sin_t[j])) return -1;
+    }
+
+    /* Pre-check all rotated outputs before narrowing to FP32 so failure is atomic. */
+    const double f32_max = (double)FLT_MAX;
+    for (size_t v = 0; v < n_vecs; v++) {
+        const float *k = keys + v * (size_t)head_dim;
+        for (int j = 0; j < pairs; j++) {
+            double x0 = (double)k[j];
+            double x1 = (double)k[j + half];
+            double r0 = x0 * cos_t[j] - x1 * sin_t[j];
+            double r1 = x0 * sin_t[j] + x1 * cos_t[j];
+            if (!isfinite(r0) || fabs(r0) > f32_max || !isfinite(r1) || fabs(r1) > f32_max) {
+                return -1;
+            }
+        }
     }
 
     for (size_t v = 0; v < n_vecs; v++) {
@@ -523,6 +584,10 @@ static int dequant_vec_to_f32(const uint8_t *data, const uint8_t *scales_f16,
         size_t g_off = elem_off / 32u;
         for (int g = 0; g < n_groups; g++) {
             uint16_t sb = read_u16_le(scales_f16 + (g_off + (size_t)g) * 2u);
+            if ((sb & 0x8000u) != 0u) {
+                mkkv_set_err(err, err_cap, "MKKV layer %u contains negative F16 scale in int8_g32", (unsigned)layer_id);
+                return -1;
+            }
             if ((sb & 0x7C00u) == 0x7C00u) {
                 mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite F16 scale", (unsigned)layer_id);
                 return -1;
@@ -530,7 +595,16 @@ static int dequant_vec_to_f32(const uint8_t *data, const uint8_t *scales_f16,
             float sc = tripi_mkkv_f16_to_f32(sb);
             const int8_t *src = (const int8_t *)(data + elem_off + (size_t)g * 32u);
             for (int j = 0; j < 32; j++) {
-                float v = (float)src[j] * sc;
+                int8_t qi = src[j];
+                if (qi == INT8_MIN) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains non-canonical q=-128 in int8_g32", (unsigned)layer_id);
+                    return -1;
+                }
+                if (sb == 0u && qi != 0) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains zero scale with non-zero q in int8_g32", (unsigned)layer_id);
+                    return -1;
+                }
+                float v = (float)qi * sc;
                 if (!isfinite(v)) {
                     mkkv_set_err(err, err_cap, "MKKV layer %u non-finite int8_g32 output", (unsigned)layer_id);
                     return -1;
@@ -619,8 +693,14 @@ static int dequant_contiguous_to_f16_neon(const uint8_t *data, const uint8_t *sc
     const uint16x8_t h_exp_mask = vdupq_n_u16(0x7C00u);
     if (q == TRIPI_MKKV_QUANT_INT8_G32) {
         const int8_t *src = (const int8_t *)data;
+        const int8x16_t v_min_i8 = vdupq_n_s8(INT8_MIN);
+        const int8x16_t v_zero_i8 = vdupq_n_s8(0);
         for (size_t g = 0; g < n_groups; g++) {
             uint16_t sb = read_u16_le(scales_f16 + g * 2u);
+            if ((sb & 0x8000u) != 0u) {
+                mkkv_set_err(err, err_cap, "MKKV layer %u contains negative F16 scale in int8_g32", (unsigned)layer_id);
+                return -1;
+            }
             if ((sb & 0x7C00u) == 0x7C00u) {
                 mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite F16 scale", (unsigned)layer_id);
                 return -1;
@@ -634,6 +714,14 @@ static int dequant_contiguous_to_f16_neon(const uint8_t *data, const uint8_t *sc
             size_t base = g * 32u;
             for (int k = 0; k < 2; k++) {
                 int8x16_t q8 = vld1q_s8(src + base + (size_t)k * 16u);
+                if (vmaxvq_u8(vceqq_s8(q8, v_min_i8)) != 0u) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains non-canonical q=-128 in int8_g32", (unsigned)layer_id);
+                    return -1;
+                }
+                if (sb == 0u && vmaxvq_u8(vmvnq_u8(vceqq_s8(q8, v_zero_i8))) != 0u) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains zero scale with non-zero q in int8_g32", (unsigned)layer_id);
+                    return -1;
+                }
                 int16x8_t q16_lo = vmovl_s8(vget_low_s8(q8));
                 int16x8_t q16_hi = vmovl_s8(vget_high_s8(q8));
                 float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16_lo))), vs);
@@ -725,16 +813,31 @@ static int validate_tensor_numeric(const uint8_t *data, const uint8_t *scales_f1
         const int8_t *src = (const int8_t *)data;
         for (size_t g = 0; g < n_groups; g++) {
             uint16_t sb = read_u16_le(scales_f16 + g * 2u);
+            if ((sb & 0x8000u) != 0u) {
+                mkkv_set_err(err, err_cap, "MKKV layer %u contains negative F16 scale in int8_g32", (unsigned)layer_id);
+                return -1;
+            }
             uint16_t abs_sb = sb & 0x7FFFu;
             if (abs_sb >= 0x7C00u) {
                 mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite F16 scale", (unsigned)layer_id);
                 return -1;
             }
+            size_t base = g * 32u;
+            for (int j = 0; j < 32; j++) {
+                int8_t qi = src[base + (size_t)j];
+                if (qi == INT8_MIN) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains non-canonical q=-128 in int8_g32", (unsigned)layer_id);
+                    return -1;
+                }
+                if (sb == 0u && qi != 0) {
+                    mkkv_set_err(err, err_cap, "MKKV layer %u contains zero scale with non-zero q in int8_g32", (unsigned)layer_id);
+                    return -1;
+                }
+            }
             if (abs_sb <= 0x5FFFu) {
                 continue;
             }
             float sc = tripi_mkkv_f16_to_f32(sb);
-            size_t base = g * 32u;
             for (int j = 0; j < 32; j++) {
                 float v = (float)src[base + (size_t)j] * sc;
                 uint16_t hb = tripi_mkkv_f32_to_f16_bits(v);
@@ -847,7 +950,8 @@ int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_
                     double x1 = (double)vec[j + half];
                     double r0 = x0 * cos_t[j] - x1 * sin_t[j];
                     double r1 = x0 * sin_t[j] + x1 * cos_t[j];
-                    if (!isfinite(r0) || !isfinite(r1)) {
+                    if (!isfinite(r0) || fabs(r0) > (double)FLT_MAX ||
+                        !isfinite(r1) || fabs(r1) > (double)FLT_MAX) {
                         mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE at offset %d",
                                      (unsigned)lv->layer_id, pos_offset);
                         return -1;
@@ -912,17 +1016,21 @@ int tripi_mkkv_quantize_f16_to_int8_g32(const uint16_t *src_f16, size_t n_elems,
             float av = fabsf(v);
             if (av > max_abs) max_abs = av;
         }
-        uint16_t sb = (max_abs == 0.0f) ? 0u : tripi_mkkv_f32_to_f16_bits(max_abs / 127.0f);
+        if (max_abs == 0.0f) {
+            write_u16_le(dst_scales_f16 + g * 2u, 0x3C00u); /* canonical 1.0 per MKKV-v2.md §5.2 */
+            memset(dst_i8 + g * 32u, 0, 32u);
+            continue;
+        }
+        uint16_t sb = tripi_mkkv_f32_to_f16_bits(max_abs / 127.0f);
+        if ((sb & 0x7C00u) == 0x7C00u) return -1;
         float sc = tripi_mkkv_f16_to_f32(sb);
+        if (sc == 0.0f) {
+            sb = 0x0001u; /* smallest positive FP16 subnormal 2^-24 */
+            sc = tripi_mkkv_f16_to_f32(sb);
+        }
         write_u16_le(dst_scales_f16 + g * 2u, sb);
         for (int j = 0; j < 32; j++) {
-            int q = 0;
-            if (sc > 0.0f) {
-                float r = nearbyintf(vals[j] / sc);
-                if (r > 127.0f) r = 127.0f;
-                if (r < -127.0f) r = -127.0f;
-                q = (int)r;
-            }
+            int q = mkkv_round_ties_even_clamp(vals[j] / sc, -127, 127);
             ((int8_t *)dst_i8)[g * 32u + (size_t)j] = (int8_t)q;
         }
     }
@@ -944,21 +1052,22 @@ int tripi_mkkv_quantize_f16_to_int4_g32(const uint16_t *src_f16, size_t n_elems,
             float av = fabsf(v);
             if (av > max_abs) max_abs = av;
         }
-        uint16_t sb = (max_abs == 0.0f) ? 0u : tripi_mkkv_f32_to_f16_bits(max_abs / 7.0f);
+        if (max_abs == 0.0f) {
+            write_u16_le(dst_scales_f16 + g * 2u, 0x3C00u); /* canonical 1.0 per MKKV-v2.md §5.3 */
+            memset(dst_packed + g * 16u, 0, 16u);
+            continue;
+        }
+        uint16_t sb = tripi_mkkv_f32_to_f16_bits(max_abs / 7.0f);
+        if ((sb & 0x7C00u) == 0x7C00u) return -1;
         float sc = tripi_mkkv_f16_to_f32(sb);
+        if (sc == 0.0f) {
+            sb = 0x0001u; /* smallest positive FP16 subnormal 2^-24 */
+            sc = tripi_mkkv_f16_to_f32(sb);
+        }
         write_u16_le(dst_scales_f16 + g * 2u, sb);
         for (int j = 0; j < 16; j++) {
-            int q0 = 0, q1 = 0;
-            if (sc > 0.0f) {
-                float r0 = nearbyintf(vals[j * 2] / sc);
-                float r1 = nearbyintf(vals[j * 2 + 1] / sc);
-                if (r0 > 7.0f) r0 = 7.0f;
-                if (r0 < -8.0f) r0 = -8.0f;
-                if (r1 > 7.0f) r1 = 7.0f;
-                if (r1 < -8.0f) r1 = -8.0f;
-                q0 = (int)r0;
-                q1 = (int)r1;
-            }
+            int q0 = mkkv_round_ties_even_clamp(vals[j * 2] / sc, -8, 7);
+            int q1 = mkkv_round_ties_even_clamp(vals[j * 2 + 1] / sc, -8, 7);
             dst_packed[g * 16u + (size_t)j] = (uint8_t)((q0 & 0x0F) | ((q1 & 0x0F) << 4));
         }
     }
@@ -994,6 +1103,7 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
     }
 
     size_t total = TRIPI_MKKV_HEADER_BYTES;
+    size_t expanded_fp32 = 0;
     size_t d_lens[TRIPI_MKKV_MAX_LAYERS];
     size_t s_lens[TRIPI_MKKV_MAX_LAYERS];
     TriPiMkkvQuant lqs[TRIPI_MKKV_MAX_LAYERS];
@@ -1010,6 +1120,15 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
         uint16_t hd = tripi_mkkv_is_global_layer(ids[i]) ? 512u : 256u;
         if (expected_layer_lengths(lqs[i], n_tokens, n_kv_heads, hd, &d_lens[i], &s_lens[i]) != 0) {
             mkkv_set_err(err, err_cap, "MKKV encode length overflow at layer %u", (unsigned)ids[i]);
+            return -1;
+        }
+        size_t layer_elems = 0, layer_fp32_kv = 0;
+        if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &layer_elems) ||
+            mul_overflow_size(layer_elems, (size_t)hd, &layer_elems) ||
+            mul_overflow_size(layer_elems, 8u, &layer_fp32_kv) ||
+            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
+            expanded_fp32 > TRIPI_MKKV_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap, "MKKV encode expanded FP32 K+V exceeds 256 MiB ceiling");
             return -1;
         }
         if (add_overflow_size(total, TRIPI_MKKV_V2_DESC_BYTES, &total) ||
@@ -1141,6 +1260,10 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
     int pairs = 0;
     int half = hd / 2;
     if (delta_pos != 0) {
+        if (delta_pos > TRIPI_MKKV_MAX_ROPE_DELTA_POS || delta_pos < -TRIPI_MKKV_MAX_ROPE_DELTA_POS) {
+            mkkv_set_err(err, err_cap, "MKKV RoPE delta_pos exceeds exact FP64 bound (+/-2^53-1)");
+            return -1;
+        }
         if (rope_dim < 0 || (rope_dim % 2) != 0 || rope_dim > hd ||
             !isfinite(rope_base) || rope_base <= 1.0) {
             mkkv_set_err(err, err_cap, "MKKV invalid RoPE params (rope_dim=%d hd=%d)", rope_dim, hd);
@@ -1150,6 +1273,10 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
         double dp = (double)delta_pos;
         for (int j = 0; j < pairs; j++) {
             double theta = dp * pow(rope_base, -(2.0 * (double)j) / (double)hd);
+            if (!isfinite(theta)) {
+                mkkv_set_err(err, err_cap, "MKKV non-finite RoPE angle");
+                return -1;
+            }
             cos_t[j] = cos(theta);
             sin_t[j] = sin(theta);
         }
@@ -1168,13 +1295,21 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
                 return -1;
             }
             if (delta_pos != 0) {
+                const double f32_max = (double)FLT_MAX;
                 for (int j = 0; j < pairs; j++) {
                     double x0 = (double)vec[j];
                     double x1 = (double)vec[j + half];
                     double c  = cos_t[j];
                     double s  = sin_t[j];
-                    vec[j]        = (float)(x0 * c - x1 * s);
-                    vec[j + half] = (float)(x0 * s + x1 * c);
+                    double r0 = x0 * c - x1 * s;
+                    double r1 = x0 * s + x1 * c;
+                    if (!isfinite(r0) || fabs(r0) > f32_max || !isfinite(r1) || fabs(r1) > f32_max) {
+                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite/overflow K after RoPE",
+                                     (unsigned)layer->layer_id);
+                        return -1;
+                    }
+                    vec[j]        = (float)r0;
+                    vec[j + half] = (float)r1;
                 }
             }
             for (int i = 0; i < hd; i++) {

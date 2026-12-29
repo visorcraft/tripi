@@ -2202,6 +2202,14 @@ static int prompt_prepare_core(
     }
     out->enable_thinking = enable_think;
     out->starts_in_think = (!out->raw_mode) && enable_think;
+    if (req->has_hybrid_state && out->enable_thinking) {
+        if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
+        tripi_json_free(working_msgs);
+        tripi_json_free(synth_jtool_choice);
+        tripi_prompt_prepared_free(out);
+        prompt_set_err(err, err_cap, "enable_thinking must be false when hybrid_state is active");
+        return -1;
+    }
 
     /* Preserve exact CLI A4 defaults: CLI without tools/tool_msgs/tool_call_format/effort uses
      * tripi_chat_render(); OpenAI & Ollama preserve their exact tool-shell routing! */

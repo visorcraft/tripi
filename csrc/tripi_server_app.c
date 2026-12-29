@@ -5544,8 +5544,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         return;
     }
 
-    /* T1 hybrid-state restore request: validate tenant + handle + family, then fail
-     * closed before any decode work (engine restore hooks are not wired yet). */
+    /* T1 hybrid-state restore request: validate tenant + handle + family + thinking/FIM
+     * compatibility fail-closed before any decode work. */
     bool hybrid_state_req = false;
     char hs_hdl[TRIPI_HYBRID_HANDLE_MAX_LEN + 1u];
     TriPiHybridPageInfo hs_page_info;
@@ -5566,6 +5566,13 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                             "hybrid_state_page_handle must be a valid page handle string");
                 return;
             }
+            if (has_fim) {
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
+                                            "hybrid_state_page_handle cannot be combined with FIM suffix");
+                return;
+            }
             if (!eff_tenant[0] || !srv->hybrid_cache) {
                 tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
@@ -5583,6 +5590,31 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                             "hybrid-state restore is single-stream only (n and best_of must be 1)");
                 return;
             }
+            /* Reject enable_thinking / reasoning_effort on hybrid-state continuations (SECURITY.md §2.3). */
+            bool hs_think_req = tripi_json_get_bool(j, "enable_thinking", false);
+            const TriPiJson *jctk = tripi_json_get(j, "chat_template_kwargs");
+            if (!hs_think_req && jctk && jctk->type == TRIPI_JSON_OBJECT) {
+                hs_think_req = tripi_json_get_bool(jctk, "enable_thinking", false);
+            }
+            const TriPiJson *jre = tripi_json_get(j, "reasoning_effort");
+            if ((!jre || jre->type == TRIPI_JSON_NULL) && jctk && jctk->type == TRIPI_JSON_OBJECT) {
+                jre = tripi_json_get(jctk, "reasoning_effort");
+            }
+            if (!hs_think_req && jre && jre->type != TRIPI_JSON_NULL) {
+                const char *res = NULL;
+                size_t rel = 0u;
+                if (!json_str_clean(jre, &res, &rel) ||
+                    (strcasecmp(res, "off") != 0 && strcasecmp(res, "none") != 0)) {
+                    hs_think_req = true;
+                }
+            }
+            if (hs_think_req) {
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "enable_thinking",
+                                            "enable_thinking and reasoning_effort must be false/off when hybrid_state_page_handle is set");
+                return;
+            }
             TriPiHybridPageInfo hs_info;
             memset(&hs_info, 0, sizeof(hs_info));
             if (!tripi_hybrid_cache_get_envelope(srv->hybrid_cache, eff_tenant, hs_handle,
@@ -5594,13 +5626,17 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 return;
             }
             const TriPiJson *jfam = tripi_json_get(j, "hybrid_state_family");
-            if (jfam && jfam->type == TRIPI_JSON_STRING && jfam->v.str.s &&
-                strcmp(jfam->v.str.s, tripi_hybrid_family_name(hs_info.family)) != 0) {
-                tripi_fim_request_free(&fim_req);
-                tripi_json_free(j);
-                (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_family",
-                                            "hybrid-state page family does not match the requested family");
-                return;
+            if (jfam && jfam->type != TRIPI_JSON_NULL) {
+                const char *fams = NULL;
+                size_t faml = 0u;
+                if (!json_str_clean(jfam, &fams, &faml) ||
+                    strcmp(fams, tripi_hybrid_family_name(hs_info.family)) != 0) {
+                    tripi_fim_request_free(&fim_req);
+                    tripi_json_free(j);
+                    (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_family",
+                                                "hybrid-state page family does not match the requested family");
+                    return;
+                }
             }
             hybrid_state_req = true;
             snprintf(hs_hdl, sizeof(hs_hdl), "%s", hs_handle);
@@ -5789,6 +5825,16 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_attn_sculpt",
                                     "mongrel_kv_attn_sculpt requires mongrel_kv_v2_b64 or mongrel_kv_page_handle");
+        return;
+    }
+    if (hybrid_state_req && (has_jmkkv || has_jhandle)) {
+        tripi_gen_compat_result_free(&compat_res);
+        tripi_lora_registry_release(&lora_lease);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_fim_request_free(&fim_req);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
+                                    "cannot combine hybrid_state_page_handle with mongrel_kv_v2_b64 or mongrel_kv_page_handle");
         return;
     }
     if (has_jmkkv && has_jhandle) {
@@ -6024,7 +6070,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
 
         char mm_err[256] = {0};
         if (is_chat && preq.jmsgs && tripi_mm_messages_have_media(preq.jmsgs)) {
-            if (has_mkkv) {
+            if (has_mkkv || hybrid_state_req) {
                 tripi_prompt_req_free_owned(&preq);
                 free(mkkv_blob);
                 tripi_gen_compat_result_free(&compat_res);
@@ -6033,8 +6079,11 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
                 (void)send_http_error_param(conn, 400, "Bad Request",
-                                            has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64",
-                                            "mongrel_kv_v2 cannot be combined with multimodal media");
+                                            hybrid_state_req ? "hybrid_state_page_handle"
+                                                             : (has_jhandle ? "mongrel_kv_page_handle" : "mongrel_kv_v2_b64"),
+                                            hybrid_state_req
+                                            ? "hybrid_state_page_handle cannot be combined with multimodal media"
+                                            : "mongrel_kv_v2 cannot be combined with multimodal media");
                 return;
             }
             if (!rt->mm) {
@@ -6077,7 +6126,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
 
         /* P4: Opt-in context overflow policy (TRUNCATE / SUMMARIZE; default REJECT is a no-op) */
-        if (is_chat && preq.jmsgs && !mprep.has_media &&
+        if (is_chat && preq.jmsgs && !mprep.has_media && !has_mkkv && !hybrid_state_req &&
             srv->ctx_overflow_mode != TRIPI_CTX_OVERFLOW_REJECT) {
             int ctx_http = 400;
             char ctx_err[256] = {0};
@@ -6103,7 +6152,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 if (ctx_inval_ckpts) preq.disable_prefix_reuse = true;
             }
         }
-        if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT) {
+        if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT && !hybrid_state_req) {
             preq.enforce_context_limit = false;
         }
 
@@ -6111,7 +6160,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         preq.has_mkkv        = has_mkkv;
         preq.tenant_id       = eff_tenant;
         preq.conversation_id = conv_id;
-        preq.prefix_cache    = &rt->prefix_cache;
+        preq.prefix_cache    = (has_mkkv || hybrid_state_req) ? NULL : &rt->prefix_cache;
         if (!preq.tool_parser_explicit) {
             preq.tool_parser = rt->tool_parser;
         }
@@ -6151,6 +6200,11 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
 
         preq.has_hybrid_state = hybrid_state_req;
+        if (hybrid_state_req) {
+            preq.enable_thinking          = false;
+            preq.enable_thinking_explicit = true;
+            preq.disable_prefix_reuse     = true;
+        }
         int prc_prep = tripi_prompt_prepare(&pmctx, &preq, &prep, perr, sizeof(perr));
         server_recall_prompt_ctx_free(&rcb_ctx);
         tripi_prompt_req_free_owned(&preq);
@@ -6188,7 +6242,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             } else {
                 uint8_t got_sha[TRIPI_SHA256_BYTES];
                 tripi_hybrid_prefix_token_sha256(eff_prompt_ids, hs_env.n_pos, got_sha);
-                if (memcmp(got_sha, hs_env.prefix_token_sha256, TRIPI_SHA256_BYTES) != 0) {
+                if (!tripi_hybrid_ct_eq32(got_sha, hs_env.prefix_token_sha256)) {
                     hs_err = "rendered prefix token digest does not match the hybrid-state page envelope";
                 }
             }
@@ -6209,7 +6263,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
 
         /* P4: Experimental SHIFT policy (strictly layout-gated; rejects recurrent/Gemma4/Qwen4) */
-        if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT && !mprep.has_media && !has_mkkv) {
+        if (srv->ctx_overflow_mode == TRIPI_CTX_OVERFLOW_SHIFT &&
+            !mprep.has_media && !has_mkkv && !hybrid_state_req) {
             int32_t eff_lim = (rt->info.effective_context_window > 0)
                             ? rt->info.effective_context_window : rt->info.tmax;
             if (eff_lim > 0 && eff_n_prompt + gp.max_new > eff_lim) {
@@ -6274,7 +6329,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     } else {
         if (tripi_prompt_apply_to_req_opts(&prep, &req_opts) != 0) opts_ok = false;
     }
-    if (opts_ok && ctx_inval_ckpts) {
+    if (opts_ok && (ctx_inval_ckpts || eff_has_mkkv || hybrid_state_req)) {
         req_opts.state_option_flags |= TRIPI_STATE_OPT_NO_PREFIX_REUSE;
     }
     if (opts_ok) {
@@ -6550,7 +6605,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             memset(hs_want_adapter, 0, sizeof(hs_want_adapter));
             if (rt->adapter_digest[0] && !tripi_hybrid_fp_from_hex(rt->adapter_digest, hs_want_adapter)) {
                 hs_fail_msg = "loaded adapter fingerprint is not a 64-hex SHA-256";
-            } else if (memcmp(hs_want_adapter, hs_now_env.adapter_fingerprint, TRIPI_SHA256_BYTES) != 0) {
+            } else if (!tripi_hybrid_ct_eq32(hs_want_adapter, hs_now_env.adapter_fingerprint)) {
                 hs_fail_msg = "hybrid-state page adapter fingerprint does not match the loaded adapter";
             } else {
                 sub.hybrid_state_blob        = tripi_hybrid_ref_blob(hs_ref);
@@ -9194,8 +9249,11 @@ static const char *server_hybrid_rquant_name(TriPiHybridRecurrentQuant rq) {
     return "fp32";
 }
 
+#if defined(__GNUC__)
+extern size_t tripi_engine_nh_chsp_layer_pattern(const struct TriPiEngine *eng, char *out, size_t cap) __attribute__((weak));
+#endif
+
 static const char k_hybrid_position_contract[] = "prefix_only";
-static const char k_hybrid_layer_pattern[]     = "hybrid_state_v1";
 
 /* Runs on the scheduler thread so no language inference can contend with the slot. */
 static int server_hybrid_capture_cb(void *vctx) {
@@ -9205,6 +9263,13 @@ static int server_hybrid_capture_cb(void *vctx) {
     int rc = -1;
 
     if (c->family == TRIPI_HYBRID_FAMILY_CASCADE) {
+        char lp_buf[129];
+        lp_buf[0] = '\0';
+        const char *layer_pattern = "";
+        if (tripi_engine_nh_chsp_layer_pattern &&
+            tripi_engine_nh_chsp_layer_pattern(eng, lp_buf, sizeof(lp_buf)) > 0u) {
+            layer_pattern = lp_buf;
+        }
         tripi_engine_nh_chsp_reset(eng);
         if (tripi_engine_prefill_embeds_ex(eng, c->ids, NULL, c->n_pos, 0, false, NULL, NULL) != 0) {
             snprintf(c->err, sizeof(c->err), "cascade prefix prefill failed");
@@ -9212,10 +9277,10 @@ static int server_hybrid_capture_cb(void *vctx) {
         }
         size_t need = (c->rquant == TRIPI_HYBRID_RECURRENT_FP32)
                     ? tripi_engine_nh_chsp_size(eng, strlen(k_hybrid_position_contract),
-                                                strlen(k_hybrid_layer_pattern))
+                                                strlen(layer_pattern))
                     : tripi_engine_nh_chsp_size_ex(eng, c->rquant,
                                                    strlen(k_hybrid_position_contract),
-                                                   strlen(k_hybrid_layer_pattern));
+                                                   strlen(layer_pattern));
         if (need == 0u) {
             snprintf(c->err, sizeof(c->err), "cascade page size could not be derived");
             goto done;
@@ -9227,11 +9292,11 @@ static int server_hybrid_capture_cb(void *vctx) {
         }
         int ser_rc = (c->rquant == TRIPI_HYBRID_RECURRENT_FP32)
                    ? tripi_engine_nh_chsp_serialize(eng, c->model_fp, c->tok_fp, c->adapter_fp, c->prefix_sha,
-                                                    k_hybrid_position_contract, k_hybrid_layer_pattern,
+                                                    k_hybrid_position_contract, layer_pattern,
                                                     c->buf, need, &c->len)
                    : tripi_engine_nh_chsp_serialize_ex(eng, c->rquant, c->model_fp, c->tok_fp,
                                                        c->adapter_fp, c->prefix_sha,
-                                                       k_hybrid_position_contract, k_hybrid_layer_pattern,
+                                                       k_hybrid_position_contract, layer_pattern,
                                                        c->buf, need, &c->len, c->err, sizeof(c->err));
         if (ser_rc != 0) {
             if (!c->err[0]) snprintf(c->err, sizeof(c->err), "cascade page serialization failed");
@@ -9325,11 +9390,30 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
             return;
         }
     }
-    if (tripi_json_get_bool(j, "enable_thinking", false)) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "enable_thinking",
-                                    "enable_thinking must be false or omitted on a capture request");
-        return;
+    {
+        bool cap_think_req = tripi_json_get_bool(j, "enable_thinking", false);
+        const TriPiJson *jctk = tripi_json_get(j, "chat_template_kwargs");
+        if (!cap_think_req && jctk && jctk->type == TRIPI_JSON_OBJECT) {
+            cap_think_req = tripi_json_get_bool(jctk, "enable_thinking", false);
+        }
+        const TriPiJson *jre = tripi_json_get(j, "reasoning_effort");
+        if ((!jre || jre->type == TRIPI_JSON_NULL) && jctk && jctk->type == TRIPI_JSON_OBJECT) {
+            jre = tripi_json_get(jctk, "reasoning_effort");
+        }
+        if (!cap_think_req && jre && jre->type != TRIPI_JSON_NULL) {
+            const char *res = NULL;
+            size_t rel = 0u;
+            if (!json_str_clean(jre, &res, &rel) ||
+                (strcasecmp(res, "off") != 0 && strcasecmp(res, "none") != 0)) {
+                cap_think_req = true;
+            }
+        }
+        if (cap_think_req) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "enable_thinking",
+                                        "enable_thinking and reasoning_effort must be false/off on a capture request");
+            return;
+        }
     }
     if (tripi_json_get_bool(j, "speculation", false)) {
         tripi_json_free(j);
@@ -9493,8 +9577,9 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
     preq.is_chat           = true;
     preq.jmsgs             = jmsgs;
     preq.jtools            = NULL;
-    preq.enable_thinking   = false;
-    preq.has_hybrid_state  = true;
+    preq.enable_thinking          = false;
+    preq.enable_thinking_explicit = true;
+    preq.has_hybrid_state         = true;
     preq.use_recall_explicit = true;
     preq.use_recall        = false;
     preq.disable_prefix_reuse = true;
