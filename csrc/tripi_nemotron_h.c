@@ -1386,7 +1386,8 @@ void tripi_nh_config_cascade3_default(TriPiNemotronHConfig *cfg) {
     cfg->n_heads               = 32;
     cfg->n_kv_heads            = 2;
     cfg->head_dim              = 128;
-    cfg->rope_dim              = 84;
+    /* Nemotron-H / Cascade-3 attention is pure NoPE (no RoPE applied to Q/K). */
+    cfg->rope_dim              = 0;
     cfg->rope_theta            = 10000.0f;
 
     cfg->ssm_conv_kernel       = 4;
@@ -1482,7 +1483,11 @@ int tripi_nh_config_from_gguf(
 
     cfg->n_heads    = (int32_t)tripi_gguf_arch_i64(g, "attention.head_count", cfg->n_heads);
     cfg->head_dim   = (int32_t)tripi_gguf_arch_i64(g, "attention.key_length", cfg->head_dim);
-    cfg->rope_dim   = (int32_t)tripi_gguf_arch_i64(g, "rope.dimension_count", cfg->rope_dim);
+    /* Nemotron-H / Nemotron-H-MoE uses pure NoPE attention (matching HF
+     * NemotronHAttention and llama.cpp nemotron-h). convert_hf_to_gguf.py emits
+     * an unused legacy rope.dimension_count (e.g. 84); ignore it so Q/K are
+     * never spuriously rotated and CHSP headers record rope_dim = 0. */
+    cfg->rope_dim   = 0;
     cfg->rope_theta = (float)tripi_gguf_arch_f64(g, "rope.freq_base", cfg->rope_theta);
 
     cfg->ssm_conv_kernel = (int32_t)tripi_gguf_arch_i64(g, "ssm.conv_kernel", cfg->ssm_conv_kernel);
@@ -2360,7 +2365,7 @@ void tripi_nh_state_free(TriPiNemotronHState *st) {
 }
 
 /* ============================================================================
- * Forward Pass Layers (Mamba-2, Sparse MoE, Partial-RoPE GQA)
+ * Forward Pass Layers (Mamba-2, Sparse MoE, NoPE GQA)
  * ============================================================================ */
 
 static void nh_prepare_act(
@@ -2583,9 +2588,12 @@ static void nh_forward_attn_token(TriPiNemotronH *m, const TriPiNhLayer *L, floa
     nh_matvec_act(m->pool, m->scratch_k, &L->attn_k, &qkv_act);
     nh_matvec_act(m->pool, m->scratch_v, &L->attn_v, &qkv_act);
 
-    /* Partial NeoX RoPE (rope_dim = 84 out of head_dim = 128) */
-    tripi_nh_apply_partial_rope(m->scratch_q, c->n_heads,    c->head_dim, c->rope_dim, pos, c->rope_theta);
-    tripi_nh_apply_partial_rope(m->scratch_k, c->n_kv_heads, c->head_dim, c->rope_dim, pos, c->rope_theta);
+    /* Nemotron-H / Cascade-3 attention is pure NoPE (rope_dim == 0); only apply
+     * partial NeoX RoPE if a synthetic/custom config explicitly sets rope_dim > 0. */
+    if (c->rope_dim > 0) {
+        tripi_nh_apply_partial_rope(m->scratch_q, c->n_heads,    c->head_dim, c->rope_dim, pos, c->rope_theta);
+        tripi_nh_apply_partial_rope(m->scratch_k, c->n_kv_heads, c->head_dim, c->rope_dim, pos, c->rope_theta);
+    }
 
     /* Append K, V to KV cache at position `pos` */
     for (int32_t kvh = 0; kvh < c->n_kv_heads; kvh++) {

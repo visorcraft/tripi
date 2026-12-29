@@ -34,7 +34,7 @@ static int g_fail = 0;
 #define KV_Q8_0       1u
 #define KV_F32        2u
 
-static const char *k_contract = "engine_post_rope";
+static const char *k_contract = "pure_nope";
 static const char *k_pattern  = "ME*M";
 
 static void make_mini_cfg(TriPiNemotronHConfig *cfg, int32_t head_dim) {
@@ -48,7 +48,7 @@ static void make_mini_cfg(TriPiNemotronHConfig *cfg, int32_t head_dim) {
     cfg->n_heads    = 4;
     cfg->n_kv_heads = 2;
     cfg->head_dim   = head_dim;
-    cfg->rope_dim   = 16;
+    cfg->rope_dim   = 0;
     cfg->rope_theta = 10000.0f;
 
     cfg->ssm_conv_kernel = 4;
@@ -194,6 +194,7 @@ static void test_round_trip(TriPiNemotronHKvType kv, uint8_t kv_wire) {
     CHECK(rd32(fam + 16) == (uint32_t)c->n_kv_heads, "family header n_kv_heads");
     CHECK(rd32(fam + 20) == (uint32_t)c->head_dim, "family header head_dim");
     CHECK(rd32(fam + 24) == (uint32_t)c->rope_dim, "family header rope_dim");
+    CHECK(rd32(fam + 24) == 0u, "family header rope_dim is 0 (pure NoPE)");
     CHECK(rd32(fam + 28) == (uint32_t)c->ssm_conv_kernel, "family header ssm_conv_kernel");
     CHECK(rd32(fam + 32) == (uint32_t)c->ssm_inner_size, "family header ssm_inner_size");
     CHECK(rd32(fam + 36) == (uint32_t)c->ssm_n_groups, "family header ssm_n_groups");
@@ -339,6 +340,11 @@ static void test_fail_closed(void) {
     memcpy(mut, page, len);
     mut[ENVELOPE_BYTES + 52] = KV_Q8_0;
     expect_restore_fail(m, mut, len, mfp, tfp, "kv_type differs from served kv_type");
+
+    /* rope_dim mismatch (legacy bogus 84 vs pure-NoPE 0) */
+    memcpy(mut, page, len);
+    wr32(mut + ENVELOPE_BYTES + 24, 84u);
+    expect_restore_fail(m, mut, len, mfp, tfp, "rope_dim mismatch (84 vs 0)");
 
     /* Q8_0 with head_dim % 32 != 0 */
     memcpy(mut, page, len);

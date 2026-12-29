@@ -7,12 +7,12 @@
 | Property | Value |
 | :--- | :--- |
 | **Upstream / License** | `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (HF `NemotronHForCausalLM`, OpenMDW 1.1) |
-| **GGUF Architecture** | `nemotron_h_moe` (30B total / ~3B active hybrid Mamba-2 + ReLU2 Sparse MoE + Partial-RoPE GQA) |
+| **GGUF Architecture** | `nemotron_h_moe` (30B total / ~3B active hybrid Mamba-2 + ReLU2 Sparse MoE + NoPE GQA) |
 | **Layer Pattern (52L)** | `MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME` (`23` Mamba-2 `M`, `23` Sparse MoE `E`, `6` GQA Attention `*`) |
 | **Core Dimensions** | `H=2688`, `V=131072`, `context_length=1048576`, `rms_norm_eps=1e-5` |
 | **Mamba-2 SSM (`M`, 23L)** | `conv_kernel=4`, `state_size=128`, `n_groups=8`, `inner_size=4096` (`64` heads × `64` dim), `SiLU`, grouped gated RMSNorm |
 | **Sparse MoE (`E`, 23L)** | `128` routed experts (`top-6`, `moe_ff=1856`, non-gated `ReLU²`, sigmoid + `e_score_correction_bias`, `norm_topk_prob=true`, `scale=2.5`) + `1` shared expert (`shared_ff=3712`, `ReLU²`) |
-| **GQA Attention (`*`, 6L)** | `32` Q heads, `2` KV heads, `head_dim=128`, partial NeoX RoPE (`rope_dim=84`, `rope_theta=10000`), no FFN on `*` layers |
+| **GQA Attention (`*`, 6L)** | `32` Q heads, `2` KV heads, `head_dim=128`, pure NoPE (`rope_dim=0`; legacy GGUF `rope.dimension_count` ignored), no FFN on `*` layers |
 | **GGUF Quant Footprint** | `~18–22 GiB` (`Q4_K_S` / `Q4_K_M` / `IQ4_XS`); `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF` is `22.83 GiB` (`24.52 GB` mixed `Q4_K`/`Q5_0`/`Q8_0`) |
 | **Runtime State + KV** | Constant `47.7 MiB` Mamba-2 state (`46.0 MiB` SSM + `1.7 MiB` conv1d) + only `6.0 KiB/tok` FP16 KV (`3.2 KiB/tok` `Q8_0` KV) |
 | **Chat / Reasoning / Tools** | `<\|im_start\|>`/`<\|im_end\|>`, `<think>...</think>`, XML `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` |
@@ -41,7 +41,7 @@ Verified directly against `Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGU
 | Sparse MoE (`E`) | `blk.{i}.ffn_up_shexp.weight` | `[2688, 3712]` | Shared expert up-proj (`ReLU²`, non-gated) |
 | Sparse MoE (`E`) | `blk.{i}.ffn_down_shexp.weight` | `[3712, 2688]` | Shared expert down-proj |
 | Attention (`*`) | `blk.{i}.attn_norm.weight` | `[2688]` | Pre-attention RMSNorm (layers `5, 12, 19, 26, 33, 42`) |
-| Attention (`*`) | `blk.{i}.attn_q.weight` | `[2688, 4096]` | 32 Q heads × 128 dim (first `84` dims rotated via NeoX RoPE) |
+| Attention (`*`) | `blk.{i}.attn_q.weight` | `[2688, 4096]` | 32 Q heads × 128 dim (pure NoPE, `rope_dim=0`) |
 | Attention (`*`) | `blk.{i}.attn_k.weight` / `attn_v.weight` | `[2688, 256]` | 2 KV heads × 128 dim (`16:1` GQA ratio) |
 | Attention (`*`) | `blk.{i}.attn_output.weight` | `[4096, 2688]` | Attention output projection |
 
@@ -59,7 +59,7 @@ Cascade-3-30B-A3B is uniquely well-suited to 32 GB CIX P1 (8× Cortex-A720 + 4×
    - Native implementation in [`csrc/tripi_nemotron_h.c`](../../csrc/tripi_nemotron_h.c) and [`csrc/tripi_nh_quant.inc`](../../csrc/tripi_nh_quant.inc) uses a persistent pthread pool + ARMv9.2 `SDOT` 4-row quantized-activation kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`, `Q4_0`, `Q8_0`; default ON on ARMv9.2, set `TRIPI_NH_QUANT_ACT=0` for strict FP32 reference activations):
      - **Mamba-2 selective scan:** Contiguous `[n_heads, head_dim, state_size=128]` layout keeps each head's `32 KiB` state L1-resident; fused NEON FMA updates `S = dA * S + (dt * x) * B` and accumulates `y = S · C` in a single pass across `64` heads in parallel.
      - **Sparse MoE (`top-6` of `128`, non-gated `ReLU²`):** Only `2` projections per expert (`up` + `down`, no `gate` tensor) cuts per-expert FLOPs and memory bandwidth by `33%` vs SwiGLU MoEs. Dedicated MoE activation scratch (`scratch_q8k_moe`/`scratch_q80_moe`) quantizes `scratch_norm` once per token and reuses it across the router, all 6 routed `up` projections, and the shared expert `up` projection.
-     - **Partial-RoPE GQA:** Only `84/128` dims rotated; `Q8_0` KV cache halves KV bandwidth at long context.
+     - **NoPE GQA:** Pure NoPE (`rope_dim=0`) attention matching HF `NemotronHAttention` and `llama.cpp`; `Q8_0` KV cache halves KV bandwidth at long context.
 3. **Mali-G720 GPU LM Head Offload:**
    - `output.weight` is `[2688, 131072]` (`~372 MiB` at `Q8_0`), making it the largest single matvec on `M=1` decode. Body/head separation (`tripi_nh_normalize_output` + `tripi_nh_head_slice`) eliminates redundant full-vocab logits on prefill/body steps and enables Mali-G720 Vulkan LM head offload via `--gpu-head-frac 0.25` (with automatic full-vocabulary CPU fallback on GPU error/timeout).
 

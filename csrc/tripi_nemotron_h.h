@@ -6,7 +6,7 @@
  *   - 23 Mamba-2 SSM layers ('M'): causal conv1d + selective scan + grouped gated RMSNorm
  *   - 23 Sparse MoE layers  ('E'): 128 routed experts (top-6, ReLU2, sigmoid + e_score_correction_bias)
  *                                  + 1 shared expert (ReLU2, non-gated)
- *   -  6 GQA Attention layers ('*'): 32 Q heads, 2 KV heads, head_dim=128, partial RoPE (rope_dim=84)
+ *   -  6 GQA Attention layers ('*'): 32 Q heads, 2 KV heads, head_dim=128, pure NoPE (rope_dim=0)
  *
  * Verified against Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF tensor layout.
  */
@@ -32,7 +32,7 @@ extern "C" {
 typedef enum {
     TRIPI_NH_LAYER_MAMBA2 = 0, /* 'M' - Mamba-2 SSM block */
     TRIPI_NH_LAYER_MOE    = 1, /* 'E' - Sparse ReLU2 MoE + shared expert block */
-    TRIPI_NH_LAYER_ATTN   = 2, /* '*' - Partial-RoPE GQA attention block (no FFN) */
+    TRIPI_NH_LAYER_ATTN   = 2, /* '*' - NoPE GQA attention block (no FFN) */
 } TriPiNemotronHLayerType;
 
 /* KV cache storage precision for the Attention ('*') layers */

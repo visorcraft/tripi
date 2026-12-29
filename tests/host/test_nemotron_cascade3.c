@@ -49,6 +49,7 @@ static void test_layer_pattern_detection(void) {
     CHECK(cfg.n_mamba_layers == 23, "Cascade-3 has 23 Mamba-2 layers");
     CHECK(cfg.n_moe_layers == 23, "Cascade-3 has 23 Sparse MoE layers");
     CHECK(cfg.n_attn_layers == 6, "Cascade-3 has 6 GQA Attention layers");
+    CHECK(cfg.rope_dim == 0, "Cascade-3 default attention is pure NoPE (rope_dim == 0)");
 
     /* Verify exact GGUF arrays from Cha0tikdxv/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M-GGUF */
     const int32_t gguf_ff[52] = {
@@ -353,7 +354,7 @@ static void make_mini_cfg(TriPiNemotronHConfig *cfg) {
     cfg->n_heads               = 4;
     cfg->n_kv_heads            = 2;
     cfg->head_dim              = 32; /* multiple of 32 for Q8_0 KV test */
-    cfg->rope_dim              = 20; /* partial RoPE */
+    cfg->rope_dim              = 0;  /* pure NoPE (matches real Cascade-3) */
     cfg->rope_theta            = 10000.0f;
 
     cfg->ssm_conv_kernel       = 4;
@@ -704,7 +705,7 @@ static void test_kquant_matvec_parity(void) {
     scfg.vocab_size = 137; /* non-multiple-of-4 vocab to test tail rows */
     scfg.max_context = 64;
     scfg.rms_norm_eps = 1e-5f;
-    scfg.n_heads = 4; scfg.n_kv_heads = 2; scfg.head_dim = 16; scfg.rope_dim = 8; scfg.rope_theta = 10000.0f;
+    scfg.n_heads = 4; scfg.n_kv_heads = 2; scfg.head_dim = 16; scfg.rope_dim = 0; scfg.rope_theta = 10000.0f;
     scfg.ssm_conv_kernel = 4; scfg.ssm_state_size = 8; scfg.ssm_n_groups = 2;
     scfg.ssm_inner_size = 64; scfg.ssm_n_heads = 4; scfg.ssm_head_dim = 16;
     scfg.n_experts = 4; scfg.n_experts_used = 2; scfg.moe_ff_size = 32;
@@ -738,6 +739,78 @@ static void test_kquant_matvec_parity(void) {
     }
 }
 
+static void test_gguf_nope_ignores_legacy_rope_dim(void) {
+    printf("[9] Testing GGUF pure-NoPE enforcement (ignoring legacy rope.dimension_count=84)...\n");
+
+    const char *path = "/tmp/test_nh_legacy_rope84.gguf";
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "create temp legacy-rope84 GGUF");
+    if (!f) return;
+    fwrite("GGUF", 1, 4, f);
+    write_u32_le(f, 3);
+    write_u64_le(f, 0); /* 0 tensors: config-only probe */
+    write_u64_le(f, 8); /* KV entries */
+
+    write_str_gguf(f, "general.architecture"); write_u32_le(f, TRIPI_GGUF_TYPE_STRING); write_str_gguf(f, "nemotron_h_moe");
+    write_str_gguf(f, "nemotron_h_moe.block_count"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 1);
+    write_str_gguf(f, "nemotron_h_moe.embedding_length"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 16);
+    write_str_gguf(f, "nemotron_h_moe.vocab_size"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 8);
+    write_str_gguf(f, "nemotron_h_moe.attention.head_count"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 4);
+    write_str_gguf(f, "nemotron_h_moe.attention.head_count_kv"); write_u32_le(f, TRIPI_GGUF_TYPE_ARRAY); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u64_le(f, 1); write_u32_le(f, 2);
+    write_str_gguf(f, "nemotron_h_moe.attention.key_length"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 128);
+    write_str_gguf(f, "nemotron_h_moe.rope.dimension_count"); write_u32_le(f, TRIPI_GGUF_TYPE_UINT32); write_u32_le(f, 84);
+    fclose(f);
+
+    TriPiGguf *g = tripi_gguf_open(path);
+    CHECK(g != NULL, "open legacy-rope84 GGUF");
+    if (g) {
+        TriPiNemotronHConfig cfg;
+        char err[256] = {0};
+        CHECK(tripi_nh_config_from_gguf(g, &cfg, err, sizeof(err)) == 0,
+              "tripi_nh_config_from_gguf succeeds with legacy rope.dimension_count=84");
+        CHECK(cfg.rope_dim == 0,
+              "tripi_nh_config_from_gguf ignores legacy rope.dimension_count=84 and enforces pure NoPE (rope_dim == 0)");
+        tripi_gguf_close(g);
+    }
+    remove(path);
+
+    /* Pure-NoPE attention-only synthetic model: repeating the exact same token at
+     * pos=0..15 yields identical softmax weights over identical K/V and therefore
+     * bit-stable logits across all positions (whereas spurious RoPE rotates Q/K). */
+    TriPiNemotronHConfig ncfg;
+    memset(&ncfg, 0, sizeof(ncfg));
+    ncfg.n_layers = 1; ncfg.hidden_size = 32; ncfg.vocab_size = 32; ncfg.max_context = 64;
+    ncfg.rms_norm_eps = 1e-5f;
+    ncfg.n_heads = 4; ncfg.n_kv_heads = 2; ncfg.head_dim = 16;
+    ncfg.rope_dim = 0; ncfg.rope_theta = 10000.0f;
+    ncfg.ssm_conv_kernel = 4; ncfg.ssm_state_size = 8; ncfg.ssm_n_groups = 2;
+    ncfg.ssm_inner_size = 32; ncfg.ssm_n_heads = 4; ncfg.ssm_head_dim = 8;
+    ncfg.n_experts = 4; ncfg.n_experts_used = 2; ncfg.moe_ff_size = 16; ncfg.shared_ff_size = 16;
+    ncfg.n_shared_experts = 1; ncfg.norm_topk_prob = true; ncfg.routed_scaling_factor = 1.0f;
+    ncfg.layer_types[0] = TRIPI_NH_LAYER_ATTN;
+    ncfg.n_attn_layers = 1;
+
+    TriPiNemotronHOpts nopts = { .max_seq_len = 64, .n_threads = 1, .kv_type = TRIPI_NH_KV_F32, .chunk_size = 8 };
+    char err[256] = {0};
+    TriPiNemotronH *nm = tripi_nh_create_synthetic(&ncfg, &nopts, 0xA11CEULL, err, sizeof(err));
+    CHECK(nm != NULL, "pure-NoPE single-attention synthetic model created");
+    if (nm) {
+        float l0[32], l15[32];
+        CHECK(tripi_nh_decode_step(nm, 7, l0, NULL) == 0, "NoPE decode step pos=0");
+        for (int p = 1; p < 15; p++) {
+            CHECK(tripi_nh_decode_step(nm, 7, NULL, NULL) == 0, "NoPE decode step intermediate");
+        }
+        CHECK(tripi_nh_decode_step(nm, 7, l15, NULL) == 0, "NoPE decode step pos=15");
+        double max_diff = 0.0;
+        for (int i = 0; i < 32; i++) {
+            double d = fabs((double)l0[i] - (double)l15[i]);
+            if (d > max_diff) max_diff = d;
+        }
+        CHECK_NEAR(max_diff, 0.0, 1e-5, "Pure-NoPE repeated-token attention logits are position-invariant");
+        tripi_nh_close(nm);
+    }
+}
+
 int main(void) {
     printf("=== TriPi Nemotron-Labs-Cascade-3-30B-A3B Unit Tests ===\n");
     test_layer_pattern_detection();
@@ -748,6 +821,7 @@ int main(void) {
     test_chat_and_tool_parser();
     test_truncated_tensor_rejection();
     test_kquant_matvec_parity();
+    test_gguf_nope_ignores_legacy_rope_dim();
 
     printf("\nResult: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

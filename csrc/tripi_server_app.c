@@ -9253,7 +9253,7 @@ static const char *server_hybrid_rquant_name(TriPiHybridRecurrentQuant rq) {
 extern size_t tripi_engine_nh_chsp_layer_pattern(const struct TriPiEngine *eng, char *out, size_t cap) __attribute__((weak));
 #endif
 
-static const char k_hybrid_position_contract[] = "prefix_only";
+static const char k_hybrid_position_contract[] = "pure_nope";
 
 /* Runs on the scheduler thread so no language inference can contend with the slot. */
 static int server_hybrid_capture_cb(void *vctx) {
