@@ -372,8 +372,10 @@ int tripi_lifecycle_begin_drain(TriPiServerLifecycle *lc, bool for_shutdown) {
     if (for_shutdown) {
         __atomic_store_n(&lc->local_shutdown_flag, 1, __ATOMIC_RELEASE);
         lc_signal_pipe_byte(lc->sig_pipe[1]);
-        lc_signal_efd(lc->idle_wake_fd);
+        /* Close & count idle connections BEFORE signaling idle_wake_fd so idle workers
+         * cannot wake and unregister before tripi_lifecycle_close_idle_conns() sees them. */
         (void)tripi_lifecycle_close_idle_conns(lc);
+        lc_signal_efd(lc->idle_wake_fd);
     }
     return 0;
 }

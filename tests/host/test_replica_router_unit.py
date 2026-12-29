@@ -709,6 +709,7 @@ def find_prefix_targeting_replica(
             payload={"model": model, "messages": [{"role": "user", "content": "hi"}]},
             headers=hdrs,
         )
+        h.wait_connections_idle()
         if st == 200 and rh.get("x-tripi-replica-id") == target_replica:
             return pfx
     raise AssertionError(f"could not find prefix targeting {target_replica}")
@@ -807,6 +808,7 @@ class TestReplicaRouter(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 self.assertEqual(rh["x-tripi-replica-id"], "replica-2")
+                h.wait_connections_idle()
 
             # Unknown model -> 404
             st, _, body = h.request_json(
@@ -834,6 +836,7 @@ class TestReplicaRouter(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 targets.append(rh["x-tripi-replica-id"])
+                h.wait_connections_idle()
             self.assertEqual(len(set(targets)), 1, f"expected sticky routing, got {targets}")
 
             # Diverse prefixes distribute across both replicas
@@ -847,6 +850,7 @@ class TestReplicaRouter(unittest.TestCase):
                 )
                 self.assertEqual(st, 200)
                 seen.add(rh["x-tripi-replica-id"])
+                h.wait_connections_idle()
             self.assertEqual(seen, {"replica-1", "replica-2"})
         finally:
             h.stop()
@@ -1031,7 +1035,9 @@ class TestReplicaRouter(unittest.TestCase):
             with h.ctrl2.lock:
                 h.ctrl2.block_gate = None
 
-            # Verify inflight leases returned to 0 and 4th request succeeds
+            # Wait deterministically for worker threads to finish releasing inflight leases,
+            # then verify inflight returned to 0 and 4th request succeeds.
+            h.wait_connections_idle()
             snap = h.pool.snapshot_status()
             for rep in snap["replicas"]:
                 self.assertEqual(rep["inflight"], 0)
@@ -1523,6 +1529,7 @@ class TestReplicaRouter(unittest.TestCase):
                 self.assertEqual(rh1["x-tripi-replica-id"], "replica-1")
                 self.assertEqual(h.ctrl1.ckpt_export_count, 0)
                 self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+                h.wait_connections_idle()
 
                 # Saturate replica-1 (max_inflight=1) so Turn 2 spills to replica-2!
                 gate = threading.Event()
@@ -1576,6 +1583,7 @@ class TestReplicaRouter(unittest.TestCase):
                     with h.ctrl1.lock:
                         h.ctrl1.block_gate = None
                 self.assertEqual(blocker_rc, [200])
+                h.wait_connections_idle()
 
                 # Check /router/status metrics & zero secret leaks!
                 st_s, _, status_body = h.request_json("GET", "/router/status", headers=auth_h)
@@ -1623,6 +1631,7 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertEqual(h.ctrl1.ckpt_export_count, 0)
             self.assertEqual(h.ctrl2.ckpt_import_count, 0)
             self.assertEqual(h.pool.ckpt_transfers_skipped_economics, 1)
+            h.wait_connections_idle()
 
             # 11b. Source export returns 404 -> transparent fallback to local recompute (200 OK)
             with h.ctrl1.lock:
@@ -1637,6 +1646,7 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertEqual(st_fb1, 200)
             self.assertIn("fallback-recompute;reason=export_http_404", rh_fb1.get("x-tripi-ckpt-migration", ""))
             self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+            h.wait_connections_idle()
 
             # 11c. Source returns tampered payload digest -> rejected BEFORE touching destination!
             with h.ctrl1.lock:
@@ -1652,6 +1662,7 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertEqual(st_fb2, 200)
             self.assertIn("fallback-recompute;reason=export_invalid_payload", rh_fb2.get("x-tripi-ckpt-migration", ""))
             self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+            h.wait_connections_idle()
 
             # 11d. Destination import rejects with 409 Conflict -> fallback still returns 200 OK!
             with h.ctrl1.lock:
@@ -1774,6 +1785,7 @@ class TestReplicaRouter(unittest.TestCase):
                 # Follow-up request to replica-2 (max_inflight=1) MUST succeed immediately!
                 st_ok, _, _ = h.request_json("POST", "/v1/chat/completions", payload={"model": "model-b"}, headers=auth_f4)
                 self.assertEqual(st_ok, 200)
+                h.wait_connections_idle()
 
                 # S4-F5a: Custom X-TriPi-Ckpt-Handle preserved across BOTH JSON and binary
                 # export/import, plus deterministic page_id sent in export request!
@@ -1800,6 +1812,7 @@ class TestReplicaRouter(unittest.TestCase):
                 self.assertEqual(h.ctrl2.ckpt_last_imported_manifest.get("handle"), custom_h)
                 self.assertEqual(h.ctrl2.ckpt_last_imported_handle, custom_h)
                 self.assertEqual(h.ctrl2.last_headers.get("x-tripi-ckpt-handle"), custom_h)
+                h.wait_connections_idle()
 
                 # S4-F5b: Effective handle returned by destination import receipt is recorded in router!
                 with h.ctrl2.lock:
@@ -1823,6 +1836,7 @@ class TestReplicaRouter(unittest.TestCase):
                     h.pool._warm_prefixes[("model-b", "tenant-f5", pfx_eff)]["handles"].get("replica-2"),
                     f"dest_eff_handle_{encoding}",
                 )
+                h.wait_connections_idle()
 
                 # S4-F5c: Invalid X-TriPi-Ckpt-Handle header rejected with 400
                 st_bad, _, _ = h.request_json(
@@ -1890,6 +1904,7 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertNotIn("x-tripi-ckpt-migration", rh_unm)
             self.assertEqual(h.ctrl1.ckpt_export_count, 0)
             self.assertEqual(h.ctrl2.ckpt_import_count, 0)
+            h.wait_connections_idle()
 
             # 3. Mapped key spoofing X-TriPi-Ckpt-Source-Replica on a cold prefix -> IGNORED & STRIPPED, ZERO migration!
             st_src, rh_src, _ = h.request_json(
@@ -1925,6 +1940,7 @@ class TestReplicaRouter(unittest.TestCase):
                 "x-tripi-ckpt-format",
             ):
                 self.assertNotIn(forbidden_hdr, fwd, f"untrusted client header leaked upstream: {forbidden_hdr}")
+            h.wait_connections_idle()
 
             # 4. Mapped key spoofing X-TriPi-Prefix-Tokens: 99999 on a 1-token warm prefix -> IGNORED -> RECOMPUTE_LOCAL!
             h.pool.record_warm_prefix("model-b", "tenant-alpha", "tiny-pfx", "replica-1", prefix_tokens=1)
