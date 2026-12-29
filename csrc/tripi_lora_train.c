@@ -2756,10 +2756,12 @@ static int lt_bind_mat(const TriPiGgufTensor *t, int32_t exp_out, int32_t exp_in
         lt_set_err(err, err_cap, "tripi_lora_train: missing required tensor '%s'", label);
         return -1;
     }
-    if (t->ndims != 2 || (int64_t)t->dims[0] != (int64_t)exp_in || (int64_t)t->dims[1] != (int64_t)exp_out) {
+    if (exp_in <= 0 || exp_out <= 0 ||
+        !tripi_gguf_tensor_match_2d(t, (uint64_t)exp_in, (uint64_t)exp_out)) {
         lt_set_err(err, err_cap,
-                   "tripi_lora_train: tensor '%s' shape mismatch (got [%llu,%llu], expected [%d,%d])",
-                   t->name, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
+                   "tripi_lora_train: tensor '%s' shape mismatch (got ndims=%u [%llu,%llu], expected [%d,%d])",
+                   t->name, t->ndims, (unsigned long long)t->dims[0],
+                   (unsigned long long)tripi_gguf_tensor_dim(t, 1u),
                    exp_in, exp_out);
         return -1;
     }
@@ -2786,10 +2788,11 @@ static int lt_bind_mat(const TriPiGgufTensor *t, int32_t exp_out, int32_t exp_in
 static int lt_bind_mat_slice(const TriPiGgufTensor *t, int32_t row_off, int32_t n_rows, int32_t exp_in,
                              LtFrozenMat *dst, const char *label, char *err, size_t err_cap) {
     int64_t end_row = 0;
-    if (!t || !t->ptr || t->ndims != 2 || row_off < 0 || n_rows <= 0 ||
+    uint32_t eff = tripi_gguf_tensor_eff_ndims(t);
+    if (!t || !t->ptr || eff == 0u || eff > 2u || row_off < 0 || n_rows <= 0 ||
         (int64_t)t->dims[0] != (int64_t)exp_in ||
         __builtin_add_overflow((int64_t)row_off, (int64_t)n_rows, &end_row) ||
-        end_row > (int64_t)t->dims[1]) {
+        end_row > (int64_t)tripi_gguf_tensor_dim(t, 1u)) {
         lt_set_err(err, err_cap, "tripi_lora_train: fused tensor '%s' slice mismatch", label);
         return -1;
     }
@@ -3079,7 +3082,7 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
     const TriPiGgufTensor *t_emb = tripi_gguf_find_tensor(mt->gguf, "token_embd.weight");
     const TriPiGgufTensor *t_out = tripi_gguf_find_tensor(mt->gguf, "output.weight");
     if (!t_out) t_out = t_emb;
-    if (!t_emb || t_emb->ndims != 2 || (int64_t)t_emb->dims[0] != H_i64 ||
+    if (!t_emb || tripi_gguf_tensor_eff_ndims(t_emb) != 2u || (int64_t)t_emb->dims[0] != H_i64 ||
         t_emb->dims[1] == 0ULL || t_emb->dims[1] > (uint64_t)INT32_MAX) {
         lt_set_err(err, err_cap, "tripi_lora_train: missing or invalid token_embd.weight");
         goto fail;
@@ -3275,7 +3278,7 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
             mt->info.n_attn_layers++;
             const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_q.weight", l);
             int32_t q_out = q_dim;
-            if (fam == TRIPI_LORA_MODEL_HYBRID_GDN && tq && tq->ndims == 2) {
+            if (fam == TRIPI_LORA_MODEL_HYBRID_GDN && tq && tripi_gguf_tensor_eff_ndims(tq) == 2u) {
                 int64_t q2 = 0;
                 if (__builtin_mul_overflow((int64_t)q_dim, 2LL, &q2)) {
                     lt_set_err(err, err_cap, "tripi_lora_train: gated Q dimension overflow");
@@ -3636,7 +3639,7 @@ TriPiLoraModelTrainer *tripi_lora_model_create(const TriPiLoraModelConfig *cfg,
             const TriPiGgufTensor *to = tripi_gguf_find_tensor_fmt(mt->gguf, "blk.%d.attn_output.weight", l);
 
             int32_t q_out = q_dim;
-            if (fam == TRIPI_LORA_MODEL_HYBRID_GDN && tq && tq->ndims == 2 &&
+            if (fam == TRIPI_LORA_MODEL_HYBRID_GDN && tq && tripi_gguf_tensor_eff_ndims(tq) == 2u &&
                 (int64_t)tq->dims[1] == 2LL * (int64_t)q_dim) {
                 L->attn_q_gated = true;
                 q_out = 2 * q_dim;

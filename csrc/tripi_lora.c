@@ -621,13 +621,14 @@ static TriPiLoraAdapter *lora_open_gguf(const char *path, float scale_override,
         if (rc < 0) { free(t_a); free(t_b); tripi_gguf_close(g); return NULL; }
         if (rc == 0) continue;
 
-        if (t->ndims != 2 || t->dims[0] == 0 || t->dims[1] == 0) {
+        uint32_t eff = tripi_gguf_tensor_eff_ndims(t);
+        if (eff == 0u || eff > 2u || t->dims[0] == 0) {
             lora_set_err(err_buf, err_cap, "tripi_lora: GGUF tensor '%s' must be 2D non-empty", t->name);
             free(t_a); free(t_b); tripi_gguf_close(g); return NULL;
         }
         /* Promote fused GGUF ffn_up [2*FF, H] (e.g. FLUNG/Phi) to TRIPI_LORA_FFN_GATE_UP */
         if (slot == TRIPI_LORA_FFN_UP && expected_FF > 0 && is_b &&
-            t->dims[1] == (uint64_t)(2 * expected_FF)) {
+            tripi_gguf_tensor_dim(t, 1u) == (uint64_t)(2 * expected_FF)) {
             slot = TRIPI_LORA_FFN_GATE_UP;
         }
         size_t idx = (size_t)layer * TRIPI_LORA_SLOT_COUNT + (size_t)slot;
@@ -669,22 +670,26 @@ static TriPiLoraAdapter *lora_open_gguf(const char *path, float scale_override,
                 goto fail;
             }
             /* GGUF 2D layout: ta->dims = [K, r] (r rows of K), tb->dims = [r, N] (N rows of r) */
-            if (ta->dims[1] != tb->dims[0]) {
+            uint64_t ta_d0 = tripi_gguf_tensor_dim(ta, 0u);
+            uint64_t ta_d1 = tripi_gguf_tensor_dim(ta, 1u);
+            uint64_t tb_d0 = tripi_gguf_tensor_dim(tb, 0u);
+            uint64_t tb_d1 = tripi_gguf_tensor_dim(tb, 1u);
+            if (ta_d1 != tb_d0) {
                 lora_set_err(err_buf, err_cap,
                              "tripi_lora: GGUF rank mismatch at layer %d slot %d (A=[%llu,%llu] B=[%llu,%llu])",
                              l, s,
-                             (unsigned long long)ta->dims[0], (unsigned long long)ta->dims[1],
-                             (unsigned long long)tb->dims[0], (unsigned long long)tb->dims[1]);
+                             (unsigned long long)ta_d0, (unsigned long long)ta_d1,
+                             (unsigned long long)tb_d0, (unsigned long long)tb_d1);
                 goto fail;
             }
-            if (ta->dims[1] > 1024 || ta->dims[0] > INT_MAX || tb->dims[1] > INT_MAX) {
+            if (ta_d1 > 1024 || ta_d0 > INT_MAX || tb_d1 > INT_MAX) {
                 lora_set_err(err_buf, err_cap, "tripi_lora: GGUF dimension out of bounds at layer %d slot %d", l, s);
                 goto fail;
             }
 
-            int32_t rank    = (int32_t)ta->dims[1];
-            int32_t in_dim  = (int32_t)ta->dims[0];
-            int32_t out_dim = (int32_t)tb->dims[1];
+            int32_t rank    = (int32_t)ta_d1;
+            int32_t in_dim  = (int32_t)ta_d0;
+            int32_t out_dim = (int32_t)tb_d1;
             if (validate_slot_dims(l, s, in_dim, out_dim, expected_H, expected_FF, err_buf, err_cap) != 0) {
                 goto fail;
             }

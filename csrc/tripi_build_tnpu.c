@@ -1944,8 +1944,8 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
     if (use_gguf_small) {
         const TriPiGgufTensor *t_ple  = tripi_gguf_find_tensor(g_src, "per_layer_model_proj.weight");
         const TriPiGgufTensor *t_emb  = tripi_gguf_find_tensor(g_src, "token_embd.weight");
-        if (!t_ple || t_ple->ndims != 2 || (int)t_ple->dims[0] != H || (int)t_ple->dims[1] != NL * PLE ||
-            !t_emb || t_emb->ndims != 2 || (int)t_emb->dims[0] != H || (int)t_emb->dims[1] <= 0) {
+        if (!t_ple || !tripi_gguf_tensor_match_2d(t_ple, (uint64_t)H, (uint64_t)(NL * PLE)) ||
+            !t_emb || tripi_gguf_tensor_eff_ndims(t_emb) != 2u || (int)t_emb->dims[0] != H || (int)t_emb->dims[1] <= 0) {
             fprintf(stderr, "tripi-build-tnpu: Gemma-4 GGUF missing or mismatched per_layer_model_proj/token_embd\n");
             goto fail_g4;
         }
@@ -2078,7 +2078,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
             if (g4_append_gguf_vec_plus_scalar(g_src, tname, (size_t)H, 1.0f, &small_slab, &small_len, &small_cap, &ly->off_wv_ffw) != 0) goto fail_g4;
 
             const TriPiGgufTensor *tg_ff = tripi_gguf_find_tensor_fmt(g_src, "blk.%d.ffn_gate.weight", l);
-            if (tg_ff && tg_ff->ndims == 2 && tg_ff->dims[1] > 0) {
+            if (tg_ff && tripi_gguf_tensor_eff_ndims(tg_ff) == 2u && tg_ff->dims[1] > 0) {
                 ly->ff = (int)tg_ff->dims[1];
             }
 
@@ -2102,7 +2102,7 @@ static int build_gemma4_tnpu(const char *cache_dir, const char *gguf_override,
                 snprintf(tname, sizeof(tname), "blk.%d.attn_k_norm.weight", l);
                 if (g4_append_gguf_vec(g_src, tname, (size_t)ly->hd, &small_slab, &small_len, &small_cap, &ly->off_knw) != 0) goto fail_g4;
                 const TriPiGgufTensor *tq = tripi_gguf_find_tensor_fmt(g_src, "blk.%d.attn_q.weight", l);
-                if (!tq || tq->ndims != 2 || (int)tq->dims[0] != H || (int)tq->dims[1] != NH * ly->hd) {
+                if (!tq || !tripi_gguf_tensor_match_2d(tq, (uint64_t)H, (uint64_t)(NH * ly->hd))) {
                     fprintf(stderr, "tripi-build-tnpu: missing or invalid blk.%d.attn_q.weight shape in GGUF\n", l);
                     goto fail_g4;
                 }

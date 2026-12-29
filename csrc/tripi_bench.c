@@ -2923,7 +2923,7 @@ static int run_minilm_rerank_target_json(const BenchTarget *bt, const char *root
     for (size_t i = 0u; i < sizeof(kPoolerWNames) / sizeof(kPoolerWNames[0]); i++) {
         if (matched_head && strcmp(kPoolerWNames[i], matched_head) == 0) continue;
         const TriPiGgufTensor *pt = tripi_gguf_find_tensor(g, kPoolerWNames[i]);
-        if (!pt || !pt->ptr || pt->ndims != 2u || (int32_t)pt->dims[0] != H || (int32_t)pt->dims[1] != H) continue;
+        if (!pt || !pt->ptr || !tripi_gguf_tensor_match_2d(pt, (uint64_t)H, (uint64_t)H)) continue;
         if (bench_load_gguf_f32_tensor(g, kPoolerWNames[i], &pooler_w, &pw_elems) == 0 &&
             pw_elems == (size_t)H * (size_t)H) {
             if (bench_load_gguf_f32_tensor(g, kPoolerBNames[i], &pooler_b, &pb_elems) == 0 &&

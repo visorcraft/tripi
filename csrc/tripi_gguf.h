@@ -76,8 +76,8 @@ typedef struct {
 typedef struct {
     char          *name;
     uint32_t       name_len;
-    uint32_t       ndims;
-    uint64_t       dims[4];
+    uint32_t       ndims;     /* Canonical rank in [1..4]; trailing 1-dims stripped on open */
+    uint64_t       dims[4];   /* dims[0..ndims-1] > 0; unused trailing slots are 0 */
     int32_t        ggml_type;
     int32_t        shard_idx;
     int32_t        fd;
@@ -86,6 +86,37 @@ typedef struct {
     uint64_t       row_bytes;
     const uint8_t *ptr;
 } TriPiGgufTensor;
+
+/* Effective rank after stripping trailing singleton (=1) dimensions, >= 1 (0 if invalid). */
+static inline uint32_t tripi_gguf_tensor_eff_ndims(const TriPiGgufTensor *t) {
+    if (!t || t->ndims == 0u || t->ndims > 4u) return 0u;
+    uint32_t n = t->ndims;
+    while (n > 1u && t->dims[n - 1u] == 1ULL) n--;
+    return n;
+}
+
+/* Dimension d of tensor t, treating unused trailing dims (d >= ndims) as 1 (GGML semantics). */
+static inline uint64_t tripi_gguf_tensor_dim(const TriPiGgufTensor *t, uint32_t d) {
+    if (!t || d >= 4u || t->ndims == 0u || t->ndims > 4u) return 0ULL;
+    return (d < t->ndims) ? t->dims[d] : 1ULL;
+}
+
+/* Exact shape checks tolerating trailing 1-dims while rejecting non-1 extra dims fail-closed. */
+static inline bool tripi_gguf_tensor_match_1d(const TriPiGgufTensor *t, uint64_t d0) {
+    return tripi_gguf_tensor_eff_ndims(t) == 1u && t->dims[0] == d0;
+}
+
+static inline bool tripi_gguf_tensor_match_2d(const TriPiGgufTensor *t, uint64_t d0, uint64_t d1) {
+    uint32_t eff = tripi_gguf_tensor_eff_ndims(t);
+    if (eff == 0u || eff > 2u) return false;
+    return t->dims[0] == d0 && tripi_gguf_tensor_dim(t, 1u) == d1;
+}
+
+static inline bool tripi_gguf_tensor_match_3d(const TriPiGgufTensor *t, uint64_t d0, uint64_t d1, uint64_t d2) {
+    uint32_t eff = tripi_gguf_tensor_eff_ndims(t);
+    if (eff == 0u || eff > 3u) return false;
+    return t->dims[0] == d0 && tripi_gguf_tensor_dim(t, 1u) == d1 && tripi_gguf_tensor_dim(t, 2u) == d2;
+}
 
 typedef struct TriPiGguf TriPiGguf;
 

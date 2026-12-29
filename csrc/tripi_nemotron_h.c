@@ -1871,9 +1871,11 @@ static int nh_bind_weight_2d(
         nh_set_err(err_buf, err_cap, "Missing required GGUF tensor '%s'", name);
         return -1;
     }
-    if ((int32_t)t->dims[0] != expect_cols || (int32_t)t->dims[1] != expect_rows) {
-        nh_set_err(err_buf, err_cap, "Tensor '%s' shape [%llu,%llu] != expected [%d,%d]",
-                   name, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
+    if (expect_cols <= 0 || expect_rows <= 0 ||
+        !tripi_gguf_tensor_match_2d(t, (uint64_t)expect_cols, (uint64_t)expect_rows)) {
+        nh_set_err(err_buf, err_cap, "Tensor '%s' shape ndims=%u [%llu,%llu] != expected [%d,%d]",
+                   name, t->ndims, (unsigned long long)t->dims[0],
+                   (unsigned long long)tripi_gguf_tensor_dim(t, 1u),
                    expect_cols, expect_rows);
         return -2;
     }
@@ -1907,11 +1909,13 @@ static int nh_bind_weight_3d(
         nh_set_err(err_buf, err_cap, "Missing required 3D GGUF tensor '%s'", name);
         return -1;
     }
-    if ((int32_t)t->dims[0] != expect_cols || (int32_t)t->dims[1] != expect_rows ||
-        (int32_t)t->dims[2] != expect_exps) {
-        nh_set_err(err_buf, err_cap, "Tensor '%s' shape [%llu,%llu,%llu] != expected [%d,%d,%d]",
-                   name, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
-                   (unsigned long long)t->dims[2], expect_cols, expect_rows, expect_exps);
+    if (expect_cols <= 0 || expect_rows <= 0 || expect_exps <= 0 ||
+        !tripi_gguf_tensor_match_3d(t, (uint64_t)expect_cols, (uint64_t)expect_rows, (uint64_t)expect_exps)) {
+        nh_set_err(err_buf, err_cap, "Tensor '%s' shape ndims=%u [%llu,%llu,%llu] != expected [%d,%d,%d]",
+                   name, t->ndims, (unsigned long long)t->dims[0],
+                   (unsigned long long)tripi_gguf_tensor_dim(t, 1u),
+                   (unsigned long long)tripi_gguf_tensor_dim(t, 2u),
+                   expect_cols, expect_rows, expect_exps);
         return -2;
     }
     uint64_t need_bytes = (uint64_t)expect_exps * (uint64_t)expect_rows * (uint64_t)t->row_bytes;

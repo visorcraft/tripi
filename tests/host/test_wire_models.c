@@ -132,7 +132,11 @@ static void add_gguf_tensor(GgufTensorSpec *arr, int *n, const char *name,
     for (size_t i = 0; i < ne; i++) t->data[i] = next_f32(scale, bias);
 }
 
-static void write_synthetic_cascade3_gguf(const char *path) {
+/* pad_mode: 0 = native 1D/2D/3D, 1 = pad all tensors to 4D with trailing 1s (llama-quantize parity),
+ *           2 = pad to 4D + corrupt 2D blk.2.attn_q.weight with non-1 3rd dim [K,N,2,1],
+ *           3 = pad to 4D + corrupt 3D blk.1.ffn_up_exps.weight with non-1 4th dim [K,N,NE,2]. */
+static void write_synthetic_cascade3_gguf_ex(const char *path, int pad_mode) {
+    g_rng = 0x123456789abcdef0ULL;
     const uint32_t H = 16, V = 32, NL = 3;
     const uint32_t NH = 2, NKV = 1, HD = 8, ROPE_DIM = 4;
     const uint32_t SSM_INNER = 16, SSM_NH = 2, SSM_STATE = 4, SSM_CONV = 4, SSM_GRP = 1;
@@ -186,6 +190,24 @@ static void write_synthetic_cascade3_gguf(const char *path) {
     add_gguf_tensor(ts, &nt, "blk.2.attn_k.weight", 2, H, NKV * HD, 0, 0.08f, 0.0f);
     add_gguf_tensor(ts, &nt, "blk.2.attn_v.weight", 2, H, NKV * HD, 0, 0.08f, 0.0f);
     add_gguf_tensor(ts, &nt, "blk.2.attn_output.weight", 2, NH * HD, H, 0, 0.08f, 0.0f);
+
+    if (pad_mode >= 1) {
+        for (int i = 0; i < nt; i++) {
+            for (uint32_t d = ts[i].ndims; d < 4u; d++) ts[i].dims[d] = 1u;
+            ts[i].ndims = 4u;
+            if ((pad_mode == 2 && strcmp(ts[i].name, "blk.2.attn_q.weight") == 0) ||
+                (pad_mode == 3 && strcmp(ts[i].name, "blk.1.ffn_up_exps.weight") == 0)) {
+                uint32_t bad_axis = (pad_mode == 2) ? 2u : 3u;
+                ts[i].dims[bad_axis] = 2u;
+                size_t new_ne = ts[i].n_elems * 2u;
+                float *nd = (float *)realloc(ts[i].data, new_ne * sizeof(float));
+                CHECK(nd != NULL, "OOM corrupt tensor %s", ts[i].name);
+                memcpy(nd + ts[i].n_elems, nd, ts[i].n_elems * sizeof(float));
+                ts[i].data = nd;
+                ts[i].n_elems = new_ne;
+            }
+        }
+    }
 
     uint64_t off = 0;
     for (int i = 0; i < nt; i++) {
@@ -253,6 +275,10 @@ static void write_synthetic_cascade3_gguf(const char *path) {
         free(ts[i].data);
     }
     fclose(f);
+}
+
+static void write_synthetic_cascade3_gguf(const char *path) {
+    write_synthetic_cascade3_gguf_ex(path, 0);
 }
 
 /* ============================================================================
@@ -859,6 +885,48 @@ static void test_cascade3_engine_e2e(const char *tmp_dir) {
     free(out_ids);
 
     tripi_engine_destroy(eng);
+
+    /* Verify llama-quantize-style 4D-padded trailing-1 GGUF ([d0,1,1,1], [K,N,1,1], [K,N,NE,1])
+     * loads natively and produces 100% bit-exact logits/tokens vs the unpadded GGUF, while
+     * non-1 extra dimensions on 2D/3D weights fail closed! */
+    char pad_path[1088], bad2d_path[1088], bad3d_path[1088];
+    snprintf(pad_path, sizeof(pad_path), "%s.pad4d.gguf", gguf_path);
+    snprintf(bad2d_path, sizeof(bad2d_path), "%s.bad2d.gguf", gguf_path);
+    snprintf(bad3d_path, sizeof(bad3d_path), "%s.bad3d.gguf", gguf_path);
+    write_synthetic_cascade3_gguf_ex(pad_path, 1);
+    write_synthetic_cascade3_gguf_ex(bad2d_path, 2);
+    write_synthetic_cascade3_gguf_ex(bad3d_path, 3);
+
+    cfg.gguf_path = pad_path;
+    TriPiEngine *eng_pad = tripi_engine_create(&cfg);
+    CHECK(eng_pad != NULL, "tripi_engine_create failed on 4D-padded trailing-1 nemotron_h_moe GGUF");
+    if (eng_pad) {
+        float h_pad[16], logits_pad[32];
+        int32_t t0_p = -1, t1_p = -1;
+        CHECK(tripi_engine_prefill_ex(eng_pad, prompt, 4, 0, true, h_pad, &t0_p) == 0, "pad4d prefill");
+        CHECK(tripi_engine_step_ex(eng_pad, t0_p, 4, h_pad, &t1_p) == 0, "pad4d step");
+        CHECK(tripi_engine_logits(eng_pad, h_pad, logits_pad) == 0, "pad4d logits");
+        CHECK(t0_p == t0 && t1_p == t1, "pad4d tokens match unpadded (%d/%d vs %d/%d)", t0_p, t1_p, t0, t1);
+        for (int i = 0; i < 32; i++) {
+            CHECK(logits_pad[i] == logits[i], "pad4d logit[%d] bit-exact parity", i);
+        }
+        tripi_engine_destroy(eng_pad);
+    }
+
+    cfg.gguf_path = bad2d_path;
+    TriPiEngine *eng_b2 = tripi_engine_create(&cfg);
+    CHECK(eng_b2 == NULL, "2D weight with non-1 3rd dim [K,N,2,1] must fail closed");
+    if (eng_b2) tripi_engine_destroy(eng_b2);
+
+    cfg.gguf_path = bad3d_path;
+    TriPiEngine *eng_b3 = tripi_engine_create(&cfg);
+    CHECK(eng_b3 == NULL, "3D MoE weight with non-1 4th dim [K,N,NE,2] must fail closed");
+    if (eng_b3) tripi_engine_destroy(eng_b3);
+
+    unlink(pad_path);
+    unlink(bad2d_path);
+    unlink(bad3d_path);
+
     printf("[PASS] test_cascade3_engine_e2e\n");
     g_pass++;
 }

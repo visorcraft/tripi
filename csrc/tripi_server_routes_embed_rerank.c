@@ -177,8 +177,7 @@ static int p4_select_rerank_bert_head_and_pooler(
             continue;
         }
         const TriPiGgufTensor *pt = tripi_gguf_find_tensor(g, poolers[i].weight_name);
-        if (!pt || !pt->ptr || pt->ndims != 2u ||
-            (int32_t)pt->dims[0] != H || (int32_t)pt->dims[1] != H) {
+        if (!pt || !pt->ptr || !tripi_gguf_tensor_match_2d(pt, (uint64_t)H, (uint64_t)H)) {
             continue;
         }
         if (p4_load_gguf_f32_tensor(g, poolers[i].weight_name, &pooler_w, &pw_elems) == 0) {

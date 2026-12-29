@@ -703,7 +703,7 @@ static int check_existing_cache_provenance(const char *out_dir, const char *json
 }
 
 static inline bool gguf_is_2d(const TriPiGgufTensor *t) {
-    return t && t->ndims >= 2 && (t->ndims < 3 || t->dims[2] == 1) && (t->ndims < 4 || t->dims[3] == 1);
+    return tripi_gguf_tensor_eff_ndims(t) == 2u;
 }
 
 static bool check_tensor_2d_supported(const TriPiGgufTensor *t, const char *label,
@@ -812,8 +812,7 @@ static int run_moe_q4m(TriPiRuntime *rt, TriPiGguf *g, const char *out_dir, int 
             size_t exp_stride = 0;
             size_t slice_off = 0;
             if (t) {
-                if (!t->ptr || t->ndims != 3 ||
-                    (int)t->dims[0] != K_mat || (int)t->dims[1] != N_mat || (int)t->dims[2] != NE ||
+                if (!t->ptr || !tripi_gguf_tensor_match_3d(t, (uint64_t)K_mat, (uint64_t)N_mat, (uint64_t)NE) ||
                     !tripi_v4_row_type_supported(t->ggml_type, K_mat) ||
                     (t->nbytes % (uint64_t)NE) != 0) {
                     fprintf(stderr, "error: missing, incompatible shape, or unsupported type for blk.%d.ffn_%s_exps.weight\n",
@@ -825,8 +824,7 @@ static int run_moe_q4m(TriPiRuntime *rt, TriPiGguf *g, const char *out_dir, int 
                 src_type   = t->ggml_type;
                 exp_stride = (size_t)(t->nbytes / (uint64_t)NE);
             } else if (tgu) {
-                if (!tgu->ptr || tgu->ndims != 3 ||
-                    (int)tgu->dims[0] != K_mat || (int)tgu->dims[1] != 2 * N_mat || (int)tgu->dims[2] != NE ||
+                if (!tgu->ptr || !tripi_gguf_tensor_match_3d(tgu, (uint64_t)K_mat, (uint64_t)(2 * N_mat), (uint64_t)NE) ||
                     !tripi_v4_row_type_supported(tgu->ggml_type, K_mat) ||
                     (tgu->nbytes % (uint64_t)NE) != 0) {
                     fprintf(stderr, "error: incompatible fused blk.%d.ffn_gate_up_exps.weight\n", blk);

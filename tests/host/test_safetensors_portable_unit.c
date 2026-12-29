@@ -642,6 +642,119 @@ static void test_gguf_hardening_regressions(void) {
             tripi_gguf_close(g);
         }
 
+        /* 1b. Trailing-1 dimension normalization (llama-quantize 4D-padded GGUF parity)
+         *     plus fail-closed rejection of non-1 extra dimensions! */
+        {
+            ByteVec bp = {0};
+            bv_put(&bp, "GGUF", 4);
+            bv_u32(&bp, 3); /* version */
+            bv_u64(&bp, 8); /* n_tensors */
+            bv_u64(&bp, 1); /* n_kv */
+            bv_str(&bp, "general.architecture"); bv_u32(&bp, TRIPI_GGUF_TYPE_STRING); bv_str(&bp, "llama");
+
+            /* p1d: [4, 1, 1, 1] -> normalized ndims=1 [4], 4 f32 = 16 B @ 0 */
+            bv_str(&bp, "p1d"); bv_u32(&bp, 4); bv_u64(&bp, 4); bv_u64(&bp, 1); bv_u64(&bp, 1); bv_u64(&bp, 1); bv_u32(&bp, 0); bv_u64(&bp, 0);
+            /* pscalar: [1, 1, 1, 1] -> normalized ndims=1 [1] (never < 1), 1 f32 = 4 B @ 32 */
+            bv_str(&bp, "pscalar"); bv_u32(&bp, 4); bv_u64(&bp, 1); bv_u64(&bp, 1); bv_u64(&bp, 1); bv_u64(&bp, 1); bv_u32(&bp, 0); bv_u64(&bp, 32);
+            /* p2d: [3, 2, 1, 1] -> normalized ndims=2 [3, 2], 6 f32 = 24 B @ 64 */
+            bv_str(&bp, "p2d"); bv_u32(&bp, 4); bv_u64(&bp, 3); bv_u64(&bp, 2); bv_u64(&bp, 1); bv_u64(&bp, 1); bv_u32(&bp, 0); bv_u64(&bp, 64);
+            /* p3d: [2, 3, 4, 1] -> normalized ndims=3 [2, 3, 4], 24 f32 = 96 B @ 96 */
+            bv_str(&bp, "p3d"); bv_u32(&bp, 4); bv_u64(&bp, 2); bv_u64(&bp, 3); bv_u64(&bp, 4); bv_u64(&bp, 1); bv_u32(&bp, 0); bv_u64(&bp, 96);
+            /* p2d_1row: [4, 1] -> normalized ndims=1 [4], still matches match_2d(4, 1)! @ 192 */
+            bv_str(&bp, "p2d_1row"); bv_u32(&bp, 2); bv_u64(&bp, 4); bv_u64(&bp, 1); bv_u32(&bp, 0); bv_u64(&bp, 192);
+            /* bad_3d: [3, 2, 2, 1] -> normalized ndims=3 [3, 2, 2], non-1 3rd dim MUST fail 2D checks! 12 f32 = 48 B @ 224 */
+            bv_str(&bp, "bad_3d"); bv_u32(&bp, 4); bv_u64(&bp, 3); bv_u64(&bp, 2); bv_u64(&bp, 2); bv_u64(&bp, 1); bv_u32(&bp, 0); bv_u64(&bp, 224);
+            /* bad_4d_2d: [3, 2, 1, 2] -> ndims=4 [3, 2, 1, 2], non-1 4th dim MUST fail 2D & 3D checks! 12 f32 = 48 B @ 288 */
+            bv_str(&bp, "bad_4d_2d"); bv_u32(&bp, 4); bv_u64(&bp, 3); bv_u64(&bp, 2); bv_u64(&bp, 1); bv_u64(&bp, 2); bv_u32(&bp, 0); bv_u64(&bp, 288);
+            /* bad_4d_3d: [2, 3, 4, 2] -> ndims=4 [2, 3, 4, 2], non-1 4th dim MUST fail 3D checks! 48 f32 = 192 B @ 352 */
+            bv_str(&bp, "bad_4d_3d"); bv_u32(&bp, 4); bv_u64(&bp, 2); bv_u64(&bp, 3); bv_u64(&bp, 4); bv_u64(&bp, 2); bv_u32(&bp, 0); bv_u64(&bp, 352);
+            bv_pad32(&bp);
+
+            float pdata[160];
+            for (int i = 0; i < 160; i++) pdata[i] = (float)(i + 1);
+            /* Place 1..6 at byte offset 64 (float index 16) for p2d transpose verification */
+            for (int i = 0; i < 6; i++) pdata[16 + i] = (float)(i + 1);
+            bv_put(&bp, pdata, 544); /* covers [0..544) */
+
+            char ppath[512];
+            snprintf(ppath, sizeof(ppath), "%s/padded_trailing1.gguf", dir);
+            CHECK(write_file_bytes(ppath, bp.data, bp.len) == 0, "write padded_trailing1.gguf");
+            bv_free(&bp);
+
+            TriPiGguf *gp = tripi_gguf_open(ppath);
+            CHECK(gp != NULL, "padded_trailing1.gguf opens");
+            if (gp) {
+                const TriPiGgufTensor *t_p1  = tripi_gguf_find_tensor(gp, "p1d");
+                const TriPiGgufTensor *t_sc  = tripi_gguf_find_tensor(gp, "pscalar");
+                const TriPiGgufTensor *t_p2  = tripi_gguf_find_tensor(gp, "p2d");
+                const TriPiGgufTensor *t_p3  = tripi_gguf_find_tensor(gp, "p3d");
+                const TriPiGgufTensor *t_1r  = tripi_gguf_find_tensor(gp, "p2d_1row");
+                const TriPiGgufTensor *t_b3  = tripi_gguf_find_tensor(gp, "bad_3d");
+                const TriPiGgufTensor *t_b42 = tripi_gguf_find_tensor(gp, "bad_4d_2d");
+                const TriPiGgufTensor *t_b43 = tripi_gguf_find_tensor(gp, "bad_4d_3d");
+
+                CHECK(t_p1 && t_p1->ndims == 1u && t_p1->dims[0] == 4u && t_p1->dims[1] == 0u &&
+                      tripi_gguf_tensor_match_1d(t_p1, 4u) && tripi_gguf_tensor_match_2d(t_p1, 4u, 1u) &&
+                      !tripi_gguf_tensor_match_2d(t_p1, 4u, 2u),
+                      "1D padded [4,1,1,1] normalized to ndims=1");
+                CHECK(t_sc && t_sc->ndims == 1u && t_sc->dims[0] == 1u &&
+                      tripi_gguf_tensor_match_1d(t_sc, 1u),
+                      "scalar [1,1,1,1] normalized to ndims=1 (never 0)");
+                CHECK(t_p2 && t_p2->ndims == 2u && t_p2->dims[0] == 3u && t_p2->dims[1] == 2u && t_p2->dims[2] == 0u &&
+                      tripi_gguf_tensor_match_2d(t_p2, 3u, 2u) && tripi_gguf_tensor_match_3d(t_p2, 3u, 2u, 1u) &&
+                      !tripi_gguf_tensor_match_1d(t_p2, 3u),
+                      "2D padded [3,2,1,1] normalized to ndims=2");
+                CHECK(t_p3 && t_p3->ndims == 3u && t_p3->dims[0] == 2u && t_p3->dims[1] == 3u &&
+                      t_p3->dims[2] == 4u && t_p3->dims[3] == 0u &&
+                      tripi_gguf_tensor_match_3d(t_p3, 2u, 3u, 4u) && !tripi_gguf_tensor_match_2d(t_p3, 2u, 3u),
+                      "3D padded [2,3,4,1] normalized to ndims=3");
+                CHECK(t_1r && t_1r->ndims == 1u && tripi_gguf_tensor_match_2d(t_1r, 4u, 1u) &&
+                      !tripi_gguf_tensor_match_2d(t_1r, 4u, 2u),
+                      "genuine 1-row [4,1] matches 2D(4,1) cleanly");
+
+                /* Non-1 extra dimensions MUST fail closed! */
+                CHECK(t_b3 && t_b3->ndims == 3u && t_b3->dims[2] == 2u &&
+                      !tripi_gguf_tensor_match_2d(t_b3, 3u, 2u),
+                      "non-1 3rd dim [3,2,2,1] rejected by 2D matcher");
+                CHECK(t_b42 && t_b42->ndims == 4u && t_b42->dims[3] == 2u &&
+                      !tripi_gguf_tensor_match_2d(t_b42, 3u, 2u) && !tripi_gguf_tensor_match_3d(t_b42, 3u, 2u, 1u),
+                      "non-1 4th dim [3,2,1,2] rejected by 2D & 3D matchers");
+                CHECK(t_b43 && t_b43->ndims == 4u && t_b43->dims[3] == 2u &&
+                      !tripi_gguf_tensor_match_3d(t_b43, 2u, 3u, 4u),
+                      "non-1 4th dim [2,3,4,2] rejected by 3D matcher");
+
+                /* Dequant + transpose parity on padded 2D and fail-closed on padded 1D/3D/non-1 4D */
+                size_t ptr = 0, ptc = 0, pne = 0;
+                float *pft2 = tripi_gguf_alloc_f32_transpose(gp, "p2d", &ptr, &ptc);
+                CHECK(pft2 != NULL && ptr == 3 && ptc == 2, "padded [3,2,1,1] transpose succeeded");
+                if (pft2) {
+                    const float exp2[6] = { 1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f };
+                    for (int i = 0; i < 6; i++) CHECK(pft2[i] == exp2[i], "padded 2D transpose val[%d]", i);
+                    free(pft2);
+                }
+                float *pf3 = tripi_gguf_alloc_f32(gp, "p3d", &pne);
+                CHECK(pf3 != NULL && pne == 24u, "padded 3D [2,3,4,1] alloc_f32 succeeds");
+                free(pf3);
+                CHECK(tripi_gguf_alloc_f32_transpose(gp, "p1d", &ptr, &ptc) == NULL, "padded 1D transpose rejected");
+                CHECK(tripi_gguf_alloc_f32_transpose(gp, "p3d", &ptr, &ptc) == NULL, "padded 3D transpose rejected");
+                CHECK(tripi_gguf_alloc_f32_transpose(gp, "bad_3d", &ptr, &ptc) == NULL, "non-1 3D transpose rejected");
+                CHECK(tripi_gguf_alloc_f32_transpose(gp, "bad_4d_2d", &ptr, &ptc) == NULL, "non-1 4D transpose rejected");
+
+                /* Hand-constructed unnormalized TriPiGgufTensor helper parity */
+                TriPiGgufTensor raw4;
+                memset(&raw4, 0, sizeof(raw4));
+                raw4.ndims = 4u; raw4.dims[0] = 8u; raw4.dims[1] = 4u; raw4.dims[2] = 1u; raw4.dims[3] = 1u;
+                CHECK(tripi_gguf_tensor_eff_ndims(&raw4) == 2u && tripi_gguf_tensor_match_2d(&raw4, 8u, 4u),
+                      "inline helper normalizes hand-built 4D-padded struct");
+                raw4.dims[3] = 2u;
+                CHECK(tripi_gguf_tensor_eff_ndims(&raw4) == 4u && !tripi_gguf_tensor_match_2d(&raw4, 8u, 4u),
+                      "inline helper rejects non-1 4th dim on hand-built struct");
+
+                tripi_gguf_close(gp);
+            }
+            unlink(ppath);
+        }
+
         /* 2. Symlink-to-regular allowed (HF cache / shared shards), FIFO & symlink-to-FIFO/dir rejected */
         char sym_path[512], fifo_path[512], sym_fifo[512], sym_dir[512];
         snprintf(sym_path, sizeof(sym_path), "%s/link.gguf", dir);

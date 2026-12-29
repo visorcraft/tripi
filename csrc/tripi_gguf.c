@@ -425,6 +425,13 @@ static int parse_shard(TriPiGguf *g, int sidx, int parse_meta) {
                 return -1;
             }
         }
+        /* Normalize trailing singleton (=1) dimensions to canonical rank >= 1
+         * (llama.cpp/GGML parity for stock llama-quantize 4D-padded descriptors
+         * such as [d0,1,1,1], [K,N,1,1], [K,N,NE,1]). */
+        while (t->ndims > 1u && t->dims[t->ndims - 1u] == 1ULL) {
+            t->dims[t->ndims - 1u] = 0ULL;
+            t->ndims--;
+        }
         uint32_t gt = 0;
         uint64_t rel_off = 0;
         if (br_u32(&r, &gt) != 0 || br_u64(&r, &rel_off) != 0 || gt > (uint32_t)INT32_MAX) {
@@ -1175,7 +1182,7 @@ float *tripi_gguf_alloc_f32_fmt(const TriPiGguf *g, size_t *out_ne, const char *
 
 float *tripi_gguf_alloc_f32_transpose(const TriPiGguf *g, const char *name, size_t *out_rows, size_t *out_cols) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
-    if (!t || t->ndims != 2) return NULL;
+    if (!t || tripi_gguf_tensor_eff_ndims(t) != 2u) return NULL;
     /* In GGUF, dims[0] is fastest-varying (cols), dims[1] is rows (shape in C/NumPy is [dims[1], dims[0]]). */
     if (t->dims[0] == 0 || t->dims[1] == 0 ||
         t->dims[0] > (uint64_t)SIZE_MAX || t->dims[1] > (uint64_t)SIZE_MAX) {

@@ -286,7 +286,7 @@ static int dr_gguf_cat_q8(const TriPiGguf *gf, const char *const *names, int n_n
     int total_N = 0, K = 0;
     for (int i = 0; i < n_names; i++) {
         const TriPiGgufTensor *t = tripi_gguf_find_tensor(gf, names[i]);
-        if (!t || t->ndims < 2) return -1;
+        if (!t || tripi_gguf_tensor_eff_ndims(t) != 2u) return -1;
         if (i == 0) K = (int)t->dims[0];
         else if ((int)t->dims[0] != K) return -1;
         total_N += (row_ids_opt && n_names == 1) ? n_rows_opt : (int)t->dims[1];

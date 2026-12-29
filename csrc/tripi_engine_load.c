@@ -868,19 +868,14 @@ static int init_moe_loopres(TriPiEngine *eng, int nl, int H) {
         fprintf(stderr, "tripi_engine: error: missing required LoopRes router tensors in GGUF\n");
         return -1;
     }
-    if (t_nk->ndims != 1 || (int64_t)t_nk->dims[0] != H ||
-        t_kl->ndims != 2 || (int64_t)t_kl->dims[0] != H || (int64_t)t_kl->dims[1] != num_key_ids ||
-        t_wp->ndims != 3 || (int64_t)t_wp->dims[0] != H || (int64_t)t_wp->dims[1] != num_sites || (int64_t)t_wp->dims[2] != num_pass_slots) {
+    if (!tripi_gguf_tensor_match_1d(t_nk, (uint64_t)H) ||
+        !tripi_gguf_tensor_match_2d(t_kl, (uint64_t)H, (uint64_t)num_key_ids) ||
+        !tripi_gguf_tensor_match_3d(t_wp, (uint64_t)H, (uint64_t)num_sites, (uint64_t)num_pass_slots)) {
         fprintf(stderr, "tripi_engine: error: LoopRes core tensor shape mismatch\n");
         return -1;
     }
-    bool rb_ok = (t_rb->ndims == 3 &&
-                  (int64_t)t_rb->dims[0] == num_rel_slots &&
-                  (int64_t)t_rb->dims[1] == num_heads &&
-                  (int64_t)t_rb->dims[2] == num_sites) ||
-                 (num_heads == 1 && t_rb->ndims == 2 &&
-                  (int64_t)t_rb->dims[0] == num_rel_slots &&
-                  (int64_t)t_rb->dims[1] == num_sites);
+    bool rb_ok = tripi_gguf_tensor_match_3d(t_rb, (uint64_t)num_rel_slots, (uint64_t)num_heads, (uint64_t)num_sites) ||
+                 (num_heads == 1 && tripi_gguf_tensor_match_2d(t_rb, (uint64_t)num_rel_slots, (uint64_t)num_sites));
     if (!rb_ok) {
         fprintf(stderr, "tripi_engine: error: loopres.rel_bias.weight shape mismatch\n");
         return -1;
@@ -895,9 +890,9 @@ static int init_moe_loopres(TriPiEngine *eng, int nl, int H) {
             fprintf(stderr, "tripi_engine: error: missing LoopRes query_rank=%lld tensors in GGUF\n", (long long)query_rank);
             return -1;
         }
-        if (t_nq->ndims != 1 || (int64_t)t_nq->dims[0] != H ||
-            t_aq->ndims != 3 || (int64_t)t_aq->dims[0] != H || (int64_t)t_aq->dims[1] != query_rank || (int64_t)t_aq->dims[2] != num_sites ||
-            t_bq->ndims != 3 || (int64_t)t_bq->dims[0] != query_rank || (int64_t)t_bq->dims[1] != H || (int64_t)t_bq->dims[2] != num_sites) {
+        if (!tripi_gguf_tensor_match_1d(t_nq, (uint64_t)H) ||
+            !tripi_gguf_tensor_match_3d(t_aq, (uint64_t)H, (uint64_t)query_rank, (uint64_t)num_sites) ||
+            !tripi_gguf_tensor_match_3d(t_bq, (uint64_t)query_rank, (uint64_t)H, (uint64_t)num_sites)) {
             fprintf(stderr, "tripi_engine: error: LoopRes query tensor shape mismatch\n");
             return -1;
         }
@@ -1193,9 +1188,9 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             const TriPiGgufTensor *ta   = tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_alpha.weight", l);
             const TriPiGgufTensor *tb   = tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_beta.weight", l);
             const TriPiGgufTensor *tba  = (!ta || !tb) ? tripi_gguf_find_tensor_fmt(g, "blk.%d.ssm_beta_alpha.weight", l) : NULL;
-            if (((!tqkv || !tgat) && (!tqz || tqz->ndims != 2 || (int)tqz->dims[0] != H || (int)tqz->dims[1] != gdn_c + gdn_z)) ||
+            if (((!tqkv || !tgat) && (!tqz || !tripi_gguf_tensor_match_2d(tqz, (uint64_t)H, (uint64_t)(gdn_c + gdn_z)))) ||
                 !tout ||
-                ((!ta || !tb) && (!tba || tba->ndims != 2 || (int)tba->dims[0] != H || (int)tba->dims[1] != 2 * gdn_nv))) {
+                ((!ta || !tb) && (!tba || !tripi_gguf_tensor_match_2d(tba, (uint64_t)H, (uint64_t)(2 * gdn_nv))))) {
                 goto fail_pbatch;
             }
             if (tqkv && tgat) {

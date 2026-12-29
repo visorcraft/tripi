@@ -1704,8 +1704,8 @@ static float *gguf_tensor_to_f32_copy(TriPiBertEncoder *e, const TriPiGguf *g, c
 static bool bind_gguf_mat(const TriPiGguf *g, const char *name, int32_t rows, int32_t cols,
                           TriPiBertMatrix *out, char *err_buf, size_t err_cap) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, name);
-    if (!t || !t->ptr || t->ndims != 2u ||
-        (int32_t)t->dims[0] != cols || (int32_t)t->dims[1] != rows) {
+    if (!t || !t->ptr || rows <= 0 || cols <= 0 ||
+        !tripi_gguf_tensor_match_2d(t, (uint64_t)cols, (uint64_t)rows)) {
         set_err(err_buf, err_cap, "GGUF missing or mismatched 2D tensor '%s' (expected [%d, %d])",
                 name, cols, rows);
         return false;

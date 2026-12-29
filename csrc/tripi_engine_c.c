@@ -1463,10 +1463,7 @@ static int eng_check_gguf_tok_vocab(const TriPiGguf *g, int64_t *out_vocab, char
 }
 
 static uint32_t eng_tensor_eff_ndims(const TriPiGgufTensor *t) {
-    if (!t || t->ndims == 0 || t->ndims > 4u) return 0u;
-    uint32_t n = t->ndims;
-    while (n > 1u && t->dims[n - 1u] == 1u) n--;
-    return n;
+    return tripi_gguf_tensor_eff_ndims(t);
 }
 
 static int eng_check_tensor_1d_norm(const TriPiGguf *g, const char *name, bool required,
@@ -1477,7 +1474,7 @@ static int eng_check_tensor_1d_norm(const TriPiGguf *g, const char *name, bool r
         snprintf(err, err_cap, "missing required 1D tensor '%s'", name);
         return -1;
     }
-    if (!t->ptr || t->nbytes == 0 || eng_tensor_eff_ndims(t) != 1 || t->dims[0] != exp_d0) {
+    if (!t->ptr || t->nbytes == 0 || !tripi_gguf_tensor_match_1d(t, exp_d0)) {
         snprintf(err, err_cap, "tensor '%s' shape mismatch (ndims=%u d0=%llu expected [%llu])",
                  name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)exp_d0);
         return -1;
@@ -1506,16 +1503,18 @@ static int eng_check_tensor_2d_weight(const TriPiGguf *g, const char *name, bool
         snprintf(err, err_cap, "missing required 2D tensor '%s'", name);
         return -1;
     }
-    if (!t->ptr || t->nbytes == 0 || eng_tensor_eff_ndims(t) != 2 || t->dims[0] != exp_k ||
-        (allow_ge_n ? (t->dims[1] < exp_n) : (t->dims[1] != exp_n))) {
+    uint32_t eff = eng_tensor_eff_ndims(t);
+    uint64_t d1  = tripi_gguf_tensor_dim(t, 1u);
+    if (!t->ptr || t->nbytes == 0 || eff == 0u || eff > 2u || t->dims[0] != exp_k ||
+        (allow_ge_n ? (d1 < exp_n) : (d1 != exp_n))) {
         snprintf(err, err_cap, "tensor '%s' shape mismatch (ndims=%u [%llu,%llu] expected [%llu,%s%llu])",
-                 name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)t->dims[1],
+                 name, t->ndims, (unsigned long long)t->dims[0], (unsigned long long)d1,
                  (unsigned long long)exp_k, allow_ge_n ? ">=" : "", (unsigned long long)exp_n);
         return -1;
     }
-    if (allow_ge_n && t->dims[1] > ENG_VAL_MAX_VOCAB) {
+    if (allow_ge_n && d1 > ENG_VAL_MAX_VOCAB) {
         snprintf(err, err_cap, "tensor '%s' rows=%llu exceeds maximum (%d)",
-                 name, (unsigned long long)t->dims[1], ENG_VAL_MAX_VOCAB);
+                 name, (unsigned long long)d1, ENG_VAL_MAX_VOCAB);
         return -1;
     }
     bool tok_ok = untied_embd ? eng_v4_embd_type_supported(t->ggml_type, exp_k)
@@ -1533,7 +1532,7 @@ static int eng_check_tensor_2d_weight(const TriPiGguf *g, const char *name, bool
         return -1;
     }
     uint64_t row_b = (exp_k / be) * (uint64_t)bb;
-    if (row_b == 0 || t->dims[1] > UINT64_MAX / row_b || row_b * t->dims[1] > t->nbytes) {
+    if (row_b == 0 || d1 > UINT64_MAX / row_b || row_b * d1 > t->nbytes) {
         snprintf(err, err_cap, "tensor '%s' byte size mismatch (nbytes=%llu)",
                  name, (unsigned long long)t->nbytes);
         return -1;

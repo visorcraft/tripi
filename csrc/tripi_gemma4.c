@@ -440,8 +440,9 @@ static uint8_t *mmap_readonly_file(const char *path, size_t *out_sz) {
 static int extract_gguf_q8_slice(const TriPiGgufTensor *t, int r0, int n_rows, int K,
                                  int8_t *out_wq, uint16_t *out_ws) {
     if (!t || !t->ptr || r0 < 0 || n_rows <= 0 || K <= 0) return -1;
-    if (t->ndims < 2 || t->dims[0] != (uint64_t)K ||
-        (uint64_t)r0 + (uint64_t)n_rows > t->dims[1]) return -1;
+    uint32_t eff = tripi_gguf_tensor_eff_ndims(t);
+    if (eff == 0u || eff > 2u || t->dims[0] != (uint64_t)K ||
+        (uint64_t)r0 + (uint64_t)n_rows > tripi_gguf_tensor_dim(t, 1u)) return -1;
     if (!tripi_v4_row_type_supported(t->ggml_type, K)) return -1;
     uint32_t bs = 0, tb = 0;
     if (tripi_ggml_type_info(t->ggml_type, NULL, &bs, &tb) != 0 || bs == 0 || (uint32_t)K % bs != 0) return -1;
@@ -1815,7 +1816,7 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
     const TriPiGgufTensor *ple = tripi_gguf_find_tensor(gguf, "per_layer_token_embd.weight");
     const TriPiGgufTensor *on  = tripi_gguf_find_tensor(gguf, "output_norm.weight");
     if (!emb || !ple || !on || !emb->ptr || !ple->ptr || r->info.vocab <= 0 ||
-        emb->ndims < 2 || ple->ndims < 2 ||
+        tripi_gguf_tensor_eff_ndims(emb) != 2u || tripi_gguf_tensor_eff_ndims(ple) != 2u ||
         emb->dims[0] != (uint64_t)r->H || emb->dims[1] != (uint64_t)r->info.vocab ||
         ple->dims[1] != (uint64_t)r->info.vocab ||
         ple->dims[0] < (uint64_t)(r->nl * r->PLE) || ple->dims[0] > (uint64_t)INT32_MAX ||
