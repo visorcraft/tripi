@@ -652,6 +652,17 @@ class RouterHarness:
         self.rep1.stop()
         self.rep2.stop()
 
+    def wait_connections_idle(self, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.router_srv.active_connections == 0:
+                return
+            time.sleep(0.005)
+        raise AssertionError(
+            f"router connections did not drain to 0 within {timeout:.2f}s "
+            f"(active={self.router_srv.active_connections})"
+        )
+
     def request_json(
         self,
         method: str,
@@ -1422,6 +1433,8 @@ class TestReplicaRouter(unittest.TestCase):
                     self.logger = h.logger
                     self.ckpt_migrator = h.router_srv.ckpt_migrator
                     self._conn_sem = threading.BoundedSemaphore(h.cfg.max_concurrent_connections)
+                    self._conn_lock = threading.Lock()
+                    self._active_connections = 0
                     http.server.HTTPServer.__init__(self, ("127.0.0.1", 0), HeaderDisconnectHandler)
 
             hd_srv = HeaderDisconnectServer()
@@ -1981,12 +1994,17 @@ class TestReplicaRouter(unittest.TestCase):
                             d = s.recv(4096)
                         except socket.timeout:
                             break
+                        except ConnectionResetError:
+                            if chunks:
+                                break
+                            raise
                         if not d:
                             break
                         chunks.append(d)
                     return b"".join(chunks)
                 finally:
                     s.close()
+                    h.wait_connections_idle()
 
             # 14a. Bounded concurrent connections semaphore (max_concurrent_connections=2 -> 3rd gets 503!)
             gate = threading.Event()
@@ -2014,11 +2032,13 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertTrue(ev1.wait(timeout=3.0))
             self.assertTrue(ev2.wait(timeout=3.0))
             try:
+                self.assertEqual(h.router_srv.active_connections, 2)
                 st3, rh3, body3 = h.request_json("GET", "/health", timeout=2.0)
                 self.assertEqual(st3, 503)
                 self.assertEqual(rh3.get("retry-after"), "1")
                 self.assertEqual(body3["error"]["code"], "too_many_connections")
                 self.assertGreaterEqual(h.pool.connection_rejects, 1)
+                self.assertEqual(h.router_srv.active_connections, 2)
             finally:
                 gate.set()
                 t1.join(timeout=3.0)
@@ -2029,10 +2049,12 @@ class TestReplicaRouter(unittest.TestCase):
                     h.ctrl2.block_gate = None
             self.assertEqual(held_rcs, [200, 200])
 
-            # Wait briefly for semaphore release, then confirm normal requests succeed
-            time.sleep(0.05)
+            # Wait deterministically for worker threads to release connection slots,
+            # then confirm normal requests succeed.
+            h.wait_connections_idle()
             st_after, _, _ = h.request_json("GET", "/health")
             self.assertEqual(st_after, 200)
+            h.wait_connections_idle()
 
             # 14b. Client socket read timeout: slowloris headers & slow body time out promptly
             t0 = time.monotonic()
@@ -2044,6 +2066,7 @@ class TestReplicaRouter(unittest.TestCase):
             finally:
                 s_hdr.close()
             self.assertLess(time.monotonic() - t0, 1.5, "slowloris headers did not time out promptly")
+            h.wait_connections_idle()
 
             t0 = time.monotonic()
             s_body = socket.create_connection((h.host, h.port), timeout=2.0)
@@ -2066,6 +2089,7 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 1.5, "slow body did not time out promptly")
             self.assertTrue(raw_to.startswith(b"HTTP/1.1 408 "), f"expected 408, got {raw_to!r}")
             self.assertIn(b"request_timeout", raw_to)
+            h.wait_connections_idle()
 
             # 14c. Chunked transfer trailer caps (valid <=32 lines OK; >32 lines -> 431; >16KiB -> 431)
             chunk_payload = b'{"model":"model-a"}'
@@ -2110,6 +2134,7 @@ class TestReplicaRouter(unittest.TestCase):
                     headers={"X-TriPi-Ckpt-Handle": "../bad/handle"},
                 )
                 self.assertEqual(st_inv, 400)
+                h.wait_connections_idle()
             raw_dup_h = raw_exchange(
                 b"POST /v1/chat/completions HTTP/1.1\r\n"
                 b"Host: 127.0.0.1\r\n"
@@ -2120,7 +2145,8 @@ class TestReplicaRouter(unittest.TestCase):
             self.assertTrue(raw_dup_h.startswith(b"HTTP/1.1 400 "), raw_dup_h)
             self.assertIn(b"duplicate_handle", raw_dup_h)
 
-            time.sleep(0.05)
+            h.wait_connections_idle()
+            self.assertEqual(h.router_srv.active_connections, 0)
             leaked_watchers = [
                 t for t in threading.enumerate() if t.name == "tripi-client-cancel-watch" and t.is_alive()
             ]

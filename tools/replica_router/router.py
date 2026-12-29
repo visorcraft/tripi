@@ -2026,11 +2026,45 @@ class ReplicaRouterServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.logger = logger
         self.ckpt_migrator = CheckpointMigrator(cfg, logger)
         self._conn_sem = threading.BoundedSemaphore(cfg.max_concurrent_connections)
+        self._conn_lock = threading.Lock()
+        self._active_connections = 0
         super().__init__(server_address, ReplicaRouterHandler)
 
-    def process_request(self, request: Any, client_address: Any) -> None:
+    @property
+    def active_connections(self) -> int:
+        lock = getattr(self, "_conn_lock", None)
+        if lock is None:
+            return 0
+        with lock:
+            return int(getattr(self, "_active_connections", 0))
+
+    def _try_acquire_connection_slot(self) -> bool:
         sem = getattr(self, "_conn_sem", None)
-        if sem is not None and not sem.acquire(blocking=False):
+        if sem is None:
+            return True
+        lock = getattr(self, "_conn_lock", None)
+        if lock is None:
+            return bool(sem.acquire(blocking=False))
+        with lock:
+            if not sem.acquire(blocking=False):
+                return False
+            self._active_connections = int(getattr(self, "_active_connections", 0)) + 1
+            return True
+
+    def _release_connection_slot(self) -> None:
+        sem = getattr(self, "_conn_sem", None)
+        if sem is None:
+            return
+        lock = getattr(self, "_conn_lock", None)
+        if lock is None:
+            sem.release()
+            return
+        with lock:
+            sem.release()
+            self._active_connections = max(0, int(getattr(self, "_active_connections", 0)) - 1)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._try_acquire_connection_slot():
             self.replica_pool.inc_connection_rejects()
             try:
                 request.settimeout(1.0)
@@ -2055,18 +2089,15 @@ class ReplicaRouterServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         try:
             super().process_request(request, client_address)
         except BaseException:
-            if sem is not None:
-                sem.release()
+            self._release_connection_slot()
             self.shutdown_request(request)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
-        sem = getattr(self, "_conn_sem", None)
         try:
             super().process_request_thread(request, client_address)
         finally:
-            if sem is not None:
-                sem.release()
+            self._release_connection_slot()
 
 
 class ReplicaRouterHandler(http.server.BaseHTTPRequestHandler):
