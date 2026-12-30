@@ -302,6 +302,9 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
     TRIPI_BIND_RAW(out->stats_summary,       dl, "tripi_stats_summary");
     TRIPI_BIND_RAW(out->stats_result_free,   dl, "tripi_stats_result_free");
     TRIPI_BIND_RAW(out->stats_top_terms,     dl, "tripi_stats_top_terms");
+    TRIPI_BIND_RAW(out->ctx_has_bm25,        dl, "tripi_recall_ctx_has_bm25");
+    TRIPI_BIND_RAW(out->bulk_load_flat_v2,   dl, "tripi_recall_bulk_load_flat_v2");
+    TRIPI_BIND_RAW(out->query_flat_v2,       dl, "tripi_recall_query_flat_v2");
     if (!out->init || !out->free_idx || !out->bulk_load_flat || !out->query_flat_ex || !out->result_free) {
         bind_set_err(err, err_cap, "libtripi_recall.so missing required symbols");
         memset(out, 0, sizeof(*out));

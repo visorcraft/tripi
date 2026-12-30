@@ -119,7 +119,7 @@ void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, c
 }
 
 /* ============================================================================
- * Faithful File-Persisted In-Process MongrelDB v0.70.4 ABI Test Engine
+ * Faithful File-Persisted In-Process MongrelDB v0.71.0 ABI Test Engine
  * (exported via -rdynamic and resolved by tripi_recall_plan + tripi_recall via "@self")
  * ============================================================================ */
 #define MDB_OK                   0
@@ -429,7 +429,7 @@ void mongreldb_database_free(void *vdb) {
     }
     free(db);
 }
-char *mongreldb_build_info(void) { return strdup("mock-mongreldb-v0.70.4"); }
+char *mongreldb_build_info(void) { return strdup("mock-mongreldb-v0.71.0"); }
 void  mongreldb_free_string(char *s) { free(s); }
 
 static atomic_int g_inject_bulk_load_fail = 0;
@@ -2511,6 +2511,11 @@ static void test_v203_subpath_reindex_atomic_replace_prune_and_sync_err(const ch
         CHECK(rc < 0, "C-E2: read-only db_dir MUST propagate sync failure (got rc=%d)", rc);
         CHECK(chmod(db_dir, 0755) == 0, "C-E2: restore chmod 0755 db_dir");
         CHECK(tripi_recall_store_sync(rs) == 0, "C-E2: sync succeeds after restoring db_dir permissions");
+        /* Legacy pre-0.71.0 library (no mongreldb_table_search_v2): BM25 opt-in must fail closed (-ENOTSUP) */
+        CHECK(!tripi_recall_store_has_bm25_index(rs) && !tripi_recall_store_bm25_enabled(rs),
+              "BM25: non-v2 library must report has_bm25_index=false & bm25_enabled=false");
+        CHECK(tripi_recall_store_set_bm25(rs, true) == -ENOTSUP,
+              "BM25: enabling BM25 on non-v2 library must fail closed (-ENOTSUP)");
     }
 
     tripi_recall_store_close(rs);

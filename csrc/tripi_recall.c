@@ -1,5 +1,5 @@
 /*
- * tripi_recall.c - Low-level C fast path for TriPi Cortex-A520 MongrelDB v0.70.4 Recall.
+ * tripi_recall.c - Low-level C fast path for TriPi Cortex-A520 MongrelDB v0.71.0 Recall.
  *
  * Eliminates Python ctypes per-row struct marshalling during bulk ingest and query
  * decoding by driving `libmongreldb.so` directly via `dlopen` in compiled C, with
@@ -26,7 +26,7 @@
 #define TRIPI_RECALL_API
 #endif
 
-/* Exact MongrelDB v0.70.4 C ABI subset (from crates/mongreldb-ffi/include/mongreldb.h) */
+/* Exact MongrelDB v0.71.0 C ABI subset (from crates/mongreldb-ffi/include/mongreldb.h) */
 
 #define MDB_OK 0
 
@@ -42,6 +42,7 @@
 
 #define MDB_RETRIEVER_ANN      0
 #define MDB_RETRIEVER_SPARSE   1
+#define MDB_RETRIEVER_BM25     3
 #define MDB_SEARCH_METRIC_COSINE 0
 #define MDB_FUSION_RECIPROCAL_RANK 0
 
@@ -152,6 +153,25 @@ typedef struct {
 } mdb_retriever_array;
 
 typedef struct {
+    size_t struct_size;
+    uint32_t version;
+    int32_t kind;
+    uint16_t column_id;
+    const char *name;
+    double weight;
+    uint32_t k;
+    mdb_embedding_view embedding;
+    mdb_sparse_term_array sparse_terms;
+    mdb_minhash_members minhash_members;
+    const char *bm25_query;
+} mdb_retriever_v2;
+
+typedef struct {
+    const mdb_retriever_v2 *data;
+    size_t len;
+} mdb_retriever_v2_array;
+
+typedef struct {
     int32_t kind;
     uint32_t reciprocal_rank_constant;
 } mdb_fusion;
@@ -184,6 +204,17 @@ typedef struct {
     mdb_projection projection;
 } mdb_search_request;
 
+typedef struct {
+    size_t struct_size;
+    uint32_t version;
+    mdb_condition_array must;
+    mdb_retriever_v2_array retrievers;
+    mdb_fusion fusion;
+    const mdb_rerank *rerank;
+    size_t limit;
+    mdb_projection projection;
+} mdb_search_request_v2;
+
 /* ── Dynamic symbol table for libmongreldb.so ── */
 
 typedef int32_t (*fn_sparse_encode_t)(const uint8_t *, size_t, uint32_t, uint8_t **, size_t *);
@@ -196,6 +227,7 @@ typedef int32_t (*fn_query_set_limit_t)(mongreldb_query_t *, uint64_t);
 typedef void    (*fn_query_free_t)(mongreldb_query_t *);
 typedef mongreldb_result_t *(*fn_table_query_t)(mongreldb_table_t *, mongreldb_query_t *);
 typedef mongreldb_result_t *(*fn_table_search_t)(mongreldb_table_t *, const mdb_search_request *);
+typedef mongreldb_result_t *(*fn_table_search_v2_t)(mongreldb_table_t *, const mdb_search_request_v2 *);
 typedef size_t  (*fn_result_count_t)(mongreldb_result_t *);
 typedef int32_t (*fn_result_row_t)(mongreldb_result_t *, size_t, mdb_row *);
 typedef size_t  (*fn_row_cell_count_t)(const mdb_row *);
@@ -214,6 +246,7 @@ struct tripi_recall_ctx {
     fn_query_free_t      query_free;
     fn_table_query_t     table_query;
     fn_table_search_t    table_search;
+    fn_table_search_v2_t table_search_v2; /* optional: MongrelDB 0.71.0+ BM25 search v2 */
     fn_result_count_t    result_count;
     fn_result_row_t      result_row;
     fn_row_cell_count_t  row_cell_count;
@@ -290,6 +323,12 @@ TRIPI_RECALL_API tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_
     LOAD_SYM(ctx, row_cell_count,  "mongreldb_row_cell_count");
     LOAD_SYM(ctx, row_cell,        "mongreldb_row_cell");
     LOAD_SYM(ctx, result_free,     "mongreldb_result_free");
+    {
+        void *_p_v2 = dlsym(ctx->dl, "mongreldb_table_search_v2");
+        if (_p_v2) {
+            memcpy(&ctx->table_search_v2, &_p_v2, sizeof(_p_v2));
+        }
+    }
     if (pthread_rwlock_init(&ctx->df_lock, NULL) != 0) {
         dlclose(ctx->dl);
         free(ctx);
@@ -321,6 +360,10 @@ TRIPI_RECALL_API tripi_recall_ctx_t *tripi_recall_init_scoped(
 TRIPI_RECALL_API const char *tripi_recall_ctx_scope_key(const tripi_recall_ctx_t *ctx) {
     if (!ctx) return "";
     return ctx->scope_key;
+}
+
+TRIPI_RECALL_API int32_t tripi_recall_ctx_has_bm25(const tripi_recall_ctx_t *ctx) {
+    return (ctx && ctx->table_search_v2 != NULL) ? 1 : 0;
 }
 
 TRIPI_RECALL_API void tripi_recall_reset_df(tripi_recall_ctx_t *ctx) {
@@ -849,6 +892,7 @@ typedef struct {
     int64_t start_cid;
     size_t ncols;
     size_t embed_dim;
+    int    write_bm25_col;
     const int64_t  *pos_start;
     const int64_t  *pos_end;
     const uint8_t  *text_buf;
@@ -946,15 +990,24 @@ static void encode_worker_run(encode_job_t *j) {
         c[5].value.v.bytes.data = sp_cell_ptr;
         c[5].value.v.bytes.len  = sp_cell_len;
 
+        size_t col_idx = 6;
         if (edim > 0 && j->embs) {
-            c[6].column_id              = 7;
-            c[6].value.tag              = MDB_VALUE_EMBEDDING;
-            c[6].value.v.embedding.data = j->embs + i * edim;
-            c[6].value.v.embedding.len  = edim;
+            c[col_idx].column_id              = 7;
+            c[col_idx].value.tag              = MDB_VALUE_EMBEDDING;
+            c[col_idx].value.v.embedding.data = j->embs + i * edim;
+            c[col_idx].value.v.embedding.len  = edim;
+            col_idx++;
+        }
+        if (j->write_bm25_col) {
+            c[col_idx].column_id          = 8;
+            c[col_idx].value.tag          = MDB_VALUE_BYTES;
+            c[col_idx].value.v.bytes.data = tptr;
+            c[col_idx].value.v.bytes.len  = tlen;
+            col_idx++;
         }
 
         j->row_slices[i].data = c;
-        j->row_slices[i].len  = ncols;
+        j->row_slices[i].len  = col_idx;
     }
     j->rc = MDB_OK;
 }
@@ -965,7 +1018,7 @@ static void *encode_worker_thread(void *arg) {
     return NULL;
 }
 
-TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
+static int32_t bulk_load_flat_impl(
     tripi_recall_ctx_t *ctx,
     mongreldb_table_t *tbl,
     int64_t start_cid,
@@ -983,7 +1036,8 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
     const float    *embs,
     size_t          emb_buf_elems,
     size_t          embed_dim,
-    int             n_threads
+    int             n_threads,
+    int             write_bm25_col
 ) {
     if (!ctx || !tbl) return -1;
     if (n_rows == 0) return MDB_OK;
@@ -1022,7 +1076,8 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
         }
     }
 
-    const size_t ncols = (embed_dim > 0 && embs != NULL) ? 7 : 6;
+    const int bm25_col = write_bm25_col ? 1 : 0;
+    const size_t ncols = ((embed_dim > 0 && embs != NULL) ? 7u : 6u) + (size_t)bm25_col;
     if (n_rows > SIZE_MAX / ncols) {
         return -1;
     }
@@ -1053,7 +1108,7 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
     if (nt == 1) {
         encode_job_t job = {
             .ctx = ctx, .start = 0, .end = n_rows, .start_cid = start_cid,
-            .ncols = ncols, .embed_dim = (embs ? embed_dim : 0),
+            .ncols = ncols, .embed_dim = (embs ? embed_dim : 0), .write_bm25_col = bm25_col,
             .pos_start = pos_start, .pos_end = pos_end,
             .text_buf = text_buf, .text_offs = text_offs, .text_lens = text_lens,
             .tok_buf = tok_buf, .tok_offs = tok_offs, .tok_lens = tok_lens,
@@ -1083,7 +1138,7 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
             if (e > n_rows) e = n_rows;
             heap_jobs[t] = (encode_job_t){
                 .ctx = ctx, .start = s, .end = e, .start_cid = start_cid,
-                .ncols = ncols, .embed_dim = (embs ? embed_dim : 0),
+                .ncols = ncols, .embed_dim = (embs ? embed_dim : 0), .write_bm25_col = bm25_col,
                 .pos_start = pos_start, .pos_end = pos_end,
                 .text_buf = text_buf, .text_offs = text_offs, .text_lens = text_lens,
                 .tok_buf = tok_buf, .tok_offs = tok_offs, .tok_lens = tok_lens,
@@ -1164,6 +1219,65 @@ TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
     free(sp_lens);
     free(sp_owned);
     return rc;
+}
+
+TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat_v2(
+    tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    int64_t start_cid,
+    size_t n_rows,
+    const int64_t  *pos_start,
+    const int64_t  *pos_end,
+    const uint8_t  *text_buf,
+    size_t          text_buf_len,
+    const uint64_t *text_offs,
+    const uint64_t *text_lens,
+    const uint32_t *tok_buf,
+    size_t          tok_buf_elems,
+    const uint64_t *tok_offs,
+    const uint64_t *tok_lens,
+    const float    *embs,
+    size_t          emb_buf_elems,
+    size_t          embed_dim,
+    int             n_threads,
+    int             write_bm25_col
+) {
+    return bulk_load_flat_impl(
+        ctx, tbl, start_cid, n_rows,
+        pos_start, pos_end,
+        text_buf, text_buf_len, text_offs, text_lens,
+        tok_buf, tok_buf_elems, tok_offs, tok_lens,
+        embs, emb_buf_elems, embed_dim, n_threads, write_bm25_col
+    );
+}
+
+TRIPI_RECALL_API int32_t tripi_recall_bulk_load_flat(
+    tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    int64_t start_cid,
+    size_t n_rows,
+    const int64_t  *pos_start,
+    const int64_t  *pos_end,
+    const uint8_t  *text_buf,
+    size_t          text_buf_len,
+    const uint64_t *text_offs,
+    const uint64_t *text_lens,
+    const uint32_t *tok_buf,
+    size_t          tok_buf_elems,
+    const uint64_t *tok_offs,
+    const uint64_t *tok_lens,
+    const float    *embs,
+    size_t          emb_buf_elems,
+    size_t          embed_dim,
+    int             n_threads
+) {
+    return bulk_load_flat_impl(
+        ctx, tbl, start_cid, n_rows,
+        pos_start, pos_end,
+        text_buf, text_buf_len, text_offs, text_lens,
+        tok_buf, tok_buf_elems, tok_offs, tok_lens,
+        embs, emb_buf_elems, embed_dim, n_threads, 0
+    );
 }
 
 /* ── Flat C Query Result + One-Shot Query Path ── */
@@ -1407,12 +1521,111 @@ static tripi_recall_result_t *run_search_once(
     return out;
 }
 
+static tripi_recall_result_t *run_search_once_v2(
+    const tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    const mdb_retriever_v2 *retrievers,
+    size_t n_retrievers,
+    uint32_t rrf_k,
+    const mdb_rerank *rerank,
+    int64_t must_max_pos,
+    int64_t filter_max_pos,
+    size_t req_limit,
+    size_t max_keep,
+    size_t *out_raw_count
+) {
+    if (!ctx->table_search_v2) return NULL;
+    static const uint16_t proj[5] = { 1, 2, 3, 4, 5 };
+    mdb_condition mc;
+    memset(&mc, 0, sizeof(mc));
+    mdb_condition_array must = { .data = NULL, .len = 0 };
+    if (must_max_pos >= 0) {
+        mc.kind = MDB_COND_RANGE_INT;
+        mc.column_id = 2;
+        mc.int64_lo = 0;
+        mc.int64_hi = must_max_pos;
+        mc.lo_inclusive = 1;
+        mc.hi_inclusive = 0;
+        must.data = &mc;
+        must.len = 1;
+    }
+
+    mdb_search_request_v2 req;
+    memset(&req, 0, sizeof(req));
+    req.struct_size = sizeof(req);
+    req.version = 2u;
+    req.must = must;
+    req.retrievers.data = retrievers;
+    req.retrievers.len  = n_retrievers;
+    req.fusion.kind = MDB_FUSION_RECIPROCAL_RANK;
+    req.fusion.reciprocal_rank_constant = (rrf_k > 0u) ? rrf_k : 60u;
+    req.rerank = rerank;
+    req.limit = req_limit;
+    req.projection.data = proj;
+    req.projection.len  = 5;
+
+    mongreldb_result_t *rptr = ctx->table_search_v2(tbl, &req);
+    if (!rptr) return NULL;
+    tripi_recall_result_t *out = decode_mdb_result(ctx, rptr, filter_max_pos, max_keep, out_raw_count);
+    ctx->result_free(rptr);
+    return out;
+}
+
+/* Produce a valid, NUL-terminated UTF-8 copy for MongrelDB 0.71.0 BM25 queries
+ * (replacing embedded NULs and invalid UTF-8 bytes with ASCII space). */
+static char *sanitize_utf8_for_bm25(const uint8_t *src, size_t len) {
+    if (!src || len == 0u) return NULL;
+    char *out = (char *)malloc(len + 1u);
+    if (!out) return NULL;
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 == 0u) {
+            out[i++] = ' ';
+        } else if (b0 < 0x80u) {
+            out[i++] = (char)b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < len &&
+                   b0 >= 0xC2u && (src[i + 1u] & 0xC0u) == 0x80u) {
+            out[i]     = (char)b0;
+            out[i + 1] = (char)src[i + 1u];
+            i += 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < len &&
+                   (src[i + 1u] & 0xC0u) == 0x80u && (src[i + 2u] & 0xC0u) == 0x80u &&
+                   !(b0 == 0xE0u && src[i + 1u] < 0xA0u) &&
+                   !(b0 == 0xEDu && src[i + 1u] >= 0xA0u)) {
+            out[i]     = (char)b0;
+            out[i + 1] = (char)src[i + 1u];
+            out[i + 2] = (char)src[i + 2u];
+            i += 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < len &&
+                   b0 <= 0xF4u &&
+                   (src[i + 1u] & 0xC0u) == 0x80u &&
+                   (src[i + 2u] & 0xC0u) == 0x80u &&
+                   (src[i + 3u] & 0xC0u) == 0x80u &&
+                   !(b0 == 0xF0u && src[i + 1u] < 0x90u) &&
+                   !(b0 == 0xF4u && src[i + 1u] >= 0x90u)) {
+            out[i]     = (char)b0;
+            out[i + 1] = (char)src[i + 1u];
+            out[i + 2] = (char)src[i + 2u];
+            out[i + 3] = (char)src[i + 3u];
+            i += 4u;
+        } else {
+            out[i++] = ' ';
+        }
+    }
+    out[len] = '\0';
+    return out;
+}
+
 /*
- * mode: 0 = sparse, 1 = fm (with optional fallback to sparse if allow_fm_fallback != 0),
- *       2 = ann,    3 = hybrid (sparse + ann RRF)
+ * mode: 0 = sparse (+ optional BM25 RRF when bm25_weight > 0),
+ *       1 = fm (with optional fallback to mode 0 if allow_fm_fallback != 0),
+ *       2 = ann,
+ *       3 = hybrid (sparse + ann + optional BM25 RRF when bm25_weight > 0),
+ *       4 = bm25 (pure in-engine MongrelDB 0.71.0 BM25)
  * max_pos: < 0 disables max_pos filtering.
  */
-TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
+static tripi_recall_result_t *query_flat_impl(
     tripi_recall_ctx_t *ctx,
     mongreldb_table_t *tbl,
     int mode,
@@ -1427,11 +1640,13 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
     int64_t max_pos,
     double sparse_weight,
     double ann_weight,
+    double bm25_weight,
     uint32_t rrf_k,
     int filter_stopwords,
     int ann_rerank
 ) {
     if (!ctx || !tbl || top_k == 0 || top_k > 65536) return NULL;
+    if (!isfinite(bm25_weight) || bm25_weight < 0.0) return NULL;
     static const uint16_t proj[5] = { 1, 2, 3, 4, 5 };
 
     /* 1. FM-Index exact substring path */
@@ -1472,17 +1687,24 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
             return fm_res;
         }
         tripi_recall_result_free(fm_res);
-        mode = 0; /* fall back to sparse */
+        mode = 0; /* fall back to sparse (+ optional bm25) */
     }
 
-    /* 2. Sparse / ANN / Hybrid RRF path */
-    mdb_retriever retrievers[2];
+    if (mode == 4 && !ctx->table_search_v2) {
+        return NULL;
+    }
+
+    /* 2. Sparse / ANN / BM25 / Hybrid RRF path */
+    mdb_retriever    retrievers[2];
+    mdb_retriever_v2 retrievers_v2[3];
     size_t n_ret = 0;
+    bool use_v2 = false;
 
     uint8_t *sp_raw = NULL;
     size_t   sp_raw_len = 0;
     mdb_sparse_term *sp_terms = NULL;
     size_t   sp_n_terms = 0;
+    char    *bm25_q = NULL;
 
     size_t ret_k = (top_k * 4 > 32) ? (top_k * 4) : 32;
     if (ret_k > 1024) ret_k = 1024;
@@ -1600,6 +1822,17 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
                     retrievers[n_ret].k = (uint32_t)ret_k;
                     retrievers[n_ret].sparse_terms.items = sp_terms;
                     retrievers[n_ret].sparse_terms.len   = sp_n_terms;
+
+                    memset(&retrievers_v2[n_ret], 0, sizeof(mdb_retriever_v2));
+                    retrievers_v2[n_ret].struct_size = sizeof(mdb_retriever_v2);
+                    retrievers_v2[n_ret].version = 2u;
+                    retrievers_v2[n_ret].kind = MDB_RETRIEVER_SPARSE;
+                    retrievers_v2[n_ret].column_id = 6;
+                    retrievers_v2[n_ret].name = "sparse";
+                    retrievers_v2[n_ret].weight = sparse_weight;
+                    retrievers_v2[n_ret].k = (uint32_t)ret_k;
+                    retrievers_v2[n_ret].sparse_terms.items = sp_terms;
+                    retrievers_v2[n_ret].sparse_terms.len   = sp_n_terms;
                     n_ret++;
                 }
             }
@@ -1615,7 +1848,39 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
         retrievers[n_ret].k = (uint32_t)ret_k;
         retrievers[n_ret].embedding.data = query_emb;
         retrievers[n_ret].embedding.len  = embed_dim;
+
+        memset(&retrievers_v2[n_ret], 0, sizeof(mdb_retriever_v2));
+        retrievers_v2[n_ret].struct_size = sizeof(mdb_retriever_v2);
+        retrievers_v2[n_ret].version = 2u;
+        retrievers_v2[n_ret].kind = MDB_RETRIEVER_ANN;
+        retrievers_v2[n_ret].column_id = 7;
+        retrievers_v2[n_ret].name = "ann";
+        retrievers_v2[n_ret].weight = ann_weight;
+        retrievers_v2[n_ret].k = (uint32_t)ret_k;
+        retrievers_v2[n_ret].embedding.data = query_emb;
+        retrievers_v2[n_ret].embedding.len  = embed_dim;
         n_ret++;
+    }
+
+    if ((mode == 0 || mode == 3 || mode == 4) && bm25_weight > 0.0 &&
+        ctx->table_search_v2 != NULL && query_text && query_text_len > 0) {
+        bm25_q = sanitize_utf8_for_bm25(query_text, query_text_len);
+        if (!bm25_q) {
+            free(sp_terms);
+            if (sp_raw) ctx->free_bytes(sp_raw, sp_raw_len);
+            return NULL;
+        }
+        memset(&retrievers_v2[n_ret], 0, sizeof(mdb_retriever_v2));
+        retrievers_v2[n_ret].struct_size = sizeof(mdb_retriever_v2);
+        retrievers_v2[n_ret].version = 2u;
+        retrievers_v2[n_ret].kind = MDB_RETRIEVER_BM25;
+        retrievers_v2[n_ret].column_id = 8;
+        retrievers_v2[n_ret].name = "bm25";
+        retrievers_v2[n_ret].weight = bm25_weight;
+        retrievers_v2[n_ret].k = (uint32_t)ret_k;
+        retrievers_v2[n_ret].bm25_query = bm25_q;
+        n_ret++;
+        use_v2 = true;
     }
 
     mdb_rerank rr;
@@ -1634,24 +1899,94 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
 
     tripi_recall_result_t *res = NULL;
     if (n_ret > 0) {
-        if (max_pos >= 0) {
-            const size_t cand_lim = ret_k;
-            size_t raw_cnt = 0;
-            res = run_search_once(ctx, tbl, retrievers, n_ret, rrf_k, rr_ptr, -1, max_pos, cand_lim, top_k, &raw_cnt);
-            if (res && res->count < top_k && raw_cnt >= cand_lim) {
-                tripi_recall_result_free(res);
-                res = run_search_once(ctx, tbl, retrievers, n_ret, rrf_k, rr_ptr, max_pos, -1, top_k, top_k, NULL);
+        if (use_v2) {
+            if (max_pos >= 0) {
+                const size_t cand_lim = ret_k;
+                size_t raw_cnt = 0;
+                res = run_search_once_v2(ctx, tbl, retrievers_v2, n_ret, rrf_k, rr_ptr, -1, max_pos, cand_lim, top_k, &raw_cnt);
+                if (res && res->count < top_k && raw_cnt >= cand_lim) {
+                    tripi_recall_result_free(res);
+                    res = run_search_once_v2(ctx, tbl, retrievers_v2, n_ret, rrf_k, rr_ptr, max_pos, -1, top_k, top_k, NULL);
+                }
+            } else {
+                res = run_search_once_v2(ctx, tbl, retrievers_v2, n_ret, rrf_k, rr_ptr, -1, -1, top_k, top_k, NULL);
             }
         } else {
-            res = run_search_once(ctx, tbl, retrievers, n_ret, rrf_k, rr_ptr, -1, -1, top_k, top_k, NULL);
+            if (max_pos >= 0) {
+                const size_t cand_lim = ret_k;
+                size_t raw_cnt = 0;
+                res = run_search_once(ctx, tbl, retrievers, n_ret, rrf_k, rr_ptr, -1, max_pos, cand_lim, top_k, &raw_cnt);
+                if (res && res->count < top_k && raw_cnt >= cand_lim) {
+                    tripi_recall_result_free(res);
+                    res = run_search_once(ctx, tbl, retrievers, n_ret, rrf_k, rr_ptr, max_pos, -1, top_k, top_k, NULL);
+                }
+            } else {
+                res = run_search_once(ctx, tbl, retrievers, n_ret, rrf_k, rr_ptr, -1, -1, top_k, top_k, NULL);
+            }
         }
     } else {
         res = (tripi_recall_result_t *)calloc(1, sizeof(*res));
     }
 
+    free(bm25_q);
     free(sp_terms);
     if (sp_raw) ctx->free_bytes(sp_raw, sp_raw_len);
     return res;
+}
+
+TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_v2(
+    tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    int mode,
+    int allow_fm_fallback,
+    const uint8_t *query_text,
+    size_t query_text_len,
+    const uint8_t *fm_pat,
+    size_t fm_pat_len,
+    const float *query_emb,
+    size_t embed_dim,
+    size_t top_k,
+    int64_t max_pos,
+    double sparse_weight,
+    double ann_weight,
+    double bm25_weight,
+    uint32_t rrf_k,
+    int filter_stopwords,
+    int ann_rerank
+) {
+    return query_flat_impl(
+        ctx, tbl, mode, allow_fm_fallback,
+        query_text, query_text_len, fm_pat, fm_pat_len,
+        query_emb, embed_dim, top_k, max_pos,
+        sparse_weight, ann_weight, bm25_weight, rrf_k, filter_stopwords, ann_rerank
+    );
+}
+
+TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_flat_ex(
+    tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    int mode,
+    int allow_fm_fallback,
+    const uint8_t *query_text,
+    size_t query_text_len,
+    const uint8_t *fm_pat,
+    size_t fm_pat_len,
+    const float *query_emb,
+    size_t embed_dim,
+    size_t top_k,
+    int64_t max_pos,
+    double sparse_weight,
+    double ann_weight,
+    uint32_t rrf_k,
+    int filter_stopwords,
+    int ann_rerank
+) {
+    return query_flat_impl(
+        ctx, tbl, mode, allow_fm_fallback,
+        query_text, query_text_len, fm_pat, fm_pat_len,
+        query_emb, embed_dim, top_k, max_pos,
+        sparse_weight, ann_weight, 0.0, rrf_k, filter_stopwords, ann_rerank
+    );
 }
 
 TRIPI_RECALL_API int32_t tripi_recall_bulk_load_scoped(
@@ -1711,6 +2046,68 @@ TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_scoped_ex(
         query_text, query_text_len, fm_pat, fm_pat_len,
         query_emb, embed_dim, top_k, max_pos,
         sparse_weight, ann_weight, rrf_k, filter_stopwords, ann_rerank
+    );
+}
+
+TRIPI_RECALL_API int32_t tripi_recall_bulk_load_scoped_v2(
+    tripi_recall_ctx_t *ctx,
+    const char *expected_scope_key,
+    mongreldb_table_t *tbl,
+    int64_t start_cid,
+    size_t n_rows,
+    const int64_t  *pos_start,
+    const int64_t  *pos_end,
+    const uint8_t  *text_buf,
+    size_t          text_buf_len,
+    const uint64_t *text_offs,
+    const uint64_t *text_lens,
+    const uint32_t *tok_buf,
+    size_t          tok_buf_elems,
+    const uint64_t *tok_offs,
+    const uint64_t *tok_lens,
+    const float    *embs,
+    size_t          emb_buf_elems,
+    size_t          embed_dim,
+    int             n_threads,
+    int             write_bm25_col
+) {
+    if (!recall_ctx_matches_scope(ctx, expected_scope_key)) return -2;
+    return bulk_load_flat_impl(
+        ctx, tbl, start_cid, n_rows,
+        pos_start, pos_end,
+        text_buf, text_buf_len, text_offs, text_lens,
+        tok_buf, tok_buf_elems, tok_offs, tok_lens,
+        embs, emb_buf_elems, embed_dim, n_threads, write_bm25_col
+    );
+}
+
+TRIPI_RECALL_API tripi_recall_result_t *tripi_recall_query_scoped_v2(
+    tripi_recall_ctx_t *ctx,
+    const char *expected_scope_key,
+    mongreldb_table_t *tbl,
+    int mode,
+    int allow_fm_fallback,
+    const uint8_t *query_text,
+    size_t query_text_len,
+    const uint8_t *fm_pat,
+    size_t fm_pat_len,
+    const float *query_emb,
+    size_t embed_dim,
+    size_t top_k,
+    int64_t max_pos,
+    double sparse_weight,
+    double ann_weight,
+    double bm25_weight,
+    uint32_t rrf_k,
+    int filter_stopwords,
+    int ann_rerank
+) {
+    if (!recall_ctx_matches_scope(ctx, expected_scope_key)) return NULL;
+    return query_flat_impl(
+        ctx, tbl, mode, allow_fm_fallback,
+        query_text, query_text_len, fm_pat, fm_pat_len,
+        query_emb, embed_dim, top_k, max_pos,
+        sparse_weight, ann_weight, bm25_weight, rrf_k, filter_stopwords, ann_rerank
     );
 }
 

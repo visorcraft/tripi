@@ -188,6 +188,19 @@ typedef struct {
     void     (*stats_result_free)(TriPiRecallTermResult *res);
     TriPiRecallTermResult *(*stats_top_terms)(const void *st, size_t k, int include_numeric,
                                               int exclude_stopwords, size_t min_len);
+    /* Optional MongrelDB 0.71.0+ opt-in in-engine BM25 ops (MDB_INDEX_BM25 + search_v2). */
+    int32_t  (*ctx_has_bm25)(const void *ctx);
+    int32_t  (*bulk_load_flat_v2)(
+        void *, void *, int64_t, size_t,
+        const int64_t *, const int64_t *,
+        const uint8_t *, size_t, const uint64_t *, const uint64_t *,
+        const uint32_t *, size_t, const uint64_t *, const uint64_t *,
+        const float *, size_t, size_t, int, int);
+    void    *(*query_flat_v2)(
+        void *, void *, int, int,
+        const uint8_t *, size_t, const uint8_t *, size_t,
+        const float *, size_t, size_t, int64_t,
+        double, double, double, uint32_t, int, int);
 } TriPiRecallOps;
 
 /* Centralized bind helpers (return 0 on success, <0 if DSO absent, ABI mismatch, or required symbols missing). */

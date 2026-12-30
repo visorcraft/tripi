@@ -7,7 +7,7 @@
 #   - build/libtripi_engine.so (Public 25-symbol narrow C11 ABI)
 #   - build/libtripi_npu.so    (Direct-C /dev/aipu Zhouyi V3 NPU .tnpu replay runtime)
 #   - build/libtripi_cix.so    (ARMv9.2 + Mali-G720 PanVK Vulkan compute runtime)
-#   - build/libtripi_recall.so (Cortex-A520 MongrelDB v0.70.4 C ABI recall fast path)
+#   - build/libtripi_recall.so (Cortex-A520 MongrelDB v0.71.0 C ABI recall fast path)
 #   - build/libtripi_vision.so (ARMv9.2 + Mali-G720 GPU multi-arch ViT encoder)
 #   - build/libtripi_vpu.so    (Linlon VPU /dev/video0 amvx V4L2 M2M DMA-BUF decoder)
 #   - build/tripi-cli          (Standalone inference & inspection CLI)

@@ -9,7 +9,7 @@
  *   POST /v1/completions       - OpenAI text completions (SSE streaming + non-streaming)
  *   POST /v1/images/generations - OpenAI text-to-image generation (Anima-Gem-2.9B, b64_json PNG)
  *   POST /v1/detect            - EcoSlop-9B AI-text classification
- *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.70.4 + L2 Repo-PLD
+ *   POST /v1/recall/ingest     - Ingest document into Cortex-A520 MongrelDB v0.71.0 + L2 Repo-PLD
  *   POST /v1/recall/query      - Query Cortex-A520 MongrelDB recall store (coords + optional IDF distill)
  *   POST /v1/recall/compress   - Compress verbose tool output into Pure-C ToolOutputArchive + recall
  *   POST /v1/recall/range      - Recover exact 1-based line range & UTF-8 coordinates from archive_id
@@ -260,6 +260,7 @@ typedef struct {
     double                  recall_min_score;
     bool                    recall_min_score_explicit;
     bool                    recall_corpus_stats;
+    bool                    recall_bm25;
     char                    recall_index_dir[1024];
     bool                    default_include_stats;
     size_t                  max_body_bytes;
@@ -1649,7 +1650,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         ",\"supports_literal_hints\":%s"
         ",\"supports_per_request_lora_scale\":%s,\"lora_memory_scale\":%.4f,\"lora_plain_scale\":%.4f"
         ",\"vocab\":%d,\"has_npu\":%s,\"has_gpu_head\":%s"
-        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f,\"recall_corpus_stats\":%s"
+        ",\"has_mtp\":%s,\"has_loopres\":%s,\"effective_nl\":%d,\"has_recall\":%s,\"recall_auto\":%s,\"recall_min_score\":%.2f,\"recall_corpus_stats\":%s,\"recall_bm25\":%s"
         ",\"recall_arbiter\":\"%s\",\"tool_parser\":\"%s\",\"multimodal_ready\":%s,\"vision_gpu_active\":%s"
         ",\"vpu_enabled\":%s,\"image_gen_ready\":%s,\"can_batch\":%s,\"effective_batch_cap\":%d"
         ",\"kv_mib\":%.2f,\"rss_mib\":%.2f,\"uptime_s\":%.1f"
@@ -1685,6 +1686,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         (srv->recall && srv->recall_auto) ? "true" : "false",
         srv->recall_min_score_explicit ? srv->recall_min_score : (srv->recall_auto ? TRIPI_RECALL_DEFAULT_MIN_SCORE : 0.0),
         (srv->recall && srv->recall_corpus_stats) ? "true" : "false",
+        (srv->recall && tripi_recall_store_bm25_enabled(srv->recall)) ? "true" : "false",
         tripi_recall_arbiter_mode_name(srv->recall_arbiter_mode),
         tripi_tool_parser_mode_name(srv->tool_parser),
         hs.primary_has_mm ? "true" : "false",
@@ -13920,6 +13922,7 @@ int tripi_server_app_init(TriPiServerApp **out_app,
     srv->recall_min_score          = cfg->recall_min_score;
     srv->recall_min_score_explicit = cfg->recall_min_score_explicit;
     srv->recall_corpus_stats       = cfg->recall_corpus_stats;
+    srv->recall_bm25               = cfg->recall_bm25;
     srv->recall_arbiter_mode       = cfg->recall_arbiter_mode;
     srv->tool_parser               = cfg->tool_parser;
     srv->default_include_stats     = cfg->default_include_stats;
@@ -14158,6 +14161,12 @@ int tripi_server_app_init(TriPiServerApp **out_app,
         if (srv->recall_corpus_stats) {
             if (tripi_recall_store_set_corpus_stats(srv->recall, true) != 0) {
                 app_set_err(err_buf, err_cap, "failed to enable --recall-corpus-stats on recall store");
+                goto fail;
+            }
+        }
+        if (srv->recall_bm25) {
+            if (tripi_recall_store_set_bm25(srv->recall, true) != 0) {
+                app_set_err(err_buf, err_cap, "failed to enable --recall-bm25 on recall store (requires MongrelDB 0.71.0+ store with bm25_idx)");
                 goto fail;
             }
         }
@@ -14554,6 +14563,7 @@ static void print_usage(const char *prog) {
         "  --recall-auto              Auto-inject recall on /v1/chat/completions and /api/chat unless use_recall=false\n"
         "  --recall-min-score <f>     Minimum relevance score for recall injection (default: 2.5 with --recall-auto, 0.0 explicit)\n"
         "  --recall-corpus-stats      Opt-in programmatic lexical term counter (tripi_stats_top_terms; default: off; distinct from LLM-only aggregation)\n"
+        "  --recall-bm25              Opt-in MongrelDB 0.71.0 in-engine BM25 fusion alongside sparse/HNSW recall (default: off)\n"
         "  --recall-overwrite         Clear recall directory on startup\n"
         "  --recall-top-k <n>         Default recall top-K (default: 4)\n"
         "  --recall-embed-dim <n>     Enable HNSW dense recall embeddings (e.g. 128)\n"
@@ -14677,6 +14687,8 @@ int tripi_server_app_main(int argc, char **argv) {
     bool        recall_min_score_explicit = false;
     bool        recall_corpus_stats = false;
     bool        recall_corpus_stats_cli_set = false;
+    bool        recall_bm25 = false;
+    bool        recall_bm25_cli_set = false;
     int         recall_k    = 4;
     int         recall_edim = 0;
     bool        recall_edim_explicit = false;
@@ -14953,6 +14965,14 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--no-recall-corpus-stats") == 0) {
             recall_corpus_stats = false;
             recall_corpus_stats_cli_set = true;
+        }
+        else if (strcmp(a, "--recall-bm25") == 0) {
+            recall_bm25 = true;
+            recall_bm25_cli_set = true;
+        }
+        else if (strcmp(a, "--no-recall-bm25") == 0) {
+            recall_bm25 = false;
+            recall_bm25_cli_set = true;
         }
         else if (strcmp(a, "--recall-overwrite") == 0) recall_ow = true;
         else if (strcmp(a, "--recall-top-k") == 0 && i + 1 < argc) recall_k = atoi(argv[++i]);
@@ -15487,6 +15507,13 @@ int tripi_server_app_main(int argc, char **argv) {
             recall_corpus_stats = true;
         }
     }
+    if (!recall_bm25_cli_set) {
+        const char *env_bm25 = getenv("TRIPI_RECALL_BM25");
+        if (env_bm25 && (strcmp(env_bm25, "1") == 0 || strcasecmp(env_bm25, "true") == 0 ||
+                         strcasecmp(env_bm25, "on") == 0)) {
+            recall_bm25 = true;
+        }
+    }
     if (!otel_endpoint) {
         const char *env_oe = getenv("TRIPI_OTEL_ENDPOINT");
         if (env_oe && env_oe[0]) otel_endpoint = env_oe;
@@ -15685,6 +15712,7 @@ int tripi_server_app_main(int argc, char **argv) {
     srv.recall_min_score          = recall_min_score;
     srv.recall_min_score_explicit = recall_min_score_explicit;
     srv.recall_corpus_stats       = recall_corpus_stats;
+    srv.recall_bm25               = recall_bm25;
     srv.recall_arbiter_mode       = recall_arbiter_mode;
     srv.tool_parser               = tool_parser;
     srv.default_include_stats     = inc_stats;
@@ -16050,6 +16078,14 @@ int tripi_server_app_main(int argc, char **argv) {
                         TRIPI_RECALL_CORPUS_STATS_MODE);
             } else {
                 fprintf(stderr, "[tripi-server] warning: --recall-corpus-stats unavailable in loaded libtripi_recall\n");
+            }
+        }
+        if (srv.recall && srv.recall_bm25) {
+            if (tripi_recall_store_set_bm25(srv.recall, true) == 0) {
+                fprintf(stderr, "[tripi-server] opt-in MongrelDB 0.71.0 in-engine BM25 fusion enabled (weight=%.2f)\n",
+                        TRIPI_RECALL_DEFAULT_BM25_WEIGHT);
+            } else {
+                fprintf(stderr, "[tripi-server] warning: --recall-bm25 unavailable (requires MongrelDB 0.71.0+ store with bm25_idx)\n");
             }
         }
         if (srv.recall && srv.recall_index_dir[0] &&

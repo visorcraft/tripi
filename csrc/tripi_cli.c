@@ -304,6 +304,7 @@ static void print_usage(const char *prog) {
         "  --recall-top-k <n>         Recall top-K hits (default: 4)\n"
         "  --recall-min-score <f>     Minimum relevance score for recall injection (default: 0.0)\n"
         "  --recall-corpus-stats      Opt-in programmatic lexical term counter (tripi_stats_top_terms; default: off; distinct from LLM-only aggregation)\n"
+        "  --recall-bm25              Opt-in MongrelDB 0.71.0 in-engine BM25 fusion alongside sparse/HNSW recall (default: off)\n"
         "\n"
         "Prompt & Generation Options:\n"
         "  -p, --prompt <text>        Prompt text\n"
@@ -713,6 +714,8 @@ int main(int argc, char **argv) {
     double      recall_min_sc = 0.0;
     bool        recall_corpus_stats = false;
     bool        recall_corpus_stats_cli_set = false;
+    bool        recall_bm25 = false;
+    bool        recall_bm25_cli_set = false;
     char        lora_path_bufs[TRIPI_MAX_LORAS][1024];
     TriPiAnimaGenConfig acfg;
     tripi_anima_config_default(&acfg);
@@ -800,6 +803,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--no-recall-corpus-stats") == 0) {
             recall_corpus_stats = false;
             recall_corpus_stats_cli_set = true;
+        } else if (strcmp(a, "--recall-bm25") == 0) {
+            recall_bm25 = true;
+            recall_bm25_cli_set = true;
+        } else if (strcmp(a, "--no-recall-bm25") == 0) {
+            recall_bm25 = false;
+            recall_bm25_cli_set = true;
         } else if (strcmp(a, "--draft-heads") == 0 && i + 1 < argc) {
             cfg.draft_heads_path = argv[++i];
             gp.use_zaya_sf = true;
@@ -1869,6 +1878,13 @@ int main(int argc, char **argv) {
             recall_corpus_stats = true;
         }
     }
+    if (!recall_bm25_cli_set) {
+        const char *env_bm25 = getenv("TRIPI_RECALL_BM25");
+        if (env_bm25 && (strcmp(env_bm25, "1") == 0 || strcasecmp(env_bm25, "true") == 0 ||
+                         strcasecmp(env_bm25, "on") == 0)) {
+            recall_bm25 = true;
+        }
+    }
 
     TriPiRecallStore *rs = NULL;
     char *mm_recall_merged = NULL;
@@ -1890,6 +1906,11 @@ int main(int argc, char **argv) {
             if (recall_corpus_stats) {
                 if (tripi_recall_store_set_corpus_stats(rs, true) != 0) {
                     fprintf(stderr, "[tripi-cli] warning: --recall-corpus-stats unavailable in loaded libtripi_recall\n");
+                }
+            }
+            if (recall_bm25) {
+                if (tripi_recall_store_set_bm25(rs, true) != 0) {
+                    fprintf(stderr, "[tripi-cli] warning: --recall-bm25 unavailable (requires MongrelDB 0.71.0+ store with bm25_idx)\n");
                 }
             }
             if (index_dir && index_dir[0]) {

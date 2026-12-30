@@ -85,7 +85,7 @@ void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, c
 }
 
 /* ============================================================================
- * Faithful File-Persisted In-Process MongrelDB v0.70.4 ABI Engine (-rdynamic)
+ * Faithful File-Persisted In-Process MongrelDB v0.71.0 ABI Engine (-rdynamic)
  * ============================================================================ */
 #define MDB_OK                   0
 #define MDB_COND_FM_CONTAINS     5
@@ -394,7 +394,7 @@ void mongreldb_database_free(void *vdb) {
     }
     free(db);
 }
-char *mongreldb_build_info(void) { return strdup("mock-mongreldb-v0.70.4"); }
+char *mongreldb_build_info(void) { return strdup("mock-mongreldb-v0.71.0"); }
 void  mongreldb_free_string(char *s) { free(s); }
 
 int32_t mongreldb_table_bulk_load(void *vtbl, const mdb_row_input_array *batch) {

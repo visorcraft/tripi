@@ -25,17 +25,29 @@
 /* Real tripi_recall.c symbols linked directly into this ASan+UBSan host test binary */
 extern void *tripi_recall_init(const char *libmongreldb_path);
 extern void  tripi_recall_free(void *ctx);
+extern int32_t tripi_recall_ctx_has_bm25(const void *ctx);
 extern int32_t tripi_recall_bulk_load_flat(
     void *, void *, int64_t, size_t,
     const int64_t *, const int64_t *,
     const uint8_t *, size_t, const uint64_t *, const uint64_t *,
     const uint32_t *, size_t, const uint64_t *, const uint64_t *,
     const float *, size_t, size_t, int);
+extern int32_t tripi_recall_bulk_load_flat_v2(
+    void *, void *, int64_t, size_t,
+    const int64_t *, const int64_t *,
+    const uint8_t *, size_t, const uint64_t *, const uint64_t *,
+    const uint32_t *, size_t, const uint64_t *, const uint64_t *,
+    const float *, size_t, size_t, int, int);
 extern void *tripi_recall_query_flat_ex(
     void *, void *, int, int,
     const uint8_t *, size_t, const uint8_t *, size_t,
     const float *, size_t, size_t, int64_t,
     double, double, uint32_t, int, int);
+extern void *tripi_recall_query_flat_v2(
+    void *, void *, int, int,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const float *, size_t, size_t, int64_t,
+    double, double, double, uint32_t, int, int);
 extern void    tripi_recall_result_free(void *res);
 extern size_t  tripi_recall_export_df(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
 extern int32_t tripi_recall_import_df(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
@@ -55,6 +67,50 @@ extern TriPiRecallTermResult *tripi_stats_top_terms(const void *st, size_t k, in
 
 /* Minimal in-process MongrelDB ABI stub exported via -rdynamic for "@self" store tests */
 typedef struct { uint64_t rows; } StubMdbDb;
+typedef struct { const char *name; uint16_t column_id; int32_t kind; } StubMdbIndexDef;
+typedef struct { size_t struct_size; uint32_t version; } StubMdbVersionedHdr;
+typedef struct { const uint8_t *data; size_t len; } StubBytesView;
+typedef struct { const float *data; size_t len; } StubEmbdView;
+typedef struct { uint32_t token; float weight; } StubSparseTerm;
+typedef struct { const StubSparseTerm *items; size_t len; } StubSparseTermArr;
+typedef struct { const char *const *items; size_t len; } StubMinHashMembers;
+typedef struct { int64_t months; int32_t days; int64_t nanos; } StubInterval;
+typedef struct {
+    int32_t tag;
+    union {
+        uint8_t b; int64_t i64; double f64;
+        StubBytesView bytes; StubEmbdView embedding;
+        uint8_t decimal[16]; StubInterval interval; uint8_t uuid[16];
+    } v;
+} StubMdbVal;
+typedef struct { uint16_t column_id; StubMdbVal value; } StubMdbCell;
+typedef struct { const StubMdbCell *data; size_t len; } StubMdbCellSlice;
+typedef struct { const StubMdbCellSlice *data; size_t len; } StubMdbRowInputArr;
+typedef struct {
+    size_t struct_size; uint32_t version; int32_t kind; uint16_t column_id;
+    const char *name; double weight; uint32_t k;
+    StubEmbdView embedding; StubSparseTermArr sparse_terms; StubMinHashMembers minhash_members;
+    const char *bm25_query;
+} StubMdbRetrieverV2;
+typedef struct { const StubMdbRetrieverV2 *data; size_t len; } StubMdbRetrieverV2Arr;
+typedef struct { const void *data; size_t len; } StubMdbCondArr;
+typedef struct { int32_t kind; uint32_t rrf_k; } StubMdbFusion;
+typedef struct { const uint16_t *data; size_t len; } StubMdbProj;
+typedef struct {
+    size_t struct_size; uint32_t version;
+    StubMdbCondArr must; StubMdbRetrieverV2Arr retrievers; StubMdbFusion fusion;
+    const void *rerank; size_t limit; StubMdbProj projection;
+} StubMdbSearchReqV2;
+
+static int    g_stub_bm25_idx_v4_calls = 0;
+static int    g_stub_col8_rows         = 0;
+static int    g_stub_search_v1_calls   = 0;
+static int    g_stub_search_v2_calls   = 0;
+static int    g_stub_v2_had_bm25       = 0;
+static int    g_stub_v2_had_sparse     = 0;
+static double g_stub_v2_bm25_weight    = 0.0;
+static char   g_stub_v2_bm25_query[256];
+
 void *mongreldb_create(const char *dir) { (void)dir; return calloc(1, sizeof(StubMdbDb)); }
 void *mongreldb_open(const char *dir) { (void)dir; return calloc(1, sizeof(StubMdbDb)); }
 int32_t mongreldb_database_close(void *db) { (void)db; return 0; }
@@ -63,6 +119,14 @@ int32_t mongreldb_database_set_history_retention_epochs(void *db, uint64_t e) { 
 void *mongreldb_schema_begin(void) { return calloc(1, 8); }
 int32_t mongreldb_schema_add_column(void *b, const void *c) { (void)b; (void)c; return 0; }
 int32_t mongreldb_schema_add_index(void *b, const void *idx) { (void)b; (void)idx; return 0; }
+int32_t mongreldb_schema_add_index_v4(void *b, const StubMdbIndexDef *idx, const StubMdbVersionedHdr *opts) {
+    (void)b;
+    if (!idx || !opts || opts->version != 3u || opts->struct_size < sizeof(StubMdbVersionedHdr)) return -1;
+    if (idx->kind == 6 && idx->column_id == 8u) {
+        g_stub_bm25_idx_v4_calls++;
+    }
+    return 0;
+}
 void *mongreldb_schema_build(void *b) { (void)b; return calloc(1, 8); }
 void mongreldb_schema_builder_free(void *b) { free(b); }
 int32_t mongreldb_create_table(void *db, const char *name, void *schema, uint64_t *tid) {
@@ -88,14 +152,31 @@ int32_t mongreldb_table_insert_batch(void *tbl, const void *rows, size_t n_rows)
 int32_t mongreldb_sparse_encode_text_v1(const uint8_t *text, size_t text_len, uint32_t max_terms,
                                         uint8_t **out_bytes, size_t *out_len) {
     (void)text; (void)text_len; (void)max_terms;
-    if (out_bytes) *out_bytes = (uint8_t *)calloc(1, 4);
-    if (out_len) *out_len = 4u;
+    uint8_t *buf = (uint8_t *)calloc(1, 16);
+    if (!buf) return -1;
+    uint64_t cnt = 1u;
+    uint32_t tok = 0x12345678u;
+    float    wt  = 1.0f;
+    memcpy(buf, &cnt, 8);
+    memcpy(buf + 8, &tok, 4);
+    memcpy(buf + 12, &wt, 4);
+    if (out_bytes) *out_bytes = buf; else free(buf);
+    if (out_len) *out_len = 16u;
     return 0;
 }
 void mongreldb_free_bytes(uint8_t *p, size_t len) { (void)len; free(p); }
-typedef struct { const void *data; size_t len; } StubMdbRowInputArr;
 int32_t mongreldb_table_bulk_load(void *tbl, const StubMdbRowInputArr *rows) {
-    if (tbl && rows) ((StubMdbDb *)tbl)->rows += (uint64_t)rows->len;
+    if (tbl && rows) {
+        ((StubMdbDb *)tbl)->rows += (uint64_t)rows->len;
+        for (size_t i = 0; i < rows->len; i++) {
+            const StubMdbCellSlice *cs = &rows->data[i];
+            for (size_t c = 0; c < cs->len; c++) {
+                if (cs->data[c].column_id == 8u && cs->data[c].value.tag == 4) {
+                    g_stub_col8_rows++;
+                }
+            }
+        }
+    }
     return 0;
 }
 void *mongreldb_query_begin(void) { return NULL; }
@@ -104,12 +185,39 @@ int32_t mongreldb_query_set_projection(void *q, const uint16_t *cols, size_t n) 
 int32_t mongreldb_query_set_limit(void *q, uint64_t l) { (void)q; (void)l; return 0; }
 void mongreldb_query_free(void *q) { (void)q; }
 void *mongreldb_table_query(void *tbl, void *q) { (void)tbl; (void)q; return NULL; }
-void *mongreldb_table_search(void *tbl, const void *req) { (void)tbl; (void)req; return NULL; }
+void *mongreldb_table_search(void *tbl, const void *req) {
+    (void)tbl; (void)req;
+    g_stub_search_v1_calls++;
+    return calloc(1, 8);
+}
+void *mongreldb_table_search_v2(void *tbl, const StubMdbSearchReqV2 *req) {
+    (void)tbl;
+    if (!req || req->struct_size != sizeof(StubMdbSearchReqV2) || req->version != 2u ||
+        !req->retrievers.data || req->retrievers.len == 0u) {
+        return NULL;
+    }
+    g_stub_search_v2_calls++;
+    g_stub_v2_had_bm25 = 0;
+    g_stub_v2_had_sparse = 0;
+    g_stub_v2_bm25_weight = 0.0;
+    g_stub_v2_bm25_query[0] = '\0';
+    for (size_t i = 0; i < req->retrievers.len; i++) {
+        const StubMdbRetrieverV2 *r = &req->retrievers.data[i];
+        if (r->struct_size != sizeof(StubMdbRetrieverV2) || r->version != 2u) return NULL;
+        if (r->kind == 1 && r->column_id == 6u) g_stub_v2_had_sparse = 1;
+        if (r->kind == 3 && r->column_id == 8u && r->bm25_query != NULL) {
+            g_stub_v2_had_bm25 = 1;
+            g_stub_v2_bm25_weight = r->weight;
+            snprintf(g_stub_v2_bm25_query, sizeof(g_stub_v2_bm25_query), "%s", r->bm25_query);
+        }
+    }
+    return calloc(1, 8);
+}
 size_t mongreldb_result_count(void *r) { (void)r; return 0u; }
 int32_t mongreldb_result_row(void *r, size_t i, void *out) { (void)r; (void)i; (void)out; return -1; }
 size_t mongreldb_row_cell_count(const void *row) { (void)row; return 0u; }
 int32_t mongreldb_row_cell(const void *row, size_t i, void *out) { (void)row; (void)i; (void)out; return -1; }
-void mongreldb_result_free(void *r) { (void)r; }
+void mongreldb_result_free(void *r) { free(r); }
 char *mongreldb_build_info(void) { return strdup("stub-mdb-pack-unit"); }
 void mongreldb_free_string(char *s) { free(s); }
 
@@ -137,6 +245,9 @@ int tripi_bind_recall_ops(const char *lib_dir_opt, TriPiRecallOps *out, char *er
     out->stats_summary       = tripi_stats_summary;
     out->stats_result_free   = tripi_stats_result_free;
     out->stats_top_terms     = tripi_stats_top_terms;
+    out->ctx_has_bm25        = tripi_recall_ctx_has_bm25;
+    out->bulk_load_flat_v2   = tripi_recall_bulk_load_flat_v2;
+    out->query_flat_v2       = tripi_recall_query_flat_v2;
     return 0;
 }
 TriPiGguf *tripi_gguf_open(const char *path) { (void)path; return NULL; }
@@ -1041,6 +1152,114 @@ static void test_tool_archive_remediation_and_path_confinement(void) {
     if (system(cmd) != 0) {}
 }
 
+/* 14. Opt-in MongrelDB 0.71.0 in-engine BM25 (MDB_INDEX_BM25 + mongreldb_table_search_v2):
+ *     default OFF, col 8 population, v1 vs v2 dispatch, UTF-8 sanitization, restart persistence,
+ *     and scoped private partition propagation. */
+static void test_opt_in_recall_bm25(void) {
+    g_stub_bm25_idx_v4_calls = 0;
+    g_stub_col8_rows         = 0;
+    g_stub_search_v1_calls   = 0;
+    g_stub_search_v2_calls   = 0;
+
+    char db_dir[128];
+    snprintf(db_dir, sizeof(db_dir), "/tmp/tripi_bm25_unit_%ld", (long)getpid());
+    TriPiRecallStore *rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", true, 0, NULL);
+    CHECK(rs != NULL, "BM25: failed to open @self store");
+    if (!rs) return;
+
+    CHECK(g_stub_bm25_idx_v4_calls == 1,
+          "BM25: new 0.71.0 store must register MDB_INDEX_BM25 via add_index_v4 (got %d)",
+          g_stub_bm25_idx_v4_calls);
+    CHECK(tripi_recall_store_has_bm25_index(rs), "BM25: has_bm25_index must be true on new 0.71.0 store");
+    CHECK(!tripi_recall_store_bm25_enabled(rs), "BM25: MUST default to OFF");
+
+    const char *doc = "MongrelDB 0.71.0 adds native in-engine BM25 alongside Sparse and HNSW.\n";
+    CHECK(tripi_recall_store_ingest(rs, "bm25.txt", doc, strlen(doc), NULL, NULL, 400, 40) > 0,
+          "BM25: ingest failed");
+    CHECK(g_stub_col8_rows > 0, "BM25: ingest must populate col 8 bm25_text (got %d)", g_stub_col8_rows);
+
+    /* Default OFF query must use v1 mongreldb_table_search, NEVER v2 */
+    TriPiRecallHit *hits = NULL;
+    int nh = 0;
+    int rc = tripi_recall_store_query(rs, "native bm25 engine", 18u, 4, false, &hits, &nh);
+    CHECK(rc == 0, "BM25: default OFF query failed (rc=%d)", rc);
+    CHECK(g_stub_search_v1_calls == 1 && g_stub_search_v2_calls == 0,
+          "BM25: default OFF must call search v1 only (v1=%d v2=%d)",
+          g_stub_search_v1_calls, g_stub_search_v2_calls);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Weight validation */
+    CHECK(tripi_recall_store_set_bm25_weight(rs, 0.0) == -EINVAL &&
+          tripi_recall_store_set_bm25_weight(rs, -1.0) == -EINVAL &&
+          tripi_recall_store_set_bm25_weight(rs, NAN) == -EINVAL &&
+          tripi_recall_store_set_bm25_weight(rs, 101.0) == -EINVAL,
+          "BM25: invalid weights must fail with -EINVAL");
+    CHECK(tripi_recall_store_set_bm25_weight(rs, 0.75) == 0, "BM25: valid weight 0.75 rejected");
+
+    /* Opt-in ON: query routes through mongreldb_table_search_v2 with Sparse + BM25 RRF */
+    CHECK(tripi_recall_store_set_bm25(rs, true) == 0 && tripi_recall_store_bm25_enabled(rs),
+          "BM25: enabling opt-in BM25 failed");
+    const uint8_t dirty_q[] = { 'b', 'm', '2', '5', '\0', 0xFFu, 'q', 'u', 'e', 'r', 'y' };
+    hits = NULL; nh = 0;
+    rc = tripi_recall_store_query(rs, (const char *)dirty_q, sizeof(dirty_q), 4, false, &hits, &nh);
+    CHECK(rc == 0, "BM25: opt-in ON query failed (rc=%d)", rc);
+    CHECK(g_stub_search_v1_calls == 1 && g_stub_search_v2_calls == 1,
+          "BM25: opt-in ON must route through search_v2 (v1=%d v2=%d)",
+          g_stub_search_v1_calls, g_stub_search_v2_calls);
+    CHECK(g_stub_v2_had_sparse == 1 && g_stub_v2_had_bm25 == 1 &&
+          fabs(g_stub_v2_bm25_weight - 0.75) < 1e-9,
+          "BM25: search_v2 must include sparse + bm25 at weight 0.75 (sp=%d bm=%d w=%.2f)",
+          g_stub_v2_had_sparse, g_stub_v2_had_bm25, g_stub_v2_bm25_weight);
+    CHECK(strcmp(g_stub_v2_bm25_query, "bm25  query") == 0 &&
+          is_valid_utf8(g_stub_v2_bm25_query, strlen(g_stub_v2_bm25_query)),
+          "BM25: query must be UTF-8/NUL sanitized (got '%s')", g_stub_v2_bm25_query);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Private scoped partition inherits bm25_enabled & bm25_weight */
+    TriPiRecallScope sc;
+    CHECK(tripi_recall_scope_init_conversation(&sc, "tenant_bm25", "conv_1", false) == 0,
+          "BM25: init scope failed");
+    CHECK(tripi_recall_plan_ingest_scoped(rs, &sc, "priv.txt", "private bm25 note\n", 18u,
+                                          NULL, NULL, 200, 40) > 0,
+          "BM25: private ingest failed");
+    hits = NULL; nh = 0;
+    rc = tripi_recall_plan_query_scoped(rs, &sc, "private bm25", 12u, 4, false, &hits, &nh);
+    CHECK(rc == 0 && g_stub_search_v2_calls == 2 && g_stub_v2_had_bm25 == 1,
+          "BM25: scoped partition must inherit opt-in BM25 (rc=%d v2=%d bm=%d)",
+          rc, g_stub_search_v2_calls, g_stub_v2_had_bm25);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Toggle back OFF restores v1 search */
+    CHECK(tripi_recall_store_set_bm25(rs, false) == 0 && !tripi_recall_store_bm25_enabled(rs),
+          "BM25: disabling BM25 failed");
+    hits = NULL; nh = 0;
+    rc = tripi_recall_store_query(rs, "after toggle off", 16u, 4, false, &hits, &nh);
+    CHECK(rc == 0 && g_stub_search_v1_calls == 2 && g_stub_search_v2_calls == 2,
+          "BM25: toggled OFF must revert to search v1 (v1=%d v2=%d)",
+          g_stub_search_v1_calls, g_stub_search_v2_calls);
+    tripi_recall_hits_free(hits, nh);
+
+    /* Sync, close, reopen: TRM1 v2 preserves has_bm25_index=true while defaulting bm25_enabled=false */
+    CHECK(tripi_recall_store_sync(rs) == 0, "BM25: sync failed");
+    tripi_recall_store_close(rs);
+
+    rs = tripi_recall_store_open_ex(db_dir, NULL, "@self", false, 0, NULL);
+    CHECK(rs != NULL, "BM25: reopen failed");
+    if (rs) {
+        CHECK(tripi_recall_store_has_bm25_index(rs),
+              "BM25: reopen must preserve has_bm25_index via TRM1 v2");
+        CHECK(!tripi_recall_store_bm25_enabled(rs),
+              "BM25: reopen must STILL default bm25_enabled to OFF");
+        CHECK(tripi_recall_store_set_bm25(rs, true) == 0 && tripi_recall_store_bm25_enabled(rs),
+              "BM25: re-enabling after reopen failed");
+        tripi_recall_store_close(rs);
+    }
+
+    char rm_cmd[256];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf %s", db_dir);
+    if (system(rm_cmd) != 0) {}
+}
+
 int main(void) {
     test_rank_restoration_and_corroboration();
     test_strict_max_chars_and_rank_weights();
@@ -1055,6 +1274,7 @@ int main(void) {
     test_rerank_per_file_diversity();
     test_opt_in_recall_corpus_stats();
     test_tool_archive_remediation_and_path_confinement();
+    test_opt_in_recall_bm25();
 
     if (g_fail == 0) {
         printf("PASS: test_recall_pack_unit (%d checks)\n", g_pass);

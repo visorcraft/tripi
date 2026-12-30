@@ -1596,7 +1596,7 @@ try:
         "Zhouyi V3 NPU /dev/aipu ioctl replay & TNPU0001-TNPU0005 bundles",
         "Mali-G720 PanVK Vulkan compute/vision execution & 4s/5s quarantine fault paths",
         "Linlon VPU /dev/video0 DMA-BUF hardware video decode",
-        "Cortex-A520 MongrelDB v0.70.4 (libmongreldb.so) native ARM64 recall runtime",
+        "Cortex-A520 MongrelDB v0.71.0 (libmongreldb.so) native ARM64 recall runtime",
         "Paired CIX P1 hardware benchmarks (tripi-bench --paired-ab with perf_mode.sh on/off)",
     ]
 

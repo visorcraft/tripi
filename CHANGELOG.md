@@ -2,6 +2,24 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [3.0.0] - 2026-12-30
+
+First major release aligning TriPi with **MongrelKV™ `v1.0.0`**, **Mindfall™ `v1.0.0`**, and **MongrelDB™ `v0.71.0`** (including opt-in in-engine BM25 recall fusion).
+
+### Added
+- **Opt-In MongrelDB `v0.71.0` In-Engine BM25 Recall Fusion (`csrc/tripi_recall.{h,c}`, `csrc/tripi_recall_plan.{h,c}`, `csrc/tripi_backend_bind.{h,c}`, `csrc/tripi_server_app.{h,c}`, `csrc/tripi_cli.c`):**
+  - Newly created recall stores on MongrelDB `v0.71.0` maintain a dedicated nullable `bm25_text` column (`id=8`) with `MDB_INDEX_BM25` (`mongreldb_schema_add_index_v4`), persisted via `TRM1` v2 metadata (`TRIPI_RECALL_META_FLAG_HAS_BM25`) with automatic read-only probing when a sidecar is absent.
+  - Added additive `libtripi_recall.so` symbols (`tripi_recall_ctx_has_bm25`, `tripi_recall_bulk_load_{flat,scoped}_v2`, `tripi_recall_query_{flat,scoped}_v2`) and `TriPiRecallStore` controls (`tripi_recall_store_set_bm25`, `tripi_recall_store_set_bm25_weight`, `tripi_recall_store_bm25_enabled`, `tripi_recall_store_has_bm25_index`) with UTF-8/NUL query sanitization, scoped private partition propagation, and fail-closed `-ENOTSUP` on legacy pre-`0.71.0` stores/libraries.
+  - Wired opt-in `--recall-bm25` / `--no-recall-bm25` (`TRIPI_RECALL_BM25=1`, default **OFF**) into `tripi-server` (advertising `"recall_bm25"` in `/health`) and `tripi-cli`, keeping existing v1 `mongreldb_table_search` Sparse + FM-index + HNSW weights and latency completely unchanged by default.
+- **Governance & Trademark Policy (`LICENSE`, `TRADEMARKS.md`, `README.md`):** Updated `LICENSE` to canonical OSI Apache-2.0 text and added `TRADEMARKS.md` covering TriPi™ branding alongside Apache-2.0 code licensing.
+
+### Changed
+- **MongrelDB `v0.71.0` Upgrade (`csrc/tripi_version.h`, recall sources, scripts, tests, docs):** Bumped `TRIPI_MONGRELDB_VERSION` from `"0.70.4"` to `"0.71.0"` and updated runtime, test, and documentation references while preserving historical `v2.0.0` RULER 128K artifact records.
+
+### Verification
+- **Host CI Gates (x86_64, `WERROR=1`):** `make check-version`, `make check-docs` (`8/8`), `tests/host/test_ci_gates.sh` (`58/58`, incl. `8/8` export maps & AArch64 cross-link), `test-recall-pack-unit` (`191` checks incl. `test_opt_in_recall_bm25`), `test-recall-isolation-unit` (`2,422` checks ASan+TSan incl. legacy `-ENOTSUP`), `test-episodic-archive-unit` (`609` checks ASan+TSan), `test-recall-arbiter-unit` (`173` checks), `test-recall-mcp-unit`, `test-abi-smoke`, `test-abi-compat`, `test-python-abi-unit`, `test-packaging-unit`, `test-container-unit`, and `test-server-e2e-unit` (`1,405` checks ASan+TSan) ALL PASS.
+- **CIX P1 ARM64 Hardware Verification (`libmongreldb.so` `v0.71.0`, GCC 16.2.0 `WERROR=1`):** `0` warnings across all DSOs and binaries; `tripi-test` `recall_mongreldb_a520` (with live `MDB_INDEX_BM25` + `mongreldb_table_search_v2` toggle & query), `recall_linear_concurrent_f3`, and `recall_affinity_policy` PASS; paired 40-query × 19,982-chunk A/B benchmark confirmed default OFF leads overall MRR (`0.8383` at `6.19 ms` p50 vs `0.8342` at `7.97 ms` p50 with `--recall-bm25`, while `--recall-bm25` `w=0.5` lifts exact-symbol Hit@1 to `10/10`).
+
 ## [2.1.0] - 2026-12-27
 
 ### Added

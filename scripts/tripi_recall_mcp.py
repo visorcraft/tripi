@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 tripi_recall_mcp.py - Zero-dependency Python 3 stdlib MCP (Model Context Protocol)
-stdio server exposing TriPi's Cortex-A520 MongrelDB v0.70.4 Recall & ToolOutputArchive
+stdio server exposing TriPi's Cortex-A520 MongrelDB v0.71.0 Recall & ToolOutputArchive
 endpoints to coding agents (Claude Code, Cline, Codex, OpenCode, Mindfall, etc.).
 
 Supports explicit server-bound scope isolation (R2):

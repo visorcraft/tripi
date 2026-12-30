@@ -1,6 +1,6 @@
 /*
  * tripi_recall.h - Public C11 API for libtripi_recall (Cortex-A520 MongrelDB
- *                  v0.70.4 fast recall & corpus lexical term statistics).
+ *                  v0.71.0 fast recall & corpus lexical term statistics).
  *
  * Self-contained header installed under <prefix>/include/tripi/tripi_recall.h.
  */
@@ -56,6 +56,7 @@ uint32_t tripi_recall_abi_version(void);
 tripi_recall_ctx_t *tripi_recall_init(const char *libmongreldb_path);
 tripi_recall_ctx_t *tripi_recall_init_scoped(const char *libmongreldb_path, const char *scope_key);
 const char         *tripi_recall_ctx_scope_key(const tripi_recall_ctx_t *ctx);
+int32_t             tripi_recall_ctx_has_bm25(const tripi_recall_ctx_t *ctx);
 void                tripi_recall_free(tripi_recall_ctx_t *ctx);
 
 /* Document-frequency (DF) BM25 state management & persistence helpers. */
@@ -128,6 +129,51 @@ int32_t tripi_recall_bulk_load_scoped(
     int             n_threads
 );
 
+int32_t tripi_recall_bulk_load_flat_v2(
+    tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    int64_t start_cid,
+    size_t n_rows,
+    const int64_t  *pos_start,
+    const int64_t  *pos_end,
+    const uint8_t  *text_buf,
+    size_t          text_buf_len,
+    const uint64_t *text_offs,
+    const uint64_t *text_lens,
+    const uint32_t *tok_buf,
+    size_t          tok_buf_elems,
+    const uint64_t *tok_offs,
+    const uint64_t *tok_lens,
+    const float    *embs,
+    size_t          emb_buf_elems,
+    size_t          embed_dim,
+    int             n_threads,
+    int             write_bm25_col
+);
+
+int32_t tripi_recall_bulk_load_scoped_v2(
+    tripi_recall_ctx_t *ctx,
+    const char *expected_scope_key,
+    mongreldb_table_t *tbl,
+    int64_t start_cid,
+    size_t n_rows,
+    const int64_t  *pos_start,
+    const int64_t  *pos_end,
+    const uint8_t  *text_buf,
+    size_t          text_buf_len,
+    const uint64_t *text_offs,
+    const uint64_t *text_lens,
+    const uint32_t *tok_buf,
+    size_t          tok_buf_elems,
+    const uint64_t *tok_offs,
+    const uint64_t *tok_lens,
+    const float    *embs,
+    size_t          emb_buf_elems,
+    size_t          embed_dim,
+    int             n_threads,
+    int             write_bm25_col
+);
+
 void tripi_recall_result_free(tripi_recall_result_t *r);
 
 tripi_recall_result_t *tripi_recall_query_flat_ex(
@@ -184,6 +230,49 @@ tripi_recall_result_t *tripi_recall_query_flat(
     size_t embed_dim,
     size_t top_k,
     int64_t max_pos
+);
+
+tripi_recall_result_t *tripi_recall_query_flat_v2(
+    tripi_recall_ctx_t *ctx,
+    mongreldb_table_t *tbl,
+    int mode,
+    int allow_fm_fallback,
+    const uint8_t *query_text,
+    size_t query_text_len,
+    const uint8_t *fm_pat,
+    size_t fm_pat_len,
+    const float *query_emb,
+    size_t embed_dim,
+    size_t top_k,
+    int64_t max_pos,
+    double sparse_weight,
+    double ann_weight,
+    double bm25_weight,
+    uint32_t rrf_k,
+    int filter_stopwords,
+    int ann_rerank
+);
+
+tripi_recall_result_t *tripi_recall_query_scoped_v2(
+    tripi_recall_ctx_t *ctx,
+    const char *expected_scope_key,
+    mongreldb_table_t *tbl,
+    int mode,
+    int allow_fm_fallback,
+    const uint8_t *query_text,
+    size_t query_text_len,
+    const uint8_t *fm_pat,
+    size_t fm_pat_len,
+    const float *query_emb,
+    size_t embed_dim,
+    size_t top_k,
+    int64_t max_pos,
+    double sparse_weight,
+    double ann_weight,
+    double bm25_weight,
+    uint32_t rrf_k,
+    int filter_stopwords,
+    int ann_rerank
 );
 
 /* Corpus lexical term-frequency counter API. */

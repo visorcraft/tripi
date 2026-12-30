@@ -2,7 +2,7 @@
 
 [TriPi documentation](../README.md) · [Docs Index](README.md)
 
-TriPi ships a standalone multi-protocol HTTP/1.1 + SSE/NDJSON server (`build/tripi-server`) supporting OpenAI (`/v1/*`, `/v1/responses`), Anthropic (`/v1/messages`), Gemini (`/v1beta/models/*`), llama-server conveniences (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`), and Ollama (`/api/*`) on one port. It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation and fairness scheduling (S1), multi-model catalog leases (S3–S5), and Cortex-A520 `MongrelDB v0.70.4` long-context recall (R1–R3).
+TriPi ships a standalone multi-protocol HTTP/1.1 + SSE/NDJSON server (`build/tripi-server`) supporting OpenAI (`/v1/*`, `/v1/responses`), Anthropic (`/v1/messages`), Gemini (`/v1beta/models/*`), llama-server conveniences (`/props`, `/slots`, `/tokenize`, `/detokenize`, `/infill`), and Ollama (`/api/*`) on one port. It coordinates all five CIX P1 hardware complexes: Direct-C `/dev/aipu` Zhouyi V3 NPU offload, Mali-G720 GPU LM heads and ViT vision projections, Linlon VPU hardware video decoding, 8x Cortex-A720 continuous batching (`B=1..8`, or `B=1..64` for `pixelLM-10M`) with lossless speculation and fairness scheduling (S1), multi-model catalog leases (S3–S5), and Cortex-A520 `MongrelDB v0.71.0` long-context recall (R1–R3).
 
 ## Multi-Protocol Server (`build/tripi-server`)
 
@@ -16,7 +16,7 @@ TriPi ships a standalone multi-protocol HTTP/1.1 + SSE/NDJSON server (`build/tri
 | **`--npu-cache <dir>`** | Heterogeneous Zhouyi V3 NPU + Cortex-A720 execution via `libtripi_npu.so` (`tripi_moe.tnpu`, `tripi_dense27b.tnpu`, `tripi_gemma4_split.tnpu`, `tripi_anima.tnpu`) | Pre-packed NPU weight dir + `.tnpu` bundle |
 | **`--max-batch <1..8>` / `--max-queued <1..256>`** | Continuous batching (`TriPiScheduler`) with immutable Split-Prefix & cross-process `--prefix-index-dir` (R7), tenant fairness/aging, monotonic queue expiry (`--queue-timeout-ms`), and backpressured SSE queues (S1) | Supported on MoE/ShortConv/GDN (including SmolSwarm-9B), Qwen4 (`B=1..8`), Gemma-4 (`B=1..8`), and `pixelLM-10M` (`B=1..64`); see [KV & Batching](KV_PRECISION_AND_BATCHING.md) |
 | **`--mmproj <path> [--vpu]`** | Still-image (`image_url`) and hardware Linlon VPU video (`video_url`) multimodal VQA via `csrc/tripi_mm.c`, `libtripi_vision.so`, and `libtripi_vpu.so` (offline by default; see D6 for opt-in guarded remote fetch) | Model-matching `mmproj` GGUF (+ `/dev/video0` for `--vpu`) |
-| **`--recall-dir` / `--index-dir` / `--recall-auto` / `--recall-arbiter` / `--episodic-archive`** | Persistent Cortex-A520 `MongrelDB v0.70.4` recall, opt-in R1 cost-aware arbitration (`off\|balanced\|strict`), R2 tenant/conversation isolation, opt-in R3 off-path episodic archive (`DELETE /v1/memory/session`), and stdio MCP (`scripts/tripi_recall_mcp.py`) | `libmongreldb.so` (`v0.70.4`) |
+| **`--recall-dir` / `--index-dir` / `--recall-auto` / `--recall-bm25` / `--recall-arbiter` / `--episodic-archive`** | Persistent Cortex-A520 `MongrelDB v0.71.0` recall, opt-in in-engine BM25 fusion (`--recall-bm25`, default OFF), opt-in R1 cost-aware arbitration (`off\|balanced\|strict`), R2 tenant/conversation isolation, opt-in R3 off-path episodic archive (`DELETE /v1/memory/session`), and stdio MCP (`scripts/tripi_recall_mcp.py`) | `libmongreldb.so` (`v0.71.0`) |
 | **`--tls-cert` / `--tls-key` / `--http-keep-alive-ms`** | Runtime-loaded native OpenSSL TLS 1.2/1.3 with live cert rotation (H6), chunked request bodies, `100-Continue`, and opt-in HTTP/1.1 keep-alive (H5) | System `libssl`/`libcrypto` (for TLS only) |
 
 ### Launching the server
@@ -87,7 +87,7 @@ All endpoints share one `TriPiHttpConn` incremental framing parser (`64 KiB` hea
 
 ### Offline repository indexer (`build/tripi-index`), Auto-Recall & Stdio MCP (`scripts/tripi_recall_mcp.py`)
 
-Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.70.4` store (`TRM1` v2 checksummed sidecar persisting DF tables, chunk coordinates, file manifest, and tombstones) either offline via `build/tripi-index` or automatically on server startup via `--index-dir <path>` (deferred bulk flush indexes `172` C files / `7,720` chunks with `embed_dim=128` in `6.61 s` on CIX P1, and incremental `POST /v1/recall/reindex` skips `172` unchanged files in `4.50 ms`):
+Index an entire repository or document tree directly into a Cortex-A520 `MongrelDB v0.71.0` store (`TRM1` v2 checksummed sidecar persisting DF tables, chunk coordinates, file manifest, and tombstones) either offline via `build/tripi-index` or automatically on server startup via `--index-dir <path>` (deferred bulk flush indexes `172` C files / `7,720` chunks with `embed_dim=128` in `6.61 s` on CIX P1, and incremental `POST /v1/recall/reindex` skips `172` unchanged files in `4.50 ms`):
 
 ```bash
 # Offline build and incremental refresh
@@ -173,7 +173,7 @@ Runtime Vulkan 1.4 capability discovery (`Mali-G720 MC10`, `panvk`, `subgroup_si
 | Arm China Zhouyi V3 | 30 TOPS, 3 cores x 4 TECs via Direct-C `/dev/aipu` (`libtripi_npu.so`, `tripi-build-tnpu`, `tripi-pack-npu`). |
 | Arm Mali-G720 Immortalis MC10 | Mainline Panthor and Mesa `panvk` Vulkan 1.4 (`libtripi_cix.so`, `libtripi_vision.so`) for LM heads and ViT vision. |
 | 7 to 8 Armv9.2 Cortex-A720 cores | C11 NEON kernels (`libtripi_v4.so`, `libtripi_runtime_int.so`) using `SMMLA`, `USMMLA`, `BFMMLA`, `USDOT`, and `SDOT`. |
-| 4 Cortex-A520 cores | `cpu1` handles Vulkan submission and coherent flag polling; `cpu2` handles async NPU submission; `cpu2..4` handle `MongrelDB v0.70.4` recall (`libtripi_recall.so`) and `io_uring` NVMe streaming (`csrc/tripi_stream.c`). |
+| 4 Cortex-A520 cores | `cpu1` handles Vulkan submission and coherent flag polling; `cpu2` handles async NPU submission; `cpu2..4` handle `MongrelDB v0.71.0` recall (`libtripi_recall.so`) and `io_uring` NVMe streaming (`csrc/tripi_stream.c`). |
 | Linlon VPU | The `amvx` V4L2 M2M driver exposes `/dev/video0` (`libtripi_vpu.so`) for zero-copy `RGBM` DMA-BUF video decode. |
 
 ## Runtime and build components

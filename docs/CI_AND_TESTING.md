@@ -287,7 +287,7 @@ hardware_gate_record:
     gcc: "<gcc --version | head -n1>"
     mesa_panvk: "<dpkg-query -W -f='${Version}' mesa-vulkan-drivers>"
     aipu_driver: "<modinfo/dmesg aipu.ko version>"
-    mongreldb: "0.70.4"
+    mongreldb: "0.71.0"
   gates:
     release_build_werror:
       command: "make clean && make -j8 WERROR=1"

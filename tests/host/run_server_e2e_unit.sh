@@ -135,7 +135,7 @@ build_and_link() {
     ' _ {} "$objdir" "$CC" "${COMMON_FLAGS[@]}" "$san_flag"
 
     # Build real libtripi_recall.so in objdir so tripi_backend_bind resolves it via TRIPI_LIB_DIR
-    # while "@self" resolves the in-process MongrelDB v0.70.4 test engine exported via -rdynamic.
+    # while "@self" resolves the in-process MongrelDB v0.71.0 test engine exported via -rdynamic.
     "$CC" "${COMMON_FLAGS[@]}" "$san_flag" -shared -fPIC \
         "$REPO/csrc/tripi_recall.c" -ldl -lm -pthread -o "$objdir/libtripi_recall.so"
 

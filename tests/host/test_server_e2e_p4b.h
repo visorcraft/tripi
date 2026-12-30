@@ -62,7 +62,7 @@ int tripi_engine_prefill_all_h_ex(TriPiEngine *eng, const int32_t *ids, int n, i
 }
 
 /* ============================================================================
- * In-Process File-Persisted MongrelDB v0.70.4 ABI Engine (Exported via -rdynamic)
+ * In-Process File-Persisted MongrelDB v0.71.0 ABI Engine (Exported via -rdynamic)
  * Resolved by libtripi_recall.so when recall_mongrel_lib_path == "@self".
  * ============================================================================ */
 #define P4B_MDB_OK               0
@@ -369,7 +369,7 @@ void mongreldb_database_free(void *vdb) {
     }
     free(db);
 }
-char *mongreldb_build_info(void) { return strdup("p4b-e2e-mongreldb-v0.70.4"); }
+char *mongreldb_build_info(void) { return strdup("p4b-e2e-mongreldb-v0.71.0"); }
 void  mongreldb_free_string(char *s) { free(s); }
 
 int32_t mongreldb_table_bulk_load(void *vtbl, const p4b_mdb_row_input_array *batch) {

@@ -2,7 +2,7 @@
   <img src="docs/assets/tripi-mascot-512.png" alt="TriPi mascot" width="220" />
 </p>
 
-<h1 align="center">TriPi</h1>
+<h1 align="center">TriPi™</h1>
 
 <p align="center">
   <b>Heterogeneous 5-complex AI inference engine in C11 and Vulkan SPIR-V for CIX P1 (Sky1 / CD8180) systems.</b>
@@ -29,7 +29,7 @@ Instead of leaving silicon idle behind a single accelerator, TriPi coordinates a
 | Hardware Complex | Silicon | Role in TriPi |
 | :--- | :--- | :--- |
 | **Big CPU Cluster** | 8x Cortex-A720 (ARMv9.2 `i8mm`, `dotprod`, `bf16`) | Quantized GEMV/GEMM (`Q8_0`, `Q4_K`, `IQ2–IQ4`, `TQ1_0`/`PQ2_0` ternary, `MXFP4`, `NF4`), FlashDecoding attention, speculative verification, diffusion, speech, and encoder kernels |
-| **Efficiency Cluster** | 4x Cortex-A520 | Asynchronous NPU and GPU job submission, `io_uring` + `O_DIRECT` NVMe expert streaming, and persistent `MongrelDB v0.70.4` session & repository recall |
+| **Efficiency Cluster** | 4x Cortex-A520 | Asynchronous NPU and GPU job submission, `io_uring` + `O_DIRECT` NVMe expert streaming, and persistent `MongrelDB v0.71.0` session & repository recall |
 | **NPU** | Zhouyi V3 (`/dev/aipu`) | Zero-copy Direct-C `.tnpu` binary replay graphs sharing dense, MoE, Gemma 4, and DiT projections in parallel with CPU cores |
 | **GPU** | Mali-G720 MC10 (Vulkan / PanVK) | Valhall SPIR-V compute shaders (`33` shaders) for large-vocabulary LM heads, vision encoders (ViT), and optional Split-K / shared-expert offload |
 | **Video Engine** | Linlon VPU (`/dev/video0`) | Zero-copy V4L2 M2M hardware H.264/HEVC video input decoding to DMA-BUF frames for multimodal pipelines |
@@ -48,7 +48,7 @@ Instead of leaving silicon idle behind a single accelerator, TriPi coordinates a
   - **Image & Video Generation:** Text-to-image, masked edits, and variations via `Anima-Gem-2.9B` (CPU & Zhouyi V3 NPU), text-to-image and `/v1/images/variations` via `Ideogram 4` (`9.3B` NF4 DiT + FLUX.2 VAE; built-in HTTP `/v1/images/edits` intentionally returns `HTTP 501`), plus phase-sequential `Wan 2.1 1.3B` text-to-video.
   - **Speech, Embeddings, Reranking & AI Detection:** Pure-C `Whisper` (`small` / `large-v3-turbo`) ASR, `Kokoro-82M` `24 kHz` TTS with zero-dep C11 G2P, bidirectional BERT embeddings (`BGE-Small-EN-v1.5`), cross-encoder reranking (`MS-MARCO MiniLM-L-6-v2`), and `EcoSlop-9B` AI-text detection (`POST /v1/detect`).
 - **Long Context, NVMe Streaming & LoRA:**
-  - Constant **`19.12 MiB`** bounded FP16 KV cache (`W=2048, S=64`) with automatic RoPE rebasing, Hadamard compressed KV (`3-bit`/`4-bit`/`K8V4`), and Cortex-A520 `MongrelDB v0.70.4` persistent repository & session recall across CLI, HTTP/Ollama auto-recall, and a zero-dep stdio MCP server.
+  - Constant **`19.12 MiB`** bounded FP16 KV cache (`W=2048, S=64`) with automatic RoPE rebasing, Hadamard compressed KV (`3-bit`/`4-bit`/`K8V4`), and Cortex-A520 `MongrelDB v0.71.0` persistent repository & session recall across CLI, HTTP/Ollama auto-recall, and a zero-dep stdio MCP server.
   - Out-of-core **120B–235B MoE NVMe streaming** on 32 GB RAM via 4K-aligned `.tstream` expert packs and asynchronous `io_uring + O_DIRECT` prefetching on Cortex-A520 cores.
   - Universal modular runtime **LoRA** (`--lora` for HuggingFace PEFT SafeTensors & GGUF adapters with ARMv9.2 `BFMMLA` acceleration and request-selected registry) plus offline frozen-backbone LoRA training (`tripi-lora-train`).
 - **Native C11 ABI & Python Packaging:**
@@ -184,7 +184,7 @@ Configuration follows one authoritative precedence order: **explicit CLI/API opt
 | :--- | :--- | :--- |
 | `TRIPI_MODELS_DIR` | `~/ai_models` | Root directory for model checkpoints and optional `.tnpu` packs |
 | `TRIPI_SPV_DIR` / `TRIPI_LIB_DIR` | auto (`$ORIGIN`) | Override SPIR-V shader or shared-library search directory |
-| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to optional `MongrelDB v0.70.4` shared library for A520 recall |
+| `TRIPI_MONGRELDB_LIB` | `vendor/mongreldb/libmongreldb.so` | Path to optional `MongrelDB v0.71.0` shared library for A520 recall |
 | `TRIPI_GLOBAL_KV_WINDOW` / `TRIPI_GLOBAL_KV_SINKS` | `2048` / `64` | Bounded-KV window and sink count (`19.12 MiB` @ 1M+ on Gemma 4 E2B) |
 | `TRIPI_RECALL_CORPUS_STATS` | `0` | Opt-in programmatic lexical term counter (`--recall-corpus-stats`, default OFF) |
 | `TRIPI_SPEC_GATE` / `TRIPI_SPEC_ADAPTIVE_K` | `1` / `0` | Speculation auto-gate (default ON) and opt-in adaptive draft width (`k=0..4`) |
@@ -220,4 +220,4 @@ tripi/
 
 See [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), and [CHANGELOG.md](CHANGELOG.md).
 
-Licensed under [Apache-2.0](LICENSE). TriPi builds on [visorcraft/sky1-zhouyi-v3-driver](https://github.com/visorcraft/sky1-zhouyi-v3-driver) (forked from Reonarudo/sky1-zhouyi-v3-driver), integrates [visorcraft/MongrelDB](https://github.com/visorcraft/MongrelDB) `v0.70.4` for Cortex-A520 persistent long-context recall, and complements [visorcraft/orange-pi-6-plus-gpu](https://github.com/visorcraft/orange-pi-6-plus-gpu) and [visorcraft/orange-pi-6-plus-npu](https://github.com/visorcraft/orange-pi-6-plus-npu).
+Licensed under [Apache-2.0](LICENSE). **TriPi™** and the TriPi logo/mascot are trademarks of VisorCraft; Apache-2.0 does not grant trademark rights — see [`TRADEMARKS.md`](TRADEMARKS.md). TriPi builds on [visorcraft/sky1-zhouyi-v3-driver](https://github.com/visorcraft/sky1-zhouyi-v3-driver) (forked from Reonarudo/sky1-zhouyi-v3-driver), integrates [visorcraft/MongrelDB](https://github.com/visorcraft/MongrelDB) `v0.71.0` for Cortex-A520 persistent long-context recall, and complements [visorcraft/orange-pi-6-plus-gpu](https://github.com/visorcraft/orange-pi-6-plus-gpu) and [visorcraft/orange-pi-6-plus-npu](https://github.com/visorcraft/orange-pi-6-plus-npu).

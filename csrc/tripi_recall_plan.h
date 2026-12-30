@@ -1,5 +1,5 @@
 /*
- * tripi_recall_plan.h - Pure-C Cortex-A520 MongrelDB v0.70.4 Recall, Coordinate Stitcher,
+ * tripi_recall_plan.h - Pure-C Cortex-A520 MongrelDB v0.71.0 Recall, Coordinate Stitcher,
  *                       Corpus-IDF Distillation, ToolOutputArchive & HNSW Embedder.
  */
 #ifndef TRIPI_RECALL_PLAN_H
@@ -122,7 +122,7 @@ int  tripi_recall_scope_derive_key(const TriPiRecallScope *scope,
                                    char out_key[TRIPI_RECALL_SCOPE_KEY_LEN]);
 bool tripi_recall_doc_id_has_reserved_ep(const char *doc_id);
 
-/* Open or create a MongrelDB v0.70.4 recall store at db_dir.
+/* Open or create a MongrelDB v0.71.0 recall store at db_dir.
  * embed_dim: 0 = sparse+FM only, >0 (e.g. 128) = enable HNSW vector column + hybrid RRF.
  */
 TriPiRecallStore *tripi_recall_store_open_ex(
@@ -179,6 +179,23 @@ typedef struct {
  * symbols are unavailable. */
 int  tripi_recall_store_set_corpus_stats(TriPiRecallStore *rs, bool enabled);
 bool tripi_recall_store_corpus_stats_enabled(const TriPiRecallStore *rs);
+
+/* ============================================================================
+ * Opt-in MongrelDB 0.71.0 In-Engine BM25 Fusion (--recall-bm25, default OFF)
+ *
+ * Newly created stores on MongrelDB 0.71.0+ maintain a dedicated nullable
+ * `bm25_text` column (id=8) with an `MDB_INDEX_BM25` index alongside the
+ * existing FM-Index (`text`, id=4), C Sparse-BM25 (`sparse`, id=6), and
+ * optional HNSW ANN (`embedding`, id=7). Query-time fusion via
+ * `mongreldb_table_search_v2` is strictly opt-in (default OFF) so existing
+ * sparse+ANN weights and legacy pre-0.71.0 stores remain completely unchanged.
+ * ============================================================================ */
+#define TRIPI_RECALL_DEFAULT_BM25_WEIGHT 0.5
+
+int    tripi_recall_store_set_bm25(TriPiRecallStore *rs, bool enabled);
+int    tripi_recall_store_set_bm25_weight(TriPiRecallStore *rs, double weight);
+bool   tripi_recall_store_bm25_enabled(const TriPiRecallStore *rs);
+bool   tripi_recall_store_has_bm25_index(const TriPiRecallStore *rs);
 
 /* Conservative intent detector for corpus-wide lexical frequency queries
  * (e.g. "most common words", "most frequent terms", "top 10 words", "word frequency").

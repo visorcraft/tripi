@@ -1,5 +1,5 @@
 /*
- * tripi_recall_plan.c - Pure-C Cortex-A520 MongrelDB v0.70.4 Recall Manager,
+ * tripi_recall_plan.c - Pure-C Cortex-A520 MongrelDB v0.71.0 Recall Manager,
  *                       UTF-8 Coordinate Stitcher, Corpus-IDF Distillation,
  *                       HNSW Embeddings, and ToolOutputArchive.
  */
@@ -30,9 +30,10 @@
 #include "tripi_v4.h"
 #include "tripi_v4_families.h"
 
-/* MongrelDB v0.70.4 C ABI subset */
+/* MongrelDB v0.71.0 C ABI subset */
 #define MDB_OK                   0
-#define MDB_COL_PRIMARY_KEY      2
+#define MDB_COL_NULLABLE         1u
+#define MDB_COL_PRIMARY_KEY      2u
 #define MDB_TYPE_INT64           4
 #define MDB_TYPE_BYTES          19
 #define MDB_TYPE_EMBEDDING      20
@@ -40,6 +41,42 @@
 #define MDB_INDEX_ANN            2
 #define MDB_INDEX_LEARNED_RANGE  3
 #define MDB_INDEX_SPARSE         5
+#define MDB_INDEX_BM25           6
+
+typedef struct {
+    size_t      struct_size;
+    uint32_t    version;
+    const char *predicate;
+    size_t      ann_m;
+    size_t      ann_ef_construction;
+    size_t      ann_ef_search;
+    int32_t     ann_quantization;
+    size_t      minhash_permutations;
+    size_t      minhash_bands;
+    size_t      learned_range_epsilon;
+    int32_t     ann_algorithm;
+    size_t      diskann_r;
+    size_t      diskann_l;
+    size_t      diskann_beam_width;
+    uint32_t    diskann_alpha;
+    size_t      ivf_nlist;
+    size_t      ivf_nprobe;
+    uint16_t    pq_num_subvectors;
+    uint8_t     pq_bits;
+    size_t      pq_training_samples;
+    uint64_t    pq_seed;
+    size_t      pq_rerank_factor;
+    uint8_t     bm25_has_k1;
+    float       bm25_k1;
+    uint8_t     bm25_has_b;
+    float       bm25_b;
+    uint8_t     bm25_has_lowercase;
+    uint8_t     bm25_lowercase;
+    uint8_t     bm25_has_stopwords;
+    uint8_t     bm25_stopwords;
+    uint8_t     bm25_has_stemming;
+    uint8_t     bm25_stemming;
+} mdb_index_options_v3;
 
 typedef struct {
     const char *const *items;
@@ -87,6 +124,7 @@ typedef int32_t (*fn_mdb_set_hist_t)(void *, uint64_t);
 typedef void *(*fn_mdb_schema_begin_t)(void);
 typedef int32_t (*fn_mdb_schema_add_col_t)(void *, const mdb_column_def *);
 typedef int32_t (*fn_mdb_schema_add_idx_t)(void *, const mdb_index_def *);
+typedef int32_t (*fn_mdb_schema_add_idx_v4_t)(void *, const mdb_index_def *, const mdb_index_options_v3 *);
 typedef void *(*fn_mdb_schema_build_t)(void *);
 typedef void  (*fn_mdb_schema_builder_free_t)(void *);
 typedef int32_t (*fn_mdb_create_table_t)(void *, const char *, void *, uint64_t *);
@@ -110,6 +148,18 @@ typedef tripi_recall_raw_result_t *(*fn_tr_query_ex_t)(
     const uint8_t *, size_t, const uint8_t *, size_t,
     const float *, size_t, size_t, int64_t,
     double, double, uint32_t, int, int);
+typedef int32_t (*fn_tr_ctx_has_bm25_t)(const void *);
+typedef int32_t (*fn_tr_bulk_load_v2_t)(
+    void *, void *, int64_t, size_t,
+    const int64_t *, const int64_t *,
+    const uint8_t *, size_t, const uint64_t *, const uint64_t *,
+    const uint32_t *, size_t, const uint64_t *, const uint64_t *,
+    const float *, size_t, size_t, int, int);
+typedef tripi_recall_raw_result_t *(*fn_tr_query_v2_t)(
+    void *, void *, int, int,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const float *, size_t, size_t, int64_t,
+    double, double, double, uint32_t, int, int);
 typedef void (*fn_tr_res_free_t)(tripi_recall_raw_result_t *);
 typedef size_t  (*fn_tr_export_df_t)(void *, uint64_t *, uint32_t *, uint32_t *, size_t);
 typedef int32_t (*fn_tr_import_df_t)(void *, uint64_t, const uint32_t *, const uint32_t *, size_t);
@@ -230,12 +280,20 @@ struct TriPiRecallStore {
     fn_mdb_build_info_t  mdb_build_info;
     fn_mdb_free_string_t mdb_free_string;
 
-    fn_tr_free_t      tr_free;
-    fn_tr_bulk_load_t tr_bulk_load;
-    fn_tr_query_ex_t  tr_query_ex;
-    fn_tr_res_free_t  tr_res_free;
-    fn_tr_export_df_t tr_export_df;
-    fn_tr_import_df_t tr_import_df;
+    fn_tr_free_t          tr_free;
+    fn_tr_bulk_load_t     tr_bulk_load;
+    fn_tr_bulk_load_v2_t  tr_bulk_load_v2;
+    fn_tr_query_ex_t      tr_query_ex;
+    fn_tr_query_v2_t      tr_query_v2;
+    fn_tr_ctx_has_bm25_t  tr_ctx_has_bm25;
+    fn_tr_res_free_t      tr_res_free;
+    fn_tr_export_df_t     tr_export_df;
+    fn_tr_import_df_t     tr_import_df;
+
+    /* Opt-in MongrelDB 0.71.0 in-engine BM25 fusion (default OFF). */
+    bool                  has_bm25_index;
+    bool                  bm25_enabled;
+    double                bm25_weight;
 
     /* Opt-in programmatic lexical corpus counter (tripi_stats_* in libtripi_recall.so; default OFF) */
     bool                       corpus_stats_enabled;
@@ -850,10 +908,12 @@ typedef struct {
     uint64_t payload_fnv64;
 } TriPiRecallMetaHdr;
 
+#define TRIPI_RECALL_META_FLAG_HAS_BM25 1ULL
+
 typedef struct {
     uint32_t n_manifest;
     uint32_t n_tombstones;
-    uint64_t reserved;
+    uint64_t reserved; /* bit 0 = TRIPI_RECALL_META_FLAG_HAS_BM25 */
 } TriPiRecallMetaV2Ext;
 
 typedef struct {
@@ -993,6 +1053,9 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
     memset(&v2ext, 0, sizeof(v2ext));
     v2ext.n_manifest   = (uint32_t)n_manifest;
     v2ext.n_tombstones = (uint32_t)n_tombstones;
+    if (rs->has_bm25_index) {
+        v2ext.reserved |= TRIPI_RECALL_META_FLAG_HAS_BM25;
+    }
     memcpy(payload + off, &v2ext, sizeof(v2ext));
     off += sizeof(v2ext);
 
@@ -1115,7 +1178,8 @@ static int recall_meta_save_locked(TriPiRecallStore *rs) {
     return 0;
 }
 
-static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
+static int recall_meta_load_unlocked(TriPiRecallStore *rs, bool *out_loaded) {
+    if (out_loaded) *out_loaded = false;
     if (!rs || !rs->db_dir[0]) return 0;
     char meta_path[1100];
     snprintf(meta_path, sizeof(meta_path), "%s/tripi_recall_meta.bin", rs->db_dir);
@@ -1184,12 +1248,14 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
     size_t off = 0;
     uint32_t n_manifest = 0;
     uint32_t n_tombstones = 0;
+    bool meta_has_bm25 = false;
     if (hdr.version == 2u) {
         TriPiRecallMetaV2Ext v2ext;
         memcpy(&v2ext, payload + off, sizeof(v2ext));
         off += sizeof(v2ext);
-        n_manifest   = v2ext.n_manifest;
-        n_tombstones = v2ext.n_tombstones;
+        n_manifest    = v2ext.n_manifest;
+        n_tombstones  = v2ext.n_tombstones;
+        meta_has_bm25 = ((v2ext.reserved & TRIPI_RECALL_META_FLAG_HAS_BM25) != 0u);
         uint64_t exp_v2 = (uint64_t)sizeof(v2ext) + base_payload
                         + (uint64_t)n_manifest * (uint64_t)sizeof(FileManifestDisk)
                         + (uint64_t)n_tombstones * (uint64_t)sizeof(int64_t);
@@ -1200,6 +1266,8 @@ static int recall_meta_load_unlocked(TriPiRecallStore *rs) {
             return -1;
         }
     }
+    rs->has_bm25_index = meta_has_bm25;
+    if (out_loaded) *out_loaded = true;
 
     /* Decode ChunkMeta[] */
     if (hdr.n_metas > 0) {
@@ -2033,6 +2101,8 @@ static TriPiRecallStore *recall_store_open_internal(
     fn_mdb_schema_begin_t        mdb_s_begin       = (fn_mdb_schema_begin_t)dlsym(rs->dl_mdb, "mongreldb_schema_begin");
     fn_mdb_schema_add_col_t      mdb_s_add_col     = (fn_mdb_schema_add_col_t)dlsym(rs->dl_mdb, "mongreldb_schema_add_column");
     fn_mdb_schema_add_idx_t      mdb_s_add_idx     = (fn_mdb_schema_add_idx_t)dlsym(rs->dl_mdb, "mongreldb_schema_add_index");
+    fn_mdb_schema_add_idx_v4_t   mdb_s_add_idx_v4  = (fn_mdb_schema_add_idx_v4_t)dlsym(rs->dl_mdb, "mongreldb_schema_add_index_v4");
+    bool                         mdb_has_search_v2 = (dlsym(rs->dl_mdb, "mongreldb_table_search_v2") != NULL);
     fn_mdb_schema_build_t        mdb_s_build       = (fn_mdb_schema_build_t)dlsym(rs->dl_mdb, "mongreldb_schema_build");
     fn_mdb_schema_builder_free_t mdb_sb_free       = (fn_mdb_schema_builder_free_t)dlsym(rs->dl_mdb, "mongreldb_schema_builder_free");
     fn_mdb_create_table_t        mdb_create_table  = (fn_mdb_create_table_t)dlsym(rs->dl_mdb, "mongreldb_create_table");
@@ -2049,10 +2119,14 @@ static TriPiRecallStore *recall_store_open_internal(
     fn_tr_init_t tr_init = rops.init;
     rs->tr_free          = rops.free_idx;
     rs->tr_bulk_load     = rops.bulk_load_flat;
+    rs->tr_bulk_load_v2  = rops.bulk_load_flat_v2;
     rs->tr_query_ex      = (fn_tr_query_ex_t)(void *)rops.query_flat_ex;
+    rs->tr_query_v2      = (fn_tr_query_v2_t)(void *)rops.query_flat_v2;
+    rs->tr_ctx_has_bm25  = rops.ctx_has_bm25;
     rs->tr_res_free      = (fn_tr_res_free_t)(void *)rops.result_free;
     rs->tr_export_df     = rops.export_df;
     rs->tr_import_df     = rops.import_df;
+    rs->bm25_weight      = TRIPI_RECALL_DEFAULT_BM25_WEIGHT;
     rs->stats_create        = rops.stats_create;
     rs->stats_create_scoped = rops.stats_create_scoped;
     rs->stats_reset         = rops.stats_reset;
@@ -2106,7 +2180,8 @@ static TriPiRecallStore *recall_store_open_internal(
 
         void *b = mdb_s_begin();
         mdb_string_array empty_sa = { NULL, 0 };
-        mdb_column_def cols[7] = {
+        bool create_bm25 = (mdb_has_search_v2 && rs->tr_bulk_load_v2 != NULL);
+        mdb_column_def cols[8] = {
             { 1, "chunk_id",  MDB_TYPE_INT64,     MDB_COL_PRIMARY_KEY, 0, 0, 0, empty_sa },
             { 2, "pos_start", MDB_TYPE_INT64,     0,                   0, 0, 0, empty_sa },
             { 3, "pos_end",   MDB_TYPE_INT64,     0,                   0, 0, 0, empty_sa },
@@ -2114,10 +2189,14 @@ static TriPiRecallStore *recall_store_open_internal(
             { 5, "token_ids", MDB_TYPE_BYTES,     0,                   0, 0, 0, empty_sa },
             { 6, "sparse",    MDB_TYPE_BYTES,     0,                   0, 0, 0, empty_sa },
             { 7, "embedding", MDB_TYPE_EMBEDDING, 0, (uint32_t)rs->embed_dim, 0, 0, empty_sa },
+            { 8, "bm25_text", MDB_TYPE_BYTES,     MDB_COL_NULLABLE,    0, 0, 0, empty_sa },
         };
-        int n_cols = (rs->embed_dim > 0) ? 7 : 6;
-        for (int i = 0; i < n_cols; i++) {
+        int n_base_cols = (rs->embed_dim > 0) ? 7 : 6;
+        for (int i = 0; i < n_base_cols; i++) {
             if (mdb_s_add_col(b, &cols[i]) != MDB_OK) { mdb_sb_free(b); tripi_recall_store_close(rs); return NULL; }
+        }
+        if (create_bm25) {
+            if (mdb_s_add_col(b, &cols[7]) != MDB_OK) { mdb_sb_free(b); tripi_recall_store_close(rs); return NULL; }
         }
         mdb_index_def idxs[4] = {
             { "pos_range",  2, MDB_INDEX_LEARNED_RANGE },
@@ -2128,6 +2207,22 @@ static TriPiRecallStore *recall_store_open_internal(
         int n_idxs = (rs->embed_dim > 0) ? 4 : 3;
         for (int i = 0; i < n_idxs; i++) {
             if (mdb_s_add_idx(b, &idxs[i]) != MDB_OK) { mdb_sb_free(b); tripi_recall_store_close(rs); return NULL; }
+        }
+        if (create_bm25) {
+            mdb_index_def bm25_idx = { "bm25_idx", 8, MDB_INDEX_BM25 };
+            int32_t brc;
+            if (mdb_s_add_idx_v4) {
+                mdb_index_options_v3 bopts;
+                memset(&bopts, 0, sizeof(bopts));
+                bopts.struct_size = sizeof(bopts);
+                bopts.version     = 3u;
+                brc = mdb_s_add_idx_v4(b, &bm25_idx, &bopts);
+            } else {
+                brc = mdb_s_add_idx(b, &bm25_idx);
+            }
+            if (brc != MDB_OK) { mdb_sb_free(b); tripi_recall_store_close(rs); return NULL; }
+            rs->has_bm25_index = true;
+            rs->meta_dirty     = true;
         }
         void *schema = mdb_s_build(b);
         mdb_sb_free(b);
@@ -2149,10 +2244,31 @@ static TriPiRecallStore *recall_store_open_internal(
     rs->tr_ctx = tr_init(eff_mdb_path);
     if (!rs->tr_ctx) { tripi_recall_store_close(rs); return NULL; }
     if (!is_new) {
-        (void)recall_meta_load_unlocked(rs);
+        bool meta_loaded = false;
+        (void)recall_meta_load_unlocked(rs, &meta_loaded);
+        if (!meta_loaded && rs->tr_query_v2 && rs->tr_ctx_has_bm25 && rs->tr_ctx_has_bm25(rs->tr_ctx)) {
+            /* Sidecar absent (e.g. unsynced or externally created store): probe whether
+             * chunks has MongrelDB 0.71.0 bm25_idx on column 8 without modifying the DB. */
+            tripi_recall_raw_result_t *probe = rs->tr_query_v2(
+                rs->tr_ctx, rs->tbl, 4, 0,
+                (const uint8_t *)"a", 1u, NULL, 0u,
+                NULL, 0u, 1u, -1,
+                0.0, 0.0, 1.0, 60u, 0, 0
+            );
+            if (probe) {
+                rs->tr_res_free(probe);
+                rs->has_bm25_index = true;
+            }
+        }
         if (!is_partition) {
             (void)scope_registry_load_unlocked(rs);
         }
+    }
+    if (parent_opt) {
+        rs->bm25_weight  = parent_opt->bm25_weight;
+        rs->bm25_enabled = (parent_opt->bm25_enabled && rs->has_bm25_index &&
+                            rs->tr_query_v2 != NULL && rs->tr_ctx_has_bm25 != NULL &&
+                            rs->tr_ctx_has_bm25(rs->tr_ctx) != 0);
     }
     if (parent_opt && parent_opt->corpus_stats_enabled &&
         rs->stats_create && rs->stats_free && rs->stats_ingest_utf8 &&
@@ -2677,14 +2793,26 @@ static int tripi_recall_store_ingest_impl_ex(
         pos_e[i] += base_pos;
     }
 
-    int32_t rc = rs->tr_bulk_load(
-        rs->tr_ctx, rs->tbl, base_cid, n_rows,
-        pos_s, pos_e,
-        t_buf, tb_len, t_off, t_len,
-        k_buf, kb_len, k_off, k_len,
-        emb_buf, (rs->embed_dim > 0) ? (n_rows * (size_t)rs->embed_dim) : 0,
-        (size_t)rs->embed_dim, 3 /* 3 Cortex-A520 cores (cpu2..4) */
-    );
+    int32_t rc;
+    if (rs->has_bm25_index && rs->tr_bulk_load_v2) {
+        rc = rs->tr_bulk_load_v2(
+            rs->tr_ctx, rs->tbl, base_cid, n_rows,
+            pos_s, pos_e,
+            t_buf, tb_len, t_off, t_len,
+            k_buf, kb_len, k_off, k_len,
+            emb_buf, (rs->embed_dim > 0) ? (n_rows * (size_t)rs->embed_dim) : 0,
+            (size_t)rs->embed_dim, 3 /* 3 Cortex-A520 cores (cpu2..4) */, 1
+        );
+    } else {
+        rc = rs->tr_bulk_load(
+            rs->tr_ctx, rs->tbl, base_cid, n_rows,
+            pos_s, pos_e,
+            t_buf, tb_len, t_off, t_len,
+            k_buf, kb_len, k_off, k_len,
+            emb_buf, (rs->embed_dim > 0) ? (n_rows * (size_t)rs->embed_dim) : 0,
+            (size_t)rs->embed_dim, 3 /* 3 Cortex-A520 cores (cpu2..4) */
+        );
+    }
     if (rc == MDB_OK) {
         if (replace_existing && doc_id && doc_id[0]) {
             for (size_t i = 0; i < old_n_metas; i++) {
@@ -4014,13 +4142,23 @@ static int recall_store_query_single(
                 ann_w = 0.6;
             }
         }
-        sp_res = rs->tr_query_ex(
-            rs->tr_ctx, rs->tbl, mode, 0,
-            (const uint8_t *)query, query_len,
-            NULL, 0,
-            qemb, qemb ? (size_t)rs->embed_dim : 0, cand_k, -1,
-            1.0, ann_w, 60, 1, 0
-        );
+        if (rs->bm25_enabled && rs->has_bm25_index && rs->tr_query_v2 && rs->bm25_weight > 0.0) {
+            sp_res = rs->tr_query_v2(
+                rs->tr_ctx, rs->tbl, mode, 0,
+                (const uint8_t *)query, query_len,
+                NULL, 0,
+                qemb, qemb ? (size_t)rs->embed_dim : 0, cand_k, -1,
+                1.0, ann_w, rs->bm25_weight, 60, 1, 0
+            );
+        } else {
+            sp_res = rs->tr_query_ex(
+                rs->tr_ctx, rs->tbl, mode, 0,
+                (const uint8_t *)query, query_len,
+                NULL, 0,
+                qemb, qemb ? (size_t)rs->embed_dim : 0, cand_k, -1,
+                1.0, ann_w, 60, 1, 0
+            );
+        }
         free(qemb);
     }
 
@@ -5522,6 +5660,108 @@ bool tripi_recall_store_corpus_stats_enabled(const TriPiRecallStore *rs) {
     bool en = m->corpus_stats_enabled && m->corpus_stats != NULL;
     pthread_rwlock_unlock(&m->lock);
     return en;
+}
+
+static int recall_store_set_bm25_single(TriPiRecallStore *rs, bool enabled) {
+    if (!rs) return -EINVAL;
+    pthread_rwlock_wrlock(&rs->lock);
+    if (!enabled) {
+        rs->bm25_enabled = false;
+        pthread_rwlock_unlock(&rs->lock);
+        return 0;
+    }
+    if (!rs->has_bm25_index || !rs->tr_query_v2 || !rs->tr_ctx_has_bm25 ||
+        rs->tr_ctx_has_bm25(rs->tr_ctx) == 0) {
+        pthread_rwlock_unlock(&rs->lock);
+        return -ENOTSUP;
+    }
+    if (!isfinite(rs->bm25_weight) || rs->bm25_weight <= 0.0) {
+        rs->bm25_weight = TRIPI_RECALL_DEFAULT_BM25_WEIGHT;
+    }
+    rs->bm25_enabled = true;
+    pthread_rwlock_unlock(&rs->lock);
+    return 0;
+}
+
+int tripi_recall_store_set_bm25(TriPiRecallStore *rs, bool enabled) {
+    if (!rs) return -EINVAL;
+    int rc = recall_store_set_bm25_single(rs, enabled);
+    if (rc != 0) return rc;
+    if (!rs->is_partition && rs->scope_mu_init) {
+        ScopePartition **snap = NULL;
+        size_t n_snap = 0u;
+        pthread_mutex_lock(&rs->scope_mu);
+        if (rs->n_scopes > 0u) {
+            snap = (ScopePartition **)malloc(rs->n_scopes * sizeof(ScopePartition *));
+            if (snap) {
+                for (size_t i = 0u; i < rs->n_scopes; i++) {
+                    ScopePartition *p = rs->scopes[i];
+                    if (p && !p->deleted && p->store) {
+                        atomic_fetch_add_explicit(&p->refcount, 1, memory_order_relaxed);
+                        snap[n_snap++] = p;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&rs->scope_mu);
+        for (size_t i = 0u; i < n_snap; i++) {
+            (void)recall_store_set_bm25_single(snap[i]->store, enabled);
+            scope_part_release(snap[i]);
+        }
+        free(snap);
+    }
+    return 0;
+}
+
+int tripi_recall_store_set_bm25_weight(TriPiRecallStore *rs, double weight) {
+    if (!rs || !isfinite(weight) || weight <= 0.0 || weight > 100.0) return -EINVAL;
+    pthread_rwlock_wrlock(&rs->lock);
+    rs->bm25_weight = weight;
+    pthread_rwlock_unlock(&rs->lock);
+    if (!rs->is_partition && rs->scope_mu_init) {
+        ScopePartition **snap = NULL;
+        size_t n_snap = 0u;
+        pthread_mutex_lock(&rs->scope_mu);
+        if (rs->n_scopes > 0u) {
+            snap = (ScopePartition **)malloc(rs->n_scopes * sizeof(ScopePartition *));
+            if (snap) {
+                for (size_t i = 0u; i < rs->n_scopes; i++) {
+                    ScopePartition *p = rs->scopes[i];
+                    if (p && !p->deleted && p->store) {
+                        atomic_fetch_add_explicit(&p->refcount, 1, memory_order_relaxed);
+                        snap[n_snap++] = p;
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&rs->scope_mu);
+        for (size_t i = 0u; i < n_snap; i++) {
+            pthread_rwlock_wrlock(&snap[i]->store->lock);
+            snap[i]->store->bm25_weight = weight;
+            pthread_rwlock_unlock(&snap[i]->store->lock);
+            scope_part_release(snap[i]);
+        }
+        free(snap);
+    }
+    return 0;
+}
+
+bool tripi_recall_store_bm25_enabled(const TriPiRecallStore *rs) {
+    if (!rs) return false;
+    TriPiRecallStore *m = (TriPiRecallStore *)rs;
+    pthread_rwlock_rdlock(&m->lock);
+    bool en = m->bm25_enabled && m->has_bm25_index && m->tr_query_v2 != NULL;
+    pthread_rwlock_unlock(&m->lock);
+    return en;
+}
+
+bool tripi_recall_store_has_bm25_index(const TriPiRecallStore *rs) {
+    if (!rs) return false;
+    TriPiRecallStore *m = (TriPiRecallStore *)rs;
+    pthread_rwlock_rdlock(&m->lock);
+    bool has = m->has_bm25_index;
+    pthread_rwlock_unlock(&m->lock);
+    return has;
 }
 
 static size_t parse_top_k_from_query(const char *q, size_t qlen) {

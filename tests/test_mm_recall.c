@@ -29,7 +29,7 @@
 #include "test_harness.h"
 
 /* ============================================================================
- * 6. Cortex-A520 MongrelDB v0.70.4 Recall Store Test
+ * 6. Cortex-A520 MongrelDB v0.71.0 Recall Store Test
  * ============================================================================ */
 int test_recall_mongreldb(void) {
     char db_dir[] = "/tmp/tripi_ctest_recall_XXXXXX";
@@ -69,6 +69,19 @@ int test_recall_mongreldb(void) {
            "Sparse BM25 query returned hits");
     EXPECT(strstr(hits[0].text, "Mali-G720") != NULL, "Sparse hit contains Mali-G720");
     tripi_recall_hits_free(hits, nh);
+
+    /* Opt-in MongrelDB 0.71.0 in-engine BM25 fusion (MDB_INDEX_BM25 + mongreldb_table_search_v2) */
+    EXPECT(tripi_recall_store_has_bm25_index(rs), "MongrelDB 0.71.0 store must expose bm25_idx");
+    EXPECT(!tripi_recall_store_bm25_enabled(rs), "opt-in BM25 must default to OFF");
+    EXPECT(tripi_recall_store_set_bm25(rs, true) == 0 && tripi_recall_store_bm25_enabled(rs),
+           "enabling opt-in BM25 on MongrelDB 0.71.0 store must succeed");
+    hits = NULL; nh = 0;
+    EXPECT(tripi_recall_store_query(rs, q2, strlen(q2), 2, false, &hits, &nh) == 0 && nh >= 1,
+           "Opt-in BM25 + Sparse RRF query returned hits");
+    EXPECT(strstr(hits[0].text, "Mali-G720") != NULL, "Opt-in BM25 hit contains Mali-G720");
+    tripi_recall_hits_free(hits, nh);
+    EXPECT(tripi_recall_store_set_bm25(rs, false) == 0 && !tripi_recall_store_bm25_enabled(rs),
+           "disabling opt-in BM25 must succeed");
 
     tripi_recall_store_close(rs);
     /* Cleanup temp dir */

@@ -131,6 +131,7 @@ typedef struct TriPiServerAppConfig {
     double                           recall_min_score;
     bool                             recall_min_score_explicit;
     bool                             recall_corpus_stats;       /* default false (--recall-corpus-stats) */
+    bool                             recall_bm25;               /* default false (--recall-bm25, MongrelDB 0.71.0 in-engine BM25) */
     bool                             default_include_stats;
 
     /* Runtime lifecycle controls */
