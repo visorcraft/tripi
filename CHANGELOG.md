@@ -2,6 +2,14 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [3.0.1] - 2026-12-31
+
+### Performance & Fixed
+- **MongrelKV / MHSP / CHSP Fast-Load & Direct KV Staging (`csrc/tripi_hash.c`, `csrc/tripi_mkkv.c`, `csrc/tripi_mkkv_cache.c`, `csrc/tripi_hybrid_cache.{h,c}`, `csrc/tripi_qwen4_mhsp.c`, `csrc/tripi_gemma4.c`):**
+  - Accelerated SHA-256 (`8.26×`) and eliminated redundant page/blob re-hashing across MKKV and hybrid cache PUT/lookup paths (`5.96×–7.32×` faster cache PUT, `2.8×–5.2×` faster MHSP/MKKV validation).
+  - Replaced intermediate FP32 scratch unpacking with direct-to-native KV staging and reduced redundant DMA cache maintenance on Gemma 4 injection (`2.73×–3.22×` faster `gemma4_inject`, `-43%` DMA clean volume) with zero public ABI changes and bit-exact numeric parity.
+  - Added regression and parity coverage in `tests/host/test_mkkv_unit.c` and `tests/host/test_qwen4_hybrid_unit.c` (all 12 host suites passing under GCC 16 and Clang 23 ASan/UBSan/LSan/TSan + ARM64 cross-compile).
+
 ## [3.0.0] - 2026-12-30
 
 First major release aligning TriPi with **MongrelKV™ `v1.0.0`**, **Mindfall™ `v1.0.0`**, and **MongrelDB™ `v0.71.0`** (including opt-in in-engine BM25 recall fusion).
