@@ -133,6 +133,12 @@ typedef struct {
     uint8_t              hybrid_expected_adapter_fp[32];
     /* p10b append-only MongrelKV attention-sculpting & live cite-lock config (NULL = off). */
     const TriPiMkkvAttnSculpt *mkkv_attn_sculpt;
+    /* Wave 1 append-only MongrelKV origin & single-pass hydrated FP16 page ownership
+     * (transfers to TriPiSchedReq ONLY on TRIPI_SCHED_OK / non-NULL return). */
+    int64_t              mkkv_captured_token_origin;
+    const void          *mkkv_hydrated_page;
+    void                *mkkv_hydrated_ctx;
+    void               (*mkkv_hydrated_release)(void *ctx, void *page);
 } TriPiSchedSubmit;
 
 typedef struct {

@@ -20,6 +20,8 @@ extern "C" {
 
 #define TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES   (128u * 1024u * 1024u)
 #define TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES 64u
+#define TRIPI_MKKV_HYDRATED_DEFAULT_MAX_BYTES   (64u * 1024u * 1024u)
+#define TRIPI_MKKV_HYDRATED_DEFAULT_MAX_ENTRIES 16u
 #define TRIPI_MKKV_CACHE_HANDLE_MAX_LEN      64u
 #define TRIPI_MKKV_CACHE_TENANT_MAX_LEN      63u
 #define TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN      128u
@@ -82,6 +84,7 @@ typedef struct TriPiMkkvProvenance {
     char                     doc_rev[TRIPI_MKKV_CACHE_DOC_REV_MAX_LEN + 1u];
     char                     compatible_prefix_sha256[TRIPI_MKKV_CACHE_SHA256_HEX_LEN + 1u];
     char                     ctx_compat_sha256[TRIPI_MKKV_CACHE_SHA256_HEX_LEN + 1u];
+    int64_t                  captured_token_origin;
 } TriPiMkkvProvenance;
 
 typedef TriPiMkkvProvenance TriPiMkkvPutMeta;
@@ -93,10 +96,17 @@ typedef struct TriPiMkkvCacheEntry {
     char                tenant_id[64];
     char                handle[68];
     char                content_sha256[65];
+    uint32_t            content_crc32;    /* IEEE 802.3 CRC32 of validated blob bytes */
     uint8_t            *blob;
     size_t              len;
     uint32_t            n_tokens;         /* strictly derived from validated MKKV wire bytes */
     bool                has_local;        /* strictly derived from validated MKKV wire bytes */
+    bool                numeric_validated;/* true once put_ex completed full numeric validation */
+    bool                head_dims_uniform_glob;
+    bool                head_dims_uniform_swa;
+    uint16_t            head_dim_glob;    /* uniform global head_dim (0 if none or mixed) */
+    uint16_t            head_dim_swa;     /* uniform local SWA head_dim (0 if none or mixed) */
+    uint16_t            max_layer_id;     /* maximum layer_id present in validated bytes */
     uint16_t            mkkv_version;     /* 1 or 2 */
     bool                is_mixed_v2;
     uint8_t             scope_id;         /* TriPiMkkvScope derived from validated bytes */
@@ -114,6 +124,44 @@ typedef struct TriPiMkkvCacheEntry {
     bool                in_doc_index;
     struct TriPiMkkvCacheEntry *free_next;
 } TriPiMkkvCacheEntry;
+
+/* Immutable hydrated FP16 layer slice inside a TriPiMkkvHydratedPage. */
+typedef struct TriPiMkkvHydratedLayer {
+    uint16_t  layer_id;
+    uint16_t  head_dim;
+    bool      is_global;
+    uint16_t *k_f16;       /* [n_tokens * n_kv_heads * head_dim] contiguous FP16 */
+    uint16_t *v_f16;       /* [n_tokens * n_kv_heads * head_dim] contiguous FP16 */
+    size_t    layer_bytes; /* bytes per K (== bytes per V) */
+} TriPiMkkvHydratedLayer;
+
+/* Tenant-isolated, refcounted, immutable hydrated FP16 page (validated + dequantized +
+ * RoPE-rebased ONCE for a specific delta_pos = pos_offset - captured_token_origin). */
+typedef struct TriPiMkkvHydratedPage {
+    char                   tenant_id[64];
+    char                   content_sha256[65];
+    uint32_t               content_crc32;
+    char                   model_fp[TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN + 1u];
+    uint8_t                scope_id;
+    uint16_t               n_kv_heads;
+    uint32_t               n_tokens;
+    uint16_t               n_layers;
+    uint64_t               layer_mask;
+    bool                   has_local;
+    int64_t                delta_pos;
+    int32_t                rope_dim;
+    double                 rope_base;
+    uint64_t               rope_base_bits;
+    uint16_t              *slab;          /* single contiguous allocation backing all layers */
+    size_t                 total_bytes;   /* exact FP16 K+V slab byte size */
+    TriPiMkkvHydratedLayer layers[TRIPI_MKKV_MAX_LAYERS];
+    /* Private bookkeeping (access strictly under cache->mu when cache-owned) */
+    uint64_t               lru_seq;
+    int32_t                refcount;
+    bool                   in_cache;
+    bool                   cache_owned;
+    struct TriPiMkkvHydratedPage *free_next;
+} TriPiMkkvHydratedPage;
 
 /* Retained reference handle alias returned by both manual get_ref and auto lookup. */
 typedef TriPiMkkvCacheEntry TriPiMkkvPageRef;
@@ -247,6 +295,90 @@ int tripi_mkkv_cache_put(TriPiMkkvCache *cache,
 TriPiMkkvCacheEntry *tripi_mkkv_cache_get_ref(TriPiMkkvCache *cache,
                                               const char *tenant_id,
                                               const char *handle);
+
+/* Verify optional request-level expected_crc32 / expected_sha256 pins against an
+ * already-retained cache entry (constant-time, fail-closed). Returns 0 on match, -1 on mismatch. */
+int tripi_mkkv_cache_verify_entry_pins(const TriPiMkkvCacheEntry *entry,
+                                       const TriPiMkkvDigestPins *pins,
+                                       char *err,
+                                       size_t err_cap);
+
+/* Manual handle lookup with fail-closed request-level expected_crc32 / expected_sha256 pin
+ * enforcement. On pin mismatch sets *out_pin_mismatch = true (if non-NULL), releases the entry,
+ * and returns NULL. */
+TriPiMkkvCacheEntry *tripi_mkkv_cache_get_ref_verified(TriPiMkkvCache *cache,
+                                                       const char *tenant_id,
+                                                       const char *handle,
+                                                       const TriPiMkkvDigestPins *pins,
+                                                       bool *out_pin_mismatch,
+                                                       char *err,
+                                                       size_t err_cap);
+
+/* ---- Bounded Tenant-Isolated Hydrated FP16 Cache ---- */
+
+typedef struct {
+    size_t   entries;
+    size_t   bytes;
+    size_t   max_entries;
+    size_t   max_bytes;
+    size_t   active_refs;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t invalidations;
+    uint64_t hydrate_ops;
+} TriPiMkkvHydratedStats;
+
+/* Configure hydrated FP16 cache bounds (0 disables caching while still allowing single-pass
+ * standalone hydration). Evicts excess unreferenced entries immediately. */
+int tripi_mkkv_cache_set_hydrated_limits(TriPiMkkvCache *cache,
+                                         size_t max_bytes,
+                                         size_t max_entries);
+
+/* Single-pass validate + dequant + RoPE (at delta_pos = pos_offset - captured_token_origin)
+ * backed by the bounded tenant-isolated hydrated FP16 cache (cache may be NULL for standalone
+ * single-pass hydration). Enforces pins (expected_crc32 / expected_sha256) fail-closed on BOTH
+ * hits and misses. Caller MUST release *out_page via tripi_mkkv_cache_hydrated_release(). */
+int tripi_mkkv_cache_get_or_hydrate_blob(TriPiMkkvCache *cache,
+                                         const char *tenant_id,
+                                         const uint8_t *blob,
+                                         size_t len,
+                                         int32_t pos_offset,
+                                         int64_t captured_token_origin,
+                                         int rope_dim,
+                                         double rope_base,
+                                         const TriPiMkkvDigestPins *pins_opt,
+                                         TriPiMkkvHydratedPage **out_page,
+                                         bool *out_was_hit,
+                                         char *err,
+                                         size_t err_cap);
+
+/* Same as tripi_mkkv_cache_get_or_hydrate_blob, operating on a retained compressed cache entry
+ * (reuses precomputed immutable SHA-256 & IEEE CRC32 without re-hashing, while still enforcing
+ * request-level pins fail-closed on every hit). */
+int tripi_mkkv_cache_get_or_hydrate_entry(TriPiMkkvCache *cache,
+                                          const TriPiMkkvCacheEntry *entry,
+                                          int32_t pos_offset,
+                                          int64_t captured_token_origin,
+                                          int rope_dim,
+                                          double rope_base,
+                                          const TriPiMkkvDigestPins *pins_opt,
+                                          TriPiMkkvHydratedPage **out_page,
+                                          bool *out_was_hit,
+                                          char *err,
+                                          size_t err_cap);
+
+/* Release a retained hydrated FP16 page (safe when cache == NULL for standalone pages). */
+void tripi_mkkv_cache_hydrated_release(TriPiMkkvCache *cache, TriPiMkkvHydratedPage *page);
+
+/* Invalidate ALL hydrated FP16 cache entries (called automatically on clear/export).
+ * Returns number of hydrated entries invalidated. */
+size_t tripi_mkkv_cache_hydrated_clear(TriPiMkkvCache *cache);
+
+/* Invalidate hydrated FP16 entries belonging to tenant_id. Returns number removed. */
+size_t tripi_mkkv_cache_hydrated_wipe_tenant(TriPiMkkvCache *cache, const char *tenant_id);
+
+void tripi_mkkv_cache_hydrated_stats(TriPiMkkvCache *cache, TriPiMkkvHydratedStats *out);
 
 /* Automatic document-routing secondary index lookup by exact
  * (tenant_id, doc_id, ctx_compat_sha256, compatible_prefix_sha256).

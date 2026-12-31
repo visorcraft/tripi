@@ -82,15 +82,18 @@ extern "C" {
 #define TRIPI_MKKV_ROUTE_DEFAULT_BATCH_PEN_MS   35.0   /* per active/queued peer when B>1 */
 
 /* Allowed automatic routing classes (bitmask).
- * Only proven zero-offset Bolt E4B scopes (`FULL_0_23` and `FA_5_11_17_23`) have
- * auto-route bits; unproven partial scopes (`TOP_17_23`, `DONOR_*`, etc.) and all
- * nonzero-offset / RoPE-rebased modes are rejected unconditionally. */
+ * Only proven zero-offset global/full scopes (`FULL_0_23`, `FA_5_11_17_23`, and
+ * `GENERIC_GLOBAL` scope_id=8 with 100% global-layer coverage) have auto-route bits;
+ * unproven partial scopes (`TOP_17_23`, `DONOR_*`, etc.) and all nonzero-offset /
+ * RoPE-rebased modes are rejected unconditionally. */
 enum {
-    TRIPI_MKKV_ROUTE_ALLOWED_NONE               = 0u,
-    TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET   = (1u << 0),
-    TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO = (1u << 1),
-    TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK        = (TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET |
-                                                   TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO),
+    TRIPI_MKKV_ROUTE_ALLOWED_NONE                = 0u,
+    TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET    = (1u << 0),
+    TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO  = (1u << 1),
+    TRIPI_MKKV_ROUTE_ALLOWED_GENERIC_GLOBAL_ZERO = (1u << 2),
+    TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK         = (TRIPI_MKKV_ROUTE_ALLOWED_FULL_ZERO_OFFSET |
+                                                    TRIPI_MKKV_ROUTE_ALLOWED_FA_5_11_17_23_ZERO |
+                                                    TRIPI_MKKV_ROUTE_ALLOWED_GENERIC_GLOBAL_ZERO),
 };
 
 typedef enum {
@@ -192,7 +195,24 @@ typedef struct TriPiMkkvRouteBackendCtx {
     bool             can_batch;
     int32_t          active_batch_requests;
     int32_t          queued_requests;
+    /* Optional explicit bitmask of owning global layers (bit l set iff l in [0, own_lim)
+     * and is_swa[l] == 0). Required for scope_id=8 (generic_global) on >24L or non-E4B
+     * Gemma-4 schedules (e.g. E2B 15L, 30L, 60L); 0 defaults to Bolt E4B [5,11,17,23] when own_lim==24. */
+    uint64_t         expected_global_layer_mask;
 } TriPiMkkvRouteBackendCtx;
+
+/* Populate own_lim and expected_global_layer_mask from a model's is_swa[0..own_lim) schedule. */
+static inline void tripi_mkkv_route_backend_set_global_layers(TriPiMkkvRouteBackendCtx *b,
+                                                              const uint8_t *is_swa,
+                                                              int32_t own_lim) {
+    if (!b || !is_swa || own_lim <= 0 || own_lim > (int32_t)TRIPI_MKKV_GENERIC_MAX_LAYERS) return;
+    uint64_t mask = 0ULL;
+    for (int32_t l = 0; l < own_lim; l++) {
+        if (is_swa[l] == 0u) mask |= (1ULL << (unsigned)l);
+    }
+    b->own_lim = own_lim;
+    b->expected_global_layer_mask = mask;
+}
 
 /* Pre-merge routing input. */
 typedef struct TriPiMkkvRouteInput {
@@ -236,6 +256,9 @@ typedef struct TriPiMkkvRouteInput {
     bool                              would_save_turn_checkpoint;
     double                            expected_queue_delay_ms;
     double                            prefill_ms_per_tok_override; /* <= 0 -> config/router EWMA */
+
+    /* Optional request-level integrity pins enforced fail-closed on cache hits. */
+    TriPiMkkvDigestPins               pins;
 } TriPiMkkvRouteInput;
 
 /* Routing decision returned by tripi_mkkv_route_decide(). */
@@ -316,6 +339,7 @@ typedef struct TriPiMkkvRouteStats {
     uint64_t           retry_blocked_after_output;
     double             total_expected_savings_ms;
     double             total_opportunity_cost_ms;
+    uint64_t           numeric_scan_skipped_total;
 } TriPiMkkvRouteStats;
 
 typedef struct TriPiMkkvRouter TriPiMkkvRouter;

@@ -273,13 +273,44 @@ typedef struct {
 } TriPiMkkvInjectStats;
 
 /* Effective global RoPE parameters matching tripi_gemma4_inject_mkkv_v2(). */
-double tripi_gemma4_rope_theta_global(const TriPiGemma4Runner *r);
-int    tripi_gemma4_global_rope_dim(const TriPiGemma4Runner *r);
+double   tripi_gemma4_rope_theta_global(const TriPiGemma4Runner *r);
+int      tripi_gemma4_global_rope_dim(const TriPiGemma4Runner *r);
+int32_t  tripi_gemma4_own_lim(const TriPiGemma4Runner *r);
+uint64_t tripi_gemma4_global_layer_mask(const TriPiGemma4Runner *r);
+
+struct TriPiMkkvHydratedPage;
+
+/* Register optional invalidation callback invoked on live MKKV export/capture. */
+void tripi_gemma4_set_mkkv_export_hook(TriPiGemma4Runner *r,
+                                       void (*fn)(void *ctx),
+                                       void *ctx);
 
 int tripi_gemma4_inject_mkkv_v2(
     TriPiGemma4Runner *r,
     const uint8_t *blob,
     size_t blob_len,
+    int32_t pos_offset,
+    TriPiMkkvInjectStats *out_stats,
+    char *err,
+    size_t err_cap
+);
+
+int tripi_gemma4_inject_mkkv_v2_ex(
+    TriPiGemma4Runner *r,
+    const uint8_t *blob,
+    size_t blob_len,
+    int32_t pos_offset,
+    int64_t captured_token_origin,
+    TriPiMkkvInjectStats *out_stats,
+    char *err,
+    size_t err_cap
+);
+
+/* Inject an already-validated, already-RoPE-rebased hydrated FP16 page directly into DMA rings
+ * (zero re-parse, zero re-validate, zero re-dequant/RoPE). */
+int tripi_gemma4_inject_mkkv_hydrated(
+    TriPiGemma4Runner *r,
+    const struct TriPiMkkvHydratedPage *hp,
     int32_t pos_offset,
     TriPiMkkvInjectStats *out_stats,
     char *err,

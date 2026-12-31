@@ -34,10 +34,14 @@ static inline int mkkv_round_ties_even_clamp(float x, int lo, int hi) {
 }
 
 #if defined(__LP64__)
-_Static_assert(sizeof(TriPiMkkvParsed) == 1944u,
-               "TriPiMkkvParsed TRIPI_ENGINE_1.0 LP64 size must remain 1944 bytes");
+_Static_assert(sizeof(TriPiMkkvParsed) == (24u + 64u * sizeof(TriPiMkkvLayerView)),
+               "TriPiMkkvParsed LP64 size must match 24-byte header + 64 layer views");
 _Static_assert(offsetof(TriPiMkkvParsed, layers) == 24u,
-               "TriPiMkkvParsed TRIPI_ENGINE_1.0 LP64 layers offset must remain 24 bytes");
+               "TriPiMkkvParsed LP64 layers offset must remain 24 bytes");
+#endif
+
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
 #endif
 
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
@@ -313,13 +317,8 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
             mkkv_set_err(err, err_cap, "MKKV generic_global n_kv_heads must be >= 1");
             return -1;
         }
-        if (n_layers == 0u || (size_t)n_layers > TRIPI_MKKV_GENERIC_MAX_LAYERS) {
+        if (n_layers == 0u || (size_t)n_layers > TRIPI_MKKV_MAX_LAYERS) {
             mkkv_set_err(err, err_cap, "MKKV generic_global n_layers (%u) must be in 1..=%u",
-                         (unsigned)n_layers, (unsigned)TRIPI_MKKV_GENERIC_MAX_LAYERS);
-            return -1;
-        }
-        if ((size_t)n_layers > TRIPI_MKKV_MAX_LAYERS) {
-            mkkv_set_err(err, err_cap, "MKKV generic_global n_layers (%u) exceeds TriPiMkkvParsed capacity %u",
                          (unsigned)n_layers, (unsigned)TRIPI_MKKV_MAX_LAYERS);
             return -1;
         }
@@ -1015,19 +1014,54 @@ int tripi_mkkv_validate_numeric(const TriPiMkkvParsed *p, char *err, size_t err_
     return 0;
 }
 
-int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_offset,
-                                          int rope_dim, double rope_base,
-                                          char *err, size_t err_cap) {
-    if (tripi_mkkv_validate_numeric(p, err, err_cap) != 0) return -1;
-    if (pos_offset == 0) return 0;
+int tripi_mkkv_compute_rope_delta_pos(int32_t pos_offset,
+                                      int64_t captured_token_origin,
+                                      int64_t *out_delta_pos,
+                                      char *err,
+                                      size_t err_cap) {
+    if (out_delta_pos) *out_delta_pos = 0;
     if (pos_offset < 0) {
         mkkv_set_err(err, err_cap, "MKKV negative pos_offset %d", pos_offset);
         return -1;
     }
-    if (tripi_mkkv_scope_has_local(p->scope_id)) {
-        mkkv_set_err(err, err_cap, "MKKV nonzero pos_offset unsupported on scope with local SWA layers");
+    if (captured_token_origin < 0) {
+        mkkv_set_err(err, err_cap, "MKKV negative captured_token_origin %lld",
+                     (long long)captured_token_origin);
         return -1;
     }
+    if (captured_token_origin > TRIPI_MKKV_MAX_ROPE_DELTA_POS) {
+        mkkv_set_err(err, err_cap, "MKKV captured_token_origin exceeds exact FP64 bound (2^53-1)");
+        return -1;
+    }
+    int64_t delta = (int64_t)pos_offset - captured_token_origin;
+    if (delta > TRIPI_MKKV_MAX_ROPE_DELTA_POS || delta < -TRIPI_MKKV_MAX_ROPE_DELTA_POS) {
+        mkkv_set_err(err, err_cap, "MKKV RoPE delta_pos exceeds exact FP64 bound (+/-2^53-1)");
+        return -1;
+    }
+    if (out_delta_pos) *out_delta_pos = delta;
+    return 0;
+}
+
+int tripi_mkkv_validate_numeric_at_delta(const TriPiMkkvParsed *p,
+                                         int32_t pos_offset,
+                                         int64_t captured_token_origin,
+                                         int rope_dim,
+                                         double rope_base,
+                                         char *err,
+                                         size_t err_cap) {
+    if (tripi_mkkv_validate_numeric(p, err, err_cap) != 0) return -1;
+    int64_t delta_pos = 0;
+    if (tripi_mkkv_compute_rope_delta_pos(pos_offset, captured_token_origin,
+                                          &delta_pos, err, err_cap) != 0) {
+        return -1;
+    }
+    if ((pos_offset > 0 || delta_pos != 0) && tripi_mkkv_scope_has_local(p->scope_id)) {
+        mkkv_set_err(err, err_cap,
+                     "MKKV nonzero pos_offset/delta_pos (%d/%lld) unsupported on scope with local SWA layers",
+                     pos_offset, (long long)delta_pos);
+        return -1;
+    }
+    if (delta_pos == 0) return 0;
     if (rope_dim < 0 || (rope_dim % 2) != 0 || !isfinite(rope_base) || rope_base <= 1.0) {
         mkkv_set_err(err, err_cap, "MKKV invalid RoPE params (rope_dim=%d)", rope_dim);
         return -1;
@@ -1036,7 +1070,11 @@ int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_
 
     for (uint16_t li = 0; li < p->n_layers; li++) {
         const TriPiMkkvLayerView *lv = &p->layers[li];
-        if (!lv->is_global) continue;
+        if (!lv->is_global) {
+            mkkv_set_err(err, err_cap, "MKKV layer %u nonzero RoPE delta_pos unsupported on local SWA layer",
+                         (unsigned)lv->layer_id);
+            return -1;
+        }
         int hd = (int)lv->head_dim;
         if (rope_dim > hd || hd > (int)TRIPI_MKKV_MAX_HEAD_DIM) {
             mkkv_set_err(err, err_cap, "MKKV invalid RoPE dim %d for head_dim %d", rope_dim, hd);
@@ -1046,7 +1084,7 @@ int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_
         int pairs = rope_dim / 2;
         double cos_t[TRIPI_MKKV_MAX_HEAD_DIM / 2];
         double sin_t[TRIPI_MKKV_MAX_HEAD_DIM / 2];
-        double dp = (double)pos_offset;
+        double dp = (double)delta_pos;
         for (int j = 0; j < pairs; j++) {
             double theta = dp * pow(rope_base, -(2.0 * (double)j) / (double)hd);
             cos_t[j] = cos(theta);
@@ -1067,19 +1105,280 @@ int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_
                     double r1 = x0 * sin_t[j] + x1 * cos_t[j];
                     if (!isfinite(r0) || fabs(r0) > (double)FLT_MAX ||
                         !isfinite(r1) || fabs(r1) > (double)FLT_MAX) {
-                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE at offset %d",
-                                     (unsigned)lv->layer_id, pos_offset);
+                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite K after RoPE at delta_pos %lld",
+                                     (unsigned)lv->layer_id, (long long)delta_pos);
                         return -1;
                     }
                     uint16_t b0 = tripi_mkkv_f32_to_f16_bits((float)r0);
                     uint16_t b1 = tripi_mkkv_f32_to_f16_bits((float)r1);
                     if ((b0 & 0x7C00u) == 0x7C00u || (b1 & 0x7C00u) == 0x7C00u) {
-                        mkkv_set_err(err, err_cap, "MKKV layer %u K overflows FP16 after RoPE at offset %d",
-                                     (unsigned)lv->layer_id, pos_offset);
+                        mkkv_set_err(err, err_cap, "MKKV layer %u K overflows FP16 after RoPE at delta_pos %lld",
+                                     (unsigned)lv->layer_id, (long long)delta_pos);
                         return -1;
                     }
                 }
             }
+        }
+    }
+    return 0;
+}
+
+int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_offset,
+                                          int rope_dim, double rope_base,
+                                          char *err, size_t err_cap) {
+    return tripi_mkkv_validate_numeric_at_delta(p, pos_offset, 0, rope_dim, rope_base, err, err_cap);
+}
+
+/* ============================================================================
+ * Standard IEEE 802.3 CRC32 (0xEDB88320) & Constant-Time Integrity Pin Checks
+ * ============================================================================ */
+
+#if !defined(__ARM_FEATURE_CRC32)
+static const uint32_t k_mkkv_ieee_crc32_tab[256] = {
+    0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu, 0x076DC419u, 0x706AF48Fu, 0xE963A535u, 0x9E6495A3u,
+    0x0EDB8832u, 0x79DCB8A4u, 0xE0D5E91Eu, 0x97D2D988u, 0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u, 0x90BF1D91u,
+    0x1DB71064u, 0x6AB020F2u, 0xF3B97148u, 0x84BE41DEu, 0x1ADAD47Du, 0x6DDDE4EBu, 0xF4D4B551u, 0x83D385C7u,
+    0x136C9856u, 0x646BA8C0u, 0xFD62F97Au, 0x8A65C9ECu, 0x14015C4Fu, 0x63066CD9u, 0xFA0F3D63u, 0x8D080DF5u,
+    0x3B6E20C8u, 0x4C69105Eu, 0xD56041E4u, 0xA2677172u, 0x3C03E4D1u, 0x4B04D447u, 0xD20D85FDu, 0xA50AB56Bu,
+    0x35B5A8FAu, 0x42B2986Cu, 0xDBBBC9D6u, 0xACBCF940u, 0x32D86CE3u, 0x45DF5C75u, 0xDCD60DCFu, 0xABD13D59u,
+    0x26D930ACu, 0x51DE003Au, 0xC8D75180u, 0xBFD06116u, 0x21B4F4B5u, 0x56B3C423u, 0xCFBA9599u, 0xB8BDA50Fu,
+    0x2802B89Eu, 0x5F058808u, 0xC60CD9B2u, 0xB10BE924u, 0x2F6F7C87u, 0x58684C11u, 0xC1611DABu, 0xB6662D3Du,
+    0x76DC4190u, 0x01DB7106u, 0x98D220BCu, 0xEFD5102Au, 0x71B18589u, 0x06B6B51Fu, 0x9FBFE4A5u, 0xE8B8D433u,
+    0x7807C9A2u, 0x0F00F934u, 0x9609A88Eu, 0xE10E9818u, 0x7F6A0DBBu, 0x086D3D2Du, 0x91646C97u, 0xE6635C01u,
+    0x6B6B51F4u, 0x1C6C6162u, 0x856530D8u, 0xF262004Eu, 0x6C0695EDu, 0x1B01A57Bu, 0x8208F4C1u, 0xF50FC457u,
+    0x65B0D9C6u, 0x12B7E950u, 0x8BBEB8EAu, 0xFCB9887Cu, 0x62DD1DDFu, 0x15DA2D49u, 0x8CD37CF3u, 0xFBD44C65u,
+    0x4DB26158u, 0x3AB551CEu, 0xA3BC0074u, 0xD4BB30E2u, 0x4ADFA541u, 0x3DD895D7u, 0xA4D1C46Du, 0xD3D6F4FBu,
+    0x4369E96Au, 0x346ED9FCu, 0xAD678846u, 0xDA60B8D0u, 0x44042D73u, 0x33031DE5u, 0xAA0A4C5Fu, 0xDD0D7CC9u,
+    0x5005713Cu, 0x270241AAu, 0xBE0B1010u, 0xC90C2086u, 0x5768B525u, 0x206F85B3u, 0xB966D409u, 0xCE61E49Fu,
+    0x5EDEF90Eu, 0x29D9C998u, 0xB0D09822u, 0xC7D7A8B4u, 0x59B33D17u, 0x2EB40D81u, 0xB7BD5C3Bu, 0xC0BA6CADu,
+    0xEDB88320u, 0x9ABFB3B6u, 0x03B6E20Cu, 0x74B1D29Au, 0xEAD54739u, 0x9DD277AFu, 0x04DB2615u, 0x73DC1683u,
+    0xE3630B12u, 0x94643B84u, 0x0D6D6A3Eu, 0x7A6A5AA8u, 0xE40ECF0Bu, 0x9309FF9Du, 0x0A00AE27u, 0x7D079EB1u,
+    0xF00F9344u, 0x8708A3D2u, 0x1E01F268u, 0x6906C2FEu, 0xF762575Du, 0x806567CBu, 0x196C3671u, 0x6E6B06E7u,
+    0xFED41B76u, 0x89D32BE0u, 0x10DA7A5Au, 0x67DD4ACCu, 0xF9B9DF6Fu, 0x8EBEEFF9u, 0x17B7BE43u, 0x60B08ED5u,
+    0xD6D6A3E8u, 0xA1D1937Eu, 0x38D8C2C4u, 0x4FDFF252u, 0xD1BB67F1u, 0xA6BC5767u, 0x3FB506DDu, 0x48B2364Bu,
+    0xD80D2BDAu, 0xAF0A1B4Cu, 0x36034AF6u, 0x41047A60u, 0xDF60EFC3u, 0xA867DF55u, 0x316E8EEFu, 0x4669BE79u,
+    0xCB61B38Cu, 0xBC66831Au, 0x256FD2A0u, 0x5268E236u, 0xCC0C7795u, 0xBB0B4703u, 0x220216B9u, 0x5505262Fu,
+    0xC5BA3BBEu, 0xB2BD0B28u, 0x2BB45A92u, 0x5CB36A04u, 0xC2D7FFA7u, 0xB5D0CF31u, 0x2CD99E8Bu, 0x5BDEAE1Du,
+    0x9B64C2B0u, 0xEC63F226u, 0x756AA39Cu, 0x026D930Au, 0x9C0906A9u, 0xEB0E363Fu, 0x72076785u, 0x05005713u,
+    0x95BF4A82u, 0xE2B87A14u, 0x7BB12BAEu, 0x0CB61B38u, 0x92D28E9Bu, 0xE5D5BE0Du, 0x7CDCEFB7u, 0x0BDBDF21u,
+    0x86D3D2D4u, 0xF1D4E242u, 0x68DDB3F8u, 0x1FDA836Eu, 0x81BE16CDu, 0xF6B9265Bu, 0x6FB077E1u, 0x18B74777u,
+    0x88085AE6u, 0xFF0F6A70u, 0x66063BCAu, 0x11010B5Cu, 0x8F659EFFu, 0xF862AE69u, 0x616BFFD3u, 0x166CCF45u,
+    0xA00AE278u, 0xD70DD2EEu, 0x4E048354u, 0x3903B3C2u, 0xA7672661u, 0xD06016F7u, 0x4969474Du, 0x3E6E77DBu,
+    0xAED16A4Au, 0xD9D65ADCu, 0x40DF0B66u, 0x37D83BF0u, 0xA9BCAE53u, 0xDEBB9EC5u, 0x47B2CF7Fu, 0x30B5FFE9u,
+    0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u, 0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu,
+    0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u, 0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du,
+};
+#endif
+
+uint32_t tripi_mkkv_crc32(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    if (!data || len == 0u) return 0u;
+    const uint8_t *p = data;
+    size_t n = len;
+#if defined(__ARM_FEATURE_CRC32)
+    while (n >= 8u) {
+        uint64_t v;
+        memcpy(&v, p, sizeof(v));
+        crc = __crc32d(crc, v);
+        p += 8u;
+        n -= 8u;
+    }
+    if (n >= 4u) {
+        uint32_t v;
+        memcpy(&v, p, sizeof(v));
+        crc = __crc32w(crc, v);
+        p += 4u;
+        n -= 4u;
+    }
+    if (n >= 2u) {
+        uint16_t v;
+        memcpy(&v, p, sizeof(v));
+        crc = __crc32h(crc, v);
+        p += 2u;
+        n -= 2u;
+    }
+    if (n > 0u) {
+        crc = __crc32b(crc, *p);
+    }
+#else
+    for (size_t i = 0u; i < n; i++) {
+        crc = k_mkkv_ieee_crc32_tab[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    }
+#endif
+    return ~crc;
+}
+
+static int hex_nibble(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+int tripi_mkkv_parse_crc32_hex(const char *s, uint32_t *out) {
+    if (!s || !out) return -1;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    uint32_t v = 0u;
+    for (size_t i = 0u; i < 8u; i++) {
+        int nib = hex_nibble((unsigned char)s[i]);
+        if (nib < 0) return -1;
+        v = (v << 4) | (uint32_t)nib;
+    }
+    if (s[8] != '\0') return -1;
+    *out = v;
+    return 0;
+}
+
+int tripi_mkkv_parse_sha256_hex(const char *s, char out_lower[65]) {
+    if (!s || !out_lower) return -1;
+    out_lower[0] = '\0';
+    if (strncmp(s, "sha256:", 7u) == 0 || strncmp(s, "SHA256:", 7u) == 0) {
+        s += 7;
+    }
+    char tmp[65];
+    for (size_t i = 0u; i < 64u; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int nib = hex_nibble(c);
+        if (nib < 0) return -1;
+        tmp[i] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : (char)c;
+    }
+    if (s[64] != '\0') return -1;
+    tmp[64] = '\0';
+    memcpy(out_lower, tmp, 65u);
+    return 0;
+}
+
+int tripi_mkkv_verify_pins(const char *got_sha256_hex,
+                           uint32_t got_crc32,
+                           const TriPiMkkvDigestPins *pins,
+                           char *err,
+                           size_t err_cap) {
+    if (!pins) return 0;
+    if (pins->has_expected_sha256) {
+        char norm_exp[65];
+        char norm_got[65];
+        if (tripi_mkkv_parse_sha256_hex(pins->expected_sha256, norm_exp) != 0 ||
+            !got_sha256_hex || tripi_mkkv_parse_sha256_hex(got_sha256_hex, norm_got) != 0) {
+            mkkv_set_err(err, err_cap, "MKKV expected_sha256 pin is malformed");
+            return -1;
+        }
+        uint8_t diff = 0u;
+        for (size_t i = 0u; i < 64u; i++) {
+            diff |= (uint8_t)((uint8_t)norm_exp[i] ^ (uint8_t)norm_got[i]);
+        }
+        if (diff != 0u) {
+            mkkv_set_err(err, err_cap, "MKKV expected_sha256 mismatch");
+            return -1;
+        }
+    }
+    if (pins->has_expected_crc32) {
+        uint32_t diff = pins->expected_crc32 ^ got_crc32;
+        if (diff != 0u) {
+            mkkv_set_err(err, err_cap, "MKKV expected_crc32 mismatch (got %08x != expected %08x)",
+                         (unsigned)got_crc32, (unsigned)pins->expected_crc32);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void tripi_mkkv_scrub_layer_targets(const TriPiMkkvParsed *p,
+                                    const TriPiMkkvLayerDmaTarget *targets,
+                                    int32_t pos_offset,
+                                    TriPiMkkvCacheCleanFn fn_clean) {
+    if (!p || !targets || p->n_layers == 0u || p->n_layers > TRIPI_MKKV_MAX_LAYERS) return;
+    int32_t safe_off = (pos_offset > 0) ? pos_offset : 0;
+    for (uint16_t j = 0u; j < p->n_layers; j++) {
+        const TriPiMkkvLayerView *lv = &p->layers[j];
+        const TriPiMkkvLayerDmaTarget *tg = &targets[j];
+        if (!tg->dst_k || !tg->dst_v || tg->ring_bytes == 0u) continue;
+        size_t row_b = (size_t)p->n_kv_heads * (size_t)lv->head_dim * sizeof(uint16_t);
+        size_t wipe_off = 0u;
+        size_t wipe_b = 0u;
+        if (!lv->is_global) {
+            /* Fail-closed: scrub ENTIRE local SWA DMA layer ring. */
+            wipe_off = 0u;
+            wipe_b   = tg->ring_bytes;
+        } else {
+            size_t off_b = 0u;
+            size_t tok_b = 0u;
+            if (mul_overflow_size((size_t)safe_off, row_b, &off_b) ||
+                mul_overflow_size((size_t)p->n_tokens, row_b, &tok_b) ||
+                off_b > tg->ring_bytes) {
+                wipe_off = 0u;
+                wipe_b   = tg->ring_bytes;
+            } else {
+                wipe_off = off_b;
+                wipe_b   = (tok_b > tg->ring_bytes - off_b) ? (tg->ring_bytes - off_b) : tok_b;
+            }
+        }
+        if (wipe_b > 0u) {
+            uint8_t *kd = (uint8_t *)tg->dst_k + wipe_off;
+            uint8_t *vd = (uint8_t *)tg->dst_v + wipe_off;
+            memset(kd, 0, wipe_b);
+            memset(vd, 0, wipe_b);
+            if (fn_clean) {
+                fn_clean(kd, wipe_b);
+                fn_clean(vd, wipe_b);
+            }
+        }
+    }
+}
+
+int tripi_mkkv_dequant_layers_to_f16_atomic(const TriPiMkkvParsed *p,
+                                            const TriPiMkkvLayerDmaTarget *targets,
+                                            int32_t pos_offset,
+                                            int64_t captured_token_origin,
+                                            int rope_dim,
+                                            double rope_base,
+                                            TriPiMkkvCacheCleanFn fn_clean,
+                                            char *err,
+                                            size_t err_cap) {
+    if (!p || !targets || p->n_layers == 0u || p->n_layers > TRIPI_MKKV_MAX_LAYERS) {
+        mkkv_set_err(err, err_cap, "MKKV atomic hydration invalid arguments");
+        return -1;
+    }
+    int64_t delta_pos = 0;
+    if (tripi_mkkv_compute_rope_delta_pos(pos_offset, captured_token_origin,
+                                          &delta_pos, err, err_cap) != 0) {
+        return -1;
+    }
+    if ((pos_offset > 0 || delta_pos != 0) && tripi_mkkv_scope_has_local(p->scope_id)) {
+        mkkv_set_err(err, err_cap,
+                     "MKKV nonzero pos_offset/delta_pos unsupported on scope with local SWA layers");
+        return -1;
+    }
+    for (uint16_t i = 0u; i < p->n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &p->layers[i];
+        const TriPiMkkvLayerDmaTarget *tg = &targets[i];
+        if (!tg->dst_k || !tg->dst_v || tg->ring_cap <= 0 || tg->ring_bytes == 0u) {
+            mkkv_set_err(err, err_cap, "MKKV layer %u missing target DMA buffer", (unsigned)lv->layer_id);
+            return -1;
+        }
+        if ((uint64_t)pos_offset + (uint64_t)p->n_tokens > (uint64_t)tg->ring_cap) {
+            mkkv_set_err(err, err_cap, "MKKV layer %u offset+tokens exceeds ring_cap %d",
+                         (unsigned)lv->layer_id, tg->ring_cap);
+            return -1;
+        }
+    }
+    for (uint16_t i = 0u; i < p->n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &p->layers[i];
+        const TriPiMkkvLayerDmaTarget *tg = &targets[i];
+        int l_rope_dim = lv->is_global ? rope_dim : (int)lv->head_dim;
+        if (tripi_mkkv_dequant_layer_to_f16(
+                lv, p->n_tokens, p->n_kv_heads,
+                tg->dst_k, tg->dst_v, tg->ring_cap,
+                pos_offset, delta_pos,
+                l_rope_dim, rope_base, err, err_cap) != 0) {
+            tripi_mkkv_scrub_layer_targets(p, targets, pos_offset, fn_clean);
+            return -1;
+        }
+        if (fn_clean) {
+            size_t row_b     = (size_t)p->n_kv_heads * (size_t)lv->head_dim * sizeof(uint16_t);
+            size_t write_off = (size_t)pos_offset * row_b;
+            size_t write_b   = (size_t)p->n_tokens * row_b;
+            fn_clean((uint8_t *)tg->dst_k + write_off, write_b);
+            fn_clean((uint8_t *)tg->dst_v + write_off, write_b);
         }
     }
     return 0;

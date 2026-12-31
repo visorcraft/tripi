@@ -1294,6 +1294,185 @@ static void test_fa_5_11_17_23_l23q8_restq4_auto_route(void) {
     printf("[PASS] test_fa_5_11_17_23_l23q8_restq4_auto_route\n");
 }
 
+static void build_generic_global_page(const uint16_t *lids, size_t n_layers, uint16_t hd,
+                                      uint16_t n_kv_heads, uint32_t n_tokens, uint8_t qv2,
+                                      uint8_t **out_blob, size_t *out_len) {
+    assert(n_layers > 0u && n_layers <= TRIPI_MKKV_MAX_LAYERS);
+    uint16_t hds[TRIPI_MKKV_MAX_LAYERS];
+    uint8_t  qs[TRIPI_MKKV_MAX_LAYERS];
+    const uint16_t *sk[TRIPI_MKKV_MAX_LAYERS];
+    const uint16_t *sv[TRIPI_MKKV_MAX_LAYERS];
+    size_t n_el = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)hd;
+    uint16_t *kbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+    uint16_t *vbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+    assert(kbuf && vbuf);
+    for (size_t e = 0u; e < n_el; e++) {
+        kbuf[e] = tripi_mkkv_f32_to_f16_bits((float)((int)(e % 9u) - 4) * 0.25f);
+        vbuf[e] = tripi_mkkv_f32_to_f16_bits((float)((int)(e % 7u) - 3) * 0.25f);
+    }
+    for (size_t i = 0u; i < n_layers; i++) {
+        hds[i] = hd;
+        qs[i]  = qv2;
+        sk[i]  = kbuf;
+        sv[i]  = vbuf;
+    }
+    char err[256] = {0};
+    assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+               lids, hds, n_layers, qs, n_kv_heads, n_tokens,
+               sk, sv, out_blob, out_len, err, sizeof(err)) == 0);
+    free(kbuf);
+    free(vbuf);
+}
+
+static int put_verified_generic_global_page(TriPiMkkvCache *cache,
+                                            const TriPiMkkvRouteBackendCtx *b,
+                                            const char *tenant_id,
+                                            const char *handle,
+                                            const char *doc_id,
+                                            const char *doc_rev,
+                                            const uint16_t *lids,
+                                            size_t n_layers,
+                                            uint16_t hd,
+                                            uint8_t qv2,
+                                            const int32_t *prefix_toks,
+                                            size_t n_prefix_toks) {
+    uint8_t *blob = NULL;
+    size_t blen = 0u;
+    build_generic_global_page(lids, n_layers, hd, (uint16_t)b->n_kv_heads,
+                              (uint32_t)n_prefix_toks, qv2, &blob, &blen);
+    TriPiMkkvParsed mp;
+    char err[256] = {0};
+    assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+    char psha[65];
+    assert(tripi_mkkv_compute_token_prefix_sha256(prefix_toks, n_prefix_toks, psha) == 0);
+    TriPiMkkvCtxCompatInput cci;
+    memset(&cci, 0, sizeof(cci));
+    cci.model_fp                 = b->model_fp;
+    cci.tokenizer_fp             = b->tokenizer_fp;
+    cci.adapter_digest           = b->adapter_digest;
+    cci.template_id              = "gemma";
+    cci.renderer_digest          = "rdr-v1";
+    cci.enable_thinking          = false;
+    cci.tenant_id                = tenant_id;
+    cci.doc_id                   = doc_id;
+    cci.doc_rev                  = doc_rev;
+    cci.compatible_prefix_sha256 = psha;
+    cci.pos_policy               = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+    cci.pos_offset               = 0;
+    cci.kv_window                = b->kv_window;
+    cci.global_kv_ring           = b->global_kv_ring;
+    cci.rope_dim                 = b->rope_dim;
+    cci.rope_base                = b->rope_base;
+    tripi_mkkv_ctx_compat_bind_parsed(&cci, &mp);
+
+    TriPiMkkvPutMeta meta;
+    assert(tripi_mkkv_put_meta_set_server_verified(&meta, &cci) == 0);
+    int rc = tripi_mkkv_cache_put_ex(cache, tenant_id, handle, blob, blen, &meta);
+    free(blob);
+    return rc;
+}
+
+static void test_scope8_over24l_auto_route_and_skip_numeric_scan(void) {
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    assert((cfg.allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_GENERIC_GLOBAL_ZERO) != 0u);
+
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 32u);
+    assert(router && cache);
+
+    int32_t toks[256 + 64];
+    make_tokens(toks, 256u + 64u, 900);
+
+    /* 1. Gemma-4 60L hybrid (own_lim=60, 10 global layers [5,11,..,59]) */
+    TriPiMkkvRouteBackendCtx b60;
+    fill_default_backend(&b60);
+    b60.model_fp = "gemma4-60l-31b-v1";
+    b60.n_kv_heads = 4;
+    b60.hd_glob = 128;
+    uint8_t is_swa60[60];
+    uint16_t glids60[10];
+    size_t gi = 0u;
+    for (int l = 0; l < 60; l++) {
+        is_swa60[l] = ((l % 6) == 5) ? 0u : 1u;
+        if (is_swa60[l] == 0u) glids60[gi++] = (uint16_t)l;
+    }
+    tripi_mkkv_route_backend_set_global_layers(&b60, is_swa60, 60);
+    assert(put_verified_generic_global_page(
+               cache, &b60, "tenant-alpha", "g4_60l_pg", "docs/g60.md", "v1",
+               glids60, 10u, 128u, 3u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate c60 = { "docs/g60.md", "v1", 8.5, true };
+    TriPiMkkvRouteInput in;
+    TriPiMkkvRouteDecision dec;
+    fill_good_input(&in, cache, &b60, &c60, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv && dec.reason == TRIPI_MKKV_ROUTE_REASON_ROUTED);
+    assert(dec.scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL);
+    uint32_t good_crc = dec.page_ref->content_crc32;
+    char good_sha[65];
+    memcpy(good_sha, dec.page_ref->content_sha256, 65u);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* Confirm auto-router skipped full CPU numeric scan on immutable cache entry! */
+    TriPiMkkvRouteStats st;
+    tripi_mkkv_router_snapshot(router, &st);
+    assert(st.numeric_scan_skipped_total == 1u);
+
+    /* Request-level CRC32 & SHA-256 pins on auto-route: match succeeds, mismatch fails closed! */
+    in.pins.has_expected_crc32 = true;
+    in.pins.expected_crc32 = good_crc;
+    in.pins.has_expected_sha256 = true;
+    memcpy(in.pins.expected_sha256, good_sha, 65u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    in.pins.expected_crc32 = good_crc ^ 1u;
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CTX_MISMATCH);
+    memset(&in.pins, 0, sizeof(in.pins));
+
+    /* 2. Pure-global 30-layer (>24L!) scope_id=8 page auto-routes cleanly */
+    TriPiMkkvRouteBackendCtx b30_all;
+    fill_default_backend(&b30_all);
+    b30_all.model_fp = "gemma4-30l-allglob-v1";
+    b30_all.n_kv_heads = 2;
+    b30_all.hd_glob = 64;
+    uint8_t is_swa30_all[30];
+    uint16_t lids30_all[30];
+    for (int l = 0; l < 30; l++) {
+        is_swa30_all[l] = 0u;
+        lids30_all[l] = (uint16_t)l;
+    }
+    tripi_mkkv_route_backend_set_global_layers(&b30_all, is_swa30_all, 30);
+    assert(put_verified_generic_global_page(
+               cache, &b30_all, "tenant-alpha", "g4_30l_all", "docs/g30all.md", "v1",
+               lids30_all, 30u, 64u, 3u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvRouteDocCandidate c30 = { "docs/g30all.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &b30_all, &c30, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL);
+    assert(dec.page_ref->n_layers == 30u);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* 3. Partial scope_id=8 page missing layer 29 MUST fail closed! */
+    assert(put_verified_generic_global_page(
+               cache, &b30_all, "tenant-alpha", "g4_29l_partial", "docs/g30partial.md", "v1",
+               lids30_all, 29u, 64u, 3u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvRouteDocCandidate c30p = { "docs/g30partial.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &b30_all, &c30p, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_APPROX_MODE_EXCLUDED);
+
+    tripi_mkkv_router_snapshot(router, &st);
+    assert(st.numeric_scan_skipped_total == 3u);
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_scope8_over24l_auto_route_and_skip_numeric_scan\n");
+}
+
 int main(void) {
     test_opt_in_off_default();
     test_shadow_mode_vs_r5();
@@ -1306,6 +1485,7 @@ int main(void) {
     test_tsan_concurrent_stress();
     test_r5_probe_dry_run();
     test_fa_5_11_17_23_l23q8_restq4_auto_route();
+    test_scope8_over24l_auto_route_and_skip_numeric_scan();
     printf("ALL test_mkkv_route_unit tests PASSED!\n");
     return 0;
 }

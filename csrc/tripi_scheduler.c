@@ -98,6 +98,8 @@ extern __typeof__(tripi_sdec_push)                       tripi_sdec_push        
 extern __typeof__(tripi_mkkv_sculpt_build_precite_bias)  tripi_mkkv_sculpt_build_precite_bias  __attribute__((weak));
 extern __typeof__(tripi_gemma4_set_attn_sculpt)          tripi_gemma4_set_attn_sculpt          __attribute__((weak));
 extern __typeof__(tripi_gemma4_clear_attn_sculpt)        tripi_gemma4_clear_attn_sculpt        __attribute__((weak));
+extern __typeof__(tripi_gemma4_inject_mkkv_v2_ex)        tripi_gemma4_inject_mkkv_v2_ex        __attribute__((weak));
+extern __typeof__(tripi_gemma4_inject_mkkv_hydrated)     tripi_gemma4_inject_mkkv_hydrated     __attribute__((weak));
 #endif
 
 static double sched_mono_sec(void) {
@@ -239,6 +241,11 @@ struct TriPiSchedReq {
     void             (*mkkv_v2_ref_release)(void *ctx, void *ref);
     size_t             mkkv_v2_len;
     int32_t            mkkv_pos_offset;
+    int64_t            mkkv_captured_token_origin;
+    const void        *mkkv_hydrated_page;
+    void              *mkkv_hydrated_ctx;
+    void             (*mkkv_hydrated_release)(void *ctx, void *page);
+    bool               mkkv_hydrated_borrow_pending;
     /* T2B-1 hybrid-state continuation payload (ref transfers only on publication) */
     uint8_t           *hybrid_state_blob;
     const uint8_t     *hybrid_state_ref_blob;
@@ -782,6 +789,10 @@ static void req_destroy(TriPiSchedReq *r) {
     if (r->mkkv_v2_ref && r->mkkv_v2_ref_release) {
         r->mkkv_v2_ref_release(r->mkkv_v2_ref_ctx, r->mkkv_v2_ref);
         r->mkkv_v2_ref = NULL;
+    }
+    if (r->mkkv_hydrated_page && r->mkkv_hydrated_release) {
+        r->mkkv_hydrated_release(r->mkkv_hydrated_ctx, (void *)r->mkkv_hydrated_page);
+        r->mkkv_hydrated_page = NULL;
     }
     free(r->hybrid_state_blob);
     if (r->hybrid_state_ref && r->hybrid_state_ref_release) {
@@ -2784,6 +2795,12 @@ static void sched_q_push(TriPiScheduler *s, TriPiSchedReq *r,
         r->mkkv_v2_ref_ctx     = sub->mkkv_v2_ref_ctx;
         r->mkkv_v2_ref_release = sub->mkkv_v2_ref_release;
     }
+    if (sub && r->mkkv_hydrated_borrow_pending) {
+        r->mkkv_hydrated_page    = sub->mkkv_hydrated_page;
+        r->mkkv_hydrated_ctx     = sub->mkkv_hydrated_ctx;
+        r->mkkv_hydrated_release = sub->mkkv_hydrated_release;
+        r->mkkv_hydrated_borrow_pending = false;
+    }
     if (sub && r->hybrid_borrow_pending) {
         r->hybrid_state_ref         = sub->hybrid_state_ref;
         r->hybrid_state_ref_ctx     = sub->hybrid_state_ref_ctx;
@@ -3398,7 +3415,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     }
     double t_req_pf_wall0 = sched_mono_sec();
     const uint8_t *mkkv_ptr = r->mkkv_v2_blob ? r->mkkv_v2_blob : r->mkkv_v2_ref_blob;
-    bool is_mkkv = (mkkv_ptr != NULL && r->mkkv_v2_len > 0);
+    bool is_mkkv = ((mkkv_ptr != NULL && r->mkkv_v2_len > 0) || r->mkkv_hydrated_page != NULL);
     bool has_hints = (r->literal_hint_ids != NULL && r->literal_hint_len > 0);
     const uint8_t *hybrid_ptr = r->hybrid_state_blob ? r->hybrid_state_blob : r->hybrid_state_ref_blob;
     bool is_hybrid = (hybrid_ptr != NULL && r->hybrid_state_len > 0);
@@ -3451,8 +3468,24 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         TriPiMkkvInjectStats mst;
         memset(&mst, 0, sizeof(mst));
         char merr[256] = {0};
-        if (tripi_gemma4_inject_mkkv_v2(g4, mkkv_ptr, r->mkkv_v2_len,
-                                        r->mkkv_pos_offset, &mst, merr, sizeof(merr)) != 0) {
+        int inj_rc = -1;
+        if (r->mkkv_hydrated_page != NULL && tripi_gemma4_inject_mkkv_hydrated) {
+            inj_rc = tripi_gemma4_inject_mkkv_hydrated(
+                g4, (const struct TriPiMkkvHydratedPage *)r->mkkv_hydrated_page,
+                r->mkkv_pos_offset, &mst, merr, sizeof(merr));
+        } else if (mkkv_ptr != NULL && r->mkkv_v2_len > 0u) {
+            if (tripi_gemma4_inject_mkkv_v2_ex) {
+                inj_rc = tripi_gemma4_inject_mkkv_v2_ex(
+                    g4, mkkv_ptr, r->mkkv_v2_len,
+                    r->mkkv_pos_offset, r->mkkv_captured_token_origin,
+                    &mst, merr, sizeof(merr));
+            } else {
+                inj_rc = tripi_gemma4_inject_mkkv_v2(
+                    g4, mkkv_ptr, r->mkkv_v2_len,
+                    r->mkkv_pos_offset, &mst, merr, sizeof(merr));
+            }
+        }
+        if (inj_rc != 0) {
             fprintf(stderr, "tripi-sched: MKKV injection failed: %s\n", merr[0] ? merr : "unknown error");
             sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
             tripi_gemma4_slot_detach_active(g4);
@@ -6084,15 +6117,26 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
 
     bool borrow_mkkv_ref = (sub->mkkv_v2_ref != NULL && sub->mkkv_v2_ref_release != NULL &&
                             sub->mkkv_v2_blob != NULL && sub->mkkv_v2_len > 0);
+    bool borrow_mkkv_hyd = (sub->mkkv_hydrated_page != NULL && sub->mkkv_hydrated_release != NULL);
+    r->mkkv_hydrated_borrow_pending = borrow_mkkv_hyd;
+    r->mkkv_captured_token_origin   = sub->mkkv_captured_token_origin;
     if (borrow_mkkv_ref) {
         r->mkkv_v2_ref_blob = sub->mkkv_v2_blob;
         r->mkkv_v2_len      = sub->mkkv_v2_len;
         r->mkkv_pos_offset  = sub->mkkv_pos_offset;
     } else if (sub->mkkv_v2_blob && sub->mkkv_v2_len > 0) {
-        r->mkkv_v2_blob = (uint8_t *)malloc(sub->mkkv_v2_len);
-        if (!r->mkkv_v2_blob) goto fail_oom;
-        memcpy(r->mkkv_v2_blob, sub->mkkv_v2_blob, sub->mkkv_v2_len);
-        r->mkkv_v2_len     = sub->mkkv_v2_len;
+        /* When a hydrated FP16 page is provided and tripi_gemma4_inject_mkkv_hydrated is linked,
+         * skip deep-copying the raw compressed blob into TriPiSchedReq. */
+        if (borrow_mkkv_hyd && tripi_gemma4_inject_mkkv_hydrated) {
+            r->mkkv_pos_offset = sub->mkkv_pos_offset;
+        } else {
+            r->mkkv_v2_blob = (uint8_t *)malloc(sub->mkkv_v2_len);
+            if (!r->mkkv_v2_blob) goto fail_oom;
+            memcpy(r->mkkv_v2_blob, sub->mkkv_v2_blob, sub->mkkv_v2_len);
+            r->mkkv_v2_len     = sub->mkkv_v2_len;
+            r->mkkv_pos_offset = sub->mkkv_pos_offset;
+        }
+    } else if (borrow_mkkv_hyd) {
         r->mkkv_pos_offset = sub->mkkv_pos_offset;
     }
 
@@ -6173,7 +6217,7 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
     }
     bool has_conv = (r->prefix_id.conversation_id[0] != '\0') ||
                     (r->opts.conversation_id && r->opts.conversation_id[0] != '\0');
-    if (!no_prefix_reuse && !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob &&
+    if (!no_prefix_reuse && !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob && !borrow_mkkv_hyd &&
         (r->prefix_len >= 16 || has_conv ||
          (s->info.family == TRIPI_FAMILY_GEMMA4 && r->n_prompt >= 32))) {
         compute_ctx_key(&s->info, &r->prefix_id, &r->opts, r->ctx_key);
@@ -6203,7 +6247,7 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
     s->stats.req_gen_last = r->req_gen;
     uint64_t assigned_gen = r->req_gen;
     bool want_disk_pf = (!no_prefix_reuse && s->disk_mu_init && s->checkpoint_dir[0] != '\0' &&
-                         !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob &&
+                         !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob && !borrow_mkkv_hyd &&
                          ((r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
                           (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0])));
     if (!want_disk_pf) {

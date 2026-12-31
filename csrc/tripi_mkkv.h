@@ -22,8 +22,8 @@ extern "C" {
 #define TRIPI_MKKV_HEADER_BYTES     20u
 #define TRIPI_MKKV_V1_DESC_BYTES    22u
 #define TRIPI_MKKV_V2_DESC_BYTES    24u
-#define TRIPI_MKKV_MAX_BLOB_BYTES   (256u * 1024u * 1024u)
-#define TRIPI_MKKV_MAX_LAYERS         24u
+#define TRIPI_MKKV_MAX_BLOB_BYTES     (256u * 1024u * 1024u)
+#define TRIPI_MKKV_MAX_LAYERS         64u
 #define TRIPI_MKKV_GENERIC_MAX_LAYERS 64u
 #define TRIPI_MKKV_MAX_HEAD_DIM       512u
 
@@ -67,9 +67,8 @@ typedef struct {
     size_t         v_scales_len;
 } TriPiMkkvLayerView;
 
-/* Frozen TRIPI_ENGINE_1.0 ABI layout (LP64: sizeof == 1944, offsetof(layers) == 24).
- * Do not insert or reorder fields; derive layer_mask/quant_mask/has_local via
- * tripi_mkkv_summarize_parsed(). */
+/* Internal runtime parsed MKKV v1/v2 view (up to 64 layers matching MKKV-v2).
+ * Derive layer_mask/quant_mask/has_local via tripi_mkkv_summarize_parsed(). */
 typedef struct {
     uint16_t           version;
     bool               is_mixed_v2;
@@ -199,11 +198,84 @@ int tripi_mkkv_validate_global_coverage(const TriPiMkkvParsed *p,
 int tripi_mkkv_validate_numeric(const TriPiMkkvParsed *p, char *err, size_t err_cap);
 
 /* Same as tripi_mkkv_validate_numeric, plus checks global rotary K pairs after applying
- * proportional RoPE rotation at `pos_offset` so position-dependent FP16 overflows fail
- * closed during HTTP preflight. */
+ * proportional RoPE rotation at `pos_offset` (captured_token_origin == 0) so
+ * position-dependent FP16 overflows fail closed during HTTP preflight. */
 int tripi_mkkv_validate_numeric_at_offset(const TriPiMkkvParsed *p, int32_t pos_offset,
                                           int rope_dim, double rope_base,
                                           char *err, size_t err_cap);
+
+/* Compute overflow-safe RoPE delta_pos = (int64_t)pos_offset - captured_token_origin,
+ * failing closed on negative pos_offset, negative captured_token_origin, or |delta_pos| > 2^53-1. */
+int tripi_mkkv_compute_rope_delta_pos(int32_t pos_offset,
+                                      int64_t captured_token_origin,
+                                      int64_t *out_delta_pos,
+                                      char *err,
+                                      size_t err_cap);
+
+/* Offset + captured_token_origin aware numeric validator (uses delta_pos = pos_offset - origin). */
+int tripi_mkkv_validate_numeric_at_delta(const TriPiMkkvParsed *p,
+                                         int32_t pos_offset,
+                                         int64_t captured_token_origin,
+                                         int rope_dim,
+                                         double rope_base,
+                                         char *err,
+                                         size_t err_cap);
+
+/* Standard IEEE 802.3 CRC32 (polynomial 0xEDB88320, matches zlib.crc32 / MKKV-v2 spec). */
+uint32_t tripi_mkkv_crc32(const uint8_t *data, size_t len);
+
+/* Request-level integrity pins enforced fail-closed on every request (including cache hits). */
+typedef struct TriPiMkkvDigestPins {
+    bool     has_expected_crc32;
+    uint32_t expected_crc32;
+    bool     has_expected_sha256;
+    char     expected_sha256[65]; /* canonical lowercase 64-hex */
+} TriPiMkkvDigestPins;
+
+/* Parse 8-hex (or 0x + 8-hex) IEEE CRC32 string. Returns 0 on success, -1 on invalid format. */
+int tripi_mkkv_parse_crc32_hex(const char *s, uint32_t *out);
+
+/* Parse 64-hex (or sha256: + 64-hex) SHA-256 string into lowercase hex[65]. Returns 0 or -1. */
+int tripi_mkkv_parse_sha256_hex(const char *s, char out_lower[65]);
+
+/* Constant-time verification of precomputed SHA-256 and IEEE CRC32 against request pins.
+ * Returns 0 if all present pins match (or pins == NULL / empty), -1 on any mismatch. */
+int tripi_mkkv_verify_pins(const char *got_sha256_hex,
+                           uint32_t got_crc32,
+                           const TriPiMkkvDigestPins *pins,
+                           char *err,
+                           size_t err_cap);
+
+/* Per-layer DMA / FP16 target descriptor for atomic multi-layer hydration & F2 rollback scrub. */
+typedef struct TriPiMkkvLayerDmaTarget {
+    uint16_t *dst_k;
+    uint16_t *dst_v;
+    int32_t   ring_cap;
+    size_t    ring_bytes; /* full K (and V) buffer byte capacity */
+} TriPiMkkvLayerDmaTarget;
+
+typedef void (*TriPiMkkvCacheCleanFn)(void *ptr, size_t len);
+
+/* Fail-closed zero-scrub of ALL touched global AND local SWA DMA layer targets.
+ * Local SWA layers are scrubbed across [0..ring_bytes); global layers across
+ * [pos_offset..pos_offset+n_tokens) clamped to ring_bytes. Invokes fn_clean when non-NULL. */
+void tripi_mkkv_scrub_layer_targets(const TriPiMkkvParsed *p,
+                                    const TriPiMkkvLayerDmaTarget *targets,
+                                    int32_t pos_offset,
+                                    TriPiMkkvCacheCleanFn fn_clean);
+
+/* Atomically hydrate all layers of a validated MKKV page into per-layer FP16 DMA targets
+ * using delta_pos = pos_offset - captured_token_origin. On ANY layer error, zero-scrubs
+ * and cache-cleans ALL touched global AND local SWA targets before returning -1. */
+int tripi_mkkv_dequant_layers_to_f16_atomic(const TriPiMkkvParsed *p,
+                                            const TriPiMkkvLayerDmaTarget *targets,
+                                            int32_t pos_offset,
+                                            int64_t captured_token_origin,
+                                            int rope_dim,
+                                            double rope_base,
+                                            TriPiMkkvCacheCleanFn fn_clean,
+                                            char *err,
+                                            size_t err_cap);
 
 /* In-place Gemma4 proportional split-half RoPE rebase on [n_vecs, head_dim] FP32 keys.
  * Pairs (j, j + head_dim/2) for j in 0..(rope_dim/2) with denominator head_dim.
