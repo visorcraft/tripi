@@ -21,6 +21,19 @@
 #define HWCAP_SHA2 (1UL << 6)
 #endif
 #define TRIPI_HAVE_ARM64_SHA2_RUNTIME 1
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#ifndef bit_SSSE3
+#define bit_SSSE3 (1u << 9)
+#endif
+#ifndef bit_SSE4_1
+#define bit_SSE4_1 (1u << 19)
+#endif
+#ifndef bit_SHA
+#define bit_SHA (1u << 29)
+#endif
+#define TRIPI_HAVE_X86_SHANI_RUNTIME 1
 #endif
 
 static const uint32_t K256[64] = {
@@ -141,6 +154,101 @@ static void sha256_transform_arm_sha2(TriPiSha256 *ctx, const uint8_t *blocks, s
     vst1q_u32(&ctx->state[0], st0);
     vst1q_u32(&ctx->state[4], st1);
 }
+#elif defined(TRIPI_HAVE_X86_SHANI_RUNTIME)
+static _Atomic int g_sha2_x86_cap = -1;
+
+static int sha256_use_x86_shani(void) {
+    int v = atomic_load_explicit(&g_sha2_x86_cap, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *env = getenv("TRIPI_SHA256_SCALAR");
+    if (env && env[0] == '1' && env[1] == '\0') {
+        v = 0;
+    } else {
+        v = 0;
+        if (__get_cpuid_max(0, NULL) >= 7u) {
+            unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(1u, &eax, &ebx, &ecx, &edx) &&
+                (ecx & bit_SSSE3) && (ecx & bit_SSE4_1)) {
+                unsigned int eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+                if (__get_cpuid_count(7u, 0u, &eax7, &ebx7, &ecx7, &edx7) &&
+                    (ebx7 & bit_SHA)) {
+                    v = 1;
+                }
+            }
+        }
+    }
+    atomic_store_explicit(&g_sha2_x86_cap, v, memory_order_relaxed);
+    return v;
+}
+
+__attribute__((target("sha,sse4.1")))
+static void sha256_transform_x86_shani(TriPiSha256 *ctx, const uint8_t *blocks, size_t n_blocks) {
+    /* Load state [A,B,C,D], [E,F,G,H] and pack into SHA-NI lanes:
+     * abef = [F, E, B, A] (lanes 0..3), cdgh = [H, G, D, C] (lanes 0..3). */
+    __m128i s0 = _mm_loadu_si128((const __m128i *)&ctx->state[0]);
+    __m128i s1 = _mm_loadu_si128((const __m128i *)&ctx->state[4]);
+    __m128i tmp = _mm_shuffle_epi32(s0, 0xB1); /* [B, A, D, C] */
+    s1 = _mm_shuffle_epi32(s1, 0x1B);          /* [H, G, F, E] */
+    __m128i abef = _mm_alignr_epi8(tmp, s1, 8);
+    __m128i cdgh = _mm_blend_epi16(s1, tmp, 0xF0);
+
+    const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+
+    #define X86_SHA256_4R(m, kidx) do { \
+        __m128i _msg = _mm_add_epi32((m), _mm_loadu_si128((const __m128i *)&K256[(kidx)])); \
+        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, _msg); \
+        _msg = _mm_shuffle_epi32(_msg, 0x0E); \
+        abef = _mm_sha256rnds2_epu32(abef, cdgh, _msg); \
+    } while (0)
+    #define X86_SHA256_SU(m0, m1, m2, m3) do { \
+        __m128i _s = _mm_sha256msg1_epu32((m0), (m1)); \
+        _s = _mm_add_epi32(_s, _mm_alignr_epi8((m3), (m2), 4)); \
+        (m0) = _mm_sha256msg2_epu32(_s, (m3)); \
+    } while (0)
+
+    for (size_t b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = blocks + b * 64u;
+        __m128i abef_save = abef;
+        __m128i cdgh_save = cdgh;
+
+        __m128i m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 0)),  shuf_mask);
+        __m128i m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 16)), shuf_mask);
+        __m128i m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 32)), shuf_mask);
+        __m128i m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(blk + 48)), shuf_mask);
+
+        X86_SHA256_4R(m0,  0); X86_SHA256_SU(m0, m1, m2, m3);
+        X86_SHA256_4R(m1,  4); X86_SHA256_SU(m1, m2, m3, m0);
+        X86_SHA256_4R(m2,  8); X86_SHA256_SU(m2, m3, m0, m1);
+        X86_SHA256_4R(m3, 12); X86_SHA256_SU(m3, m0, m1, m2);
+
+        X86_SHA256_4R(m0, 16); X86_SHA256_SU(m0, m1, m2, m3);
+        X86_SHA256_4R(m1, 20); X86_SHA256_SU(m1, m2, m3, m0);
+        X86_SHA256_4R(m2, 24); X86_SHA256_SU(m2, m3, m0, m1);
+        X86_SHA256_4R(m3, 28); X86_SHA256_SU(m3, m0, m1, m2);
+
+        X86_SHA256_4R(m0, 32); X86_SHA256_SU(m0, m1, m2, m3);
+        X86_SHA256_4R(m1, 36); X86_SHA256_SU(m1, m2, m3, m0);
+        X86_SHA256_4R(m2, 40); X86_SHA256_SU(m2, m3, m0, m1);
+        X86_SHA256_4R(m3, 44); X86_SHA256_SU(m3, m0, m1, m2);
+
+        X86_SHA256_4R(m0, 48);
+        X86_SHA256_4R(m1, 52);
+        X86_SHA256_4R(m2, 56);
+        X86_SHA256_4R(m3, 60);
+
+        abef = _mm_add_epi32(abef, abef_save);
+        cdgh = _mm_add_epi32(cdgh, cdgh_save);
+    }
+
+    #undef X86_SHA256_4R
+    #undef X86_SHA256_SU
+
+    /* Unpack abef = [F, E, B, A] and cdgh = [H, G, D, C] back to [A, B, C, D], [E, F, G, H]. */
+    tmp = _mm_shuffle_epi32(abef, 0x1B);   /* [A, B, E, F] */
+    s1  = _mm_shuffle_epi32(cdgh, 0xB1);   /* [G, H, C, D] */
+    _mm_storeu_si128((__m128i *)&ctx->state[0], _mm_blend_epi16(tmp, s1, 0xF0));
+    _mm_storeu_si128((__m128i *)&ctx->state[4], _mm_alignr_epi8(s1, tmp, 8));
+}
 #endif
 
 static inline void sha256_transform_blocks(TriPiSha256 *ctx, const uint8_t *blocks, size_t n_blocks) {
@@ -148,6 +256,11 @@ static inline void sha256_transform_blocks(TriPiSha256 *ctx, const uint8_t *bloc
 #if defined(TRIPI_HAVE_ARM64_SHA2_RUNTIME)
     if (sha256_use_arm_hw()) {
         sha256_transform_arm_sha2(ctx, blocks, n_blocks);
+        return;
+    }
+#elif defined(TRIPI_HAVE_X86_SHANI_RUNTIME)
+    if (sha256_use_x86_shani()) {
+        sha256_transform_x86_shani(ctx, blocks, n_blocks);
         return;
     }
 #endif

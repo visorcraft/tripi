@@ -1080,6 +1080,149 @@ static void test_v2_and_kv_finiteness_conformance(void) {
         free(page);
         fixture_free(&src);
     }
+
+    /* 5. SWAR cache-line & tail boundary checks for F16 KV, FP32, BF16, and Int8Group32 (>32 elems). */
+    {
+        /* gdn_nv=1, gdn_dk=7, gdn_dv=10 => 70 GDN elements = 2 full 32-elem groups + 6-elem tail!
+         * F16 KV: n_pos=8, n_kv_heads=2, head_dim=64 => 2048 bytes (32 cache lines). */
+        const TriPiHybridRecurrentQuant rqs3[3] = {
+            TRIPI_HYBRID_RECURRENT_FP32,
+            TRIPI_HYBRID_RECURRENT_INT8_G32,
+            TRIPI_HYBRID_RECURRENT_BF16
+        };
+        for (int ri = 0; ri < 3; ri++) {
+            TriPiHybridRecurrentQuant rq = rqs3[ri];
+            Fixture src, dst;
+            memset(&src, 0, sizeof(src));
+            memset(&dst, 0, sizeof(dst));
+            TriPiQ4MhspGeometry g = make_geom(0, TRIPI_Q4_MHSP_KV_TYPE_F16);
+            g.gdn_nv = 1; g.gdn_dk = 7; g.gdn_dv = 10; /* 70 elems: covers 32-elem SWAR + 6-elem tail */
+            src.v.geom = dst.v.geom = g;
+            src.v.n_pos = dst.v.n_pos = n_pos;
+            src.v.tmax = dst.v.tmax = 128u;
+            src.v.mtp_pos = dst.v.mtp_pos = n_pos;
+            src.kv_cap = dst.kv_cap = n_pos + 2u;
+            src.v.kv_cap = dst.v.kv_cap = src.kv_cap;
+            src.v.n_rows = dst.v.n_rows = g.n_layers;
+            src.v.layers = src.layers;
+            dst.v.layers = dst.layers;
+            CHECK(tripi_q4_mhsp_derive(&g, n_pos, &src.sz, err, sizeof(err)) == 0, "swar derive");
+            dst.sz = src.sz;
+            CHECK(src.sz.gdn_elems == 70u, "swar gdn_elems == 70");
+            for (uint32_t i = 0; i < 2u; i++) {
+                src.layers[i].layer_id = dst.layers[i].layer_id = (uint16_t)i;
+                if (i == 0u) {
+                    src.layers[i].layer_type = dst.layers[i].layer_type = TRIPI_Q4_MHSP_LAYER_TYPE_QSA;
+                    src.layers[i].presence = dst.layers[i].presence = TRIPI_Q4_MHSP_PRESENCE_KV | TRIPI_Q4_MHSP_PRESENCE_INDEXER;
+                    src.layers[i].pool_stride = dst.layers[i].pool_stride = 2u;
+                    src.k[0] = (uint8_t *)xalloc((size_t)src.sz.kv_bytes);
+                    src.vb[0] = (uint8_t *)xalloc((size_t)src.sz.kv_bytes);
+                    dst.k[0] = (uint8_t *)xalloc((size_t)src.sz.kv_bytes);
+                    dst.vb[0] = (uint8_t *)xalloc((size_t)src.sz.kv_bytes);
+                    src.layers[0].k_bytes = src.k[0]; src.layers[0].v_bytes = src.vb[0];
+                    dst.layers[0].k_bytes = dst.k[0]; dst.layers[0].v_bytes = dst.vb[0];
+                    uint64_t pooled = (uint64_t)(n_pos / 2u) * g.idx_hd;
+                    src.ring[0] = (float *)xalloc((size_t)src.sz.ring_elems * sizeof(float));
+                    src.pool[0] = (float *)xalloc((size_t)pooled * sizeof(float));
+                    dst.ring[0] = (float *)xalloc((size_t)src.sz.ring_elems * sizeof(float));
+                    dst.pool[0] = (float *)xalloc((size_t)pooled * sizeof(float));
+                    src.layers[0].idx_ring = src.ring[0]; src.layers[0].idx_pooled = src.pool[0];
+                    dst.layers[0].idx_ring = dst.ring[0]; dst.layers[0].idx_pooled = dst.pool[0];
+                } else {
+                    src.layers[1].layer_type = dst.layers[1].layer_type = TRIPI_Q4_MHSP_LAYER_TYPE_GDN;
+                    src.layers[1].presence = dst.layers[1].presence = TRIPI_Q4_MHSP_PRESENCE_CONV | TRIPI_Q4_MHSP_PRESENCE_GDN;
+                    src.layers[1].pool_stride = dst.layers[1].pool_stride = 1u;
+                    src.conv[1] = (float *)xalloc((size_t)src.sz.conv_elems * sizeof(float));
+                    dst.conv[1] = (float *)xalloc((size_t)src.sz.conv_elems * sizeof(float));
+                    src.gdn[1] = (float *)xalloc((size_t)src.sz.gdn_elems * sizeof(float));
+                    dst.gdn[1] = (float *)xalloc((size_t)src.sz.gdn_elems * sizeof(float));
+                    src.layers[1].conv_state = src.conv[1]; dst.layers[1].conv_state = dst.conv[1];
+                    src.layers[1].gdn_state = src.gdn[1];   dst.layers[1].gdn_state = dst.gdn[1];
+                }
+            }
+            src.ple = (float *)xalloc((size_t)src.sz.ple_elems * sizeof(float));
+            dst.ple = (float *)xalloc((size_t)src.sz.ple_elems * sizeof(float));
+            src.tok = (int32_t *)xalloc((size_t)src.kv_cap * sizeof(int32_t));
+            dst.tok = (int32_t *)xalloc((size_t)dst.kv_cap * sizeof(int32_t));
+            src.nextn = (float *)xalloc((size_t)src.sz.nextn_elems * sizeof(float));
+            dst.nextn = (float *)xalloc((size_t)src.sz.nextn_elems * sizeof(float));
+            src.v.ple_conv = src.ple; dst.v.ple_conv = dst.ple;
+            src.v.tok_hist = src.tok; dst.v.tok_hist = dst.tok;
+            src.v.last_h_nextn = src.nextn; dst.v.last_h_nextn = dst.nextn;
+            fixture_fill(&src, (unsigned)(101 + ri));
+            fixture_fill(&dst, 222u);
+
+            size_t need = tripi_q4_mhsp_size_ex(&src.v, rq, err, sizeof(err));
+            CHECK(need > 0u, "swar size_ex");
+            uint8_t *page = (uint8_t *)xalloc(need);
+            size_t len = 0u;
+            CHECK(tripi_q4_mhsp_serialize_ex(&src.v, rq, page, need, &len, err, sizeof(err)) == 0 && len == need,
+                  "swar serialize_ex");
+            TriPiQ4MhspExpect exp;
+            fixture_expect(&src, &exp);
+            CHECK(tripi_q4_mhsp_restore(page, len, &exp, &dst.v, err, sizeof(err)) == 0, "swar restore");
+
+            Layout L = layout_of(&g, &src.sz, n_pos, src.layers, src.v.n_rows);
+            uint8_t *m = (uint8_t *)xalloc(len);
+
+            /* Inject non-finite F16 KV across cache-line SWAR positions (0, 6, 62, 64, tail) */
+            static const size_t kv_offs[] = { 0u, 6u, 62u, 64u, 70u, 2046u };
+            for (size_t ki = 0; ki < sizeof(kv_offs) / sizeof(kv_offs[0]); ki++) {
+                memcpy(m, page, len);
+                m[L.kv + kv_offs[ki] + 0u] = 0x00u;
+                m[L.kv + kv_offs[ki] + 1u] = 0x7Cu; /* +Inf FP16 */
+                CHECK(tripi_q4_mhsp_validate(m, len, &exp, err, sizeof(err)) != 0,
+                      "swar F16 KV +Inf rejected at boundary");
+            }
+
+            /* Inject invalid GDN recurrent values across 32-elem SWAR + tail lanes */
+            const size_t gdn_off = L.gdn + (size_t)src.sz.conv_elems * 4u;
+            if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+                static const size_t f32_idx[] = { 0u, 1u, 15u, 16u, 63u, 64u, 69u };
+                for (size_t fi = 0; fi < sizeof(f32_idx) / sizeof(f32_idx[0]); fi++) {
+                    memcpy(m, page, len);
+                    put_f32(m + gdn_off + f32_idx[fi] * 4u, INFINITY);
+                    CHECK(tripi_q4_mhsp_validate(m, len, &exp, err, sizeof(err)) != 0,
+                          "swar FP32 GDN +Inf rejected at lane");
+                }
+            } else if (rq == TRIPI_HYBRID_RECURRENT_BF16) {
+                static const size_t bf_idx[] = { 0u, 3u, 31u, 32u, 63u, 64u, 69u };
+                for (size_t bi = 0; bi < sizeof(bf_idx) / sizeof(bf_idx[0]); bi++) {
+                    memcpy(m, page, len);
+                    m[gdn_off + bf_idx[bi] * 2u + 0u] = 0x80u;
+                    m[gdn_off + bf_idx[bi] * 2u + 1u] = 0xFFu; /* -Inf BF16 */
+                    CHECK(tripi_q4_mhsp_validate(m, len, &exp, err, sizeof(err)) != 0,
+                          "swar BF16 GDN -Inf rejected at lane");
+                }
+            } else {
+                /* Group 0 (32 elems) byte lanes 0, 7, 8, 15, 24, 31 + Group 2 tail (6 elems) lane 5 */
+                static const size_t i8_offs[] = { 2u + 0u, 2u + 7u, 2u + 8u, 2u + 15u, 2u + 24u, 2u + 31u,
+                                                  2u * 34u + 2u + 5u };
+                for (size_t ii = 0; ii < sizeof(i8_offs) / sizeof(i8_offs[0]); ii++) {
+                    memcpy(m, page, len);
+                    m[gdn_off + i8_offs[ii]] = (uint8_t)(int8_t)-128;
+                    CHECK(tripi_q4_mhsp_validate(m, len, &exp, err, sizeof(err)) != 0,
+                          "swar Int8Group32 q=-128 rejected at lane/tail");
+                }
+                /* Zero scale with non-zero byte in group 1 lane 31 and tail lane 5 */
+                memcpy(m, page, len);
+                memset(m + gdn_off + 34u, 0, 34u);
+                m[gdn_off + 34u + 2u + 31u] = 1u;
+                CHECK(tripi_q4_mhsp_validate(m, len, &exp, err, sizeof(err)) != 0,
+                      "swar Int8Group32 zero-scale non-zero q rejected in group 1");
+                memcpy(m, page, len);
+                memset(m + gdn_off + 68u, 0, 8u);
+                m[gdn_off + 68u + 2u + 5u] = 1u;
+                CHECK(tripi_q4_mhsp_validate(m, len, &exp, err, sizeof(err)) != 0,
+                      "swar Int8Group32 zero-scale non-zero q rejected in tail");
+            }
+
+            free(m);
+            free(page);
+            fixture_free(&src);
+            fixture_free(&dst);
+        }
+    }
 }
 
 int main(void) {

@@ -1708,7 +1708,213 @@ static void test_mkkv_validate_numeric_bit_exact_fast_bounds(void) {
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0x7000u, -8) != 0);
     assert(validate_single_token_blob(TRIPI_MKKV_QUANT_INT4_G32, 0u, 0x7E00u, 0) != 0);
 
+    /* Multi-block BF16 (>64 elements) and INT8_G32 (all 4 u64 SWAR lanes) edge positions. */
+    {
+        TriPiMkkvQuant qbf[4] = {
+            TRIPI_MKKV_QUANT_BF16, TRIPI_MKKV_QUANT_BF16,
+            TRIPI_MKKV_QUANT_BF16, TRIPI_MKKV_QUANT_BF16
+        };
+        size_t blen = 0;
+        uint8_t *blob = build_fa4_v2_blob(1u, qbf, &blen, false);
+        TriPiMkkvParsed mp;
+        char err[128] = {0};
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        static const size_t bf_pos[] = { 0u, 1u, 62u, 63u, 64u, 65u, 511u, 1023u };
+        uint8_t *kd = (uint8_t *)mp.layers[0].k_data;
+        for (size_t pi = 0; pi < sizeof(bf_pos) / sizeof(bf_pos[0]); pi++) {
+            size_t idx = bf_pos[pi];
+            uint8_t saved0 = kd[idx * 2u], saved1 = kd[idx * 2u + 1u];
+            put_u16_le(kd + idx * 2u, 0x4780u); /* FP16 overflow */
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) != 0);
+            put_u16_le(kd + idx * 2u, 0x7FC0u); /* NaN */
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) != 0);
+            kd[idx * 2u] = saved0; kd[idx * 2u + 1u] = saved1;
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        }
+        free(blob);
+
+        TriPiMkkvQuant qi8[4] = {
+            TRIPI_MKKV_QUANT_INT8_G32, TRIPI_MKKV_QUANT_INT8_G32,
+            TRIPI_MKKV_QUANT_INT8_G32, TRIPI_MKKV_QUANT_INT8_G32
+        };
+        blob = build_fa4_v2_blob(1u, qi8, &blen, false);
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        uint8_t *kd8 = (uint8_t *)mp.layers[0].k_data;
+        uint8_t *ks8 = (uint8_t *)mp.layers[0].k_scales_f16;
+        static const size_t i8_lanes[] = { 0u, 1u, 7u, 8u, 15u, 16u, 23u, 24u, 31u };
+        for (size_t li = 0; li < sizeof(i8_lanes) / sizeof(i8_lanes[0]); li++) {
+            size_t pos = i8_lanes[li];
+            uint8_t saved = kd8[pos];
+            kd8[pos] = (uint8_t)(int8_t)-128;
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) != 0);
+            kd8[pos] = saved;
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        }
+        /* Zero scale with single non-zero byte at each u64 lane edge */
+        uint8_t orig_g0[32], orig_s0 = ks8[0], orig_s1 = ks8[1];
+        memcpy(orig_g0, kd8, 32u);
+        memset(kd8, 0, 32u);
+        put_u16_le(ks8, 0x0000u);
+        assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        for (size_t li = 0; li < sizeof(i8_lanes) / sizeof(i8_lanes[0]); li++) {
+            size_t pos = i8_lanes[li];
+            kd8[pos] = 1u;
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) != 0);
+            kd8[pos] = 0u;
+        }
+        memcpy(kd8, orig_g0, 32u);
+        ks8[0] = orig_s0; ks8[1] = orig_s1;
+        assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        free(blob);
+    }
+
     printf("ok validate_numeric bit-exact fast bounds (65536 BF16 + INT8/INT4 scale edges)\n");
+}
+
+/* Independent pure-C scalar SHA-256 reference for bit-exact verification against HW SHA-NI/SHA2. */
+static void ref_sha256_scalar(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t st[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    size_t rem = len;
+    const uint8_t *p = data;
+    uint8_t pad[128];
+    size_t full_blocks = rem / 64u;
+    size_t tail = rem % 64u;
+    for (size_t b = 0; b <= full_blocks + ((tail >= 56u) ? 1u : 0u); b++) {
+        const uint8_t *blk = NULL;
+        if (b < full_blocks) {
+            blk = p + b * 64u;
+        } else if (b == full_blocks) {
+            memset(pad, 0, sizeof(pad));
+            if (tail > 0u) memcpy(pad, p + full_blocks * 64u, tail);
+            pad[tail] = 0x80u;
+            uint64_t bits = (uint64_t)len * 8ULL;
+            size_t len_off = (tail >= 56u) ? 120u : 56u;
+            for (int i = 0; i < 8; i++) pad[len_off + (size_t)i] = (uint8_t)(bits >> (56 - i * 8));
+            blk = pad;
+        } else {
+            blk = pad + 64u;
+        }
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+                   ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = ((w[i - 15] >> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >> 3);
+            uint32_t s1 = ((w[i - 2] >> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = st[0], bb = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + k[i] + w[i];
+            uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+            uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = bb; bb = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += bb; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    }
+    for (int i = 0; i < 8; i++) {
+        out[i * 4 + 0] = (uint8_t)(st[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(st[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(st[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(st[i]);
+    }
+}
+
+static void test_sha256_hw_vs_scalar_bit_exact(void) {
+    char hex[TRIPI_SHA256_HEX];
+    /* FIPS 180-4 known test vectors */
+    tripi_sha256_bytes_hex("", 0u, hex);
+    assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    tripi_sha256_bytes_hex("abc", 3u, hex);
+    assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    const char *v2 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    tripi_sha256_bytes_hex(v2, strlen(v2), hex);
+    assert(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+
+    /* Exhaustive lengths 0..257 at unaligned offsets 0..7 */
+    uint8_t buf[300];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    for (size_t len = 0; len <= 257u; len++) {
+        size_t off = len & 7u;
+        uint8_t ref_dig[32], got_dig[32];
+        ref_sha256_scalar(buf + off, len, ref_dig);
+        TriPiSha256 ctx;
+        tripi_sha256_init(&ctx);
+        tripi_sha256_update(&ctx, buf + off, len);
+        tripi_sha256_final(&ctx, got_dig);
+        assert(memcmp(ref_dig, got_dig, 32u) == 0);
+    }
+
+    /* Multi-block 64 KiB streaming update with irregular prime chunk sizes */
+    const size_t big_n = 65536u + 137u;
+    uint8_t *big = (uint8_t *)malloc(big_n);
+    assert(big != NULL);
+    for (size_t i = 0; i < big_n; i++) big[i] = (uint8_t)((i * 131u + 37u) ^ (i >> 5));
+    uint8_t ref_big[32], got_big[32], got_stream[32];
+    ref_sha256_scalar(big, big_n, ref_big);
+    TriPiSha256 c1, c2;
+    tripi_sha256_init(&c1);
+    tripi_sha256_update(&c1, big, big_n);
+    tripi_sha256_final(&c1, got_big);
+    assert(memcmp(ref_big, got_big, 32u) == 0);
+
+    static const size_t chunks[] = { 1u, 7u, 13u, 63u, 64u, 65u, 131u, 509u, 1024u };
+    tripi_sha256_init(&c2);
+    size_t pos = 0u, ci = 0u;
+    while (pos < big_n) {
+        size_t take = chunks[ci++ % (sizeof(chunks) / sizeof(chunks[0]))];
+        if (take > big_n - pos) take = big_n - pos;
+        tripi_sha256_update(&c2, big + pos, take);
+        pos += take;
+    }
+    tripi_sha256_final(&c2, got_stream);
+    assert(memcmp(ref_big, got_stream, 32u) == 0);
+    free(big);
+
+    /* Token prefix SHA-256 batched vs manual LE32 reference */
+    int32_t toks[1025];
+    for (int i = 0; i < 1025; i++) toks[i] = (i * 997) - 500;
+    static const size_t t_lens[] = { 1u, 15u, 16u, 17u, 64u, 1025u };
+    for (size_t ti = 0; ti < sizeof(t_lens) / sizeof(t_lens[0]); ti++) {
+        size_t nt = t_lens[ti];
+        char got_hex[65], ref_hex[65];
+        assert(tripi_mkkv_compute_token_prefix_sha256(toks, nt, got_hex) == 0);
+        static const char k_dom[] = "tripi.mkkv.token_prefix.v1";
+        size_t raw_len = sizeof(k_dom) + 8u + nt * 4u;
+        uint8_t *raw = (uint8_t *)malloc(raw_len);
+        assert(raw != NULL);
+        memcpy(raw, k_dom, sizeof(k_dom));
+        uint64_t n64 = (uint64_t)nt;
+        for (int b = 0; b < 8; b++) raw[sizeof(k_dom) + (size_t)b] = (uint8_t)(n64 >> (b * 8));
+        for (size_t k = 0; k < nt; k++) put_u32_le(raw + sizeof(k_dom) + 8u + k * 4u, (uint32_t)toks[k]);
+        uint8_t rdig[32];
+        ref_sha256_scalar(raw, raw_len, rdig);
+        tripi_sha256_hex(rdig, ref_hex);
+        assert(strcmp(got_hex, ref_hex) == 0);
+        free(raw);
+    }
+
+    printf("ok SHA-256 HW/scalar bit-exactness (FIPS + 0..257B unaligned + 64KiB stream + token prefix)\n");
 }
 
 static void test_mkkv_attn_sculpt_and_cite_lock(void) {
@@ -2007,6 +2213,7 @@ static void test_mkkv_v2_conformance_hardening(void) {
 }
 
 int main(void) {
+    test_sha256_hw_vs_scalar_bit_exact();
     test_f16_bf16_roundtrip();
     test_mkkv_validate_numeric_bit_exact_fast_bounds();
     test_v2_mixed_parse_dequant_and_reject();

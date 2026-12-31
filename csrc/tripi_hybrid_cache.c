@@ -1362,15 +1362,27 @@ void tripi_hybrid_prefix_token_sha256(const int32_t *ids, uint32_t n,
                                       uint8_t out[TRIPI_SHA256_BYTES]) {
     TriPiSha256 ctx;
     tripi_sha256_init(&ctx);
-    for (uint32_t i = 0u; i < n; i++) {
-        uint32_t v = (uint32_t)ids[i];
-        uint8_t le[4];
-        le[0] = (uint8_t)(v & 0xFFu);
-        le[1] = (uint8_t)((v >> 8) & 0xFFu);
-        le[2] = (uint8_t)((v >> 16) & 0xFFu);
-        le[3] = (uint8_t)((v >> 24) & 0xFFu);
-        tripi_sha256_update(&ctx, le, sizeof(le));
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (n > 0u) {
+        tripi_sha256_update(&ctx, ids, (size_t)n * 4u);
     }
+#else
+    uint8_t chunk[256];
+    uint32_t i = 0u;
+    while (i < n) {
+        uint32_t take = n - i;
+        if (take > 64u) take = 64u;
+        for (uint32_t k = 0u; k < take; k++) {
+            uint32_t v = (uint32_t)ids[i + k];
+            chunk[k * 4u + 0u] = (uint8_t)(v & 0xFFu);
+            chunk[k * 4u + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+            chunk[k * 4u + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+            chunk[k * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+        }
+        tripi_sha256_update(&ctx, chunk, (size_t)take * 4u);
+        i += take;
+    }
+#endif
     tripi_sha256_final(&ctx, out);
 }
 

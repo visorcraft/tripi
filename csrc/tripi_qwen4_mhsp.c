@@ -101,6 +101,7 @@ static void mhsp_wr_u32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+#if !(defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
 static float mhsp_rd_f32(const uint8_t *p) {
     uint32_t bits = mhsp_rd_u32(p);
     float    f;
@@ -113,6 +114,7 @@ static void mhsp_wr_f32(uint8_t *p, float f) {
     memcpy(&bits, &f, sizeof(bits));
     mhsp_wr_u32(p, bits);
 }
+#endif
 
 static int mhsp_take(MhspReader *r, uint64_t n, const uint8_t **out) {
     if (r->off > r->len) return -1;
@@ -124,8 +126,26 @@ static int mhsp_take(MhspReader *r, uint64_t n, const uint8_t **out) {
 
 /* Every FP32 in the page must be finite. */
 static int mhsp_f32_span_finite(const uint8_t *p, uint64_t elems) {
-    for (uint64_t i = 0u; i < elems; i++) {
-        if (!isfinite(mhsp_rd_f32(p + i * 4u))) return -1;
+    uint64_t i = 0u;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    for (; i + 16u <= elems; i += 16u) {
+        uint64_t bad = 0ULL;
+        for (uint64_t k = 0u; k < 8u; k++) {
+            uint64_t w = 0ULL;
+            memcpy(&w, p + (i + k * 2u) * 4u, sizeof(w));
+            bad |= (w & 0x7F8000007F800000ULL) + 0x0080000000800000ULL;
+        }
+        if ((bad & 0x8000000080000000ULL) != 0ULL) return -1;
+    }
+    for (; i + 2u <= elems; i += 2u) {
+        uint64_t w = 0ULL;
+        memcpy(&w, p + i * 4u, sizeof(w));
+        uint64_t exp = w & 0x7F8000007F800000ULL;
+        if (((exp + 0x0080000000800000ULL) & 0x8000000080000000ULL) != 0ULL) return -1;
+    }
+#endif
+    for (; i < elems; i++) {
+        if ((mhsp_rd_u32(p + i * 4u) & 0x7F800000u) == 0x7F800000u) return -1;
     }
     return 0;
 }
@@ -518,7 +538,12 @@ size_t tripi_q4_mhsp_size(const TriPiQ4MhspView *src, char *err, size_t err_cap)
 }
 
 static void mhsp_put_f32_span(uint8_t *p, const float *f, uint64_t elems) {
+    if (elems == 0u) return;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    memcpy(p, f, (size_t)elems * 4u);
+#else
     for (uint64_t i = 0u; i < elems; i++) mhsp_wr_f32(p + i * 4u, f[i]);
+#endif
 }
 
 int tripi_q4_mhsp_serialize_ex(const TriPiQ4MhspView *src,
@@ -613,23 +638,36 @@ int tripi_q4_mhsp_serialize_ex(const TriPiQ4MhspView *src,
             p += sz.conv_elems * 4u;
         }
         if ((L->presence & TRIPI_Q4_MHSP_PRESENCE_GDN) != 0u) {
-            size_t written = 0u;
-            if (tripi_hybrid_recurrent_encode_f32(L->gdn_state, sz.gdn_elems, rq,
-                                                  p, (size_t)gdn_wire, &written, err, err_cap) != 0 ||
-                (uint64_t)written != gdn_wire) {
-                return -1;
+            if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+                /* mhsp_view_check already verified every float in L->gdn_state is finite. */
+                mhsp_put_f32_span(p, L->gdn_state, sz.gdn_elems);
+                p += gdn_wire;
+            } else {
+                size_t written = 0u;
+                if (tripi_hybrid_recurrent_encode_f32(L->gdn_state, sz.gdn_elems, rq,
+                                                      p, (size_t)gdn_wire, &written, err, err_cap) != 0 ||
+                    (uint64_t)written != gdn_wire) {
+                    return -1;
+                }
+                p += written;
             }
-            p += written;
         }
     }
     /* 5. PLE conv state */
     mhsp_put_f32_span(p, src->ple_conv, sz.ple_elems);
     p += sz.ple_elems * 4u;
     /* 6. tok_hist */
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (src->n_pos > 0u) {
+        memcpy(p, src->tok_hist, (size_t)src->n_pos * 4u);
+        p += (size_t)src->n_pos * 4u;
+    }
+#else
     for (uint32_t i = 0u; i < src->n_pos; i++) {
         mhsp_wr_u32(p, (uint32_t)src->tok_hist[i]);
         p += 4;
     }
+#endif
     /* 7. last_h_nextn (always present) */
     mhsp_put_f32_span(p, src->last_h_nextn, sz.nextn_elems);
     p += sz.nextn_elems * 4u;
@@ -1010,7 +1048,49 @@ static int mhsp_dst_check(const MhspPage *pg, TriPiQ4MhspView *dst, char *err, s
 }
 
 static void mhsp_get_f32_span(float *dst, const uint8_t *p, uint64_t elems) {
+    if (elems == 0u) return;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    memcpy(dst, p, (size_t)elems * 4u);
+#else
     for (uint64_t i = 0u; i < elems; i++) dst[i] = mhsp_rd_f32(p + i * 4u);
+#endif
+}
+
+/* Decode GDN recurrent state already validated by mhsp_parse (zero redundant checks). */
+static void mhsp_decode_validated_gdn(const uint8_t *src, uint64_t n_elems,
+                                      TriPiHybridRecurrentQuant rq, float *dst) {
+    if (n_elems == 0u) return;
+    if (rq == TRIPI_HYBRID_RECURRENT_FP32) {
+        mhsp_get_f32_span(dst, src, n_elems);
+        return;
+    }
+    if (rq == TRIPI_HYBRID_RECURRENT_BF16) {
+        for (uint64_t i = 0u; i < n_elems; i++) {
+            uint16_t bits = mhsp_rd_u16(src + i * 2u);
+            dst[i] = tripi_hs_bits_f32(((uint32_t)bits) << 16);
+        }
+        return;
+    }
+    /* TRIPI_HYBRID_RECURRENT_INT8_G32 */
+    uint64_t cursor = 0u;
+    uint64_t out_pos = 0u;
+    uint64_t rem = n_elems;
+    while (rem > 0u) {
+        uint64_t glen = (rem < (uint64_t)TRIPI_HYBRID_GROUP_SIZE)
+                      ? rem : (uint64_t)TRIPI_HYBRID_GROUP_SIZE;
+        uint16_t sb = mhsp_rd_u16(src + cursor);
+        cursor += 2u;
+        float sc = 0.0f;
+        (void)tripi_hs_f16_to_f32_finite(sb, &sc);
+        const int8_t *qs = (const int8_t *)(src + cursor);
+        float *out = dst + out_pos;
+        for (uint64_t j = 0u; j < glen; j++) {
+            out[j] = (float)qs[j] * sc;
+        }
+        cursor  += glen;
+        out_pos += glen;
+        rem     -= glen;
+    }
 }
 
 int tripi_q4_mhsp_restore(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *expect,
@@ -1055,17 +1135,22 @@ int tripi_q4_mhsp_restore(const uint8_t *page, size_t len, const TriPiQ4MhspExpe
             memset(L->conv_state, 0, (size_t)pg.sz.conv_elems * sizeof(float));
         }
         if ((row->presence & TRIPI_Q4_MHSP_PRESENCE_GDN) != 0u) {
-            (void)tripi_hybrid_recurrent_decode_f32(row->gdn, pg.sz.gdn_elems, pg.rquant,
-                                                    L->gdn_state, NULL, 0u);
+            mhsp_decode_validated_gdn(row->gdn, pg.sz.gdn_elems, pg.rquant, L->gdn_state);
         } else if (L->gdn_state) {
             memset(L->gdn_state, 0, (size_t)pg.sz.gdn_elems * sizeof(float));
         }
     }
 
     mhsp_get_f32_span(dst->ple_conv, pg.ple, pg.sz.ple_elems);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (pg.env.n_pos > 0u) {
+        memcpy(dst->tok_hist, pg.tok, (size_t)pg.env.n_pos * 4u);
+    }
+#else
     for (uint32_t i = 0u; i < pg.env.n_pos; i++) {
         dst->tok_hist[i] = (int32_t)mhsp_rd_u32(pg.tok + (size_t)i * 4u);
     }
+#endif
     for (uint32_t i = pg.env.n_pos; i < dst->kv_cap; i++) dst->tok_hist[i] = -1;
     mhsp_get_f32_span(dst->last_h_nextn, pg.nextn, pg.sz.nextn_elems);
 

@@ -219,16 +219,32 @@ int tripi_mkkv_compute_token_prefix_sha256(const int32_t *tokens, size_t n_token
                                            char out_hex[65]) {
     if (!out_hex) return -1;
     out_hex[0] = '\0';
-    if (!tokens || n_tokens == 0u) return -1;
+    if (!tokens || n_tokens == 0u || n_tokens > (SIZE_MAX / sizeof(int32_t))) return -1;
 
     TriPiSha256 h;
     tripi_sha256_init(&h);
     static const char k_dom[] = "tripi.mkkv.token_prefix.v1";
     tripi_sha256_update(&h, k_dom, sizeof(k_dom));
     hash_u64_le(&h, (uint64_t)n_tokens);
-    for (size_t i = 0; i < n_tokens; i++) {
-        hash_i32_le(&h, tokens[i]);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    tripi_sha256_update(&h, tokens, n_tokens * sizeof(int32_t));
+#else
+    uint8_t chunk[256];
+    size_t i = 0u;
+    while (i < n_tokens) {
+        size_t take = n_tokens - i;
+        if (take > 64u) take = 64u;
+        for (size_t k = 0u; k < take; k++) {
+            uint32_t v = (uint32_t)tokens[i + k];
+            chunk[k * 4u + 0u] = (uint8_t)(v & 0xFFu);
+            chunk[k * 4u + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+            chunk[k * 4u + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+            chunk[k * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+        }
+        tripi_sha256_update(&h, chunk, take * 4u);
+        i += take;
     }
+#endif
     uint8_t dig[TRIPI_SHA256_BYTES];
     tripi_sha256_final(&h, dig);
     tripi_sha256_hex(dig, out_hex);
@@ -1438,6 +1454,66 @@ int tripi_mkkv_cache_put_ex(TriPiMkkvCache *cache,
         pthread_mutex_unlock(&cache->mu);
         return conflict ? TRIPI_MKKV_CACHE_ERR_CONFLICT : TRIPI_MKKV_CACHE_ERR_FULL;
     }
+
+    /* Fast pre-check before allocating and copying large page blobs:
+     * resolves idempotent re-PUTs, handle/model/doc_idx conflicts, and pinned-FULL
+     * rejections with zero multi-MiB malloc+memcpy churn. The insert path still
+     * re-validates under cache->mu after the lock-free copy. */
+    pthread_mutex_lock(&cache->mu);
+    if (cache->destroying) {
+        pthread_mutex_unlock(&cache->mu);
+        return TRIPI_MKKV_CACHE_ERR_INVALID;
+    }
+    TriPiMkkvProvenance check_prov = norm_prov;
+    if (cache->active_model_fp[0] != '\0') {
+        if (check_prov.model_fp[0] == '\0') {
+            memcpy(check_prov.model_fp, cache->active_model_fp, sizeof(check_prov.model_fp));
+        } else if (strcmp(check_prov.model_fp, cache->active_model_fp) != 0) {
+            pthread_mutex_unlock(&cache->mu);
+            return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+        }
+    }
+    {
+        int pre_existing = find_slot_locked(cache, tenant_id, handle);
+        if (pre_existing >= 0) {
+            TriPiMkkvCacheEntry *old = cache->slots[pre_existing];
+            if (old->len == len &&
+                strcmp(old->content_sha256, digest) == 0 &&
+                provenance_equal(&old->provenance, &check_prov) &&
+                memcmp(old->blob, blob, len) == 0) {
+                old->lru_seq = ++cache->lru_clock;
+                pthread_mutex_unlock(&cache->mu);
+                return TRIPI_MKKV_CACHE_OK;
+            }
+            pthread_mutex_unlock(&cache->mu);
+            return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+        }
+        if (check_prov.provenance_trust == TRIPI_MKKV_PROV_SERVER_VERIFIED &&
+            check_prov.doc_id[0] != '\0' &&
+            check_prov.ctx_compat_sha256[0] != '\0' &&
+            check_prov.compatible_prefix_sha256[0] != '\0' &&
+            doc_idx_find_locked(cache, tenant_id, check_prov.doc_id,
+                                check_prov.ctx_compat_sha256,
+                                check_prov.compatible_prefix_sha256) != NULL) {
+            pthread_mutex_unlock(&cache->mu);
+            return TRIPI_MKKV_CACHE_ERR_CONFLICT;
+        }
+        size_t pre_pinned_entries = 0u, pre_pinned_bytes = 0u;
+        for (size_t i = 0; i < cache->slot_cap; i++) {
+            TriPiMkkvCacheEntry *e = cache->slots[i];
+            if (e && e->refcount > 0) {
+                pre_pinned_entries++;
+                pre_pinned_bytes += e->len;
+            }
+        }
+        if (pre_pinned_entries + 1u > cache->max_entries ||
+            pre_pinned_bytes > cache->max_bytes ||
+            len > cache->max_bytes - pre_pinned_bytes) {
+            pthread_mutex_unlock(&cache->mu);
+            return TRIPI_MKKV_CACHE_ERR_FULL;
+        }
+    }
+    pthread_mutex_unlock(&cache->mu);
 
     TriPiMkkvCacheEntry *ne = (TriPiMkkvCacheEntry *)calloc(1, sizeof(TriPiMkkvCacheEntry));
     if (!ne) return TRIPI_MKKV_CACHE_ERR_OOM;

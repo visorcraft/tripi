@@ -23,6 +23,7 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2015,6 +2016,70 @@ int tripi_gemma4_global_rope_dim(const TriPiGemma4Runner *r) {
     return 128;
 }
 
+typedef struct {
+    const TriPiMkkvLayerView *lv;
+    uint32_t                  n_tokens;
+    uint16_t                  n_kv_heads;
+    uint16_t                 *kd;
+    uint16_t                 *vd;
+    int32_t                   ring_cap;
+    int32_t                   pos_offset;
+    int                       rope_dim;
+    double                    theta_glo;
+    g4_cache_fn               fn_clean;
+    int                       rc;
+    double                    dequant_s;
+    char                      err[256];
+} G4MkkvLayerTask;
+
+typedef struct {
+    G4MkkvLayerTask *tasks;
+    uint32_t         n_tasks;
+    _Atomic uint32_t next_idx;
+    _Atomic int      any_failed;
+} G4MkkvParallelCtx;
+
+typedef struct {
+    G4MkkvParallelCtx *ctx;
+    double             worker_dequant_s;
+} G4MkkvWorkerArg;
+
+static void g4_mkkv_run_task(G4MkkvLayerTask *t) {
+    double td0 = mono_sec();
+    t->rc = tripi_mkkv_dequant_layer_to_f16(
+        t->lv, t->n_tokens, t->n_kv_heads,
+        t->kd, t->vd, t->ring_cap, t->pos_offset, (int64_t)t->pos_offset,
+        t->rope_dim, t->theta_glo, t->err, sizeof(t->err));
+    t->dequant_s = mono_sec() - td0;
+    if (t->rc == 0 && t->fn_clean) {
+        size_t row_b     = (size_t)t->n_kv_heads * (size_t)t->lv->head_dim * sizeof(uint16_t);
+        size_t write_off = (size_t)t->pos_offset * row_b;
+        size_t write_b   = (size_t)t->n_tokens * row_b;
+        t->fn_clean((uint8_t *)t->kd + write_off, write_b);
+        t->fn_clean((uint8_t *)t->vd + write_off, write_b);
+    }
+}
+
+static void *g4_mkkv_worker_main(void *arg) {
+    G4MkkvWorkerArg *wa = (G4MkkvWorkerArg *)arg;
+    G4MkkvParallelCtx *ctx = wa->ctx;
+    double acc = 0.0;
+    for (;;) {
+        if (atomic_load_explicit(&ctx->any_failed, memory_order_relaxed) != 0) break;
+        uint32_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+        if (idx >= ctx->n_tasks) break;
+        G4MkkvLayerTask *t = &ctx->tasks[idx];
+        g4_mkkv_run_task(t);
+        acc += t->dequant_s;
+        if (t->rc != 0) {
+            atomic_store_explicit(&ctx->any_failed, 1, memory_order_relaxed);
+            break;
+        }
+    }
+    wa->worker_dequant_s = acc;
+    return NULL;
+}
+
 int tripi_gemma4_inject_mkkv_v2(
     TriPiGemma4Runner *r,
     const uint8_t *blob,
@@ -2062,11 +2127,17 @@ int tripi_gemma4_inject_mkkv_v2(
                 (unsigned)pos_offset, (unsigned)parsed.n_tokens, r->info.global_kv_ring, win_lim);
         return -1;
     }
+    bool injected_layer[G4_MAX_KV_LAYERS];
+    memset(injected_layer, 0, sizeof(injected_layer));
     for (uint16_t i = 0; i < parsed.n_layers; i++) {
         const TriPiMkkvLayerView *lv = &parsed.layers[i];
         int lid = (int)lv->layer_id;
-        if (lid < 0 || lid >= r->own_lim) {
+        if (lid < 0 || lid >= r->own_lim || lid >= G4_MAX_KV_LAYERS) {
             set_err(err, err_cap, "MKKV layer %d out of range for own_lim=%d", lid, r->own_lim);
+            return -1;
+        }
+        if (injected_layer[lid]) {
+            set_err(err, err_cap, "MKKV duplicate layer %d", lid);
             return -1;
         }
         bool is_glob = (r->is_swa[lid] == 0);
@@ -2081,10 +2152,25 @@ int tripi_gemma4_inject_mkkv_v2(
                     lid, (unsigned)lv->head_dim, exp_hd);
             return -1;
         }
-        if (!r->npu_info.va_kv_k[lid] || !r->npu_info.va_kv_v[lid]) {
+        void *kva = r->npu_info.va_kv_k[lid];
+        void *vva = r->npu_info.va_kv_v[lid];
+        if (!kva || !vva) {
             set_err(err, err_cap, "MKKV layer %d missing DMA KV buffer", lid);
             return -1;
         }
+        if (kva == vva) {
+            set_err(err, err_cap, "MKKV layer %d aliased K/V buffers", lid);
+            return -1;
+        }
+        for (uint16_t j = 0; j < i; j++) {
+            int plid = (int)parsed.layers[j].layer_id;
+            if (kva == r->npu_info.va_kv_k[plid] || kva == r->npu_info.va_kv_v[plid] ||
+                vva == r->npu_info.va_kv_k[plid] || vva == r->npu_info.va_kv_v[plid]) {
+                set_err(err, err_cap, "MKKV layer %d aliases DMA KV buffer of layer %d", lid, plid);
+                return -1;
+            }
+        }
+        injected_layer[lid] = true;
     }
 
     if ((parsed.n_layers < (uint16_t)r->own_lim || pos_offset > 0) &&
@@ -2100,17 +2186,23 @@ int tripi_gemma4_inject_mkkv_v2(
     tripi_gemma4_reset(r);
 
     const int32_t total_pos = pos_offset + (int32_t)parsed.n_tokens;
-    /* Zero-leak clear: wipe all local SWA rings and [0..total_pos) of all global rings. */
-    for (int l = 0; l < r->own_lim; l++) {
+    const size_t glob_row_b = (size_t)r->nkv * (size_t)r->hd_glob * sizeof(uint16_t);
+    /* Zero-leak clear:
+     * - All local SWA rings are cleared+cleaned in full.
+     * - Non-injected global rings clear+clean [0..total_pos).
+     * - Injected global rings only clear+clean [0..pos_offset) when pos_offset > 0;
+     *   [pos_offset..total_pos) is completely overwritten and cleaned once below. */
+    for (int l = 0; l < r->own_lim && l < G4_MAX_KV_LAYERS; l++) {
         void *kva = r->npu_info.va_kv_k[l];
         void *vva = r->npu_info.va_kv_v[l];
         if (!kva || !vva) continue;
         size_t clear_b = 0;
         if (r->is_swa[l] != 0) {
             clear_b = g4_layer_kv_bytes(r, l);
+        } else if (injected_layer[l]) {
+            clear_b = (pos_offset > 0) ? ((size_t)pos_offset * glob_row_b) : 0u;
         } else {
-            size_t row_b = (size_t)r->nkv * (size_t)r->hd_glob * sizeof(uint16_t);
-            clear_b = (size_t)total_pos * row_b;
+            clear_b = (size_t)total_pos * glob_row_b;
         }
         if (clear_b > 0) {
             memset(kva, 0, clear_b);
@@ -2122,37 +2214,98 @@ int tripi_gemma4_inject_mkkv_v2(
         }
     }
 
-    double dequant_s = 0.0;
     double theta_glo = (r->npu_info.rope_theta_global > 1.0f)
                      ? (double)r->npu_info.rope_theta_global : 1000000.0;
+    G4MkkvLayerTask tasks[TRIPI_MKKV_MAX_LAYERS];
+    memset(tasks, 0, (size_t)parsed.n_layers * sizeof(tasks[0]));
     for (uint16_t i = 0; i < parsed.n_layers; i++) {
         const TriPiMkkvLayerView *lv = &parsed.layers[i];
         int lid = (int)lv->layer_id;
-        int32_t ring_cap = lv->is_global ? r->info.global_kv_ring : r->info.local_kv_ring;
-        int rope_dim = lv->is_global ? ((int)lv->head_dim / 4) : (int)lv->head_dim;
-        uint16_t *kd = (uint16_t *)r->npu_info.va_kv_k[lid];
-        uint16_t *vd = (uint16_t *)r->npu_info.va_kv_v[lid];
-        if (kd == vd) {
-            set_err(err, err_cap, "MKKV layer %d aliased K/V buffers", lid);
-            return -1;
+        tasks[i].lv         = lv;
+        tasks[i].n_tokens   = parsed.n_tokens;
+        tasks[i].n_kv_heads = parsed.n_kv_heads;
+        tasks[i].kd         = (uint16_t *)r->npu_info.va_kv_k[lid];
+        tasks[i].vd         = (uint16_t *)r->npu_info.va_kv_v[lid];
+        tasks[i].ring_cap   = lv->is_global ? r->info.global_kv_ring : r->info.local_kv_ring;
+        tasks[i].pos_offset = pos_offset;
+        tasks[i].rope_dim   = lv->is_global ? ((int)lv->head_dim / 4) : (int)lv->head_dim;
+        tasks[i].theta_glo  = theta_glo;
+        tasks[i].fn_clean   = r->fn_clean;
+    }
+
+    double dequant_s = 0.0;
+    uint32_t n_workers = 1u;
+    if (parsed.n_layers > 1u && parsed.n_tokens >= 1024u) {
+        long n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
+        uint32_t max_w = (n_cpu > 1) ? (uint32_t)n_cpu : 1u;
+        if (max_w > 8u) max_w = 8u;
+        n_workers = ((uint32_t)parsed.n_layers < max_w) ? (uint32_t)parsed.n_layers : max_w;
+    }
+
+    if (n_workers > 1u) {
+        double t_par0 = mono_sec();
+        G4MkkvParallelCtx pctx;
+        pctx.tasks   = tasks;
+        pctx.n_tasks = (uint32_t)parsed.n_layers;
+        atomic_init(&pctx.next_idx, 0u);
+        atomic_init(&pctx.any_failed, 0);
+
+        pthread_t th[7];
+        G4MkkvWorkerArg wargs[8];
+        uint32_t n_spawned = 0u;
+        for (uint32_t w = 0u; w + 1u < n_workers; w++) {
+            wargs[w].ctx = &pctx;
+            wargs[w].worker_dequant_s = 0.0;
+            if (pthread_create(&th[w], NULL, g4_mkkv_worker_main, &wargs[w]) != 0) {
+                break;
+            }
+            n_spawned++;
         }
 
-        double td0 = mono_sec();
-        int drc = tripi_mkkv_dequant_layer_to_f16(
-            lv, parsed.n_tokens, parsed.n_kv_heads,
-            kd, vd, ring_cap, pos_offset, (int64_t)pos_offset,
-            rope_dim, theta_glo, err, err_cap);
-        dequant_s += (mono_sec() - td0);
-        if (drc != 0) {
+        /* Calling thread participates directly (also provides full inline fallback if n_spawned == 0). */
+        wargs[n_spawned].ctx = &pctx;
+        wargs[n_spawned].worker_dequant_s = 0.0;
+        g4_mkkv_worker_main(&wargs[n_spawned]);
+
+        for (uint32_t w = 0u; w < n_spawned; w++) {
+            (void)pthread_join(th[w], NULL);
+        }
+
+        double wall_par = mono_sec() - t_par0;
+        double max_dq = 0.0;
+        for (uint32_t w = 0u; w <= n_spawned; w++) {
+            if (wargs[w].worker_dequant_s > max_dq) max_dq = wargs[w].worker_dequant_s;
+        }
+        dequant_s = (max_dq <= wall_par) ? max_dq : wall_par;
+    } else {
+        for (uint16_t i = 0; i < parsed.n_layers; i++) {
+            g4_mkkv_run_task(&tasks[i]);
+            dequant_s += tasks[i].dequant_s;
+            if (tasks[i].rc != 0) break;
+        }
+    }
+
+    for (uint16_t i = 0; i < parsed.n_layers; i++) {
+        if (tasks[i].rc != 0) {
+            set_err(err, err_cap, "%s",
+                    tasks[i].err[0] ? tasks[i].err : "MKKV layer dequantization failed");
+            /* Fail-closed zero-leak cleanup on error: wipe un-cleared [pos_offset..total_pos) of injected global layers. */
+            size_t wipe_off = (size_t)pos_offset * glob_row_b;
+            size_t wipe_b   = (size_t)parsed.n_tokens * glob_row_b;
+            for (uint16_t j = 0; j < parsed.n_layers; j++) {
+                if (!parsed.layers[j].is_global) continue;
+                int lid = (int)parsed.layers[j].layer_id;
+                uint8_t *kd = (uint8_t *)r->npu_info.va_kv_k[lid] + wipe_off;
+                uint8_t *vd = (uint8_t *)r->npu_info.va_kv_v[lid] + wipe_off;
+                memset(kd, 0, wipe_b);
+                memset(vd, 0, wipe_b);
+                if (r->fn_clean) {
+                    r->fn_clean(kd, wipe_b);
+                    r->fn_clean(vd, wipe_b);
+                }
+            }
             tripi_gemma4_reset(r);
             return -1;
-        }
-        size_t row_b = (size_t)r->nkv * (size_t)lv->head_dim * sizeof(uint16_t);
-        size_t write_off = (size_t)pos_offset * row_b;
-        size_t write_b   = (size_t)parsed.n_tokens * row_b;
-        if (r->fn_clean) {
-            r->fn_clean((uint8_t *)kd + write_off, write_b);
-            r->fn_clean((uint8_t *)vd + write_off, write_b);
         }
     }
 

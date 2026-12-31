@@ -790,11 +790,43 @@ static int dequant_contiguous_to_f16_neon(const uint8_t *data, const uint8_t *sc
 }
 #endif
 
+static inline uint64_t mkkv_swar_has_neg128_u64(uint64_t w) {
+    uint64_t x = w ^ 0x8080808080808080ULL;
+    return (x - 0x0101010101010101ULL) & (~x) & 0x8080808080808080ULL;
+}
+
 static int validate_tensor_numeric(const uint8_t *data, const uint8_t *scales_f16,
                                    TriPiMkkvQuant q, size_t n_elems, uint16_t layer_id,
                                    char *err, size_t err_cap) {
     if (q == TRIPI_MKKV_QUANT_BF16) {
-        for (size_t i = 0; i < n_elems; i++) {
+        size_t i = 0;
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        /* Vectorizable 64-element block max(|bf16_bits|) check; slow scan only on failure. */
+        while (i + 64u <= n_elems) {
+            uint16_t blk[64];
+            memcpy(blk, data + i * 2u, sizeof(blk));
+            uint16_t max_abs = 0u;
+            for (int k = 0; k < 64; k++) {
+                uint16_t a = blk[k] & 0x7FFFu;
+                if (a > max_abs) max_abs = a;
+            }
+            if (max_abs > 0x477Fu) {
+                for (int k = 0; k < 64; k++) {
+                    uint16_t bits = blk[k];
+                    if ((bits & 0x7FFFu) > 0x477Fu) {
+                        if ((bits & 0x7F80u) == 0x7F80u) {
+                            mkkv_set_err(err, err_cap, "MKKV layer %u contains non-finite BF16 value", (unsigned)layer_id);
+                            return -1;
+                        }
+                        mkkv_set_err(err, err_cap, "MKKV layer %u BF16 value overflows FP16", (unsigned)layer_id);
+                        return -1;
+                    }
+                }
+            }
+            i += 64u;
+        }
+#endif
+        for (; i < n_elems; i++) {
             uint16_t bits = read_u16_le(data + i * 2u);
             uint16_t abs_bits = bits & 0x7FFFu;
             if (abs_bits > 0x477Fu) {
@@ -823,16 +855,17 @@ static int validate_tensor_numeric(const uint8_t *data, const uint8_t *scales_f1
                 return -1;
             }
             size_t base = g * 32u;
-            for (int j = 0; j < 32; j++) {
-                int8_t qi = src[base + (size_t)j];
-                if (qi == INT8_MIN) {
-                    mkkv_set_err(err, err_cap, "MKKV layer %u contains non-canonical q=-128 in int8_g32", (unsigned)layer_id);
-                    return -1;
-                }
-                if (sb == 0u && qi != 0) {
-                    mkkv_set_err(err, err_cap, "MKKV layer %u contains zero scale with non-zero q in int8_g32", (unsigned)layer_id);
-                    return -1;
-                }
+            uint64_t w[4];
+            memcpy(w, src + base, sizeof(w));
+            uint64_t neg128 = mkkv_swar_has_neg128_u64(w[0]) | mkkv_swar_has_neg128_u64(w[1]) |
+                              mkkv_swar_has_neg128_u64(w[2]) | mkkv_swar_has_neg128_u64(w[3]);
+            if (neg128 != 0ULL) {
+                mkkv_set_err(err, err_cap, "MKKV layer %u contains non-canonical q=-128 in int8_g32", (unsigned)layer_id);
+                return -1;
+            }
+            if (sb == 0u && ((w[0] | w[1] | w[2] | w[3]) != 0ULL)) {
+                mkkv_set_err(err, err_cap, "MKKV layer %u contains zero scale with non-zero q in int8_g32", (unsigned)layer_id);
+                return -1;
             }
             if (abs_sb <= 0x5FFFu) {
                 continue;
