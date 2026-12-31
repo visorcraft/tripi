@@ -2,6 +2,15 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [3.0.2] - 2026-12-31
+
+### Added & Fixed
+- **MongrelKV `generic_global` (`scope_id=8`) & Gemma 4 30L/60L/E2B Support (`csrc/tripi_mkkv.{h,c}`, `csrc/tripi_gemma4.{h,c}`, `csrc/tripi_ckpt_transfer.c`, `csrc/tripi_mkkv_route.{h,c}`):**
+  - Standardized `generic_global` (`scope_id=8`) with fail-closed global-layer coverage validation for Gemma 4 30L/60L/E2B and lifted the 64-layer limit with auto-router and `captured_token_origin` RoPE delta support.
+- **Gemma 4 F2 SWA Rollback, Request Pinning & Hydrated FP16 Cache (`csrc/tripi_gemma4.c`, `csrc/tripi_mkkv.{h,c}`, `csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_scheduler.{h,c}`, `csrc/tripi_server_app.c`):**
+  - Fixed Gemma 4 F2 sliding-window attention (SWA) DMA rollback on injection failure.
+  - Added CRC32/SHA-256 request pinning, O(1) numeric-scan skip, and a bounded hydrated FP16 LRU cache with unit coverage in `tests/host/test_mkkv_unit.c` and `tests/host/test_mkkv_route_unit.c`.
+
 ## [3.0.1] - 2026-12-31
 
 ### Performance & Fixed
