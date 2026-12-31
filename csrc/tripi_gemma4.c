@@ -2127,6 +2127,9 @@ int tripi_gemma4_inject_mkkv_v2(
                 (unsigned)pos_offset, (unsigned)parsed.n_tokens, r->info.global_kv_ring, win_lim);
         return -1;
     }
+    if (tripi_mkkv_validate_global_coverage(&parsed, r->is_swa, r->own_lim, err, err_cap) != 0) {
+        return -1;
+    }
     bool injected_layer[G4_MAX_KV_LAYERS];
     memset(injected_layer, 0, sizeof(injected_layer));
     for (uint16_t i = 0; i < parsed.n_layers; i++) {
@@ -2358,6 +2361,59 @@ int tripi_gemma4_capture_mkkv_v2(
         set_err(err, err_cap, "capture n_tokens=%d out of bounds (phys_pos=%d ring=%d)",
                 n_tokens, r->phys_pos, r->info.global_kv_ring);
         return -1;
+    }
+    if (scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) {
+        uint16_t gen_ids[TRIPI_MKKV_MAX_LAYERS];
+        uint16_t gen_hds[TRIPI_MKKV_MAX_LAYERS];
+        const uint16_t *src_k[TRIPI_MKKV_MAX_LAYERS];
+        const uint16_t *src_v[TRIPI_MKKV_MAX_LAYERS];
+        size_t n_layers = 0;
+        for (int lid = 0; lid < r->own_lim && lid < G4_MAX_KV_LAYERS; lid++) {
+            if (r->is_swa[lid] != 0) continue;
+            if (n_layers >= TRIPI_MKKV_MAX_LAYERS) {
+                set_err(err, err_cap, "capture generic_global exceeds max layers %u",
+                        (unsigned)TRIPI_MKKV_MAX_LAYERS);
+                return -1;
+            }
+            if (!r->npu_info.va_kv_k[lid] || !r->npu_info.va_kv_v[lid]) {
+                set_err(err, err_cap, "capture layer %d invalid or missing DMA buffer", lid);
+                return -1;
+            }
+            int32_t ring = r->info.global_kv_ring;
+            if (n_tokens > ring) {
+                set_err(err, err_cap, "capture n_tokens=%d exceeds layer %d ring=%d", n_tokens, lid, ring);
+                return -1;
+            }
+            if (r->kv_min_pos[lid] > 0) {
+                set_err(err, err_cap, "cannot capture layer %d with non-zero kv_min_pos=%d",
+                        lid, r->kv_min_pos[lid]);
+                return -1;
+            }
+            if (r->phys_pos > ring) {
+                set_err(err, err_cap, "cannot capture global layer %d after ring wrap (phys_pos=%d ring=%d)",
+                        lid, r->phys_pos, ring);
+                return -1;
+            }
+            int32_t hd = r->hd_glob;
+            size_t bytes = (size_t)n_tokens * (size_t)r->nkv * (size_t)hd * sizeof(uint16_t);
+            if (r->fn_inval) {
+                r->fn_inval(r->npu_info.va_kv_k[lid], bytes);
+                r->fn_inval(r->npu_info.va_kv_v[lid], bytes);
+            }
+            gen_ids[n_layers] = (uint16_t)lid;
+            gen_hds[n_layers] = (uint16_t)hd;
+            src_k[n_layers] = (const uint16_t *)r->npu_info.va_kv_k[lid];
+            src_v[n_layers] = (const uint16_t *)r->npu_info.va_kv_v[lid];
+            n_layers++;
+        }
+        if (n_layers == 0u) {
+            set_err(err, err_cap, "capture generic_global found zero owning global layers");
+            return -1;
+        }
+        return tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+            gen_ids, gen_hds, n_layers, layer_quants_v2,
+            (uint16_t)r->nkv, (uint32_t)n_tokens,
+            src_k, src_v, out_blob, out_len, err, err_cap);
     }
     const uint16_t *ids = NULL;
     size_t n_layers = 0;

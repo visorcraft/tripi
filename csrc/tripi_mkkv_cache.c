@@ -266,7 +266,7 @@ int tripi_mkkv_compute_ctx_compat_sha256(const TriPiMkkvCtxCompatInput *in,
     if (!pos_policy_valid(in->pos_policy)) return -1;
     if (in->pos_offset < 0) return -1;
     if (in->pos_policy == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT && in->pos_offset != 0) return -1;
-    if (in->scope_id > (uint8_t)TRIPI_MKKV_SCOPE_TOP_11_23) return -1;
+    if (in->scope_id > (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) return -1;
     if (in->pos_policy == TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED &&
         tripi_mkkv_scope_has_local(in->scope_id)) {
         return -1;

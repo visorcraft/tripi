@@ -514,11 +514,13 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_mkkv_chunk_id_valid;
         tripi_mkkv_cite_lock_feed;
         tripi_mkkv_cite_lock_init;
+        tripi_mkkv_encode_v2_generic_global_from_f16_layers;
         tripi_mkkv_parse;
         tripi_mkkv_scope_has_local;
         tripi_mkkv_scope_layers;
         tripi_mkkv_sculpt_build_postcite_bias;
         tripi_mkkv_sculpt_build_precite_bias;
+        tripi_mkkv_validate_global_coverage;
         tripi_mkkv_validate_numeric;
         tripi_mkkv_validate_numeric_at_offset;
         tripi_mm_close;

@@ -2212,6 +2212,167 @@ static void test_mkkv_v2_conformance_hardening(void) {
     printf("ok MKKV v2 conformance hardening (canonical int8, subnormal clamp, RoPE 2^53, 256 MiB FP32 ceiling)\n");
 }
 
+static void test_mkkv_generic_global_and_completeness(void) {
+    char err[256] = {0};
+
+    assert(strcmp(tripi_mkkv_scope_name(TRIPI_MKKV_SCOPE_GENERIC_GLOBAL), "generic_global") == 0);
+    assert(!tripi_mkkv_scope_has_local(TRIPI_MKKV_SCOPE_GENERIC_GLOBAL));
+
+    /* 1. Gemma 4 30L (26B-A4B): global [5, 11, 17, 23, 29], 2 global KV heads, head_dim 512 */
+    {
+        static const uint16_t lids30[5] = { 5, 11, 17, 23, 29 };
+        static const uint16_t hds30[5]  = { 512, 512, 512, 512, 512 };
+        static const uint8_t  qs30[5]   = { 3, 3, 3, 2, 2 }; /* mixed INT4/INT8 */
+        const size_t n_el = 2u * 2u * 512u;
+        uint16_t *kbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        uint16_t *vbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        assert(kbuf && vbuf);
+        for (size_t i = 0; i < n_el; i++) {
+            kbuf[i] = tripi_mkkv_f32_to_f16_bits((float)((int)(i % 13) - 6) * 0.25f);
+            vbuf[i] = tripi_mkkv_f32_to_f16_bits((float)((int)(i % 11) - 5) * 0.25f);
+        }
+        const uint16_t *sk[5] = { kbuf, kbuf, kbuf, kbuf, kbuf };
+        const uint16_t *sv[5] = { vbuf, vbuf, vbuf, vbuf, vbuf };
+        uint8_t *blob = NULL;
+        size_t blen = 0;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lids30, hds30, 5, qs30, 2, 2, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(mp.scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL);
+        assert(mp.n_layers == 5u && mp.n_kv_heads == 2u && mp.n_tokens == 2u);
+        for (uint16_t i = 0; i < 5u; i++) {
+            assert(mp.layers[i].layer_id == lids30[i]);
+            assert(mp.layers[i].is_global == true);
+        }
+        /* RoPE rebasing allowed on generic_global */
+        assert(tripi_mkkv_validate_numeric_at_offset(&mp, 16, 128, 1e6, err, sizeof(err)) == 0);
+
+        uint8_t is_swa30[30];
+        for (int l = 0; l < 30; l++) is_swa30[l] = ((l % 6) == 5) ? 0u : 1u;
+        assert(tripi_mkkv_validate_global_coverage(&mp, is_swa30, 30, err, sizeof(err)) == 0);
+
+        /* 30L page injected into 60L model MUST fail closed (layers 35..59 uncovered!) */
+        uint8_t is_swa60[60];
+        for (int l = 0; l < 60; l++) is_swa60[l] = ((l % 6) == 5) ? 0u : 1u;
+        assert(tripi_mkkv_validate_global_coverage(&mp, is_swa60, 60, err, sizeof(err)) != 0);
+
+        /* Legacy 24L fa_5_11_17_23 page injected into 30L or 60L MUST fail closed! */
+        size_t flen = 0;
+        TriPiMkkvQuant fq[4] = {
+            TRIPI_MKKV_QUANT_INT4_G32, TRIPI_MKKV_QUANT_INT4_G32,
+            TRIPI_MKKV_QUANT_INT4_G32, TRIPI_MKKV_QUANT_INT8_G32
+        };
+        uint8_t *fblob = build_fa4_v2_blob(2, fq, &flen, false);
+        TriPiMkkvParsed fmp;
+        assert(tripi_mkkv_parse(fblob, flen, &fmp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_global_coverage(&fmp, is_swa30, 30, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_validate_global_coverage(&fmp, is_swa60, 60, err, sizeof(err)) != 0);
+        /* Same 24L page on 24L owning E4B succeeds */
+        assert(tripi_mkkv_validate_global_coverage(&fmp, is_swa30, 24, err, sizeof(err)) == 0);
+        free(fblob);
+
+        /* Cache accepts scope_id = 8 and reports generic_global */
+        TriPiMkkvCache *cache = tripi_mkkv_cache_create(8u * 1024u * 1024u, 16u);
+        assert(cache != NULL);
+        assert(tripi_mkkv_cache_put(cache, "t1", "g4_30l", blob, blen, 2, false) == TRIPI_MKKV_CACHE_OK);
+        TriPiMkkvCacheEntry *ent = tripi_mkkv_cache_get_ref(cache, "t1", "g4_30l");
+        assert(ent != NULL && ent->scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL && !ent->has_local);
+        tripi_mkkv_cache_release(cache, ent);
+        tripi_mkkv_cache_destroy(cache);
+
+        free(blob);
+        free(kbuf);
+        free(vbuf);
+    }
+
+    /* 2. Gemma 4 60L (31B): global [5,11,17,23,29,35,41,47,53,59], 4 global KV heads, head_dim 512 */
+    {
+        static const uint16_t lids60[10] = { 5, 11, 17, 23, 29, 35, 41, 47, 53, 59 };
+        static const uint16_t hds60[10]  = { 512, 512, 512, 512, 512, 512, 512, 512, 512, 512 };
+        static const uint8_t  qs60[10]   = { 3, 3, 3, 3, 3, 3, 3, 3, 2, 2 };
+        const size_t n_el = 1u * 4u * 512u;
+        uint16_t *kbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        uint16_t *vbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        assert(kbuf && vbuf);
+        const uint16_t *sk[10], *sv[10];
+        for (int i = 0; i < 10; i++) { sk[i] = kbuf; sv[i] = vbuf; }
+        uint8_t *blob = NULL;
+        size_t blen = 0;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lids60, hds60, 10, qs60, 4, 1, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(mp.n_layers == 10u && mp.n_kv_heads == 4u && mp.layers[9].layer_id == 59u);
+        uint8_t is_swa60[60];
+        for (int l = 0; l < 60; l++) is_swa60[l] = ((l % 6) == 5) ? 0u : 1u;
+        assert(tripi_mkkv_validate_global_coverage(&mp, is_swa60, 60, err, sizeof(err)) == 0);
+        free(blob);
+        free(kbuf);
+        free(vbuf);
+    }
+
+    /* 3. Gemma 4 E2B: global [4, 9, 14], 1 global KV head, head_dim 512 + v1 is_global==0 rejection */
+    {
+        static const uint16_t lids_e2b[3] = { 4, 9, 14 };
+        static const uint16_t hds_e2b[3]  = { 512, 512, 512 };
+        static const uint8_t  qs_e2b[3]   = { 1, 1, 1 };
+        const size_t n_el = 1u * 1u * 512u;
+        uint16_t *kbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        uint16_t *vbuf = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        const uint16_t *sk[3] = { kbuf, kbuf, kbuf };
+        const uint16_t *sv[3] = { vbuf, vbuf, vbuf };
+        uint8_t *blob = NULL;
+        size_t blen = 0;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lids_e2b, hds_e2b, 3, qs_e2b, 1, 1, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(mp.n_layers == 3u && mp.n_kv_heads == 1u);
+        uint8_t is_swa_e2b[15];
+        for (int l = 0; l < 15; l++) is_swa_e2b[l] = ((l % 5) == 4) ? 0u : 1u;
+        assert(tripi_mkkv_validate_global_coverage(&mp, is_swa_e2b, 15, err, sizeof(err)) == 0);
+
+        /* Non-ascending layer_id in scope_id=8 must fail closed */
+        put_u16_le(blob + TRIPI_MKKV_HEADER_BYTES, 9u); /* [9, 9, 14] */
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) != 0);
+        put_u16_le(blob + TRIPI_MKKV_HEADER_BYTES, 4u);
+
+        /* n_layers == 0 must fail closed */
+        put_u16_le(blob + 16, 0u);
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) != 0);
+        free(blob);
+        free(kbuf);
+        free(vbuf);
+
+        /* v1 generic_global with is_global==0 must fail closed, is_global==1 passes */
+        size_t dlen = 1u * 1u * 64u * 2u; /* BF16 head_dim=64 */
+        size_t v1_len = TRIPI_MKKV_HEADER_BYTES + TRIPI_MKKV_V1_DESC_BYTES + 2u * dlen;
+        uint8_t *v1 = (uint8_t *)calloc(1u, v1_len);
+        memcpy(v1, TRIPI_MKKV_MAGIC, 4u);
+        put_u16_le(v1 + 4, TRIPI_MKKV_VERSION_V1);
+        v1[6] = TRIPI_MKKV_SCOPE_GENERIC_GLOBAL;
+        v1[7] = 0u; /* BF16 */
+        put_u16_le(v1 + 10, 1u);
+        put_u32_le(v1 + 12, 1u);
+        put_u16_le(v1 + 16, 1u);
+        uint8_t *d = v1 + TRIPI_MKKV_HEADER_BYTES;
+        put_u16_le(d + 0, 14u);
+        put_u16_le(d + 2, 64u);
+        d[4] = 0u; /* invalid is_global=0 for generic_global */
+        put_u32_le(d + 6, (uint32_t)dlen);
+        put_u32_le(d + 10, (uint32_t)dlen);
+        assert(tripi_mkkv_parse(v1, v1_len, &mp, err, sizeof(err)) != 0);
+        d[4] = 1u; /* valid is_global=1 */
+        assert(tripi_mkkv_parse(v1, v1_len, &mp, err, sizeof(err)) == 0);
+        assert(mp.layers[0].layer_id == 14u && mp.layers[0].is_global == true);
+        free(v1);
+    }
+
+    printf("ok MKKV scope_id=8 generic_global (E2B/30L/60L) & fail-closed global completeness\n");
+}
+
 int main(void) {
     test_sha256_hw_vs_scalar_bit_exact();
     test_f16_bf16_roundtrip();
@@ -2221,6 +2382,7 @@ int main(void) {
     test_encode_decode_roundtrip();
     test_dequant_rope_rebase_all_quants();
     test_mkkv_v2_conformance_hardening();
+    test_mkkv_generic_global_and_completeness();
     test_pld_l2_only();
     test_pld_hint_local_vs_private_guard();
     test_mkkv_cache();

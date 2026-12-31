@@ -134,6 +134,7 @@ bool tripi_mkkv_is_global_layer(uint16_t layer_id) {
 }
 
 bool tripi_mkkv_scope_has_local(uint8_t scope_id) {
+    if (scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) return false;
     const uint16_t *ids = NULL;
     size_t n = 0;
     if (scope_layers(scope_id, &ids, &n) != 0) return true; /* fail closed */
@@ -303,21 +304,40 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
         mkkv_set_err(err, err_cap, "MKKV n_tokens must be >= 1");
         return -1;
     }
-    if (n_kv_heads != 2u) {
-        mkkv_set_err(err, err_cap, "MKKV n_kv_heads (%u) != Bolt E4B (2)", (unsigned)n_kv_heads);
-        return -1;
-    }
 
+    const bool is_generic_global = (scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL);
     const uint16_t *exp_ids = NULL;
     size_t exp_n_layers = 0;
-    if (scope_layers(scope_id, &exp_ids, &exp_n_layers) != 0) {
-        mkkv_set_err(err, err_cap, "unknown MKKV scope_id %u", (unsigned)scope_id);
-        return -1;
-    }
-    if ((size_t)n_layers != exp_n_layers || exp_n_layers > TRIPI_MKKV_MAX_LAYERS) {
-        mkkv_set_err(err, err_cap, "MKKV n_layers (%u) != expected %zu for scope %u",
-                     (unsigned)n_layers, exp_n_layers, (unsigned)scope_id);
-        return -1;
+    if (is_generic_global) {
+        if (n_kv_heads == 0u) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global n_kv_heads must be >= 1");
+            return -1;
+        }
+        if (n_layers == 0u || (size_t)n_layers > TRIPI_MKKV_GENERIC_MAX_LAYERS) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global n_layers (%u) must be in 1..=%u",
+                         (unsigned)n_layers, (unsigned)TRIPI_MKKV_GENERIC_MAX_LAYERS);
+            return -1;
+        }
+        if ((size_t)n_layers > TRIPI_MKKV_MAX_LAYERS) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global n_layers (%u) exceeds TriPiMkkvParsed capacity %u",
+                         (unsigned)n_layers, (unsigned)TRIPI_MKKV_MAX_LAYERS);
+            return -1;
+        }
+        exp_n_layers = (size_t)n_layers;
+    } else {
+        if (n_kv_heads != 2u) {
+            mkkv_set_err(err, err_cap, "MKKV n_kv_heads (%u) != Bolt E4B (2)", (unsigned)n_kv_heads);
+            return -1;
+        }
+        if (scope_layers(scope_id, &exp_ids, &exp_n_layers) != 0) {
+            mkkv_set_err(err, err_cap, "unknown MKKV scope_id %u", (unsigned)scope_id);
+            return -1;
+        }
+        if ((size_t)n_layers != exp_n_layers || exp_n_layers > TRIPI_MKKV_MAX_LAYERS) {
+            mkkv_set_err(err, err_cap, "MKKV n_layers (%u) != expected %zu for scope %u",
+                         (unsigned)n_layers, exp_n_layers, (unsigned)scope_id);
+            return -1;
+        }
     }
 
     bool is_v2 = false;
@@ -350,6 +370,7 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
     size_t pos = TRIPI_MKKV_HEADER_BYTES;
     size_t expanded_fp32 = 0;
     const size_t desc_sz = is_v2 ? TRIPI_MKKV_V2_DESC_BYTES : TRIPI_MKKV_V1_DESC_BYTES;
+    uint16_t prev_layer_id = 0u;
     for (size_t i = 0; i < exp_n_layers; i++) {
         size_t desc_end = 0;
         if (add_overflow_size(pos, desc_sz, &desc_end) || desc_end > len) {
@@ -359,17 +380,33 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
         const uint8_t *d = buf + pos;
         uint16_t layer_id = read_u16_le(d);
         uint16_t head_dim = read_u16_le(d + 2);
-        if (layer_id != exp_ids[i]) {
-            mkkv_set_err(err, err_cap, "MKKV layer[%zu] id %u != expected %u",
-                         i, (unsigned)layer_id, (unsigned)exp_ids[i]);
-            return -1;
-        }
-        bool exp_global = tripi_mkkv_is_global_layer(layer_id);
-        uint16_t exp_hd = exp_global ? 512u : 256u;
-        if (head_dim != exp_hd) {
-            mkkv_set_err(err, err_cap, "MKKV layer %u head_dim %u != expected %u",
-                         (unsigned)layer_id, (unsigned)head_dim, (unsigned)exp_hd);
-            return -1;
+        bool exp_global = true;
+        if (is_generic_global) {
+            if (i > 0u && layer_id <= prev_layer_id) {
+                mkkv_set_err(err, err_cap, "MKKV generic_global layer[%zu] id %u not strictly ascending after %u",
+                             i, (unsigned)layer_id, (unsigned)prev_layer_id);
+                return -1;
+            }
+            prev_layer_id = layer_id;
+            if (head_dim == 0u || head_dim > TRIPI_MKKV_MAX_HEAD_DIM) {
+                mkkv_set_err(err, err_cap, "MKKV generic_global layer %u head_dim %u out of range 1..=%u",
+                             (unsigned)layer_id, (unsigned)head_dim, (unsigned)TRIPI_MKKV_MAX_HEAD_DIM);
+                return -1;
+            }
+            exp_global = true;
+        } else {
+            if (layer_id != exp_ids[i]) {
+                mkkv_set_err(err, err_cap, "MKKV layer[%zu] id %u != expected %u",
+                             i, (unsigned)layer_id, (unsigned)exp_ids[i]);
+                return -1;
+            }
+            exp_global = tripi_mkkv_is_global_layer(layer_id);
+            uint16_t exp_hd = exp_global ? 512u : 256u;
+            if (head_dim != exp_hd) {
+                mkkv_set_err(err, err_cap, "MKKV layer %u head_dim %u != expected %u",
+                             (unsigned)layer_id, (unsigned)head_dim, (unsigned)exp_hd);
+                return -1;
+            }
         }
 
         TriPiMkkvQuant lq = page_quant;
@@ -497,6 +534,51 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
     out->n_kv_heads  = n_kv_heads;
     out->n_tokens    = n_tokens;
     out->n_layers    = n_layers;
+    return 0;
+}
+
+int tripi_mkkv_validate_global_coverage(const TriPiMkkvParsed *p,
+                                        const uint8_t *is_swa,
+                                        int32_t own_lim,
+                                        char *err,
+                                        size_t err_cap) {
+    if (!p || !is_swa || own_lim <= 0 || own_lim > (int32_t)TRIPI_MKKV_GENERIC_MAX_LAYERS) {
+        mkkv_set_err(err, err_cap, "invalid arguments to tripi_mkkv_validate_global_coverage");
+        return -1;
+    }
+    if (p->n_layers == 0u || p->n_layers > TRIPI_MKKV_MAX_LAYERS) {
+        mkkv_set_err(err, err_cap, "MKKV page has invalid n_layers=%u", (unsigned)p->n_layers);
+        return -1;
+    }
+    bool covered[TRIPI_MKKV_GENERIC_MAX_LAYERS];
+    memset(covered, 0, sizeof(covered));
+    for (uint16_t i = 0; i < p->n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &p->layers[i];
+        int32_t lid = (int32_t)lv->layer_id;
+        if (lid < 0 || lid >= own_lim) {
+            mkkv_set_err(err, err_cap, "MKKV layer %d out of range for own_lim=%d", lid, own_lim);
+            return -1;
+        }
+        if (covered[lid]) {
+            mkkv_set_err(err, err_cap, "MKKV duplicate layer %d", lid);
+            return -1;
+        }
+        bool model_is_glob = (is_swa[lid] == 0u);
+        if (lv->is_global != model_is_glob) {
+            mkkv_set_err(err, err_cap, "MKKV layer %d is_global=%d mismatches model is_global=%d",
+                         lid, lv->is_global ? 1 : 0, model_is_glob ? 1 : 0);
+            return -1;
+        }
+        covered[lid] = true;
+    }
+    for (int32_t l = 0; l < own_lim; l++) {
+        if (is_swa[l] == 0u && !covered[l]) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV page omits required global attention layer %d (fail-closed: all owning global layers must be covered)",
+                         l);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -1223,6 +1305,150 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
         }
         if (qrc != 0) {
             mkkv_set_err(err, err_cap, "MKKV encode quantization failed (non-finite?) at layer %u", (unsigned)ids[i]);
+            free(buf);
+            return -1;
+        }
+    }
+
+    TriPiMkkvParsed check;
+    if (tripi_mkkv_parse(buf, total, &check, err, err_cap) != 0) {
+        free(buf);
+        return -1;
+    }
+    *out_blob = buf;
+    *out_len = total;
+    return 0;
+}
+
+int tripi_mkkv_encode_v2_generic_global_from_f16_layers(const uint16_t *layer_ids,
+                                                        const uint16_t *head_dims,
+                                                        size_t n_layers,
+                                                        const uint8_t *layer_quants_v2,
+                                                        uint16_t n_kv_heads,
+                                                        uint32_t n_tokens,
+                                                        const uint16_t *const *src_k_f16,
+                                                        const uint16_t *const *src_v_f16,
+                                                        uint8_t **out_blob,
+                                                        size_t *out_len,
+                                                        char *err,
+                                                        size_t err_cap) {
+    if (out_blob) *out_blob = NULL;
+    if (out_len) *out_len = 0;
+    if (!layer_ids || !head_dims || !layer_quants_v2 || !src_k_f16 || !src_v_f16 ||
+        !out_blob || !out_len) {
+        mkkv_set_err(err, err_cap, "MKKV generic_global encode invalid arguments");
+        return -1;
+    }
+    if (n_tokens == 0u || n_kv_heads == 0u) {
+        mkkv_set_err(err, err_cap, "MKKV generic_global encode bad n_tokens=%u or n_kv_heads=%u",
+                     (unsigned)n_tokens, (unsigned)n_kv_heads);
+        return -1;
+    }
+    if (n_layers == 0u || n_layers > TRIPI_MKKV_MAX_LAYERS) {
+        mkkv_set_err(err, err_cap, "MKKV generic_global encode n_layers=%zu out of range 1..=%u",
+                     n_layers, (unsigned)TRIPI_MKKV_MAX_LAYERS);
+        return -1;
+    }
+
+    size_t total = TRIPI_MKKV_HEADER_BYTES;
+    size_t expanded_fp32 = 0;
+    size_t d_lens[TRIPI_MKKV_MAX_LAYERS];
+    size_t s_lens[TRIPI_MKKV_MAX_LAYERS];
+    TriPiMkkvQuant lqs[TRIPI_MKKV_MAX_LAYERS];
+
+    for (size_t i = 0; i < n_layers; i++) {
+        if (i > 0u && layer_ids[i] <= layer_ids[i - 1u]) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode layer_ids not strictly ascending");
+            return -1;
+        }
+        if (head_dims[i] == 0u || head_dims[i] > TRIPI_MKKV_MAX_HEAD_DIM) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode invalid head_dim=%u",
+                         (unsigned)head_dims[i]);
+            return -1;
+        }
+        if (!src_k_f16[i] || !src_v_f16[i]) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode null K/V buffer at layer[%zu]", i);
+            return -1;
+        }
+        if (quant_from_v2(layer_quants_v2[i], &lqs[i]) != 0) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode invalid v2 layer_quant_id %u",
+                         (unsigned)layer_quants_v2[i]);
+            return -1;
+        }
+        if (expected_layer_lengths(lqs[i], n_tokens, n_kv_heads, head_dims[i], &d_lens[i], &s_lens[i]) != 0) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode length overflow at layer %u",
+                         (unsigned)layer_ids[i]);
+            return -1;
+        }
+        size_t layer_elems = 0, layer_fp32_kv = 0;
+        if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &layer_elems) ||
+            mul_overflow_size(layer_elems, (size_t)head_dims[i], &layer_elems) ||
+            mul_overflow_size(layer_elems, 8u, &layer_fp32_kv) ||
+            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
+            expanded_fp32 > TRIPI_MKKV_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode expanded FP32 K+V exceeds 256 MiB ceiling");
+            return -1;
+        }
+        if (add_overflow_size(total, TRIPI_MKKV_V2_DESC_BYTES, &total) ||
+            add_overflow_size(total, d_lens[i], &total) ||
+            add_overflow_size(total, d_lens[i], &total) ||
+            add_overflow_size(total, s_lens[i], &total) ||
+            add_overflow_size(total, s_lens[i], &total) ||
+            total > TRIPI_MKKV_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode exceeds max blob bytes");
+            return -1;
+        }
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) {
+        mkkv_set_err(err, err_cap, "MKKV generic_global encode OOM (%zu bytes)", total);
+        return -1;
+    }
+    memcpy(buf, TRIPI_MKKV_MAGIC, 4);
+    write_u16_le(buf + 4, TRIPI_MKKV_VERSION_V2);
+    buf[6] = TRIPI_MKKV_SCOPE_GENERIC_GLOBAL;
+    buf[7] = TRIPI_MKKV_QUANT_MIXED_V2;
+    write_u16_le(buf + 8, 0u);
+    write_u16_le(buf + 10, n_kv_heads);
+    write_u32_le(buf + 12, n_tokens);
+    write_u16_le(buf + 16, (uint16_t)n_layers);
+    write_u16_le(buf + 18, 0u);
+
+    size_t pos = TRIPI_MKKV_HEADER_BYTES;
+    for (size_t i = 0; i < n_layers; i++) {
+        uint16_t hd = head_dims[i];
+        size_t n_elems = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)hd;
+        uint8_t *d = buf + pos;
+        memset(d, 0, TRIPI_MKKV_V2_DESC_BYTES);
+        write_u16_le(d + 0, layer_ids[i]);
+        write_u16_le(d + 2, hd);
+        d[4] = layer_quants_v2[i];
+        d[5] = quant_group_size(lqs[i]);
+        write_u32_le(d + 8,  (uint32_t)d_lens[i]);
+        write_u32_le(d + 12, (uint32_t)d_lens[i]);
+        write_u32_le(d + 16, (uint32_t)s_lens[i]);
+        write_u32_le(d + 20, (uint32_t)s_lens[i]);
+        pos += TRIPI_MKKV_V2_DESC_BYTES;
+
+        uint8_t *kd = buf + pos; pos += d_lens[i];
+        uint8_t *vd = buf + pos; pos += d_lens[i];
+        uint8_t *ks = buf + pos; pos += s_lens[i];
+        uint8_t *vs = buf + pos; pos += s_lens[i];
+        int qrc = -1;
+        if (lqs[i] == TRIPI_MKKV_QUANT_BF16) {
+            qrc = (tripi_mkkv_quantize_f16_to_bf16(src_k_f16[i], n_elems, kd) == 0 &&
+                   tripi_mkkv_quantize_f16_to_bf16(src_v_f16[i], n_elems, vd) == 0) ? 0 : -1;
+        } else if (lqs[i] == TRIPI_MKKV_QUANT_INT8_G32) {
+            qrc = (tripi_mkkv_quantize_f16_to_int8_g32(src_k_f16[i], n_elems, kd, ks) == 0 &&
+                   tripi_mkkv_quantize_f16_to_int8_g32(src_v_f16[i], n_elems, vd, vs) == 0) ? 0 : -1;
+        } else if (lqs[i] == TRIPI_MKKV_QUANT_INT4_G32) {
+            qrc = (tripi_mkkv_quantize_f16_to_int4_g32(src_k_f16[i], n_elems, kd, ks) == 0 &&
+                   tripi_mkkv_quantize_f16_to_int4_g32(src_v_f16[i], n_elems, vd, vs) == 0) ? 0 : -1;
+        }
+        if (qrc != 0) {
+            mkkv_set_err(err, err_cap, "MKKV generic_global encode quantization failed at layer %u",
+                         (unsigned)layer_ids[i]);
             free(buf);
             return -1;
         }

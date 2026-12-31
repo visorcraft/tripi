@@ -912,7 +912,8 @@ int tripi_ckpt_mkkv_v2_inspect(
                 (unsigned)version, (unsigned)quant_byte, (unsigned)group_size, (unsigned)flags);
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
-    if (n_tokens == 0u || n_kv_heads != 2u) {
+    const bool is_generic_global = (scope_id == 8u);
+    if (n_tokens == 0u || (is_generic_global ? (n_kv_heads == 0u) : (n_kv_heads != 2u))) {
         set_err(err_buf, err_cap, "MKKV v2 inspect: invalid n_tokens=%u or n_kv_heads=%u",
                 n_tokens, (unsigned)n_kv_heads);
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
@@ -920,7 +921,14 @@ int tripi_ckpt_mkkv_v2_inspect(
 
     const uint16_t *exp_ids = NULL;
     size_t exp_n_layers = 0u;
-    if (mkkv_scope_layers(scope_id, &exp_ids, &exp_n_layers) != 0 || (size_t)n_layers != exp_n_layers) {
+    if (is_generic_global) {
+        if (n_layers == 0u || n_layers > 64u) {
+            set_err(err_buf, err_cap, "MKKV v2 inspect: generic_global n_layers %u must be in 1..=64",
+                    (unsigned)n_layers);
+            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        }
+        exp_n_layers = (size_t)n_layers;
+    } else if (mkkv_scope_layers(scope_id, &exp_ids, &exp_n_layers) != 0 || (size_t)n_layers != exp_n_layers) {
         set_err(err_buf, err_cap, "MKKV v2 inspect: invalid scope_id %u or layer count %u",
                 (unsigned)scope_id, (unsigned)n_layers);
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
@@ -931,6 +939,7 @@ int tripi_ckpt_mkkv_v2_inspect(
     uint8_t qmask = 0u;
     uint64_t lmask = 0u;
     bool has_local = false;
+    uint16_t prev_layer_id = 0u;
 
     for (size_t i = 0u; i < exp_n_layers; i++) {
         size_t desc_end = 0u;
@@ -943,17 +952,38 @@ int tripi_ckpt_mkkv_v2_inspect(
         uint16_t head_dim = rd_u16_le(d + 2u);
         uint8_t  q_id     = d[4u]; /* 1=bf16, 2=int8_g32, 3=int4_g32 */
         uint8_t  l_gs     = d[5u];
-        if (layer_id != exp_ids[i]) {
-            set_err(err_buf, err_cap, "MKKV v2 inspect: layer[%zu] id %u != expected %u",
-                    i, (unsigned)layer_id, (unsigned)exp_ids[i]);
-            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
-        }
-        bool is_global = mkkv_is_global_layer(layer_id);
-        uint16_t exp_hd = is_global ? 512u : 256u;
-        if (head_dim != exp_hd || d[6u] != 0u || d[7u] != 0u) {
-            set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u invalid head_dim or reserved bytes",
-                    (unsigned)layer_id);
-            return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+        bool is_global = true;
+        if (is_generic_global) {
+            if (i > 0u && layer_id <= prev_layer_id) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: generic_global layer[%zu] id %u not strictly ascending",
+                        i, (unsigned)layer_id);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            prev_layer_id = layer_id;
+            if (head_dim == 0u || d[6u] != 0u || d[7u] != 0u) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: generic_global layer %u invalid head_dim or reserved bytes",
+                        (unsigned)layer_id);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            if ((q_id == 2u || q_id == 3u) && (head_dim % 32u) != 0u) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u head_dim %u not multiple of 32",
+                        (unsigned)layer_id, (unsigned)head_dim);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            is_global = true;
+        } else {
+            if (layer_id != exp_ids[i]) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: layer[%zu] id %u != expected %u",
+                        i, (unsigned)layer_id, (unsigned)exp_ids[i]);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            is_global = mkkv_is_global_layer(layer_id);
+            uint16_t exp_hd = is_global ? 512u : 256u;
+            if (head_dim != exp_hd || d[6u] != 0u || d[7u] != 0u) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u invalid head_dim or reserved bytes",
+                        (unsigned)layer_id);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
         }
         if (!is_global) has_local = true;
         if (layer_id < 64u) lmask |= (1ULL << layer_id);

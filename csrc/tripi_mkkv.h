@@ -23,8 +23,9 @@ extern "C" {
 #define TRIPI_MKKV_V1_DESC_BYTES    22u
 #define TRIPI_MKKV_V2_DESC_BYTES    24u
 #define TRIPI_MKKV_MAX_BLOB_BYTES   (256u * 1024u * 1024u)
-#define TRIPI_MKKV_MAX_LAYERS       24u
-#define TRIPI_MKKV_MAX_HEAD_DIM     512u
+#define TRIPI_MKKV_MAX_LAYERS         24u
+#define TRIPI_MKKV_GENERIC_MAX_LAYERS 64u
+#define TRIPI_MKKV_MAX_HEAD_DIM       512u
 
 /* Canonical normalized quant kinds matching mindfall::memory_page::KvQuantKind. */
 typedef enum {
@@ -45,7 +46,8 @@ typedef enum {
     TRIPI_MKKV_SCOPE_FA_5_11_17_23   = 4,
     TRIPI_MKKV_SCOPE_FA_PLUS_22      = 5,
     TRIPI_MKKV_SCOPE_FA_PLUS_TOP17   = 6,
-    TRIPI_MKKV_SCOPE_TOP_11_23       = 7
+    TRIPI_MKKV_SCOPE_TOP_11_23       = 7,
+    TRIPI_MKKV_SCOPE_GENERIC_GLOBAL  = 8
 } TriPiMkkvScope;
 
 /* Zero-copy view into one validated layer inside an MKKV v1 or v2 blob. */
@@ -151,6 +153,7 @@ static inline const char *tripi_mkkv_scope_name(uint8_t scope_id) {
         case TRIPI_MKKV_SCOPE_FA_PLUS_22:    return "fa_plus_22";
         case TRIPI_MKKV_SCOPE_FA_PLUS_TOP17: return "fa_plus_top17";
         case TRIPI_MKKV_SCOPE_TOP_11_23:     return "top_11_23";
+        case TRIPI_MKKV_SCOPE_GENERIC_GLOBAL: return "generic_global";
         default:                             return "unknown";
     }
 }
@@ -180,6 +183,16 @@ bool tripi_mkkv_is_global_layer(uint16_t layer_id);
  * Returns 0 on success, -1 on any format/bounds/reserved/length violation. */
 int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
                      char *err, size_t err_cap);
+
+/* Fail-closed completeness check against a model's KV-owning layer schedule:
+ * verifies every layer in `p` is in `[0, own_lim)`, unique, matches `is_swa[lid] == 0`,
+ * AND every KV-owning global layer (`is_swa[l] == 0` for `l in [0, own_lim)`) is covered.
+ * Returns 0 on success, -1 on any missing global layer or schedule mismatch. */
+int tripi_mkkv_validate_global_coverage(const TriPiMkkvParsed *p,
+                                        const uint8_t *is_swa,
+                                        int32_t own_lim,
+                                        char *err,
+                                        size_t err_cap);
 
 /* Validate all BF16 values / F16 scales for non-finite values and FP16 narrowing overflow
  * before scheduling injection (enables HTTP 400 before streaming begins). */
@@ -243,6 +256,21 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
                                          size_t *out_len,
                                          char *err,
                                          size_t err_cap);
+
+/* Encode canonical MKKV v2 `scope_id = 8` (`generic_global`) blob from explicit strictly
+ * ascending global layer IDs and per-layer head_dims. Self-validates with tripi_mkkv_parse. */
+int tripi_mkkv_encode_v2_generic_global_from_f16_layers(const uint16_t *layer_ids,
+                                                        const uint16_t *head_dims,
+                                                        size_t n_layers,
+                                                        const uint8_t *layer_quants_v2,
+                                                        uint16_t n_kv_heads,
+                                                        uint32_t n_tokens,
+                                                        const uint16_t *const *src_k_f16,
+                                                        const uint16_t *const *src_v_f16,
+                                                        uint8_t **out_blob,
+                                                        size_t *out_len,
+                                                        char *err,
+                                                        size_t err_cap);
 
 /* ============================================================================
  * p10b MongrelKV Attention Sculpting & Live Post-Citation Cite-Lock
