@@ -2601,6 +2601,12 @@ static void test_scope8_over24l_and_origin_and_pins_and_hydrated_cache(void) {
 
         TriPiMkkvCache *cache = tripi_mkkv_cache_create(32u * 1024u * 1024u, 16u);
         assert(cache != NULL);
+        {
+            TriPiMkkvHydratedStats init_hst;
+            tripi_mkkv_cache_hydrated_stats(cache, &init_hst);
+            assert(init_hst.max_bytes == 512u * 1024u * 1024u);
+            assert(init_hst.max_entries == 16u);
+        }
         assert(tripi_mkkv_cache_put(cache, "tenant-A", "page1", blob, blen, 4u, false) == TRIPI_MKKV_CACHE_OK);
 
         /* Pin checks on compressed cache lookup */
