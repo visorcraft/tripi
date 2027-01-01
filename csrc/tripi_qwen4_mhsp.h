@@ -218,10 +218,74 @@ int tripi_q4_mhsp_restore_qsa_only(const uint8_t *page,
                                    char *err,
                                    size_t err_cap);
 
-/* Opt-in v2 recurrent quantization capture helpers for Qwen4 v4 slots and engine
- * handles (preserving all v1 non-_ex signatures and FP32 defaults unchanged). */
+/* Opt-in v2 recurrent quantization capture helpers for Qwen4 v4 slots, eligible
+ * TriPiV4Moe linear GDN+Full-Attn hybrids (e.g. qwen35 / MiniCPM-V-4.7-1B), and
+ * engine handles (preserving all v1 non-_ex signatures and FP32 defaults unchanged). */
 struct TriPiV4Q4;
+struct TriPiV4Moe;
 struct TriPiEngine;
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_supports_mhsp(const struct TriPiV4Moe *m);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_mhsp_record_tokens(struct TriPiV4Moe *m,
+                                    const int32_t *ids,
+                                    int n,
+                                    int pos0);
+
+TRIPI_Q4_MHSP_EXPORT
+size_t tripi_v4_moe_mhsp_size_ex(const struct TriPiV4Moe *m,
+                                 int n_pos,
+                                 TriPiHybridRecurrentQuant rq);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_mhsp_serialize_ex(const struct TriPiV4Moe *m,
+                                   int n_pos,
+                                   TriPiHybridRecurrentQuant rq,
+                                   const uint8_t *model_fp,
+                                   const uint8_t *tokenizer_fp,
+                                   const uint8_t *adapter_fp_opt,
+                                   const uint8_t *prefix_sha_opt,
+                                   void *buf,
+                                   size_t buf_cap,
+                                   size_t *out_bytes,
+                                   char *err,
+                                   size_t err_cap);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_mhsp_validate(const struct TriPiV4Moe *m,
+                               const void *page,
+                               size_t len,
+                               const uint8_t *model_fp,
+                               const uint8_t *tokenizer_fp,
+                               const uint8_t *adapter_fp_opt,
+                               char *err,
+                               size_t err_cap);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_mhsp_restore(struct TriPiV4Moe *m,
+                              const void *page,
+                              size_t len,
+                              const uint8_t *model_fp,
+                              const uint8_t *tokenizer_fp,
+                              const uint8_t *adapter_fp_opt,
+                              uint8_t *out_prefix_sha_opt,
+                              int *out_n_pos,
+                              char *err,
+                              size_t err_cap);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_mhsp_restore_qsa_only(struct TriPiV4Moe *m,
+                                       const void *page,
+                                       size_t len,
+                                       const uint8_t *model_fp,
+                                       const uint8_t *tokenizer_fp,
+                                       const uint8_t *adapter_fp_opt,
+                                       uint8_t *out_prefix_sha_opt,
+                                       int *out_n_pos,
+                                       char *err,
+                                       size_t err_cap);
 
 TRIPI_Q4_MHSP_EXPORT
 size_t tripi_v4_q4_slot_mhsp_size_ex(const struct TriPiV4Q4 *q4,

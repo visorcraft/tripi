@@ -727,6 +727,9 @@ static const char *sse_src_mkkv_cited_chunk_id(void *h) {
 static bool sse_src_was_hybrid_restored(void *h) {
     return tripi_sched_req_was_hybrid_restored((const TriPiSchedReq *)h);
 }
+static double sse_src_hybrid_inject_ms(void *h) {
+    return tripi_sched_req_hybrid_inject_ms((const TriPiSchedReq *)h);
+}
 
 static int parse_mkkv_attn_sculpt_json(const TriPiJson *jobj, TriPiMkkvAttnSculpt *out,
                                        char *err, size_t err_cap) {
@@ -1392,7 +1395,9 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                             }
                         }
                         if (hyb_rest) {
-                            tripi_jb_puts(&tx, ",\"hybrid_state_restored\":true");
+                            tripi_jb_printf(&tx,
+                                ",\"hybrid_state_restored\":true,\"hybrid_state_inject_ms\":%.2f",
+                                sse_src_hybrid_inject_ms(sreq));
                         }
                         if (st_out->pld_l2_accepted > 0) {
                             tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", st_out->pld_l2_accepted);
@@ -1865,7 +1870,7 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         bool cascade_ok = fp_ready && hs.has_primary &&
                           hs.primary_info.family == TRIPI_FAMILY_NEMOTRON_H;
         bool qwen4_ok   = fp_ready && hs.has_primary &&
-                          hs.primary_info.family == TRIPI_FAMILY_QWEN4;
+                          tripi_info_supports_q4_mhsp(&hs.primary_info);
         tripi_jb_printf(&jb,
                         ",\"supports_cascade_hybrid_state\":%s,\"supports_qwen4_hybrid_state\":%s"
                         ",\"reports_hybrid_state_restored\":true,\"supports_hybrid_state_leases\":true",
@@ -6464,10 +6469,11 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         eff_prefix_len = prep.prefix_len;
 
         if (hybrid_state_req) {
-            const TriPiModelFamily want_fam = (hs_page_info.family == TRIPI_HYBRID_FAMILY_CASCADE)
-                                            ? TRIPI_FAMILY_NEMOTRON_H : TRIPI_FAMILY_QWEN4;
+            const bool fam_match = (hs_page_info.family == TRIPI_HYBRID_FAMILY_CASCADE)
+                                 ? (rt && rt->info.family == TRIPI_FAMILY_NEMOTRON_H)
+                                 : (rt && tripi_info_supports_q4_mhsp(&rt->info));
             const char *hs_err = NULL;
-            if (!rt || rt->info.family != want_fam) {
+            if (!fam_match) {
                 hs_err = "hybrid-state page family does not match the loaded model family";
             } else if (hs_env.n_pos == 0u || (int32_t)hs_env.n_pos >= eff_n_prompt) {
                 hs_err = "hybrid-state page positions must be a non-empty strict prefix of the prompt";
@@ -7160,6 +7166,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     int cached      = tripi_sched_req_cached_tokens(sreq);
     bool mkkv_injected = tripi_sched_req_was_mkkv_injected(sreq);
     bool hybrid_restored = tripi_sched_req_was_hybrid_restored(sreq);
+    double hybrid_inj_ms = tripi_sched_req_hybrid_inject_ms(sreq);
     int mkkv_toks      = tripi_sched_req_mkkv_tokens(sreq);
     double mkkv_dq_ms  = tripi_sched_req_mkkv_dequant_ms(sreq);
     double mkkv_inj_ms = tripi_sched_req_mkkv_inject_ms(sreq);
@@ -7399,7 +7406,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             }
         }
         if (hybrid_restored) {
-            tripi_jb_puts(&jb, ",\"hybrid_state_restored\":true");
+            tripi_jb_printf(&jb, ",\"hybrid_state_restored\":true,\"hybrid_state_inject_ms\":%.2f",
+                            hybrid_inj_ms);
         }
         if (st.pld_l2_accepted > 0) {
             tripi_jb_printf(&jb, ",\"pld_l2_accepted\":%d", st.pld_l2_accepted);
@@ -9448,9 +9456,10 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
         return;
     }
     TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
-    const TriPiModelFamily want_family = (family == TRIPI_HYBRID_FAMILY_CASCADE)
-                                       ? TRIPI_FAMILY_NEMOTRON_H : TRIPI_FAMILY_QWEN4;
-    if (!rt || !rt->eng || !rt->sched || rt->info.family != want_family) {
+    const bool fam_match = (family == TRIPI_HYBRID_FAMILY_CASCADE)
+                         ? (rt && rt->info.family == TRIPI_FAMILY_NEMOTRON_H)
+                         : (rt && tripi_info_supports_q4_mhsp(&rt->info));
+    if (!rt || !rt->eng || !rt->sched || !fam_match) {
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         (void)send_http_error_param(conn, 400, "Bad Request", "family",
                                     "loaded model family does not match the load route");
@@ -9897,9 +9906,10 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
     }
     TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
 
-    const TriPiModelFamily want_family = (family == TRIPI_HYBRID_FAMILY_CASCADE)
-                                       ? TRIPI_FAMILY_NEMOTRON_H : TRIPI_FAMILY_QWEN4;
-    if (!rt || !rt->eng || !rt->sched || !rt->tok || rt->info.family != want_family) {
+    const bool fam_match = (family == TRIPI_HYBRID_FAMILY_CASCADE)
+                         ? (rt && rt->info.family == TRIPI_FAMILY_NEMOTRON_H)
+                         : (rt && tripi_info_supports_q4_mhsp(&rt->info));
+    if (!rt || !rt->eng || !rt->sched || !rt->tok || !fam_match) {
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         free(user_content);
         free(needle);
@@ -12814,8 +12824,6 @@ static int server_ckpt_import_state_cb(void *user_ctx,
         }
         const TriPiHybridFamily fam = (manifest->state_format == TRIPI_CKPT_FMT_HYBRID_CHSP_V1)
                                     ? TRIPI_HYBRID_FAMILY_CASCADE : TRIPI_HYBRID_FAMILY_QWEN4;
-        const TriPiModelFamily want_family = (fam == TRIPI_HYBRID_FAMILY_CASCADE)
-                                           ? TRIPI_FAMILY_NEMOTRON_H : TRIPI_FAMILY_QWEN4;
 
         /* H1(b): Acquire matching loaded model lease and run full family-codec admission via
          * tripi_hybrid_admit_page() BEFORE inserting into srv->hybrid_cache. */
@@ -12827,7 +12835,10 @@ static int server_ckpt_import_state_cb(void *user_ctx,
             &mlease, &mhttp, NULL, 0u);
         if (mrc == TRIPI_SRV_MODELS_OK) {
             TriPiModelRuntime *rt0 = tripi_server_models_lease_runtime(&mlease);
-            if (!rt0 || !rt0->eng || !rt0->sched || rt0->info.family != want_family) {
+            const bool rt0_ok = (fam == TRIPI_HYBRID_FAMILY_CASCADE)
+                              ? (rt0 && rt0->info.family == TRIPI_FAMILY_NEMOTRON_H)
+                              : (rt0 && tripi_info_supports_q4_mhsp(&rt0->info));
+            if (!rt0 || !rt0->eng || !rt0->sched || !rt0_ok) {
                 (void)tripi_server_models_release_lease(srv->models, &mlease);
                 memset(&mlease, 0, sizeof(mlease));
                 mrc = TRIPI_SRV_MODELS_ERR_AMBIGUOUS;
@@ -12846,7 +12857,10 @@ static int server_ckpt_import_state_cb(void *user_ctx,
                         srv->models, metas[i].id, TRIPI_SRV_OP_CHAT, false,
                         &cand, &c_http, NULL, 0u) == TRIPI_SRV_MODELS_OK) {
                     TriPiModelRuntime *crt = tripi_server_models_lease_runtime(&cand);
-                    if (crt && crt->eng && crt->sched && crt->info.family == want_family) {
+                    const bool crt_ok = (fam == TRIPI_HYBRID_FAMILY_CASCADE)
+                                      ? (crt && crt->info.family == TRIPI_FAMILY_NEMOTRON_H)
+                                      : (crt && tripi_info_supports_q4_mhsp(&crt->info));
+                    if (crt && crt->eng && crt->sched && crt_ok) {
                         mlease = cand;
                         mrc = TRIPI_SRV_MODELS_OK;
                         break;

@@ -11,6 +11,7 @@
  * Dual-platform: ARMv9.2 NEON/FP16/USMMLA/SMMLA on AArch64 + clean scalar on x86_64.
  */
 #include "tripi_v4_moe_internal.h"
+#include "tripi_qwen4_mhsp.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -642,6 +643,7 @@ static int v4_moe_realloc_kv_caches(TriPiV4Moe *m, int kv_type, int window, int 
     m->kv_phys_cap = phys_cap;
     m->kv_ring_cap = ring_cap;
     m->kv_ring_sinks = ring_sinks;
+    m->mhsp_n_pos = 0;
     v4_moe_kv_page_reset_state(m);
     if (m->kv_page.mode != TRIPI_V4_KV_PAGE_MODE_OFF) {
         m->kv_page.model_eligible = v4_moe_kv_page_check_model_eligible(m);
@@ -676,6 +678,10 @@ uint64_t tripi_v4_moe_get_kv_bytes(const TriPiV4Moe *m) {
 
 void tripi_v4_moe_destroy(TriPiV4Moe *m) {
     if (!m) return;
+    free(m->mhsp_tok_hist);
+    m->mhsp_tok_hist = NULL;
+    m->mhsp_tok_cap  = 0;
+    m->mhsp_n_pos    = 0;
     free(m->mrope_pos);
     m->mrope_pos = NULL;
     m->mrope_active = 0;
@@ -1055,6 +1061,7 @@ int tripi_v4_moe_set_mrope(TriPiV4Moe *m, const int32_t *pos_3xn, int n_pos, int
     m->mrope_sec[1] = s1;
     m->mrope_sec[2] = s2;
     m->mrope_active = 1;
+    m->mhsp_n_pos = 0;
     return 0;
 }
 
@@ -1113,6 +1120,7 @@ static inline void v4_moe_apply_rope_token(
 
 void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
     if (!m || !m->active) return;
+    m->mhsp_n_pos = 0;
     m->last_chunk_n = 0;
     m->gdn_spec_active = 0;
     m->gdn_spec_written = 0;
@@ -1360,6 +1368,7 @@ void tripi_v4_moe_set_bounded_kv(TriPiV4Moe *m, int window, int sinks) {
     } else {
         m->kv_window = eff_win;
         m->kv_sinks  = eff_sinks;
+        m->mhsp_n_pos = 0;
         v4_moe_int_kv_page_invalidate_all(m);
         if (m->kv_page.mode != TRIPI_V4_KV_PAGE_MODE_OFF) {
             m->kv_page.model_eligible = v4_moe_kv_page_check_model_eligible(m);
@@ -4218,6 +4227,11 @@ int32_t tripi_v4_moe_prefill_embeds(
         done += cur;
         last_n = cur;
     }
+    if (ids && !embeds && !m->mrope_active && m->mrope_delta == 0 && tripi_v4_moe_supports_mhsp(m)) {
+        (void)tripi_v4_moe_mhsp_record_tokens(m, ids, n, pos0);
+    } else {
+        m->mhsp_n_pos = 0;
+    }
     float *h_last = m->tmp_h_buf;
     float *h_rot  = m->tmp_h2_buf;
     v4_rmsnorm(m->x_buf + (size_t)(last_n - 1) * (size_t)s->H, s->out_norm, s->H, s->eps, h_last);
@@ -4238,6 +4252,7 @@ int tripi_v4_moe_prefill_all_h(
     TriPiV4Moe *m, const int32_t *ids, int n, int pos0, float *out_all_h
 ) {
     if (!m || !m->active || !ids || !out_all_h || n <= 0) return -1;
+    m->mhsp_n_pos = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     const int eff_max_pf = (m->loopres_active && m->loopres_bank_cap > 0) ? m->loopres_bank_cap : m->max_pf;
     int done = 0;
@@ -4258,6 +4273,7 @@ int32_t tripi_v4_moe_step(
     TriPiV4Moe *m, int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val
 ) {
     if (!m || !m->active) return -1;
+    m->mhsp_n_pos = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     v4_moe_int_forward_chunk_ex(m, &tok, NULL, 1, pos);
     if (m->stream_last_err != 0) return -1;
@@ -4275,6 +4291,7 @@ void tripi_v4_moe_body_step(
     TriPiV4Moe *m, int32_t tok, int pos, float *out_x_raw, float *out_h_norm
 ) {
     if (!m || !m->active) return;
+    m->mhsp_n_pos = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     v4_moe_int_forward_chunk_ex(m, &tok, NULL, 1, pos);
     if (out_x_raw)  memcpy(out_x_raw, m->x_buf, (size_t)s->H * sizeof(float));
@@ -6245,4 +6262,362 @@ void tripi_v4_moe_get_last_x(TriPiV4Moe *m, int n, float *out_x_raw, float *out_
     const float *xl = m->x_buf + (size_t)(eff_n - 1) * (size_t)s->H;
     if (out_x_raw)  memcpy(out_x_raw, xl, (size_t)s->H * sizeof(float));
     if (out_h_norm) v4_rmsnorm(xl, s->out_norm, s->H, s->eps, out_h_norm);
+}
+
+/* ============================================================================
+ * Linear GDN + Full-Attn MHSP v1/v2 Hybrid-State Page Support (e.g. qwen35)
+ * ============================================================================ */
+
+int tripi_v4_moe_supports_mhsp(const TriPiV4Moe *m) {
+    if (!m || !m->active || !m->layers || !m->k_cache || !m->v_cache ||
+        !m->conv_state || !m->gdn_state) {
+        return 0;
+    }
+    const TriPiV4MoeSpec *s = &m->spec;
+    if (m->loopres_active || s->num_loops > 1 || v4_moe_nl_mem(m) != s->nl) return 0;
+    if (m->kv_ring_cap != 0 || m->kv_window != 0 || m->kv_sinks != 0 ||
+        m->swa_ring_cap != 0 || m->kv_phys_cap < s->tmax) {
+        return 0;
+    }
+    if (m->mtp.active) return 0;
+    if (s->nl <= 0 || s->tmax <= 0 || s->H <= 0 || s->NKV <= 0 || s->HD <= 0 || s->vocab <= 0) return 0;
+    if (s->gdn_dconv < 1 || s->gdn_nk <= 0 || s->gdn_nv <= 0 || s->gdn_dk <= 0 || s->gdn_dv <= 0) return 0;
+    if (m->kv_type != (int)TRIPI_Q4_MHSP_KV_TYPE_F16 &&
+        m->kv_type != (int)TRIPI_Q4_MHSP_KV_TYPE_Q8_0) {
+        return 0;
+    }
+    if (m->kv_type == (int)TRIPI_Q4_MHSP_KV_TYPE_Q8_0 && (s->HD % 32) != 0) return 0;
+
+    uint32_t n_qsa = 0u, n_gdn = 0u;
+    for (int l = 0; l < s->nl; l++) {
+        if (m->layers[l].is_conv == 0) {
+            if (m->layers[l].is_swa || !m->k_cache[l] || !m->v_cache[l]) return 0;
+            n_qsa++;
+        } else if (m->layers[l].is_conv == 2) {
+            if (!m->conv_state[l] || !m->gdn_state[l]) return 0;
+            n_gdn++;
+        } else {
+            return 0;
+        }
+    }
+    return (n_qsa > 0u && n_gdn > 0u && n_qsa + n_gdn == (uint32_t)s->nl) ? 1 : 0;
+}
+
+static int v4_moe_mhsp_ensure_tok_hist(TriPiV4Moe *m, int need_cap) {
+    if (!m || need_cap <= 0 || need_cap > m->spec.tmax) return -1;
+    if (m->mhsp_tok_hist && m->mhsp_tok_cap >= need_cap) return 0;
+    int new_cap = (m->mhsp_tok_cap > 0) ? m->mhsp_tok_cap : 512;
+    while (new_cap < need_cap) {
+        if (new_cap > m->spec.tmax / 2) {
+            new_cap = m->spec.tmax;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (new_cap > m->spec.tmax) new_cap = m->spec.tmax;
+    if (new_cap < need_cap) new_cap = need_cap;
+    int32_t *nb = (int32_t *)realloc(m->mhsp_tok_hist, (size_t)new_cap * sizeof(int32_t));
+    if (!nb) return -1;
+    for (int i = m->mhsp_tok_cap; i < new_cap; i++) nb[i] = -1;
+    m->mhsp_tok_hist = nb;
+    m->mhsp_tok_cap  = new_cap;
+    return 0;
+}
+
+int tripi_v4_moe_mhsp_record_tokens(TriPiV4Moe *m, const int32_t *ids, int n, int pos0) {
+    if (!m || !ids || n <= 0 || pos0 < 0 || !tripi_v4_moe_supports_mhsp(m)) return -1;
+    if (pos0 > m->spec.tmax - n) {
+        m->mhsp_n_pos = 0;
+        return -1;
+    }
+    if (pos0 == 0) {
+        m->mhsp_n_pos = 0;
+    } else if (pos0 != m->mhsp_n_pos) {
+        m->mhsp_n_pos = 0;
+        return -1;
+    }
+    const int end_pos = pos0 + n;
+    if (v4_moe_mhsp_ensure_tok_hist(m, end_pos) != 0) {
+        m->mhsp_n_pos = 0;
+        return -1;
+    }
+    memcpy(m->mhsp_tok_hist + pos0, ids, (size_t)n * sizeof(int32_t));
+    m->mhsp_n_pos = end_pos;
+    return 0;
+}
+
+static void v4_moe_mhsp_geom_from_spec(const TriPiV4Moe *m, TriPiQ4MhspGeometry *g) {
+    const TriPiV4MoeSpec *s = &m->spec;
+    memset(g, 0, sizeof(*g));
+    uint32_t n_qsa = 0u, n_gdn = 0u;
+    for (int l = 0; l < s->nl; l++) {
+        if (m->layers[l].is_conv == 2) n_gdn++;
+        else                           n_qsa++;
+    }
+    g->hidden     = (uint32_t)s->H;
+    g->n_layers   = (uint32_t)s->nl;
+    g->n_qsa      = n_qsa;
+    g->n_gdn      = n_gdn;
+    g->n_kv_heads = (uint32_t)s->NKV;
+    g->head_dim   = (uint32_t)s->HD;
+    g->idx_hd     = 0u;
+    g->idx_kpool  = 0u;
+    g->ple_index  = 0u;
+    g->hc         = 1u;
+    g->gdn_nk     = (uint32_t)s->gdn_nk;
+    g->gdn_nv     = (uint32_t)s->gdn_nv;
+    g->gdn_dk     = (uint32_t)s->gdn_dk;
+    g->gdn_dv     = (uint32_t)s->gdn_dv;
+    g->gdn_dconv  = (uint32_t)s->gdn_dconv;
+    g->ple_conv_k = 1u;
+    g->ple_ngram  = 0u;
+    g->vocab      = (uint32_t)s->vocab;
+    g->kv_type    = (uint8_t)m->kv_type;
+    g->has_mtp    = 0u;
+}
+
+static uint8_t v4_moe_mhsp_layer_type(const TriPiV4Moe *m, int l) {
+    return (m->layers[l].is_conv == 2) ? TRIPI_Q4_MHSP_LAYER_TYPE_GDN
+                                       : TRIPI_Q4_MHSP_LAYER_TYPE_QSA;
+}
+
+static void v4_moe_mhsp_view_from_live(
+    const TriPiV4Moe *m, TriPiQ4MhspView *v, TriPiQ4MhspLayer *layers,
+    float *dummy_ple, float *zero_nextn, int32_t *tok_hist, int kv_cap, int n_pos
+) {
+    const TriPiV4MoeSpec *s = &m->spec;
+    memset(v, 0, sizeof(*v));
+    v4_moe_mhsp_geom_from_spec(m, &v->geom);
+    v->n_pos        = (uint32_t)n_pos;
+    v->tmax         = (uint32_t)s->tmax;
+    v->mtp_pos      = (uint32_t)n_pos;
+    v->kv_cap       = (uint32_t)kv_cap;
+    v->n_rows       = (uint32_t)s->nl;
+    v->layers       = layers;
+    v->ple_conv     = dummy_ple;
+    v->tok_hist     = tok_hist;
+    v->last_h_nextn = zero_nextn;
+    for (int l = 0; l < s->nl; l++) {
+        TriPiQ4MhspLayer *L = &layers[l];
+        memset(L, 0, sizeof(*L));
+        L->layer_id    = (uint16_t)l;
+        L->layer_type  = v4_moe_mhsp_layer_type(m, l);
+        L->pool_stride = 1u;
+        if (m->layers[l].is_conv == 0 && m->k_cache[l] && m->v_cache[l] && n_pos > 0) {
+            L->presence |= TRIPI_Q4_MHSP_PRESENCE_KV;
+            L->k_bytes   = m->k_cache[l];
+            L->v_bytes   = m->v_cache[l];
+        }
+        if (m->layers[l].is_conv == 2) {
+            if (m->conv_state[l]) {
+                L->presence  |= TRIPI_Q4_MHSP_PRESENCE_CONV;
+                L->conv_state = m->conv_state[l];
+            }
+            if (m->gdn_state[l]) {
+                L->presence |= TRIPI_Q4_MHSP_PRESENCE_GDN;
+                L->gdn_state = m->gdn_state[l];
+            }
+        }
+    }
+    if (tok_hist && n_pos > 0) {
+        tripi_hybrid_prefix_token_sha256(tok_hist, (uint32_t)n_pos, v->prefix_token_sha256);
+    }
+}
+
+size_t tripi_v4_moe_mhsp_size_ex(const TriPiV4Moe *m, int n_pos, TriPiHybridRecurrentQuant rq) {
+    if (!tripi_v4_moe_supports_mhsp(m) || n_pos <= 0 || n_pos > m->spec.tmax) return 0u;
+    if (m->mrope_active || m->mrope_delta != 0) return 0u;
+    if (!m->mhsp_tok_hist || m->mhsp_n_pos != n_pos || m->mhsp_tok_cap < n_pos) return 0u;
+    const int nl = m->spec.nl;
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)nl, sizeof(TriPiQ4MhspLayer));
+    float *zero_nextn = (float *)calloc((size_t)m->spec.H, sizeof(float));
+    if (!layers || !zero_nextn) {
+        free(layers);
+        free(zero_nextn);
+        return 0u;
+    }
+    float dummy_ple = 0.0f;
+    TriPiQ4MhspView v;
+    v4_moe_mhsp_view_from_live(m, &v, layers, &dummy_ple, zero_nextn,
+                               m->mhsp_tok_hist, m->mhsp_tok_cap, n_pos);
+    size_t need = tripi_q4_mhsp_size_ex(&v, rq, NULL, 0u);
+    free(layers);
+    free(zero_nextn);
+    return need;
+}
+
+int tripi_v4_moe_mhsp_serialize_ex(
+    const TriPiV4Moe *m, int n_pos, TriPiHybridRecurrentQuant rq,
+    const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+    const uint8_t *adapter_fp_opt, const uint8_t *prefix_sha_opt,
+    void *buf, size_t buf_cap, size_t *out_bytes,
+    char *err, size_t err_cap
+) {
+    if (out_bytes) *out_bytes = 0u;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!tripi_v4_moe_supports_mhsp(m) || !buf || !model_fp || !tokenizer_fp ||
+        n_pos <= 0 || n_pos > m->spec.tmax || m->mrope_active || m->mrope_delta != 0) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP serialize: invalid argument or unsupported model");
+        return -1;
+    }
+    if (!m->mhsp_tok_hist || m->mhsp_n_pos != n_pos || m->mhsp_tok_cap < n_pos) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP serialize: recorded prefix token history mismatch");
+        return -2;
+    }
+    const int nl = m->spec.nl;
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)nl, sizeof(TriPiQ4MhspLayer));
+    float *zero_nextn = (float *)calloc((size_t)m->spec.H, sizeof(float));
+    if (!layers || !zero_nextn) {
+        free(layers);
+        free(zero_nextn);
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP serialize: out of memory");
+        return -3;
+    }
+    float dummy_ple = 0.0f;
+    TriPiQ4MhspView v;
+    v4_moe_mhsp_view_from_live(m, &v, layers, &dummy_ple, zero_nextn,
+                               m->mhsp_tok_hist, m->mhsp_tok_cap, n_pos);
+    memcpy(v.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(v.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    if (adapter_fp_opt) memcpy(v.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
+    if (prefix_sha_opt) memcpy(v.prefix_token_sha256, prefix_sha_opt, TRIPI_SHA256_BYTES);
+    int rc = tripi_q4_mhsp_serialize_ex(&v, rq, (uint8_t *)buf, buf_cap, out_bytes, err, err_cap);
+    free(layers);
+    free(zero_nextn);
+    return (rc == 0) ? 0 : -4;
+}
+
+int tripi_v4_moe_mhsp_validate(
+    const TriPiV4Moe *m, const void *page, size_t len,
+    const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+    const uint8_t *adapter_fp_opt, char *err, size_t err_cap
+) {
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!page || !model_fp || !tokenizer_fp) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP validate: null argument");
+        return -1;
+    }
+    if (!tripi_v4_moe_supports_mhsp(m)) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe model does not support MHSP hybrid pages");
+        return -1;
+    }
+    const int nl = m->spec.nl;
+    uint8_t *types = (uint8_t *)calloc((size_t)nl, 1u);
+    if (!types) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "out of memory validating MHSP page");
+        return -2;
+    }
+    TriPiQ4MhspExpect expect;
+    memset(&expect, 0, sizeof(expect));
+    v4_moe_mhsp_geom_from_spec(m, &expect.geom);
+    expect.tmax = (uint32_t)m->spec.tmax;
+    memcpy(expect.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(expect.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    if (adapter_fp_opt) memcpy(expect.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
+    expect.check_adapter = 1;
+    for (int l = 0; l < nl; l++) types[l] = v4_moe_mhsp_layer_type(m, l);
+    expect.layer_types = types;
+    int rc = tripi_q4_mhsp_validate((const uint8_t *)page, len, &expect, err, err_cap);
+    free(types);
+    return (rc == 0) ? 0 : -3;
+}
+
+static int v4_moe_mhsp_restore_common(
+    TriPiV4Moe *m, const void *page, size_t len,
+    const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+    const uint8_t *adapter_fp_opt,
+    uint8_t *out_prefix_sha_opt, int *out_n_pos, int qsa_only,
+    char *err, size_t err_cap
+) {
+    if (out_n_pos) *out_n_pos = 0;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!page || !model_fp || !tokenizer_fp || !tripi_v4_moe_supports_mhsp(m)) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP restore: invalid argument or unsupported model");
+        return -1;
+    }
+    const int nl = m->spec.nl;
+    TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)nl, sizeof(TriPiQ4MhspLayer));
+    uint8_t *types = (uint8_t *)calloc((size_t)nl, 1u);
+    float *nextn_sink = (float *)calloc((size_t)m->spec.H, sizeof(float));
+    if (!layers || !types || !nextn_sink) {
+        free(layers); free(types); free(nextn_sink);
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP restore: out of memory");
+        return -2;
+    }
+
+    TriPiQ4MhspExpect expect;
+    memset(&expect, 0, sizeof(expect));
+    v4_moe_mhsp_geom_from_spec(m, &expect.geom);
+    expect.tmax = (uint32_t)m->spec.tmax;
+    memcpy(expect.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
+    memcpy(expect.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
+    if (adapter_fp_opt) memcpy(expect.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
+    expect.check_adapter = 1;
+    for (int l = 0; l < nl; l++) types[l] = v4_moe_mhsp_layer_type(m, l);
+    expect.layer_types = types;
+
+    /* Validate the entire page BEFORE allocating token history or touching live state. */
+    if (tripi_q4_mhsp_validate((const uint8_t *)page, len, &expect, err, err_cap) != 0) {
+        free(layers); free(types); free(nextn_sink);
+        return -3;
+    }
+    const uint8_t *p = (const uint8_t *)page;
+    const uint32_t n_pos = (uint32_t)p[16] | ((uint32_t)p[17] << 8) |
+                           ((uint32_t)p[18] << 16) | ((uint32_t)p[19] << 24);
+    if (n_pos == 0u || n_pos > (uint32_t)m->spec.tmax ||
+        v4_moe_mhsp_ensure_tok_hist(m, (int)n_pos) != 0) {
+        free(layers); free(types); free(nextn_sink);
+        if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP restore: out of memory preparing token history");
+        return -4;
+    }
+
+    float dummy_ple = 0.0f;
+    TriPiQ4MhspView v;
+    v4_moe_mhsp_view_from_live(m, &v, layers, &dummy_ple, nextn_sink,
+                               m->mhsp_tok_hist, m->mhsp_tok_cap, (int)n_pos);
+    int rc = qsa_only
+           ? tripi_q4_mhsp_restore_qsa_only(p, len, &expect, &v, err, err_cap)
+           : tripi_q4_mhsp_restore(p, len, &expect, &v, err, err_cap);
+    if (rc != 0) {
+        free(layers); free(types); free(nextn_sink);
+        return -5;
+    }
+
+    tripi_v4_moe_clear_mrope(m);
+    m->mhsp_n_pos            = qsa_only ? 0 : (int)v.n_pos;
+    m->last_chunk_n          = 0;
+    m->gdn_spec_active       = 0;
+    m->gdn_spec_written      = 0;
+    m->in_verify             = 0;
+    m->spec_capture          = 0;
+    m->next_verify_keep_rows = 0;
+    m->spec_keep_rows        = 0;
+    m->spec_exact_replay     = 0;
+    v4_moe_kv_page_reset_state(m);
+    if (out_prefix_sha_opt) memcpy(out_prefix_sha_opt, v.prefix_token_sha256, TRIPI_SHA256_BYTES);
+    if (out_n_pos) *out_n_pos = (int)v.n_pos;
+    free(layers); free(types); free(nextn_sink);
+    return 0;
+}
+
+int tripi_v4_moe_mhsp_restore(
+    TriPiV4Moe *m, const void *page, size_t len,
+    const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+    const uint8_t *adapter_fp_opt,
+    uint8_t *out_prefix_sha_opt, int *out_n_pos,
+    char *err, size_t err_cap
+) {
+    return v4_moe_mhsp_restore_common(m, page, len, model_fp, tokenizer_fp, adapter_fp_opt,
+                                      out_prefix_sha_opt, out_n_pos, 0, err, err_cap);
+}
+
+int tripi_v4_moe_mhsp_restore_qsa_only(
+    TriPiV4Moe *m, const void *page, size_t len,
+    const uint8_t *model_fp, const uint8_t *tokenizer_fp,
+    const uint8_t *adapter_fp_opt,
+    uint8_t *out_prefix_sha_opt, int *out_n_pos,
+    char *err, size_t err_cap
+) {
+    return v4_moe_mhsp_restore_common(m, page, len, model_fp, tokenizer_fp, adapter_fp_opt,
+                                      out_prefix_sha_opt, out_n_pos, 1, err, err_cap);
 }

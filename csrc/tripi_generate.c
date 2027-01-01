@@ -1860,7 +1860,7 @@ static int generate_embeds_handoff_impl(
     const bool hybrid_resume = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt &&
                                 prompt_embeds_opt == NULL &&
                                 (eng->info.family == TRIPI_FAMILY_NEMOTRON_H ||
-                                 eng->info.family == TRIPI_FAMILY_QWEN4));
+                                 tripi_info_supports_q4_mhsp(&eng->info)));
     int start_pos = 0;
     if (g4_from_kv) {
         if (resume_pos < 0 || resume_pos >= eng->info.tmax || n_prompt >= eng->info.tmax - resume_pos) return -2;
@@ -2048,7 +2048,11 @@ static int generate_embeds_handoff_impl(
         };
         tripi_config_request_resolve(&req_in, &req_cfg);
     }
-    bool opt_disable_spec = hybrid_resume ||
+    const bool hybrid_allow_drafter = (hybrid_resume &&
+                                       eng->info.family == TRIPI_FAMILY_MOE &&
+                                       tripi_info_supports_q4_mhsp(&eng->info) &&
+                                       eng->drafter != NULL);
+    bool opt_disable_spec = (hybrid_resume && !hybrid_allow_drafter) ||
                             (opts && (opts->spec_disable_all == TRIPI_OPT_TRI_ON ||
                                       opts->spec_prefill_mode == TRIPI_SPEC_PREFILL_OFF));
     bool zsf_env_on  = (req_cfg.src_zaya_sf == TRIPI_CFG_SRC_ENV && req_cfg.zaya_sf_override > 0);
@@ -2143,9 +2147,13 @@ static int generate_embeds_handoff_impl(
     }
 
     if (hybrid_resume) {
-        /* No MTP / PLD / DFlash / external drafter on hybrid-state turns. */
-        sg_dec.allowed_routes  = 0u;
-        sg_dec.bypassed_routes = 0u;
+        /* Keep MTP / PLD / Zaya / Eagle3 off on hybrid-state turns; allow lossless
+         * external DSpark/DFlash drafting on eligible MoE/GDN hybrid models. */
+        uint32_t keep_mask = hybrid_allow_drafter
+                           ? (TRIPI_SPEC_ROUTE_EXT_DRAFTER | TRIPI_SPEC_ROUTE_DFLASH)
+                           : 0u;
+        sg_dec.allowed_routes  &= keep_mask;
+        sg_dec.bypassed_routes &= keep_mask;
     }
     bool can_spec_g4_pen = ((sg_dec.allowed_routes & TRIPI_SPEC_ROUTE_PENALIZED_VERIFY) != 0u) &&
                            eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->drafter != NULL;
@@ -2185,6 +2193,12 @@ static int generate_embeds_handoff_impl(
     bool state_resuming = (g4_resuming || hybrid_resume);
     int pf_start = state_resuming ? resume_pos : 0;
     int pf_len   = n_prompt - pf_start;
+    if (use_drafter && hybrid_resume) {
+        int dr_tmax = (eng->cfg.tmax > 4096) ? eng->cfg.tmax : 4096;
+        if (pf_len <= 0 || pf_len > dr_tmax - gp.max_new - 32) {
+            use_drafter = false;
+        }
+    }
 
     if (!state_resuming && !g4_kv_active) {
         if (tripi_eng_reset_kv_only) tripi_eng_reset_kv_only(eng);
@@ -2310,20 +2324,22 @@ static int generate_embeds_handoff_impl(
             size_t aux_stride = (size_t)di.n_aux * (size_t)eng->info.H;
             float *aux_pf = (float *)tripi_eng_aligned64_alloc((size_t)eff_chunk * aux_stride * sizeof(float));
             if (!aux_pf) gen_rc = -1;
+            dr_pos_off = pf_start;
             int done = 0;
-            while (gen_rc == 0 && done < n_prompt) {
-                int cur_n = (n_prompt - done > eff_chunk) ? eff_chunk : (n_prompt - done);
-                bool is_last = (done + cur_n == n_prompt);
-                const float *ce = prompt_embeds_opt ? (prompt_embeds_opt + (size_t)done * (size_t)eng->info.H) : NULL;
+            while (gen_rc == 0 && done < pf_len) {
+                int cur_n = (pf_len - done > eff_chunk) ? eff_chunk : (pf_len - done);
+                bool is_last = (done + cur_n == pf_len);
+                int tpos = pf_start + done;
+                const float *ce = prompt_embeds_opt ? (prompt_embeds_opt + (size_t)tpos * (size_t)eng->info.H) : NULL;
                 int32_t nt = -1;
-                if (eng->info.family == TRIPI_FAMILY_MOE &&
+                if (pf_start == 0 && eng->info.family == TRIPI_FAMILY_MOE &&
                     (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                     !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
-                    gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + done, ce, cur_n, done,
+                    gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + tpos, ce, cur_n, tpos,
                                                     eng->x_raw_buf, eng->h_buf, NULL, aux_pf, di.n_aux);
                     if (gen_rc == 0 && is_last) nt = tripi_eng_run_moe_head(eng, eng->x_raw_buf, eng->h_buf);
                 } else {
-                    gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + done, ce, cur_n, done, is_last, eng->h_buf, &nt);
+                    gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + tpos, ce, cur_n, tpos, is_last, eng->h_buf, &nt);
                     if (gen_rc == 0) {
                         if (eng->info.family == TRIPI_FAMILY_MOE) tripi_v4_moe_get_aux(eng->v4_moe, aux_pf, cur_n);
                         else                                      tripi_v4_q4_get_aux(eng->v4_q4, aux_pf, cur_n);
@@ -2331,8 +2347,11 @@ static int generate_embeds_handoff_impl(
                 }
                 if (gen_rc != 0) break;
                 tripi_spec_prefill_phase_push_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
-                tripi_drafter_step_linear(eng->drafter, aux_pf, cur_n, done, 0, done + cur_n, 0, 0, NULL);
+                if (tripi_drafter_step_linear(eng->drafter, aux_pf, cur_n, done, 0, done + cur_n, 0, 0, NULL) < 0) {
+                    gen_rc = -1;
+                }
                 tripi_spec_prefill_phase_pop_now(spf_prof, TRIPI_SPF_PHASE_DRAFTER_PRIMING);
+                if (gen_rc != 0) break;
                 if (is_last) cur = nt;
                 done += cur_n;
             }

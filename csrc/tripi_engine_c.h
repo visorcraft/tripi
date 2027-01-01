@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "tripi_config.h"
 #include "tripi_gguf.h"
@@ -234,6 +235,18 @@ typedef struct {
     TriPiLoadTimers  load_timers;
     char             default_template[32];
 } TriPiEngineInfo;
+
+static inline bool tripi_info_supports_q4_mhsp(const TriPiEngineInfo *info) {
+    if (!info) return false;
+    if (info->family == TRIPI_FAMILY_QWEN4) return true;
+    if (info->family != TRIPI_FAMILY_MOE || !info->has_recurrent ||
+        info->has_loopres || info->num_loops > 1 || info->has_mtp ||
+        info->kv_window != 0 || info->kv_sinks != 0 || info->global_kv_ring != 0 ||
+        (info->kv_type != 0 && info->kv_type != 1)) {
+        return false;
+    }
+    return (strcmp(info->arch, "qwen35") == 0 || strcmp(info->arch, "qwen35moe") == 0);
+}
 
 typedef struct TriPiEngine TriPiEngine;
 

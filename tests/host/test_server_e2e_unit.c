@@ -5961,8 +5961,9 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
     if (r.body) {
         TriPiJson *jp = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
         const TriPiJson *ts = jp ? tripi_json_get(jp, "tripi_stats") : NULL;
-        CHECK(ts != NULL && tripi_json_get(ts, "hybrid_state_restored") == NULL,
-              "Q plain chat omits hybrid_state_restored from tripi_stats");
+        CHECK(ts != NULL && tripi_json_get(ts, "hybrid_state_restored") == NULL &&
+              tripi_json_get(ts, "hybrid_state_inject_ms") == NULL,
+              "Q plain chat omits hybrid_state_restored and hybrid_state_inject_ms from tripi_stats");
         tripi_json_free(jp);
     }
     http_resp_free(&r);
@@ -6105,6 +6106,9 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                 const TriPiJson *ts = jc ? tripi_json_get(jc, "tripi_stats") : NULL;
                 CHECK(ts != NULL && tripi_json_get_bool(ts, "hybrid_state_restored", false) == true,
                       "Q %s non-stream tripi_stats.hybrid_state_restored == true", fams[fi][0]);
+                CHECK(ts != NULL && tripi_json_get(ts, "hybrid_state_inject_ms") != NULL &&
+                      tripi_json_get_num(ts, "hybrid_state_inject_ms", -1.0) >= 0.0,
+                      "Q %s non-stream tripi_stats.hybrid_state_inject_ms >= 0", fams[fi][0]);
                 tripi_json_free(jc);
             }
             http_resp_free(&r);
@@ -6118,8 +6122,9 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                      fams[fi][4], fams[fi][5]);
             CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
                   r.status == 200 && r.body &&
-                  strstr(r.body, "\"hybrid_state_restored\":true") != NULL,
-                  "Q %s SSE stream emits tripi_stats.hybrid_state_restored=true (status=%d)",
+                  strstr(r.body, "\"hybrid_state_restored\":true") != NULL &&
+                  strstr(r.body, "\"hybrid_state_inject_ms\":") != NULL,
+                  "Q %s SSE stream emits tripi_stats.hybrid_state_restored=true and hybrid_state_inject_ms (status=%d)",
                   fams[fi][0], r.status);
             http_resp_free(&r);
 

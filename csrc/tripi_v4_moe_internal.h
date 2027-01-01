@@ -343,6 +343,11 @@ struct TriPiV4Moe {
     /* Continuous batching slots & native 1-layer MTP drafter */
     TriPiV4MoeSlot         slots[TRIPI_V4_MOE_MAX_SLOTS];
     TriPiV4MoeMtp          mtp;
+
+    /* Recorded prefix token history for MHSP hybrid-state capture/restore */
+    int32_t               *mhsp_tok_hist;
+    int                    mhsp_tok_cap;
+    int                    mhsp_n_pos;
 };
 
 /* ============================================================================

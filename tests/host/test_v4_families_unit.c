@@ -32,6 +32,7 @@
 #include "tripi_v4_families.h"
 #include "tripi_executor.h"
 #include "tripi_hybrid_cache.h"
+#include "tripi_qwen4_mhsp.h"
 #include "tripi_kv.h"
 #include "tripi_kv_hadamard.h"
 #include "tripi_quant_common.h"
@@ -2742,6 +2743,108 @@ static void test_suite_14_rc123_guards(void) {
     test_suite_14e_cross_slice_cix_dflash_and_affinity_handoff();
 }
 
+static void test_suite_15_moe_qwen35_mhsp(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(2u);
+
+    /* Positive gate: linear-KV GDN + Full-Attn hybrid (qwen35 / MiniCPM-V-4.7-1B layout) */
+    TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x15150001ULL, MOE_KIND_GDN_HDMD, 0, 0, 0, 3);
+    CHECK(tripi_v4_moe_supports_mhsp(m) == 1, "GDN+FullAttn v4_moe supports MHSP");
+
+    /* Negative gates: SWA, ShortConv, and bounded KV ring must all fail closed */
+    TriPiV4Moe *m_swa = build_moe_variant(&bag, rt, 0x15150002ULL, MOE_KIND_PREATTN_RELU_SWA, 0, 0, 0, 3);
+    TriPiV4Moe *m_sc  = build_moe_variant(&bag, rt, 0x15150003ULL, MOE_KIND_SHORTCONV_LFM3, 0, 0, 0, 3);
+    TriPiV4Moe *m_win = build_moe_variant(&bag, rt, 0x15150004ULL, MOE_KIND_GDN_HDMD, 0, 16, 4, 3);
+    CHECK(tripi_v4_moe_supports_mhsp(m_swa) == 0, "SWA v4_moe rejects MHSP");
+    CHECK(tripi_v4_moe_supports_mhsp(m_sc)  == 0, "ShortConv v4_moe rejects MHSP");
+    CHECK(tripi_v4_moe_supports_mhsp(m_win) == 0, "bounded-KV v4_moe rejects MHSP");
+    tripi_v4_moe_destroy(m_swa);
+    tripi_v4_moe_destroy(m_sc);
+    tripi_v4_moe_destroy(m_win);
+
+    /* Full cold reference over 9 tokens */
+    const int32_t full[9] = { 3, 7, 11, 15, 19, 23, 2, 5, 14 };
+    float h_ref[64], lg_ref[32];
+    tripi_v4_moe_reset_kv(m);
+    int32_t ref_tok = tripi_v4_moe_prefill(m, full, 9, 0, h_ref, 1);
+    CHECK(ref_tok >= 0 && ref_tok < 32, "moe mhsp ref_tok=%d", ref_tok);
+    tripi_v4_moe_logits(m, h_ref, lg_ref);
+
+    /* Capture prefix [0..6) */
+    uint8_t mfp[32], tfp[32], afp[32], psha[32], bad_mfp[32], bad_afp[32];
+    memset(mfp, 0xA1, 32);
+    memset(tfp, 0xB2, 32);
+    memset(afp, 0x00, 32);
+    memset(bad_mfp, 0xEE, 32);
+    memset(bad_afp, 0xDD, 32);
+    tripi_hybrid_prefix_token_sha256(full, 6u, psha);
+
+    tripi_v4_moe_reset_kv(m);
+    (void)tripi_v4_moe_prefill(m, full, 6, 0, NULL, 0);
+
+    const TriPiHybridRecurrentQuant quants[3] = {
+        TRIPI_HYBRID_RECURRENT_FP32,
+        TRIPI_HYBRID_RECURRENT_INT8_G32,
+        TRIPI_HYBRID_RECURRENT_BF16
+    };
+    size_t sizes[3] = { 0, 0, 0 };
+    for (int qi = 0; qi < 3; qi++) {
+        TriPiHybridRecurrentQuant rq = quants[qi];
+        /* Re-prefill prefix cleanly in two chunks ([0..3) then [3..6)) before each serialize */
+        tripi_v4_moe_reset_kv(m);
+        (void)tripi_v4_moe_prefill(m, full, 3, 0, NULL, 0);
+        (void)tripi_v4_moe_prefill(m, full + 3, 3, 3, NULL, 0);
+
+        size_t sz = tripi_v4_moe_mhsp_size_ex(m, 6, rq);
+        CHECK(sz > TRIPI_Q4_MHSP_HEADER_BYTES, "moe mhsp rq=%d size=%zu", (int)rq, sz);
+        sizes[qi] = sz;
+        uint8_t *buf = (uint8_t *)bag_calloc(&bag, sz);
+        size_t written = 0u;
+        char err[256] = {0};
+        CHECK(tripi_v4_moe_mhsp_serialize_ex(m, 6, rq, mfp, tfp, afp, psha, buf, sz, &written, err, sizeof(err)) == 0 &&
+              written == sz, "moe mhsp rq=%d serialize: %s", (int)rq, err);
+        CHECK(tripi_v4_moe_mhsp_validate(m, buf, written, mfp, tfp, afp, err, sizeof(err)) == 0,
+              "moe mhsp rq=%d validate: %s", (int)rq, err);
+        CHECK(tripi_v4_moe_mhsp_validate(m, buf, written, bad_mfp, tfp, afp, err, sizeof(err)) != 0,
+              "moe mhsp rq=%d rejects bad model_fp", (int)rq);
+        CHECK(tripi_v4_moe_mhsp_validate(m, buf, written, mfp, tfp, bad_afp, err, sizeof(err)) != 0,
+              "moe mhsp rq=%d rejects bad adapter_fp", (int)rq);
+
+        /* Reset, restore, run continuation [6..9), verify logit/token parity */
+        tripi_v4_moe_reset_kv(m);
+        uint8_t out_psha[32] = {0};
+        int restored_pos = 0;
+        CHECK(tripi_v4_moe_mhsp_restore(m, buf, written, mfp, tfp, afp, out_psha, &restored_pos, err, sizeof(err)) == 0 &&
+              restored_pos == 6 && memcmp(out_psha, psha, 32) == 0,
+              "moe mhsp rq=%d restore: %s", (int)rq, err);
+
+        /* Rejected restore after valid restore must leave live state untouched */
+        CHECK(tripi_v4_moe_mhsp_restore(m, buf, written, bad_mfp, tfp, afp, NULL, &restored_pos, err, sizeof(err)) != 0,
+              "moe mhsp rq=%d bad restore fails closed", (int)rq);
+
+        float h_res[64], lg_res[32];
+        int32_t res_tok = tripi_v4_moe_prefill(m, full + 6, 3, 6, h_res, 1);
+        tripi_v4_moe_logits(m, h_res, lg_res);
+        float diff = max_abs_diff(lg_res, lg_ref, 32u);
+        float tol = (rq == TRIPI_HYBRID_RECURRENT_FP32) ? 1e-4f : 5e-2f;
+        CHECK(diff < tol && res_tok == ref_tok,
+              "moe mhsp rq=%d parity diff=%g tok=(%d vs %d)", (int)rq, diff, res_tok, ref_tok);
+
+        if (qi == 0) {
+            /* QSA-only restore succeeds and resets recorded history */
+            CHECK(tripi_v4_moe_mhsp_restore_qsa_only(m, buf, written, mfp, tfp, afp, NULL, &restored_pos, err, sizeof(err)) == 0 &&
+                  restored_pos == 6, "moe mhsp restore_qsa_only");
+        }
+    }
+    CHECK(sizes[1] < sizes[0] && sizes[2] < sizes[0],
+          "v2 recurrent quant shrinks MHSP page (%zu, %zu < %zu)", sizes[1], sizes[2], sizes[0]);
+
+    tripi_v4_moe_destroy(m);
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 15: TriPiV4Moe Linear GDN+Full-Attn MHSP v1/v2 Capture/Restore Parity\n");
+}
+
 int main(void) {
     printf("=== TriPi libtripi_v4 Comprehensive Families & Concurrency Suite ===\n");
     test_suite_1_packers_linear_and_verify();
@@ -2758,6 +2861,7 @@ int main(void) {
     test_suite_12_gptoss_and_eagle3();
     test_suite_13_concurrent_dual_runtimes();
     test_suite_14_rc123_guards();
-    printf("test_v4_families_unit: ALL 14 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
+    test_suite_15_moe_qwen35_mhsp();
+    printf("test_v4_families_unit: ALL 15 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
     return 0;
 }

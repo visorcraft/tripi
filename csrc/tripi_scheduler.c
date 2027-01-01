@@ -265,6 +265,7 @@ struct TriPiSchedReq {
     uint8_t            hybrid_expected_tok_fp[32];
     uint8_t            hybrid_expected_adapter_fp[32];
     bool               hybrid_restored;
+    double             hybrid_inject_ms;
     int32_t           *literal_hint_ids;
     int32_t            literal_hint_len;
     bool               mkkv_injected;
@@ -3554,10 +3555,11 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     if (is_hybrid) {
         const int want_fam = r->hybrid_state_family;
         const bool fam_ok = (want_fam == 1 && s->info.family == TRIPI_FAMILY_NEMOTRON_H) ||
-                            (want_fam == 2 && s->info.family == TRIPI_FAMILY_QWEN4);
+                            (want_fam == 2 && tripi_info_supports_q4_mhsp(&s->info));
         char herr[256] = {0};
         int hrc = -1;
         int restored_pos = -1;
+        double t_hinj0 = sched_mono_sec();
         if (fam_ok && s->eng != NULL) {
             if (want_fam == 1) {
                 if (tripi_engine_nh_chsp_restore) {
@@ -3576,6 +3578,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                                                 &restored_pos, herr, sizeof(herr));
             }
         }
+        double hinj_ms = (sched_mono_sec() - t_hinj0) * 1e3;
         if (hrc != 0 || restored_pos != r->hybrid_state_n_pos) {
             fprintf(stderr, "tripi-sched: hybrid-state restore failed: %s\n",
                     herr[0] ? herr : (fam_ok ? "restored position mismatch" : "family mismatch"));
@@ -3588,7 +3591,8 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             req_finish(s, r, -1, "error");
             return false;
         }
-        r->hybrid_restored = true;
+        r->hybrid_restored  = true;
+        r->hybrid_inject_ms = hinj_ms;
         /* Prefill only the continuation tokens at pos0 = resume_pos. */
         resume_pos = r->hybrid_state_n_pos;
     }
@@ -6366,6 +6370,9 @@ const char *tripi_sched_req_mkkv_cited_chunk_id(const TriPiSchedReq *r) {
 }
 bool     tripi_sched_req_was_hybrid_restored(const TriPiSchedReq *r) {
     return r ? r->hybrid_restored : false;
+}
+double   tripi_sched_req_hybrid_inject_ms(const TriPiSchedReq *r) {
+    return r ? r->hybrid_inject_ms : 0.0;
 }
 
 bool tripi_sched_req_is_done(const TriPiSchedReq *r_const) {

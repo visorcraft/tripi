@@ -30,6 +30,13 @@ extern __typeof__(tripi_nh_chsp_serialize_ex)         tripi_nh_chsp_serialize_ex
 extern __typeof__(tripi_nh_chsp_layer_pattern)        tripi_nh_chsp_layer_pattern        __attribute__((weak));
 extern __typeof__(tripi_v4_q4_slot_mhsp_size_ex)      tripi_v4_q4_slot_mhsp_size_ex      __attribute__((weak));
 extern __typeof__(tripi_v4_q4_slot_mhsp_serialize_ex) tripi_v4_q4_slot_mhsp_serialize_ex __attribute__((weak));
+extern __typeof__(tripi_v4_moe_supports_mhsp)         tripi_v4_moe_supports_mhsp         __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_record_tokens)    tripi_v4_moe_mhsp_record_tokens    __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_size_ex)          tripi_v4_moe_mhsp_size_ex          __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_serialize_ex)     tripi_v4_moe_mhsp_serialize_ex     __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_validate)         tripi_v4_moe_mhsp_validate         __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_restore)          tripi_v4_moe_mhsp_restore          __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_restore_qsa_only) tripi_v4_moe_mhsp_restore_qsa_only __attribute__((weak));
 extern __typeof__(tripi_v4_moe_set_mrope)             tripi_v4_moe_set_mrope             __attribute__((weak));
 extern __typeof__(tripi_v4_moe_clear_mrope)           tripi_v4_moe_clear_mrope           __attribute__((weak));
 #endif
@@ -828,6 +835,12 @@ static int eng_q4_mhsp_scratch_free(const TriPiV4Q4 *q4) {
     return tripi_v4_q4_slot_get_pos(q4, TRIPI_Q4_HYBRID_SCRATCH_SLOT) <= 0;
 }
 
+static bool eng_moe_supports_mhsp(const struct TriPiEngine *eng) {
+    return eng && eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe &&
+           tripi_info_supports_q4_mhsp(&eng->info) &&
+           tripi_v4_moe_supports_mhsp && tripi_v4_moe_supports_mhsp(eng->v4_moe) != 0;
+}
+
 static int eng_q4_mhsp_stage_restore(struct TriPiEngine *eng,
                                      const uint8_t *buf,
                                      size_t len,
@@ -840,6 +853,28 @@ static int eng_q4_mhsp_stage_restore(struct TriPiEngine *eng,
                                      size_t err_cap) {
     if (err && err_cap > 0) err[0] = '\0';
     if (!eng || !buf || len == 0 || !expected_model_fp || !expected_tok_fp) return TRIPI_OPS_ERR_INVAL;
+    if (eng_moe_supports_mhsp(eng)) {
+        if ((!qsa_only && !tripi_v4_moe_mhsp_restore) ||
+            (qsa_only && !tripi_v4_moe_mhsp_restore_qsa_only)) {
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        }
+        int n_pos = 0;
+        int rc = qsa_only
+               ? tripi_v4_moe_mhsp_restore_qsa_only(eng->v4_moe, buf, len, expected_model_fp,
+                                                    expected_tok_fp, expected_adapter_fp,
+                                                    NULL, &n_pos, err, err_cap)
+               : tripi_v4_moe_mhsp_restore(eng->v4_moe, buf, len, expected_model_fp,
+                                           expected_tok_fp, expected_adapter_fp,
+                                           NULL, &n_pos, err, err_cap);
+        if (rc != 0) {
+            if (err && err_cap > 0 && !err[0]) {
+                snprintf(err, err_cap, "v4_moe hybrid page rejected (rc=%d)", rc);
+            }
+            return TRIPI_OPS_ERR_INVAL;
+        }
+        if (out_n_pos) *out_n_pos = n_pos;
+        return TRIPI_OPS_OK;
+    }
     if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) return TRIPI_OPS_ERR_UNSUPPORTED;
     /* Validate the whole page (geometry, page tmax, model/tokenizer/adapter fingerprints)
      * before any slot or live state is touched. */
@@ -878,6 +913,9 @@ size_t tripi_engine_q4_mhsp_size_ex(struct TriPiEngine *eng,
                                     int n_pos,
                                     TriPiHybridRecurrentQuant rq) {
     if (!eng || n_pos <= 0) return 0;
+    if (eng_moe_supports_mhsp(eng)) {
+        return tripi_v4_moe_mhsp_size_ex ? tripi_v4_moe_mhsp_size_ex(eng->v4_moe, n_pos, rq) : 0u;
+    }
     if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) return 0;
     if (!eng_q4_mhsp_scratch_free(eng->v4_q4)) return 0;
     if (eng->h_nextn_buf) tripi_v4_q4_get_h_nextn(eng->v4_q4, -1, eng->h_nextn_buf);
@@ -913,6 +951,16 @@ int tripi_engine_q4_mhsp_serialize_ex(struct TriPiEngine *eng,
     if (!eng || !out_buf || out_cap == 0 || !model_fp || !tok_fp || n_pos <= 0) {
         if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: invalid argument");
         return TRIPI_OPS_ERR_INVAL;
+    }
+    if (eng_moe_supports_mhsp(eng)) {
+        if (!tripi_v4_moe_mhsp_serialize_ex) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: v4_moe codec unavailable");
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        }
+        int rc = tripi_v4_moe_mhsp_serialize_ex(eng->v4_moe, n_pos, rq,
+                                                model_fp, tok_fp, adapter_fp_opt, prefix_sha_opt,
+                                                out_buf, out_cap, out_len, err, err_cap);
+        return rc == 0 ? TRIPI_OPS_OK : TRIPI_OPS_ERR_BACKEND;
     }
     if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) {
         if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP: model is not Qwen4");
@@ -966,6 +1014,12 @@ int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,
                               size_t err_cap) {
     if (err && err_cap > 0) err[0] = '\0';
     if (!eng || !buf || len == 0 || !expected_model_fp || !expected_tok_fp) return TRIPI_OPS_ERR_INVAL;
+    if (eng_moe_supports_mhsp(eng)) {
+        if (!tripi_v4_moe_mhsp_validate) return TRIPI_OPS_ERR_UNSUPPORTED;
+        return tripi_v4_moe_mhsp_validate(eng->v4_moe, buf, len, expected_model_fp, expected_tok_fp,
+                                          expected_adapter_fp, err, err_cap) == 0
+             ? TRIPI_OPS_OK : TRIPI_OPS_ERR_INVAL;
+    }
     if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) return TRIPI_OPS_ERR_UNSUPPORTED;
     /* Pure: validates the page against the served spec without touching any slot. */
     return tripi_v4_q4_mhsp_validate(eng->v4_q4, buf, len, expected_model_fp, expected_tok_fp,
@@ -1001,6 +1055,13 @@ int tripi_engine_q4_mhsp_restore_qsa_only(struct TriPiEngine *eng,
 
 void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng) {
     if (!eng) return;
+    if (eng_moe_supports_mhsp(eng)) {
+        tripi_v4_moe_reset_kv(eng->v4_moe);
+        if (eng->info.has_mtp) tripi_v4_moe_mtp_reset_kv(eng->v4_moe);
+        tripi_engine_clear_mrope(eng);
+        tripi_eng_clear_backend_err(eng);
+        return;
+    }
     if (eng->info.family != TRIPI_FAMILY_QWEN4 || !eng->v4_q4) return;
     tripi_v4_q4_reset_kv(eng->v4_q4);
     tripi_v4_q4_mtp_reset(eng->v4_q4);
@@ -3971,17 +4032,22 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
             else            tok = tripi_v4_dense_prefill(eng->v4_dense, ids, n, pos0, h, do_head ? 1 : 0);
             break;
         }
-        case TRIPI_FAMILY_MOE:
-            if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
+        case TRIPI_FAMILY_MOE: {
+            bool used_ext_runner = false;
+            /* pos0 > 0 is a hybrid-state continuation: keep it on the state-preserving
+             * CPU prefill path so restored live KV/GDN state is never reset or bypassed. */
+            if (pos0 == 0 && (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+                used_ext_runner = true;
                 rc = tripi_dense27b_prefill(eng->dense27b_runner, ids, embeds_opt, n, pos0,
                                             eng->x_raw_buf, h, NULL, NULL, 0);
                 if (rc == 0 && do_head) {
                     tok = tripi_eng_run_moe_head_ex(eng, eng->x_raw_buf, h, eng_gpu_head_enabled_for(eng, TRIPI_PHASE_PREFILL));
                 }
-            } else if (n >= 64 && eng_npu_prefill_enabled(eng) &&
+            } else if (pos0 == 0 && n >= 64 && eng_npu_prefill_enabled(eng) &&
                 (eng->npu_runner || tripi_eng_try_lazy_npu_init(eng)) &&
                 !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
+                used_ext_runner = true;
                 rc = tripi_eng_prefill_moe_hetero(eng, ids, embeds_opt, n, pos0, do_head, h, &tok);
             } else if (do_head && eng_gpu_head_enabled_for(eng, TRIPI_PHASE_PREFILL)) {
                 if (eng->v4_rt) (void)tripi_runtime_set_active_threads(eng->v4_rt, eng_phase_threads(eng, TRIPI_PHASE_PREFILL));
@@ -3996,7 +4062,12 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
                 if (embeds_opt) tok = tripi_v4_moe_prefill_embeds(eng->v4_moe, ids, embeds_opt, n, pos0, h, do_head ? 1 : 0);
                 else            tok = tripi_v4_moe_prefill(eng->v4_moe, ids, n, pos0, h, do_head ? 1 : 0);
             }
+            if (used_ext_runner && rc == 0 && !embeds_opt && ids &&
+                eng_moe_supports_mhsp(eng) && tripi_v4_moe_mhsp_record_tokens) {
+                (void)tripi_v4_moe_mhsp_record_tokens(eng->v4_moe, ids, n, pos0);
+            }
             break;
+        }
         case TRIPI_FAMILY_QWEN4:
             /* pos0 > 0 is a hybrid-state continuation: keep it on the state-preserving
              * path so the restored live state is never reset by a chunk planner. */

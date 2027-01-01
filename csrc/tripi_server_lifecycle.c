@@ -1484,7 +1484,9 @@ int tripi_server_pump_sse(TriPiHttpConn *conn,
                                 src->mkkv_inject_ms ? src->mkkv_inject_ms(src_handle) : 0.0);
                         }
                         if (hyb_rest) {
-                            tripi_jb_puts(&tx, ",\"hybrid_state_restored\":true");
+                            tripi_jb_printf(&tx,
+                                ",\"hybrid_state_restored\":true,\"hybrid_state_inject_ms\":%.2f",
+                                src->hybrid_inject_ms ? src->hybrid_inject_ms(src_handle) : 0.0);
                         }
                         if (st_out->pld_l2_accepted > 0) {
                             tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", st_out->pld_l2_accepted);
