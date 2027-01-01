@@ -284,9 +284,15 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
         return -1;
     }
     if (len > max_blob) {
-        mkkv_set_err(err, err_cap,
-                     "MKKV blob length %zu exceeds limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
-                     len, max_blob);
+        if (len > TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV blob length %zu exceeds limit %zu (exceeds hard maximum %zu bytes)",
+                         len, max_blob, (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV blob length %zu exceeds limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %zu to override)",
+                         len, max_blob, len);
+        }
         return -1;
     }
     if (len < TRIPI_MKKV_HEADER_BYTES) {
@@ -465,11 +471,10 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
         if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &layer_elems) ||
             mul_overflow_size(layer_elems, (size_t)head_dim, &layer_elems) ||
             mul_overflow_size(layer_elems, 8u, &layer_fp32_kv) ||
-            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
-            expanded_fp32 > max_decoded) {
+            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32)) {
             mkkv_set_err(err, err_cap,
-                         "MKKV expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to override)",
-                         expanded_fp32, max_decoded);
+                         "MKKV expanded FP32 K+V byte size overflow (exceeds hard maximum %zu bytes)",
+                         (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
             return -1;
         }
         if (k_len != exp_data_len || v_len != exp_data_len) {
@@ -531,6 +536,18 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
 
     if (pos != len) {
         mkkv_set_err(err, err_cap, "MKKV trailing bytes: %zu unexpected byte(s)", len - pos);
+        return -1;
+    }
+    if (expanded_fp32 > max_decoded) {
+        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                         expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
+                         expanded_fp32, max_decoded, expanded_fp32);
+        }
         return -1;
     }
 
@@ -1555,24 +1572,46 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
         if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &layer_elems) ||
             mul_overflow_size(layer_elems, (size_t)hd, &layer_elems) ||
             mul_overflow_size(layer_elems, 8u, &layer_fp32_kv) ||
-            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
-            expanded_fp32 > max_decoded) {
+            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32)) {
             mkkv_set_err(err, err_cap,
-                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to override)",
-                         expanded_fp32, max_decoded);
+                         "MKKV encode expanded FP32 K+V overflow (exceeds hard maximum %zu bytes)",
+                         (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
             return -1;
         }
         if (add_overflow_size(total, TRIPI_MKKV_V2_DESC_BYTES, &total) ||
             add_overflow_size(total, d_lens[i], &total) ||
             add_overflow_size(total, d_lens[i], &total) ||
             add_overflow_size(total, s_lens[i], &total) ||
-            add_overflow_size(total, s_lens[i], &total) ||
-            total > max_blob) {
+            add_overflow_size(total, s_lens[i], &total)) {
             mkkv_set_err(err, err_cap,
-                         "MKKV encode exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
-                         max_blob);
+                         "MKKV encode blob size overflow (exceeds hard maximum %zu bytes)",
+                         (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
             return -1;
         }
+    }
+    if (expanded_fp32 > max_decoded) {
+        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                         expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
+                         expanded_fp32, max_decoded, expanded_fp32);
+        }
+        return -1;
+    }
+    if (total > max_blob) {
+        if (total > TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV encode blob size %zu exceeds max blob bytes %zu (exceeds hard maximum %zu bytes)",
+                         total, max_blob, (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV encode blob size %zu exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %zu to override)",
+                         total, max_blob, total);
+        }
+        return -1;
     }
 
     uint8_t *buf = (uint8_t *)malloc(total);
@@ -1708,24 +1747,46 @@ int tripi_mkkv_encode_v2_generic_global_from_f16_layers(const uint16_t *layer_id
         if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &layer_elems) ||
             mul_overflow_size(layer_elems, (size_t)head_dims[i], &layer_elems) ||
             mul_overflow_size(layer_elems, 8u, &layer_fp32_kv) ||
-            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
-            expanded_fp32 > max_decoded) {
+            add_overflow_size(expanded_fp32, layer_fp32_kv, &expanded_fp32)) {
             mkkv_set_err(err, err_cap,
-                         "MKKV generic_global encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to override)",
-                         expanded_fp32, max_decoded);
+                         "MKKV generic_global encode expanded FP32 K+V overflow (exceeds hard maximum %zu bytes)",
+                         (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
             return -1;
         }
         if (add_overflow_size(total, TRIPI_MKKV_V2_DESC_BYTES, &total) ||
             add_overflow_size(total, d_lens[i], &total) ||
             add_overflow_size(total, d_lens[i], &total) ||
             add_overflow_size(total, s_lens[i], &total) ||
-            add_overflow_size(total, s_lens[i], &total) ||
-            total > max_blob) {
+            add_overflow_size(total, s_lens[i], &total)) {
             mkkv_set_err(err, err_cap,
-                         "MKKV generic_global encode exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
-                         max_blob);
+                         "MKKV generic_global encode blob size overflow (exceeds hard maximum %zu bytes)",
+                         (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
             return -1;
         }
+    }
+    if (expanded_fp32 > max_decoded) {
+        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV generic_global encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                         expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV generic_global encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
+                         expanded_fp32, max_decoded, expanded_fp32);
+        }
+        return -1;
+    }
+    if (total > max_blob) {
+        if (total > TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV generic_global encode blob size %zu exceeds max blob bytes %zu (exceeds hard maximum %zu bytes)",
+                         total, max_blob, (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV generic_global encode blob size %zu exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %zu to override)",
+                         total, max_blob, total);
+        }
+        return -1;
     }
 
     uint8_t *buf = (uint8_t *)malloc(total);

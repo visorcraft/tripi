@@ -2169,9 +2169,18 @@ static int hydrate_parsed_to_page_once(const char *tenant_id,
     if (max_fp16_slab == 0u) max_fp16_slab = 1u;
     size_t slab_bytes = total_elems * sizeof(uint16_t);
     if (slab_bytes == 0u || slab_bytes > max_fp16_slab) {
-        cache_set_err(err, err_cap,
-                      "hydrated FP16 page (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to override)",
-                      slab_bytes, max_fp16_slab);
+        size_t req_decoded = (slab_bytes <= SIZE_MAX / 2u) ? (slab_bytes * 2u) : SIZE_MAX;
+        if (slab_bytes == 0u) {
+            cache_set_err(err, err_cap, "hydrated FP16 page size is zero");
+        } else if (req_decoded > (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            cache_set_err(err, err_cap,
+                          "hydrated FP16 page (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes decoded)",
+                          slab_bytes, max_fp16_slab, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            cache_set_err(err, err_cap,
+                          "hydrated FP16 page (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
+                          slab_bytes, max_fp16_slab, req_decoded);
+        }
         return -1;
     }
 
@@ -2662,10 +2671,20 @@ static int stat_confined_mkkv_file(const char *base_dir,
     if (tripi_mkkv_resolve_max_blob_bytes(&max_blob, err, err_cap) != 0) {
         return -1;
     }
-    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_blob) {
-        cache_set_err(err, err_cap,
-                      "MKKV page file empty or exceeds maximum blob limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
-                      max_blob);
+    if (st.st_size <= 0) {
+        cache_set_err(err, err_cap, "MKKV page file is empty");
+        return -1;
+    }
+    if ((uint64_t)st.st_size > (uint64_t)max_blob) {
+        if ((uint64_t)st.st_size > (uint64_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
+            cache_set_err(err, err_cap,
+                          "MKKV page file size %llu exceeds maximum blob limit %zu (exceeds hard maximum %zu bytes)",
+                          (unsigned long long)st.st_size, max_blob, (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
+        } else {
+            cache_set_err(err, err_cap,
+                          "MKKV page file size %llu exceeds maximum blob limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %llu to override)",
+                          (unsigned long long)st.st_size, max_blob, (unsigned long long)st.st_size);
+        }
         return -1;
     }
     *out_id = make_file_identity(&st);
@@ -2709,11 +2728,22 @@ static int read_confined_mkkv_file_with_id(const char *base_dir,
         close(fd);
         return -1;
     }
-    if (st_pre.st_size <= 0 || (uint64_t)st_pre.st_size > (uint64_t)max_blob) {
+    if (st_pre.st_size <= 0) {
         close(fd);
-        cache_set_err(err, err_cap,
-                      "MKKV page file empty or exceeds maximum blob limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
-                      max_blob);
+        cache_set_err(err, err_cap, "MKKV page file is empty");
+        return -1;
+    }
+    if ((uint64_t)st_pre.st_size > (uint64_t)max_blob) {
+        close(fd);
+        if ((uint64_t)st_pre.st_size > (uint64_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
+            cache_set_err(err, err_cap,
+                          "MKKV page file size %llu exceeds maximum blob limit %zu (exceeds hard maximum %zu bytes)",
+                          (unsigned long long)st_pre.st_size, max_blob, (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
+        } else {
+            cache_set_err(err, err_cap,
+                          "MKKV page file size %llu exceeds maximum blob limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %llu to override)",
+                          (unsigned long long)st_pre.st_size, max_blob, (unsigned long long)st_pre.st_size);
+        }
         return -1;
     }
     TriPiMkkvFileIdentity id_pre = make_file_identity(&st_pre);
