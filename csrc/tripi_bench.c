@@ -2040,10 +2040,29 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         free(rendered);
 
         tripi_engine_reset(eng);
+        int32_t *mrope_pos = NULL;
+        int32_t mrope_delta = 0;
+        if (mprep.vis_arch == 6 /* TRIPI_VIS_ARCH_MINICPMV47 */ &&
+            tripi_mm_compute_canvas_mrope(tok, &mprep, prompt_ids, n_prompt_toks,
+                                          &mrope_pos, &mrope_delta) == 0 && mrope_pos) {
+            int32_t sec[3] = { 11, 11, 10 };
+            const TriPiGgufKv *ks = tripi_gguf_arch_kv(tripi_engine_gguf(eng), "rope.dimension_sections");
+            if (ks && ks->vtype == TRIPI_GGUF_TYPE_ARRAY && ks->v.arr.count >= 3u) {
+                int32_t s0 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 0);
+                int32_t s1 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 1);
+                int32_t s2 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 2);
+                if (s0 > 0 && s1 > 0 && s2 > 0) { sec[0] = s0; sec[1] = s1; sec[2] = s2; }
+            }
+            (void)tripi_engine_set_mrope(eng, mrope_pos, n_prompt_toks, mrope_delta, sec);
+        }
         TriPiGenStats st;
         memset(&st, 0, sizeof(st));
         int grc = tripi_engine_generate_embeds(eng, prompt_ids, prompt_embeds, n_prompt_toks,
                                                &gp, NULL, NULL, NULL, NULL, &st);
+        if (mrope_pos) {
+            tripi_engine_clear_mrope(eng);
+            free(mrope_pos);
+        }
         free(prompt_ids);
         free(prompt_embeds);
 

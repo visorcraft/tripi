@@ -38,7 +38,7 @@ endef
         test-ollama-unit test-wire-models test-stream-policy-unit test-spec-econ-unit \
         test-placement-unit test-spec-moe-mask-unit test-kv-hadamard-unit test-kv-compact-unit \
         test-recall-pack-unit test-moe-prune-unit test-gauntlet-unit test-recall-mcp-unit \
-        test-lfm3-vl-unit test-abi-compat test-sampler-golden test-api-transcript-goldens \
+        test-lfm3-vl-unit test-minicpmv47-unit test-abi-compat test-sampler-golden test-api-transcript-goldens \
         test-eval-harness-unit test-fuzz-corpus test-strict-cfg-unit test-safetensors-portable-unit \
         test-python-abi-unit test-req-opts-unit test-http-framing-unit test-model-catalog-unit \
         test-hf-quantize-unit test-prompt-unit test-auth-unit test-metrics-unit \
@@ -118,6 +118,9 @@ test-recall-mcp-unit:
 
 test-lfm3-vl-unit:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_STRICT_CFLAGS),tests/host/test_lfm3_vl_unit.c csrc/tripi_mm.c csrc/tripi_backend_bind.c csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_tokenizer.c csrc/tripi_png.c csrc/tripi_hash.c -lm -ldl -lpthread,)
+
+test-minicpmv47-unit:
+	$(call RUN_HOST_ASAN,$(HOST_TEST_STRICT_CFLAGS),tests/host/test_minicpmv47_unit.c csrc/tripi_mm.c csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_tokenizer.c csrc/tripi_png.c csrc/tripi_hash.c csrc/tripi_npu.c csrc/tripi_npu_core.c -lm -ldl -lpthread,)
 
 test-abi-compat:
 	$(call RUN_HOST_ASAN,$(HOST_TEST_CFLAGS),tests/host/test_abi_compat.c csrc/tripi_engine_abi.c csrc/tripi_req_opts.c csrc/tripi_config.c csrc/tripi_sampler.c csrc/tripi_hash.c -lm,)

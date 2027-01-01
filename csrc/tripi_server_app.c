@@ -4904,6 +4904,13 @@ static int server_fanout_submit_choice(void *user,
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids           = fc->prompt_ids;
     sub.prompt_embeds        = fc->prep ? fc->prep->prompt_embeds : NULL;
+    if (fc->prep && fc->prep->has_mrope && fc->n_prompt == fc->prep->n_prompt) {
+        sub.prompt_mrope_pos    = fc->prep->prompt_mrope_pos;
+        sub.prompt_mrope_delta  = fc->prep->prompt_mrope_delta;
+        sub.prompt_mrope_sec[0] = fc->prep->prompt_mrope_sec[0];
+        sub.prompt_mrope_sec[1] = fc->prep->prompt_mrope_sec[1];
+        sub.prompt_mrope_sec[2] = fc->prep->prompt_mrope_sec[2];
+    }
     sub.n_prompt             = fc->n_prompt;
     sub.prefix_len           = fc->prefix_len;
     sub.pin_checkpoint       = pin_shared_prefix && (fc->prefix_len >= 16);
@@ -6845,6 +6852,13 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids           = eff_prompt_ids;
     sub.prompt_embeds        = (!is_chat && has_fim) ? NULL : prep.prompt_embeds;
+    if (sub.prompt_embeds && prep.has_mrope && !used_shift && eff_n_prompt == prep.n_prompt) {
+        sub.prompt_mrope_pos    = prep.prompt_mrope_pos;
+        sub.prompt_mrope_delta  = prep.prompt_mrope_delta;
+        sub.prompt_mrope_sec[0] = prep.prompt_mrope_sec[0];
+        sub.prompt_mrope_sec[1] = prep.prompt_mrope_sec[1];
+        sub.prompt_mrope_sec[2] = prep.prompt_mrope_sec[2];
+    }
     sub.n_prompt             = eff_n_prompt;
     sub.prefix_len           = (eff_has_mkkv || ctx_inval_ckpts || used_shift) ? 0 : eff_prefix_len;
     sub.pin_checkpoint       = (eff_has_mkkv || ctx_inval_ckpts || used_shift) ? false : pin_ckpt;
@@ -8398,6 +8412,13 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids           = prep.prompt_ids;
     sub.prompt_embeds        = prep.prompt_embeds;
+    if (prep.has_mrope) {
+        sub.prompt_mrope_pos    = prep.prompt_mrope_pos;
+        sub.prompt_mrope_delta  = prep.prompt_mrope_delta;
+        sub.prompt_mrope_sec[0] = prep.prompt_mrope_sec[0];
+        sub.prompt_mrope_sec[1] = prep.prompt_mrope_sec[1];
+        sub.prompt_mrope_sec[2] = prep.prompt_mrope_sec[2];
+    }
     sub.n_prompt             = prep.n_prompt;
     sub.prefix_len           = prep.prefix_len;
     sub.save_turn_checkpoint = (oreq->is_chat && !mprep.has_media && prep.prefix_len >= 16);
@@ -10882,6 +10903,13 @@ static int server_pexec_submit(void *user, const TriPiPromptExecSubmitParams *pa
     memset(&sub, 0, sizeof(sub));
     sub.prompt_ids           = params->prep->prompt_ids;
     sub.prompt_embeds        = params->prep->prompt_embeds;
+    if (params->prep->has_mrope) {
+        sub.prompt_mrope_pos    = params->prep->prompt_mrope_pos;
+        sub.prompt_mrope_delta  = params->prep->prompt_mrope_delta;
+        sub.prompt_mrope_sec[0] = params->prep->prompt_mrope_sec[0];
+        sub.prompt_mrope_sec[1] = params->prep->prompt_mrope_sec[1];
+        sub.prompt_mrope_sec[2] = params->prep->prompt_mrope_sec[2];
+    }
     sub.n_prompt             = params->prep->n_prompt;
     sub.prefix_len           = params->prep->prefix_len;
     sub.save_turn_checkpoint = (!params->prep->has_media && params->prep->prefix_len >= 16);

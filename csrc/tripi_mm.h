@@ -20,11 +20,12 @@ extern "C" {
 #define TRIPI_MM_MAX_MEDIA_BYTES (32u * 1024u * 1024u)
 #define TRIPI_MM_MAX_ITEMS       16
 #define TRIPI_MM_MAX_FRAMES      8
+#define TRIPI_MM_MAX_TILES       10 /* 1 overview + up to 9 slices (MiniCPM-V-4.7) */
 
 typedef struct TriPiMmContext TriPiMmContext;
 
 typedef struct {
-    int   arch;            /* 1=GEMMA4V, 2=QWEN3VL, 3=SIGLIP, 4=MUSE_GLIMMER, 5=LFM3VL */
+    int   arch;            /* 1=GEMMA4V, 2=QWEN3VL, 3=SIGLIP, 4=MUSE_GLIMMER, 5=LFM3VL, 6=MINICPMV47 */
     int   n_layers;
     int   H;
     int   FF;
@@ -38,6 +39,7 @@ typedef struct {
     char  vpu_device[128];
     char  proj_type[64];
     char  mmproj_fp[32];
+    int   max_slice_nums;
 } TriPiMmInfo;
 
 typedef struct {
@@ -65,6 +67,13 @@ typedef struct {
     double   encode_ms;
     uint32_t vpu_pixfmt;
     uint64_t frame_pts_us[TRIPI_MM_MAX_FRAMES];
+    /* Multi-tile LLaVA-UHD slice metadata (MiniCPM-V-4.7) */
+    int      slice_rows;
+    int      slice_cols;
+    int      n_tiles;
+    int      tile_tok_counts[TRIPI_MM_MAX_TILES];
+    int      tile_grid_h[TRIPI_MM_MAX_TILES];
+    int      tile_grid_w[TRIPI_MM_MAX_TILES];
 } TriPiMmEncodeResult;
 
 typedef struct {
@@ -90,7 +99,28 @@ typedef struct {
     double   prep_ms;
     double   encode_ms;
     char     media_digest[32];        /* 24-hex SHA-256 identity for prefix cache keys */
+
+    /* MiniCPM-V-4.7 architecture & per-item tile grid metadata (zero-init safe) */
+    int      vis_arch;
+    bool     item_is_video[TRIPI_MM_MAX_ITEMS];
+    int      item_slice_rows[TRIPI_MM_MAX_ITEMS];
+    int      item_slice_cols[TRIPI_MM_MAX_ITEMS];
+    int      item_n_tiles[TRIPI_MM_MAX_ITEMS];
+    int      item_tile_tok_counts[TRIPI_MM_MAX_ITEMS][TRIPI_MM_MAX_TILES];
+    int      item_tile_grid_h[TRIPI_MM_MAX_ITEMS][TRIPI_MM_MAX_TILES];
+    int      item_tile_grid_w[TRIPI_MM_MAX_ITEMS][TRIPI_MM_MAX_TILES];
 } TriPiMmPrepared;
+
+typedef struct {
+    int overview_w;
+    int overview_h;
+    int slice_rows;  /* 0 when overview-only */
+    int slice_cols;  /* 0 when overview-only */
+    int refine_w;    /* slice_w * slice_cols, or 0 when overview-only */
+    int refine_h;    /* slice_h * slice_rows, or 0 when overview-only */
+    int slice_w;
+    int slice_h;
+} TriPiMinicpmSlicePlan;
 
 /* Open mmproj GGUF, attach optional Mali-G720 GPU shaders, and configure Linlon VPU. */
 TriPiMmContext *tripi_mm_open(
@@ -117,6 +147,24 @@ void tripi_mm_qwen3vl_grid_size(int src_w, int src_h, int step, int max_tokens, 
 
 /* Aspect-ratio-preserving smart grid sizing for LFM3-VL (min_tokens=64, max_tokens=256 default). */
 void tripi_mm_lfm3vl_grid_size(int src_w, int src_h, int step, int min_tokens, int max_tokens, int *out_w, int *out_h);
+
+/* Exact MiniCPM-V-4.7 LLaVA-UHD overview + slice geometry planner. */
+void tripi_mm_minicpmv_slice_plan(
+    int src_w, int src_h, int scale_resolution, int patch_size,
+    int merge_factor, int max_slice_nums, bool slice_mode,
+    TriPiMinicpmSlicePlan *out);
+
+/* Count total spliced tokens emitted for prep item `item_idx` (matches tripi_mm_splice_prompt). */
+int32_t tripi_mm_count_item_tokens(
+    const TriPiTokenizer *tok, const TriPiMmPrepared *prep,
+    int item_idx, int image_local_idx);
+
+/* Compute exact MiniCPM-V-4.7 Canvas M-RoPE [3 * n_prompt] (T, H, W) positions and rope_delta.
+ * Caller frees *out_pos_3xn. Returns 0 on success, negative errno on failure. */
+int tripi_mm_compute_canvas_mrope(
+    const TriPiTokenizer *tok, const TriPiMmPrepared *prep,
+    const int32_t *prompt_ids, int32_t n_prompt,
+    int32_t **out_pos_3xn, int32_t *out_rope_delta);
 
 /* Apply PrismML inverse Hadamard (+ explicit sign vector) to dequantized token_embd rows.
  * Supports Bonsai-2 2B/4B (block_size=512), 9B (block_size=4096), and 27B (block_size=1024).

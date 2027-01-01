@@ -844,6 +844,19 @@ bool tripi_mm_messages_have_media(const TriPiJson *jmsgs) { (void)jmsgs; return 
 int  tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jm, int H, TriPiMmPrepared *o, char *e, size_t ec) { (void)mm; (void)jm; (void)H; (void)o; (void)e; (void)ec; return -1; }
 void tripi_mm_prepared_free(TriPiMmPrepared *prep) { (void)prep; }
 int  tripi_mm_splice_prompt(const char *a, const TriPiGguf *g, const TriPiTokenizer *t, const char *rp, size_t rl, const TriPiMmPrepared *p, int H, int tm, int32_t **oi, float **oe, int32_t *on, char *e, size_t ec) { (void)a; (void)g; (void)t; (void)rp; (void)rl; (void)p; (void)H; (void)tm; (void)oi; (void)oe; (void)on; (void)e; (void)ec; return -1; }
+int32_t tripi_mm_count_item_tokens(const TriPiTokenizer *t, const TriPiMmPrepared *p, int idx, int lidx) {
+    (void)t; (void)lidx;
+    if (!p || idx < 0 || idx >= p->n_items) return 0;
+    int32_t tot = 0;
+    for (int fi = 0; fi < p->item_n_frames[idx]; fi++) tot += 2 + p->item_tok_counts[idx][fi];
+    return tot;
+}
+int tripi_mm_compute_canvas_mrope(const TriPiTokenizer *t, const TriPiMmPrepared *p, const int32_t *ids, int32_t n, int32_t **op, int32_t *od) {
+    (void)t; (void)p; (void)ids; (void)n;
+    if (op) *op = NULL;
+    if (od) *od = 0;
+    return -1;
+}
 int  tripi_lora_parse_cli_arg(const char *arg, char *out_path, size_t out_cap, float *out_scale, bool *has_scale) {
     if (!arg || !arg[0] || !out_path || out_cap < 2u) return -1;
     snprintf(out_path, out_cap, "%s", arg);

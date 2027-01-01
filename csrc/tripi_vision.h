@@ -11,13 +11,14 @@ extern "C" {
 #pragma GCC visibility push(default)
 #endif
 
-#define TRIPI_VISION_ABI_VERSION    0x00020000u /* v2: TriPiVisLayer Conv2d + TriPiVisSpec n_kv_heads */
+#define TRIPI_VISION_ABI_VERSION    0x00030000u /* v3: MiniCPM-V-4.7 intra-ViT window-attention merger */
 
 #define TRIPI_VIS_ARCH_GEMMA4V      1  // Gemma 4 E2B / E4B Vision (RMSNorm + Q/K/V norm + 2D NeoX RoPE + QAT clamp + AvgPool)
 #define TRIPI_VIS_ARCH_QWEN3VL      2  // Qwen4-35B-A3B / Qwen3.5-VL (LayerNorm + 2D M-RoPE + 2x2 spatial merger MLP)
 #define TRIPI_VIS_ARCH_SIGLIP       3  // SigLIP / LFM2-VL / Gemma3 / ERNIE-VL (LayerNorm + pixel-unshuffle / avgpool / MLP)
 #define TRIPI_VIS_ARCH_MUSE_GLIMMER 4  // Muse Glimmer 1.5 / SuperMuse (LayerNorm + 1-idx NORM 2D RoPE + sparse windows + 3-layer GELU_ERF MLP)
 #define TRIPI_VIS_ARCH_LFM3VL       5  // LFM3-VL-2B (Hybrid 3x3 gated Conv2d + 2:1 GQA 2D RoPE Attention + RMSNorm + SwiGLU + 2x2 LN->GELU_ERF MLP)
+#define TRIPI_VIS_ARCH_MINICPMV47   6  // MiniCPM-V-4.7 (SigLIP2 + nearest-bucket pos + intra-ViT 2x2 win-attn merger + 2x2 LN->GELU_ERF MLP)
 
 typedef struct {
     const void *w;        // Raw GGUF tensor pointer (BF16 / F16 / F32 / Q8_0 / Q4_K / etc.)
@@ -99,6 +100,14 @@ typedef struct {
     int                  mm1_out_dim;
     int                  sparse_factor;         // Global attention cadence (e.g., 4: every 4th + last layer global)
     int                  n_kv_heads;            // Optional GQA KV heads (0 -> defaults to n_heads; 8 for LFM3-VL)
+
+    // v3 fields (TRIPI_VISION_ABI_VERSION 0x00030000u): MiniCPM-V-4.7 intra-ViT 2x2 window-attention merger
+    int                  vit_merger_insert_layer; // Encoder layer index after which vit_merger runs (-1 = disabled / 4x mode)
+    int                  vit_merger_ff;           // Downsample FFN hidden dim (e.g., 17216 = 4 * 4304)
+    const float         *vit_merger_ln1_w, *vit_merger_ln1_b;
+    TriPiVisLinear       vit_merger_q, vit_merger_k, vit_merger_v, vit_merger_o;
+    const float         *vit_merger_ds_ln_w, *vit_merger_ds_ln_b;
+    TriPiVisLinear       vit_merger_ds_up, vit_merger_ds_down;
 } TriPiVisSpec;
 
 // DSO ABI version handshake (checked by tripi_bind_vision_ops).

@@ -955,7 +955,8 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
     if (h.nl <= 0 || h.nl > 256 || h.H <= 0 || (h.H % 128) != 0 || h.FF <= 0 ||
         h.ff_npu <= 0 || h.ff_npu > h.FF || (h.ff_npu % 128) != 0 ||
         h.attn_npu < 0 || h.wo_npu < 0 || h.wo_k < 0 ||
-        (h.fmt != TRIPI_NPU_DENSE_FMT_Q4T && h.fmt != TRIPI_NPU_DENSE_FMT_TERN) ||
+        (h.fmt != TRIPI_NPU_DENSE_FMT_Q4T && h.fmt != TRIPI_NPU_DENSE_FMT_TERN &&
+         h.fmt != TRIPI_NPU_DENSE_FMT_Q8) ||
         h.n_geoms == 0 || h.n_geoms > TRIPI_NPU_MAX_GEOMS ||
         h.n_bufs == 0 || h.n_bufs > 8192 || h.n_graphs == 0 || h.n_graphs > 512 ||
         h.n_jobs == 0 || h.n_jobs > 65536 || h.n_relocs > 2000000u ||

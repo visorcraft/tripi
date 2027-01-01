@@ -147,6 +147,12 @@ typedef struct {
     int      img_h;
     int      n_frames;
     uint64_t frame_pts_us[TRIPI_MM_MAX_FRAMES];
+    int      slice_rows;
+    int      slice_cols;
+    int      n_tiles;
+    int      tile_tok_counts[TRIPI_MM_MAX_TILES];
+    int      tile_grid_h[TRIPI_MM_MAX_TILES];
+    int      tile_grid_w[TRIPI_MM_MAX_TILES];
 } MmCacheSlot;
 
 typedef struct {
@@ -1151,14 +1157,20 @@ static bool mm_cache_lookup(TriPiMmContext *mm, const char key_hex[TRIPI_SHA256_
         if (!cp) { pthread_mutex_unlock(&mm->cache_mu); return false; }
         memcpy(cp, s->embeds, nb);
         memset(out, 0, sizeof(*out));
-        out->embeds    = cp;
-        out->n_tokens  = s->n_tokens;
-        out->proj_dim  = s->proj_dim;
-        out->img_w     = s->img_w;
-        out->img_h     = s->img_h;
-        out->n_frames  = s->n_frames;
-        out->cache_hit = true;
+        out->embeds     = cp;
+        out->n_tokens   = s->n_tokens;
+        out->proj_dim   = s->proj_dim;
+        out->img_w      = s->img_w;
+        out->img_h      = s->img_h;
+        out->n_frames   = s->n_frames;
+        out->cache_hit  = true;
+        out->slice_rows = s->slice_rows;
+        out->slice_cols = s->slice_cols;
+        out->n_tiles    = s->n_tiles;
         memcpy(out->frame_pts_us, s->frame_pts_us, sizeof(out->frame_pts_us));
+        memcpy(out->tile_tok_counts, s->tile_tok_counts, sizeof(out->tile_tok_counts));
+        memcpy(out->tile_grid_h, s->tile_grid_h, sizeof(out->tile_grid_h));
+        memcpy(out->tile_grid_w, s->tile_grid_w, sizeof(out->tile_grid_w));
         pthread_mutex_unlock(&mm->cache_mu);
         return true;
     }
@@ -1187,13 +1199,19 @@ static void mm_cache_store(TriPiMmContext *mm, const char key_hex[TRIPI_SHA256_H
     s->valid    = true;
     memcpy(s->key_hex, key_hex, TRIPI_SHA256_HEX);
     s->lru_tick = ++mm->cache_clock;
-    s->embeds   = cp;
-    s->n_tokens = res->n_tokens;
-    s->proj_dim = res->proj_dim;
-    s->img_w    = res->img_w;
-    s->img_h    = res->img_h;
-    s->n_frames = res->n_frames;
+    s->embeds     = cp;
+    s->n_tokens   = res->n_tokens;
+    s->proj_dim   = res->proj_dim;
+    s->img_w      = res->img_w;
+    s->img_h      = res->img_h;
+    s->n_frames   = res->n_frames;
+    s->slice_rows = res->slice_rows;
+    s->slice_cols = res->slice_cols;
+    s->n_tiles    = res->n_tiles;
     memcpy(s->frame_pts_us, res->frame_pts_us, sizeof(s->frame_pts_us));
+    memcpy(s->tile_tok_counts, res->tile_tok_counts, sizeof(s->tile_tok_counts));
+    memcpy(s->tile_grid_h, res->tile_grid_h, sizeof(s->tile_grid_h));
+    memcpy(s->tile_grid_w, res->tile_grid_w, sizeof(s->tile_grid_w));
     pthread_mutex_unlock(&mm->cache_mu);
 }
 
@@ -1346,6 +1364,12 @@ TriPiMmContext *tripi_mm_open(
         default_merge = 2;
         default_theta = 1000000.0f;
         ffn_act = 2; /* SiLU (SwiGLU FFN) */
+    } else if (proj_s && (strcasestr(proj_s, "minicpmv4_7") || strcasestr(proj_s, "minicpmv4_6"))) {
+        arch = TRIPI_VIS_ARCH_MINICPMV47;
+        norm_type = 0; /* LayerNorm */
+        default_merge = 4; /* 16x mode (2x2 vit_merger + 2x2 DownsampleMLP) */
+        default_theta = 10000.0f;
+        ffn_act = 0; /* GELU_TANH in SigLIP2 ViT + vit_merger FFN */
     }
 
     mm->mean[0] = mm->mean[1] = mm->mean[2] = 0.5f;
@@ -1366,11 +1390,20 @@ TriPiMmContext *tripi_mm_open(
     int FF      = (int)tripi_gguf_get_i64(g, "clip.vision.feed_forward_length", 0);
     int nh      = (int)tripi_gguf_get_i64(g, "clip.vision.attention.head_count", 0);
     int nkv     = (int)tripi_gguf_get_i64(g, "clip.vision.attention.head_count_kv", nh);
-    int ps      = (int)tripi_gguf_get_i64(g, "clip.vision.patch_size", 16);
+    int ps      = (int)tripi_gguf_get_i64(g, "clip.vision.patch_size",
+                  (arch == TRIPI_VIS_ARCH_MINICPMV47) ? 14 : 16);
     int nmerge  = (int)tripi_gguf_get_i64(g, "clip.vision.spatial_merge_size",
-                  tripi_gguf_get_i64(g, "clip.vision.projection_scale_factor", default_merge));
+                  tripi_gguf_get_i64(g, "clip.vision.projection_scale_factor",
+                  tripi_gguf_get_i64(g, "clip.vision.projector.scale_factor", default_merge)));
     int pdim    = (int)tripi_gguf_get_i64(g, "clip.vision.projection_dim", 0);
-    int img_sz  = (int)tripi_gguf_get_i64(g, "clip.vision.image_size", 240);
+    int img_sz  = (int)tripi_gguf_get_i64(g, "clip.vision.image_size",
+                  (arch == TRIPI_VIS_ARCH_MINICPMV47) ? 448 : 240);
+    int max_sl  = (int)tripi_gguf_get_i64(g, "clip.vision.max_slice_nums",
+                  (arch == TRIPI_VIS_ARCH_MINICPMV47) ? 9 : 0);
+    if (arch == TRIPI_VIS_ARCH_MINICPMV47) {
+        if (max_sl < 0) max_sl = 0;
+        if (max_sl > TRIPI_MM_MAX_TILES - 1) max_sl = TRIPI_MM_MAX_TILES - 1;
+    }
     float eps   = (float)tripi_gguf_get_f64(g, "clip.vision.attention.layer_norm_epsilon", 1e-6);
     float theta = (float)tripi_gguf_get_f64(g, "clip.vision.rope_theta", default_theta);
     if (nl <= 0 || H <= 0 || FF <= 0 || nh <= 0 || ps <= 0 || nmerge <= 0 || pdim <= 0) {
@@ -1526,11 +1559,95 @@ TriPiMmContext *tripi_mm_open(
     sp->mm_in_norm_w = mm_f32_tensor(mm, "mm.input_norm.weight");
     sp->mm_in_norm_b = mm_f32_tensor(mm, "mm.input_norm.bias");
 
+    sp->vit_merger_insert_layer = -1;
+    if (arch == TRIPI_VIS_ARCH_MINICPMV47) {
+        if (nmerge != 2 && nmerge != 4) {
+            set_err(err_buf, err_cap, "minicpmv4_7 mmproj requires scale_factor 2 or 4 (got %d)", nmerge);
+            tripi_mm_close(mm);
+            return NULL;
+        }
+        if (nmerge == 4) {
+            int ins = 6;
+            const TriPiGgufKv *kwa = tripi_gguf_find_kv(g, "clip.vision.wa_layer_indexes");
+            if (kwa && kwa->vtype == TRIPI_GGUF_TYPE_ARRAY && kwa->v.arr.count > 0) {
+                ins = (int)tripi_gguf_arr_i64(&kwa->v.arr, 0);
+            } else if (tripi_gguf_find_kv(g, "clip.vision.vit_merger_insert_layer")) {
+                ins = (int)tripi_gguf_get_i64(g, "clip.vision.vit_merger_insert_layer", 6);
+            }
+            if (ins < 0 || ins >= nl) {
+                set_err(err_buf, err_cap, "minicpmv4_7 invalid vit_merger insert_layer=%d (nl=%d)", ins, nl);
+                tripi_mm_close(mm);
+                return NULL;
+            }
+            sp->vit_merger_insert_layer = ins;
+            sp->vit_merger_ln1_w = mm_f32_tensor(mm, "v.vit_merger.ln1.weight");
+            sp->vit_merger_ln1_b = mm_f32_tensor(mm, "v.vit_merger.ln1.bias");
+            sp->vit_merger_q = mm_make_linear(mm, "v.vit_merger.attn_q.weight", "v.vit_merger.attn_q.bias");
+            sp->vit_merger_k = mm_make_linear(mm, "v.vit_merger.attn_k.weight", "v.vit_merger.attn_k.bias");
+            sp->vit_merger_v = mm_make_linear(mm, "v.vit_merger.attn_v.weight", "v.vit_merger.attn_v.bias");
+            sp->vit_merger_o = mm_make_linear(mm, "v.vit_merger.attn_out.weight", "v.vit_merger.attn_out.bias");
+            sp->vit_merger_ds_ln_w = mm_f32_tensor(mm, "v.vit_merger.ds_ln.weight");
+            sp->vit_merger_ds_ln_b = mm_f32_tensor(mm, "v.vit_merger.ds_ln.bias");
+            sp->vit_merger_ds_up   = mm_make_linear(mm, "v.vit_merger.ds_ffn_up.weight", "v.vit_merger.ds_ffn_up.bias");
+            sp->vit_merger_ds_down = mm_make_linear(mm, "v.vit_merger.ds_ffn_down.weight", "v.vit_merger.ds_ffn_down.bias");
+
+            const TriPiGgufTensor *tln1 = tripi_gguf_find_tensor(g, "v.vit_merger.ln1.weight");
+            const TriPiGgufTensor *tdln = tripi_gguf_find_tensor(g, "v.vit_merger.ds_ln.weight");
+            const TriPiGgufTensor *tq = tripi_gguf_find_tensor(g, "v.vit_merger.attn_q.weight");
+            const TriPiGgufTensor *tk = tripi_gguf_find_tensor(g, "v.vit_merger.attn_k.weight");
+            const TriPiGgufTensor *tv = tripi_gguf_find_tensor(g, "v.vit_merger.attn_v.weight");
+            const TriPiGgufTensor *to = tripi_gguf_find_tensor(g, "v.vit_merger.attn_out.weight");
+            const TriPiGgufTensor *tu = tripi_gguf_find_tensor(g, "v.vit_merger.ds_ffn_up.weight");
+            const TriPiGgufTensor *td = tripi_gguf_find_tensor(g, "v.vit_merger.ds_ffn_down.weight");
+            if (!sp->vit_merger_ln1_w || !sp->vit_merger_ds_ln_w ||
+                !tln1 || tln1->dims[0] != (uint64_t)H ||
+                !tdln || tdln->dims[0] != (uint64_t)(4 * H) ||
+                !tq || !tk || !tv || !to || !tu || !td ||
+                tq->dims[0] != (uint64_t)H || tq->dims[1] != (uint64_t)H ||
+                tk->dims[0] != (uint64_t)H || tk->dims[1] != (uint64_t)H ||
+                tv->dims[0] != (uint64_t)H || tv->dims[1] != (uint64_t)H ||
+                to->dims[0] != (uint64_t)H || to->dims[1] != (uint64_t)H ||
+                tu->dims[0] != (uint64_t)(4 * H) || tu->dims[1] == 0 ||
+                td->dims[0] != tu->dims[1] || td->dims[1] != (uint64_t)H) {
+                set_err(err_buf, err_cap, "minicpmv4_7 mmproj missing or mismatched v.vit_merger.* tensors");
+                tripi_mm_close(mm);
+                return NULL;
+            }
+            sp->vit_merger_ff = (int)tu->dims[1];
+        }
+        const TriPiGgufTensor *tmin = tripi_gguf_find_tensor(g, "mm.input_norm.weight");
+        if (tmin && tmin->dims[0] != (uint64_t)(4 * H)) {
+            set_err(err_buf, err_cap, "minicpmv4_7 mmproj mm.input_norm.weight length mismatch");
+            tripi_mm_close(mm);
+            return NULL;
+        }
+    }
+
     if (arch == TRIPI_VIS_ARCH_GEMMA4V) {
         sp->mm0         = mm_make_linear(mm, "mm.input_projection.weight", "");
         sp->mm0_out_dim = pdim;
+    } else if (arch == TRIPI_VIS_ARCH_MINICPMV47 && tripi_gguf_find_tensor(g, "mm.up.weight")) {
+        const TriPiGgufTensor *mup = tripi_gguf_find_tensor(g, "mm.up.weight");
+        const TriPiGgufTensor *mdn = tripi_gguf_find_tensor(g, "mm.down.weight");
+        if (!mup || !mdn || mup->dims[0] != (uint64_t)(4 * H) ||
+            mdn->dims[0] != mup->dims[1] || mdn->dims[1] != (uint64_t)pdim) {
+            set_err(err_buf, err_cap, "minicpmv4_7 mmproj missing or mismatched mm.up/mm.down projector tensors");
+            tripi_mm_close(mm);
+            return NULL;
+        }
+        sp->mm0         = mm_make_linear(mm, "mm.up.weight", "mm.up.bias");
+        sp->mm0_out_dim = (int)mup->dims[1];
+        sp->mm2         = mm_make_linear(mm, "mm.down.weight", "mm.down.bias");
     } else if (tripi_gguf_find_tensor(g, "mm.0.weight")) {
         const TriPiGgufTensor *m0 = tripi_gguf_find_tensor(g, "mm.0.weight");
+        const TriPiGgufTensor *m2 = tripi_gguf_find_tensor(g, "mm.2.weight");
+        if (arch == TRIPI_VIS_ARCH_MINICPMV47 &&
+            (!m0 || !m2 || m0->dims[0] != (uint64_t)(4 * H) ||
+             m2->dims[0] != m0->dims[1] || m2->dims[1] != (uint64_t)pdim)) {
+            set_err(err_buf, err_cap, "minicpmv4_7 mmproj missing or mismatched mm.0/mm.2 projector tensors");
+            tripi_mm_close(mm);
+            return NULL;
+        }
         sp->mm0         = mm_make_linear(mm, "mm.0.weight", "mm.0.bias");
         sp->mm0_out_dim = (int)m0->dims[1];
         const TriPiGgufTensor *m1 = tripi_gguf_find_tensor(g, "mm.1.weight");
@@ -1538,8 +1655,8 @@ TriPiMmContext *tripi_mm_open(
             sp->mm1         = mm_make_linear(mm, "mm.1.weight", "mm.1.bias");
             sp->mm1_out_dim = (int)m1->dims[1];
         }
-        if (tripi_gguf_find_tensor(g, "mm.2.weight")) sp->mm2 = mm_make_linear(mm, "mm.2.weight", "mm.2.bias");
-    } else if (tripi_gguf_find_tensor(g, "mm.1.weight")) {
+        if (m2) sp->mm2 = mm_make_linear(mm, "mm.2.weight", "mm.2.bias");
+    } else if (arch != TRIPI_VIS_ARCH_MINICPMV47 && tripi_gguf_find_tensor(g, "mm.1.weight")) {
         const TriPiGgufTensor *m1 = tripi_gguf_find_tensor(g, "mm.1.weight");
         sp->mm0         = mm_make_linear(mm, "mm.1.weight", "mm.1.bias");
         sp->mm0_out_dim = (int)m1->dims[1];
@@ -1561,6 +1678,11 @@ TriPiMmContext *tripi_mm_open(
         !sp->mm2.w && sp->mm0_out_dim != pdim) {
         set_err(err_buf, err_cap, "mmproj missing mm.2 weight and mm.0 out_dim (%d) != proj_dim (%d)",
                 sp->mm0_out_dim, pdim);
+        tripi_mm_close(mm);
+        return NULL;
+    }
+    if (arch == TRIPI_VIS_ARCH_MINICPMV47 && !sp->mm2.w) {
+        set_err(err_buf, err_cap, "minicpmv4_7 mmproj missing required mm.down/mm.2 projector weight");
         tripi_mm_close(mm);
         return NULL;
     }
@@ -1592,8 +1714,9 @@ TriPiMmContext *tripi_mm_open(
     mm->info.n_heads    = nh;
     mm->info.patch_size = ps;
     mm->info.n_merge    = nmerge;
-    mm->info.proj_dim   = pdim;
-    mm->info.image_size = img_sz;
+    mm->info.proj_dim       = pdim;
+    mm->info.image_size     = img_sz;
+    mm->info.max_slice_nums = max_sl;
 
     char fp_hex[TRIPI_SHA256_HEX];
     if (tripi_sha256_file_fast(mmproj_path, fp_hex) == 0) {
@@ -1665,6 +1788,7 @@ static void muse_glimmer_grid_size(int src_w, int src_h, int step, int max_token
     if (out_h) *out_h = gy * step;
 }
 
+
 void tripi_mm_qwen3vl_grid_size(int src_w, int src_h, int step, int max_tokens, int *out_w, int *out_h) {
     if (step <= 0) step = 32;
     if (max_tokens < 1) max_tokens = 576;
@@ -1689,6 +1813,7 @@ void tripi_mm_qwen3vl_grid_size(int src_w, int src_h, int step, int max_tokens, 
     if (out_w) *out_w = gx * step;
     if (out_h) *out_h = gy * step;
 }
+
 
 void tripi_mm_lfm3vl_grid_size(int src_w, int src_h, int step, int min_tokens, int max_tokens, int *out_w, int *out_h) {
     if (step <= 0) step = 32;
@@ -1721,6 +1846,419 @@ void tripi_mm_lfm3vl_grid_size(int src_w, int src_h, int step, int min_tokens, i
     if (out_h) *out_h = gy * step;
 }
 
+/* Round-half-to-even matching Python 3 round() and torch.round() independently of FPU mode */
+static int minicpm_round_even(double x) {
+    double fl = floor(x);
+    double frac = x - fl;
+    if (frac > 0.5) return (int)fl + 1;
+    if (frac < 0.5) return (int)fl;
+    int fli = (int)fl;
+    return (fli & 1) ? (fli + 1) : fli;
+}
+
+static int minicpm_ensure_divide(double length, int divisor) {
+    int q = minicpm_round_even(length / (double)divisor);
+    int v = q * divisor;
+    return (v < divisor) ? divisor : v;
+}
+
+static void minicpm_find_best_resize(double h, double w, int scale_res, int ps, int mf,
+                                     bool allow_upscale, int *out_h, int *out_w) {
+    if ((h * w > (double)scale_res * (double)scale_res) || allow_upscale) {
+        double ar = w / h;
+        h = (double)(int)((double)scale_res / sqrt(ar));
+        w = (double)(int)(h * ar);
+    }
+    int div = ps * mf;
+    *out_w = minicpm_ensure_divide(w, div);
+    *out_h = minicpm_ensure_divide(h, div);
+}
+
+void tripi_mm_minicpmv_slice_plan(
+    int src_w, int src_h, int scale_resolution, int patch_size,
+    int merge_factor, int max_slice_nums, bool slice_mode,
+    TriPiMinicpmSlicePlan *out
+) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (src_w <= 0) src_w = 1;
+    if (src_h <= 0) src_h = 1;
+    if (scale_resolution <= 0) scale_resolution = 448;
+    if (patch_size <= 0) patch_size = 14;
+    if (merge_factor != 2 && merge_factor != 4) merge_factor = 4;
+    if (max_slice_nums < 0) max_slice_nums = 0;
+    if (max_slice_nums > TRIPI_MM_MAX_TILES - 1) max_slice_nums = TRIPI_MM_MAX_TILES - 1;
+
+    int best_rows = 0, best_cols = 0;
+    if (slice_mode && max_slice_nums >= 2) {
+        double log_ratio = log((double)src_w / (double)src_h);
+        double ratio = ((double)src_w * (double)src_h) /
+                       ((double)scale_resolution * (double)scale_resolution);
+        int multiple = (int)ceil(ratio);
+        if (multiple > max_slice_nums) multiple = max_slice_nums;
+        if (multiple > 1) {
+            double min_err = 1e300;
+            best_rows = 1;
+            best_cols = 1;
+            int cand[3] = { multiple - 1, multiple, multiple + 1 };
+            for (int ci = 0; ci < 3; ci++) {
+                int ns = cand[ci];
+                if (ns <= 1 || ns > max_slice_nums) continue;
+                for (int nr = 1; nr <= ns; nr++) {
+                    if ((ns % nr) != 0) continue;
+                    int nc = ns / nr;
+                    double err = fabs(log_ratio - log((double)nc / (double)nr));
+                    if (err < min_err) {
+                        min_err = err;
+                        best_rows = nr;
+                        best_cols = nc;
+                    } else if (err == min_err && nr > best_rows) {
+                        best_rows = nr;
+                        best_cols = nc;
+                    }
+                }
+            }
+            if (best_rows * best_cols <= 1) { best_rows = 0; best_cols = 0; }
+        }
+    }
+
+    int ov_h = 0, ov_w = 0;
+    minicpm_find_best_resize((double)src_h, (double)src_w, scale_resolution, patch_size,
+                             merge_factor, (best_rows == 0), &ov_h, &ov_w);
+    out->overview_w = ov_w;
+    out->overview_h = ov_h;
+
+    if (best_rows > 0 && best_cols > 0) {
+        int ref_w = minicpm_ensure_divide((double)src_w, best_cols);
+        int ref_h = minicpm_ensure_divide((double)src_h, best_rows);
+        int sl_h = 0, sl_w = 0;
+        minicpm_find_best_resize((double)ref_h / (double)best_rows,
+                                 (double)ref_w / (double)best_cols,
+                                 scale_resolution, patch_size, merge_factor,
+                                 true, &sl_h, &sl_w);
+        out->slice_rows = best_rows;
+        out->slice_cols = best_cols;
+        out->slice_w    = sl_w;
+        out->slice_h    = sl_h;
+        out->refine_w   = sl_w * best_cols;
+        out->refine_h   = sl_h * best_rows;
+    }
+}
+
+/* Pillow-compatible separable Keys bicubic (a = -0.5, antialiased downscale) RGB8 resizer */
+static inline double pil_bicubic_weight(double x) {
+    if (x < 0.0) x = -x;
+    if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
+    if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * (-0.5);
+    return 0.0;
+}
+
+static inline uint8_t pil_clamp_u8(double v) {
+    int iv = (int)floor(v + 0.5);
+    if (iv < 0) return 0;
+    if (iv > 255) return 255;
+    return (uint8_t)iv;
+}
+
+typedef struct {
+    int     ksize;
+    int    *bounds; /* [2 * out_size]: (xmin, count) */
+    double *coeffs; /* [out_size * ksize] */
+} PilResampleCoeffs;
+
+static int pil_precompute_bicubic(int in_size, int out_size, PilResampleCoeffs *c) {
+    memset(c, 0, sizeof(*c));
+    double scale = (double)in_size / (double)out_size;
+    double filterscale = (scale < 1.0) ? 1.0 : scale;
+    double support = 2.0 * filterscale;
+    int ksize = (int)ceil(support) * 2 + 1;
+    if (ksize < 1) ksize = 1;
+    c->ksize  = ksize;
+    c->bounds = (int *)calloc((size_t)out_size * 2u, sizeof(int));
+    c->coeffs = (double *)calloc((size_t)out_size * (size_t)ksize, sizeof(double));
+    if (!c->bounds || !c->coeffs) {
+        free(c->bounds); free(c->coeffs);
+        memset(c, 0, sizeof(*c));
+        return -ENOMEM;
+    }
+    double ss = 1.0 / filterscale;
+    for (int xx = 0; xx < out_size; xx++) {
+        double center = ((double)xx + 0.5) * scale;
+        int xmin = (int)(center - support + 0.5);
+        if (xmin < 0) xmin = 0;
+        int xmax = (int)(center + support + 0.5);
+        if (xmax > in_size) xmax = in_size;
+        int count = xmax - xmin;
+        if (count > ksize) count = ksize;
+        if (count < 1) { xmin = (xmin >= in_size) ? (in_size - 1) : xmin; count = 1; }
+        double *k = c->coeffs + (size_t)xx * (size_t)ksize;
+        double sum = 0.0;
+        for (int x = 0; x < count; x++) {
+            double w = pil_bicubic_weight(((double)(xmin + x) + 0.5 - center) * ss);
+            k[x] = w;
+            sum += w;
+        }
+        if (fabs(sum) > 1e-12) {
+            double inv = 1.0 / sum;
+            for (int x = 0; x < count; x++) k[x] *= inv;
+        } else {
+            k[0] = 1.0;
+            count = 1;
+        }
+        c->bounds[xx * 2 + 0] = xmin;
+        c->bounds[xx * 2 + 1] = count;
+    }
+    return 0;
+}
+
+static void pil_resample_coeffs_free(PilResampleCoeffs *c) {
+    free(c->bounds);
+    free(c->coeffs);
+    memset(c, 0, sizeof(*c));
+}
+
+static int pil_bicubic_resize_rgb8(const uint8_t *src, int src_w, int src_h, int src_stride,
+                                   uint8_t *dst, int dst_w, int dst_h) {
+    if (src_w == dst_w && src_h == dst_h) {
+        for (int y = 0; y < dst_h; y++) {
+            memcpy(dst + (size_t)y * (size_t)dst_w * 3u,
+                   src + (size_t)y * (size_t)src_stride,
+                   (size_t)dst_w * 3u);
+        }
+        return 0;
+    }
+    PilResampleCoeffs ch, cv;
+    if (pil_precompute_bicubic(src_w, dst_w, &ch) != 0) return -ENOMEM;
+    if (pil_precompute_bicubic(src_h, dst_h, &cv) != 0) {
+        pil_resample_coeffs_free(&ch);
+        return -ENOMEM;
+    }
+    uint8_t *tmp = (uint8_t *)malloc((size_t)src_h * (size_t)dst_w * 3u);
+    if (!tmp) {
+        pil_resample_coeffs_free(&ch);
+        pil_resample_coeffs_free(&cv);
+        return -ENOMEM;
+    }
+    /* Horizontal pass: [src_h, src_w, 3] -> [src_h, dst_w, 3] */
+    for (int y = 0; y < src_h; y++) {
+        const uint8_t *srow = src + (size_t)y * (size_t)src_stride;
+        uint8_t       *trow = tmp + (size_t)y * (size_t)dst_w * 3u;
+        for (int xx = 0; xx < dst_w; xx++) {
+            int xmin  = ch.bounds[xx * 2 + 0];
+            int count = ch.bounds[xx * 2 + 1];
+            const double *k = ch.coeffs + (size_t)xx * (size_t)ch.ksize;
+            double r = 0.0, g = 0.0, b = 0.0;
+            for (int i = 0; i < count; i++) {
+                const uint8_t *p = srow + (size_t)(xmin + i) * 3u;
+                double w = k[i];
+                r += (double)p[0] * w;
+                g += (double)p[1] * w;
+                b += (double)p[2] * w;
+            }
+            trow[(size_t)xx * 3u + 0u] = pil_clamp_u8(r);
+            trow[(size_t)xx * 3u + 1u] = pil_clamp_u8(g);
+            trow[(size_t)xx * 3u + 2u] = pil_clamp_u8(b);
+        }
+    }
+    /* Vertical pass: [src_h, dst_w, 3] -> [dst_h, dst_w, 3] */
+    const size_t tstride = (size_t)dst_w * 3u;
+    for (int yy = 0; yy < dst_h; yy++) {
+        int ymin  = cv.bounds[yy * 2 + 0];
+        int count = cv.bounds[yy * 2 + 1];
+        const double *k = cv.coeffs + (size_t)yy * (size_t)cv.ksize;
+        uint8_t *drow = dst + (size_t)yy * tstride;
+        for (int xx = 0; xx < dst_w; xx++) {
+            double r = 0.0, g = 0.0, b = 0.0;
+            size_t xo = (size_t)xx * 3u;
+            for (int i = 0; i < count; i++) {
+                const uint8_t *p = tmp + (size_t)(ymin + i) * tstride + xo;
+                double w = k[i];
+                r += (double)p[0] * w;
+                g += (double)p[1] * w;
+                b += (double)p[2] * w;
+            }
+            drow[xo + 0u] = pil_clamp_u8(r);
+            drow[xo + 1u] = pil_clamp_u8(g);
+            drow[xo + 2u] = pil_clamp_u8(b);
+        }
+    }
+    free(tmp);
+    pil_resample_coeffs_free(&ch);
+    pil_resample_coeffs_free(&cv);
+    return 0;
+}
+
+static void rgb8_crop_to_chw_f32(const uint8_t *rgb, int stride, int x0, int y0, int w, int h,
+                                 const float mean[3], const float std[3], float *chw) {
+    const float inv0 = 1.0f / (255.0f * std[0]);
+    const float inv1 = 1.0f / (255.0f * std[1]);
+    const float inv2 = 1.0f / (255.0f * std[2]);
+    const float off0 = -mean[0] / std[0];
+    const float off1 = -mean[1] / std[1];
+    const float off2 = -mean[2] / std[2];
+    const size_t plane = (size_t)w * (size_t)h;
+    float *c0 = chw;
+    float *c1 = chw + plane;
+    float *c2 = chw + 2u * plane;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = rgb + (size_t)(y0 + y) * (size_t)stride + (size_t)x0 * 3u;
+        size_t ro = (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            c0[ro + (size_t)x] = (float)row[(size_t)x * 3u + 0u] * inv0 + off0;
+            c1[ro + (size_t)x] = (float)row[(size_t)x * 3u + 1u] * inv1 + off1;
+            c2[ro + (size_t)x] = (float)row[(size_t)x * 3u + 2u] * inv2 + off2;
+        }
+    }
+}
+
+static int mm_encode_rgb8_minicpmv47(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int src_h, int src_stride,
+                                     int target_w, int target_h, TriPiMmEncodeResult *out,
+                                     char *err_buf, size_t err_cap) {
+    const int ps     = mm->info.patch_size;
+    const int nmerge = mm->info.n_merge;
+    const int step   = ps * nmerge;
+    const int pdim   = mm->info.proj_dim;
+    if (step <= 0 || pdim <= 0) {
+        set_err(err_buf, err_cap, "invalid minicpmv4_7 projector geometry");
+        return -EINVAL;
+    }
+    const int stride = (src_stride > 0) ? src_stride : (src_w * 3);
+
+    TriPiMinicpmSlicePlan plan;
+    if (target_w <= 0 && target_h <= 0) {
+        int scale_res = (mm->default_vision_size > 0) ? mm->default_vision_size : 448;
+        tripi_mm_minicpmv_slice_plan(src_w, src_h, scale_res, ps, nmerge,
+                                     mm->info.max_slice_nums, (mm->info.max_slice_nums > 0), &plan);
+    } else {
+        memset(&plan, 0, sizeof(plan));
+        tripi_mm_align_resolution(mm, target_w, target_h, &plan.overview_w, &plan.overview_h);
+    }
+
+    const int n_slices = (plan.slice_rows > 0 && plan.slice_cols > 0) ? (plan.slice_rows * plan.slice_cols) : 0;
+    const int n_tiles  = 1 + n_slices;
+    if (n_tiles > TRIPI_MM_MAX_TILES) {
+        set_err(err_buf, err_cap, "minicpmv4_7 tile count %d exceeds limit %d", n_tiles, TRIPI_MM_MAX_TILES);
+        return -EINVAL;
+    }
+
+    const int ov_gx = plan.overview_w / step;
+    const int ov_gy = plan.overview_h / step;
+    const int ov_toks = ov_gx * ov_gy;
+    const int sl_gx = (n_slices > 0) ? (plan.slice_w / step) : 0;
+    const int sl_gy = (n_slices > 0) ? (plan.slice_h / step) : 0;
+    const int sl_toks = sl_gx * sl_gy;
+    const int total_toks = ov_toks + n_slices * sl_toks;
+    if (ov_toks <= 0 || total_toks <= 0) {
+        set_err(err_buf, err_cap, "invalid minicpmv4_7 token count (%d)", total_toks);
+        return -EINVAL;
+    }
+
+    uint64_t emb_elems = 0ULL;
+    if (__builtin_mul_overflow((uint64_t)total_toks, (uint64_t)pdim, &emb_elems) ||
+        emb_elems > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        set_err(err_buf, err_cap, "minicpmv4_7 embedding buffer size overflow");
+        return -EINVAL;
+    }
+    float *emb = (float *)aligned64_alloc((size_t)emb_elems * sizeof(float));
+    if (!emb) return -ENOMEM;
+
+    double prep_ms = 0.0, enc_ms = 0.0;
+    int written_toks = 0;
+
+    /* Tile 0: overview image (PIL bicubic resize -> normalize -> ViT encode) */
+    {
+        double tp0 = mono_sec();
+        uint8_t *ov_rgb = (uint8_t *)malloc((size_t)plan.overview_w * (size_t)plan.overview_h * 3u);
+        float   *ov_chw = (float *)aligned64_alloc(3u * (size_t)plan.overview_w * (size_t)plan.overview_h * sizeof(float));
+        if (!ov_rgb || !ov_chw) {
+            free(ov_rgb); free(ov_chw); free(emb);
+            return -ENOMEM;
+        }
+        int rrc = pil_bicubic_resize_rgb8(rgb, src_w, src_h, stride, ov_rgb, plan.overview_w, plan.overview_h);
+        if (rrc == 0) {
+            rgb8_crop_to_chw_f32(ov_rgb, plan.overview_w * 3, 0, 0, plan.overview_w, plan.overview_h,
+                                 mm->mean, mm->std, ov_chw);
+        }
+        free(ov_rgb);
+        prep_ms += (mono_sec() - tp0) * 1e3;
+        if (rrc != 0) { free(ov_chw); free(emb); return rrc; }
+
+        pthread_mutex_lock(&mm->mu);
+        double te0 = mono_sec();
+        int nt = mm->fn_vis_encode(&mm->spec, ov_chw, plan.overview_w, plan.overview_h, emb, ov_toks);
+        enc_ms += (mono_sec() - te0) * 1e3;
+        pthread_mutex_unlock(&mm->mu);
+        free(ov_chw);
+        if (nt != ov_toks) {
+            free(emb);
+            set_err(err_buf, err_cap, "tripi_vision_encode overview failed (got %d, expected %d)", nt, ov_toks);
+            return (nt < 0) ? nt : -EIO;
+        }
+        out->tile_tok_counts[0] = nt;
+        out->tile_grid_h[0]     = ov_gy;
+        out->tile_grid_w[0]     = ov_gx;
+        written_toks += nt;
+    }
+
+    /* Tiles 1..n_slices: single refined PIL bicubic resize + row-major crops */
+    if (n_slices > 0) {
+        double tp0 = mono_sec();
+        uint8_t *ref_rgb = (uint8_t *)malloc((size_t)plan.refine_w * (size_t)plan.refine_h * 3u);
+        float   *sl_chw  = (float *)aligned64_alloc(3u * (size_t)plan.slice_w * (size_t)plan.slice_h * sizeof(float));
+        if (!ref_rgb || !sl_chw) {
+            free(ref_rgb); free(sl_chw); free(emb);
+            return -ENOMEM;
+        }
+        int rrc = pil_bicubic_resize_rgb8(rgb, src_w, src_h, stride, ref_rgb, plan.refine_w, plan.refine_h);
+        prep_ms += (mono_sec() - tp0) * 1e3;
+        if (rrc != 0) { free(ref_rgb); free(sl_chw); free(emb); return rrc; }
+
+        int ti = 1;
+        for (int r = 0; r < plan.slice_rows; r++) {
+            for (int c = 0; c < plan.slice_cols; c++, ti++) {
+                double tps = mono_sec();
+                rgb8_crop_to_chw_f32(ref_rgb, plan.refine_w * 3,
+                                     c * plan.slice_w, r * plan.slice_h,
+                                     plan.slice_w, plan.slice_h,
+                                     mm->mean, mm->std, sl_chw);
+                prep_ms += (mono_sec() - tps) * 1e3;
+
+                pthread_mutex_lock(&mm->mu);
+                double te0 = mono_sec();
+                int nt = mm->fn_vis_encode(&mm->spec, sl_chw, plan.slice_w, plan.slice_h,
+                                           emb + (size_t)written_toks * (size_t)pdim, sl_toks);
+                enc_ms += (mono_sec() - te0) * 1e3;
+                pthread_mutex_unlock(&mm->mu);
+                if (nt != sl_toks) {
+                    free(ref_rgb); free(sl_chw); free(emb);
+                    set_err(err_buf, err_cap, "tripi_vision_encode slice %d failed (got %d, expected %d)",
+                            ti, nt, sl_toks);
+                    return (nt < 0) ? nt : -EIO;
+                }
+                out->tile_tok_counts[ti] = nt;
+                out->tile_grid_h[ti]     = sl_gy;
+                out->tile_grid_w[ti]     = sl_gx;
+                written_toks += nt;
+            }
+        }
+        free(ref_rgb);
+        free(sl_chw);
+    }
+
+    out->embeds     = emb;
+    out->n_tokens   = written_toks;
+    out->proj_dim   = pdim;
+    out->img_w      = plan.overview_w;
+    out->img_h      = plan.overview_h;
+    out->n_frames   = 1;
+    out->slice_rows = plan.slice_rows;
+    out->slice_cols = plan.slice_cols;
+    out->n_tiles    = n_tiles;
+    out->prep_ms    = prep_ms;
+    out->encode_ms  = enc_ms;
+    return 0;
+}
+
 int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int src_h, int src_stride,
                          int target_w, int target_h, TriPiMmEncodeResult *out,
                          char *err_buf, size_t err_cap) {
@@ -1730,6 +2268,10 @@ int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int 
         return -EINVAL;
     }
     memset(out, 0, sizeof(*out));
+    if (mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47) {
+        return mm_encode_rgb8_minicpmv47(mm, rgb, src_w, src_h, src_stride,
+                                         target_w, target_h, out, err_buf, err_cap);
+    }
     int tw = 0, th = 0;
     int step = mm->info.patch_size * mm->info.n_merge;
     if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && target_w <= 0 && target_h <= 0) {
@@ -1819,7 +2361,8 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
 
     const bool auto_aspect = ((mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER ||
                                mm->info.arch == TRIPI_VIS_ARCH_QWEN3VL ||
-                               mm->info.arch == TRIPI_VIS_ARCH_LFM3VL) &&
+                               mm->info.arch == TRIPI_VIS_ARCH_LFM3VL ||
+                               mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47) &&
                               target_w <= 0 && target_h <= 0);
     int tw = 0, th = 0;
     if (!auto_aspect) {
@@ -1833,9 +2376,11 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     tripi_sha256_update(&sh, mm->info.mmproj_fp, strlen(mm->info.mmproj_fp));
     if (auto_aspect) {
         int def = mm->default_vision_size;
+        int msl = mm->info.max_slice_nums;
         tripi_sha256_update(&sh, &target_w, sizeof(target_w));
         tripi_sha256_update(&sh, &target_h, sizeof(target_h));
         tripi_sha256_update(&sh, &def, sizeof(def));
+        tripi_sha256_update(&sh, &msl, sizeof(msl));
     } else {
         tripi_sha256_update(&sh, &tw, sizeof(tw));
         tripi_sha256_update(&sh, &th, sizeof(th));
@@ -2224,6 +2769,14 @@ int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     out->img_w      = tw;
     out->img_h      = th;
     out->n_frames   = got_frames;
+    if (mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47) {
+        out->n_tiles = (got_frames <= TRIPI_MM_MAX_TILES) ? got_frames : TRIPI_MM_MAX_TILES;
+        for (int fi = 0; fi < out->n_tiles; fi++) {
+            out->tile_tok_counts[fi] = toks_per_frame;
+            out->tile_grid_h[fi]     = th / step;
+            out->tile_grid_w[fi]     = tw / step;
+        }
+    }
     out->used_vpu   = true;
     out->vpu_ms     = pctx.vpu_ms;
     out->prep_ms    = tot_prep_ms;
@@ -2330,6 +2883,10 @@ static int detail_target_size(const TriPiMmContext *mm, const char *detail, int 
         if (detail && strcasecmp(detail, "high") == 0) return 768;
         return 0; /* Preserve aspect ratio up to default_vision_size (512) via tripi_mm_lfm3vl_grid_size */
     }
+    if (mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47) {
+        if (detail && strcasecmp(detail, "low") == 0) return 448; /* Overview-only 8x8=64 tokens */
+        return 0; /* Auto LLaVA-UHD slicing + overview via tripi_mm_minicpmv_slice_plan */
+    }
     if (detail && strcasecmp(detail, "low") == 0)  return 192;
     if (detail && strcasecmp(detail, "high") == 0) return 384;
     return mm->default_vision_size;
@@ -2374,6 +2931,8 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
     size_t vis_tok_cap = 0;
     int    vis_tok_len = 0;
     int    pdim = mm ? mm->info.proj_dim : 0;
+    const bool join_newline = (mm && mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47);
+    out->vis_arch = mm ? mm->info.arch : 0;
 
     for (size_t i = 0; i < nm; i++) {
         const TriPiJson *m = jmsgs->v.arr.items[i];
@@ -2396,6 +2955,7 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
         /* Preserve exact interleaved order of text and media content items */
         TriPiJsonBuf sb;
         tripi_jb_init(&sb, 256);
+        int part_count = 0;
         for (size_t k = 0; k < jc->v.arr.len; k++) {
             const TriPiJson *it = jc->v.arr.items[k];
             if (!it || it->type != TRIPI_JSON_OBJECT) continue;
@@ -2403,7 +2963,9 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
             if (strcmp(ty, "text") == 0 || strcmp(ty, "input_text") == 0) {
                 const TriPiJson *jt = tripi_json_get(it, "text");
                 if (jt && jt->type == TRIPI_JSON_STRING && jt->v.str.len > 0) {
+                    if (join_newline && part_count > 0) tripi_jb_putc(&sb, '\n');
                     tripi_jb_raw(&sb, jt->v.str.s, jt->v.str.len);
+                    part_count++;
                 }
             } else if (is_image_item_type(ty) || is_video_item_type(ty)) {
                 if (out->n_items >= TRIPI_MM_MAX_ITEMS) {
@@ -2492,9 +3054,20 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
                          "__TRIPI_MM_ITEM_%d__", item_idx);
                 int nf = (eres.n_frames > 0 && eres.n_frames <= TRIPI_MM_MAX_FRAMES) ? eres.n_frames : 1;
                 out->item_n_frames[item_idx] = nf;
+                out->item_is_video[item_idx] = is_vid;
                 int per_f = eres.n_tokens / nf;
                 for (int fi = 0; fi < nf; fi++) {
                     out->item_tok_counts[item_idx][fi] = (fi == nf - 1) ? (eres.n_tokens - per_f * (nf - 1)) : per_f;
+                }
+                out->item_slice_rows[item_idx] = eres.slice_rows;
+                out->item_slice_cols[item_idx] = eres.slice_cols;
+                out->item_n_tiles[item_idx]    = eres.n_tiles;
+                if (eres.n_tiles > 0 && eres.n_tiles <= TRIPI_MM_MAX_TILES) {
+                    for (int ti = 0; ti < eres.n_tiles; ti++) {
+                        out->item_tile_tok_counts[item_idx][ti] = eres.tile_tok_counts[ti];
+                        out->item_tile_grid_h[item_idx][ti]     = eres.tile_grid_h[ti];
+                        out->item_tile_grid_w[item_idx][ti]     = eres.tile_grid_w[ti];
+                    }
                 }
                 if (is_vid) out->n_video_frames += nf;
                 else        out->n_images++;
@@ -2505,7 +3078,9 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
                 out->encode_ms += eres.encode_ms;
                 tripi_mm_encode_result_free(&eres);
 
+                if (join_newline && part_count > 0) tripi_jb_putc(&sb, '\n');
                 tripi_jb_puts(&sb, out->markers[item_idx]);
+                part_count++;
             }
         }
         char *owned = sb.buf;
@@ -2527,9 +3102,18 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
         tripi_sha256_update(&sh, &vis_tok_len, sizeof(vis_tok_len));
         tripi_sha256_update(&sh, &pdim, sizeof(pdim));
         tripi_sha256_update(&sh, vis_buf, (size_t)vis_tok_len * (size_t)pdim * sizeof(float));
+        tripi_sha256_update(&sh, &out->vis_arch, sizeof(out->vis_arch));
         for (int i = 0; i < out->n_items; i++) {
             tripi_sha256_update(&sh, &out->item_n_frames[i], sizeof(int));
             tripi_sha256_update(&sh, out->item_tok_counts[i], (size_t)out->item_n_frames[i] * sizeof(int));
+            tripi_sha256_update(&sh, &out->item_slice_rows[i], sizeof(int));
+            tripi_sha256_update(&sh, &out->item_slice_cols[i], sizeof(int));
+            tripi_sha256_update(&sh, &out->item_n_tiles[i], sizeof(int));
+            if (out->item_n_tiles[i] > 0 && out->item_n_tiles[i] <= TRIPI_MM_MAX_TILES) {
+                tripi_sha256_update(&sh, out->item_tile_tok_counts[i], (size_t)out->item_n_tiles[i] * sizeof(int));
+                tripi_sha256_update(&sh, out->item_tile_grid_h[i], (size_t)out->item_n_tiles[i] * sizeof(int));
+                tripi_sha256_update(&sh, out->item_tile_grid_w[i], (size_t)out->item_n_tiles[i] * sizeof(int));
+            }
         }
         uint8_t dig[TRIPI_SHA256_BYTES];
         char hex[TRIPI_SHA256_HEX];
@@ -2615,6 +3199,86 @@ int tripi_mm_apply_prism_inverse_hadamard(const TriPiGguf *gguf, float *embs, in
     return 1;
 }
 
+typedef struct {
+    int32_t img_start;
+    int32_t img_end;
+    int32_t slice_start;
+    int32_t slice_end;
+    int32_t id_start;
+    int32_t id_end;
+    int32_t img_pad;
+    int32_t vid_pad;
+    int32_t nl_id;
+} MinicpmVisTokens;
+
+static void resolve_minicpm_tokens(const TriPiTokenizer *tok, MinicpmVisTokens *out) {
+    out->img_start   = find_tok_id(tok, "<image>",      248078);
+    out->img_end     = find_tok_id(tok, "</image>",     248079);
+    out->slice_start = find_tok_id(tok, "<slice>",      248088);
+    out->slice_end   = find_tok_id(tok, "</slice>",     248089);
+    out->id_start    = find_tok_id(tok, "<image_id>",   248090);
+    out->id_end      = find_tok_id(tok, "</image_id>",  248091);
+    out->img_pad     = find_tok_id(tok, "<|image_pad|>", 248056);
+    out->vid_pad     = find_tok_id(tok, "<|video_pad|>", 248057);
+    int32_t *nl_ids = NULL;
+    int32_t nl_n = tok ? tripi_tok_encode(tok, "\n", 1u, 0, true, &nl_ids) : 0;
+    out->nl_id = (nl_n > 0 && nl_ids) ? nl_ids[0] : 198;
+    free(nl_ids);
+}
+
+int32_t tripi_mm_count_item_tokens(
+    const TriPiTokenizer *tok,
+    const TriPiMmPrepared *prep,
+    int item_idx,
+    int image_local_idx
+) {
+    if (!prep || item_idx < 0 || item_idx >= prep->n_items) return 0;
+    if (prep->vis_arch != TRIPI_VIS_ARCH_MINICPMV47) {
+        int32_t tot = 0;
+        for (int fi = 0; fi < prep->item_n_frames[item_idx]; fi++) {
+            tot += 1 + prep->item_tok_counts[item_idx][fi] + 1;
+        }
+        return tot;
+    }
+    if (prep->item_is_video[item_idx]) {
+        int32_t tot = 0;
+        for (int fi = 0; fi < prep->item_n_frames[item_idx]; fi++) {
+            tot += 1 + prep->item_tok_counts[item_idx][fi] + 1;
+        }
+        return tot;
+    }
+    int32_t tot = 0;
+    char idx_s[16];
+    int ilen = snprintf(idx_s, sizeof(idx_s), "%d", image_local_idx);
+    int32_t *idx_ids = NULL;
+    int32_t n_idx = (tok && ilen > 0) ? tripi_tok_encode(tok, idx_s, (size_t)ilen, 0, true, &idx_ids) : 1;
+    free(idx_ids);
+    if (n_idx < 1) n_idx = 1;
+    tot += 1 + n_idx + 1; /* <image_id> + digits + </image_id> */
+
+    int ov_toks = (prep->item_n_tiles[item_idx] > 0)
+                ? prep->item_tile_tok_counts[item_idx][0]
+                : prep->item_tok_counts[item_idx][0];
+    tot += 1 + ov_toks + 1; /* <image> + ov_toks + </image> */
+
+    int rows = prep->item_slice_rows[item_idx];
+    int cols = prep->item_slice_cols[item_idx];
+    if (rows > 0 && cols > 0 && prep->item_n_tiles[item_idx] >= 1 + rows * cols) {
+        int32_t *nl_ids = NULL;
+        int32_t n_nl = tok ? tripi_tok_encode(tok, "\n", 1u, 0, true, &nl_ids) : 1;
+        free(nl_ids);
+        if (n_nl < 1) n_nl = 1;
+        for (int r = 0; r < rows; r++) {
+            if (r > 0) tot += n_nl;
+            for (int c = 0; c < cols; c++) {
+                int ti = 1 + r * cols + c;
+                tot += 1 + prep->item_tile_tok_counts[item_idx][ti] + 1;
+            }
+        }
+    }
+    return tot;
+}
+
 int tripi_mm_splice_prompt(
     const char *arch,
     const TriPiGguf *gguf,
@@ -2643,12 +3307,21 @@ int tripi_mm_splice_prompt(
         return -EINVAL;
     }
 
+    const bool is_minicpm = (prep->vis_arch == TRIPI_VIS_ARCH_MINICPMV47);
     int32_t boi_id = 0, img_id = 0, eoi_id = 0;
-    tripi_mm_resolve_vision_tokens(arch, tok, &boi_id, &img_id, &eoi_id);
+    MinicpmVisTokens mc_tok;
+    memset(&mc_tok, 0, sizeof(mc_tok));
+    if (is_minicpm) {
+        resolve_minicpm_tokens(tok, &mc_tok);
+        img_id = mc_tok.img_pad;
+    } else {
+        tripi_mm_resolve_vision_tokens(arch, tok, &boi_id, &img_id, &eoi_id);
+    }
 
     int32_t *ids = NULL;
     int32_t n_ids = 0, cap_ids = 0;
     bool first_seg = true;
+    int img_local_idx = 0;
 
     /* Split rendered prompt cleanly around ordered markers, preserving exact text/media interleaving */
     const char *cur = rendered_prompt;
@@ -2672,13 +3345,84 @@ int tripi_mm_splice_prompt(
             if (rc != 0) { free(ids); return rc; }
             first_seg = false;
         }
-        for (int fi = 0; fi < prep->item_n_frames[i]; fi++) {
-            int nv = prep->item_tok_counts[i][fi];
-            if (ids_append(&ids, &n_ids, &cap_ids, &boi_id, 1) != 0) { free(ids); return -ENOMEM; }
-            for (int v = 0; v < nv; v++) {
-                if (ids_append(&ids, &n_ids, &cap_ids, &img_id, 1) != 0) { free(ids); return -ENOMEM; }
+        if (is_minicpm) {
+            if (prep->item_is_video[i]) {
+                for (int fi = 0; fi < prep->item_n_frames[i]; fi++) {
+                    int nv = prep->item_tok_counts[i][fi];
+                    if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.img_start, 1) != 0) { free(ids); return -ENOMEM; }
+                    for (int v = 0; v < nv; v++) {
+                        if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.vid_pad, 1) != 0) { free(ids); return -ENOMEM; }
+                    }
+                    if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.img_end, 1) != 0) { free(ids); return -ENOMEM; }
+                }
+            } else {
+                /* <image_id>{local_idx}</image_id><image><|image_pad|>*N_ov</image>[slices] */
+                char idx_s[16];
+                int ilen = snprintf(idx_s, sizeof(idx_s), "%d", img_local_idx++);
+                int32_t *idx_ids = NULL;
+                int32_t n_idx = tripi_tok_encode(tok, idx_s, (size_t)ilen, 0, true, &idx_ids);
+                if (n_idx < 0) { free(idx_ids); free(ids); return -EINVAL; }
+                if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.id_start, 1) != 0 ||
+                    ids_append(&ids, &n_ids, &cap_ids, idx_ids, n_idx) != 0 ||
+                    ids_append(&ids, &n_ids, &cap_ids, &mc_tok.id_end, 1) != 0) {
+                    free(idx_ids); free(ids); return -ENOMEM;
+                }
+                free(idx_ids);
+
+                int ov_toks = (prep->item_n_tiles[i] > 0)
+                            ? prep->item_tile_tok_counts[i][0]
+                            : prep->item_tok_counts[i][0];
+                if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.img_start, 1) != 0) { free(ids); return -ENOMEM; }
+                for (int v = 0; v < ov_toks; v++) {
+                    if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.img_pad, 1) != 0) { free(ids); return -ENOMEM; }
+                }
+                if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.img_end, 1) != 0) { free(ids); return -ENOMEM; }
+
+                int rows = prep->item_slice_rows[i];
+                int cols = prep->item_slice_cols[i];
+                if (rows > 0 && cols > 0 && prep->item_n_tiles[i] >= 1 + rows * cols) {
+                    int32_t *nl_ids = NULL;
+                    int32_t n_nl = tripi_tok_encode(tok, "\n", 1u, 0, true, &nl_ids);
+                    if (n_nl <= 0 || !nl_ids) {
+                        free(nl_ids);
+                        nl_ids = NULL;
+                        n_nl = 0;
+                    }
+                    for (int r = 0; r < rows; r++) {
+                        if (r > 0) {
+                            int nrc = (n_nl > 0)
+                                    ? ids_append(&ids, &n_ids, &cap_ids, nl_ids, n_nl)
+                                    : ids_append(&ids, &n_ids, &cap_ids, &mc_tok.nl_id, 1);
+                            if (nrc != 0) { free(nl_ids); free(ids); return -ENOMEM; }
+                        }
+                        for (int c = 0; c < cols; c++) {
+                            int ti = 1 + r * cols + c;
+                            int nv = prep->item_tile_tok_counts[i][ti];
+                            if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.slice_start, 1) != 0) {
+                                free(nl_ids); free(ids); return -ENOMEM;
+                            }
+                            for (int v = 0; v < nv; v++) {
+                                if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.img_pad, 1) != 0) {
+                                    free(nl_ids); free(ids); return -ENOMEM;
+                                }
+                            }
+                            if (ids_append(&ids, &n_ids, &cap_ids, &mc_tok.slice_end, 1) != 0) {
+                                free(nl_ids); free(ids); return -ENOMEM;
+                            }
+                        }
+                    }
+                    free(nl_ids);
+                }
             }
-            if (ids_append(&ids, &n_ids, &cap_ids, &eoi_id, 1) != 0) { free(ids); return -ENOMEM; }
+        } else {
+            for (int fi = 0; fi < prep->item_n_frames[i]; fi++) {
+                int nv = prep->item_tok_counts[i][fi];
+                if (ids_append(&ids, &n_ids, &cap_ids, &boi_id, 1) != 0) { free(ids); return -ENOMEM; }
+                for (int v = 0; v < nv; v++) {
+                    if (ids_append(&ids, &n_ids, &cap_ids, &img_id, 1) != 0) { free(ids); return -ENOMEM; }
+                }
+                if (ids_append(&ids, &n_ids, &cap_ids, &eoi_id, 1) != 0) { free(ids); return -ENOMEM; }
+            }
         }
         cur = hit + mkl;
     }
@@ -2725,10 +3469,11 @@ int tripi_mm_splice_prompt(
         return hrc;
     }
 
-    /* Splice soft visual embeddings at exact img_id slots while keeping ids[i] = img_id intact for PLE! */
+    /* Splice soft visual embeddings at exact pad slots while keeping ids[i] intact! */
     int vpos = 0;
     for (int32_t i = 0; i < n_ids; i++) {
-        if (ids[i] == img_id && vpos < prep->n_vis_tokens) {
+        bool is_slot = (ids[i] == img_id) || (is_minicpm && ids[i] == mc_tok.vid_pad);
+        if (is_slot && vpos < prep->n_vis_tokens) {
             memcpy(embs + (size_t)i * (size_t)H,
                    prep->vis_embeds + (size_t)vpos * (size_t)H,
                    (size_t)H * sizeof(float));
@@ -2745,5 +3490,319 @@ int tripi_mm_splice_prompt(
     *out_ids      = ids;
     *out_embeds   = embs;
     *out_n_tokens = n_ids;
+    return 0;
+}
+
+/* Exact MiniCPM-V-4.7 Canvas M-RoPE position_ids [3, n_prompt] + rope_delta
+ * matching MiniCPMV4_7Model.get_rope_index() in transformers/models/minicpmv4_7. */
+static void mrope_fill_vision_grid(
+    int32_t *pos_t, int32_t *pos_h, int32_t *pos_w,
+    int32_t start_idx, int32_t end_idx, int32_t origin,
+    int grid_h, int grid_w, int canvas_h, int canvas_w,
+    int h_off, int w_off
+) {
+    if (grid_h <= 0 || grid_w <= 0) return;
+    if (canvas_h <= 0) canvas_h = grid_h;
+    if (canvas_w <= 0) canvas_w = grid_w;
+    int32_t idx = start_idx;
+    for (int r = 0; r < grid_h; r++) {
+        int hc = (grid_h == 1)
+               ? 0
+               : minicpm_round_even((double)r * (double)(canvas_h - 1) / (double)(grid_h - 1));
+        hc += h_off;
+        for (int c = 0; c < grid_w && idx < end_idx; c++, idx++) {
+            int wc = (grid_w == 1)
+                   ? 0
+                   : minicpm_round_even((double)c * (double)(canvas_w - 1) / (double)(grid_w - 1));
+            wc += w_off;
+            pos_t[idx] = origin;
+            pos_h[idx] = origin + hc;
+            pos_w[idx] = origin + wc;
+        }
+    }
+}
+
+typedef struct {
+    int     modality; /* 1=image, 2=video */
+    int32_t thumb_start;
+    int32_t thumb_end;
+    int32_t frame_end;
+    int     n_slices;
+    int32_t sl_start[TRIPI_MM_MAX_TILES];
+    int32_t sl_end[TRIPI_MM_MAX_TILES];
+} MropeFrame;
+
+typedef struct {
+    int32_t    group_start;
+    int32_t    group_end;
+    int        first_frame;
+    int        n_frames;
+} MropeGroup;
+
+static bool is_mc_gap_marker(int32_t id, const MinicpmVisTokens *t) {
+    return id == t->slice_start || id == t->slice_end ||
+           id == t->img_start || id == t->img_end || id == t->nl_id;
+}
+
+int tripi_mm_compute_canvas_mrope(
+    const TriPiTokenizer *tok,
+    const TriPiMmPrepared *prep,
+    const int32_t *prompt_ids,
+    int32_t n_prompt,
+    int32_t **out_pos_3xn,
+    int32_t *out_rope_delta
+) {
+    if (!tok || !prep || !prompt_ids || n_prompt <= 0 || !out_pos_3xn || !out_rope_delta) return -EINVAL;
+    *out_pos_3xn    = NULL;
+    *out_rope_delta = 0;
+
+    MinicpmVisTokens mt;
+    resolve_minicpm_tokens(tok, &mt);
+
+    /* Collect flattened per-modality LLM token grids (grid_h, grid_w) in exact crop order */
+    enum { MAX_CROPS = TRIPI_MM_MAX_ITEMS * TRIPI_MM_MAX_TILES };
+    int img_gh[MAX_CROPS], img_gw[MAX_CROPS], n_img_crops = 0;
+    int vid_gh[MAX_CROPS], vid_gw[MAX_CROPS], n_vid_crops = 0;
+    for (int i = 0; i < prep->n_items; i++) {
+        int nt = prep->item_n_tiles[i];
+        if (prep->item_is_video[i]) {
+            int nf = (nt > 0) ? nt : prep->item_n_frames[i];
+            for (int t = 0; t < nf && n_vid_crops < MAX_CROPS; t++) {
+                int gh = (t < nt && prep->item_tile_grid_h[i][t] > 0) ? prep->item_tile_grid_h[i][t] : 1;
+                int gw = (t < nt && prep->item_tile_grid_w[i][t] > 0)
+                       ? prep->item_tile_grid_w[i][t] : prep->item_tok_counts[i][t];
+                vid_gh[n_vid_crops] = gh;
+                vid_gw[n_vid_crops] = gw;
+                n_vid_crops++;
+            }
+        } else {
+            int n_use = (nt > 0) ? nt : 1;
+            for (int t = 0; t < n_use && n_img_crops < MAX_CROPS; t++) {
+                int gh = (t < nt && prep->item_tile_grid_h[i][t] > 0) ? prep->item_tile_grid_h[i][t] : 1;
+                int gw = (t < nt && prep->item_tile_grid_w[i][t] > 0)
+                       ? prep->item_tile_grid_w[i][t] : prep->item_tok_counts[i][0];
+                img_gh[n_img_crops] = gh;
+                img_gw[n_img_crops] = gw;
+                n_img_crops++;
+            }
+        }
+    }
+
+    /* Pass 1: group visual spans exactly like MiniCPMV4_7Model._group_visual_frames() */
+    MropeFrame *frames = (MropeFrame *)calloc((size_t)MAX_CROPS, sizeof(MropeFrame));
+    MropeGroup *groups = (MropeGroup *)calloc((size_t)MAX_CROPS, sizeof(MropeGroup));
+    if (!frames || !groups) { free(frames); free(groups); return -ENOMEM; }
+    int n_frames = 0, n_groups = 0;
+    int32_t prev_end = 0;
+    int cur_frame = -1;
+
+    int32_t idx = 0;
+    while (idx < n_prompt) {
+        int mod = 0;
+        if (prompt_ids[idx] == mt.img_pad)      mod = 1;
+        else if (prompt_ids[idx] == mt.vid_pad) mod = 2;
+        if (mod == 0) { idx++; continue; }
+        int32_t c_start = idx;
+        while (idx < n_prompt &&
+               ((mod == 1 && prompt_ids[idx] == mt.img_pad) ||
+                (mod == 2 && prompt_ids[idx] == mt.vid_pad))) {
+            idx++;
+        }
+        int32_t c_end = idx;
+        if (cur_frame >= 0 && c_start > 0 && prompt_ids[c_start - 1] == mt.slice_start) {
+            MropeFrame *f = &frames[cur_frame];
+            if (f->n_slices < TRIPI_MM_MAX_TILES) {
+                f->sl_start[f->n_slices] = c_start;
+                f->sl_end[f->n_slices]   = c_end;
+                f->n_slices++;
+            }
+        } else {
+            if (n_frames >= MAX_CROPS) break;
+            cur_frame = n_frames++;
+            MropeFrame *f = &frames[cur_frame];
+            f->modality    = mod;
+            f->thumb_start = c_start;
+            f->thumb_end   = c_end;
+            f->n_slices    = 0;
+
+            bool adjacent = (n_groups > 0);
+            if (adjacent) {
+                int32_t g_lim = (c_start > 0) ? (c_start - 1) : 0;
+                for (int32_t k = prev_end; k < g_lim; k++) {
+                    if (!is_mc_gap_marker(prompt_ids[k], &mt)) { adjacent = false; break; }
+                }
+            }
+            if (adjacent) {
+                groups[n_groups - 1].n_frames++;
+            } else {
+                MropeGroup *g = &groups[n_groups++];
+                g->group_start = (c_start > 0) ? (c_start - 1) : 0;
+                g->first_frame = cur_frame;
+                g->n_frames    = 1;
+            }
+        }
+        prev_end = c_end;
+    }
+
+    for (int gi = 0; gi < n_groups; gi++) {
+        MropeGroup *g = &groups[gi];
+        for (int fi = 0; fi < g->n_frames; fi++) {
+            MropeFrame *f = &frames[g->first_frame + fi];
+            int32_t fe = (f->n_slices > 0) ? f->sl_end[f->n_slices - 1] : f->thumb_end;
+            while (fe < n_prompt && is_mc_gap_marker(prompt_ids[fe], &mt)) fe++;
+            f->frame_end = fe;
+        }
+        g->group_end = frames[g->first_frame + g->n_frames - 1].frame_end;
+    }
+
+    int32_t *pos = (int32_t *)malloc(3u * (size_t)n_prompt * sizeof(int32_t));
+    if (!pos) { free(frames); free(groups); return -ENOMEM; }
+    int32_t *pos_t = pos;
+    int32_t *pos_h = pos + (size_t)n_prompt;
+    int32_t *pos_w = pos + 2u * (size_t)n_prompt;
+    for (int32_t i = 0; i < n_prompt; i++) pos_t[i] = pos_h[i] = pos_w[i] = i;
+
+    int img_cur = 0, vid_cur = 0;
+    int32_t current_pos = 0;
+    int32_t current_idx = 0;
+
+    for (int gi = 0; gi < n_groups; gi++) {
+        const MropeGroup *g = &groups[gi];
+        if (g->group_start > current_idx) {
+            int32_t tlen = g->group_start - current_idx;
+            for (int32_t j = 0; j < tlen; j++) {
+                pos_t[current_idx + j] = pos_h[current_idx + j] = pos_w[current_idx + j] = current_pos + j;
+            }
+            current_pos += tlen;
+        }
+
+        int32_t frame_cursor = g->group_start;
+        for (int fi = 0; fi < g->n_frames; fi++) {
+            const MropeFrame *f = &frames[g->first_frame + fi];
+            int thumb_gh = 1, thumb_gw = (int)(f->thumb_end - f->thumb_start);
+            if (f->modality == 1 && img_cur < n_img_crops) {
+                thumb_gh = img_gh[img_cur]; thumb_gw = img_gw[img_cur]; img_cur++;
+            } else if (f->modality == 2 && vid_cur < n_vid_crops) {
+                thumb_gh = vid_gh[vid_cur]; thumb_gw = vid_gw[vid_cur]; vid_cur++;
+            }
+
+            int32_t frame_start = (f->thumb_start > 0) ? (f->thumb_start - 1) : 0;
+            if (frame_start > frame_cursor) {
+                int32_t gap_len = frame_start - frame_cursor;
+                for (int32_t j = 0; j < gap_len; j++) {
+                    pos_t[frame_cursor + j] = pos_h[frame_cursor + j] = pos_w[frame_cursor + j] = current_pos + j;
+                }
+                current_pos += gap_len + 1;
+            }
+
+            int32_t frame_end = (f->frame_end < g->group_end) ? f->frame_end : g->group_end;
+            int32_t origin = current_pos;
+            int32_t halo = (origin > 0) ? (origin - 1) : 0;
+
+            int canvas_h = thumb_gh, canvas_w = thumb_gw;
+            int num_rows = 0, num_cols = 0, first_sl_h = 0, first_sl_w = 0;
+            if (f->n_slices > 0) {
+                num_cols = f->n_slices;
+                for (int k = 0; k < f->n_slices - 1; k++) {
+                    if (f->sl_start[k + 1] - f->sl_end[k] > 2) { num_cols = k + 1; break; }
+                }
+                num_rows = (num_cols > 0) ? (f->n_slices / num_cols) : 1;
+                if (num_rows * num_cols != f->n_slices) { num_rows = 1; num_cols = f->n_slices; }
+
+                first_sl_h = 1;
+                first_sl_w = (int)(f->sl_end[0] - f->sl_start[0]);
+                if (f->modality == 1 && img_cur < n_img_crops) {
+                    first_sl_h = img_gh[img_cur]; first_sl_w = img_gw[img_cur]; img_cur++;
+                } else if (f->modality == 2 && vid_cur < n_vid_crops) {
+                    first_sl_h = vid_gh[vid_cur]; first_sl_w = vid_gw[vid_cur]; vid_cur++;
+                }
+                canvas_h = num_rows * first_sl_h;
+                canvas_w = num_cols * first_sl_w;
+            }
+
+            /* Base coat + <image> halo + </image> far corner */
+            for (int32_t j = frame_start; j < frame_end; j++) {
+                pos_t[j] = pos_h[j] = pos_w[j] = origin;
+            }
+            pos_h[frame_start] = halo;
+            pos_w[frame_start] = halo;
+            if (f->thumb_end < frame_end) {
+                pos_h[f->thumb_end] = origin + canvas_h;
+                pos_w[f->thumb_end] = origin + canvas_w;
+            }
+
+            /* Thumbnail tokens stretched across full canvas */
+            mrope_fill_vision_grid(pos_t, pos_h, pos_w, f->thumb_start, f->thumb_end,
+                                   origin, thumb_gh, thumb_gw, canvas_h, canvas_w, 0, 0);
+
+            /* Slices + <slice> / </slice> corner pins */
+            for (int k = 0; k < f->n_slices; k++) {
+                int h_off = (k / num_cols) * first_sl_h;
+                int w_off = (k % num_cols) * first_sl_w;
+                int sl_h = first_sl_h, sl_w = first_sl_w;
+                if (k > 0) {
+                    sl_h = 1;
+                    sl_w = (int)(f->sl_end[k] - f->sl_start[k]);
+                    if (f->modality == 1 && img_cur < n_img_crops) {
+                        sl_h = img_gh[img_cur]; sl_w = img_gw[img_cur]; img_cur++;
+                    } else if (f->modality == 2 && vid_cur < n_vid_crops) {
+                        sl_h = vid_gh[vid_cur]; sl_w = vid_gw[vid_cur]; vid_cur++;
+                    }
+                }
+                int32_t sl_m_start = f->sl_start[k] - 1;
+                if (sl_m_start >= frame_start) {
+                    pos_h[sl_m_start] = origin + h_off;
+                    pos_w[sl_m_start] = origin + w_off;
+                }
+                if (f->sl_end[k] < frame_end) {
+                    pos_h[f->sl_end[k]] = origin + h_off + sl_h - 1;
+                    pos_w[f->sl_end[k]] = origin + w_off + sl_w - 1;
+                }
+                mrope_fill_vision_grid(pos_t, pos_h, pos_w, f->sl_start[k], f->sl_end[k],
+                                       origin, sl_h, sl_w, 0, 0, h_off, w_off);
+            }
+
+            /* Newlines between slice rows pinned to right edge of finished row */
+            for (int k = 0; k < f->n_slices - 1; k++) {
+                int32_t gs = f->sl_end[k], ge = f->sl_start[k + 1];
+                if (ge - gs <= 2) continue;
+                int boundary_h = (k / num_cols + 1) * first_sl_h - 1;
+                int right_w    = num_cols * first_sl_w;
+                for (int32_t nl_i = gs + 1; nl_i < ge - 1; nl_i++) {
+                    pos_h[nl_i] = origin + boundary_h;
+                    pos_w[nl_i] = origin + right_w;
+                }
+            }
+
+            current_pos  = origin + ((canvas_h > canvas_w) ? canvas_h : canvas_w) + 1;
+            frame_cursor = frame_end;
+        }
+
+        if (frame_cursor < g->group_end) {
+            int32_t trlen = g->group_end - frame_cursor;
+            for (int32_t j = 0; j < trlen; j++) {
+                pos_t[frame_cursor + j] = pos_h[frame_cursor + j] = pos_w[frame_cursor + j] = current_pos + j;
+            }
+            current_pos += trlen;
+        }
+        current_idx = g->group_end;
+    }
+
+    if (current_idx < n_prompt) {
+        int32_t rem = n_prompt - current_idx;
+        for (int32_t j = 0; j < rem; j++) {
+            pos_t[current_idx + j] = pos_h[current_idx + j] = pos_w[current_idx + j] = current_pos + j;
+        }
+    }
+
+    int32_t max_p = 0;
+    for (int32_t i = 0; i < 3 * n_prompt; i++) {
+        if (pos[i] > max_p) max_p = pos[i];
+    }
+    *out_pos_3xn    = pos;
+    *out_rope_delta = max_p + 1 - n_prompt;
+
+    free(frames);
+    free(groups);
     return 0;
 }

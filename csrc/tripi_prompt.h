@@ -488,6 +488,12 @@ typedef struct TriPiPromptPrepared {
     bool                      recall_corpus_stats_used;
     uint64_t                  recall_corpus_total_terms;
     uint64_t                  recall_corpus_distinct_terms;
+
+    /* Append-only: optional MiniCPM-V-4.7 Canvas M-RoPE [3 * n_prompt] (T, H, W) positions. */
+    int32_t                  *prompt_mrope_pos;
+    int32_t                   prompt_mrope_delta;
+    int32_t                   prompt_mrope_sec[3];
+    bool                      has_mrope;
 } TriPiPromptPrepared;
 
 typedef struct TriPiPromptCountResult {

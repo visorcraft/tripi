@@ -30,6 +30,8 @@ extern __typeof__(tripi_nh_chsp_serialize_ex)         tripi_nh_chsp_serialize_ex
 extern __typeof__(tripi_nh_chsp_layer_pattern)        tripi_nh_chsp_layer_pattern        __attribute__((weak));
 extern __typeof__(tripi_v4_q4_slot_mhsp_size_ex)      tripi_v4_q4_slot_mhsp_size_ex      __attribute__((weak));
 extern __typeof__(tripi_v4_q4_slot_mhsp_serialize_ex) tripi_v4_q4_slot_mhsp_serialize_ex __attribute__((weak));
+extern __typeof__(tripi_v4_moe_set_mrope)             tripi_v4_moe_set_mrope             __attribute__((weak));
+extern __typeof__(tripi_v4_moe_clear_mrope)           tripi_v4_moe_clear_mrope           __attribute__((weak));
 #endif
 #include "tripi_json.h"
 #include "tripi_stop_match.h"
@@ -3410,6 +3412,22 @@ int tripi_engine_set_lora_scale_mult(TriPiEngine *eng, float scale_mult) {
 
 float tripi_engine_get_lora_scale_mult(const TriPiEngine *eng) {
     return eng ? eng->lora_scale_mult : 1.0f;
+}
+
+int tripi_engine_set_mrope(TriPiEngine *eng, const int32_t *pos_3xn, int n_pos,
+                           int rope_delta, const int32_t sec[3]) {
+    if (!eng) return -1;
+    if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe && tripi_v4_moe_set_mrope) {
+        return tripi_v4_moe_set_mrope(eng->v4_moe, pos_3xn, n_pos, rope_delta, sec);
+    }
+    return 0;
+}
+
+void tripi_engine_clear_mrope(TriPiEngine *eng) {
+    if (!eng) return;
+    if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe && tripi_v4_moe_clear_mrope) {
+        tripi_v4_moe_clear_mrope(eng->v4_moe);
+    }
 }
 
 static inline int32_t eng_g4_live_pos(const TriPiEngine *eng) {

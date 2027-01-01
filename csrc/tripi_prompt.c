@@ -34,6 +34,8 @@ extern __typeof__(tripi_jinja_render_result_free)          tripi_jinja_render_re
 extern __typeof__(tripi_jinja_digest_options_from_context) tripi_jinja_digest_options_from_context __attribute__((weak));
 extern __typeof__(tripi_jinja_compute_digest)              tripi_jinja_compute_digest              __attribute__((weak));
 extern __typeof__(tripi_jinja_status_name)                 tripi_jinja_status_name                 __attribute__((weak));
+extern __typeof__(tripi_mm_count_item_tokens)              tripi_mm_count_item_tokens              __attribute__((weak));
+extern __typeof__(tripi_mm_compute_canvas_mrope)           tripi_mm_compute_canvas_mrope           __attribute__((weak));
 #endif
 
 /* ============================================================================
@@ -1567,6 +1569,7 @@ static int32_t count_spliced_mm_tokens(
     if (!tok || !rendered_prompt || !mm || !mm->has_media) return -1;
     int32_t total = 0;
     bool first_seg = true;
+    int img_local_idx = 0;
     const char *cur = rendered_prompt;
     const char *end = rendered_prompt + rendered_len;
     for (int i = 0; i < mm->n_items; i++) {
@@ -1586,8 +1589,12 @@ static int32_t count_spliced_mm_tokens(
             total += sn;
             first_seg = false;
         }
-        for (int fi = 0; fi < mm->item_n_frames[i]; fi++) {
-            total += 1 + mm->item_tok_counts[i][fi] + 1; /* BOI + visual tokens + EOI */
+        if (tripi_mm_count_item_tokens) {
+            total += tripi_mm_count_item_tokens(tok, mm, i, mm->item_is_video[i] ? 0 : img_local_idx++);
+        } else {
+            for (int fi = 0; fi < mm->item_n_frames[i]; fi++) {
+                total += 1 + mm->item_tok_counts[i][fi] + 1;
+            }
         }
         cur = hit + mkl;
     }
@@ -2599,6 +2606,30 @@ static int prompt_prepare_core(
                 return -1;
             }
             n_base = out->n_prompt;
+            if (active_mm->vis_arch == 6 /* TRIPI_VIS_ARCH_MINICPMV47 */ && out->prompt_ids && out->n_prompt > 0 &&
+                tripi_mm_compute_canvas_mrope) {
+                int32_t m_sec[3] = { 11, 11, 10 };
+                const TriPiGgufKv *ks = tripi_gguf_arch_kv(model->gguf, "rope.dimension_sections");
+                if (ks && ks->vtype == TRIPI_GGUF_TYPE_ARRAY && ks->v.arr.count >= 3u) {
+                    int32_t s0 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 0);
+                    int32_t s1 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 1);
+                    int32_t s2 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 2);
+                    if (s0 > 0 && s1 > 0 && s2 > 0) {
+                        m_sec[0] = s0; m_sec[1] = s1; m_sec[2] = s2;
+                    }
+                }
+                int32_t *mpos = NULL;
+                int32_t mdelta = 0;
+                if (tripi_mm_compute_canvas_mrope(model->tok, active_mm, out->prompt_ids, out->n_prompt,
+                                                  &mpos, &mdelta) == 0 && mpos) {
+                    out->prompt_mrope_pos    = mpos;
+                    out->prompt_mrope_delta  = mdelta;
+                    out->prompt_mrope_sec[0] = m_sec[0];
+                    out->prompt_mrope_sec[1] = m_sec[1];
+                    out->prompt_mrope_sec[2] = m_sec[2];
+                    out->has_mrope           = true;
+                }
+            }
         } else {
             n_base = count_spliced_mm_tokens(model->tok, base_rendered, base_len,
                                              active_mm, eff_add_bos, err, err_cap);
@@ -2834,6 +2865,7 @@ void tripi_prompt_prepared_free(TriPiPromptPrepared *prep) {
     free(prep->rendered_prefix);
     free(prep->prompt_ids);
     free(prep->prompt_embeds);
+    free(prep->prompt_mrope_pos);
     if (prep->owns_mm) tripi_mm_prepared_free(&prep->owned_mm);
     if (prep->owned_stops) {
         for (int i = 0; i < prep->n_stops; i++) free(prep->owned_stops[i]);

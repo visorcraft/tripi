@@ -455,6 +455,8 @@ int     tripi_v4_moe_create_kv(
 );
 void    tripi_v4_moe_destroy(TriPiV4Moe *m);
 void    tripi_v4_moe_reset_kv(TriPiV4Moe *m);
+int     tripi_v4_moe_set_mrope(TriPiV4Moe *m, const int32_t *pos_3xn, int n_pos, int rope_delta, const int32_t sec[3]);
+void    tripi_v4_moe_clear_mrope(TriPiV4Moe *m);
 int     tripi_v4_moe_set_lora(TriPiV4Moe *m, const TriPiLoraSpec *spec);
 int     tripi_v4_moe_set_lora_scale(TriPiV4Moe *m, float scale_mult);
 

@@ -2,7 +2,7 @@
 # scripts/ci_host_suites.sh - Authoritative portable host verification manifest for TriPi.
 #
 # Executes and reports separately every entry from the AGENTS.md host verification manifest:
-#   - 84 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
+#   - 85 Make host sanitizer/TSan/script/fuzz-corpus/packaging targets (authoritative list in MAKE_MANIFEST below)
 #   -  3 Section 9 model programs from tests/host/run_section9_models.sh (individually)
 #   -  1 standalone decode-acceleration ASan+UBSan+LSan build (test_decode_accel_unit)
 #   - 10 script dry runs (agent gauntlet, recall-eval, recall-eval-matrix, PanVK Split-K probe,
@@ -146,6 +146,7 @@ MAKE_MANIFEST = [
     ("test-gauntlet-unit",             "none (shell/python3)"),
     ("test-recall-mcp-unit",           "none (shell/python3)"),
     ("test-lfm3-vl-unit",              "ASan+UBSan+LSan"),
+    ("test-minicpmv47-unit",           "ASan+UBSan+LSan"),
     ("test-mkkv-unit",                 "ASan+UBSan+LSan, TSan"),
     ("test-sampler-golden",            "ASan+UBSan+LSan"),
     ("test-api-transcript-goldens",    "ASan+UBSan+LSan"),

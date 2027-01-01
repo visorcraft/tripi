@@ -35,7 +35,7 @@ void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, c
 }
 
 static void test_lfm3_vision_tokens(void) {
-    assert(TRIPI_VISION_ABI_VERSION == 0x00020000u);
+    assert(TRIPI_VISION_ABI_VERSION == 0x00030000u);
     int32_t boi = -1, img = -1, eoi = -1;
     tripi_mm_resolve_vision_tokens("lfm3", NULL, &boi, &img, &eoi);
     assert(boi == 125009);

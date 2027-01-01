@@ -821,7 +821,8 @@ bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024
                    tname && strcmp(tname, "TQ1_0") == 0);
     bool is_loopres = (tripi_gguf_arch_i64(eng->gguf, "loopres.num_loops", 0) >= 2);
     bool is_qwen35_9b = (strcmp(arch, "qwen35") == 0 && exp_nl == 32 && exp_H == 4096 && exp_FF == 12288);
-    const char *subs[3];
+    bool is_qwen35_small = (strcmp(arch, "qwen35") == 0 && exp_H <= 2048);
+    const char *subs[4];
     int nsub = 0;
     if (strcmp(arch, "muse-glimmer") == 0) {
         subs[nsub++] = "npu-q4t";
@@ -831,6 +832,9 @@ bool tripi_eng_discover_dense27b_cache(const TriPiEngine *eng, char out_dir[1024
         subs[nsub++] = "npu-q4t";
         subs[nsub++] = "ecoslop-9b-npu-q4t";
         subs[nsub++] = "dualdet-v3-9b-npu-q4t";
+    } else if (is_qwen35_small) {
+        subs[nsub++] = "npu-q8";
+        subs[nsub++] = "npu-q4t";
     } else {
         subs[nsub++] = (strcmp(arch, "quokka") == 0) ? "matilda-quokka-1-npu-q4t"
                      : (strcmp(arch, "nanbeige") == 0) ? "nanbeige4.3-3b-npu-q4t"

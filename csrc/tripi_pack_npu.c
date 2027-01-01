@@ -925,9 +925,31 @@ static bool gguf_hdmd_has_weight(const TriPiGguf *g, const char *wname) {
     return false;
 }
 
+static size_t pack_dense_f32_q8(const float *wf, int N, int K, uint8_t *out, float *max_sc_seen) {
+    int8_t *q = (int8_t *)malloc((size_t)N * (size_t)K);
+    float  *d = (float  *)malloc((size_t)N * (size_t)(K / 32) * sizeof(float));
+    if (!q || !d) { free(q); free(d); return 0; }
+    quant_f32_to_q8_0(wf, N, K, q, d);
+    if (max_sc_seen) {
+        size_t nd = (size_t)N * (size_t)(K / 32);
+        for (size_t i = 0; i < nd; i++) {
+            float av = fabsf(d[i]);
+            if (av > *max_sc_seen) *max_sc_seen = av;
+        }
+    }
+    size_t got = pack_q8_from_arrays(q, d, N, K, out);
+    free(q);
+    free(d);
+    return got;
+}
+
 static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, const char *out_dir,
-                         bool is_tern, int ff_npu, int attn_npu, int wo_npu,
+                         int dense_fmt, int ff_npu, int attn_npu, int wo_npu,
                          bool tscale_f16, int l_start, int l_end) {
+    const bool is_tern = (dense_fmt == 1);
+    const bool is_q8   = (dense_fmt == 2);
+    const char *mode_tag = is_tern ? "dense-tern" : (is_q8 ? "dense-q8" : "dense-q4t");
+    const char *fmt_str  = is_tern ? "tern" : (is_q8 ? "q8" : "q4t");
     const char *arch = tripi_gguf_arch(g);
     int nl = tripi_gguf_base_block_count(g, NULL);
     int H  = (int)tripi_gguf_arch_i64(g, "embedding_length", 0);
@@ -945,6 +967,7 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
         else if (strcmp(arch, "quokka") == 0)       ff_npu = 8192;
         else if (strcmp(arch, "muse-glimmer") == 0) ff_npu = 11264;
         else                                        ff_npu = is_tern ? 8192 : 9984;
+        if (FF > 0 && ff_npu > FF) ff_npu = (FF / req_align) * req_align;
     }
     if (nl <= 0 || H <= 0 || FF <= 0 || ff_npu > FF || (ff_npu % req_align) != 0 || (H % 128) != 0 ||
         attn_npu < 0 || (attn_npu > 0 && (attn_npu % 16) != 0) ||
@@ -1059,11 +1082,12 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
     const int ng_dn = (H + 47) / 48;
     const int ng_ap = (attn_npu > 0) ? ((attn_npu + 47) / 48) : 0;
     const int ng_wo = (wo_npu > 0) ? ((wo_npu + 47) / 48) : 0;
-    const size_t sl_b = is_tern ? (tscale_f16 ? 1632u : 1728u) : (tscale_f16 ? 3168u : 3264u);
-    const size_t S_gu = (size_t)ng_gu * (size_t)(H / 128) * sl_b;
-    const size_t S_dn = (size_t)ng_dn * (size_t)(ff_npu / 128) * sl_b;
-    const size_t S_ap = (attn_npu > 0) ? ((size_t)ng_ap * (size_t)(H / 128) * sl_b) : 0u;
-    const size_t S_wo = (wo_npu > 0)   ? ((size_t)ng_wo * (size_t)(wo_k / 128) * sl_b) : 0u;
+    const int sl_k  = is_q8 ? 32 : 128;
+    const size_t sl_b = is_q8 ? 1632u : (is_tern ? (tscale_f16 ? 1632u : 1728u) : (tscale_f16 ? 3168u : 3264u));
+    const size_t S_gu = (size_t)ng_gu * (size_t)(H / sl_k) * sl_b;
+    const size_t S_dn = (size_t)ng_dn * (size_t)(ff_npu / sl_k) * sl_b;
+    const size_t S_ap = (attn_npu > 0) ? ((size_t)ng_ap * (size_t)(H / sl_k) * sl_b) : 0u;
+    const size_t S_wo = (wo_npu > 0)   ? ((size_t)ng_wo * (size_t)(wo_k / sl_k) * sl_b) : 0u;
 
     int max_rows = ff_npu;
     if (H > max_rows) max_rows = H;
@@ -1092,10 +1116,10 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
         fprintf(stderr,
                 "[tripi-pack-npu:%s] warning: --tscale f32 is incompatible with tripi-build-tnpu --mode dense27b "
                 "(VLIW kernels require --tscale f16, the default)\n",
-                is_tern ? "dense-tern" : "dense-q4t");
+                mode_tag);
     }
     fprintf(stderr, "[tripi-pack-npu:%s] %dL (run %d..%d) H=%d FF=%d ff_npu=%d attn_npu=%d wo_npu=%d S_gu=%zu S_dn=%zu\n",
-            is_tern ? "dense-tern" : "dense-q4t", nl, l_start, l_end, H, FF, ff_npu, attn_npu, wo_npu, S_gu, S_dn);
+            mode_tag, nl, l_start, l_end, H, FF, ff_npu, attn_npu, wo_npu, S_gu, S_dn);
 
     const char *fks[3] = { "gate", "up", "down" };
     for (int l = l_start; l <= l_end; l++) {
@@ -1209,7 +1233,9 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
                     size_t ne = (size_t)N_mat * (size_t)K_mat;
                     for (size_t idx = 0; idx < ne; idx++) wsub[idx] *= down_norm_fold;
                 }
-                if (is_tern) {
+                if (is_q8) {
+                    got = pack_dense_f32_q8(wsub, N_mat, K_mat, st_buf, &max_sc_seen);
+                } else if (is_tern) {
                     int8_t *wi8 = (int8_t *)malloc((size_t)N_mat * (size_t)K_mat);
                     float  *sc  = (float  *)malloc((size_t)N_mat * (size_t)(K_mat / 128) * sizeof(float));
                     if (!wi8 || !sc) {
@@ -1399,7 +1425,9 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
                 } else {
                     tripi_v4_dequant_rows_f32(rt, prim_ptr, t->ggml_type, row_ids, attn_npu, H, wf);
                 }
-                if (is_tern) {
+                if (is_q8) {
+                    got = pack_dense_f32_q8(wf, attn_npu, H, st_buf, &max_sc_seen);
+                } else if (is_tern) {
                     int8_t *wi8 = (int8_t *)malloc((size_t)attn_npu * (size_t)H);
                     float  *sc  = (float  *)malloc((size_t)attn_npu * (size_t)(H / 128) * sizeof(float));
                     if (!wi8 || !sc) {
@@ -1494,7 +1522,9 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
                     return 1;
                 }
                 tripi_v4_dequant_rows_f32(rt, t->ptr, t->ggml_type, row_ids, wo_npu, wo_k, wf);
-                if (is_tern) {
+                if (is_q8) {
+                    got = pack_dense_f32_q8(wf, wo_npu, wo_k, st_buf, &max_sc_seen);
+                } else if (is_tern) {
                     int8_t *wi8 = (int8_t *)malloc((size_t)wo_npu * (size_t)wo_k);
                     float  *sc  = (float  *)malloc((size_t)wo_npu * (size_t)(wo_k / 128) * sizeof(float));
                     if (!wi8 || !sc) {
@@ -1535,7 +1565,7 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
 
         if (l == l_start || l == l_end || ((l - l_start) % 8 == 0)) {
             fprintf(stderr, "[tripi-pack-npu:%s] L%02d/%02d done in %.2fs\n",
-                    is_tern ? "dense-tern" : "dense-q4t", l, l_end, tripi_mono_sec() - tl0);
+                    mode_tag, l, l_end, tripi_mono_sec() - tl0);
         }
     }
 
@@ -1560,7 +1590,7 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
         "\n  \"layer_bytes\": %llu,\n  \"total_bytes\": %llu,\n  \"max_scale_seen\": %.6f,"
         "\n  \"hadamard_bs\": %d,\n  \"down_hadamard\": %s,\n  \"model_fingerprint\": ",
         nl, H, FF, ff_npu, attn_npu, meta_gdn_inner, wo_npu, wo_k,
-        is_tern ? "tern" : "q4t", tscale_f16 ? "f16" : "f32",
+        fmt_str, tscale_f16 ? "f16" : "f32",
         ng_gu, ng_dn, ng_ap, ng_wo, ng_gu * 48, ng_dn * 48,
         S_gu, S_dn, S_ap, S_wo,
         (unsigned long long)layer_b, (unsigned long long)((uint64_t)nl * layer_b),
@@ -1578,7 +1608,7 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
         return 1;
     }
 
-    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", is_tern ? "dense-tern" : "dense-q4t", tripi_mono_sec() - t0);
+    fprintf(stderr, "[tripi-pack-npu:%s] DONE in %.2fs\n", mode_tag, tripi_mono_sec() - t0);
     return 0;
 }
 
@@ -2516,7 +2546,7 @@ static int run_anima_pack(const char *st_path, const char *out_dir, bool is_q4t,
 static void print_usage(const char *prog) {
     fprintf(stderr,
         "Usage: %s -m <model.gguf> -o <npu_out_dir> [options]\n"
-        "  --mode <moe-q4m|dense-q4t|dense-tern|flung-q4t|gemma4-q4t|gemma4-rco|gemma4-q8> (default: moe-q4m)\n"
+        "  --mode <moe-q4m|dense-q4t|dense-q8|dense-tern|flung-q4t|gemma4-q4t|gemma4-rco|gemma4-q8> (default: moe-q4m)\n"
         "  --split-e <n>              MoE experts [0..split_e) for moe-q4m (default: 128)\n"
         "  --ff-npu <n>               Dense-27B NPU FFN shard width (default: 9984 q4t / 8192 tern)\n"
         "  --attn-npu <n>             Dense-27B NPU attention/gate projection rows (default: 0)\n"
@@ -2631,7 +2661,8 @@ int main(int argc, char **argv) {
     int rc = 0;
     if (strcmp(mode, "moe-q4m") == 0) {
         rc = run_moe_q4m(rt, g, out_dir, split_e, max_layers);
-    } else if (strcmp(mode, "dense-q4t") == 0 || strcmp(mode, "dense-tern") == 0 || strcmp(mode, "flung-q4t") == 0) {
+    } else if (strcmp(mode, "dense-q4t") == 0 || strcmp(mode, "dense-q8") == 0 ||
+               strcmp(mode, "dense-tern") == 0 || strcmp(mode, "flung-q4t") == 0) {
         if (strcmp(mode, "flung-q4t") == 0) {
             if (ff_npu   < 0) ff_npu   = 1536;
             if (attn_npu < 0) attn_npu = 1536;
@@ -2641,7 +2672,8 @@ int main(int argc, char **argv) {
             if (attn_npu < 0) attn_npu = 0;
             if (wo_npu   < 0) wo_npu   = 0;
         }
-        rc = run_dense_27b(rt, g, gguf_path, out_dir, strcmp(mode, "dense-tern") == 0,
+        int dfmt = (strcmp(mode, "dense-tern") == 0) ? 1 : ((strcmp(mode, "dense-q8") == 0) ? 2 : 0);
+        rc = run_dense_27b(rt, g, gguf_path, out_dir, dfmt,
                            ff_npu, attn_npu, wo_npu, tscale_f16, l_start, l_end);
     } else if (strcmp(mode, "gemma4-q4t") == 0 || strcmp(mode, "gemma4-rco") == 0 || strcmp(mode, "gemma4-q8") == 0) {
         rc = run_gemma4(rt, g, gguf_path, out_dir, mode, recipe_path, gsq_clip, max_layers, pack_head);

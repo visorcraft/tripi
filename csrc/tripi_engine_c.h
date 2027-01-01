@@ -402,6 +402,11 @@ int tripi_engine_generate_ids(
     TriPiGenStats *out_stats
 );
 
+/* Optional Canvas M-RoPE 3D (T, H, W) positions + generation delta for MiniCPM-V-4.7 */
+int     tripi_engine_set_mrope(TriPiEngine *eng, const int32_t *pos_3xn, int n_pos,
+                               int rope_delta, const int32_t sec[3]);
+void    tripi_engine_clear_mrope(TriPiEngine *eng);
+
 /* Process RSS / HWM telemetry in MiB */
 void tripi_proc_mem_mib(double *out_rss_mib, double *out_hwm_mib);
 

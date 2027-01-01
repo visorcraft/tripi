@@ -2004,9 +2004,10 @@ int main(int argc, char **argv) {
             return 2;
         }
         char merr[256] = {0};
+        float vis_gpu_frac = (cfg.gpu_head_policy == TRIPI_POLICY_OFF) ? 0.0f : 0.24f;
         mm = tripi_mm_open(mmproj_path, NULL, cfg.spv_dir,
                            use_vpu, "/dev/video0", cfg.n_threads > 0 ? cfg.n_threads : 8,
-                           0.24f, 1, vis_size, merr, sizeof(merr));
+                           vis_gpu_frac, 1, vis_size, merr, sizeof(merr));
         if (!mm) {
             fprintf(stderr, "error: tripi_mm_open failed: %s\n", merr);
             tripi_req_opts_destroy(&req_opts);
@@ -2190,6 +2191,10 @@ int main(int argc, char **argv) {
     int32_t *gen_ids = NULL;
     int n_gen = 0;
     TriPiGenStats st;
+    if (prep.has_mrope && prep.prompt_mrope_pos && prep.n_prompt > 0) {
+        (void)tripi_engine_set_mrope(eng, prep.prompt_mrope_pos, prep.n_prompt,
+                                     prep.prompt_mrope_delta, prep.prompt_mrope_sec);
+    }
     int rc = prep.prompt_embeds
         ? tripi_engine_generate_embeds_opts(eng, prep.prompt_ids, prep.prompt_embeds, prep.n_prompt,
                                             &gp, &req_opts, cli_token_cb, &sctx,
@@ -2197,6 +2202,7 @@ int main(int argc, char **argv) {
         : tripi_engine_generate_ids_opts(eng, prep.prompt_ids, prep.n_prompt,
                                          &gp, &req_opts, cli_token_cb, &sctx,
                                          &gen_ids, &n_gen, &st);
+    if (prep.has_mrope) tripi_engine_clear_mrope(eng);
     tripi_req_opts_destroy(&req_opts);
     if (lp_col.oom && rc == 0) rc = -1;
     tripi_engine_info(eng, &info);

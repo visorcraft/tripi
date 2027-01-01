@@ -50,6 +50,8 @@ extern int tripi_engine_q4_mhsp_restore(struct TriPiEngine *eng, const uint8_t *
                                      const uint8_t expected_adapter_fp[32],
                                      int *out_n_pos, char *err, size_t err_cap) __attribute__((weak));
 extern void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng) __attribute__((weak));
+extern __typeof__(tripi_engine_set_mrope)   tripi_engine_set_mrope   __attribute__((weak));
+extern __typeof__(tripi_engine_clear_mrope) tripi_engine_clear_mrope __attribute__((weak));
 #endif
 
 /* Weak linkage for optional R7 prefix index, E5 grammar, and X2 extended sampler symbols
@@ -210,6 +212,9 @@ struct TriPiSchedReq {
     /* Immutable input payload (owned copy) */
     int32_t           *prompt_ids;
     float             *prompt_embeds;
+    int32_t           *prompt_mrope_pos;
+    int32_t            prompt_mrope_delta;
+    int32_t            prompt_mrope_sec[3];
     int32_t            n_prompt;
     int32_t            prefix_len;
     int32_t            restored_prefix_len;
@@ -785,6 +790,7 @@ static void req_destroy(TriPiSchedReq *r) {
     if (r->wake_efd >= 0) close(r->wake_efd);
     free(r->prompt_ids);
     free(r->prompt_embeds);
+    free(r->prompt_mrope_pos);
     free(r->mkkv_v2_blob);
     if (r->mkkv_v2_ref && r->mkkv_v2_ref_release) {
         r->mkkv_v2_ref_release(r->mkkv_v2_ref_ctx, r->mkkv_v2_ref);
@@ -3722,7 +3728,14 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     memset(&st, 0, sizeof(st));
     double t_pf0 = sched_mono_sec();
 
-    int rc = is_mkkv
+    int mrope_rc = 0;
+    if (r->prompt_mrope_pos && r->n_prompt > 0 && tripi_engine_set_mrope) {
+        mrope_rc = tripi_engine_set_mrope(s->eng, r->prompt_mrope_pos, r->n_prompt,
+                                          r->prompt_mrope_delta, r->prompt_mrope_sec);
+    }
+    int rc = (mrope_rc != 0)
+        ? mrope_rc
+        : is_mkkv
         ? tripi_engine_generate_gemma4_from_kv_opts(
             s->eng, r->prompt_ids, r->n_prompt, mkkv_kv_pos, &r->gp, &r->opts,
             r->stream ? single_token_cb : NULL,
@@ -3749,6 +3762,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             &r->rng_state,
             &handoff,
             &out_ids, &n_out, &st);
+    if (r->prompt_mrope_pos && tripi_engine_clear_mrope) tripi_engine_clear_mrope(s->eng);
 
     /* Reset restored hybrid state on EVERY exit path (success, cancel, error). */
     if (is_hybrid) sched_hybrid_reset(s);
@@ -6117,6 +6131,17 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
         r->prompt_embeds = (float *)malloc(nb);
         if (!r->prompt_embeds) goto fail_oom;
         memcpy(r->prompt_embeds, sub->prompt_embeds, nb);
+    }
+    if (sub->prompt_mrope_pos && sub->n_prompt > 0) {
+        if ((size_t)sub->n_prompt > SIZE_MAX / (3u * sizeof(int32_t))) goto fail_oom;
+        size_t nb = 3u * (size_t)sub->n_prompt * sizeof(int32_t);
+        r->prompt_mrope_pos = (int32_t *)malloc(nb);
+        if (!r->prompt_mrope_pos) goto fail_oom;
+        memcpy(r->prompt_mrope_pos, sub->prompt_mrope_pos, nb);
+        r->prompt_mrope_delta  = sub->prompt_mrope_delta;
+        r->prompt_mrope_sec[0] = sub->prompt_mrope_sec[0];
+        r->prompt_mrope_sec[1] = sub->prompt_mrope_sec[1];
+        r->prompt_mrope_sec[2] = sub->prompt_mrope_sec[2];
     }
 
     bool borrow_mkkv_ref = (sub->mkkv_v2_ref != NULL && sub->mkkv_v2_ref_release != NULL &&

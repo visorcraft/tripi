@@ -4,6 +4,9 @@
  */
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
+#if defined(__GNUC__)
+extern __typeof__(tripi_engine_clear_mrope) tripi_engine_clear_mrope __attribute__((weak));
+#endif
 #include "tripi_grammar.h"
 #include "tripi_head_select.h"
 #include "tripi_mkkv.h"
@@ -4826,10 +4829,12 @@ int tripi_engine_generate_embeds_handoff_opts(
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
 ) {
-    return generate_embeds_handoff_impl(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, false,
-                                        params, opts,
-                                        cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
-                                        out_ids_opt, out_n_ids_opt, out_stats);
+    int rc = generate_embeds_handoff_impl(eng, prompt_ids, prompt_embeds_opt, n_prompt, 0, false,
+                                          params, opts,
+                                          cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                          out_ids_opt, out_n_ids_opt, out_stats);
+    if (tripi_engine_clear_mrope) tripi_engine_clear_mrope(eng);
+    return rc;
 }
 
 int tripi_engine_generate_gemma4_resume_opts(

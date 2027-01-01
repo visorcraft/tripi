@@ -229,6 +229,7 @@ double tripi_npu_moe_wait(TriPiNpuMoe *npu);
 enum {
     TRIPI_NPU_DENSE_FMT_Q4T  = 0,
     TRIPI_NPU_DENSE_FMT_TERN = 1,
+    TRIPI_NPU_DENSE_FMT_Q8   = 2,
 };
 
 enum {

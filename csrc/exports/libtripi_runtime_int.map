@@ -64,6 +64,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_body_step_ex;
         tripi_engine_checkpoint_load;
         tripi_engine_checkpoint_save;
+        tripi_engine_clear_mrope;
         tripi_engine_config_default;
         tripi_engine_create;
         tripi_engine_create_synthetic;
@@ -111,6 +112,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_sample_topk_ex;
         tripi_engine_save_live_slot;
         tripi_engine_set_lora_scale_mult;
+        tripi_engine_set_mrope;
         tripi_engine_spec_gate_stats;
         tripi_engine_step;
         tripi_engine_step_ex;
@@ -542,6 +544,8 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_mkkv_validate_numeric_at_offset;
         tripi_mkkv_verify_pins;
         tripi_mm_close;
+        tripi_mm_compute_canvas_mrope;
+        tripi_mm_count_item_tokens;
         tripi_mm_demux_annexb;
         tripi_mm_demux_ivf;
         tripi_mm_demux_mp4;
@@ -550,6 +554,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_mm_info;
         tripi_mm_load_url;
         tripi_mm_messages_have_media;
+        tripi_mm_minicpmv_slice_plan;
         tripi_mm_open;
         tripi_mm_prepare_messages;
         tripi_mm_prepared_free;

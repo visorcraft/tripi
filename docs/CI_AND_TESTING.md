@@ -26,9 +26,9 @@ make ci-host
 bash scripts/ci_host_suites.sh
 ```
 
-`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/*.map` hygiene across all `8` DSO export maps (strictly `25` public symbols in `csrc/exports/libtripi_engine.map`), bidirectional manifest completeness against `Makefile` (+ `mk/*.mk`) and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `mk/sanitize.mk`'s `sanitize` target, never exported globally). It runs and reports all **98 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
+`scripts/ci_host_suites.sh` verifies `VERSION` / `csrc/tripi_version.h` sync, explicit `csrc/exports/*.map` hygiene across all `8` DSO export maps (strictly `25` public symbols in `csrc/exports/libtripi_engine.map`), bidirectional manifest completeness against `Makefile` (+ `mk/*.mk`) and `tests/host/run_section9_models.sh`, and `TRIPI_MODELS_DIR=/nonexistent` locality (strictly local to `anima_dit_unit` in `mk/sanitize.mk`'s `sanitize` target, never exported globally). It runs and reports all **99 manifest entries** separately with sanitizer mode tracking and unexpected-skip detection:
 
-### 2.1 Make Host Targets (84 Entries)
+### 2.1 Make Host Targets (85 Entries)
 
 | # | Make Target | Sanitizer / Verification Mode |
 |---:|---|---|
@@ -116,39 +116,40 @@ bash scripts/ci_host_suites.sh
 | 82 | `test-wan21-unit` | ASan + UBSan + LSan, TSan (Wan 2.1 1.3B T2V DiT + 3D VAE + video-generation pipeline unit suite) |
 | 83 | `test-v4-families-unit` | ASan + UBSan + LSan, TSan (19 portable `libtripi_v4` TUs, 13 family/pack/attn/KV/stream suites) |
 | 84 | `test-server-e2e-unit` | ASan + UBSan + LSan, TSan (83 real TUs, loopback HTTP + native OpenSSL TLS + Phase 5 E2E harness over `TriPiServerApp`) |
+| 85 | `test-minicpmv47-unit` | ASan + UBSan + LSan (MiniCPM-V-4.7-1B ABI v3, LLaVA-UHD slice planner, synthetic mmproj validation, Canvas M-RoPE, `TNPU0002` dense-q8) |
 
 ### 2.2 Section 9 Model Host Programs (3 Separate Entries from `tests/host/run_section9_models.sh`)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 85 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 86 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
-| 87 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 86 | `section9:test_bonsai2_vision` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 87 | `section9:test_nemotron_cascade3` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
+| 88 | `section9:test_ideogram4` | ASan + UBSan + LSan (`-std=c11 -O2 -Wall -Wextra -Werror`) |
 
 ### 2.3 Standalone Decode-Acceleration Sanitizer Build (1 Entry)
 
 | # | Entry | Sanitizer Mode |
 |---:|---|---|
-| 88 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
+| 89 | `standalone:test_decode_accel_unit` | ASan + UBSan + LSan (`tests/host/test_decode_accel_unit.c` + `csrc/tripi_sampler.c`) |
 
 ### 2.4 Script Dry Runs (10 Separate Entries)
 
 | # | Entry | Command |
 |---:|---|---|
-| 89 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
-| 90 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
-| 91 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
-| 92 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
-| 93 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
-| 94 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
-| 95 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
-| 96 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
-| 97 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
-| 98 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
+| 90 | `dry-run:agent-gauntlet` | `bash scripts/run_agent_gauntlet.sh --dry-run` |
+| 91 | `dry-run:agent-gauntlet-recall-eval` | `bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run` |
+| 92 | `dry-run:agent-gauntlet-recall-eval-matrix` | `bash scripts/run_agent_gauntlet.sh --recall-eval-matrix --dry-run` |
+| 93 | `dry-run:panvk-splitk-probe` | `bash scripts/run_panvk_splitk_probe.sh --dry-run` |
+| 94 | `dry-run:gemma4-spec-prefill-probe` | `bash scripts/run_gemma4_spec_prefill_probe.sh --dry-run` |
+| 95 | `dry-run:mkkv-vs-text-probe` | `bash scripts/run_mkkv_vs_text_probe.sh --dry-run` |
+| 96 | `dry-run:embed-eval-probe` | `bash scripts/run_embed_eval_probe.sh --dry-run` |
+| 97 | `dry-run:deploy-validation` | `bash scripts/run_deploy_validation.sh --dry-run` |
+| 98 | `dry-run:t2-bottleneck-probe` | `bash scripts/run_t2_bottleneck_probe.sh --dry-run` |
+| 99 | `dry-run:replica-router-economics` | `PYTHONDONTWRITEBYTECODE=1 python3 tools/replica_router/router.py --probe-economics --json` |
 
 ### 2.5 Doc-Sync Hygiene & CI Gate Negative / Safety Self-Tests
 
-Run `make check-docs` (`python3 scripts/ci_check_docs.py`) to verify live synchronization between code/JSON truth and public docs (`98` host manifest entries, `79` `tripi-test` registrations, `55` `mk/sanitize.mk` filters, `25` public symbols in `csrc/exports/libtripi_engine.map`, `37` models / `113` targets in `bench/scoreboard.json`, verbatim LiteRT-LM metrics and zero legacy Python tables in `docs/BENCHMARKS.md`, live Pure-C RULER 128K `0.44%` / `77.19%` / `89.47%` plus dual-seed `20261216` + `v441` `no_llm` reporting in `docs/LONG_CONTEXT_AND_RECALL.md`, zero internal hostnames / private LAN URLs in public docs and `bench/` JSONs, and `VERSION` == `csrc/tripi_version.h`).
+Run `make check-docs` (`python3 scripts/ci_check_docs.py`) to verify live synchronization between code/JSON truth and public docs (`99` host manifest entries, `79` `tripi-test` registrations, `55` `mk/sanitize.mk` filters, `25` public symbols in `csrc/exports/libtripi_engine.map`, `37` models / `113` targets in `bench/scoreboard.json`, verbatim LiteRT-LM metrics and zero legacy Python tables in `docs/BENCHMARKS.md`, live Pure-C RULER 128K `0.44%` / `77.19%` / `89.47%` plus dual-seed `20261216` + `v441` `no_llm` reporting in `docs/LONG_CONTEXT_AND_RECALL.md`, zero internal hostnames / private LAN URLs in public docs and `bench/` JSONs, and `VERSION` == `csrc/tripi_version.h`).
 
 Run `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`) to verify that gates fail on:
 - Missing Make test targets (across `Makefile` and `mk/*.mk`) or missing Section-9 programs
@@ -311,7 +312,7 @@ hardware_gate_record:
       command: "bash scripts/ci_host_suites.sh --require-uring"
       status: PENDING # PENDING | FAILED | MEASURED
       passed: null
-      total: 98
+      total: 99
   untested_paths:
     - "<explicitly enumerate any models/devices/features not exercised>"
   notes: "<link to logs or paired-ab artifacts; confirm ./scripts/perf_mode.sh off restored>"

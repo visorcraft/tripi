@@ -308,6 +308,13 @@ struct TriPiV4Moe {
     TriPiStreamPolicy     *stream_policy;
     int                    stream_prefetch_mode;
     int                    stream_prefill_bypass;
+
+    /* Optional Canvas M-RoPE (MiniCPM-V-4.7 interleaved 3D position_ids + rope_delta) */
+    int                    mrope_active;
+    int                    mrope_n_pos;
+    int                    mrope_delta;
+    int                    mrope_sec[3];
+    int32_t               *mrope_pos;          /* [3 * mrope_n_pos] (T, H, W) */
     int                    stream_last_err;
     FILE                  *trace_fp;
     int32_t                pf_pred_ids[128][32];

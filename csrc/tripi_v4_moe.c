@@ -676,6 +676,11 @@ uint64_t tripi_v4_moe_get_kv_bytes(const TriPiV4Moe *m) {
 
 void tripi_v4_moe_destroy(TriPiV4Moe *m) {
     if (!m) return;
+    free(m->mrope_pos);
+    m->mrope_pos = NULL;
+    m->mrope_active = 0;
+    m->mrope_n_pos = 0;
+    m->mrope_delta = 0;
     tripi_v4_moe_mtp_free(m);
     v4_moe_kv_page_free(m);
     tripi_v4_moe_slot_free_all(m);
@@ -1017,6 +1022,86 @@ fail:
 
 int tripi_v4_moe_create(TriPiRuntime *rt, const TriPiV4MoeSpec *spec, TriPiV4Moe **out) {
     return tripi_v4_moe_create_kv(rt, spec, 0, 0, 0, out);
+}
+
+int tripi_v4_moe_set_mrope(TriPiV4Moe *m, const int32_t *pos_3xn, int n_pos, int rope_delta, const int32_t sec[3]) {
+    if (!m) return -1;
+    free(m->mrope_pos);
+    m->mrope_pos    = NULL;
+    m->mrope_active = 0;
+    m->mrope_n_pos  = 0;
+    m->mrope_delta  = 0;
+    if (!pos_3xn || n_pos <= 0) return 0;
+    if ((size_t)n_pos > SIZE_MAX / (3u * sizeof(int32_t))) return -1;
+    size_t n_elems = 3u * (size_t)n_pos;
+    int32_t *cp = (int32_t *)malloc(n_elems * sizeof(int32_t));
+    if (!cp) return -1;
+    memcpy(cp, pos_3xn, n_elems * sizeof(int32_t));
+    m->mrope_pos    = cp;
+    m->mrope_n_pos  = n_pos;
+    m->mrope_delta  = rope_delta;
+    if (sec && sec[0] > 0 && sec[1] > 0 && sec[2] > 0) {
+        m->mrope_sec[0] = sec[0];
+        m->mrope_sec[1] = sec[1];
+        m->mrope_sec[2] = sec[2];
+    } else {
+        m->mrope_sec[0] = 11;
+        m->mrope_sec[1] = 11;
+        m->mrope_sec[2] = 10;
+    }
+    m->mrope_active = 1;
+    return 0;
+}
+
+void tripi_v4_moe_clear_mrope(TriPiV4Moe *m) {
+    if (!m) return;
+    free(m->mrope_pos);
+    m->mrope_pos    = NULL;
+    m->mrope_active = 0;
+    m->mrope_n_pos  = 0;
+    m->mrope_delta  = 0;
+}
+
+static inline void v4_moe_apply_rope_token(
+    const TriPiV4Moe *m, float *x, int n_heads, int HD, int rot_dim,
+    int pos, int rope_type, const float *cos_tab, const float *sin_tab
+) {
+    if (!m->mrope_active || !cos_tab || !sin_tab) {
+        v4_rope_apply_partial(x, n_heads, HD, rot_dim, pos, rope_type, cos_tab, sin_tab);
+        return;
+    }
+    const int eff_rot = (rot_dim > 0 && rot_dim < HD) ? rot_dim : HD;
+    const int half = eff_rot / 2;
+    const int max_p = m->spec.tmax - 1;
+    if (pos >= 0 && pos < m->mrope_n_pos && m->mrope_pos) {
+        int pt = m->mrope_pos[(size_t)pos];
+        int ph = m->mrope_pos[(size_t)m->mrope_n_pos + (size_t)pos];
+        int pw = m->mrope_pos[2u * (size_t)m->mrope_n_pos + (size_t)pos];
+        if (pt < 0) pt = 0; else if (pt > max_p) pt = max_p;
+        if (ph < 0) ph = 0; else if (ph > max_p) ph = max_p;
+        if (pw < 0) pw = 0; else if (pw > max_p) pw = max_p;
+        if (pt == ph && pt == pw) {
+            v4_rope_apply_partial(x, n_heads, HD, rot_dim, pt, rope_type, cos_tab, sin_tab);
+            return;
+        }
+        if (half > 0 && half <= 256) {
+            float cs_buf[256], sn_buf[256];
+            const int s1 = m->mrope_sec[1], s2 = m->mrope_sec[2];
+            for (int i = 0; i < half; i++) {
+                int pi = pt;
+                if ((i % 3) == 1 && i < 3 * s1)      pi = ph;
+                else if ((i % 3) == 2 && i < 3 * s2) pi = pw;
+                cs_buf[i] = cos_tab[(size_t)pi * (size_t)half + (size_t)i];
+                sn_buf[i] = sin_tab[(size_t)pi * (size_t)half + (size_t)i];
+            }
+            tripi_rope_f32(x, (size_t)n_heads, (size_t)HD, (size_t)eff_rot, cs_buf, sn_buf,
+                           rope_type == 0 ? TRIPI_ROPE_INTERLEAVED : TRIPI_ROPE_NEOX);
+            return;
+        }
+    }
+    int p1d = pos + m->mrope_delta;
+    if (p1d < 0) p1d = 0; else if (p1d > max_p) p1d = max_p;
+    v4_rope_apply_partial(x, n_heads, HD, rot_dim, p1d, rope_type, cos_tab, sin_tab);
 }
 
 void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
@@ -3112,8 +3197,8 @@ static void v4_moe_run_layer_attn_ex(
             if (L->k_norm) for (int h = 0; h < NKV; h++) v4_rmsnorm(kt + (size_t)h * (size_t)HD, L->k_norm, HD, s->eps, kt + (size_t)h * (size_t)HD);
             if (L->use_rope) {
                 const int rpos = v4_moe_ss_rope_pos(m, pos0, t);
-                v4_rope_apply_partial(qt, NH,  HD, s->rope_dim, rpos, s->rope_type, rc, rs);
-                v4_rope_apply_partial(kt, NKV, HD, s->rope_dim, rpos, s->rope_type, rc, rs);
+                v4_moe_apply_rope_token(m, qt, NH,  HD, s->rope_dim, rpos, s->rope_type, rc, rs);
+                v4_moe_apply_rope_token(m, kt, NKV, HD, s->rope_dim, rpos, s->rope_type, rc, rs);
             }
             const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
             v4_kv_store_row(m->k_cache[l], m->v_cache[l], pk, kt, vt, NKV, HD, m->kv_type);
@@ -4909,7 +4994,7 @@ void tripi_v4_moe_dense_attn_cpu(TriPiV4Moe *m, int layer, int n, int pos0, int 
             float *kt = m->k_buf + (size_t)t * (size_t)kv_dim;
             float *vt = m->v_buf + (size_t)t * (size_t)kv_dim;
             if (L->k_norm) for (int h = 0; h < NKV; h++) v4_rmsnorm(kt + (size_t)h * (size_t)HD, L->k_norm, HD, s->eps, kt + (size_t)h * (size_t)HD);
-            if (L->use_rope) v4_rope_apply_partial(kt, NKV, HD, s->rope_dim, v4_moe_ss_rope_pos(m, pos0, t), s->rope_type, rc, rs);
+            if (L->use_rope) v4_moe_apply_rope_token(m, kt, NKV, HD, s->rope_dim, v4_moe_ss_rope_pos(m, pos0, t), s->rope_type, rc, rs);
             const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
             v4_kv_store_row(m->k_cache[layer], m->v_cache[layer], pk, kt, vt, NKV, HD, m->kv_type);
         }
@@ -5000,7 +5085,7 @@ static void v4_dense_attn_post_npu(
         for (int t = 0; t < n; t++) {
             float *qt = m->q_buf + (size_t)t * (size_t)q_dim;
             if (L->q_norm) for (int h = 0; h < NH; h++) v4_rmsnorm(qt + (size_t)h * (size_t)HD, L->q_norm, HD, s->eps, qt + (size_t)h * (size_t)HD);
-            if (L->use_rope) v4_rope_apply_partial(qt, NH, HD, s->rope_dim, v4_moe_ss_rope_pos(m, pos0, t), s->rope_type, rc, rs);
+            if (L->use_rope) v4_moe_apply_rope_token(m, qt, NH, HD, s->rope_dim, v4_moe_ss_rope_pos(m, pos0, t), s->rope_type, rc, rs);
         }
         const int eff_win   = L->is_swa ? s->swa_window : m->kv_window;
         const int eff_sinks = L->is_swa ? 0 : m->kv_sinks;
@@ -5424,8 +5509,8 @@ static void v4_moe_rope_kv_task(int tid, int nt, void *p) {
         if (L->k_norm) for (int h = 0; h < NKV; h++) v4_rmsnorm(kt + (size_t)h * (size_t)HD, L->k_norm, HD, s->eps, kt + (size_t)h * (size_t)HD);
         if (L->use_rope) {
             const int rpos = v4_moe_ss_rope_pos(m, c->pos0, t);
-            v4_rope_apply_partial(qt, NH,  HD, s->rope_dim, rpos, s->rope_type, rc, rs);
-            v4_rope_apply_partial(kt, NKV, HD, s->rope_dim, rpos, s->rope_type, rc, rs);
+            v4_moe_apply_rope_token(m, qt, NH,  HD, s->rope_dim, rpos, s->rope_type, rc, rs);
+            v4_moe_apply_rope_token(m, kt, NKV, HD, s->rope_dim, rpos, s->rope_type, rc, rs);
         }
         const int pk = v4_kv_phys_pos(c->pos0 + t, rcap, rsinks);
         v4_kv_store_row(m->k_cache[c->layer], m->v_cache[c->layer], pk, kt, vt, NKV, HD, m->kv_type);

@@ -254,7 +254,9 @@ TRIPI_V4_2.0 {
         tripi_v4_moe_prefill_all_h;
         tripi_v4_moe_prefill_embeds;
         tripi_v4_moe_prep_head_rows;
+        tripi_v4_moe_clear_mrope;
         tripi_v4_moe_reset_kv;
+        tripi_v4_moe_set_mrope;
         tripi_v4_moe_reset_prefetch_stats;
         tripi_v4_moe_reset_prof;
         tripi_v4_moe_restore_state;

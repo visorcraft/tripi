@@ -139,6 +139,10 @@ typedef struct {
     const void          *mkkv_hydrated_page;
     void                *mkkv_hydrated_ctx;
     void               (*mkkv_hydrated_release)(void *ctx, void *page);
+    /* Append-only: optional Canvas M-RoPE [3 * n_prompt] positions + generation delta */
+    const int32_t       *prompt_mrope_pos;
+    int32_t              prompt_mrope_delta;
+    int32_t              prompt_mrope_sec[3];
 } TriPiSchedSubmit;
 
 typedef struct {

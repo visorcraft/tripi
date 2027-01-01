@@ -126,9 +126,12 @@ TriPiDense27BRunner *tripi_dense27b_open(
                             gt == 22 || gt == 29 || gt == 34 || gt == 42 || gt == 142);
             }
             /* Very deep models (>=80 layers, e.g. Quokka-40B) must stay on NPU at M=1 to avoid faulting
-             * NPU-owned GGUF weight pages into RAM on 32 GB boards. */
-            bool legacy_m1_cpu = (model_nl < 80) && ((r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn);
-            if (tripi_placement_resolve_mode() != TRIPI_PLACE_MODE_OFF) {
+             * NPU-owned GGUF weight pages into RAM on 32 GB boards. Small dense models (H<=2048, e.g.
+             * MiniCPM-V-4.7-1B) are always faster on 8x A720 CPU at M=1 due to per-layer NPU dispatch latency. */
+            bool small_dense_m1_cpu = (model_H <= 2048 && model_nl < 80);
+            bool legacy_m1_cpu = small_dense_m1_cpu ||
+                ((model_nl < 80) && ((r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN) || sub4_ffn));
+            if (!small_dense_m1_cpu && tripi_placement_resolve_mode() != TRIPI_PLACE_MODE_OFF) {
                 const char *arch = tripi_gguf_get_str(gguf, "general.architecture", NULL);
                 TriPiWeightFmt wfmt = tripi_placement_classify_ggml_type(
                     g0 ? g0->ggml_type : 0, r->info.fmt == TRIPI_NPU_DENSE_FMT_TERN);
