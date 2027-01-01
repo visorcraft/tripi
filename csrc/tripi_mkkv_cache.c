@@ -2161,9 +2161,17 @@ static int hydrate_parsed_to_page_once(const char *tenant_id,
         cache_set_err(err, err_cap, "hydrated FP16 page byte overflow");
         return -1;
     }
+    size_t max_decoded = 0u;
+    if (tripi_mkkv_resolve_max_decoded_bytes(&max_decoded, err, err_cap) != 0) {
+        return -1;
+    }
+    size_t max_fp16_slab = max_decoded / 2u;
+    if (max_fp16_slab == 0u) max_fp16_slab = 1u;
     size_t slab_bytes = total_elems * sizeof(uint16_t);
-    if (slab_bytes == 0u || slab_bytes > TRIPI_MKKV_MAX_BLOB_BYTES) {
-        cache_set_err(err, err_cap, "hydrated FP16 page exceeds 256 MiB ceiling");
+    if (slab_bytes == 0u || slab_bytes > max_fp16_slab) {
+        cache_set_err(err, err_cap,
+                      "hydrated FP16 page (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to override)",
+                      slab_bytes, max_fp16_slab);
         return -1;
     }
 
@@ -2650,8 +2658,14 @@ static int stat_confined_mkkv_file(const char *base_dir,
         cache_set_err(err, err_cap, "MKKV page path is not a regular file");
         return -1;
     }
-    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)TRIPI_MKKV_MAX_BLOB_BYTES) {
-        cache_set_err(err, err_cap, "MKKV page file empty or exceeds maximum blob limit");
+    size_t max_blob = 0u;
+    if (tripi_mkkv_resolve_max_blob_bytes(&max_blob, err, err_cap) != 0) {
+        return -1;
+    }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)max_blob) {
+        cache_set_err(err, err_cap,
+                      "MKKV page file empty or exceeds maximum blob limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
+                      max_blob);
         return -1;
     }
     *out_id = make_file_identity(&st);
@@ -2690,9 +2704,16 @@ static int read_confined_mkkv_file_with_id(const char *base_dir,
         cache_set_err(err, err_cap, "MKKV page path must reference a regular file");
         return -1;
     }
-    if (st_pre.st_size <= 0 || (uint64_t)st_pre.st_size > (uint64_t)TRIPI_MKKV_MAX_BLOB_BYTES) {
+    size_t max_blob = 0u;
+    if (tripi_mkkv_resolve_max_blob_bytes(&max_blob, err, err_cap) != 0) {
         close(fd);
-        cache_set_err(err, err_cap, "MKKV page file empty or exceeds maximum blob limit");
+        return -1;
+    }
+    if (st_pre.st_size <= 0 || (uint64_t)st_pre.st_size > (uint64_t)max_blob) {
+        close(fd);
+        cache_set_err(err, err_cap,
+                      "MKKV page file empty or exceeds maximum blob limit %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to override)",
+                      max_blob);
         return -1;
     }
     TriPiMkkvFileIdentity id_pre = make_file_identity(&st_pre);
@@ -2716,14 +2737,15 @@ static int read_confined_mkkv_file_with_id(const char *base_dir,
                 return -1;
             }
             if (nr == 0) break;
-            if (total + 1u > TRIPI_MKKV_MAX_BLOB_BYTES) {
+            if (total + 1u > max_blob) {
                 free(buf);
                 close(fd);
-                cache_set_err(err, err_cap, "MKKV page file grew past maximum blob limit");
+                cache_set_err(err, err_cap,
+                              "MKKV page file grew past maximum blob limit %zu", max_blob);
                 return -1;
             }
             size_t ncap = cap * 2u;
-            if (ncap < cap || ncap > TRIPI_MKKV_MAX_BLOB_BYTES) ncap = TRIPI_MKKV_MAX_BLOB_BYTES;
+            if (ncap < cap || ncap > max_blob) ncap = max_blob;
             uint8_t *nbuf = (uint8_t *)realloc(buf, ncap);
             if (!nbuf) {
                 free(buf);

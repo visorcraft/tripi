@@ -10,6 +10,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,10 +24,123 @@ extern "C" {
 #define TRIPI_MKKV_HEADER_BYTES     20u
 #define TRIPI_MKKV_V1_DESC_BYTES    22u
 #define TRIPI_MKKV_V2_DESC_BYTES    24u
-#define TRIPI_MKKV_MAX_BLOB_BYTES     (256u * 1024u * 1024u)
-#define TRIPI_MKKV_MAX_LAYERS         64u
-#define TRIPI_MKKV_GENERIC_MAX_LAYERS 64u
-#define TRIPI_MKKV_MAX_HEAD_DIM       512u
+/* Default MKKV wire and worst-case FP32 decoded ceilings sized for 16-32 GB
+ * ARM64/NPU unified memory while supporting 30B-class models at 4K-12K+ tokens
+ * out of the box (2 GiB expanded FP32 = 1 GiB hydrated FP16 slab). Both can be
+ * overridden fail-closed via TRIPI_MKKV_MAX_BLOB_BYTES / MONGRELKV_MAX_BLOB_BYTES
+ * and TRIPI_MKKV_MAX_DECODED_BYTES / MONGRELKV_MAX_DECODED_BYTES. */
+#define TRIPI_MKKV_MAX_BLOB_BYTES          ((size_t)(512u * 1024u * 1024u))
+#if SIZE_MAX > 0xFFFFFFFFu
+#define TRIPI_MKKV_MAX_DECODED_BYTES       ((size_t)(2ULL * 1024ULL * 1024ULL * 1024ULL))
+#define TRIPI_MKKV_HARD_MAX_BLOB_BYTES     ((size_t)(2ULL * 1024ULL * 1024ULL * 1024ULL))
+#define TRIPI_MKKV_HARD_MAX_DECODED_BYTES  ((size_t)(8ULL * 1024ULL * 1024ULL * 1024ULL))
+#else
+#define TRIPI_MKKV_MAX_DECODED_BYTES       ((size_t)(512u * 1024u * 1024u))
+#define TRIPI_MKKV_HARD_MAX_BLOB_BYTES     TRIPI_MKKV_MAX_BLOB_BYTES
+#define TRIPI_MKKV_HARD_MAX_DECODED_BYTES  TRIPI_MKKV_MAX_DECODED_BYTES
+#endif
+#define TRIPI_MKKV_MAX_LAYERS              64u
+#define TRIPI_MKKV_GENERIC_MAX_LAYERS      64u
+#define TRIPI_MKKV_MAX_HEAD_DIM            512u
+
+static inline int tripi_mkkv_parse_strict_positive_size_env(const char *env_name,
+                                                            const char *raw,
+                                                            size_t hard_max,
+                                                            size_t *out,
+                                                            char *err,
+                                                            size_t err_cap) {
+    if (!raw || !out) return -1;
+    if (raw[0] == '\0') {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "invalid %s='': expected positive integer byte count", env_name);
+        }
+        return -1;
+    }
+    uint64_t acc = 0u;
+    for (const unsigned char *p = (const unsigned char *)raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            if (err && err_cap) {
+                snprintf(err, err_cap, "invalid %s='%s': expected positive decimal integer", env_name, raw);
+            }
+            return -1;
+        }
+        uint64_t d = (uint64_t)(*p - '0');
+        if (acc > ((uint64_t)hard_max - d) / 10u) {
+            if (err && err_cap) {
+                snprintf(err, err_cap, "invalid %s='%s': exceeds hard limit %zu bytes",
+                         env_name, raw, hard_max);
+            }
+            return -1;
+        }
+        acc = acc * 10u + d;
+    }
+    if (acc == 0u || acc > (uint64_t)hard_max) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "invalid %s='%s': must be in 1..=%zu bytes",
+                     env_name, raw, hard_max);
+        }
+        return -1;
+    }
+    *out = (size_t)acc;
+    return 0;
+}
+
+static inline int tripi_mkkv_resolve_byte_limit_envs(const char *primary_env,
+                                                     const char *compat_env,
+                                                     size_t default_val,
+                                                     size_t hard_max,
+                                                     size_t *out,
+                                                     char *err,
+                                                     size_t err_cap) {
+    if (!out) return -1;
+    const char *v1 = primary_env ? getenv(primary_env) : NULL;
+    const char *v2 = compat_env ? getenv(compat_env) : NULL;
+    size_t p1 = 0u, p2 = 0u;
+    bool has1 = false, has2 = false;
+    if (v1 != NULL) {
+        if (tripi_mkkv_parse_strict_positive_size_env(primary_env, v1, hard_max, &p1, err, err_cap) != 0) {
+            return -1;
+        }
+        has1 = true;
+    }
+    if (v2 != NULL) {
+        if (tripi_mkkv_parse_strict_positive_size_env(compat_env, v2, hard_max, &p2, err, err_cap) != 0) {
+            return -1;
+        }
+        has2 = true;
+    }
+    if (has1 && has2 && p1 != p2) {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "conflicting byte limit env vars %s=%zu and %s=%zu",
+                     primary_env, p1, compat_env, p2);
+        }
+        return -1;
+    }
+    *out = has1 ? p1 : (has2 ? p2 : default_val);
+    return 0;
+}
+
+static inline int tripi_mkkv_resolve_max_blob_bytes(size_t *out, char *err, size_t err_cap) {
+    return tripi_mkkv_resolve_byte_limit_envs(
+        "TRIPI_MKKV_MAX_BLOB_BYTES",
+        "MONGRELKV_MAX_BLOB_BYTES",
+        TRIPI_MKKV_MAX_BLOB_BYTES,
+        TRIPI_MKKV_HARD_MAX_BLOB_BYTES,
+        out,
+        err,
+        err_cap);
+}
+
+static inline int tripi_mkkv_resolve_max_decoded_bytes(size_t *out, char *err, size_t err_cap) {
+    return tripi_mkkv_resolve_byte_limit_envs(
+        "TRIPI_MKKV_MAX_DECODED_BYTES",
+        "MONGRELKV_MAX_DECODED_BYTES",
+        TRIPI_MKKV_MAX_DECODED_BYTES,
+        TRIPI_MKKV_HARD_MAX_DECODED_BYTES,
+        out,
+        err,
+        err_cap);
+}
 
 /* Canonical normalized quant kinds matching mindfall::memory_page::KvQuantKind. */
 typedef enum {

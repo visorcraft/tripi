@@ -2173,9 +2173,11 @@ static void test_mkkv_v2_conformance_hardening(void) {
     assert(tripi_mkkv_rebase_proportional_rope_f32(keys, 2u, 8, 4, 1e6, 4) != 0);
     assert(keys[0] == orig0);
 
-    /* 3. Expanded FP32 K+V > 256 MiB ceiling rejected by tripi_mkkv_parse even when wire INT4 < 256 MiB. */
+    /* 3. Default ARM64/NPU caps (512 MiB wire / 2 GiB expanded FP32) allow > 256 MiB expanded
+     * pages out of the box, while env overrides (TRIPI_MKKV_MAX_* / MONGRELKV_MAX_*) enforce
+     * fail-closed bounds and reject malformed/non-positive/conflicting values. */
     /* fa_5_11_17_23: 4 layers * 2 kv_heads * 512 hd * 2(K+V) * 4B = 32,768 B/tok expanded FP32.
-     * 8193 tokens => 268,468,224 B > 256 MiB expanded, while wire INT4 is only ~35.6 MiB! */
+     * 8193 tokens => 268,468,224 B (> 256 MiB, < 2 GiB), wire INT4 ~35.6 MiB! */
     {
         const uint32_t n_tok = 8193u;
         const size_t elems = (size_t)n_tok * 2u * 512u;
@@ -2208,12 +2210,52 @@ static void test_mkkv_v2_conformance_hardening(void) {
         }
         TriPiMkkvParsed mp;
         char err[256] = {0};
+        /* Default 512 MiB wire / 2 GiB decoded permits 268,468,224 B expanded page. */
+        assert(tripi_mkkv_parse(bomb, total, &mp, err, sizeof(err)) == 0);
+        assert(mp.n_tokens == n_tok);
+
+        /* Enforcing 256 MiB via TRIPI_MKKV_MAX_DECODED_BYTES rejects it fail-closed with hint. */
+        assert(setenv("TRIPI_MKKV_MAX_DECODED_BYTES", "268435456", 1) == 0);
+        err[0] = '\0';
         assert(tripi_mkkv_parse(bomb, total, &mp, err, sizeof(err)) != 0);
-        assert(strstr(err, "256 MiB") != NULL);
+        assert(strstr(err, "TRIPI_MKKV_MAX_DECODED_BYTES") != NULL);
+        assert(unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES") == 0);
+
+        /* Enforcing smaller wire cap via MONGRELKV_MAX_BLOB_BYTES rejects it fail-closed with hint. */
+        char blob_cap_str[32];
+        snprintf(blob_cap_str, sizeof(blob_cap_str), "%zu", total - 1u);
+        assert(setenv("MONGRELKV_MAX_BLOB_BYTES", blob_cap_str, 1) == 0);
+        err[0] = '\0';
+        assert(tripi_mkkv_parse(bomb, total, &mp, err, sizeof(err)) != 0);
+        assert(strstr(err, "TRIPI_MKKV_MAX_BLOB_BYTES") != NULL);
+        assert(unsetenv("MONGRELKV_MAX_BLOB_BYTES") == 0);
+
+        /* Fail-closed rejection of malformed, zero, negative, suffixed, overflow, and conflicting envs. */
+        static const char *bad_envs[] = {
+            "", "0", "-1", "+1024", " 1024 ", "100MB", "abc", "99999999999999999999"
+        };
+        for (size_t bi = 0; bi < sizeof(bad_envs) / sizeof(bad_envs[0]); bi++) {
+            size_t out_lim = 0u;
+            assert(setenv("TRIPI_MKKV_MAX_BLOB_BYTES", bad_envs[bi], 1) == 0);
+            assert(tripi_mkkv_resolve_max_blob_bytes(&out_lim, err, sizeof(err)) != 0);
+            assert(unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES") == 0);
+
+            assert(setenv("MONGRELKV_MAX_DECODED_BYTES", bad_envs[bi], 1) == 0);
+            assert(tripi_mkkv_resolve_max_decoded_bytes(&out_lim, err, sizeof(err)) != 0);
+            assert(unsetenv("MONGRELKV_MAX_DECODED_BYTES") == 0);
+        }
+        {
+            size_t out_lim = 0u;
+            assert(setenv("TRIPI_MKKV_MAX_DECODED_BYTES", "536870912", 1) == 0);
+            assert(setenv("MONGRELKV_MAX_DECODED_BYTES", "1073741824", 1) == 0);
+            assert(tripi_mkkv_resolve_max_decoded_bytes(&out_lim, err, sizeof(err)) != 0);
+            assert(unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES") == 0);
+            assert(unsetenv("MONGRELKV_MAX_DECODED_BYTES") == 0);
+        }
         free(bomb);
     }
 
-    printf("ok MKKV v2 conformance hardening (canonical int8, subnormal clamp, RoPE 2^53, 256 MiB FP32 ceiling)\n");
+    printf("ok MKKV v2 conformance hardening (canonical int8, subnormal clamp, RoPE 2^53, configurable FP32/blob ceilings)\n");
 }
 
 static void test_mkkv_generic_global_and_completeness(void) {
