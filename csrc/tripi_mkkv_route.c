@@ -735,7 +735,10 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
     const bool generic_allowed = (generic_mode_cfg && eff_generic_global_mask != 0ULL);
     const bool any_glob_only   = (fa4_allowed || generic_allowed);
 
-    if (b->family != TRIPI_FAMILY_GEMMA4 ||
+    const bool family_ok = (b->family == TRIPI_FAMILY_GEMMA4) ||
+                           (b->family == TRIPI_FAMILY_MOE && generic_allowed &&
+                            !full_allowed && !fa4_allowed);
+    if (!family_ok ||
         (!full_allowed && !fa4_allowed && !generic_allowed) ||
         cfg.allowed_quant_mask == 0u ||
         b->global_kv_ring <= 0 || b->tmax <= 0 ||
@@ -745,7 +748,7 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
         !b->tokenizer_fp || !b->tokenizer_fp[0]) {
         out->reason = TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL;
         set_detail(out->detail, sizeof(out->detail),
-                   "model/geometry ineligible for proven zero-offset Gemma-4 auto-route");
+                   "model/geometry ineligible for proven zero-offset Gemma-4 or Muse Glimmer auto-route");
         record_decision_stats(router, out);
         return 0;
     }

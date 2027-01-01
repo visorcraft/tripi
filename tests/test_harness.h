@@ -116,6 +116,7 @@ int test_glimmer_chat_template(void);
 int test_glimmer_atem_parse_and_stream(void);
 /* Muse-Glimmer-1.5 core */
 int test_glimmer_math_parity(void);
+int test_glimmer_mkkv_continue_reset(void);
 int test_glimmer_vision_parity(void);
 int test_lfm3vl_vision_parity(void);
 int test_v4_attn_parity(void);

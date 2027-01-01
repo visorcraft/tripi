@@ -763,8 +763,8 @@ static void *sm_mm_load_with_domains(const TriPiCatalogModelSpec *spec,
         }
     }
 
-    /* Auto-enable model-scoped MKKV cache on Gemma-4 (or when factory set supports_mkkv) */
-    if (rt->info.family == TRIPI_FAMILY_GEMMA4 && rt->info.global_kv_ring > 0) {
+    /* Auto-enable model-scoped MKKV cache on Gemma-4 or Muse Glimmer (or when factory set supports_mkkv) */
+    if (tripi_engine_info_supports_mkkv(&rt->info)) {
         rt->supports_mkkv = true;
     }
     if (rt->supports_mkkv && !rt->mkkv_cache) {
@@ -776,8 +776,13 @@ static void *sm_mm_load_with_domains(const TriPiCatalogModelSpec *spec,
             sm_teardown_runtime(sm, spec, rt);
             return NULL;
         }
-        if (tripi_mkkv_cache_model_fp_valid(rt->model_id)) {
-            (void)tripi_mkkv_cache_set_model(rt->mkkv_cache, rt->model_id, NULL);
+        const char *bind_fp = rt->model_id;
+        if (tripi_engine_info_is_muse_mkkv(&rt->info) && rt->info.model_fp[0] &&
+            tripi_mkkv_cache_model_fp_valid(rt->info.model_fp)) {
+            bind_fp = rt->info.model_fp;
+        }
+        if (tripi_mkkv_cache_model_fp_valid(bind_fp)) {
+            (void)tripi_mkkv_cache_set_model(rt->mkkv_cache, bind_fp, NULL);
         }
     }
 

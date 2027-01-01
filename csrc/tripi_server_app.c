@@ -1813,12 +1813,14 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
         hs.primary_info.global_kv_ring,
         hs.primary_info.effective_context_window > 0 ? hs.primary_info.effective_context_window : hs.primary_info.tmax,
         hs.primary_info.has_fused_topk ? "true" : "false",
-        (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && hs.primary_info.global_kv_ring > 0) ? "true" : "false",
+        (hs.primary_supports_mkkv ||
+         (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && hs.primary_info.global_kv_ring > 0)) ? "true" : "false",
         hs.primary_supports_mkkv ? "true" : "false",
         hs.primary_supports_mkkv ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
         hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
-        hs.primary_supports_mkkv_kv_min_pos ? "true" : "false",
+        (hs.primary_supports_mkkv_kv_min_pos &&
+         !tripi_engine_info_is_muse_mkkv(&hs.primary_info)) ? "true" : "false",
         hs.primary_supports_mkkv_attn_sculpt ? "true" : "false",
         (hs.primary_info.family == TRIPI_FAMILY_GEMMA4 && (hs.primary_info.has_drafter || hs.primary_info.has_fused_topk)) ? "true" : "false",
         hs.primary_info.has_lora ? "true" : "false",
@@ -4192,6 +4194,35 @@ static void server_episodic_capture_chat_commit(
  * R6 Pre-Merge Automatic Resident MKKV Page Routing (Strictly Opt-In)
  * ============================================================================ */
 
+static bool server_rt_supports_mkkv(const TriPiModelRuntime *rt) {
+    return rt && rt->supports_mkkv && tripi_engine_info_supports_mkkv(&rt->info) &&
+           tripi_engine_info_mkkv_ring(&rt->info) > 0;
+}
+
+static bool server_rt_is_muse_mkkv(const TriPiModelRuntime *rt) {
+    return rt && tripi_engine_info_is_muse_mkkv(&rt->info);
+}
+
+static void server_mkkv_rope_params(const TriPiModelRuntime *rt, int *rope_dim, double *rope_base) {
+    const TriPiGemma4Runner *g4r = (rt && rt->eng) ? tripi_engine_gemma4_runner(rt->eng) : NULL;
+    if (g4r) {
+        if (rope_dim) *rope_dim = tripi_gemma4_global_rope_dim(g4r);
+        if (rope_base) *rope_base = tripi_gemma4_rope_theta_global(g4r);
+        return;
+    }
+    /* Muse Glimmer global layers are NoPE, so hydration uses rope_dim=0. */
+    if (rope_dim) *rope_dim = 0;
+    if (rope_base) *rope_base = 0.0;
+}
+
+static uint64_t server_muse_global_layer_mask(int nl) {
+    uint64_t mask = 0ULL;
+    if (nl <= 0) return 0ULL;
+    if (nl > 64) nl = 64;
+    for (int l = 3; l < nl; l += 4) mask |= (1ULL << l);
+    return mask;
+}
+
 static void server_try_mkkv_auto_route(
     ServerState *srv,
     const TriPiModelRuntime *rt,
@@ -4212,7 +4243,7 @@ static void server_try_mkkv_auto_route(
     memset(out_bind, 0, sizeof(*out_bind));
 
     if (!srv || !srv->mkkv_router || !rt || !pmctx || !base_preq || !jmsgs) return;
-    if (!rt->supports_mkkv || !rt->mkkv_cache || rt->info.family != TRIPI_FAMILY_GEMMA4) return;
+    if (!server_rt_supports_mkkv(rt) || !rt->mkkv_cache) return;
     if (has_manual_mkkv || has_media || recall_explicit_off || !eff_should_recall || !srv->recall) return;
 
     ssize_t last_idx = -1;
@@ -4266,20 +4297,32 @@ static void server_try_mkkv_auto_route(
     bctx.model_fp              = rt->info.model_fp[0] ? rt->info.model_fp : rt->model_id;
     bctx.tokenizer_fp          = rt->info.tok_fp;
     bctx.adapter_digest        = rt->adapter_digest[0] ? rt->adapter_digest : NULL;
-    bctx.own_lim               = (g4r && tripi_gemma4_own_lim && tripi_gemma4_own_lim(g4r) > 0)
-                               ? tripi_gemma4_own_lim(g4r)
-                               : ((rt->info.nl >= 42) ? 24 : ((rt->info.nl >= 35) ? 15 : rt->info.nl));
-    bctx.expected_global_layer_mask = (g4r && tripi_gemma4_global_layer_mask)
-                                    ? tripi_gemma4_global_layer_mask(g4r) : 0ULL;
+    if (server_rt_is_muse_mkkv(rt)) {
+        bctx.own_lim               = rt->info.nl;
+        bctx.expected_global_layer_mask = server_muse_global_layer_mask(rt->info.nl);
+        bctx.hd_swa                = (rt->info.HD > 0) ? rt->info.HD : 128;
+        bctx.hd_glob               = bctx.hd_swa;
+        bctx.local_kv_ring         = (rt->info.kv_window > 0) ? rt->info.kv_window : 2048;
+        bctx.global_kv_ring        = tripi_engine_info_mkkv_ring(&rt->info);
+        bctx.kv_window             = rt->info.global_kv_window;
+        bctx.rope_dim              = 0;
+        bctx.rope_base             = 0.0;
+    } else {
+        bctx.own_lim               = (g4r && tripi_gemma4_own_lim && tripi_gemma4_own_lim(g4r) > 0)
+                                   ? tripi_gemma4_own_lim(g4r)
+                                   : ((rt->info.nl >= 42) ? 24 : ((rt->info.nl >= 35) ? 15 : rt->info.nl));
+        bctx.expected_global_layer_mask = (g4r && tripi_gemma4_global_layer_mask)
+                                        ? tripi_gemma4_global_layer_mask(g4r) : 0ULL;
+        bctx.hd_swa                = (rt->info.HD > 0) ? rt->info.HD : 256;
+        bctx.hd_glob               = (rt->info.HD > 0) ? (rt->info.HD * 2) : 512;
+        bctx.local_kv_ring         = (rt->info.kv_window > 0) ? rt->info.kv_window : 576;
+        bctx.global_kv_ring        = rt->info.global_kv_ring;
+        bctx.kv_window             = rt->info.global_kv_window;
+        bctx.rope_dim              = g4r ? tripi_gemma4_global_rope_dim(g4r) : 0;
+        bctx.rope_base             = g4r ? tripi_gemma4_rope_theta_global(g4r) : 0.0;
+    }
     bctx.n_kv_heads            = rt->info.NKV;
-    bctx.hd_swa                = (rt->info.HD > 0) ? rt->info.HD : 256;
-    bctx.hd_glob               = (rt->info.HD > 0) ? (rt->info.HD * 2) : 512;
-    bctx.local_kv_ring         = (rt->info.kv_window > 0) ? rt->info.kv_window : 576;
-    bctx.global_kv_ring        = rt->info.global_kv_ring;
-    bctx.kv_window             = rt->info.global_kv_window;
     bctx.tmax                  = rt->info.tmax;
-    bctx.rope_dim              = g4r ? tripi_gemma4_global_rope_dim(g4r) : 0;
-    bctx.rope_base             = g4r ? tripi_gemma4_rope_theta_global(g4r) : 0.0;
     bctx.can_batch             = rt->info.can_batch;
     bctx.active_batch_requests = sst.active_requests;
     bctx.queued_requests       = sst.queued_requests;
@@ -6061,7 +6104,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                         "mongrel_kv_v2 cannot be combined with FIM suffix or multi-choice fan-out");
             return;
         }
-        if (!rt->supports_mkkv || rt->info.family != TRIPI_FAMILY_GEMMA4 || rt->info.global_kv_ring <= 0) {
+        if (!server_rt_supports_mkkv(rt)) {
             tripi_gen_compat_result_free(&compat_res);
             tripi_lora_registry_release(&lora_lease);
             (void)tripi_server_models_release_lease(srv->models, &mlease);
@@ -6087,6 +6130,16 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 return;
             }
             mkkv_pos_offset = (int32_t)jpoff->v.num;
+        }
+        if (server_rt_is_muse_mkkv(rt) && mkkv_pos_offset != 0) {
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_pos_offset",
+                                        "Muse Glimmer mongrel_kv_v2 requires pos_offset=0");
+            return;
         }
         if (has_jsculpt) {
             if (!rt->eng || !tripi_engine_has_mkkv_attn_sculpt(rt->eng)) {
@@ -6148,7 +6201,9 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             return;
         }
         char merr[256] = {0};
-        const TriPiGemma4Runner *g4r = tripi_engine_gemma4_runner(rt->eng);
+        int hyd_rope_dim = 0;
+        double hyd_rope_base = 0.0;
+        server_mkkv_rope_params(rt, &hyd_rope_dim, &hyd_rope_base);
         bool hyd_hit = false;
         /* Single-pass pin verification + parse + numeric validation + dequant + RoPE
          * (delta_pos = pos_offset - captured_token_origin), backed by the bounded
@@ -6157,8 +6212,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 rt->mkkv_cache, eff_tenant,
                 mkkv_blob, mkkv_len,
                 mkkv_pos_offset, mkkv_captured_token_origin,
-                tripi_gemma4_global_rope_dim(g4r),
-                tripi_gemma4_rope_theta_global(g4r),
+                hyd_rope_dim, hyd_rope_base,
                 &mkkv_pins,
                 &mkkv_hydrated, &hyd_hit,
                 merr, sizeof(merr)) != 0) {
@@ -6174,6 +6228,19 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         (void)hyd_hit;
         mkkv_n_tokens = mkkv_hydrated->n_tokens;
+        if (server_rt_is_muse_mkkv(rt) &&
+            (mkkv_hydrated->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL ||
+             mkkv_hydrated->has_local)) {
+            mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                        "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
+            return;
+        }
     }
     const bool has_mkkv = (has_jhandle || mkkv_blob != NULL);
 
@@ -6663,13 +6730,14 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             }
             {
                 char rmerr[256] = {0};
-                const TriPiGemma4Runner *g4r = tripi_engine_gemma4_runner(rt->eng);
+                int hyd_rope_dim = 0;
+                double hyd_rope_base = 0.0;
+                server_mkkv_rope_params(rt, &hyd_rope_dim, &hyd_rope_base);
                 bool hyd_hit = false;
                 if (tripi_mkkv_cache_get_or_hydrate_entry(
                         rt->mkkv_cache, mkkv_ref,
                         mkkv_pos_offset, mkkv_captured_token_origin,
-                        tripi_gemma4_global_rope_dim(g4r),
-                        tripi_gemma4_rope_theta_global(g4r),
+                        hyd_rope_dim, hyd_rope_base,
                         &mkkv_pins,
                         &mkkv_hydrated, &hyd_hit,
                         rmerr, sizeof(rmerr)) != 0) {
@@ -6694,10 +6762,31 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             }
             mkkv_len      = mkkv_ref->len;
             mkkv_n_tokens = mkkv_ref->n_tokens;
+            if (server_rt_is_muse_mkkv(rt) && mkkv_hydrated &&
+                (mkkv_hydrated->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL ||
+                 mkkv_hydrated->has_local)) {
+                tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+                tripi_ctx_policy_result_free(&shift_res);
+                tripi_req_opts_destroy(&req_opts);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_fim_prepared_free(&fim_prep);
+                tripi_prompt_prepared_free(&prep);
+                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                tripi_mm_prepared_free(&mprep);
+                tripi_json_free(ctx_mod_jmsgs);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
+                                            "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
+                return;
+            }
         }
-        int32_t win_lim = (rt->info.global_kv_window > 0) ? rt->info.global_kv_window : rt->info.global_kv_ring;
+        int32_t mkkv_ring = tripi_engine_info_mkkv_ring(&rt->info);
+        int32_t win_lim = (rt->info.global_kv_window > 0) ? rt->info.global_kv_window : mkkv_ring;
         if ((uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)eff_n_prompt > (uint64_t)win_lim ||
-            (uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)eff_n_prompt >= (uint64_t)rt->info.global_kv_ring) {
+            (uint64_t)mkkv_pos_offset + (uint64_t)mkkv_n_tokens + (uint64_t)eff_n_prompt >= (uint64_t)mkkv_ring) {
             tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
             tripi_ctx_policy_result_free(&shift_res);
             tripi_req_opts_destroy(&req_opts);
@@ -6720,7 +6809,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             char serr[256] = {0};
             if (tripi_mkkv_attn_sculpt_validate(
                     &mkkv_sculpt, mkkv_n_tokens, mkkv_pos_offset, eff_n_prompt,
-                    rt->info.global_kv_ring, rt->info.global_kv_window,
+                    tripi_engine_info_mkkv_ring(&rt->info), rt->info.global_kv_window,
                     rt->info.tmax, tripi_engine_gemma4_tmax_rope(rt->eng),
                     &sculpt_max_new_cap, serr, sizeof(serr)) != 0) {
                 tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
@@ -6895,13 +6984,14 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         (void)tripi_mkkv_route_binding_apply_submit(&mkkv_auto_bind, &sub, &req_opts);
         if (!mkkv_hydrated && mkkv_auto_bind.page_ref && rt->mkkv_cache) {
-            const TriPiGemma4Runner *g4r = tripi_engine_gemma4_runner(rt->eng);
+            int hyd_rope_dim = 0;
+            double hyd_rope_base = 0.0;
+            server_mkkv_rope_params(rt, &hyd_rope_dim, &hyd_rope_base);
             bool auto_hyd_hit = false;
             (void)tripi_mkkv_cache_get_or_hydrate_entry(
                 rt->mkkv_cache, mkkv_auto_bind.page_ref,
                 0, 0,
-                tripi_gemma4_global_rope_dim(g4r),
-                tripi_gemma4_rope_theta_global(g4r),
+                hyd_rope_dim, hyd_rope_base,
                 NULL, &mkkv_hydrated, &auto_hyd_hit, NULL, 0u);
             (void)auto_hyd_hit;
         }
@@ -8933,8 +9023,7 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
         return;
     }
     TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
-    if (!rt || !rt->mkkv_cache || !rt->supports_mkkv ||
-        rt->info.family != TRIPI_FAMILY_GEMMA4 || rt->info.global_kv_ring <= 0) {
+    if (!rt || !rt->mkkv_cache || !server_rt_supports_mkkv(rt)) {
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         tripi_json_free(j);
         (void)send_http_error(conn, 400, "Bad Request",
@@ -8996,6 +9085,16 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
         eff_handle = auto_handle;
     }
     bool has_local = tripi_mkkv_scope_has_local(mp.scope_id);
+    if (server_rt_is_muse_mkkv(rt) &&
+        (mp.scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL || has_local)) {
+        free(owned_blob);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request",
+                                    is_binary ? "body" : "mongrel_kv_v2_b64",
+                                    "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
+        return;
+    }
     int prc = tripi_mkkv_cache_put_ex(rt->mkkv_cache, eff_tenant, eff_handle, blob, blen, &put_meta);
     free(owned_blob);
     if (prc == TRIPI_MKKV_CACHE_ERR_CONFLICT) {
@@ -13858,7 +13957,7 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
     rt->tok = tripi_engine_tokenizer(rt->eng);
     tripi_engine_info(rt->eng, &rt->info);
     server_compute_adapter_digest(&ecfg, rt->adapter_digest);
-    rt->supports_mkkv = (rt->info.family == TRIPI_FAMILY_GEMMA4 && rt->info.global_kv_ring > 0);
+    rt->supports_mkkv = tripi_engine_info_supports_mkkv(&rt->info);
 
     if (spec->mmproj_path && spec->mmproj_path[0]) {
         char merr[256] = {0};

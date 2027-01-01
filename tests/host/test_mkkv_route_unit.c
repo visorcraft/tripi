@@ -1473,6 +1473,99 @@ static void test_scope8_over24l_auto_route_and_skip_numeric_scan(void) {
     printf("[PASS] test_scope8_over24l_auto_route_and_skip_numeric_scan\n");
 }
 
+static void test_muse_glimmer_scope8_route_and_hydrated_reuse(void) {
+    TriPiEngineInfo muse, moe;
+    memset(&muse, 0, sizeof(muse));
+    memset(&moe, 0, sizeof(moe));
+    muse.family = TRIPI_FAMILY_MOE;
+    snprintf(muse.arch, sizeof(muse.arch), "muse-glimmer");
+    muse.tmax = 4096;
+    moe.family = TRIPI_FAMILY_MOE;
+    snprintf(moe.arch, sizeof(moe.arch), "qwen3moe");
+    moe.tmax = 4096;
+    assert(tripi_engine_info_supports_mkkv(&muse));
+    assert(!tripi_engine_info_supports_mkkv(&moe));
+    assert(tripi_engine_info_mkkv_ring(&muse) == 4096);
+
+    TriPiMkkvRouteConfig cfg;
+    tripi_mkkv_route_config_default(&cfg);
+    cfg.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *router = tripi_mkkv_router_create(&cfg);
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 32u);
+    assert(router && cache);
+    assert(tripi_mkkv_cache_set_model(cache, "muse-glimmer-fp-v1", NULL) == 0);
+
+    int32_t toks[256 + 64];
+    make_tokens(toks, 256u + 64u, 42);
+
+    TriPiMkkvRouteBackendCtx bmuse;
+    fill_default_backend(&bmuse);
+    bmuse.family = TRIPI_FAMILY_MOE;
+    bmuse.model_fp = "muse-glimmer-fp-v1";
+    bmuse.tokenizer_fp = "muse-inkling2-tok-v1";
+    bmuse.own_lim = 8;
+    bmuse.n_kv_heads = 2;
+    bmuse.hd_swa = 128;
+    bmuse.hd_glob = 128;
+    bmuse.local_kv_ring = 2048;
+    bmuse.global_kv_ring = 4096;
+    bmuse.kv_window = 0;
+    bmuse.tmax = 4096;
+    bmuse.rope_dim = 0;
+    bmuse.rope_base = 0.0;
+    uint8_t is_swa[8];
+    uint16_t glids[2];
+    size_t gi = 0u;
+    for (int l = 0; l < 8; l++) {
+        is_swa[l] = ((l % 4) != 3) ? 1u : 0u;
+        if (is_swa[l] == 0u) glids[gi++] = (uint16_t)l;
+    }
+    tripi_mkkv_route_backend_set_global_layers(&bmuse, is_swa, 8);
+    assert(put_verified_generic_global_page(
+               cache, &bmuse, "tenant-alpha", "muse_pg", "docs/muse.md", "v1",
+               glids, 2u, 128u, 3u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    TriPiMkkvRouteDocCandidate cm = { "docs/muse.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    TriPiMkkvRouteDecision dec;
+    fill_good_input(&in, cache, &bmuse, &cm, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0);
+    assert(dec.use_mkkv && dec.reason == TRIPI_MKKV_ROUTE_REASON_ROUTED);
+    assert(dec.scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL);
+    assert(dec.page_ref != NULL);
+
+    /* Hydrated FP16 cache reuse: first miss hydrates, second lookup is a hit. */
+    TriPiMkkvHydratedPage *hyd1 = NULL;
+    TriPiMkkvHydratedPage *hyd2 = NULL;
+    bool hit1 = true, hit2 = false;
+    char herr[256] = {0};
+    assert(tripi_mkkv_cache_get_or_hydrate_entry(
+               cache, dec.page_ref, 0, 0, 0, 0.0, NULL, &hyd1, &hit1, herr, sizeof(herr)) == 0);
+    assert(hyd1 != NULL && hyd1->scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL && !hyd1->has_local);
+    assert(tripi_mkkv_cache_get_or_hydrate_entry(
+               cache, dec.page_ref, 0, 0, 0, 0.0, NULL, &hyd2, &hit2, herr, sizeof(herr)) == 0);
+    assert(hyd2 != NULL && hit2);
+    tripi_mkkv_cache_hydrated_release(cache, hyd1);
+    tripi_mkkv_cache_hydrated_release(cache, hyd2);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* Non-Muse MoE geometry without a generic-global mask stays unsupported. */
+    TriPiMkkvRouteBackendCtx bmoe;
+    fill_default_backend(&bmoe);
+    bmoe.family = TRIPI_FAMILY_MOE;
+    bmoe.model_fp = "qwen3moe-fp-v1";
+    bmoe.expected_global_layer_mask = 0ULL;
+    bmoe.own_lim = 8;
+    fill_good_input(&in, cache, &bmoe, &cm, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(router, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL);
+
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(router);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_muse_glimmer_scope8_route_and_hydrated_reuse\n");
+}
+
 int main(void) {
     test_opt_in_off_default();
     test_shadow_mode_vs_r5();
@@ -1486,6 +1579,7 @@ int main(void) {
     test_r5_probe_dry_run();
     test_fa_5_11_17_23_l23q8_restq4_auto_route();
     test_scope8_over24l_auto_route_and_skip_numeric_scan();
+    test_muse_glimmer_scope8_route_and_hydrated_reuse();
     printf("ALL test_mkkv_route_unit tests PASSED!\n");
     return 0;
 }

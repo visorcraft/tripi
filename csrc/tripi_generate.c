@@ -67,7 +67,16 @@ extern __typeof__(tripi_mkkv_cite_lock_feed)             tripi_mkkv_cite_lock_fe
 extern __typeof__(tripi_mkkv_sculpt_build_postcite_bias) tripi_mkkv_sculpt_build_postcite_bias __attribute__((weak));
 extern __typeof__(tripi_gemma4_update_doc_bias)          tripi_gemma4_update_doc_bias          __attribute__((weak));
 extern __typeof__(tripi_engine_gemma4_tmax_rope)         tripi_engine_gemma4_tmax_rope         __attribute__((weak));
+extern __typeof__(tripi_v4_moe_kv_min_pos)               tripi_v4_moe_kv_min_pos               __attribute__((weak));
 #endif
+
+static bool gen_moe_mkkv_prefix_active(const TriPiEngine *eng) {
+    if (!eng || !eng->v4_moe) return false;
+#if defined(__GNUC__)
+    if (!tripi_v4_moe_kv_min_pos) return false;
+#endif
+    return tripi_v4_moe_kv_min_pos(eng->v4_moe) > 0;
+}
 
 /* Live post-citation cite-lock controller (p10b). Zero allocations on idle/non-citing paths. */
 typedef struct {
@@ -1859,7 +1868,10 @@ static int generate_embeds_handoff_impl(
                                  eng->info.family == TRIPI_FAMILY_QWEN4));
     int start_pos = 0;
     if (g4_from_kv) {
-        if (resume_pos < 0 || resume_pos >= eng->info.tmax || n_prompt >= eng->info.tmax - resume_pos) return -2;
+        const bool g4_ok = (eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
+        const bool muse_ok = tripi_engine_info_is_muse_mkkv(&eng->info) && eng->v4_moe != NULL;
+        if (!g4_ok && !muse_ok) return -1;
+        if (resume_pos <= 0 || resume_pos >= eng->info.tmax || n_prompt >= eng->info.tmax - resume_pos) return -2;
         start_pos = resume_pos + n_prompt;
     } else {
         if (n_prompt >= eng->info.tmax) return -2;
@@ -2138,8 +2150,9 @@ static int generate_embeds_handoff_impl(
         }
     }
 
-    if (hybrid_resume) {
-        /* No MTP / PLD / DFlash / external drafter on hybrid-state turns. */
+    if (hybrid_resume || (g4_from_kv && tripi_engine_info_is_muse_mkkv(&eng->info))) {
+        /* No MTP / PLD / DFlash / external drafter on hybrid-state turns, or on Muse
+         * MKKV prefix turns until speculative drafting is verified with injected KV. */
         sg_dec.allowed_routes  = 0u;
         sg_dec.bypassed_routes = 0u;
     }
@@ -2173,7 +2186,8 @@ static int generate_embeds_handoff_impl(
     (void)can_spec_g4_pen;
 
     bool g4_kv_active = (g4_from_kv && resume_pos > 0 && !prompt_embeds_opt &&
-                         eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL);
+                         ((eng->info.family == TRIPI_FAMILY_GEMMA4 && eng->gemma4_runner != NULL) ||
+                          (tripi_engine_info_is_muse_mkkv(&eng->info) && eng->v4_moe != NULL)));
     GenCiteLockCtx cite_lock;
     gen_cite_lock_init(&cite_lock, eng, g4_kv_active, handoff_opt);
     bool g4_resuming = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt && !prompt_embeds_opt &&
@@ -2312,6 +2326,7 @@ static int generate_embeds_handoff_impl(
                 const float *ce = prompt_embeds_opt ? (prompt_embeds_opt + (size_t)done * (size_t)eng->info.H) : NULL;
                 int32_t nt = -1;
                 if (eng->info.family == TRIPI_FAMILY_MOE &&
+                    !gen_moe_mkkv_prefix_active(eng) &&
                     (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                     !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
                     gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + done, ce, cur_n, done,
@@ -2397,7 +2412,8 @@ static int generate_embeds_handoff_impl(
                 tripi_v4_moe_mtp_append_kv(eng->v4_moe, &seam_t, h_prev, 1, done - 1);
             }
             int32_t nt = -1;
-            if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
+            if (!gen_moe_mkkv_prefix_active(eng) &&
+                (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
                 gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + done, ce, cur_n, done,
                                                 eng->x_raw_buf, eng->h_buf, h_chunk, NULL, 0);
@@ -4872,10 +4888,38 @@ int tripi_engine_generate_gemma4_from_kv_opts(
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
 ) {
-    return generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, kv_injected_pos, true,
-                                        params, opts,
-                                        cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
-                                        out_ids_opt, out_n_ids_opt, out_stats);
+    int rc = generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, kv_injected_pos, true,
+                                          params, opts,
+                                          cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                          out_ids_opt, out_n_ids_opt, out_stats);
+    /* Muse continuation must not leak injected KV or kv_min_pos into a later unpaged request. */
+    if (eng && tripi_engine_info_is_muse_mkkv(&eng->info)) {
+        tripi_engine_reset(eng);
+    }
+    return rc;
+}
+
+int tripi_engine_generate_from_kv_opts(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    int kv_injected_pos,
+    const TriPiGenParams *params,
+    const TriPiReqOptions *opts,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    return tripi_engine_generate_gemma4_from_kv_opts(eng, prompt_ids, n_prompt, kv_injected_pos,
+                                                     params, opts, cb, cb_user, yield_fn, yield_user,
+                                                     io_rng_state, handoff_opt,
+                                                     out_ids_opt, out_n_ids_opt, out_stats);
 }
 
 int tripi_engine_generate_embeds_opts(

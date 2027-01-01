@@ -9,6 +9,7 @@
 
 #include "test_harness.h"
 #include "../csrc/tripi_v4_families.h"
+#include "../csrc/tripi_mkkv.h"
 #include "../csrc/tripi_vision.h"
 #include "../csrc/tripi_mm.h"
 #include "../csrc/tripi_paths.h"
@@ -372,6 +373,131 @@ int test_glimmer_math_parity(void) {
         free(wv_q[l]); free(wv_f[l]); free(wo_q[l]); free(wo_f[l]);
         free(wg_q[l]); free(wg_f[l]); free(wfg_q[l]); free(wfg_f[l]);
         free(wfu_q[l]); free(wfu_f[l]); free(wfd_q[l]); free(wfd_f[l]);
+    }
+    EXPECT(test_glimmer_mkkv_continue_reset() == 0, "Muse MongrelKV continue/reset");
+    return 0;
+}
+
+int test_glimmer_mkkv_continue_reset(void) {
+    const int nl = 4, H = 64, FF = 64, NH = 4, NKV = 2, HD = 32, V = 32, tmax = 32;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+    uint32_t rng = 0x4D555345u;
+    float *emb_f = NULL, *out_f = NULL;
+    uint8_t *emb_q = gl_make_q8_0(&rng, V, H, 0.4f, &emb_f);
+    uint8_t *out_q = gl_make_q8_0(&rng, V, H, 0.4f, &out_f);
+    float *out_norm = gl_make_norm(&rng, H);
+    EXPECT(emb_q && out_q && out_norm, "mkkv alloc global weights");
+
+    TriPiV4MoeLayer layers[4];
+    memset(layers, 0, sizeof(layers));
+    float *keep_f[4][8];
+    uint8_t *keep_q[4][8];
+    float *norms[4][6];
+    memset(keep_f, 0, sizeof(keep_f));
+    memset(keep_q, 0, sizeof(keep_q));
+    memset(norms, 0, sizeof(norms));
+    for (int l = 0; l < nl; l++) {
+        norms[l][0] = gl_make_norm(&rng, H);
+        norms[l][1] = gl_make_norm(&rng, H);
+        norms[l][2] = gl_make_norm(&rng, H);
+        norms[l][3] = gl_make_norm(&rng, H);
+        norms[l][4] = gl_make_norm(&rng, HD);
+        norms[l][5] = gl_make_norm(&rng, HD);
+        keep_q[l][0] = gl_make_q8_0(&rng, q_dim, H, 0.2f, &keep_f[l][0]);
+        keep_q[l][1] = gl_make_q8_0(&rng, kv_dim, H, 0.2f, &keep_f[l][1]);
+        keep_q[l][2] = gl_make_q8_0(&rng, kv_dim, H, 0.2f, &keep_f[l][2]);
+        keep_q[l][3] = gl_make_q8_0(&rng, H, q_dim, 0.2f, &keep_f[l][3]);
+        keep_q[l][4] = gl_make_q8_0(&rng, q_dim, H, 0.2f, &keep_f[l][4]);
+        keep_q[l][5] = gl_make_q8_0(&rng, FF, H, 0.2f, &keep_f[l][5]);
+        keep_q[l][6] = gl_make_q8_0(&rng, FF, H, 0.2f, &keep_f[l][6]);
+        keep_q[l][7] = gl_make_q8_0(&rng, H, FF, 0.2f, &keep_f[l][7]);
+        layers[l].attn_norm = norms[l][0];
+        layers[l].ffn_norm = norms[l][1];
+        layers[l].post_attn_norm = norms[l][2];
+        layers[l].post_ffw_norm = norms[l][3];
+        layers[l].q_norm = norms[l][4];
+        layers[l].k_norm = norms[l][5];
+        layers[l].wq = keep_q[l][0]; layers[l].tq = 8;
+        layers[l].wk = keep_q[l][1]; layers[l].tk = 8;
+        layers[l].wv = keep_q[l][2]; layers[l].tv = 8;
+        layers[l].wo = keep_q[l][3]; layers[l].to = 8;
+        layers[l].wattn_gate = keep_q[l][4]; layers[l].tattn_gate = 8;
+        layers[l].is_dense_ffn = 1;
+        layers[l].ff_exp = FF;
+        layers[l].wgate_exps = keep_q[l][5]; layers[l].tgate = 8;
+        layers[l].wup_exps = keep_q[l][6]; layers[l].tup = 8;
+        layers[l].wdown_exps = keep_q[l][7]; layers[l].tdown = 8;
+        layers[l].is_swa = (l % 4 != 3) ? 1 : 0;
+        layers[l].use_rope = layers[l].is_swa;
+    }
+
+    TriPiV4MoeSpec sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.nl = nl; sp.H = H; sp.NH = NH; sp.NKV = NKV; sp.HD = HD;
+    sp.NE = 0; sp.TOPK = 0; sp.FF = FF; sp.vocab = V; sp.tmax = tmax;
+    sp.rope_type = 0;
+    sp.attn_q_gated = 2;
+    sp.swa_window = 4;
+    sp.eps = 1e-5f;
+    sp.rope_theta = 500000.0f;
+    sp.rope_theta_swa = 500000.0f;
+    sp.tok_embd = emb_q; sp.tok_embd_type = 8;
+    sp.out_norm = out_norm;
+    sp.output_w = out_q; sp.output_type = 8;
+    sp.layers = layers;
+    sp.embd_rms_norm = 1;
+    sp.post_norm_eps = 1e-8f;
+
+    TriPiRuntimeConfig rcfg;
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.abi_version = TRIPI_V4_ABI_VERSION;
+    rcfg.struct_size = sizeof(rcfg);
+    rcfg.worker_count = 2;
+    for (int i = 0; i < TRIPI_V4_MAX_THREADS; i++) rcfg.cpu_ids[i] = -1;
+    TriPiRuntime *rt = NULL;
+    EXPECT(tripi_runtime_create(&rcfg, &rt) == TRIPI_OK && rt != NULL, "mkkv runtime");
+    TriPiV4Moe *src = NULL, *dst = NULL;
+    EXPECT(tripi_v4_moe_create_kv(rt, &sp, 0, 0, 0, &src) == 0 && src != NULL, "mkkv src");
+    EXPECT(tripi_v4_moe_create_kv(rt, &sp, 0, 0, 0, &dst) == 0 && dst != NULL, "mkkv dst");
+    EXPECT(tripi_v4_moe_set_mkkv_model_fp(src, "muse-glimmer-board-fp") == 0, "bind src fp");
+    EXPECT(tripi_v4_moe_set_mkkv_model_fp(dst, "muse-glimmer-board-fp") == 0, "bind dst fp");
+
+    const int32_t prefix[6] = { 1, 3, 5, 7, 9, 11 };
+    const int32_t tail[2] = { 13, 15 };
+    tripi_v4_moe_reset_kv(src);
+    EXPECT(tripi_v4_moe_prefill(src, prefix, 6, 0, NULL, 0) == -1, "mkkv prefix prefill");
+    uint8_t qv[1] = { 1 };
+    uint8_t *blob = NULL;
+    size_t blob_len = 0;
+    char err[256] = {0};
+    EXPECT(tripi_v4_moe_capture_mkkv_v2(src, 8, qv, 6, &blob, &blob_len, err, sizeof(err)) == 0,
+           "mkkv capture: %s", err);
+    TriPiMkkvParsed parsed;
+    EXPECT(tripi_mkkv_parse(blob, blob_len, &parsed, err, sizeof(err)) == 0 && parsed.scope_id == 8,
+           "mkkv parse scope 8");
+
+    TriPiV4MoeMkkvInjectStats st;
+    EXPECT(tripi_v4_moe_inject_mkkv_v2(dst, blob, blob_len, 0, "muse-glimmer-board-fp",
+                                       &st, err, sizeof(err)) == 0, "mkkv inject: %s", err);
+    EXPECT(st.injected_tokens == 6 && tripi_v4_moe_kv_min_pos(dst) == 6, "inject sets kv_min_pos=N");
+    EXPECT(tripi_v4_moe_prefill(dst, tail, 2, 6, NULL, 0) == -1, "continue from N");
+    EXPECT(tripi_v4_moe_seq_pos(dst) == 8 && tripi_v4_moe_kv_min_pos(dst) == 6,
+           "continuation keeps prefix mask");
+    tripi_v4_moe_reset_kv(dst);
+    EXPECT(tripi_v4_moe_kv_min_pos(dst) == 0 && tripi_v4_moe_seq_pos(dst) == 0,
+           "reset clears injected prefix");
+    EXPECT(tripi_v4_moe_prefill(dst, prefix, 6, 0, NULL, 0) == -1, "unpaged follow-up");
+    EXPECT(tripi_v4_moe_kv_min_pos(dst) == 0 && tripi_v4_moe_seq_pos(dst) == 6,
+           "follow-up unpaged request has no stale kv_min_pos");
+
+    free(blob);
+    tripi_v4_moe_destroy(dst);
+    tripi_v4_moe_destroy(src);
+    tripi_runtime_destroy(rt);
+    free(emb_q); free(emb_f); free(out_q); free(out_f); free(out_norm);
+    for (int l = 0; l < nl; l++) {
+        for (int i = 0; i < 6; i++) free(norms[l][i]);
+        for (int i = 0; i < 8; i++) { free(keep_q[l][i]); free(keep_f[l][i]); }
     }
     return 0;
 }

@@ -2989,6 +2989,38 @@ static void test_suite_15_muse_mkkv_scope8(void) {
     CHECK(tripi_mkkv_parse(blob4, blob4_len, &parsed, err, sizeof(err)) == 0 && parsed.n_layers == 1 &&
           parsed.layers[0].layer_id == 3, "4L global layer 3");
 
+    /* Continuation from injected position N, then clean reset so a follow-up
+     * unpaged prefill does not see stale KV or kv_min_pos. */
+    const int32_t tail[3] = { 19, 21, 23 };
+    CHECK(tripi_v4_moe_inject_mkkv_v2(m4, blob4, blob4_len, 0, "muse-glimmer-test-fp",
+                                      NULL, err, sizeof(err)) == 0, "4L inject for continuation: %s", err);
+    CHECK(tripi_v4_moe_kv_min_pos(m4) == n_tok && tripi_v4_moe_seq_pos(m4) == n_tok,
+          "injected prefix owns [0,N)");
+    CHECK(tripi_v4_moe_prefill(m4, tail, 3, n_tok, NULL, 0) == -1, "continue prefill from N");
+    CHECK(tripi_v4_moe_seq_pos(m4) == n_tok + 3, "seq_pos after continuation");
+    CHECK(tripi_v4_moe_kv_min_pos(m4) == n_tok, "kv_min_pos stays N during continuation");
+    float h_cont[64];
+    (void)tripi_v4_moe_step(m4, 25, n_tok + 3, h_cont, 0, 32, NULL);
+    CHECK(tripi_v4_moe_seq_pos(m4) == n_tok + 4, "decode step after continuation");
+    tripi_v4_moe_reset_kv(m4);
+    CHECK(tripi_v4_moe_kv_min_pos(m4) == 0 && tripi_v4_moe_seq_pos(m4) == 0,
+          "reset after continuation clears prefix");
+    CHECK(kv_rows_are_zero(m4, 3, n_tok) && kv_rows_are_zero(m4, 0, n_tok),
+          "reset after continuation clears KV");
+    CHECK(tripi_v4_moe_prefill(m4, prefix, n_tok, 0, NULL, 0) == -1, "unpaged follow-up prefill");
+    CHECK(tripi_v4_moe_kv_min_pos(m4) == 0 && tripi_v4_moe_seq_pos(m4) == n_tok,
+          "follow-up unpaged request starts at position 0");
+
+    /* Hydrated inject then continuation uses the same prefix contract. */
+    CHECK(tripi_v4_moe_inject_mkkv_hydrated(hyd, &hp, 0, &st, err, sizeof(err)) == 0,
+          "hydrated reinject: %s", err);
+    CHECK(tripi_v4_moe_prefill(hyd, tail, 3, n_tok, NULL, 0) == -1, "hydrated continuation prefill");
+    CHECK(tripi_v4_moe_seq_pos(hyd) == n_tok + 3 && tripi_v4_moe_kv_min_pos(hyd) == n_tok,
+          "hydrated continuation keeps kv_min_pos=N");
+    tripi_v4_moe_reset_kv(hyd);
+    CHECK(tripi_v4_moe_kv_min_pos(hyd) == 0 && kv_rows_are_zero(hyd, 7, n_tok),
+          "hydrated reset clears injected KV");
+
     free(blob4);
     free(blob);
     tripi_v4_moe_destroy(m4);
