@@ -45,13 +45,13 @@ static void print_usage(FILE *f) {
         "  --family NAME        gemma4 | muse (default: detect from GGUF architecture)\n"
         "  --scope-id ID        MKKV scope_id 0..7 for Gemma-4, 8 for Muse (required)\n"
         "  --quant-v2 SPEC      MKKV v2 quant id (1=bf16, 2=int8_g32, 3=int4_g32) or per-layer CSV\n"
-        "  --n-tokens N         Exact prefix token count to prefill and capture (required)\n"
+        "  --n-tokens N         Prefix token count to capture (0 or 'auto' = exact rendered length)\n"
         "  --prefix-text TEXT   Prefix text to tokenize/render and capture\n"
         "  --prefix-file PATH   Alternative UTF-8 file containing prefix text\n"
         "  --out PATH           Output MKKV v2 blob path (atomic temp+fsync+rename, required)\n"
         "  --spv-dir DIR        Vulkan SPIR-V shader directory (default: build)\n"
         "  --no-split           Disable 4-complex split TNPU mode\n"
-        "  --raw-prefix         Tokenize raw prefix text without Gemma-4 chat template\n"
+        "  --raw-prefix         Tokenize raw prefix text without chat template\n"
         "  -h, --help           Show this help\n");
 }
 
@@ -171,9 +171,9 @@ static void print_i32_json_array(const int32_t *arr, int32_t n) {
 }
 
 /*
- * Build rendered Gemma-4 prefix text (or raw text) and tokenize until at least
- * `target_tokens` tokens are produced, so exact `target_tokens` tokens can be
- * prefilled and captured without fabricating invalid token IDs.
+ * Build rendered chat prefix text (or raw text) and tokenize. When target_tokens == 0,
+ * returns the exact rendered token count without truncation or padding; otherwise grows
+ * with context lines until at least target_tokens tokens are produced.
  */
 static int build_capture_tokens(const TriPiTokenizer *tok,
                                 const char *base_text,
@@ -185,7 +185,7 @@ static int build_capture_tokens(const TriPiTokenizer *tok,
                                 int32_t *out_rendered_n) {
     *out_rendered_ids = NULL;
     *out_rendered_n = 0;
-    if (!tok || !base_text || target_tokens <= 0) return -1;
+    if (!tok || !base_text || target_tokens < 0) return -1;
 
     const char *seed = base_text[0] ? base_text : "Reference context record.";
     size_t seed_len = strlen(seed);
@@ -222,7 +222,7 @@ static int build_capture_tokens(const TriPiTokenizer *tok,
             free(acc);
             return -1;
         }
-        if (n_ids >= target_tokens) {
+        if ((target_tokens == 0 && n_ids > 0) || (target_tokens > 0 && n_ids >= target_tokens)) {
             free(acc);
             *out_rendered_ids = ids;
             *out_rendered_n = n_ids;
@@ -259,7 +259,7 @@ int main(int argc, char **argv) {
     const char *spv_dir = "build";
     const char *family_opt = NULL;
     int32_t scope_id = -1;
-    int32_t n_tokens = 0;
+    int32_t n_tokens = -1;
     bool allow_split = true;
     bool raw_prefix = false;
 
@@ -283,7 +283,9 @@ int main(int argc, char **argv) {
                 }
             } else if (strcmp(a, "--quant-v2") == 0) quant_spec = v;
             else if (strcmp(a, "--n-tokens") == 0) {
-                if (!parse_i32_strict(v, &n_tokens)) {
+                if (strcmp(v, "auto") == 0) {
+                    n_tokens = 0;
+                } else if (!parse_i32_strict(v, &n_tokens) || n_tokens < 0) {
                     fprintf(stderr, "tripi-capture-mkkv: invalid --n-tokens '%s'\n", v);
                     return 2;
                 }
@@ -305,7 +307,7 @@ int main(int argc, char **argv) {
     }
 
     if (!model_path || !quant_spec || !out_path ||
-        scope_id < 0 || scope_id > 255 || n_tokens <= 0 ||
+        scope_id < 0 || scope_id > 255 || n_tokens < 0 ||
         (!prefix_text && !prefix_file)) {
         fprintf(stderr, "tripi-capture-mkkv: missing required arguments\n");
         print_usage(stderr);
@@ -365,9 +367,12 @@ int main(int argc, char **argv) {
         if (build_capture_tokens(tok, prefix_text, n_tokens, raw_prefix,
                                  "muse-glimmer", "muse-glimmer",
                                  &rendered_ids, &rendered_n) != 0 ||
-            rendered_n < n_tokens) {
+            rendered_n <= 0 || (n_tokens > 0 && rendered_n < n_tokens)) {
             fprintf(stderr, "tripi-capture-mkkv: failed tokenizing prefix to %d tokens\n", n_tokens);
             goto cleanup;
+        }
+        if (n_tokens == 0) {
+            n_tokens = rendered_n;
         }
 
         TriPiEngineConfig cfg;
@@ -455,9 +460,12 @@ int main(int argc, char **argv) {
         if (build_capture_tokens(tok, prefix_text, n_tokens, raw_prefix,
                                  "gemma4", "gemma4",
                                  &rendered_ids, &rendered_n) != 0 ||
-            rendered_n < n_tokens) {
+            rendered_n <= 0 || (n_tokens > 0 && rendered_n < n_tokens)) {
             fprintf(stderr, "tripi-capture-mkkv: failed tokenizing prefix to %d tokens\n", n_tokens);
             goto cleanup;
+        }
+        if (n_tokens == 0) {
+            n_tokens = rendered_n;
         }
 
         runner = tripi_gemma4_open(npu_cache, gguf, spv_dir, allow_split, err, sizeof(err));

@@ -4223,6 +4223,97 @@ static uint64_t server_muse_global_layer_mask(int nl) {
     return mask;
 }
 
+static bool server_muse_validate_mkkv_parsed(
+    const TriPiModelRuntime *rt,
+    const TriPiMkkvParsed *mp,
+    char *err,
+    size_t err_cap
+) {
+    if (!rt || !mp) return false;
+    if (mp->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL ||
+        tripi_mkkv_scope_has_local(mp->scope_id)) {
+        snprintf(err, err_cap, "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
+        return false;
+    }
+    if (rt->info.NKV > 0 && (int)mp->n_kv_heads != rt->info.NKV) {
+        snprintf(err, err_cap, "Muse Glimmer MKKV n_kv_heads=%u mismatches model NKV=%d",
+                 (unsigned)mp->n_kv_heads, rt->info.NKV);
+        return false;
+    }
+    uint64_t exp_mask = (rt->info.nl > 0 && rt->info.nl <= 64)
+                        ? server_muse_global_layer_mask(rt->info.nl)
+                        : 0ULL;
+    uint64_t got_mask = 0ULL;
+    for (uint16_t i = 0; i < mp->n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &mp->layers[i];
+        if (!lv->is_global) {
+            snprintf(err, err_cap, "Muse Glimmer MKKV layer %u is not global", (unsigned)lv->layer_id);
+            return false;
+        }
+        if (rt->info.HD > 0 && (int)lv->head_dim != rt->info.HD) {
+            snprintf(err, err_cap, "Muse Glimmer MKKV layer %u head_dim=%u mismatches model HD=%d",
+                     (unsigned)lv->layer_id, (unsigned)lv->head_dim, rt->info.HD);
+            return false;
+        }
+        if (rt->info.nl > 0 && (int)lv->layer_id >= rt->info.nl) {
+            snprintf(err, err_cap, "Muse Glimmer MKKV layer %u out of range for nl=%d",
+                     (unsigned)lv->layer_id, rt->info.nl);
+            return false;
+        }
+        if (lv->layer_id < 64u) got_mask |= (1ULL << lv->layer_id);
+    }
+    if (exp_mask != 0ULL && got_mask != exp_mask) {
+        snprintf(err, err_cap, "Muse Glimmer MKKV global layer set mismatches model schedule");
+        return false;
+    }
+    return true;
+}
+
+static bool server_muse_validate_mkkv_hydrated(
+    const TriPiModelRuntime *rt,
+    const TriPiMkkvHydratedPage *hp,
+    char *err,
+    size_t err_cap
+) {
+    if (!rt || !hp) return false;
+    if (hp->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL || hp->has_local) {
+        snprintf(err, err_cap, "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
+        return false;
+    }
+    if (rt->info.NKV > 0 && (int)hp->n_kv_heads != rt->info.NKV) {
+        snprintf(err, err_cap, "Muse Glimmer MKKV n_kv_heads=%u mismatches model NKV=%d",
+                 (unsigned)hp->n_kv_heads, rt->info.NKV);
+        return false;
+    }
+    uint64_t exp_mask = (rt->info.nl > 0 && rt->info.nl <= 64)
+                        ? server_muse_global_layer_mask(rt->info.nl)
+                        : 0ULL;
+    uint64_t got_mask = 0ULL;
+    for (uint16_t i = 0; i < hp->n_layers; i++) {
+        const TriPiMkkvHydratedLayer *hl = &hp->layers[i];
+        if (!hl->is_global) {
+            snprintf(err, err_cap, "Muse Glimmer MKKV layer %u is not global", (unsigned)hl->layer_id);
+            return false;
+        }
+        if (rt->info.HD > 0 && (int)hl->head_dim != rt->info.HD) {
+            snprintf(err, err_cap, "Muse Glimmer MKKV layer %u head_dim=%u mismatches model HD=%d",
+                     (unsigned)hl->layer_id, (unsigned)hl->head_dim, rt->info.HD);
+            return false;
+        }
+        if (rt->info.nl > 0 && (int)hl->layer_id >= rt->info.nl) {
+            snprintf(err, err_cap, "Muse Glimmer MKKV layer %u out of range for nl=%d",
+                     (unsigned)hl->layer_id, rt->info.nl);
+            return false;
+        }
+        if (hl->layer_id < 64u) got_mask |= (1ULL << hl->layer_id);
+    }
+    if (exp_mask != 0ULL && got_mask != exp_mask) {
+        snprintf(err, err_cap, "Muse Glimmer MKKV global layer set mismatches model schedule");
+        return false;
+    }
+    return true;
+}
+
 static void server_try_mkkv_auto_route(
     ServerState *srv,
     const TriPiModelRuntime *rt,
@@ -6228,18 +6319,19 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         (void)hyd_hit;
         mkkv_n_tokens = mkkv_hydrated->n_tokens;
-        if (server_rt_is_muse_mkkv(rt) &&
-            (mkkv_hydrated->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL ||
-             mkkv_hydrated->has_local)) {
-            mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
-            tripi_gen_compat_result_free(&compat_res);
-            tripi_lora_registry_release(&lora_lease);
-            (void)tripi_server_models_release_lease(srv->models, &mlease);
-            tripi_fim_request_free(&fim_req);
-            tripi_json_free(j);
-            (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
-                                        "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
-            return;
+        if (server_rt_is_muse_mkkv(rt)) {
+            char mgerr[256] = {0};
+            if (!server_muse_validate_mkkv_hydrated(rt, mkkv_hydrated, mgerr, sizeof(mgerr))) {
+                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                            mgerr[0] ? mgerr : "invalid Muse Glimmer MKKV page geometry");
+                return;
+            }
         }
     }
     const bool has_mkkv = (has_jhandle || mkkv_blob != NULL);
@@ -6762,25 +6854,26 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             }
             mkkv_len      = mkkv_ref->len;
             mkkv_n_tokens = mkkv_ref->n_tokens;
-            if (server_rt_is_muse_mkkv(rt) && mkkv_hydrated &&
-                (mkkv_hydrated->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL ||
-                 mkkv_hydrated->has_local)) {
-                tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
-                tripi_ctx_policy_result_free(&shift_res);
-                tripi_req_opts_destroy(&req_opts);
-                tripi_gen_compat_result_free(&compat_res);
-                tripi_fim_prepared_free(&fim_prep);
-                tripi_prompt_prepared_free(&prep);
-                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
-                tripi_mm_prepared_free(&mprep);
-                tripi_json_free(ctx_mod_jmsgs);
-                tripi_lora_registry_release(&lora_lease);
-                (void)tripi_server_models_release_lease(srv->models, &mlease);
-                tripi_fim_request_free(&fim_req);
-                tripi_json_free(j);
-                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
-                                            "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
-                return;
+            if (server_rt_is_muse_mkkv(rt) && mkkv_hydrated) {
+                char mgerr[256] = {0};
+                if (!server_muse_validate_mkkv_hydrated(rt, mkkv_hydrated, mgerr, sizeof(mgerr))) {
+                    tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+                    tripi_ctx_policy_result_free(&shift_res);
+                    tripi_req_opts_destroy(&req_opts);
+                    tripi_gen_compat_result_free(&compat_res);
+                    tripi_fim_prepared_free(&fim_prep);
+                    tripi_prompt_prepared_free(&prep);
+                    mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                    tripi_mm_prepared_free(&mprep);
+                    tripi_json_free(ctx_mod_jmsgs);
+                    tripi_lora_registry_release(&lora_lease);
+                    (void)tripi_server_models_release_lease(srv->models, &mlease);
+                    tripi_fim_request_free(&fim_req);
+                    tripi_json_free(j);
+                    (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
+                                                mgerr[0] ? mgerr : "invalid Muse Glimmer MKKV page geometry");
+                    return;
+                }
             }
         }
         int32_t mkkv_ring = tripi_engine_info_mkkv_ring(&rt->info);
@@ -9085,15 +9178,17 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
         eff_handle = auto_handle;
     }
     bool has_local = tripi_mkkv_scope_has_local(mp.scope_id);
-    if (server_rt_is_muse_mkkv(rt) &&
-        (mp.scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL || has_local)) {
-        free(owned_blob);
-        (void)tripi_server_models_release_lease(srv->models, &mlease);
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request",
-                                    is_binary ? "body" : "mongrel_kv_v2_b64",
-                                    "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
-        return;
+    if (server_rt_is_muse_mkkv(rt)) {
+        char mgerr[256] = {0};
+        if (!server_muse_validate_mkkv_parsed(rt, &mp, mgerr, sizeof(mgerr))) {
+            free(owned_blob);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request",
+                                        is_binary ? "body" : "mongrel_kv_v2_b64",
+                                        mgerr[0] ? mgerr : "invalid Muse Glimmer MKKV page geometry");
+            return;
+        }
     }
     int prc = tripi_mkkv_cache_put_ex(rt->mkkv_cache, eff_tenant, eff_handle, blob, blen, &put_meta);
     free(owned_blob);

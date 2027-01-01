@@ -1074,6 +1074,51 @@ static void test_r5_probe_dry_run(void) {
     assert(strstr(buf, "\"pass\": true") != NULL);
     free(buf);
 
+    /* Verify Muse Glimmer live plan dry-run self-check and ensure no fake JSON is created. */
+    struct stat st_muse_before;
+    bool muse_existed_before = (stat("bench/mkkv_vs_text_probe_muse.json", &st_muse_before) == 0);
+
+    FILE *fp3 = popen("bash scripts/run_mkkv_vs_text_probe.sh --family muse --dry-run", "r");
+    assert(fp3 != NULL);
+    cap = 65536u;
+    len = 0u;
+    buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    for (;;) {
+        if (len + 4096u > cap) {
+            cap *= 2u;
+            buf = (char *)realloc(buf, cap);
+            assert(buf != NULL);
+        }
+        size_t n = fread(buf + len, 1u, cap - len - 1u, fp3);
+        len += n;
+        if (n == 0u) break;
+    }
+    buf[len] = '\0';
+    rc = pclose(fp3);
+    assert(rc == 0);
+    assert(strstr(buf, "\"mode\": \"dry_run\"") != NULL);
+    assert(strstr(buf, "\"family\": \"muse\"") != NULL);
+    assert(strstr(buf, "\"measured\": false") != NULL);
+    assert(strstr(buf, "\"wrote_output_file\": false") != NULL);
+    assert(strstr(buf, "\"scope_id\": 8") != NULL);
+    assert(strstr(buf, "\"n_global_layers\": 13") != NULL);
+    assert(strstr(buf, "mkkv_vs_text_probe_muse.json") != NULL);
+    assert(strstr(buf, "\"no_memory\"") != NULL);
+    assert(strstr(buf, "\"text_rag\"") != NULL);
+    assert(strstr(buf, "\"page\"") != NULL);
+    assert(strstr(buf, "\"decoy_page\"") != NULL);
+    assert(strstr(buf, "reset_isolation_post_page") != NULL);
+    assert(strstr(buf, "wrong_model_http_400") != NULL);
+    assert(strstr(buf, "wrong_geometry_http_400") != NULL);
+    assert(strstr(buf, "\"pass\": true") != NULL);
+    free(buf);
+
+    if (!muse_existed_before) {
+        struct stat st_muse_after;
+        assert(stat("bench/mkkv_vs_text_probe_muse.json", &st_muse_after) != 0);
+    }
+
     printf("[PASS] test_r5_probe_dry_run\n");
 }
 
