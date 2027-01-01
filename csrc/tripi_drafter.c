@@ -121,13 +121,26 @@ typedef struct {
     void **ptrs;
     int    n;
     int    cap;
+    bool   oom;
 } DrKeep;
 
 static void dr_keep_add(DrKeep *k, void *p) {
     if (!p) return;
     if (k->n == k->cap) {
-        k->cap = k->cap ? k->cap * 2 : 64;
-        k->ptrs = (void **)realloc(k->ptrs, (size_t)k->cap * sizeof(void *));
+        int new_cap = k->cap ? k->cap * 2 : 64;
+        if (new_cap < k->cap || (size_t)new_cap > SIZE_MAX / sizeof(void *)) {
+            k->oom = true;
+            free(p);
+            return;
+        }
+        void **np = (void **)realloc(k->ptrs, (size_t)new_cap * sizeof(void *));
+        if (!np) {
+            k->oom = true;
+            free(p);
+            return;
+        }
+        k->ptrs = np;
+        k->cap  = new_cap;
     }
     k->ptrs[k->n++] = p;
 }
@@ -344,6 +357,10 @@ static int32_t *build_hot_vocab_ids(const TriPiTokenizer *tok, int vocab, int wa
         return ids;
     }
     uint8_t *used = (uint8_t *)calloc((size_t)vocab, 1);
+    if (!used) {
+        free(ids);
+        return NULL;
+    }
     int cnt = 0;
     {
         int32_t must_ids[5] = {
@@ -377,9 +394,9 @@ static int32_t *build_hot_vocab_ids(const TriPiTokenizer *tok, int vocab, int wa
     return ids;
 }
 
-/* Lookup a tensor inside a prepacked tripi_packed .json + mmap'd .bin with full bounds validation */
-static const void *packed_json_ptr(const TriPiJson *tensors_obj, const uint8_t *mm_base, size_t mm_size,
-                                   const char *name, size_t *out_nbytes) {
+/* Lookup a tensor inside a prepacked tripi_packed .json + mmap'd .bin with full bounds and alignment validation */
+static const void *packed_json_ptr_aligned(const TriPiJson *tensors_obj, const uint8_t *mm_base, size_t mm_size,
+                                           const char *name, size_t align, size_t *out_nbytes) {
     if (!tensors_obj || !mm_base || !name) return NULL;
     const TriPiJson *t = tripi_json_get(tensors_obj, name);
     if (!t || t->type != TRIPI_JSON_OBJECT) return NULL;
@@ -388,8 +405,17 @@ static const void *packed_json_ptr(const TriPiJson *tensors_obj, const uint8_t *
     if (off < 0 || nb <= 0 || (uint64_t)off > (uint64_t)mm_size || (uint64_t)nb > (uint64_t)mm_size - (uint64_t)off) {
         return NULL;
     }
+    const uint8_t *ptr = mm_base + (size_t)off;
+    if (align > 1u && (((uintptr_t)ptr) & (align - 1u)) != 0u) {
+        return NULL;
+    }
     if (out_nbytes) *out_nbytes = (size_t)nb;
-    return mm_base + (size_t)off;
+    return ptr;
+}
+
+static const void *packed_json_ptr(const TriPiJson *tensors_obj, const uint8_t *mm_base, size_t mm_size,
+                                   const char *name, size_t *out_nbytes) {
+    return packed_json_ptr_aligned(tensors_obj, mm_base, mm_size, name, 1u, out_nbytes);
 }
 
 static bool try_find_prepacked(const char *dir, const char *prefix, char *out_json, size_t cap_j,
@@ -458,14 +484,14 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     int def_mask_id = (int)tripi_gguf_get_i64(dg, "tokenizer.ggml.mask_token_id", 4);
     int mask_id     = (int)tripi_gguf_get_i64(dg, "dflash.mask_token_id", def_mask_id);
 
-    if (nl <= 0 || nl > TRIPI_DRAFTER_MAX_NL || H <= 0 || H > TRIPI_DRAFTER_MAX_H ||
+    if (nl <= 0 || nl > TRIPI_DRAFTER_MAX_NL || H <= 0 || H > TRIPI_DRAFTER_MAX_H || (H % 32) != 0 ||
         FF <= 0 || FF > TRIPI_DRAFTER_MAX_FF || NH <= 0 || NKV <= 0 || (NH % NKV) != 0 ||
         HD <= 0 || (HD % 8) != 0 || HD > TRIPI_DRAFTER_MAX_H ||
         B <= 0 || B > TRIPI_DRAFTER_MAX_B || W_swa < 0 || mask_id < 0 ||
         !t_mk1 || !t_mk2 ||
         tripi_gguf_tensor_eff_ndims(t_mk1) != 2u || tripi_gguf_tensor_eff_ndims(t_mk2) != 2u ||
-        t_mk1->dims[0] != t_mk2->dims[0] || t_mk1->dims[0] == 0 ||
-        t_mk1->dims[0] > (uint64_t)TRIPI_DRAFTER_MAX_RANK || (t_mk1->dims[0] % 4u) != 0u ||
+        t_mk1->dims[0] != t_mk2->dims[0] || t_mk1->dims[0] < 32u ||
+        t_mk1->dims[0] > (uint64_t)TRIPI_DRAFTER_MAX_RANK || (t_mk1->dims[0] % 32u) != 0u ||
         t_mk1->dims[1] == 0 || t_mk1->dims[1] > (uint64_t)INT32_MAX ||
         t_mk2->dims[1] == 0 || t_mk2->dims[1] > (uint64_t)INT32_MAX ||
         !tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > TRIPI_DRAFTER_MAX_AUX) {
@@ -479,7 +505,7 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
                    dr->cix_max_B, B);
         return -1;
     }
-    if (t_d2t && (t_d2t->ndims == 0 || t_d2t->dims[0] == 0 ||
+    if (t_d2t && (t_d2t->ggml_type != 27u || t_d2t->ndims == 0 || t_d2t->dims[0] == 0 ||
                   t_d2t->dims[0] > (uint64_t)INT32_MAX || (t_d2t->dims[0] % 4u) != 0u ||
                   t_d2t->nbytes < t_d2t->dims[0] * sizeof(int64_t) ||
                   t_mk2->dims[1] != t_d2t->dims[0])) {
@@ -501,16 +527,25 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
         return -1;
     }
 
+    const int target_nl = target_gguf ? tripi_gguf_base_block_count(target_gguf, NULL) : 0;
     dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
     dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = sample_anchor;
     for (int i = 0; i < n_aux; i++) {
         int64_t lid = tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
         int64_t cap_l = target_is_gemma4 ? (lid - 1) : lid;
-        if (cap_l < 0 || cap_l > INT32_MAX) {
+        if (cap_l < 0 || cap_l > INT32_MAX || (target_nl > 0 && cap_l >= (int64_t)target_nl)) {
             tripi_gguf_close(dg);
-            dr_set_err(err, err_cap, "invalid DSpark target_layers[%d]=%lld", i, (long long)lid);
+            dr_set_err(err, err_cap, "invalid DSpark target_layers[%d]=%lld (target_nl=%d)",
+                       i, (long long)lid, target_nl);
             return -1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (dr->info.capture_layers[j] == (int32_t)cap_l) {
+                tripi_gguf_close(dg);
+                dr_set_err(err, err_cap, "duplicate DSpark target_layers entry %lld", (long long)lid);
+                return -1;
+            }
         }
         /* Gemma 4 NPU va_aux captures post-layer outputs (0-indexed), while libtripi_v4 captures pre-layer inputs. */
         dr->info.capture_layers[i] = (int32_t)cap_l;
@@ -525,6 +560,38 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
             is_swa[l] = (W_swa > 0) ? 1 : 0;
         }
     }
+
+    /* Validate target embedding, mask_id, and Markov vocab bounds BEFORE any prepacked mmap fast path */
+    const TriPiGgufTensor *t_emb = target_gguf ? tripi_gguf_find_tensor(target_gguf, "token_embd.weight") : NULL;
+    if (!t_emb || tripi_gguf_tensor_eff_ndims(t_emb) != 2u ||
+        t_emb->dims[0] != (uint64_t)H || t_emb->dims[1] == 0 || t_emb->dims[1] > (uint64_t)INT32_MAX) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "target GGUF missing compatible token_embd.weight for DSpark");
+        return -1;
+    }
+    int emb_vocab = (int)t_emb->dims[1];
+    int mk1_vocab = (int)t_mk1->dims[1];
+    int mk2_vocab = (int)t_mk2->dims[1];
+    if (mask_id >= emb_vocab) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "DSpark mask_token_id=%d out of range for target vocab=%d", mask_id, emb_vocab);
+        return -1;
+    }
+    if (mk1_vocab < emb_vocab) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "DSpark markov_w1 vocab=%d smaller than target vocab=%d", mk1_vocab, emb_vocab);
+        return -1;
+    }
+    int max_vocab = emb_vocab;
+    if (!t_d2t) {
+        if (mk2_vocab < max_vocab) max_vocab = mk2_vocab;
+        if (target_tok) {
+            int tv = tripi_tok_vocab_size(target_tok);
+            if (tv > 0 && tv < max_vocab) max_vocab = tv;
+        }
+    }
+    const int q_dim   = NH * HD;
+    const int qkv_dim = q_dim + 2 * NKV * HD;
 
     /* Fast path: zero-copy mmap of prepacked tripi_packed/dspark_*.{bin,json} next to GGUF */
     char parent[1024];
@@ -545,53 +612,104 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
             uint8_t *mm = (uint8_t *)mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_SHARED, fd, 0);
             close(fd);
             if (mm != MAP_FAILED) {
-                size_t d2t_nb = 0, fc_nb = 0, hd_nb = 0, mk2w_nb = 0;
-                const int32_t  *d2t      = (const int32_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "d2t_i32", &d2t_nb);
+                size_t d2t_nb = 0, fc_nb = 0, enc_nb = 0, out_nb = 0, hd_nb = 0, conf_nb = 0;
+                size_t emb_wq_nb = 0, emb_ws_nb = 0, mk1_wq_nb = 0, mk1_ws_nb = 0;
+                size_t mk2w_nb = 0, mk2_wq_nb = 0, mk2_ws_nb = 0;
+                const int32_t  *d2t      = (const int32_t *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "d2t_i32", 4u, &d2t_nb);
                 const uint8_t  *fc_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "fc_w", &fc_nb);
-                const float    *enc_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "enc_norm", NULL);
-                const float    *out_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "out_norm", NULL);
+                const float    *enc_norm = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "enc_norm", 4u, &enc_nb);
+                const float    *out_norm = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "out_norm", 4u, &out_nb);
                 const uint8_t  *head_w   = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "head_w", &hd_nb);
-                const float    *conf_w   = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "conf_w", NULL);
-                const int8_t   *emb_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_wq", NULL);
-                const uint16_t *emb_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_ws", NULL);
-                const int8_t   *mk1_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk1_wq", NULL);
-                const uint16_t *mk1_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk1_ws", NULL);
+                const float    *conf_w   = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "conf_w", 4u, &conf_nb);
+                const int8_t   *emb_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "emb_wq", &emb_wq_nb);
+                const uint16_t *emb_ws   = (const uint16_t *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "emb_ws", 2u, &emb_ws_nb);
+                const int8_t   *mk1_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk1_wq", &mk1_wq_nb);
+                const uint16_t *mk1_ws   = (const uint16_t *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "mk1_ws", 2u, &mk1_ws_nb);
                 const uint8_t  *mk_w2_w  = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk_w2_w", &mk2w_nb);
-                const int8_t   *mk2_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk2_wq", NULL);
-                const uint16_t *mk2_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk2_ws", NULL);
+                const int8_t   *mk2_wq   = (const int8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk2_wq", &mk2_wq_nb);
+                const uint16_t *mk2_ws   = (const uint16_t *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, "mk2_ws", 2u, &mk2_ws_nb);
                 float conf_b = (float)j_f64(extra ? tripi_json_get(extra, "conf_b") : NULL, 0.0);
 
-                int pre_hN = d2t ? (int)(d2t_nb / sizeof(int32_t)) : 0;
-                bool pre_hN_ok = t_d2t ? (pre_hN == d2t_hN)
-                                       : (pre_hN > 0 && (pre_hN % 4) == 0 &&
-                                          (head_vocab <= 0 || pre_hN == (head_vocab / 64) * 64));
+                int pre_hN = (d2t && (d2t_nb % sizeof(int32_t)) == 0 &&
+                              d2t_nb / sizeof(int32_t) <= (size_t)INT32_MAX)
+                           ? (int)(d2t_nb / sizeof(int32_t)) : 0;
+                int exp_auto_hN = 0;
+                if (!t_d2t) {
+                    int want = (head_vocab > 0 && head_vocab < max_vocab)
+                             ? head_vocab : ((65536 < max_vocab) ? 65536 : max_vocab);
+                    exp_auto_hN = (want / 64) * 64;
+                    if (exp_auto_hN <= 0) exp_auto_hN = max_vocab;
+                }
+                bool pre_hN_ok = t_d2t
+                    ? (pre_hN == d2t_hN)
+                    : (pre_hN > 0 && pre_hN == exp_auto_hN && (pre_hN % 4) == 0 && pre_hN <= max_vocab);
+                int det_bf = (fc_w && fc_nb == dr_packed_bytes(H, (int)aux_dim, 2)) ? 2
+                           : (fc_w && fc_nb == dr_packed_bytes(H, (int)aux_dim, 1)) ? 1
+                           : (fc_w && fc_nb == dr_packed_bytes(H, (int)aux_dim, 0)) ? 0 : -1;
+                int det_hf = (head_w && pre_hN_ok && hd_nb == dr_packed_bytes(pre_hN, H, 2)) ? 2
+                           : (head_w && pre_hN_ok && hd_nb == dr_packed_bytes(pre_hN, H, 1)) ? 1
+                           : (head_w && pre_hN_ok && hd_nb == dr_packed_bytes(pre_hN, H, 0)) ? 0 : -1;
+                int det_mf = 0;
+                bool mk2_ok = false;
+                if (pre_hN_ok && mk_w2_w) {
+                    if (mk2w_nb == dr_packed_bytes(pre_hN, rank, 2))      { det_mf = 2; mk2_ok = true; }
+                    else if (mk2w_nb == dr_packed_bytes(pre_hN, rank, 1)) { det_mf = 1; mk2_ok = true; }
+                    else if (mk2w_nb == dr_packed_bytes(pre_hN, rank, 0)) { det_mf = 0; mk2_ok = true; }
+                } else if (pre_hN_ok && mk2_wq && mk2_ws) {
+                    mk2_ok = (mk2_wq_nb == (size_t)pre_hN * (size_t)rank &&
+                              mk2_ws_nb == (size_t)pre_hN * (size_t)(rank / 32) * sizeof(uint16_t));
+                }
+                bool ok = (d2t && pre_hN_ok && det_bf >= 0 && det_hf >= 0 && mk2_ok &&
+                           enc_norm && enc_nb == (size_t)H * sizeof(float) &&
+                           out_norm && out_nb == (size_t)H * sizeof(float) &&
+                           conf_w   && conf_nb == (size_t)(H + rank) * sizeof(float) &&
+                           emb_wq   && emb_wq_nb == (size_t)emb_vocab * (size_t)H &&
+                           emb_ws   && emb_ws_nb == (size_t)emb_vocab * (size_t)(H / 32) * sizeof(uint16_t) &&
+                           mk1_wq   && mk1_wq_nb == (size_t)mk1_vocab * (size_t)rank &&
+                           mk1_ws   && mk1_ws_nb == (size_t)mk1_vocab * (size_t)(rank / 32) * sizeof(uint16_t));
+                if (ok) {
+                    for (int i = 0; i < pre_hN; i++) {
+                        int32_t v = d2t[i];
+                        if (v < 0 || v >= emb_vocab || v >= mk1_vocab || (!t_d2t && v >= mk2_vocab)) {
+                            ok = false; break;
+                        }
+                        if (t_d2t) {
+                            int64_t ev = 0;
+                            memcpy(&ev, (const uint8_t *)t_d2t->ptr + (size_t)i * sizeof(int64_t), sizeof(ev));
+                            if ((int64_t)v != ev) { ok = false; break; }
+                        }
+                    }
+                }
                 TriPiDFlash2Layer cl[32];
                 memset(cl, 0, sizeof(cl));
-                bool ok = (d2t && pre_hN_ok && fc_w && enc_norm && out_norm &&
-                           head_w && conf_w && emb_wq && emb_ws && mk1_wq && mk1_ws &&
-                           (mk_w2_w != NULL || (mk2_wq != NULL && mk2_ws != NULL)));
+                const size_t exp_qkv = (det_bf >= 0) ? dr_packed_bytes(qkv_dim, H, det_bf) : 0u;
+                const size_t exp_o   = (det_bf >= 0) ? dr_packed_bytes(H, q_dim, det_bf) : 0u;
+                const size_t exp_gu  = (det_bf >= 0) ? dr_packed_bytes(2 * FF, H, det_bf) : 0u;
+                const size_t exp_dn  = (det_bf >= 0) ? dr_packed_bytes(H, FF, det_bf) : 0u;
                 for (int l = 0; l < nl && ok; l++) {
                     char nm[64];
-                    snprintf(nm, sizeof(nm), "L%d_an",  l); cl[l].attn_norm = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_fn",  l); cl[l].ffn_norm  = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_qn",  l); cl[l].q_norm    = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_kn",  l); cl[l].k_norm    = (const float *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_qkv", l); cl[l].qkv_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_o",   l); cl[l].o_w       = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_gu",  l); cl[l].gu_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    snprintf(nm, sizeof(nm), "L%d_dn",  l); cl[l].dn_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, NULL);
-                    if (!cl[l].attn_norm || !cl[l].ffn_norm || !cl[l].qkv_w || !cl[l].o_w || !cl[l].gu_w || !cl[l].dn_w) ok = false;
+                    size_t an_nb = 0, fn_nb = 0, qn_nb = 0, kn_nb = 0;
+                    size_t qkv_nb = 0, o_nb = 0, gu_nb = 0, dn_nb = 0;
+                    snprintf(nm, sizeof(nm), "L%d_an",  l); cl[l].attn_norm = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, nm, 4u, &an_nb);
+                    snprintf(nm, sizeof(nm), "L%d_fn",  l); cl[l].ffn_norm  = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, nm, 4u, &fn_nb);
+                    snprintf(nm, sizeof(nm), "L%d_qn",  l); cl[l].q_norm    = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, nm, 4u, &qn_nb);
+                    snprintf(nm, sizeof(nm), "L%d_kn",  l); cl[l].k_norm    = (const float *)packed_json_ptr_aligned(tens, mm, (size_t)sb.st_size, nm, 4u, &kn_nb);
+                    snprintf(nm, sizeof(nm), "L%d_qkv", l); cl[l].qkv_w     = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, &qkv_nb);
+                    snprintf(nm, sizeof(nm), "L%d_o",   l); cl[l].o_w       = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, &o_nb);
+                    snprintf(nm, sizeof(nm), "L%d_gu",  l); cl[l].gu_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, &gu_nb);
+                    snprintf(nm, sizeof(nm), "L%d_dn",  l); cl[l].dn_w      = (const uint8_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, nm, &dn_nb);
+                    if (!cl[l].attn_norm || an_nb != (size_t)H * sizeof(float) ||
+                        !cl[l].ffn_norm  || fn_nb != (size_t)H * sizeof(float) ||
+                        (cl[l].q_norm && qn_nb != (size_t)HD * sizeof(float)) ||
+                        (cl[l].k_norm && kn_nb != (size_t)HD * sizeof(float)) ||
+                        !cl[l].qkv_w || qkv_nb != exp_qkv ||
+                        !cl[l].o_w   || o_nb   != exp_o   ||
+                        !cl[l].gu_w  || gu_nb  != exp_gu  ||
+                        !cl[l].dn_w  || dn_nb  != exp_dn) {
+                        ok = false;
+                    }
                 }
                 if (ok) {
-                    int det_bf = (fc_nb == dr_packed_bytes(H, n_aux * H, 2)) ? 2
-                               : (fc_nb == dr_packed_bytes(H, n_aux * H, 1)) ? 1 : 0;
-                    int det_hf = (hd_nb == dr_packed_bytes(pre_hN, H, 2)) ? 2
-                               : (hd_nb == dr_packed_bytes(pre_hN, H, 1)) ? 1 : 0;
-                    int det_mf = 0;
-                    if (mk_w2_w) {
-                        det_mf = (mk2w_nb == dr_packed_bytes(pre_hN, rank, 2)) ? 2
-                               : (mk2w_nb == dr_packed_bytes(pre_hN, rank, 1)) ? 1 : 0;
-                    }
                     int rc = dr->dspark_init(
                         nl, H, FF, NH, NKV, HD, B, n_aux, rank, W_swa, tmax, mask_id,
                         swa_causal, sample_anchor, eps, theta, 1.0f,
@@ -620,29 +738,7 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     }
 
     /* Cold Pure-C NEON pack directly from DSpark GGUF + target GGUF */
-    const TriPiGgufTensor *t_emb = target_gguf ? tripi_gguf_find_tensor(target_gguf, "token_embd.weight") : NULL;
-    if (!t_emb || tripi_gguf_tensor_eff_ndims(t_emb) != 2u ||
-        (int)t_emb->dims[0] != H || t_emb->dims[1] == 0 || t_emb->dims[1] > (uint64_t)INT32_MAX) {
-        tripi_gguf_close(dg);
-        dr_set_err(err, err_cap, "target GGUF missing compatible token_embd.weight for DSpark");
-        return -1;
-    }
-    int emb_vocab = (int)t_emb->dims[1];
-    int mk1_vocab = (int)t_mk1->dims[1];
-    int mk2_vocab = (int)t_mk2->dims[1];
-    if (mask_id >= emb_vocab) {
-        tripi_gguf_close(dg);
-        dr_set_err(err, err_cap, "DSpark mask_token_id=%d out of range for target vocab=%d", mask_id, emb_vocab);
-        return -1;
-    }
-    if (mk1_vocab < emb_vocab) {
-        tripi_gguf_close(dg);
-        dr_set_err(err, err_cap, "DSpark markov_w1 vocab=%d smaller than target vocab=%d", mk1_vocab, emb_vocab);
-        return -1;
-    }
-
     int hN = 0;
-    int max_vocab = emb_vocab;
     int32_t *d2t_i32 = NULL;
     const int32_t *mk2_rows  = NULL;
     if (t_d2t) {
@@ -662,11 +758,6 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
             d2t_i32[i] = (int32_t)v;
         }
     } else {
-        if (mk2_vocab < max_vocab) max_vocab = mk2_vocab;
-        if (target_tok) {
-            int tv = tripi_tok_vocab_size(target_tok);
-            if (tv > 0 && tv < max_vocab) max_vocab = tv;
-        }
         int eff_hv = (head_vocab > 0) ? head_vocab : 65536;
         d2t_i32 = build_hot_vocab_ids(target_tok, max_vocab, eff_hv, &hN);
         if (!d2t_i32 || hN <= 0 || (hN % 4) != 0) {
@@ -678,6 +769,7 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
         mk2_rows = d2t_i32;
     }
     dr_keep_add(&dr->keep, d2t_i32);
+    if (dr->keep.oom) { tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM tracking DSpark buffers"); return -1; }
 
     int bf = (body_fmt == 0) ? 0 : 1;
     int hf = (head_fmt == 0) ? 0 : 1;
@@ -750,8 +842,6 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     dr_keep_add(&dr->keep, mk1_wq); dr_keep_add(&dr->keep, mk1_ws);
     dr_keep_add(&dr->keep, mk2_wq); dr_keep_add(&dr->keep, mk2_ws);
 
-    const int q_dim   = NH * HD;
-    const int qkv_dim = q_dim + 2 * NKV * HD;
     TriPiDFlash2Layer cl[32];
     memset(cl, 0, sizeof(cl));
     for (int l = 0; l < nl; l++) {
@@ -800,11 +890,12 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
             free(wq); free(ws); tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark layer %d down shape/pack error", l); return -1;
         }
         uint8_t *p_dn  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); wq = NULL; ws = NULL; dr_keep_add(&dr->keep, p_dn);
-        if (!p_qkv || !p_o || !p_gu || !p_dn) {
+        if (!p_qkv || !p_o || !p_gu || !p_dn || dr->keep.oom) {
             tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM packing DSpark layer %d", l); return -1;
         }
         cl[l].qkv_w = p_qkv; cl[l].o_w = p_o; cl[l].gu_w = p_gu; cl[l].dn_w = p_dn;
     }
+    if (dr->keep.oom) { tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM tracking DSpark buffers"); return -1; }
 
     int rc = dr->dspark_init(
         nl, H, FF, NH, NKV, HD, B, n_aux, rank, W_swa, tmax, mask_id,
@@ -894,16 +985,25 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
         return -1;
     }
     bool target_is_gemma4 = (target_gguf && strcmp(tripi_gguf_arch(target_gguf), "gemma4") == 0);
+    const int target_nl = target_gguf ? tripi_gguf_base_block_count(target_gguf, NULL) : 0;
     dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
     dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = 0;
     for (int i = 0; i < n_aux; i++) {
         int64_t lid = tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
         int64_t cap_l = target_is_gemma4 ? (lid - 1) : lid;
-        if (cap_l < 0 || cap_l > INT32_MAX) {
+        if (cap_l < 0 || cap_l > INT32_MAX || (target_nl > 0 && cap_l >= (int64_t)target_nl)) {
             tripi_gguf_close(dg);
-            dr_set_err(err, err_cap, "invalid DSpark target_layers[%d]=%lld", i, (long long)lid);
+            dr_set_err(err, err_cap, "invalid drafter target_layers[%d]=%lld (target_nl=%d)",
+                       i, (long long)lid, target_nl);
             return -1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (dr->info.capture_layers[j] == (int32_t)cap_l) {
+                tripi_gguf_close(dg);
+                dr_set_err(err, err_cap, "duplicate drafter target_layers entry %lld", (long long)lid);
+                return -1;
+            }
         }
         /* Gemma 4 NPU va_aux captures post-layer outputs (0-indexed), while libtripi_v4 captures pre-layer inputs. */
         dr->info.capture_layers[i] = (int32_t)cap_l;
@@ -1121,6 +1221,7 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
         }
     }
 
+    if (dr->keep.oom) { tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM tracking drafter buffers"); return -1; }
     int rc = -1;
     if (has_conv) {
         rc = dr->dflash2_init_ex(
@@ -1222,11 +1323,26 @@ static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const Tri
                    (unsigned)TRIPI_DRAFTER_MAX_K);
         return -1;
     }
+    const int target_nl = target_gguf ? tripi_gguf_base_block_count(target_gguf, NULL) : 0;
     dr->info.nl = nl; dr->info.H = H; dr->info.FF = FF; dr->info.NH = NH;
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
     dr->info.mask_id = mask_id;
     for (int i = 0; i < n_aux; i++) {
-        dr->info.capture_layers[i] = (int32_t)j_i64(tripi_json_at(raw_l, (size_t)i), 0) + layer_off;
+        int64_t cap_l = j_i64(tripi_json_at(raw_l, (size_t)i), -1) + layer_off;
+        if (cap_l < 0 || cap_l > INT32_MAX || (target_nl > 0 && cap_l >= (int64_t)target_nl)) {
+            tripi_st_close(sf); tripi_json_free(cfg);
+            dr_set_err(err, err_cap, "invalid drafter capture layer[%d]=%lld (target_nl=%d)",
+                       i, (long long)cap_l, target_nl);
+            return -1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (dr->info.capture_layers[j] == (int32_t)cap_l) {
+                tripi_st_close(sf); tripi_json_free(cfg);
+                dr_set_err(err, err_cap, "duplicate drafter capture layer %lld", (long long)cap_l);
+                return -1;
+            }
+        }
+        dr->info.capture_layers[i] = (int32_t)cap_l;
     }
 
     int swa_causal = 0;
@@ -1428,6 +1544,11 @@ static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const Tri
         }
     }
 
+    if (dr->keep.oom) {
+        tripi_st_close(sf); tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "OOM tracking drafter buffers");
+        return -1;
+    }
     int rc = -1;
     if (has_conv) {
         rc = dr->dflash2_init_ex(

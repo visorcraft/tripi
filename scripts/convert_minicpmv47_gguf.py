@@ -79,6 +79,8 @@ def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
     # Round-to-nearest-even matching IEEE 754 / PyTorch bfloat16
     rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
     bf16 = ((u32 + rounding_bias) >> np.uint32(16)).astype(np.uint16)
+    if np.any((bf16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+        raise ValueError("BF16 rounding overflowed finite FP32 values to Inf/NaN")
     return bf16.tobytes()
 
 

@@ -1336,7 +1336,8 @@ static inline float df_dot_q8_q8(const int8_t *q1, const float *s1_f32, const in
     const int8_t *q2 = wq2 + (size_t)row2 * K;
     const __fp16 *s2 = (const __fp16 *)ws2 + (size_t)row2 * nb;
     float32x4_t acc = vdupq_n_f32(0.0f);
-    for (int b = 0; b < nb; b += 4) {
+    int b = 0;
+    for (; b + 3 < nb; b += 4) {
         int32x4_t d0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q1 + (b+0)*32), vld1q_s8(q2 + (b+0)*32)), vld1q_s8(q1 + (b+0)*32 + 16), vld1q_s8(q2 + (b+0)*32 + 16));
         int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q1 + (b+1)*32), vld1q_s8(q2 + (b+1)*32)), vld1q_s8(q1 + (b+1)*32 + 16), vld1q_s8(q2 + (b+1)*32 + 16));
         int32x4_t d2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q1 + (b+2)*32), vld1q_s8(q2 + (b+2)*32)), vld1q_s8(q1 + (b+2)*32 + 16), vld1q_s8(q2 + (b+2)*32 + 16));
@@ -1345,7 +1346,12 @@ static inline float df_dot_q8_q8(const int8_t *q1, const float *s1_f32, const in
         float32x4_t sc = vmulq_f32(vld1q_f32(s1_f32 + b), vcvt_f32_f16(vld1_f16(s2 + b)));
         acc = vfmaq_f32(acc, vcvtq_f32_s32(sum4), sc);
     }
-    return vaddvq_f32(acc);
+    float tail = 0.0f;
+    for (; b < nb; b++) {
+        int32x4_t d0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q1 + b*32), vld1q_s8(q2 + b*32)), vld1q_s8(q1 + b*32 + 16), vld1q_s8(q2 + b*32 + 16));
+        tail += (float)vaddvq_s32(d0) * s1_f32[b] * (float)s2[b];
+    }
+    return vaddvq_f32(acc) + tail;
 }
 
 static inline void df_prep_mk_pe(DFlash2State *df, int32_t prev_tok, int K) {
@@ -2752,7 +2758,7 @@ int tripi_dspark_init(
     if (df_validate_common_dims(nl, H, FF, NH, NKV, HD, B, n_aux, tmax, mask_id,
                                 body_fmt, head_fmt, head_N, is_swa, fc_w, enc_norm,
                                 out_norm, head_w, emb_wq, emb_ws, layers) != 0) return -1;
-    if (rank < 0 || rank > DF_MAX_RANK || (rank > 0 && (rank % 4) != 0)) return -1;
+    if (rank < 0 || rank > DF_MAX_RANK || (rank > 0 && (rank % 32) != 0)) return -1;
     TriPiCixCtx *ctx = cix_default_ctx_get_or_create();
     if (!ctx) return -1;
     if (!ctx->pool_ready && tripi_cix_ctx_init_pool(ctx, 7, NULL) != 0) return -1;

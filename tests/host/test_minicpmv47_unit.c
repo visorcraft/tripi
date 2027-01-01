@@ -341,6 +341,7 @@ enum {
     SYN_MM_BAD_BIAS_LEN     = 4,
     SYN_MM_DROP_POST_LN     = 5,
     SYN_MM_DROP_MM_IN_NORM  = 6,
+    SYN_MM_BAD_PATCH_SHAPE  = 7,
 };
 
 static void build_syn_mmproj_ex(const char *path, int scale_factor, bool use_mm02, int fault_kind) {
@@ -371,7 +372,8 @@ static void build_syn_mmproj_ex(const char *path, int scale_factor, bool use_mm0
     kv_f32_arr(&kv, "clip.vision.image_std", std3, 3); n_kv++;
 
     SynTensorList tl = { 0 };
-    stl_add(&tl, "v.patch_embd.weight", 4, ps, ps, 3, H, 0.01f);
+    stl_add(&tl, "v.patch_embd.weight", 4, ps, ps, 3,
+            (fault_kind == SYN_MM_BAD_PATCH_SHAPE) ? 1 : H, 0.01f);
     stl_add(&tl, "v.patch_embd.bias", 1, H, 0, 0, 0, 0.0f);
     stl_add(&tl, "v.position_embd.weight", 2, H, (fault_kind == SYN_MM_BAD_POS_NONSQ) ? 15 : 16, 0, 0, 0.0f);
     for (int l = 0; l < nl; l++) {
@@ -425,7 +427,7 @@ static void build_syn_mmproj_ex(const char *path, int scale_factor, bool use_mm0
 }
 
 static void test_mmproj_open_and_validate(const char *tmp_dir) {
-    char p16[256], p4[256], pbad1[256], pbad2[256], pbad3[256], pbad4[256], pbad5[256], pbad6[256], err[256];
+    char p16[256], p4[256], pbad1[256], pbad2[256], pbad3[256], pbad4[256], pbad5[256], pbad6[256], pbad7[256], err[256];
     snprintf(p16,   sizeof(p16),   "%s/mc_16x.gguf", tmp_dir);
     snprintf(p4,    sizeof(p4),    "%s/mc_4x.gguf", tmp_dir);
     snprintf(pbad1, sizeof(pbad1), "%s/mc_bad_vm.gguf", tmp_dir);
@@ -434,6 +436,7 @@ static void test_mmproj_open_and_validate(const char *tmp_dir) {
     snprintf(pbad4, sizeof(pbad4), "%s/mc_bad_bias.gguf", tmp_dir);
     snprintf(pbad5, sizeof(pbad5), "%s/mc_bad_postln.gguf", tmp_dir);
     snprintf(pbad6, sizeof(pbad6), "%s/mc_bad_mmin.gguf", tmp_dir);
+    snprintf(pbad7, sizeof(pbad7), "%s/mc_bad_patch.gguf", tmp_dir);
 
     build_syn_mmproj_ex(p16,   4, false, SYN_MM_OK);
     build_syn_mmproj_ex(p4,    2, true,  SYN_MM_OK);
@@ -443,6 +446,7 @@ static void test_mmproj_open_and_validate(const char *tmp_dir) {
     build_syn_mmproj_ex(pbad4, 4, false, SYN_MM_BAD_BIAS_LEN);
     build_syn_mmproj_ex(pbad5, 4, false, SYN_MM_DROP_POST_LN);
     build_syn_mmproj_ex(pbad6, 4, false, SYN_MM_DROP_MM_IN_NORM);
+    build_syn_mmproj_ex(pbad7, 4, false, SYN_MM_BAD_PATCH_SHAPE);
 
     /* Valid 16x + exercise multi-tile encode (384x384 overview-only + 512x512 sliced + cache hit) */
     err[0] = '\0';
@@ -549,7 +553,7 @@ static void test_mmproj_open_and_validate(const char *tmp_dir) {
     tripi_mm_close(mm);
 
     /* Fail closed on all malformed/incomplete mmproj fixtures */
-    const char *bad_paths[] = { pbad1, pbad2, pbad3, pbad4, pbad5, pbad6 };
+    const char *bad_paths[] = { pbad1, pbad2, pbad3, pbad4, pbad5, pbad6, pbad7 };
     for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++) {
         err[0] = '\0';
         mm = tripi_mm_open(bad_paths[i], NULL, NULL, 0, NULL, 1, 0.0f, 1, 0, err, sizeof(err));
@@ -879,6 +883,45 @@ static void test_splice_and_canvas_mrope(const char *tmp_dir) {
         tripi_tok_free(tokb);
         tripi_gguf_close(gb);
 
+        /* P1-01: unsupported token_embd.weight GGML row type (I32=26, 4B/elem, passes gguf_open) MUST fail closed */
+        char utpath[256];
+        snprintf(utpath, sizeof(utpath), "%s/mc_tok_badtype.gguf", tmp_dir);
+        {
+            /* Clone mc_tok.gguf bytes and flip token_embd.weight ggml_type from 0 (F32) to 26 (I32) */
+            FILE *srcf = fopen(gpath, "rb");
+            assert(srcf != NULL);
+            fseek(srcf, 0, SEEK_END);
+            long flen = ftell(srcf);
+            fseek(srcf, 0, SEEK_SET);
+            uint8_t *raw = (uint8_t *)malloc((size_t)flen);
+            assert(raw != NULL && fread(raw, 1, (size_t)flen, srcf) == (size_t)flen);
+            fclose(srcf);
+            const char *needle = "token_embd.weight";
+            size_t nlen = strlen(needle);
+            bool patched = false;
+            for (long i = 0; i + (long)nlen + 28 < flen; i++) {
+                if (memcmp(raw + i, needle, nlen) == 0) {
+                    /* After name: ndims(4) + d0(8) + d1(8) -> ggml_type(4) */
+                    uint32_t bad_t = 26u; /* GGML_TYPE_I32 (4B/elem, unsupported by dequant_rows_f32) */
+                    memcpy(raw + i + (long)nlen + 20, &bad_t, 4);
+                    patched = true;
+                    break;
+                }
+            }
+            assert(patched);
+            FILE *dstf = fopen(utpath, "wb");
+            assert(dstf != NULL && fwrite(raw, 1, (size_t)flen, dstf) == (size_t)flen);
+            fclose(dstf);
+            free(raw);
+        }
+        TriPiGguf *gut = tripi_gguf_open(utpath);
+        assert(gut != NULL);
+        err[0] = '\0';
+        assert(tripi_mm_splice_prompt_ex("qwen35", gut, tok, ok_p, strlen(ok_p),
+                                         &prep, 0, H, 1024, &ids, &embs, &n_tok, err, sizeof(err)) != 0);
+        assert(ids == NULL && embs == NULL && strstr(err, "token_embd.weight") != NULL);
+        tripi_gguf_close(gut);
+
         free(prep.vis_embeds);
     }
 
@@ -1040,7 +1083,19 @@ static void test_npu_dense_q8_validator(void) {
     bad_geom.bid_y_out = 0;
     memcpy(blob + h.off_geoms, &bad_geom, sizeof(bad_geom));
     assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -16);
+
+    /* P1-03: Reject bid_y_out aliasing job.tcb_bid (buffer 4, even when sized >= 4096) */
+    bad_geom = geom;
+    bad_geom.bid_y_out = 4;
+    memcpy(blob + h.off_geoms, &bad_geom, sizeof(bad_geom));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -16);
     memcpy(blob + h.off_geoms, &geom, sizeof(geom));
+
+    /* P1-03: Reject bid_h_in aliasing job.tcb_bid */
+    bad = h; bad.bid_h_in = 4;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -14);
+    memcpy(blob, &h, sizeof(h));
 
     /* P1-01: Reject incomplete graph coverage (missing WO par 1) */
     bad = h; bad.n_graphs = 5;
@@ -1067,7 +1122,7 @@ int main(void) {
     const char *files[] = {
         "mc_16x.gguf", "mc_4x.gguf", "mc_bad_vm.gguf", "mc_bad_mm.gguf",
         "mc_bad_pos.gguf", "mc_bad_bias.gguf", "mc_bad_postln.gguf", "mc_bad_mmin.gguf",
-        "mc_tok.gguf", "mc_tok_missing.gguf"
+        "mc_bad_patch.gguf", "mc_tok.gguf", "mc_tok_missing.gguf", "mc_tok_badtype.gguf"
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         snprintf(cmd, sizeof(cmd), "%s/%s", tmp_dir, files[i]);

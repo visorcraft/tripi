@@ -1239,6 +1239,54 @@ static bool mm_check_linear_shape(const TriPiGguf *g, const char *w_name, const 
     return true;
 }
 
+static bool mm_check_patch_embd_shape(const TriPiGgufTensor *t, int ps, int H) {
+    if (!t || !t->ptr || ps <= 0 || H <= 0) return false;
+    uint64_t patch_dim = (uint64_t)ps * (uint64_t)ps * 3ULL;
+    uint32_t eff = tripi_gguf_tensor_eff_ndims(t);
+    if (eff == 4u) {
+        return t->dims[0] == (uint64_t)ps && t->dims[1] == (uint64_t)ps &&
+               t->dims[2] == 3ULL && t->dims[3] == (uint64_t)H;
+    }
+    if (eff == 2u) {
+        return t->dims[0] == patch_dim && t->dims[1] == (uint64_t)H;
+    }
+    return false;
+}
+
+static bool mm_ggml_row_type_supported(int ggml_type, int K) {
+    if (K <= 0) return false;
+    int be = 0;
+    switch (ggml_type) {
+        case 0:   /* F32 */
+        case 1:   /* F16 */
+        case 30:  /* BF16 */    be = 1;   break;
+        case 2:   /* Q4_0 */
+        case 3:   /* Q4_1 */
+        case 6:   /* Q5_0 */
+        case 7:   /* Q5_1 */
+        case 8:   /* Q8_0 */
+        case 20:  /* IQ4_NL */
+        case 39:  /* MXFP4 */   be = 32;  break;
+        case 42:  /* Q2_0 */    be = 64;  break;
+        case 142: /* PQ2_0 */   be = 128; break;
+        case 10:  /* Q2_K */
+        case 11:  /* Q3_K */
+        case 12:  /* Q4_K */
+        case 13:  /* Q5_K */
+        case 14:  /* Q6_K */
+        case 16:  /* IQ2_XXS */
+        case 17:  /* IQ2_XS */
+        case 18:  /* IQ3_XXS */
+        case 21:  /* IQ3_S */
+        case 22:  /* IQ2_S */
+        case 23:  /* IQ4_XS */
+        case 29:  /* IQ1_M */
+        case 34:  /* TQ1_0 */   be = 256; break;
+        default: return false;
+    }
+    return (K % be) == 0;
+}
+
 static const float *mm_f32_tensor(TriPiMmContext *mm, const char *name) {
     const TriPiGgufTensor *t = tripi_gguf_find_tensor(mm->gguf, name);
     if (!t || !t->ptr) return NULL;
@@ -1591,10 +1639,23 @@ TriPiMmContext *tripi_mm_open(
         tripi_mm_close(mm);
         return NULL;
     }
+    if (!mm_check_patch_embd_shape(pw0, ps, H)) {
+        set_err(err_buf, err_cap, "mmproj v.patch_embd.weight shape mismatch (expected [%d,%d,3,%d])", ps, ps, H);
+        tripi_mm_close(mm);
+        return NULL;
+    }
     sp->patch_w0     = pw0->ptr;
     sp->patch_w0_fmt = pw0->ggml_type;
     const TriPiGgufTensor *pw1 = tripi_gguf_find_tensor(g, "v.patch_embd.weight.1");
-    if (pw1 && pw1->ptr) { sp->patch_w1 = pw1->ptr; sp->patch_w1_fmt = pw1->ggml_type; }
+    if (pw1) {
+        if (!mm_check_patch_embd_shape(pw1, ps, H)) {
+            set_err(err_buf, err_cap, "mmproj v.patch_embd.weight.1 shape mismatch (expected [%d,%d,3,%d])", ps, ps, H);
+            tripi_mm_close(mm);
+            return NULL;
+        }
+        sp->patch_w1 = pw1->ptr;
+        sp->patch_w1_fmt = pw1->ggml_type;
+    }
     sp->patch_b = mm_f32_tensor(mm, "v.patch_embd.bias");
     if (!mm_check_1d_len(g, "v.patch_embd.bias", (uint64_t)H, false)) {
         set_err(err_buf, err_cap, "mmproj v.patch_embd.bias length mismatch (expected %d)", H);
@@ -3781,7 +3842,8 @@ int tripi_mm_splice_prompt_ex(
 
     const TriPiGgufTensor *emb_t = tripi_gguf_find_tensor(gguf, "token_embd.weight");
     if (!emb_t || !emb_t->ptr || tripi_gguf_tensor_eff_ndims(emb_t) != 2u ||
-        (int)emb_t->dims[0] != H || emb_t->dims[1] == 0) {
+        emb_t->dims[0] != (uint64_t)H || emb_t->dims[1] == 0 ||
+        !mm_ggml_row_type_supported(emb_t->ggml_type, H)) {
         free(vis_slots); free(ids);
         set_err(err_buf, err_cap, "model GGUF missing compatible token_embd.weight");
         return -EINVAL;

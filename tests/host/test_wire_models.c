@@ -1792,12 +1792,12 @@ static void test_drafter_dim_limits(const char *tmp_dir) {
     g_pass++;
 }
 
-static void write_synth_dspark_pair(const char *target_path, const char *drafter_path,
-                                    uint32_t H, uint32_t FF, uint32_t NH, uint32_t NKV,
-                                    uint32_t HD, uint32_t B, uint32_t rank,
-                                    uint32_t V_target, uint32_t V_mk1, uint32_t mask_id,
-                                    uint32_t conf_len) {
-    /* Minimal qwen35 target GGUF with token_embd.weight & output.weight */
+static void write_synth_dspark_pair_ex(const char *target_path, const char *drafter_path,
+                                       uint32_t H, uint32_t FF, uint32_t NH, uint32_t NKV,
+                                       uint32_t HD, uint32_t B, uint32_t rank,
+                                       uint32_t V_target, uint32_t V_mk1, uint32_t mask_id,
+                                       uint32_t conf_len, const uint32_t tlayers_in[5]) {
+    /* Minimal qwen35 target GGUF with qwen35.block_count=24, token_embd.weight & output.weight */
     {
         GgufTensorSpec ts[4];
         int nt = 0;
@@ -1814,8 +1814,9 @@ static void write_synth_dspark_pair(const char *target_path, const char *drafter
         fwrite("GGUF", 1, 4, f);
         w_u32(f, 3);
         w_u64(f, (uint64_t)nt);
-        w_u64(f, 1);
+        w_u64(f, 2);
         w_kv_str(f, "general.architecture", "qwen35");
+        w_kv_u32(f, "qwen35.block_count", 24);
         for (int i = 0; i < nt; i++) {
             w_str(f, ts[i].name);
             w_u32(f, ts[i].ndims);
@@ -1839,7 +1840,8 @@ static void write_synth_dspark_pair(const char *target_path, const char *drafter
 
     /* Full-vocab 1-layer synthetic DSpark GGUF (MiniCPM-V-4.7-1B-DSpark layout: no d2t, no own output.weight) */
     {
-        const uint32_t tlayers[5] = { 4u, 8u, 12u, 16u, 20u };
+        const uint32_t def_tlayers[5] = { 4u, 8u, 12u, 16u, 20u };
+        const uint32_t *tlayers = tlayers_in ? tlayers_in : def_tlayers;
         const uint32_t n_aux = 5u;
 
         GgufTensorSpec ts[32];
@@ -1908,6 +1910,15 @@ static void write_synth_dspark_pair(const char *target_path, const char *drafter
     }
 }
 
+static void write_synth_dspark_pair(const char *target_path, const char *drafter_path,
+                                    uint32_t H, uint32_t FF, uint32_t NH, uint32_t NKV,
+                                    uint32_t HD, uint32_t B, uint32_t rank,
+                                    uint32_t V_target, uint32_t V_mk1, uint32_t mask_id,
+                                    uint32_t conf_len) {
+    write_synth_dspark_pair_ex(target_path, drafter_path, H, FF, NH, NKV, HD, B, rank,
+                               V_target, V_mk1, mask_id, conf_len, NULL);
+}
+
 static void test_dspark_full_vocab_minicpmv47(const char *tmp_dir) {
     char tp[1024], gp[1024], err[256];
     /* 1. Happy path: full-vocab DSpark (MiniCPM-V-4.7-1B-DSpark layout: B=15, no d2t, shared target output.weight, full attn) */
@@ -1934,7 +1945,7 @@ static void test_dspark_full_vocab_minicpmv47(const char *tmp_dir) {
     CHECK(di.kind == TRIPI_DRAFTER_DSPARK && di.B == 15 && di.sample_from_anchor == 1 &&
           di.capture_layers[0] == 4 && di.capture_layers[1] == 8 && di.capture_layers[2] == 12 &&
           di.capture_layers[3] == 16 && di.capture_layers[4] == 20 &&
-          tripi_drafter_max_draft(dr) == 15,
+          tripi_drafter_max_draft(dr) == 15 && !di.used_mmap_cache,
           "full-vocab DSpark capture_layers/max_draft mismatch");
     tripi_drafter_close(dr);
 
@@ -1961,6 +1972,127 @@ static void test_dspark_full_vocab_minicpmv47(const char *tmp_dir) {
     CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
           strstr(err, "conf_proj.weight") != NULL,
           "wrong conf_proj.weight length must be rejected (err='%s')", err);
+
+    /* 5. Negative (P0-01): rank not a multiple of 32 (e.g. rank=16) must fail closed */
+    snprintf(gp, sizeof(gp), "%s/ds_bad_rank.gguf", tmp_dir);
+    write_synth_dspark_pair(tp, gp, 256, 512, 4, 2, 64, 15, 16, 128, 128, 120, 256 + 16);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
+          strstr(err, "invalid DSpark") != NULL,
+          "non-32-aligned rank must be rejected (err='%s')", err);
+
+    /* 6. Negative (P1-02): capture_layers >= target_nl (24) and duplicate layers must fail closed */
+    {
+        const uint32_t oob_layers[5] = { 4u, 8u, 12u, 16u, 24u };
+        snprintf(gp, sizeof(gp), "%s/ds_bad_layer_oob.gguf", tmp_dir);
+        write_synth_dspark_pair_ex(tp, gp, 256, 512, 4, 2, 64, 15, 32, 128, 128, 120, 256 + 32, oob_layers);
+        err[0] = '\0';
+        CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
+              strstr(err, "target_layers") != NULL,
+              "OOB capture_layer=24 must be rejected (err='%s')", err);
+
+        const uint32_t dup_layers[5] = { 4u, 4u, 12u, 16u, 20u };
+        snprintf(gp, sizeof(gp), "%s/ds_bad_layer_dup.gguf", tmp_dir);
+        write_synth_dspark_pair_ex(tp, gp, 256, 512, 4, 2, 64, 15, 32, 128, 128, 120, 256 + 32, dup_layers);
+        err[0] = '\0';
+        CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
+              strstr(err, "duplicate") != NULL,
+              "duplicate capture_layers must be rejected (err='%s')", err);
+    }
+
+    /* 7. Negative (P0-03): foreign/mismatched prepacked tripi_packed/dspark_*.{json,bin} must be rejected & fall back to cold pack.
+     * Construct a complete bundle with valid JSON keys ("offset"/"nbytes"), matching sizes for all tensors EXCEPT:
+     *  (a) an out-of-range d2t_i32 entry (999 >= emb_vocab=128), and
+     *  (b) a truncated emb_wq tensor (half of emb_vocab*H). */
+    {
+        char pdir[1060], pbin[1100], pjs[1100];
+        snprintf(pdir, sizeof(pdir), "%s/tripi_packed", tmp_dir);
+        CHECK(mkdir(pdir, 0755) == 0 || errno == EEXIST, "mkdir tripi_packed");
+        snprintf(pbin, sizeof(pbin), "%s/dspark_foreign.bin", pdir);
+        snprintf(pjs,  sizeof(pjs),  "%s/dspark_foreign.json", pdir);
+
+        /* Packed byte sizes for Q8_g32 (fmt=0): (N/4)*(K/32)*136 */
+        const size_t sz_d2t   = 64u * 4u;
+        const size_t sz_fc    = (256u / 4u) * (1280u / 32u) * 136u;
+        const size_t sz_norm  = 256u * 4u;
+        const size_t sz_qkn   = 64u * 4u;
+        const size_t sz_head  = (64u / 4u) * (256u / 32u) * 136u;
+        const size_t sz_conf  = (256u + 32u) * 4u;
+        const size_t sz_embq  = 128u * 256u;
+        const size_t sz_embs  = 128u * (256u / 32u) * 2u;
+        const size_t sz_mk1q  = 128u * 32u;
+        const size_t sz_mk1s  = 128u * (32u / 32u) * 2u;
+        const size_t sz_mk2q  = 64u * 32u;
+        const size_t sz_mk2s  = 64u * (32u / 32u) * 2u;
+        const size_t sz_qkv   = (512u / 4u) * (256u / 32u) * 136u;
+        const size_t sz_o     = (256u / 4u) * (256u / 32u) * 136u;
+        const size_t sz_gu    = (1024u / 4u) * (256u / 32u) * 136u;
+        const size_t sz_dn    = (256u / 4u) * (512u / 32u) * 136u;
+        const size_t bin_tot  = sz_d2t + sz_fc + sz_norm * 4u + sz_qkn * 2u + sz_head + sz_conf +
+                                sz_embq + sz_embs + sz_mk1q + sz_mk1s + sz_mk2q + sz_mk2s +
+                                sz_qkv + sz_o + sz_gu + sz_dn + 4096u;
+        uint8_t *buf = (uint8_t *)calloc(1, bin_tot);
+        CHECK(buf != NULL, "calloc prepacked bin");
+        int32_t *d2t_p = (int32_t *)buf;
+        for (int i = 0; i < 64; i++) d2t_p[i] = i;
+        d2t_p[7] = 999; /* OOB target vocab id */
+
+        FILE *fb = fopen(pbin, "wb");
+        CHECK(fb != NULL, "fopen foreign bin");
+        fwrite(buf, 1, bin_tot, fb);
+        fclose(fb);
+
+        for (int pass = 0; pass < 3; pass++) {
+            size_t use_embq = (pass == 1) ? (sz_embq / 2u) : sz_embq;
+            if (pass == 1) {
+                d2t_p[7] = 7; /* Valid d2t, now test truncated emb_wq */
+                fb = fopen(pbin, "wb");
+                CHECK(fb != NULL, "reopen foreign bin");
+                fwrite(buf, 1, bin_tot, fb);
+                fclose(fb);
+            }
+            size_t o = 0;
+            FILE *fj = fopen(pjs, "wb");
+            CHECK(fj != NULL, "fopen foreign json");
+            fprintf(fj, "{\"tensors\":{");
+            fprintf(fj, "\"d2t_i32\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_d2t);   o += sz_d2t;
+            fprintf(fj, "\"fc_w\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_fc);       o += sz_fc;
+            fprintf(fj, "\"enc_norm\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_norm); o += sz_norm;
+            fprintf(fj, "\"out_norm\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_norm); o += sz_norm;
+            fprintf(fj, "\"head_w\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_head);   o += sz_head;
+            fprintf(fj, "\"conf_w\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_conf);   o += sz_conf;
+            fprintf(fj, "\"emb_wq\":{\"offset\":%zu,\"nbytes\":%zu},", o, use_embq);  o += sz_embq;
+            fprintf(fj, "\"emb_ws\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_embs);   o += sz_embs;
+            fprintf(fj, "\"mk1_wq\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_mk1q);   o += sz_mk1q;
+            fprintf(fj, "\"mk1_ws\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_mk1s);   o += sz_mk1s;
+            fprintf(fj, "\"mk2_wq\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_mk2q);   o += sz_mk2q;
+            fprintf(fj, "\"mk2_ws\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_mk2s);   o += sz_mk2s;
+            fprintf(fj, "\"L0_an\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_norm);    o += sz_norm;
+            fprintf(fj, "\"L0_fn\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_norm);    o += sz_norm;
+            fprintf(fj, "\"L0_qn\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_qkn);     o += sz_qkn;
+            fprintf(fj, "\"L0_kn\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_qkn);     o += sz_qkn;
+            fprintf(fj, "\"L0_qkv\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_qkv);    o += sz_qkv;
+            fprintf(fj, "\"L0_o\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_o);        o += sz_o;
+            fprintf(fj, "\"L0_gu\":{\"offset\":%zu,\"nbytes\":%zu},", o, sz_gu);      o += sz_gu;
+            fprintf(fj, "\"L0_dn\":{\"offset\":%zu,\"nbytes\":%zu}", o, sz_dn);
+            fprintf(fj, "}}\n");
+            fclose(fj);
+
+            snprintf(gp, sizeof(gp), "%s/ds_minicpmv47.gguf", tmp_dir);
+            err[0] = '\0';
+            TriPiDrafter *dr2 = tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err));
+            CHECK(dr2 != NULL, "prepacked pass %d open failed: %s", pass, err);
+            TriPiDrafterInfo di2;
+            tripi_drafter_info(dr2, &di2);
+            if (pass < 2) {
+                CHECK(!di2.used_mmap_cache, "foreign prepacked pass %d must NOT be accepted as mmap cache", pass);
+            } else {
+                CHECK(di2.used_mmap_cache, "valid prepacked pass 2 must be accepted as mmap cache");
+            }
+            tripi_drafter_close(dr2);
+        }
+        free(buf);
+    }
 
     tripi_gguf_close(tg);
     printf("[PASS] test_dspark_full_vocab_minicpmv47\n");

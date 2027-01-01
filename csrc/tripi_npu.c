@@ -1025,6 +1025,22 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
                                               h.preload_ntasks, err_buf, err_cap);
     if (rc != 0) return rc;
     if (h.bid_h_in < 0 || (uint32_t)h.bid_h_in >= h.n_bufs) { set_err(err_buf, err_cap, "bad bid_h_in"); return -14; }
+    uint8_t reserved_bid[8192];
+    memset(reserved_bid, 0, h.n_bufs);
+    if (h.bid_gm >= 0) reserved_bid[(uint32_t)h.bid_gm] = 1u;
+    if (h.preload_tcb_bid >= 0) reserved_bid[(uint32_t)h.preload_tcb_bid] = 1u;
+    for (uint32_t i = 0; i < h.n_bufs; i++) {
+        if ((bdescs[i].flags & TRIPI_NPU_BFLAG_HAS_INIT) != 0u) reserved_bid[i] = 1u;
+    }
+    for (uint32_t r = 0; r < h.n_relocs; r++) {
+        reserved_bid[relocs[r].dst_bid] = 1u;
+    }
+    for (uint32_t j = 0; j < h.n_jobs; j++) {
+        reserved_bid[jobs[j].tcb_bid] = 1u;
+    }
+    if (reserved_bid[(uint32_t)h.bid_h_in]) {
+        set_err(err_buf, err_cap, "TNPU0002 bid_h_in aliases reserved/TCB/static buffer"); return -14;
+    }
     int32_t max_phys_m = 0;
     for (uint32_t i = 0; i < h.n_geoms; i++) {
         if (geoms[i].real_m <= 0 || geoms[i].real_m > 4096 ||
@@ -1040,7 +1056,7 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
         if (geoms[i].phys_m > max_phys_m) max_phys_m = geoms[i].phys_m;
 
         if (geoms[i].bid_y_out < 0 || (uint32_t)geoms[i].bid_y_out >= h.n_bufs ||
-            geoms[i].bid_y_out == h.bid_h_in) {
+            geoms[i].bid_y_out == h.bid_h_in || reserved_bid[(uint32_t)geoms[i].bid_y_out]) {
             set_err(err_buf, err_cap, "bad or aliased TNPU0002 bid_y_out"); return -16;
         }
         uint64_t need_y = (uint64_t)geoms[i].phys_m * (uint64_t)h.H * 4ULL;
@@ -1056,7 +1072,8 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
             if (geoms[i].attn_npu_m <= 0 || geoms[i].attn_npu_m > h.attn_npu ||
                 (geoms[i].attn_npu_m % 16) != 0 ||
                 geoms[i].bid_a_out < 0 || (uint32_t)geoms[i].bid_a_out >= h.n_bufs ||
-                geoms[i].bid_a_out == h.bid_h_in || geoms[i].bid_a_out == geoms[i].bid_y_out) {
+                geoms[i].bid_a_out == h.bid_h_in || geoms[i].bid_a_out == geoms[i].bid_y_out ||
+                reserved_bid[(uint32_t)geoms[i].bid_a_out]) {
                 set_err(err_buf, err_cap, "bad or aliased TNPU0002 bid_a_out"); return -17;
             }
             uint64_t need_a = (uint64_t)geoms[i].phys_m * (uint64_t)geoms[i].attn_npu_m * 4ULL;
@@ -1069,7 +1086,8 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
             if (h.wo_npu <= 0 ||
                 geoms[i].bid_wo_out < 0 || (uint32_t)geoms[i].bid_wo_out >= h.n_bufs ||
                 geoms[i].bid_wo_out == h.bid_h_in || geoms[i].bid_wo_out == geoms[i].bid_y_out ||
-                geoms[i].bid_wo_out == geoms[i].bid_a_out) {
+                geoms[i].bid_wo_out == geoms[i].bid_a_out ||
+                reserved_bid[(uint32_t)geoms[i].bid_wo_out]) {
                 set_err(err_buf, err_cap, "bad or aliased TNPU0002 bid_wo_out"); return -18;
             }
             uint64_t need_wo = (uint64_t)geoms[i].phys_m * (uint64_t)h.wo_npu * 4ULL;
