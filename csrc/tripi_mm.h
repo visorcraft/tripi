@@ -239,6 +239,24 @@ int  tripi_mm_splice_prompt(
     size_t err_cap
 );
 
+/* Extended splice accepting explicit add_bos (-1=auto, 0=off, 1=force) matching prompt token count. */
+int  tripi_mm_splice_prompt_ex(
+    const char *arch,
+    const TriPiGguf *gguf,
+    const TriPiTokenizer *tok,
+    const char *rendered_prompt,
+    size_t rendered_len,
+    const TriPiMmPrepared *prep,
+    int add_bos,
+    int H,
+    int tmax,
+    int32_t **out_ids,
+    float **out_embeds,
+    int32_t *out_n_tokens,
+    char *err_buf,
+    size_t err_cap
+);
+
 /* Thin TriPi-namespaced stb_image wrappers (hides raw stbi_* symbols from DSOs). */
 unsigned char *tripi_stbi_load_from_memory(const unsigned char *buffer, int len,
                                            int *x, int *y, int *channels_in_file,

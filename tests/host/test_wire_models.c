@@ -1506,6 +1506,13 @@ static int mock_cix_dflash2_init_ex(
     g_mock_df_B = B; g_mock_df_n_aux = n_aux; g_mock_df_head_N = head_N;
     return 0;
 }
+static int g_mock_ds_calls = 0;
+static int g_mock_ds_nl = 0, g_mock_ds_H = 0, g_mock_ds_FF = 0, g_mock_ds_NH = 0, g_mock_ds_NKV = 0;
+static int g_mock_ds_HD = 0, g_mock_ds_B = 0, g_mock_ds_n_aux = 0, g_mock_ds_rank = 0;
+static int g_mock_ds_W_swa = -1, g_mock_ds_mask_id = -1, g_mock_ds_swa_causal = -1;
+static int g_mock_ds_sample_anchor = -1, g_mock_ds_head_N = 0, g_mock_ds_is_swa0 = -1;
+static int g_mock_ds_has_mk1 = 0, g_mock_ds_has_mk2 = 0, g_mock_ds_has_conf = 0;
+
 static int mock_cix_dspark_init(
     int nl, int H, int FF, int NH, int NKV, int HD, int B, int n_aux,
     int rank, int W_swa, int tmax, int mask_id, int swa_causal, int sample_from_anchor,
@@ -1517,12 +1524,19 @@ static int mock_cix_dspark_init(
     const int8_t *mk2_wq, const uint16_t *mk2_ws,
     const float *conf_w, float conf_b, const TriPiDFlash2Layer *layers
 ) {
-    (void)nl; (void)H; (void)FF; (void)NH; (void)NKV; (void)HD; (void)B; (void)n_aux;
-    (void)rank; (void)W_swa; (void)tmax; (void)mask_id; (void)swa_causal; (void)sample_from_anchor;
-    (void)eps; (void)rope_theta; (void)emb_scale; (void)body_fmt; (void)head_fmt; (void)mk_fmt;
-    (void)head_N; (void)d2t; (void)is_swa; (void)fc_w; (void)enc_norm; (void)out_norm; (void)head_w;
-    (void)emb_wq; (void)emb_ws; (void)mk1_wq; (void)mk1_ws; (void)mk2_w;
-    (void)mk2_wq; (void)mk2_ws; (void)conf_w; (void)conf_b; (void)layers;
+    (void)tmax; (void)eps; (void)rope_theta; (void)emb_scale; (void)body_fmt; (void)head_fmt; (void)mk_fmt;
+    (void)d2t; (void)fc_w; (void)enc_norm; (void)out_norm; (void)head_w;
+    (void)emb_wq; (void)emb_ws; (void)mk2_w; (void)conf_b; (void)layers;
+    g_mock_ds_calls++;
+    g_mock_ds_nl = nl; g_mock_ds_H = H; g_mock_ds_FF = FF;
+    g_mock_ds_NH = NH; g_mock_ds_NKV = NKV; g_mock_ds_HD = HD;
+    g_mock_ds_B = B; g_mock_ds_n_aux = n_aux; g_mock_ds_rank = rank;
+    g_mock_ds_W_swa = W_swa; g_mock_ds_mask_id = mask_id; g_mock_ds_swa_causal = swa_causal;
+    g_mock_ds_sample_anchor = sample_from_anchor; g_mock_ds_head_N = head_N;
+    g_mock_ds_is_swa0 = is_swa ? is_swa[0] : -1;
+    g_mock_ds_has_mk1 = (mk1_wq != NULL && mk1_ws != NULL) ? 1 : 0;
+    g_mock_ds_has_mk2 = (mk2_wq != NULL && mk2_ws != NULL) ? 1 : 0;
+    g_mock_ds_has_conf = (conf_w != NULL) ? 1 : 0;
     return 0;
 }
 
@@ -1778,6 +1792,181 @@ static void test_drafter_dim_limits(const char *tmp_dir) {
     g_pass++;
 }
 
+static void write_synth_dspark_pair(const char *target_path, const char *drafter_path,
+                                    uint32_t H, uint32_t FF, uint32_t NH, uint32_t NKV,
+                                    uint32_t HD, uint32_t B, uint32_t rank,
+                                    uint32_t V_target, uint32_t V_mk1, uint32_t mask_id,
+                                    uint32_t conf_len) {
+    /* Minimal qwen35 target GGUF with token_embd.weight & output.weight */
+    {
+        GgufTensorSpec ts[4];
+        int nt = 0;
+        add_gguf_tensor(ts, &nt, "token_embd.weight", 2, H, V_target, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "output.weight",     2, H, V_target, 0, 0.05f, 0.0f);
+        uint64_t off = 0;
+        for (int i = 0; i < nt; i++) {
+            ts[i].offset = off;
+            uint64_t nb = (uint64_t)ts[i].n_elems * 4u;
+            off += (nb + 31u) & ~31ULL;
+        }
+        FILE *f = fopen(target_path, "wb");
+        CHECK(f != NULL, "fopen synth dspark target %s", target_path);
+        fwrite("GGUF", 1, 4, f);
+        w_u32(f, 3);
+        w_u64(f, (uint64_t)nt);
+        w_u64(f, 1);
+        w_kv_str(f, "general.architecture", "qwen35");
+        for (int i = 0; i < nt; i++) {
+            w_str(f, ts[i].name);
+            w_u32(f, ts[i].ndims);
+            for (uint32_t d = 0; d < ts[i].ndims; d++) w_u64(f, ts[i].dims[d]);
+            w_u32(f, 0);
+            w_u64(f, ts[i].offset);
+        }
+        long pos = ftell(f);
+        long pad = (32 - (pos % 32)) % 32;
+        for (long p = 0; p < pad; p++) fputc(0, f);
+        uint8_t zpad[32] = {0};
+        for (int i = 0; i < nt; i++) {
+            fwrite(ts[i].data, sizeof(float), ts[i].n_elems, f);
+            size_t nb = ts[i].n_elems * 4u;
+            size_t rem = (32u - (nb % 32u)) % 32u;
+            if (rem) fwrite(zpad, 1, rem, f);
+            free(ts[i].data);
+        }
+        fclose(f);
+    }
+
+    /* Full-vocab 1-layer synthetic DSpark GGUF (MiniCPM-V-4.7-1B-DSpark layout: no d2t, no own output.weight) */
+    {
+        const uint32_t tlayers[5] = { 4u, 8u, 12u, 16u, 20u };
+        const uint32_t n_aux = 5u;
+
+        GgufTensorSpec ts[32];
+        int nt = 0;
+        add_gguf_tensor(ts, &nt, "fc.weight",               2, (uint64_t)n_aux * H, H, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "enc.output_norm.weight",  1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "output_norm.weight",      1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "markov_w1.weight",        2, rank, V_mk1, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "markov_w2.weight",        2, rank, V_target, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "conf_proj.weight",        1, conf_len, 0, 0, 0.02f, 0.0f);
+        add_gguf_tensor(ts, &nt, "conf_proj.bias",          1, 1, 0, 0, 0.01f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_norm.weight",  1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_norm.weight",   1, H, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_q_norm.weight",1, HD, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_k_norm.weight",1, HD, 0, 0, 0.01f, 1.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_q.weight",     2, H, NH * HD, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_k.weight",     2, H, NKV * HD, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_v.weight",     2, H, NKV * HD, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.attn_output.weight",2, NH * HD, H, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_gate.weight",   2, H, FF, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_up.weight",     2, H, FF, 0, 0.05f, 0.0f);
+        add_gguf_tensor(ts, &nt, "blk.0.ffn_down.weight",   2, FF, H, 0, 0.05f, 0.0f);
+
+        uint64_t off = 0;
+        for (int i = 0; i < nt; i++) {
+            ts[i].offset = off;
+            uint64_t nb = (uint64_t)ts[i].n_elems * 4u;
+            off += (nb + 31u) & ~31ULL;
+        }
+        FILE *f = fopen(drafter_path, "wb");
+        CHECK(f != NULL, "fopen synth dspark %s", drafter_path);
+        fwrite("GGUF", 1, 4, f);
+        w_u32(f, 3);
+        w_u64(f, (uint64_t)nt);
+        w_u64(f, 11);
+        w_kv_str(f, "general.architecture", "dflash");
+        w_kv_u32(f, "dflash.block_count", 1);
+        w_kv_u32(f, "dflash.embedding_length", H);
+        w_kv_u32(f, "dflash.feed_forward_length", FF);
+        w_kv_u32(f, "dflash.attention.head_count", NH);
+        w_kv_u32(f, "dflash.attention.head_count_kv", NKV);
+        w_kv_u32(f, "dflash.attention.key_length", HD);
+        w_kv_u32(f, "dflash.block_size", B);
+        w_kv_u32(f, "tokenizer.ggml.mask_token_id", mask_id);
+        w_kv_u32_arr(f, "dflash.target_layers", tlayers, n_aux);
+        w_kv_f32(f, "dflash.rope.freq_base", 10000000.0f);
+        for (int i = 0; i < nt; i++) {
+            w_str(f, ts[i].name);
+            w_u32(f, ts[i].ndims);
+            for (uint32_t d = 0; d < ts[i].ndims; d++) w_u64(f, ts[i].dims[d]);
+            w_u32(f, 0);
+            w_u64(f, ts[i].offset);
+        }
+        long pos = ftell(f);
+        long pad = (32 - (pos % 32)) % 32;
+        for (long p = 0; p < pad; p++) fputc(0, f);
+        uint8_t zpad[32] = {0};
+        for (int i = 0; i < nt; i++) {
+            fwrite(ts[i].data, sizeof(float), ts[i].n_elems, f);
+            size_t nb = ts[i].n_elems * 4u;
+            size_t rem = (32u - (nb % 32u)) % 32u;
+            if (rem) fwrite(zpad, 1, rem, f);
+            free(ts[i].data);
+        }
+        fclose(f);
+    }
+}
+
+static void test_dspark_full_vocab_minicpmv47(const char *tmp_dir) {
+    char tp[1024], gp[1024], err[256];
+    /* 1. Happy path: full-vocab DSpark (MiniCPM-V-4.7-1B-DSpark layout: B=15, no d2t, shared target output.weight, full attn) */
+    snprintf(tp, sizeof(tp), "%s/ds_qwen35_target.gguf", tmp_dir);
+    snprintf(gp, sizeof(gp), "%s/ds_minicpmv47.gguf", tmp_dir);
+    write_synth_dspark_pair(tp, gp, 256, 512, 4, 2, 64, 15, 32, 128, 128, 120, 256 + 32);
+    TriPiGguf *tg = tripi_gguf_open(tp);
+    CHECK(tg != NULL, "open synth dspark target");
+    g_mock_ds_calls = 0;
+    err[0] = '\0';
+    TriPiDrafter *dr = tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err));
+    CHECK(dr != NULL, "full-vocab DSpark open failed: %s", err);
+    CHECK(g_mock_ds_calls == 1 && g_mock_ds_nl == 1 && g_mock_ds_H == 256 && g_mock_ds_FF == 512 &&
+          g_mock_ds_B == 15 && g_mock_ds_n_aux == 5 && g_mock_ds_rank == 32 &&
+          g_mock_ds_W_swa == 0 && g_mock_ds_swa_causal == 0 && g_mock_ds_is_swa0 == 0 &&
+          g_mock_ds_mask_id == 120 && g_mock_ds_sample_anchor == 1 && g_mock_ds_head_N == 64 &&
+          g_mock_ds_has_mk1 == 1 && g_mock_ds_has_mk2 == 1 && g_mock_ds_has_conf == 1,
+          "full-vocab DSpark init args mismatch (calls=%d B=%d W_swa=%d causal=%d is_swa0=%d mask=%d sa=%d hN=%d mk=%d/%d conf=%d)",
+          g_mock_ds_calls, g_mock_ds_B, g_mock_ds_W_swa, g_mock_ds_swa_causal, g_mock_ds_is_swa0,
+          g_mock_ds_mask_id, g_mock_ds_sample_anchor, g_mock_ds_head_N,
+          g_mock_ds_has_mk1, g_mock_ds_has_mk2, g_mock_ds_has_conf);
+    TriPiDrafterInfo di;
+    tripi_drafter_info(dr, &di);
+    CHECK(di.kind == TRIPI_DRAFTER_DSPARK && di.B == 15 && di.sample_from_anchor == 1 &&
+          di.capture_layers[0] == 4 && di.capture_layers[1] == 8 && di.capture_layers[2] == 12 &&
+          di.capture_layers[3] == 16 && di.capture_layers[4] == 20 &&
+          tripi_drafter_max_draft(dr) == 15,
+          "full-vocab DSpark capture_layers/max_draft mismatch");
+    tripi_drafter_close(dr);
+
+    /* 2. Negative: mask_token_id out of target vocab range must fail closed */
+    snprintf(gp, sizeof(gp), "%s/ds_bad_mask.gguf", tmp_dir);
+    write_synth_dspark_pair(tp, gp, 256, 512, 4, 2, 64, 15, 32, 128, 128, 128, 256 + 32);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
+          strstr(err, "mask_token_id") != NULL,
+          "OOB mask_token_id must be rejected (err='%s')", err);
+
+    /* 3. Negative: markov_w1 vocab smaller than target vocab must fail closed */
+    snprintf(gp, sizeof(gp), "%s/ds_bad_mk1.gguf", tmp_dir);
+    write_synth_dspark_pair(tp, gp, 256, 512, 4, 2, 64, 15, 32, 128, 64, 120, 256 + 32);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
+          strstr(err, "markov_w1") != NULL,
+          "short markov_w1 must be rejected (err='%s')", err);
+
+    /* 4. Negative: conf_proj.weight length mismatch must fail closed */
+    snprintf(gp, sizeof(gp), "%s/ds_bad_conf.gguf", tmp_dir);
+    write_synth_dspark_pair(tp, gp, 256, 512, 4, 2, 64, 15, 32, 128, 128, 120, 256);
+    err[0] = '\0';
+    CHECK(tripi_drafter_open(gp, tg, NULL, NULL, 1024, 1, 1, 64, err, sizeof(err)) == NULL &&
+          strstr(err, "conf_proj.weight") != NULL,
+          "wrong conf_proj.weight length must be rejected (err='%s')", err);
+
+    tripi_gguf_close(tg);
+    printf("[PASS] test_dspark_full_vocab_minicpmv47\n");
+    g_pass++;
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wire_models_XXXXXX";
     char *tmp_dir = mkdtemp(tmp_tmpl);
@@ -1788,6 +1977,7 @@ int main(void) {
     test_cascade3_ollama_xml_e2e();
     test_ideogram4_e2e(tmp_dir);
     test_drafter_dim_limits(tmp_dir);
+    test_dspark_full_vocab_minicpmv47(tmp_dir);
 
     /* Cleanup temp files */
     char cmd[1280];

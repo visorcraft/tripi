@@ -6,6 +6,7 @@
 #include "tripi_engine_priv.h"
 #if defined(__GNUC__)
 extern __typeof__(tripi_engine_clear_mrope) tripi_engine_clear_mrope __attribute__((weak));
+extern __typeof__(tripi_eng_reset_kv_only)  tripi_eng_reset_kv_only  __attribute__((weak));
 #endif
 #include "tripi_grammar.h"
 #include "tripi_head_select.h"
@@ -2186,7 +2187,8 @@ static int generate_embeds_handoff_impl(
     int pf_len   = n_prompt - pf_start;
 
     if (!state_resuming && !g4_kv_active) {
-        tripi_engine_reset(eng);
+        if (tripi_eng_reset_kv_only) tripi_eng_reset_kv_only(eng);
+        else                         tripi_engine_reset(eng);
     } else {
         gen_g4_inval_cache(eng, TRIPI_G4_INVAL_SLOT_CHANGE);
     }
@@ -2625,6 +2627,10 @@ static int generate_embeds_handoff_impl(
                 if (eff_k > 2) eff_k = 2;
             } else if (strcmp(eng->info.arch, "nanbeige") == 0) {
                 /* Nanbeige4.3-3B (3B dense + 2-loop + DFlash2 selector): full block width k=7 wins */
+            } else if (di.kind == TRIPI_DRAFTER_DSPARK && eng->info.H <= 2048) {
+                /* Small dense DSpark (e.g. MiniCPM-V-4.7-1B): k=7 (M=8) fills 1 Cortex-A720 NEON M=8 tile
+                 * and matches the exact M=8 compact Zhouyi V3 NPU geometry with zero padding waste. */
+                if (eff_k > 7) eff_k = 7;
             } else {
                 /* Dense models (incl. LFM3-1.7B / LFM3-VL-2B DFlash2 B=16): k=3 (M=4) maximizes tok/s */
                 if (eff_k > 3) eff_k = 3;

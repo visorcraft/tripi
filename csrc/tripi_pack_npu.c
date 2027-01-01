@@ -454,7 +454,20 @@ static size_t pack_q8_from_arrays(const int8_t *q_i8, const float *d_f32, int N,
             for (int s = 0; s < NPU_NS; s++) {
                 for (int col = 0; col < 16; col++) {
                     int row = r0 + s * 16 + col;
-                    float v = (row < N) ? (d_f32[(size_t)row * (size_t)nsl + (size_t)sl] * 1024.0f) : 0.0f;
+                    float v = 0.0f;
+                    if (row < N) {
+                        float raw_d = d_f32[(size_t)row * (size_t)nsl + (size_t)sl];
+                        if (!isfinite(raw_d)) {
+                            fprintf(stderr, "error: non-finite Q8 block scale at row=%d sl=%d\n", row, sl);
+                            return 0;
+                        }
+                        v = raw_d * 1024.0f;
+                        if (!isfinite(v) || fabsf(v) > 65504.0f) {
+                            fprintf(stderr, "error: Q8 scaled FP16 overflow (d*1024=%.6g > 65504) at row=%d sl=%d\n",
+                                    (double)v, row, sl);
+                            return 0;
+                        }
+                    }
                     sout[si++] = f32_to_f16_rne(v);
                 }
             }
@@ -561,8 +574,8 @@ static int load_hdmd_post_signs(const TriPiGguf *g, int want_width, int8_t **out
     return 1;
 }
 
-static void unpack_q8_0_rows(const uint8_t *raw, int r0, int n_rows, int K,
-                             int8_t *out_q, float *out_d) {
+static int unpack_q8_0_rows(const uint8_t *raw, int r0, int n_rows, int K,
+                            int8_t *out_q, float *out_d) {
     const int nb = K / 32;
     const size_t row_bytes = (size_t)nb * 34u;
     for (int r = 0; r < n_rows; r++) {
@@ -573,13 +586,20 @@ static void unpack_q8_0_rows(const uint8_t *raw, int r0, int n_rows, int K,
             const uint8_t *blk = rr + (size_t)b * 34u;
             uint16_t sh = 0;
             memcpy(&sh, blk, 2);
-            dr[b] = f16_to_f32_val(sh);
+            float d = f16_to_f32_val(sh);
+            if (!isfinite(d) || fabsf(d) * 1024.0f > 65504.0f) {
+                fprintf(stderr, "error: invalid or overflowing Q8_0 source scale (d=%.6g) at row=%d blk=%d\n",
+                        (double)d, r0 + r, b);
+                return -1;
+            }
+            dr[b] = d;
             memcpy(qr + b * 32, blk + 2, 32);
         }
     }
+    return 0;
 }
 
-static void quant_f32_to_q8_0(const float *w, int N, int K, int8_t *out_q, float *out_d) {
+static int quant_f32_to_q8_0(const float *w, int N, int K, int8_t *out_q, float *out_d) {
     const int nb = K / 32;
     for (int r = 0; r < N; r++) {
         const float *wr = w + (size_t)r * (size_t)K;
@@ -589,10 +609,24 @@ static void quant_f32_to_q8_0(const float *w, int N, int K, int8_t *out_q, float
             const float *wb = wr + b * 32;
             float amax = 0.0f;
             for (int k = 0; k < 32; k++) {
+                if (!isfinite(wb[k])) {
+                    fprintf(stderr, "error: non-finite F32 weight at row=%d col=%d\n", r, b * 32 + k);
+                    return -1;
+                }
                 float av = fabsf(wb[k]);
                 if (av > amax) amax = av;
             }
-            float d = f16_to_f32_val(f32_to_f16_rne(amax / 127.0f));
+            float raw_d = amax / 127.0f;
+            if (!isfinite(raw_d) || raw_d > 65504.0f) {
+                fprintf(stderr, "error: Q8_0 block scale overflow (d=%.6g) at row=%d blk=%d\n", (double)raw_d, r, b);
+                return -1;
+            }
+            float d = f16_to_f32_val(f32_to_f16_rne(raw_d));
+            if (!isfinite(d) || fabsf(d) * 1024.0f > 65504.0f) {
+                fprintf(stderr, "error: Q8_0 scaled FP16 overflow (d*1024=%.6g > 65504) at row=%d blk=%d\n",
+                        (double)(d * 1024.0f), r, b);
+                return -1;
+            }
             float denom = (d != 0.0f) ? d : 1.0f;
             dr[b] = d;
             for (int k = 0; k < 32; k++) {
@@ -603,6 +637,7 @@ static void quant_f32_to_q8_0(const float *w, int N, int K, int8_t *out_q, float
             }
         }
     }
+    return 0;
 }
 
 static void resolve_abs_path(const char *in, char *out, size_t out_cap) {
@@ -929,7 +964,9 @@ static size_t pack_dense_f32_q8(const float *wf, int N, int K, uint8_t *out, flo
     int8_t *q = (int8_t *)malloc((size_t)N * (size_t)K);
     float  *d = (float  *)malloc((size_t)N * (size_t)(K / 32) * sizeof(float));
     if (!q || !d) { free(q); free(d); return 0; }
-    quant_f32_to_q8_0(wf, N, K, q, d);
+    if (quant_f32_to_q8_0(wf, N, K, q, d) != 0) {
+        free(q); free(d); return 0;
+    }
     if (max_sc_seen) {
         size_t nd = (size_t)N * (size_t)(K / 32);
         for (size_t i = 0; i < nd; i++) {
@@ -950,6 +987,10 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
     const bool is_q8   = (dense_fmt == 2);
     const char *mode_tag = is_tern ? "dense-tern" : (is_q8 ? "dense-q8" : "dense-q4t");
     const char *fmt_str  = is_tern ? "tern" : (is_q8 ? "q8" : "q4t");
+    if (is_q8 && !tscale_f16) {
+        fprintf(stderr, "error: --mode dense-q8 requires --tscale f16 (--tscale f32 is unsupported for dense-q8)\n");
+        return 1;
+    }
     const char *arch = tripi_gguf_arch(g);
     int nl = tripi_gguf_base_block_count(g, NULL);
     int H  = (int)tripi_gguf_arch_i64(g, "embedding_length", 0);
@@ -996,6 +1037,10 @@ static int run_dense_27b(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, 
 
     /* Verify down_hadamard is uniform across all layers (TNPU0002 applies one graph-level Hadamard flag) */
     bool global_down_hdmd = (hdmd_bs > 1 && gguf_hdmd_has_weight(g, "blk.0.ffn_down.weight"));
+    if (is_q8 && global_down_hdmd) {
+        fprintf(stderr, "error: --mode dense-q8 does not support down_hadamard checkpoints (use --mode dense-q4t or --mode dense-tern)\n");
+        return 1;
+    }
     if (hdmd_bs > 1) {
         for (int l = 0; l < nl; l++) {
             char dn_chk[64];
@@ -1722,20 +1767,24 @@ static uint8_t *pack_gemma4_subpart(TriPiRuntime *rt, const TriPiGguf *g, const 
             const TriPiGgufTensor *t = tripi_gguf_find_tensor(g, names[i]);
             int nr = (int)t->dims[1];
             if (all_q8) {
-                unpack_q8_0_rows(t->ptr, 0, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32));
+                if (unpack_q8_0_rows(t->ptr, 0, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32)) != 0) {
+                    free(out); free(q); free(d); return NULL;
+                }
             } else {
                 int32_t *rids = (int32_t *)malloc((size_t)nr * sizeof(int32_t));
                 float   *wf   = (float   *)malloc((size_t)nr * (size_t)K * sizeof(float));
                 if (!rids || !wf) { free(rids); free(wf); free(out); free(q); free(d); return NULL; }
                 for (int r = 0; r < nr; r++) rids[r] = r;
                 tripi_v4_dequant_rows_f32(rt, t->ptr, t->ggml_type, rids, nr, K, wf);
-                quant_f32_to_q8_0(wf, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32));
+                int qrc = quant_f32_to_q8_0(wf, nr, K, q + (size_t)off_r * (size_t)K, d + (size_t)off_r * (size_t)(K / 32));
                 free(wf); free(rids);
+                if (qrc != 0) { free(out); free(q); free(d); return NULL; }
             }
             off_r += nr;
         }
         *out_sz = pack_q8_from_arrays(q, d, total_N, K, out);
         free(q); free(d);
+        if (*out_sz != sz) { free(out); return NULL; }
         return out;
     }
 
@@ -2122,18 +2171,20 @@ static int run_gemma4(TriPiRuntime *rt, TriPiGguf *g, const char *gguf_path, con
                 int8_t *q = (int8_t *)malloc((size_t)nr * (size_t)H);
                 float  *d = (float  *)malloc((size_t)nr * (size_t)(H / 32) * sizeof(float));
                 if (!out || !q || !d) { free(out); free(q); free(d); free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
+                int qrc = 0;
                 if (temb->ggml_type == TRIPI_GGML_Q8_0) {
-                    unpack_q8_0_rows(temb->ptr, r0, nr, H, q, d);
+                    qrc = unpack_q8_0_rows(temb->ptr, r0, nr, H, q, d);
                 } else {
                     float *wf = (float *)malloc((size_t)nr * (size_t)H * sizeof(float));
                     if (!wf) { free(out); free(q); free(d); free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
                     for (int i = 0; i < nr; i++) rids[i] = r0 + i;
                     tripi_v4_dequant_rows_f32(rt, temb->ptr, temb->ggml_type, rids, nr, H, wf);
-                    quant_f32_to_q8_0(wf, nr, H, q, d);
+                    qrc = quant_f32_to_q8_0(wf, nr, H, q, d);
                     free(wf);
                 }
-                got = pack_q8_from_arrays(q, d, nr, H, out);
+                got = (qrc == 0) ? pack_q8_from_arrays(q, d, nr, H, out) : 0u;
                 free(q); free(d);
+                if (got != sz) { free(out); free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
             } else {
                 float *wf = (float *)malloc((size_t)nr * (size_t)H * sizeof(float));
                 if (!wf) { free(rids); fclose(fh); unlink(htmp); tripi_json_free(recipe); return 1; }
@@ -2461,8 +2512,11 @@ static int run_anima_pack(const char *st_path, const char *out_dir, bool is_q4t,
             } else {
                 int8_t *qi = (int8_t *)malloc((size_t)n_npu[s] * (size_t)K);
                 float  *df = (float *)malloc((size_t)n_npu[s] * (size_t)(K / 32) * sizeof(float));
-                quant_f32_to_q8_0(wf, n_npu[s], K, qi, df);
-                pack_q8_from_arrays(qi, df, n_npu[s], K, npu_buf + mat_off[m]);
+                if (!qi || !df ||
+                    quant_f32_to_q8_0(wf, n_npu[s], K, qi, df) != 0 ||
+                    pack_q8_from_arrays(qi, df, n_npu[s], K, npu_buf + mat_off[m]) == 0u) {
+                    free(qi); free(df); free(wf); free(npu_buf); free(cpu_buf); tripi_st_close(st); return 1;
+                }
                 free(qi); free(df);
             }
 

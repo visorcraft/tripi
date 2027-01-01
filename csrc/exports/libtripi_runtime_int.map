@@ -560,6 +560,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_mm_prepared_free;
         tripi_mm_resolve_vision_tokens;
         tripi_mm_splice_prompt;
+        tripi_mm_splice_prompt_ex;
         tripi_mm_video_stream_free;
         tripi_nh_format_chat;
         tripi_nh_parse_response;

@@ -427,7 +427,8 @@ static bool try_find_prepacked(const char *dir, const char *prefix, char *out_js
 }
 
 static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf_path,
-                               const TriPiGguf *target_gguf, int tmax, int body_fmt, int head_fmt,
+                               const TriPiGguf *target_gguf, const TriPiTokenizer *target_tok,
+                               int tmax, int body_fmt, int head_fmt, int head_vocab,
                                char *err, size_t err_cap) {
     dr->info.kind = TRIPI_DRAFTER_DSPARK;
     int nl  = (int)tripi_gguf_get_i64(dg, "dflash.block_count", 0);
@@ -437,27 +438,57 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     int NKV = (int)tripi_gguf_get_i64(dg, "dflash.attention.head_count_kv", NH);
     int HD  = (int)tripi_gguf_get_i64(dg, "dflash.attention.key_length", NH > 0 ? H / NH : 128);
     int B   = (int)tripi_gguf_get_i64(dg, "dflash.block_size", 8);
-    int W_swa = (int)tripi_gguf_get_i64(dg, "dflash.attention.sliding_window", 512);
     float eps   = (float)tripi_gguf_get_f64(dg, "dflash.attention.layer_norm_rms_epsilon", 1e-6);
     float theta = (float)tripi_gguf_get_f64(dg, "dflash.rope.freq_base", 10000.0);
     int sample_anchor = tripi_gguf_get_bool(dg, "dflash.sample_from_anchor", true) ? 1 : 0;
-    int swa_causal    = 1;
-    int mask_id       = 4;
 
     const TriPiGgufTensor *t_d2t = tripi_gguf_find_tensor(dg, "d2t");
     const TriPiGgufTensor *t_mk1 = tripi_gguf_find_tensor(dg, "markov_w1.weight");
+    const TriPiGgufTensor *t_mk2 = tripi_gguf_find_tensor(dg, "markov_w2.weight");
     const TriPiGgufKv *tl_kv = tripi_gguf_find_kv(dg, "dflash.target_layers");
+    bool target_is_gemma4 = (target_gguf && strcmp(tripi_gguf_arch(target_gguf), "gemma4") == 0);
+    bool has_swa_kv = (tripi_gguf_find_kv(dg, "dflash.attention.sliding_window") != NULL);
+    int W_swa = has_swa_kv
+              ? (int)tripi_gguf_get_i64(dg, "dflash.attention.sliding_window", 0)
+              : ((target_is_gemma4 || t_d2t != NULL) ? 512 : 0);
+    int swa_causal = (tripi_gguf_find_kv(dg, "dflash.attention.causal") != NULL)
+                   ? (tripi_gguf_get_bool(dg, "dflash.attention.causal", false)
+                      ? 1 : (int)tripi_gguf_get_i64(dg, "dflash.attention.causal", 0))
+                   : ((W_swa > 0) ? 1 : 0);
+    int def_mask_id = (int)tripi_gguf_get_i64(dg, "tokenizer.ggml.mask_token_id", 4);
+    int mask_id     = (int)tripi_gguf_get_i64(dg, "dflash.mask_token_id", def_mask_id);
+
     if (nl <= 0 || nl > TRIPI_DRAFTER_MAX_NL || H <= 0 || H > TRIPI_DRAFTER_MAX_H ||
         FF <= 0 || FF > TRIPI_DRAFTER_MAX_FF || NH <= 0 || NKV <= 0 || (NH % NKV) != 0 ||
         HD <= 0 || (HD % 8) != 0 || HD > TRIPI_DRAFTER_MAX_H ||
-        B <= 0 || B > TRIPI_DRAFTER_MAX_B || !t_d2t || !t_mk1 ||
+        B <= 0 || B > TRIPI_DRAFTER_MAX_B || W_swa < 0 || mask_id < 0 ||
+        !t_mk1 || !t_mk2 ||
+        tripi_gguf_tensor_eff_ndims(t_mk1) != 2u || tripi_gguf_tensor_eff_ndims(t_mk2) != 2u ||
+        t_mk1->dims[0] != t_mk2->dims[0] || t_mk1->dims[0] == 0 ||
+        t_mk1->dims[0] > (uint64_t)TRIPI_DRAFTER_MAX_RANK || (t_mk1->dims[0] % 4u) != 0u ||
+        t_mk1->dims[1] == 0 || t_mk1->dims[1] > (uint64_t)INT32_MAX ||
+        t_mk2->dims[1] == 0 || t_mk2->dims[1] > (uint64_t)INT32_MAX ||
         !tl_kv || tl_kv->vtype != 9u || tl_kv->v.arr.count == 0 || tl_kv->v.arr.count > TRIPI_DRAFTER_MAX_AUX) {
         tripi_gguf_close(dg);
         dr_set_err(err, err_cap, "invalid DSpark GGUF metadata or tensors");
         return -1;
     }
+    if (B > dr->cix_max_B) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "libtripi_cix.so supports max block_size=%d (DSpark requires B=%d)",
+                   dr->cix_max_B, B);
+        return -1;
+    }
+    if (t_d2t && (t_d2t->ndims == 0 || t_d2t->dims[0] == 0 ||
+                  t_d2t->dims[0] > (uint64_t)INT32_MAX || (t_d2t->dims[0] % 4u) != 0u ||
+                  t_d2t->nbytes < t_d2t->dims[0] * sizeof(int64_t) ||
+                  t_mk2->dims[1] != t_d2t->dims[0])) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "invalid DSpark d2t/markov_w2 shape");
+        return -1;
+    }
 
-    int hN   = (int)t_d2t->dims[0];
+    int d2t_hN = t_d2t ? (int)t_d2t->dims[0] : 0;
     int rank = (int)t_mk1->dims[0];
     int n_aux = (int)tl_kv->v.arr.count;
     size_t aux_dim = 0u, attn_dim = 0u;
@@ -474,7 +505,15 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
     dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = sample_anchor;
     for (int i = 0; i < n_aux; i++) {
-        dr->info.capture_layers[i] = (int32_t)tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i) - 1;
+        int64_t lid = tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
+        int64_t cap_l = target_is_gemma4 ? (lid - 1) : lid;
+        if (cap_l < 0 || cap_l > INT32_MAX) {
+            tripi_gguf_close(dg);
+            dr_set_err(err, err_cap, "invalid DSpark target_layers[%d]=%lld", i, (long long)lid);
+            return -1;
+        }
+        /* Gemma 4 NPU va_aux captures post-layer outputs (0-indexed), while libtripi_v4 captures pre-layer inputs. */
+        dr->info.capture_layers[i] = (int32_t)cap_l;
     }
 
     int32_t is_swa[32];
@@ -483,7 +522,7 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
         if (swa_kv && swa_kv->vtype == 9u && (uint64_t)l < swa_kv->v.arr.count) {
             is_swa[l] = (tripi_gguf_arr_i64(&swa_kv->v.arr, (uint64_t)l) != 0) ? 1 : 0;
         } else {
-            is_swa[l] = 1;
+            is_swa[l] = (W_swa > 0) ? 1 : 0;
         }
     }
 
@@ -522,9 +561,13 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
                 const uint16_t *mk2_ws   = (const uint16_t *)packed_json_ptr(tens, mm, (size_t)sb.st_size, "mk2_ws", NULL);
                 float conf_b = (float)j_f64(extra ? tripi_json_get(extra, "conf_b") : NULL, 0.0);
 
+                int pre_hN = d2t ? (int)(d2t_nb / sizeof(int32_t)) : 0;
+                bool pre_hN_ok = t_d2t ? (pre_hN == d2t_hN)
+                                       : (pre_hN > 0 && (pre_hN % 4) == 0 &&
+                                          (head_vocab <= 0 || pre_hN == (head_vocab / 64) * 64));
                 TriPiDFlash2Layer cl[32];
                 memset(cl, 0, sizeof(cl));
-                bool ok = (d2t && (int)(d2t_nb / sizeof(int32_t)) == hN && fc_w && enc_norm && out_norm &&
+                bool ok = (d2t && pre_hN_ok && fc_w && enc_norm && out_norm &&
                            head_w && conf_w && emb_wq && emb_ws && mk1_wq && mk1_ws &&
                            (mk_w2_w != NULL || (mk2_wq != NULL && mk2_ws != NULL)));
                 for (int l = 0; l < nl && ok; l++) {
@@ -542,24 +585,24 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
                 if (ok) {
                     int det_bf = (fc_nb == dr_packed_bytes(H, n_aux * H, 2)) ? 2
                                : (fc_nb == dr_packed_bytes(H, n_aux * H, 1)) ? 1 : 0;
-                    int det_hf = (hd_nb == dr_packed_bytes(hN, H, 2)) ? 2
-                               : (hd_nb == dr_packed_bytes(hN, H, 1)) ? 1 : 0;
+                    int det_hf = (hd_nb == dr_packed_bytes(pre_hN, H, 2)) ? 2
+                               : (hd_nb == dr_packed_bytes(pre_hN, H, 1)) ? 1 : 0;
                     int det_mf = 0;
                     if (mk_w2_w) {
-                        det_mf = (mk2w_nb == dr_packed_bytes(hN, rank, 2)) ? 2
-                               : (mk2w_nb == dr_packed_bytes(hN, rank, 1)) ? 1 : 0;
+                        det_mf = (mk2w_nb == dr_packed_bytes(pre_hN, rank, 2)) ? 2
+                               : (mk2w_nb == dr_packed_bytes(pre_hN, rank, 1)) ? 1 : 0;
                     }
                     int rc = dr->dspark_init(
                         nl, H, FF, NH, NKV, HD, B, n_aux, rank, W_swa, tmax, mask_id,
                         swa_causal, sample_anchor, eps, theta, 1.0f,
-                        det_bf, det_hf, det_mf, hN, d2t, is_swa,
+                        det_bf, det_hf, det_mf, pre_hN, d2t, is_swa,
                         fc_w, enc_norm, out_norm, head_w,
                         emb_wq, emb_ws, mk1_wq, mk1_ws,
                         mk_w2_w, mk2_wq, mk2_ws, conf_w, conf_b, cl);
                     if (rc == 0) {
                         dr->mm_base = mm;
                         dr->mm_size = (size_t)sb.st_size;
-                        dr->info.head_N = hN;
+                        dr->info.head_N = pre_hN;
                         dr->info.used_mmap_cache = true;
                         tripi_json_free(root);
                         free(jtxt);
@@ -577,10 +620,63 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     }
 
     /* Cold Pure-C NEON pack directly from DSpark GGUF + target GGUF */
-    int32_t *d2t_i32 = (int32_t *)dr_alloc64((size_t)hN * sizeof(int32_t));
-    if (!d2t_i32) { tripi_gguf_close(dg); return -1; }
-    const int64_t *d2t_src = (const int64_t *)t_d2t->ptr;
-    for (int i = 0; i < hN; i++) d2t_i32[i] = (int32_t)d2t_src[i];
+    const TriPiGgufTensor *t_emb = target_gguf ? tripi_gguf_find_tensor(target_gguf, "token_embd.weight") : NULL;
+    if (!t_emb || tripi_gguf_tensor_eff_ndims(t_emb) != 2u ||
+        (int)t_emb->dims[0] != H || t_emb->dims[1] == 0 || t_emb->dims[1] > (uint64_t)INT32_MAX) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "target GGUF missing compatible token_embd.weight for DSpark");
+        return -1;
+    }
+    int emb_vocab = (int)t_emb->dims[1];
+    int mk1_vocab = (int)t_mk1->dims[1];
+    int mk2_vocab = (int)t_mk2->dims[1];
+    if (mask_id >= emb_vocab) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "DSpark mask_token_id=%d out of range for target vocab=%d", mask_id, emb_vocab);
+        return -1;
+    }
+    if (mk1_vocab < emb_vocab) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "DSpark markov_w1 vocab=%d smaller than target vocab=%d", mk1_vocab, emb_vocab);
+        return -1;
+    }
+
+    int hN = 0;
+    int max_vocab = emb_vocab;
+    int32_t *d2t_i32 = NULL;
+    const int32_t *mk2_rows  = NULL;
+    if (t_d2t) {
+        hN = d2t_hN;
+        d2t_i32 = (int32_t *)dr_alloc64((size_t)hN * sizeof(int32_t));
+        if (!d2t_i32) { tripi_gguf_close(dg); return -1; }
+        const uint8_t *d2t_raw = (const uint8_t *)t_d2t->ptr;
+        for (int i = 0; i < hN; i++) {
+            int64_t v = 0;
+            memcpy(&v, d2t_raw + (size_t)i * sizeof(int64_t), sizeof(v));
+            if (v < 0 || v >= (int64_t)emb_vocab || v >= (int64_t)mk1_vocab) {
+                free(d2t_i32);
+                tripi_gguf_close(dg);
+                dr_set_err(err, err_cap, "DSpark d2t[%d]=%lld out of vocab bounds", i, (long long)v);
+                return -1;
+            }
+            d2t_i32[i] = (int32_t)v;
+        }
+    } else {
+        if (mk2_vocab < max_vocab) max_vocab = mk2_vocab;
+        if (target_tok) {
+            int tv = tripi_tok_vocab_size(target_tok);
+            if (tv > 0 && tv < max_vocab) max_vocab = tv;
+        }
+        int eff_hv = (head_vocab > 0) ? head_vocab : 65536;
+        d2t_i32 = build_hot_vocab_ids(target_tok, max_vocab, eff_hv, &hN);
+        if (!d2t_i32 || hN <= 0 || (hN % 4) != 0) {
+            free(d2t_i32);
+            tripi_gguf_close(dg);
+            dr_set_err(err, err_cap, "failed building hot vocab for full-vocab DSpark");
+            return -1;
+        }
+        mk2_rows = d2t_i32;
+    }
     dr_keep_add(&dr->keep, d2t_i32);
 
     int bf = (body_fmt == 0) ? 0 : 1;
@@ -588,30 +684,56 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
 
     int8_t *wq = NULL; uint16_t *ws = NULL; int rN = 0, rK = 0;
     const char *fc_n[1] = { "fc.weight" };
-    if (dr_gguf_cat_q8(dg, fc_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) {
+    if (dr_gguf_cat_q8(dg, fc_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0 ||
+        rN != H || (size_t)rK != aux_dim) {
+        free(wq); free(ws);
         tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark fc.weight"); return -1;
     }
     uint8_t *fc_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf);
-    free(wq); free(ws); dr_keep_add(&dr->keep, fc_w);
+    free(wq); free(ws); wq = NULL; ws = NULL;
+    dr_keep_add(&dr->keep, fc_w);
+    if (!fc_w) { tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM packing DSpark fc.weight"); return -1; }
 
-    float *enc_norm = tripi_gguf_alloc_f32(dg, "enc.output_norm.weight", NULL);
-    float *out_norm = tripi_gguf_alloc_f32(dg, "output_norm.weight", NULL);
-    float *conf_w   = tripi_gguf_alloc_f32(dg, "conf_proj.weight", NULL);
+    size_t enc_ne = 0, out_ne = 0, conf_ne = 0;
+    float *enc_norm = tripi_gguf_alloc_f32(dg, "enc.output_norm.weight", &enc_ne);
+    float *out_norm = tripi_gguf_alloc_f32(dg, "output_norm.weight", &out_ne);
+    float *conf_w   = tripi_gguf_alloc_f32(dg, "conf_proj.weight", &conf_ne);
     float *conf_ba  = tripi_gguf_alloc_f32(dg, "conf_proj.bias", NULL);
     float  conf_b   = conf_ba ? conf_ba[0] : 0.0f;
     free(conf_ba);
     dr_keep_add(&dr->keep, enc_norm); dr_keep_add(&dr->keep, out_norm); dr_keep_add(&dr->keep, conf_w);
+    if (!enc_norm || !out_norm || enc_ne != (size_t)H || out_ne != (size_t)H) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark GGUF missing or mismatched enc/output norm"); return -1;
+    }
+    if (conf_w && conf_ne != (size_t)(H + rank)) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "DSpark conf_proj.weight length=%zu != H+rank=%d", conf_ne, H + rank);
+        return -1;
+    }
 
-    const char *out_n[1] = { "output.weight" };
-    if (dr_gguf_cat_q8(dg, out_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) {
-        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark output.weight"); return -1;
+    const TriPiGgufTensor *dg_out = tripi_gguf_find_tensor(dg, "output.weight");
+    const TriPiGgufTensor *tgt_out = tripi_gguf_find_tensor(target_gguf, "output.weight");
+    const TriPiGguf *head_gf = dg_out ? dg : target_gguf;
+    const TriPiGgufTensor *head_t = dg_out ? dg_out : (tgt_out ? tgt_out : t_emb);
+    const char *out_n[1] = { dg_out ? "output.weight" : (tgt_out ? "output.weight" : "token_embd.weight") };
+    const int32_t *use_head_rows = (dg_out && t_d2t) ? NULL : d2t_i32;
+    if (!head_t || tripi_gguf_tensor_eff_ndims(head_t) != 2u || (int)head_t->dims[0] != H ||
+        (use_head_rows ? (int64_t)head_t->dims[1] < (int64_t)max_vocab : (int)head_t->dims[1] != hN)) {
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "incompatible DSpark output head tensor shape"); return -1;
+    }
+    if (dr_gguf_cat_q8(head_gf, out_n, 1, use_head_rows, use_head_rows ? hN : 0, &wq, &ws, &rN, &rK) != 0 ||
+        rN != hN || rK != H) {
+        free(wq); free(ws);
+        tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark output head"); return -1;
     }
     uint8_t *head_w = dr_pack_q8_mat(dr, wq, ws, rN, rK, hf);
-    free(wq); free(ws); dr_keep_add(&dr->keep, head_w);
+    free(wq); free(ws); wq = NULL; ws = NULL;
+    dr_keep_add(&dr->keep, head_w);
+    if (!head_w) { tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM packing DSpark output head"); return -1; }
 
     const char *emb_n[1] = { "token_embd.weight" };
     int8_t *emb_wq = NULL; uint16_t *emb_ws = NULL;
-    if (!target_gguf || dr_gguf_cat_q8(target_gguf, emb_n, 1, NULL, 0, &emb_wq, &emb_ws, NULL, NULL) != 0) {
+    if (dr_gguf_cat_q8(target_gguf, emb_n, 1, NULL, 0, &emb_wq, &emb_ws, NULL, NULL) != 0) {
         tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing target token_embd for DSpark"); return -1;
     }
     dr_keep_add(&dr->keep, emb_wq); dr_keep_add(&dr->keep, emb_ws);
@@ -621,12 +743,15 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
     int8_t *mk1_wq = NULL, *mk2_wq = NULL;
     uint16_t *mk1_ws = NULL, *mk2_ws = NULL;
     if (dr_gguf_cat_q8(dg, mk1_n, 1, NULL, 0, &mk1_wq, &mk1_ws, NULL, NULL) != 0 ||
-        dr_gguf_cat_q8(dg, mk2_n, 1, NULL, 0, &mk2_wq, &mk2_ws, NULL, NULL) != 0) {
+        dr_gguf_cat_q8(dg, mk2_n, 1, mk2_rows, mk2_rows ? hN : 0, &mk2_wq, &mk2_ws, NULL, NULL) != 0) {
+        free(mk1_wq); free(mk1_ws); free(mk2_wq); free(mk2_ws);
         tripi_gguf_close(dg); dr_set_err(err, err_cap, "failed packing DSpark markov tables"); return -1;
     }
     dr_keep_add(&dr->keep, mk1_wq); dr_keep_add(&dr->keep, mk1_ws);
     dr_keep_add(&dr->keep, mk2_wq); dr_keep_add(&dr->keep, mk2_ws);
 
+    const int q_dim   = NH * HD;
+    const int qkv_dim = q_dim + 2 * NKV * HD;
     TriPiDFlash2Layer cl[32];
     memset(cl, 0, sizeof(cl));
     for (int l = 0; l < nl; l++) {
@@ -642,26 +767,42 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
         snprintf(n_g,  sizeof(n_g),  "blk.%d.ffn_gate.weight", l);
         snprintf(n_u,  sizeof(n_u),  "blk.%d.ffn_up.weight", l);
         snprintf(n_d,  sizeof(n_d),  "blk.%d.ffn_down.weight", l);
-        float *an = tripi_gguf_alloc_f32(dg, n_an, NULL);
-        float *fn = tripi_gguf_alloc_f32(dg, n_fn, NULL);
-        float *qn = tripi_gguf_alloc_f32(dg, n_qn, NULL);
-        float *kn = tripi_gguf_alloc_f32(dg, n_kn, NULL);
+        size_t an_ne = 0, fn_ne = 0, qn_ne = 0, kn_ne = 0;
+        float *an = tripi_gguf_alloc_f32(dg, n_an, &an_ne);
+        float *fn = tripi_gguf_alloc_f32(dg, n_fn, &fn_ne);
+        float *qn = tripi_gguf_alloc_f32(dg, n_qn, &qn_ne);
+        float *kn = tripi_gguf_alloc_f32(dg, n_kn, &kn_ne);
         dr_keep_add(&dr->keep, an); dr_keep_add(&dr->keep, fn);
         dr_keep_add(&dr->keep, qn); dr_keep_add(&dr->keep, kn);
+        if (!an || !fn || !qn || !kn ||
+            an_ne != (size_t)H || fn_ne != (size_t)H || qn_ne != (size_t)HD || kn_ne != (size_t)HD) {
+            tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark layer %d missing or mismatched norm", l); return -1;
+        }
         cl[l].attn_norm = an; cl[l].ffn_norm = fn; cl[l].q_norm = qn; cl[l].k_norm = kn;
 
         const char *qkv_n[3] = { n_q, n_k, n_v };
         const char *o_n[1]   = { n_o };
         const char *gu_n[2]  = { n_g, n_u };
         const char *dn_n[1]  = { n_d };
-        if (dr_gguf_cat_q8(dg, qkv_n, 3, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
-        uint8_t *p_qkv = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_qkv);
-        if (dr_gguf_cat_q8(dg, o_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
-        uint8_t *p_o   = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_o);
-        if (dr_gguf_cat_q8(dg, gu_n, 2, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
-        uint8_t *p_gu  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_gu);
-        if (dr_gguf_cat_q8(dg, dn_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0) { tripi_gguf_close(dg); return -1; }
-        uint8_t *p_dn  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); dr_keep_add(&dr->keep, p_dn);
+        if (dr_gguf_cat_q8(dg, qkv_n, 3, NULL, 0, &wq, &ws, &rN, &rK) != 0 || rN != qkv_dim || rK != H) {
+            free(wq); free(ws); tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark layer %d qkv shape/pack error", l); return -1;
+        }
+        uint8_t *p_qkv = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); wq = NULL; ws = NULL; dr_keep_add(&dr->keep, p_qkv);
+        if (dr_gguf_cat_q8(dg, o_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0 || rN != H || rK != q_dim) {
+            free(wq); free(ws); tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark layer %d o_proj shape/pack error", l); return -1;
+        }
+        uint8_t *p_o   = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); wq = NULL; ws = NULL; dr_keep_add(&dr->keep, p_o);
+        if (dr_gguf_cat_q8(dg, gu_n, 2, NULL, 0, &wq, &ws, &rN, &rK) != 0 || rN != 2 * FF || rK != H) {
+            free(wq); free(ws); tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark layer %d gate/up shape/pack error", l); return -1;
+        }
+        uint8_t *p_gu  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); wq = NULL; ws = NULL; dr_keep_add(&dr->keep, p_gu);
+        if (dr_gguf_cat_q8(dg, dn_n, 1, NULL, 0, &wq, &ws, &rN, &rK) != 0 || rN != H || rK != FF) {
+            free(wq); free(ws); tripi_gguf_close(dg); dr_set_err(err, err_cap, "DSpark layer %d down shape/pack error", l); return -1;
+        }
+        uint8_t *p_dn  = dr_pack_q8_mat(dr, wq, ws, rN, rK, bf); free(wq); free(ws); wq = NULL; ws = NULL; dr_keep_add(&dr->keep, p_dn);
+        if (!p_qkv || !p_o || !p_gu || !p_dn) {
+            tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM packing DSpark layer %d", l); return -1;
+        }
         cl[l].qkv_w = p_qkv; cl[l].o_w = p_o; cl[l].gu_w = p_gu; cl[l].dn_w = p_dn;
     }
 
@@ -684,8 +825,9 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     TriPiGguf *dg = tripi_gguf_open(gguf_path);
     if (!dg) { dr_set_err(err, err_cap, "cannot open drafter GGUF: %s", gguf_path); return -1; }
     if (tripi_gguf_find_tensor(dg, "markov_w1.weight") != NULL &&
-        tripi_gguf_find_tensor(dg, "d2t") != NULL) {
-        return dr_init_dspark_gguf(dr, dg, gguf_path, target_gguf, tmax, body_fmt, head_fmt, err, err_cap);
+        tripi_gguf_find_tensor(dg, "markov_w2.weight") != NULL) {
+        return dr_init_dspark_gguf(dr, dg, gguf_path, target_gguf, target_tok, tmax,
+                                   body_fmt, head_fmt, head_vocab, err, err_cap);
     }
     const char *arch = tripi_gguf_arch(dg);
     bool has_conv = (tripi_gguf_find_tensor(dg, "blk.0.attn_conv_base") != NULL);
@@ -756,9 +898,15 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     dr->info.NKV = NKV; dr->info.HD = HD; dr->info.B = B; dr->info.n_aux = n_aux;
     dr->info.mask_id = mask_id; dr->info.swa_causal = swa_causal; dr->info.sample_from_anchor = 0;
     for (int i = 0; i < n_aux; i++) {
-        int32_t lid = (int32_t)tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
+        int64_t lid = tripi_gguf_arr_i64(&tl_kv->v.arr, (uint64_t)i);
+        int64_t cap_l = target_is_gemma4 ? (lid - 1) : lid;
+        if (cap_l < 0 || cap_l > INT32_MAX) {
+            tripi_gguf_close(dg);
+            dr_set_err(err, err_cap, "invalid DSpark target_layers[%d]=%lld", i, (long long)lid);
+            return -1;
+        }
         /* Gemma 4 NPU va_aux captures post-layer outputs (0-indexed), while libtripi_v4 captures pre-layer inputs. */
-        dr->info.capture_layers[i] = target_is_gemma4 ? (lid - 1) : lid;
+        dr->info.capture_layers[i] = (int32_t)cap_l;
     }
 
     int32_t is_swa[32];
@@ -1089,8 +1237,12 @@ static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const Tri
 
     int sample_anchor = 0;
     if (!has_conv) {
-        if (j_bool(tripi_json_get(cfg, "sample_from_anchor"), false) ||
-            (dcfg && j_bool(tripi_json_get(dcfg, "shift_label"), false))) {
+        const TriPiJson *sa_j = tripi_json_get(cfg, "sample_from_anchor");
+        const char *proj_t = dcfg ? j_str(tripi_json_get(dcfg, "projector_type"), "") : "";
+        if (sa_j) {
+            sample_anchor = j_bool(sa_j, false) ? 1 : 0;
+        } else if (has_markov || strcmp(proj_t, "dspark") == 0 ||
+                   (dcfg && j_bool(tripi_json_get(dcfg, "shift_label"), false))) {
             sample_anchor = 1;
         }
     }

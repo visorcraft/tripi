@@ -3729,9 +3729,13 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     double t_pf0 = sched_mono_sec();
 
     int mrope_rc = 0;
-    if (r->prompt_mrope_pos && r->n_prompt > 0 && tripi_engine_set_mrope) {
-        mrope_rc = tripi_engine_set_mrope(s->eng, r->prompt_mrope_pos, r->n_prompt,
-                                          r->prompt_mrope_delta, r->prompt_mrope_sec);
+    if (r->prompt_mrope_pos && r->n_prompt > 0) {
+        if (!tripi_engine_set_mrope) {
+            mrope_rc = -1;
+        } else {
+            mrope_rc = tripi_engine_set_mrope(s->eng, r->prompt_mrope_pos, r->n_prompt,
+                                              r->prompt_mrope_delta, r->prompt_mrope_sec);
+        }
     }
     int rc = (mrope_rc != 0)
         ? mrope_rc

@@ -398,6 +398,7 @@ int     tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_
                                    int32_t *out_ids, float *out_h_all);
 void    tripi_eng_clear_backend_err(TriPiEngine *eng);
 int     tripi_eng_check_backend_err(TriPiEngine *eng);
+void    tripi_eng_reset_kv_only(TriPiEngine *eng);
 int     tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                                      int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
 int     tripi_eng_prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,

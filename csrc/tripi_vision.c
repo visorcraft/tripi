@@ -344,6 +344,8 @@ static int vis_validate_spec(const TriPiVisSpec *spec) {
     if (spec->arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && (!spec->mm1.w || !spec->mm2.w)) return -EINVAL;
     if (spec->arch == TRIPI_VIS_ARCH_MINICPMV47) {
         if (spec->n_merge != 2 && spec->n_merge != 4) return -EINVAL;
+        if (!spec->pos_embd || spec->pos_grid_size <= 0) return -EINVAL;
+        if (!spec->post_ln_w || !spec->mm_in_norm_w) return -EINVAL;
         if (!spec->mm2.w || spec->mm0_out_dim <= 0) return -EINVAL;
         if (spec->n_merge == 4) {
             if (spec->vit_merger_insert_layer < 0 || spec->vit_merger_insert_layer >= spec->n_layers) return -EINVAL;

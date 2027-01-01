@@ -1032,6 +1032,17 @@ int tripi_v4_moe_set_mrope(TriPiV4Moe *m, const int32_t *pos_3xn, int n_pos, int
     m->mrope_n_pos  = 0;
     m->mrope_delta  = 0;
     if (!pos_3xn || n_pos <= 0) return 0;
+    const int eff_rot = (m->spec.rope_dim > 0 && m->spec.rope_dim < m->spec.HD) ? m->spec.rope_dim : m->spec.HD;
+    const int half    = eff_rot / 2;
+    if (half <= 0 || half > 256) return -1;
+    int32_t s0 = 11, s1 = 11, s2 = 10;
+    if (sec) {
+        s0 = sec[0];
+        s1 = sec[1];
+        s2 = sec[2];
+    }
+    if (s0 <= 0 || s1 <= 0 || s2 <= 0) return -1;
+    if ((int64_t)s0 + (int64_t)s1 + (int64_t)s2 > (int64_t)half) return -1;
     if ((size_t)n_pos > SIZE_MAX / (3u * sizeof(int32_t))) return -1;
     size_t n_elems = 3u * (size_t)n_pos;
     int32_t *cp = (int32_t *)malloc(n_elems * sizeof(int32_t));
@@ -1040,15 +1051,9 @@ int tripi_v4_moe_set_mrope(TriPiV4Moe *m, const int32_t *pos_3xn, int n_pos, int
     m->mrope_pos    = cp;
     m->mrope_n_pos  = n_pos;
     m->mrope_delta  = rope_delta;
-    if (sec && sec[0] > 0 && sec[1] > 0 && sec[2] > 0) {
-        m->mrope_sec[0] = sec[0];
-        m->mrope_sec[1] = sec[1];
-        m->mrope_sec[2] = sec[2];
-    } else {
-        m->mrope_sec[0] = 11;
-        m->mrope_sec[1] = 11;
-        m->mrope_sec[2] = 10;
-    }
+    m->mrope_sec[0] = s0;
+    m->mrope_sec[1] = s1;
+    m->mrope_sec[2] = s2;
     m->mrope_active = 1;
     return 0;
 }
@@ -1086,11 +1091,12 @@ static inline void v4_moe_apply_rope_token(
         }
         if (half > 0 && half <= 256) {
             float cs_buf[256], sn_buf[256];
-            const int s1 = m->mrope_sec[1], s2 = m->mrope_sec[2];
+            const int64_t s1_lim = (int64_t)m->mrope_sec[1] * 3;
+            const int64_t s2_lim = (int64_t)m->mrope_sec[2] * 3;
             for (int i = 0; i < half; i++) {
                 int pi = pt;
-                if ((i % 3) == 1 && i < 3 * s1)      pi = ph;
-                else if ((i % 3) == 2 && i < 3 * s2) pi = pw;
+                if ((i % 3) == 1 && (int64_t)i < s1_lim)      pi = ph;
+                else if ((i % 3) == 2 && (int64_t)i < s2_lim) pi = pw;
                 cs_buf[i] = cos_tab[(size_t)pi * (size_t)half + (size_t)i];
                 sn_buf[i] = sin_tab[(size_t)pi * (size_t)half + (size_t)i];
             }
@@ -1099,8 +1105,9 @@ static inline void v4_moe_apply_rope_token(
             return;
         }
     }
-    int p1d = pos + m->mrope_delta;
-    if (p1d < 0) p1d = 0; else if (p1d > max_p) p1d = max_p;
+    int64_t p1d64 = (int64_t)pos + (int64_t)m->mrope_delta;
+    if (p1d64 < 0) p1d64 = 0; else if (p1d64 > (int64_t)max_p) p1d64 = (int64_t)max_p;
+    int p1d = (int)p1d64;
     v4_rope_apply_partial(x, n_heads, HD, rot_dim, p1d, rope_type, cos_tab, sin_tab);
 }
 

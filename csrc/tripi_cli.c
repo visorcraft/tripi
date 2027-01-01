@@ -846,7 +846,15 @@ int main(int argc, char **argv) {
         } else if (strcmp(a, "--no-vpu") == 0) {
             use_vpu = 0;
         } else if (strcmp(a, "--vision-size") == 0 && i + 1 < argc) {
-            vis_size = atoi(argv[++i]);
+            const char *vs = argv[++i];
+            char *ep = NULL;
+            errno = 0;
+            long v = strtol(vs, &ep, 10);
+            if (errno != 0 || !ep || ep == vs || *ep != '\0' || v < 0 || (v > 0 && (v < 16 || v > 16384))) {
+                fprintf(stderr, "error: invalid --vision-size '%s' (expected 0 or 16..16384)\n", vs);
+                return 2;
+            }
+            vis_size = (int)v;
         } else if (strcmp(a, "--tstream") == 0 && i + 1 < argc) {
             cfg.tstream_path = argv[++i];
             cfg.stream_experts = 1;
@@ -2191,17 +2199,28 @@ int main(int argc, char **argv) {
     int32_t *gen_ids = NULL;
     int n_gen = 0;
     TriPiGenStats st;
-    if (prep.has_mrope && prep.prompt_mrope_pos && prep.n_prompt > 0) {
-        (void)tripi_engine_set_mrope(eng, prep.prompt_mrope_pos, prep.n_prompt,
-                                     prep.prompt_mrope_delta, prep.prompt_mrope_sec);
+    memset(&st, 0, sizeof(st));
+    int mrope_rc = 0;
+    if (prep.has_mrope) {
+        if (!prep.prompt_mrope_pos || prep.n_prompt <= 0) {
+            mrope_rc = -1;
+        } else {
+            mrope_rc = tripi_engine_set_mrope(eng, prep.prompt_mrope_pos, prep.n_prompt,
+                                              prep.prompt_mrope_delta, prep.prompt_mrope_sec);
+        }
+        if (mrope_rc != 0) {
+            fprintf(stderr, "error: failed to install Canvas M-RoPE positions on engine (rc=%d)\n", mrope_rc);
+        }
     }
-    int rc = prep.prompt_embeds
-        ? tripi_engine_generate_embeds_opts(eng, prep.prompt_ids, prep.prompt_embeds, prep.n_prompt,
-                                            &gp, &req_opts, cli_token_cb, &sctx,
-                                            &gen_ids, &n_gen, &st)
-        : tripi_engine_generate_ids_opts(eng, prep.prompt_ids, prep.n_prompt,
-                                         &gp, &req_opts, cli_token_cb, &sctx,
-                                         &gen_ids, &n_gen, &st);
+    int rc = (mrope_rc != 0)
+        ? mrope_rc
+        : (prep.prompt_embeds
+            ? tripi_engine_generate_embeds_opts(eng, prep.prompt_ids, prep.prompt_embeds, prep.n_prompt,
+                                                &gp, &req_opts, cli_token_cb, &sctx,
+                                                &gen_ids, &n_gen, &st)
+            : tripi_engine_generate_ids_opts(eng, prep.prompt_ids, prep.n_prompt,
+                                             &gp, &req_opts, cli_token_cb, &sctx,
+                                             &gen_ids, &n_gen, &st));
     if (prep.has_mrope) tripi_engine_clear_mrope(eng);
     tripi_req_opts_destroy(&req_opts);
     if (lp_col.oom && rc == 0) rc = -1;

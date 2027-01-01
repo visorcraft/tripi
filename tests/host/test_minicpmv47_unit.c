@@ -28,6 +28,9 @@
 /* Mock libtripi_vision.so + libtripi_vpu.so ops so tripi_mm_open / tripi_mm_encode_rgb8
  * run hermetically on any host without requiring GPU/Vulkan DSOs on disk. */
 static int g_mock_vis_calls = 0;
+static int g_mock_last_w = 0, g_mock_last_h = 0;
+static float g_mock_center_rgb[3] = { 0.0f, 0.0f, 0.0f };
+static float g_mock_r_min = 0.0f, g_mock_r_max = 0.0f;
 static int mock_vis_encode(const TriPiVisSpec *spec, const float *img_chw,
                            int img_w, int img_h, float *out_embeds, int max_out_tokens) {
     assert(spec != NULL && img_chw != NULL && out_embeds != NULL);
@@ -40,6 +43,19 @@ static int mock_vis_encode(const TriPiVisSpec *spec, const float *img_chw,
     for (int i = 0; i < 3 * img_w * img_h; i += 97) {
         assert(isfinite(img_chw[i]) && img_chw[i] >= -1.05f && img_chw[i] <= 1.05f);
     }
+    size_t plane = (size_t)img_w * (size_t)img_h;
+    size_t cidx  = (size_t)(img_h / 2) * (size_t)img_w + (size_t)(img_w / 2);
+    g_mock_last_w = img_w;
+    g_mock_last_h = img_h;
+    for (int c = 0; c < 3; c++) g_mock_center_rgb[c] = img_chw[(size_t)c * plane + cidx];
+    float rmin = 1e9f, rmax = -1e9f;
+    for (size_t i = 0; i < plane; i++) {
+        float v = img_chw[i];
+        if (v < rmin) rmin = v;
+        if (v > rmax) rmax = v;
+    }
+    g_mock_r_min = rmin;
+    g_mock_r_max = rmax;
     for (int t = 0; t < n_out; t++) {
         for (int d = 0; d < spec->proj_dim; d++) {
             out_embeds[(size_t)t * (size_t)spec->proj_dim + (size_t)d] =
@@ -317,8 +333,17 @@ static void test_minicpmv47_slice_plan(void) {
 /* ============================================================================
  * 3. Synthetic minicpmv4_7 mmproj Open & Fail-Closed Validation
  * ============================================================================ */
-static void build_syn_mmproj(const char *path, int scale_factor, bool use_mm02,
-                             bool drop_vit_merger_up, bool bad_mm_down) {
+enum {
+    SYN_MM_OK               = 0,
+    SYN_MM_DROP_VM_UP       = 1,
+    SYN_MM_BAD_MM_DOWN      = 2,
+    SYN_MM_BAD_POS_NONSQ    = 3,
+    SYN_MM_BAD_BIAS_LEN     = 4,
+    SYN_MM_DROP_POST_LN     = 5,
+    SYN_MM_DROP_MM_IN_NORM  = 6,
+};
+
+static void build_syn_mmproj_ex(const char *path, int scale_factor, bool use_mm02, int fault_kind) {
     const int H = 32, FF = 64, nh = 4, nl = 2, ps = 14, pdim = 16;
     const int vm_ff = 64;
     const float mean3[3] = { 0.5f, 0.5f, 0.5f };
@@ -348,7 +373,7 @@ static void build_syn_mmproj(const char *path, int scale_factor, bool use_mm02,
     SynTensorList tl = { 0 };
     stl_add(&tl, "v.patch_embd.weight", 4, ps, ps, 3, H, 0.01f);
     stl_add(&tl, "v.patch_embd.bias", 1, H, 0, 0, 0, 0.0f);
-    stl_add(&tl, "v.position_embd.weight", 2, H, 16, 0, 0, 0.0f);
+    stl_add(&tl, "v.position_embd.weight", 2, H, (fault_kind == SYN_MM_BAD_POS_NONSQ) ? 15 : 16, 0, 0, 0.0f);
     for (int l = 0; l < nl; l++) {
         char nm[96];
         snprintf(nm, sizeof(nm), "v.blk.%d.ln1.weight", l);    stl_add(&tl, nm, 1, H, 0, 0, 0, 1.0f);
@@ -362,8 +387,10 @@ static void build_syn_mmproj(const char *path, int scale_factor, bool use_mm02,
         snprintf(nm, sizeof(nm), "v.blk.%d.ffn_up.weight", l);   stl_add(&tl, nm, 2, H, FF, 0, 0, 0.01f);
         snprintf(nm, sizeof(nm), "v.blk.%d.ffn_down.weight", l); stl_add(&tl, nm, 2, FF, H, 0, 0, 0.01f);
     }
-    stl_add(&tl, "v.post_ln.weight", 1, H, 0, 0, 0, 1.0f);
-    stl_add(&tl, "v.post_ln.bias", 1, H, 0, 0, 0, 0.0f);
+    if (fault_kind != SYN_MM_DROP_POST_LN) {
+        stl_add(&tl, "v.post_ln.weight", 1, H, 0, 0, 0, 1.0f);
+        stl_add(&tl, "v.post_ln.bias", 1, H, 0, 0, 0, 0.0f);
+    }
 
     if (scale_factor == 4) {
         stl_add(&tl, "v.vit_merger.ln1.weight", 1, H, 0, 0, 0, 1.0f);
@@ -374,20 +401,23 @@ static void build_syn_mmproj(const char *path, int scale_factor, bool use_mm02,
         stl_add(&tl, "v.vit_merger.attn_out.weight", 2, H, H, 0, 0, 0.01f);
         stl_add(&tl, "v.vit_merger.ds_ln.weight", 1, 4 * H, 0, 0, 0, 1.0f);
         stl_add(&tl, "v.vit_merger.ds_ln.bias", 1, 4 * H, 0, 0, 0, 0.0f);
-        if (!drop_vit_merger_up) {
+        if (fault_kind != SYN_MM_DROP_VM_UP) {
             stl_add(&tl, "v.vit_merger.ds_ffn_up.weight", 2, 4 * H, vm_ff, 0, 0, 0.01f);
-            stl_add(&tl, "v.vit_merger.ds_ffn_up.bias", 1, vm_ff, 0, 0, 0, 0.0f);
+            stl_add(&tl, "v.vit_merger.ds_ffn_up.bias", 1,
+                    (fault_kind == SYN_MM_BAD_BIAS_LEN) ? (vm_ff + 4) : vm_ff, 0, 0, 0, 0.0f);
         }
         stl_add(&tl, "v.vit_merger.ds_ffn_down.weight", 2, vm_ff, H, 0, 0, 0.01f);
         stl_add(&tl, "v.vit_merger.ds_ffn_down.bias", 1, H, 0, 0, 0, 0.0f);
     }
 
-    stl_add(&tl, "mm.input_norm.weight", 1, 4 * H, 0, 0, 0, 1.0f);
-    stl_add(&tl, "mm.input_norm.bias", 1, 4 * H, 0, 0, 0, 0.0f);
+    if (fault_kind != SYN_MM_DROP_MM_IN_NORM) {
+        stl_add(&tl, "mm.input_norm.weight", 1, 4 * H, 0, 0, 0, 1.0f);
+        stl_add(&tl, "mm.input_norm.bias", 1, 4 * H, 0, 0, 0, 0.0f);
+    }
     const char *n_up = use_mm02 ? "mm.0.weight" : "mm.up.weight";
     const char *n_dn = use_mm02 ? "mm.2.weight" : "mm.down.weight";
     stl_add(&tl, n_up, 2, 4 * H, 4 * H, 0, 0, 0.01f);
-    stl_add(&tl, n_dn, 2, 4 * H, bad_mm_down ? (pdim + 4) : pdim, 0, 0, 0.01f);
+    stl_add(&tl, n_dn, 2, 4 * H, (fault_kind == SYN_MM_BAD_MM_DOWN) ? (pdim + 4) : pdim, 0, 0, 0.01f);
 
     write_gguf_file(path, n_kv, &kv, &tl);
     free(kv.data);
@@ -395,16 +425,24 @@ static void build_syn_mmproj(const char *path, int scale_factor, bool use_mm02,
 }
 
 static void test_mmproj_open_and_validate(const char *tmp_dir) {
-    char p16[256], p4[256], pbad1[256], pbad2[256], err[256];
+    char p16[256], p4[256], pbad1[256], pbad2[256], pbad3[256], pbad4[256], pbad5[256], pbad6[256], err[256];
     snprintf(p16,   sizeof(p16),   "%s/mc_16x.gguf", tmp_dir);
     snprintf(p4,    sizeof(p4),    "%s/mc_4x.gguf", tmp_dir);
     snprintf(pbad1, sizeof(pbad1), "%s/mc_bad_vm.gguf", tmp_dir);
     snprintf(pbad2, sizeof(pbad2), "%s/mc_bad_mm.gguf", tmp_dir);
+    snprintf(pbad3, sizeof(pbad3), "%s/mc_bad_pos.gguf", tmp_dir);
+    snprintf(pbad4, sizeof(pbad4), "%s/mc_bad_bias.gguf", tmp_dir);
+    snprintf(pbad5, sizeof(pbad5), "%s/mc_bad_postln.gguf", tmp_dir);
+    snprintf(pbad6, sizeof(pbad6), "%s/mc_bad_mmin.gguf", tmp_dir);
 
-    build_syn_mmproj(p16,   4, false, false, false);
-    build_syn_mmproj(p4,    2, true,  false, false);
-    build_syn_mmproj(pbad1, 4, false, true,  false);
-    build_syn_mmproj(pbad2, 4, false, false, true);
+    build_syn_mmproj_ex(p16,   4, false, SYN_MM_OK);
+    build_syn_mmproj_ex(p4,    2, true,  SYN_MM_OK);
+    build_syn_mmproj_ex(pbad1, 4, false, SYN_MM_DROP_VM_UP);
+    build_syn_mmproj_ex(pbad2, 4, false, SYN_MM_BAD_MM_DOWN);
+    build_syn_mmproj_ex(pbad3, 4, false, SYN_MM_BAD_POS_NONSQ);
+    build_syn_mmproj_ex(pbad4, 4, false, SYN_MM_BAD_BIAS_LEN);
+    build_syn_mmproj_ex(pbad5, 4, false, SYN_MM_DROP_POST_LN);
+    build_syn_mmproj_ex(pbad6, 4, false, SYN_MM_DROP_MM_IN_NORM);
 
     /* Valid 16x + exercise multi-tile encode (384x384 overview-only + 512x512 sliced + cache hit) */
     err[0] = '\0';
@@ -441,6 +479,50 @@ static void test_mmproj_open_and_validate(const char *tmp_dir) {
     tripi_mm_encode_result_free(&r384);
     free(ppm384);
 
+    /* Exact bicubic pixel parity check:
+     * 8x8 linear ramp (R=20+12*x, G=30+10*y, B=128) resized to 448x448 -> PIL Catmull-Rom
+     * reproduces linear interior exactly: at dst(224,224), src=(224.5*8/448 - 0.5)=3.5089286 ->
+     * R=round(62.107)=62, G=round(65.089)=65, B=128 -> normalized (v/255 - 0.5)/0.5! */
+    uint8_t ramp8[8 * 8 * 3];
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            size_t p = ((size_t)y * 8u + (size_t)x) * 3u;
+            ramp8[p + 0] = (uint8_t)(20 + 12 * x);
+            ramp8[p + 1] = (uint8_t)(30 + 10 * y);
+            ramp8[p + 2] = 128u;
+        }
+    }
+    TriPiMmEncodeResult rramp;
+    assert(tripi_mm_encode_rgb8(mm, ramp8, 8, 8, 8 * 3, 0, 0, &rramp, err, sizeof(err)) == 0);
+    assert(g_mock_last_w == 448 && g_mock_last_h == 448);
+    assert(fabsf(g_mock_center_rgb[0] - ((62.0f / 255.0f - 0.5f) / 0.5f)) < 1e-4f);
+    assert(fabsf(g_mock_center_rgb[1] - ((65.0f / 255.0f - 0.5f) / 0.5f)) < 1e-4f);
+    assert(fabsf(g_mock_center_rgb[2] - ((128.0f / 255.0f - 0.5f) / 0.5f)) < 1e-4f);
+    tripi_mm_encode_result_free(&rramp);
+
+    /* Sharp step edge (R=50 for x<4, R=200 for x>=4): bicubic Catmull-Rom MUST exhibit negative-lobe
+     * ringing (min < 50 and max > 200), proving true cubic resampling rather than bilinear/nearest! */
+    uint8_t step8[8 * 8 * 3];
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            size_t p = ((size_t)y * 8u + (size_t)x) * 3u;
+            step8[p + 0] = (x < 4) ? 50u : 200u;
+            step8[p + 1] = 128u;
+            step8[p + 2] = 128u;
+        }
+    }
+    TriPiMmEncodeResult rstep;
+    assert(tripi_mm_encode_rgb8(mm, step8, 8, 8, 8 * 3, 0, 0, &rstep, err, sizeof(err)) == 0);
+    float n50  = (50.0f / 255.0f - 0.5f) / 0.5f;
+    float n200 = (200.0f / 255.0f - 0.5f) / 0.5f;
+    assert(g_mock_r_min < n50 - 0.01f && g_mock_r_max > n200 + 0.01f);
+    tripi_mm_encode_result_free(&rstep);
+
+    /* P0-04: Reject negative or undersized positive src_stride */
+    TriPiMmEncodeResult rbad;
+    assert(tripi_mm_encode_rgb8(mm, ramp8, 8, 8, -1, 0, 0, &rbad, err, sizeof(err)) != 0);
+    assert(tripi_mm_encode_rgb8(mm, ramp8, 8, 8, 8 * 3 - 1, 0, 0, &rbad, err, sizeof(err)) != 0);
+
     /* 512x512 RGB8 -> 448x448 overview + 2x1 616x336 slices -> 3 tiles, 196 tokens */
     uint8_t *rgb512 = (uint8_t *)malloc(512u * 512u * 3u);
     assert(rgb512 != NULL);
@@ -466,17 +548,15 @@ static void test_mmproj_open_and_validate(const char *tmp_dir) {
     assert(info.n_merge == 2);
     tripi_mm_close(mm);
 
-    /* Fail closed: missing vit_merger ds_ffn_up */
-    err[0] = '\0';
-    mm = tripi_mm_open(pbad1, NULL, NULL, 0, NULL, 1, 0.0f, 1, 0, err, sizeof(err));
-    assert(mm == NULL && err[0] != '\0');
+    /* Fail closed on all malformed/incomplete mmproj fixtures */
+    const char *bad_paths[] = { pbad1, pbad2, pbad3, pbad4, pbad5, pbad6 };
+    for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++) {
+        err[0] = '\0';
+        mm = tripi_mm_open(bad_paths[i], NULL, NULL, 0, NULL, 1, 0.0f, 1, 0, err, sizeof(err));
+        assert(mm == NULL && err[0] != '\0');
+    }
 
-    /* Fail closed: mismatched mm.down output dim */
-    err[0] = '\0';
-    mm = tripi_mm_open(pbad2, NULL, NULL, 0, NULL, 1, 0.0f, 1, 0, err, sizeof(err));
-    assert(mm == NULL && err[0] != '\0');
-
-    printf("  [PASS] test_mmproj_open_and_validate (16x, 4x mm.0/2, missing vit_merger, bad mm.down)\n");
+    printf("  [PASS] test_mmproj_open_and_validate (16x, 4x, bicubic parity, stride/pos/bias/req-tensor rejects)\n");
 }
 
 /* ============================================================================
@@ -727,16 +807,100 @@ static void test_splice_and_canvas_mrope(const char *tmp_dir) {
         free(prep.vis_embeds);
     }
 
+    /* ---- Case D: Negative safety checks (P0-01 missing special tok, P0-07 literal <|image_pad|>, P1-06/P1-07) ---- */
+    {
+        TriPiMmPrepared prep;
+        memset(&prep, 0, sizeof(prep));
+        prep.has_media = true;
+        prep.vis_arch  = TRIPI_VIS_ARCH_MINICPMV47;
+        prep.n_items   = 1;
+        prep.proj_dim  = H;
+        prep.n_vis_tokens = 64;
+        snprintf(prep.markers[0], sizeof(prep.markers[0]), "<<<TRIPI_MM_ITEM_0>>>");
+        prep.item_n_frames[0] = 1;
+        prep.item_tok_counts[0][0] = 64;
+        prep.item_n_tiles[0] = 1;
+        prep.item_tile_tok_counts[0][0] = 64;
+        prep.item_tile_grid_h[0][0] = 8;
+        prep.item_tile_grid_w[0][0] = 8;
+        prep.vis_embeds = (float *)calloc(64u * (size_t)H, sizeof(float));
+        assert(prep.vis_embeds != NULL);
+
+        /* P1-06: happy-path tripi_mm_splice_prompt_ex with explicit add_bos=0 */
+        const char *ok_p = "A<<<TRIPI_MM_ITEM_0>>>B";
+        int32_t *ids = NULL; float *embs = NULL; int32_t n_tok = 0; char err[256] = { 0 };
+        assert(tripi_mm_splice_prompt_ex("qwen35", g, tok, ok_p, strlen(ok_p),
+                                         &prep, 0, H, 1024, &ids, &embs, &n_tok, err, sizeof(err)) == 0);
+        assert(n_tok == 1 + 69 + 1 && ids != NULL && embs != NULL);
+        free(ids); free(embs); ids = NULL; embs = NULL;
+
+        /* P0-07: literal <|image_pad|> in user text MUST fail closed */
+        const char *injected = "A<|image_pad|><<<TRIPI_MM_ITEM_0>>>B";
+        err[0] = '\0';
+        assert(tripi_mm_splice_prompt_ex("qwen35", g, tok, injected, strlen(injected),
+                                         &prep, 0, H, 1024, &ids, &embs, &n_tok, err, sizeof(err)) != 0);
+        assert(ids == NULL && embs == NULL && err[0] != '\0');
+        assert(strstr(err, "placeholder") != NULL);
+
+        /* P1-07: out-of-bounds TriPiMmPrepared item_n_tiles MUST fail closed */
+        prep.item_n_tiles[0] = TRIPI_MM_MAX_TILES + 5;
+        assert(tripi_mm_count_item_tokens(tok, &prep, 0, 0) < 0);
+        int32_t *mpos = NULL; int32_t delta = 0;
+        int32_t dummy_ids[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        assert(tripi_mm_compute_canvas_mrope(tok, &prep, dummy_ids, 8, &mpos, &delta) != 0);
+        assert(mpos == NULL);
+
+        /* P0-01: missing MiniCPM special tokens in tokenizer MUST fail closed (no OOB fallback ID) */
+        prep.item_n_tiles[0] = 1;
+        char bpath[256];
+        snprintf(bpath, sizeof(bpath), "%s/mc_tok_missing.gguf", tmp_dir);
+        static const char *const small_vocab[] = { "A", "B", "0", "Ċ" };
+        static const int32_t small_ttypes[] = { 1, 1, 1, 1 };
+        Buf kv = { 0 };
+        kv_str(&kv, "general.architecture", "qwen35");
+        kv_str(&kv, "tokenizer.ggml.model", "gpt2");
+        kv_str_arr(&kv, "tokenizer.ggml.tokens", small_vocab, 4);
+        kv_i32_arr(&kv, "tokenizer.ggml.token_type", small_ttypes, 4);
+        SynTensorList tl = { 0 };
+        stl_add(&tl, "token_embd.weight", 2, (uint64_t)H, 4u, 0, 0, 1.0f);
+        write_gguf_file(bpath, 4, &kv, &tl);
+        free(kv.data);
+        stl_free(&tl);
+        TriPiGguf *gb = tripi_gguf_open(bpath);
+        assert(gb != NULL);
+        TriPiTokenizer *tokb = tripi_tok_from_gguf(gb);
+        assert(tokb != NULL);
+        const char *clean_p = "A<<<TRIPI_MM_ITEM_0>>>B";
+        err[0] = '\0';
+        assert(tripi_mm_splice_prompt_ex("qwen35", gb, tokb, clean_p, strlen(clean_p),
+                                         &prep, 0, H, 1024, &ids, &embs, &n_tok, err, sizeof(err)) != 0);
+        assert(ids == NULL && embs == NULL && strstr(err, "special vision tokens") != NULL);
+        assert(tripi_mm_count_item_tokens(tokb, &prep, 0, 0) < 0);
+        tripi_tok_free(tokb);
+        tripi_gguf_close(gb);
+
+        free(prep.vis_embeds);
+    }
+
     tripi_tok_free(tok);
     tripi_gguf_close(g);
-    printf("  [PASS] test_splice_and_canvas_mrope (384 delta=-58, 512 delta=-191, multi-image)\n");
+    printf("  [PASS] test_splice_and_canvas_mrope (384, 512, multi-img, literal-pad/missing-tok/oob rejects)\n");
 }
 
 /* ============================================================================
  * 6. TNPU0002 dense-q8 Container Validation (H=1024, FF=3584, ff_npu=3584)
  * ============================================================================ */
 static void test_npu_dense_q8_validator(void) {
-    /* Minimal valid TNPU0002 buffer with fmt = TRIPI_NPU_DENSE_FMT_Q8 and ff_npu=3584 (3584%48==32) */
+    /* Geometry-consistent TNPU0002 buffer with fmt = TRIPI_NPU_DENSE_FMT_Q8 and ff_npu=3584 (3584%48==32):
+     *   ng_gu = (3584+47)/48 = 75 -> S_gu = 75 * (1024/32) * 1632 = 3,916,800
+     *   ng_dn = (1024+47)/48 = 22 -> S_dn = 22 * (3584/32) * 1632 = 4,021,248
+     *   ng_ap = (2048+47)/48 = 43 -> S_ap = 43 * (1024/32) * 1632 = 2,245,632
+     *   ng_wo = (1024+47)/48 = 22 -> S_wo = 22 * (2048/32) * 1632 = 2,297,856 */
+    const uint64_t S_gu = 75ULL * 32ULL  * 1632ULL;
+    const uint64_t S_dn = 22ULL * 112ULL * 1632ULL;
+    const uint64_t S_ap = 43ULL * 32ULL  * 1632ULL;
+    const uint64_t S_wo = 22ULL * 64ULL  * 1632ULL;
+
     TriPiDenseBundleHeader h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, TRIPI_NPU_DENSE_MAGIC, 8);
@@ -752,30 +916,33 @@ static void test_npu_dense_q8_validator(void) {
     h.fmt          = TRIPI_NPU_DENSE_FMT_Q8;
     h.wo_min_m     = 1;
     h.flags        = TRIPI_NPU_DENSE_FLAG_SWIGLU_UPJ_V2;
-    h.S_gu         = 4096;
-    h.S_dn         = 4096;
-    h.S_ap         = 4096;
-    h.S_wo         = 4096;
+    h.S_gu         = S_gu;
+    h.S_dn         = S_dn;
+    h.S_ap         = S_ap;
+    h.S_wo         = S_wo;
     h.off_gu       = 0;
-    h.off_dn       = 8192;
-    h.off_ap       = 12288;
-    h.off_wo       = 16384;
-    h.pack_bytes   = 20480;
-    h.n_bufs       = 2;
+    h.off_dn       = 2ULL * S_gu;
+    h.off_ap       = h.off_dn + S_dn;
+    h.off_wo       = h.off_ap + S_ap;
+    h.pack_bytes   = h.off_wo + S_wo;
+    h.n_bufs       = 5;
     h.n_relocs     = 0;
     h.n_geoms      = 1;
-    h.n_graphs     = 1;
+    h.n_graphs     = 6;
     h.n_jobs       = 1;
     h.bid_gm       = -1;
     h.bid_h_in     = 0;
     h.preload_tcb_bid = -1;
 
-    TriPiNpuBufDesc bufs[2];
+    TriPiNpuBufDesc bufs[5];
     memset(bufs, 0, sizeof(bufs));
-    bufs[0].nbytes = 4096; /* h_in + y_out */
-    bufs[1].nbytes = 4096; /* TCB buffer */
-    bufs[1].init_len = 512;
-    bufs[1].init_off = 0;
+    bufs[0].nbytes = 2048u * 4u; /* bid_h_in: phys_m(1) * max(H, wo_k)(2048) * 4 */
+    bufs[1].nbytes = 1024u * 4u; /* bid_y_out: phys_m(1) * H(1024) * 4 */
+    bufs[2].nbytes = 2048u * 4u; /* bid_a_out: phys_m(1) * attn_npu_m(2048) * 4 */
+    bufs[3].nbytes = 1024u * 4u; /* bid_wo_out: phys_m(1) * wo_npu(1024) * 4 */
+    bufs[4].nbytes = 4096u;      /* TCB buffer */
+    bufs[4].init_len = 512u;
+    bufs[4].init_off = 0u;
 
     TriPiDenseGeomDesc geom;
     memset(&geom, 0, sizeof(geom));
@@ -784,21 +951,27 @@ static void test_npu_dense_q8_validator(void) {
     geom.nrb        = 1;
     geom.attn_npu_m = 2048;
     geom.wo_enabled = 1;
-    geom.bid_y_out  = 0;
-    geom.bid_a_out  = 0;
-    geom.bid_wo_out = 0;
+    geom.bid_y_out  = 1;
+    geom.bid_a_out  = 2;
+    geom.bid_wo_out = 3;
 
-    TriPiDenseGraphDesc gr;
-    memset(&gr, 0, sizeof(gr));
-    gr.phase     = TRIPI_NPU_DENSE_PHASE_FFN;
-    gr.par       = 0;
-    gr.real_m    = 1;
-    gr.job_first = 0;
-    gr.n_jobs    = 1;
+    TriPiDenseGraphDesc grs[6];
+    memset(grs, 0, sizeof(grs));
+    int gi = 0;
+    for (int ph = 0; ph < 3; ph++) {
+        for (int par = 0; par < 2; par++) {
+            grs[gi].phase     = ph;
+            grs[gi].par       = par;
+            grs[gi].real_m    = 1;
+            grs[gi].job_first = 0;
+            grs[gi].n_jobs    = 1;
+            gi++;
+        }
+    }
 
     TriPiNpuJobDesc job;
     memset(&job, 0, sizeof(job));
-    job.tcb_bid = 1;
+    job.tcb_bid = 4;
     job.tcb_off = 0;
     job.ntasks  = 1;
 
@@ -806,7 +979,7 @@ static void test_npu_dense_q8_validator(void) {
     h.off_bufs   = cur; cur += sizeof(bufs);
     h.off_relocs = cur;
     h.off_geoms  = cur; cur += sizeof(geom);
-    h.off_graphs = cur; cur += sizeof(gr);
+    h.off_graphs = cur; cur += sizeof(grs);
     h.off_jobs   = cur; cur += sizeof(job);
     h.off_payload = cur;
     size_t total = (size_t)cur + 512u;
@@ -816,7 +989,7 @@ static void test_npu_dense_q8_validator(void) {
     memcpy(blob, &h, sizeof(h));
     memcpy(blob + h.off_bufs, bufs, sizeof(bufs));
     memcpy(blob + h.off_geoms, &geom, sizeof(geom));
-    memcpy(blob + h.off_graphs, &gr, sizeof(gr));
+    memcpy(blob + h.off_graphs, grs, sizeof(grs));
     memcpy(blob + h.off_jobs, &job, sizeof(job));
 
     TriPiDenseBundleHeader parsed;
@@ -827,21 +1000,55 @@ static void test_npu_dense_q8_validator(void) {
     assert(parsed.ff_npu == 3584 && parsed.attn_npu == 2048);
 
     /* Reject stale bundle missing SWIGLU_UPJ_V2 when ff_npu % 48 != 0 */
-    TriPiDenseBundleHeader bad_flags = h;
-    bad_flags.flags = 0;
-    memcpy(blob, &bad_flags, sizeof(bad_flags));
-    rc = tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err));
-    assert(rc == -5);
+    TriPiDenseBundleHeader bad = h;
+    bad.flags = 0;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -5);
 
     /* Reject unknown fmt code */
-    TriPiDenseBundleHeader bad_fmt = h;
-    bad_fmt.fmt = 99;
-    memcpy(blob, &bad_fmt, sizeof(bad_fmt));
-    rc = tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err));
-    assert(rc == -4);
+    bad = h; bad.fmt = 99;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -4);
+
+    /* P0-08: Reject down_hadamard with FMT_Q8 */
+    bad = h; bad.down_hadamard = 1; bad.hadamard_bs = 1024;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -4);
+
+    /* P1-01: Reject impossible/mismatched stream size S_gu */
+    bad = h; bad.S_gu = 4096;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -7);
+    memcpy(blob, &h, sizeof(h));
+
+    /* P1-01: Reject undersized bid_h_in */
+    TriPiNpuBufDesc bad_bufs[5];
+    memcpy(bad_bufs, bufs, sizeof(bufs));
+    bad_bufs[0].nbytes = 4096u; /* needs 8192 for wo_k=2048 */
+    memcpy(blob + h.off_bufs, bad_bufs, sizeof(bad_bufs));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -19);
+
+    /* P1-01: Reject undersized bid_y_out */
+    memcpy(bad_bufs, bufs, sizeof(bufs));
+    bad_bufs[1].nbytes = 2048u; /* needs 4096 for H=1024 */
+    memcpy(blob + h.off_bufs, bad_bufs, sizeof(bad_bufs));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -16);
+    memcpy(blob + h.off_bufs, bufs, sizeof(bufs));
+
+    /* P1-01: Reject aliased bid_y_out == bid_h_in */
+    TriPiDenseGeomDesc bad_geom = geom;
+    bad_geom.bid_y_out = 0;
+    memcpy(blob + h.off_geoms, &bad_geom, sizeof(bad_geom));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -16);
+    memcpy(blob + h.off_geoms, &geom, sizeof(geom));
+
+    /* P1-01: Reject incomplete graph coverage (missing WO par 1) */
+    bad = h; bad.n_graphs = 5;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -25);
 
     free(blob);
-    printf("  [PASS] test_npu_dense_q8_validator (TNPU0002 Q8 accept, stale-flags/bad-fmt reject)\n");
+    printf("  [PASS] test_npu_dense_q8_validator (geometry-consistent Q8 + stream/buf/alias/graph/hadamard rejects)\n");
 }
 
 int main(void) {
@@ -857,7 +1064,11 @@ int main(void) {
 
     /* Clean temporary files */
     char cmd[512];
-    const char *files[] = { "mc_16x.gguf", "mc_4x.gguf", "mc_bad_vm.gguf", "mc_bad_mm.gguf", "mc_tok.gguf" };
+    const char *files[] = {
+        "mc_16x.gguf", "mc_4x.gguf", "mc_bad_vm.gguf", "mc_bad_mm.gguf",
+        "mc_bad_pos.gguf", "mc_bad_bias.gguf", "mc_bad_postln.gguf", "mc_bad_mmin.gguf",
+        "mc_tok.gguf", "mc_tok_missing.gguf"
+    };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         snprintf(cmd, sizeof(cmd), "%s/%s", tmp_dir, files[i]);
         unlink(cmd);

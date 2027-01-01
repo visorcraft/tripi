@@ -952,11 +952,16 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
         h.header_bytes != sizeof(TriPiDenseBundleHeader)) {
         set_err(err_buf, err_cap, "bad TNPU0002 magic/version/header_bytes"); return -2;
     }
-    if (h.nl <= 0 || h.nl > 256 || h.H <= 0 || (h.H % 128) != 0 || h.FF <= 0 ||
+    if (h.nl <= 0 || h.nl > 256 ||
+        h.H <= 0 || h.H > 1048576 || (h.H % 128) != 0 ||
+        h.FF <= 0 || h.FF > 1048576 ||
         h.ff_npu <= 0 || h.ff_npu > h.FF || (h.ff_npu % 128) != 0 ||
-        h.attn_npu < 0 || h.wo_npu < 0 || h.wo_k < 0 ||
+        h.attn_npu < 0 || h.attn_npu > 1048576 || (h.attn_npu > 0 && (h.attn_npu % 16) != 0) ||
+        h.wo_k < 0 || h.wo_k > 1048576 ||
+        h.wo_npu < 0 || h.wo_npu > h.H || (h.wo_npu > 0 && ((h.wo_npu % 16) != 0 || h.wo_k <= 0 || (h.wo_k % 128) != 0)) ||
         (h.fmt != TRIPI_NPU_DENSE_FMT_Q4T && h.fmt != TRIPI_NPU_DENSE_FMT_TERN &&
          h.fmt != TRIPI_NPU_DENSE_FMT_Q8) ||
+        (h.down_hadamard != 0 && (h.fmt == TRIPI_NPU_DENSE_FMT_Q8 || h.hadamard_bs != 1024 || (h.ff_npu % 1024) != 0)) ||
         h.n_geoms == 0 || h.n_geoms > TRIPI_NPU_MAX_GEOMS ||
         h.n_bufs == 0 || h.n_bufs > 8192 || h.n_graphs == 0 || h.n_graphs > 512 ||
         h.n_jobs == 0 || h.n_jobs > 65536 || h.n_relocs > 2000000u ||
@@ -964,11 +969,31 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
         set_err(err_buf, err_cap, "invalid TNPU0002 geometry/counts"); return -4;
     }
     if ((h.ff_npu % 48) != 0 && !h.down_hadamard && (h.flags & TRIPI_NPU_DENSE_FLAG_SWIGLU_UPJ_V2) == 0u) {
-        set_err(err_buf, err_cap, "stale TNPU0002 bundle (ff_npu % 48 != 0 requires rebuild with tripi-build-tnpu)");
+        set_err(err_buf, err_cap, "stale TNPU0002 bundle (ff_npu %% 48 != 0 requires rebuild with tripi-build-tnpu)");
         return -5;
     }
-    uint64_t end_g = 0, end_d = 0, end_a = 0, end_w = 0;
-    if (!u64_add_ok(h.off_gu, 2ULL * h.S_gu, &end_g) || end_g > h.pack_bytes ||
+    /* Verify geometry-derived stream sizes (TNPU0002 VLIW kernels always use f16 scales) */
+    {
+        const uint64_t ng_gu = (uint64_t)((h.ff_npu + 47) / 48);
+        const uint64_t ng_dn = (uint64_t)((h.H + 47) / 48);
+        const uint64_t ng_ap = (h.attn_npu > 0) ? (uint64_t)((h.attn_npu + 47) / 48) : 0ULL;
+        const uint64_t ng_wo = (h.wo_npu > 0)   ? (uint64_t)((h.wo_npu + 47) / 48)   : 0ULL;
+        const uint64_t sl_k  = (h.fmt == TRIPI_NPU_DENSE_FMT_Q8) ? 32ULL : 128ULL;
+        const uint64_t sl_b  = (h.fmt == TRIPI_NPU_DENSE_FMT_Q4T) ? 3168ULL : 1632ULL;
+        uint64_t exp_S_gu = 0, exp_S_dn = 0, exp_S_ap = 0, exp_S_wo = 0, tmp_mul = 0;
+        if (!u64_mul_ok(ng_gu, (uint64_t)h.H / sl_k, &tmp_mul) || !u64_mul_ok(tmp_mul, sl_b, &exp_S_gu) ||
+            !u64_mul_ok(ng_dn, (uint64_t)h.ff_npu / sl_k, &tmp_mul) || !u64_mul_ok(tmp_mul, sl_b, &exp_S_dn) ||
+            (h.attn_npu > 0 && (!u64_mul_ok(ng_ap, (uint64_t)h.H / sl_k, &tmp_mul) || !u64_mul_ok(tmp_mul, sl_b, &exp_S_ap))) ||
+            (h.wo_npu   > 0 && (!u64_mul_ok(ng_wo, (uint64_t)h.wo_k / sl_k, &tmp_mul) || !u64_mul_ok(tmp_mul, sl_b, &exp_S_wo)))) {
+            set_err(err_buf, err_cap, "TNPU0002 stream size overflow"); return -6;
+        }
+        if (h.S_gu != exp_S_gu || h.S_dn != exp_S_dn || h.S_ap != exp_S_ap || h.S_wo != exp_S_wo) {
+            set_err(err_buf, err_cap, "TNPU0002 stream byte sizes mismatch geometry/fmt"); return -7;
+        }
+    }
+    uint64_t end_g = 0, end_d = 0, end_a = 0, end_w = 0, two_S_gu = 0;
+    if (!u64_mul_ok(2ULL, h.S_gu, &two_S_gu) ||
+        !u64_add_ok(h.off_gu, two_S_gu, &end_g) || end_g > h.pack_bytes ||
         !u64_add_ok(h.off_dn, h.S_dn, &end_d) || end_d > h.pack_bytes ||
         (h.attn_npu > 0 && (!u64_add_ok(h.off_ap, h.S_ap, &end_a) || end_a > h.pack_bytes)) ||
         (h.wo_npu   > 0 && (!u64_add_ok(h.off_wo, h.S_wo, &end_w) || end_w > h.pack_bytes))) {
@@ -1000,15 +1025,95 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
                                               h.preload_ntasks, err_buf, err_cap);
     if (rc != 0) return rc;
     if (h.bid_h_in < 0 || (uint32_t)h.bid_h_in >= h.n_bufs) { set_err(err_buf, err_cap, "bad bid_h_in"); return -14; }
+    int32_t max_phys_m = 0;
     for (uint32_t i = 0; i < h.n_geoms; i++) {
-        if (geoms[i].real_m <= 0 || geoms[i].phys_m < geoms[i].real_m || geoms[i].nrb <= 0) return -15;
-        if (geoms[i].bid_y_out < 0 || (uint32_t)geoms[i].bid_y_out >= h.n_bufs) return -15;
-        if (geoms[i].bid_a_out >= 0 && (uint32_t)geoms[i].bid_a_out >= h.n_bufs) return -15;
-        if (geoms[i].bid_wo_out >= 0 && (uint32_t)geoms[i].bid_wo_out >= h.n_bufs) return -15;
+        if (geoms[i].real_m <= 0 || geoms[i].real_m > 4096 ||
+            geoms[i].phys_m < geoms[i].real_m || geoms[i].phys_m > 4096 ||
+            geoms[i].nrb <= 0 || geoms[i].nrb > 4096) {
+            set_err(err_buf, err_cap, "bad TNPU0002 geom dimensions"); return -15;
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (geoms[j].real_m == geoms[i].real_m) {
+                set_err(err_buf, err_cap, "duplicate TNPU0002 geom real_m"); return -15;
+            }
+        }
+        if (geoms[i].phys_m > max_phys_m) max_phys_m = geoms[i].phys_m;
+
+        if (geoms[i].bid_y_out < 0 || (uint32_t)geoms[i].bid_y_out >= h.n_bufs ||
+            geoms[i].bid_y_out == h.bid_h_in) {
+            set_err(err_buf, err_cap, "bad or aliased TNPU0002 bid_y_out"); return -16;
+        }
+        uint64_t need_y = (uint64_t)geoms[i].phys_m * (uint64_t)h.H * 4ULL;
+        if (bdescs[geoms[i].bid_y_out].nbytes < need_y) {
+            set_err(err_buf, err_cap, "TNPU0002 bid_y_out buffer undersized"); return -16;
+        }
+
+        if (h.attn_npu == 0) {
+            if (geoms[i].attn_npu_m != 0 || geoms[i].bid_a_out != -1) {
+                set_err(err_buf, err_cap, "TNPU0002 unexpected attn geom when attn_npu=0"); return -17;
+            }
+        } else {
+            if (geoms[i].attn_npu_m <= 0 || geoms[i].attn_npu_m > h.attn_npu ||
+                (geoms[i].attn_npu_m % 16) != 0 ||
+                geoms[i].bid_a_out < 0 || (uint32_t)geoms[i].bid_a_out >= h.n_bufs ||
+                geoms[i].bid_a_out == h.bid_h_in || geoms[i].bid_a_out == geoms[i].bid_y_out) {
+                set_err(err_buf, err_cap, "bad or aliased TNPU0002 bid_a_out"); return -17;
+            }
+            uint64_t need_a = (uint64_t)geoms[i].phys_m * (uint64_t)geoms[i].attn_npu_m * 4ULL;
+            if (bdescs[geoms[i].bid_a_out].nbytes < need_a) {
+                set_err(err_buf, err_cap, "TNPU0002 bid_a_out buffer undersized"); return -17;
+            }
+        }
+
+        if (geoms[i].wo_enabled != 0) {
+            if (h.wo_npu <= 0 ||
+                geoms[i].bid_wo_out < 0 || (uint32_t)geoms[i].bid_wo_out >= h.n_bufs ||
+                geoms[i].bid_wo_out == h.bid_h_in || geoms[i].bid_wo_out == geoms[i].bid_y_out ||
+                geoms[i].bid_wo_out == geoms[i].bid_a_out) {
+                set_err(err_buf, err_cap, "bad or aliased TNPU0002 bid_wo_out"); return -18;
+            }
+            uint64_t need_wo = (uint64_t)geoms[i].phys_m * (uint64_t)h.wo_npu * 4ULL;
+            if (bdescs[geoms[i].bid_wo_out].nbytes < need_wo) {
+                set_err(err_buf, err_cap, "TNPU0002 bid_wo_out buffer undersized"); return -18;
+            }
+        } else if (geoms[i].bid_wo_out != -1) {
+            set_err(err_buf, err_cap, "TNPU0002 unexpected bid_wo_out when wo_enabled=0"); return -18;
+        }
     }
+    {
+        uint64_t hin_stride = (h.wo_npu > 0 && h.wo_k > h.H) ? (uint64_t)h.wo_k : (uint64_t)h.H;
+        uint64_t need_hin = (uint64_t)max_phys_m * hin_stride * 4ULL;
+        if (bdescs[h.bid_h_in].nbytes < need_hin) {
+            set_err(err_buf, err_cap, "TNPU0002 bid_h_in buffer undersized"); return -19;
+        }
+    }
+    uint8_t graph_mask[TRIPI_NPU_MAX_GEOMS];
+    memset(graph_mask, 0, sizeof(graph_mask));
     for (uint32_t i = 0; i < h.n_graphs; i++) {
         if (graphs[i].phase < 0 || graphs[i].phase > 2 || graphs[i].par < 0 || graphs[i].par > 1 ||
-            graphs[i].n_jobs == 0 || (uint64_t)graphs[i].job_first + graphs[i].n_jobs > h.n_jobs) return -23;
+            graphs[i].n_jobs == 0 || (uint64_t)graphs[i].job_first + graphs[i].n_jobs > h.n_jobs) {
+            set_err(err_buf, err_cap, "bad TNPU0002 graph descriptor"); return -23;
+        }
+        int gi = -1;
+        for (uint32_t g = 0; g < h.n_geoms; g++) {
+            if (geoms[g].real_m == graphs[i].real_m) { gi = (int)g; break; }
+        }
+        if (gi < 0) {
+            set_err(err_buf, err_cap, "TNPU0002 graph references unknown real_m"); return -24;
+        }
+        uint8_t bit = (uint8_t)(1u << (graphs[i].phase * 2 + graphs[i].par));
+        if ((graph_mask[gi] & bit) != 0u) {
+            set_err(err_buf, err_cap, "duplicate TNPU0002 graph for (phase, par, real_m)"); return -24;
+        }
+        graph_mask[gi] |= bit;
+    }
+    for (uint32_t g = 0; g < h.n_geoms; g++) {
+        uint8_t req = 0x03u; /* FFN par 0 & 1 */
+        if (geoms[g].attn_npu_m > 0) req |= 0x0Cu; /* ATTN par 0 & 1 */
+        if (geoms[g].wo_enabled != 0) req |= 0x30u; /* WO par 0 & 1 */
+        if ((graph_mask[g] & req) != req) {
+            set_err(err_buf, err_cap, "TNPU0002 missing required (phase, par) graph coverage"); return -25;
+        }
     }
     if (out_hdr) *out_hdr = h;
     return 0;

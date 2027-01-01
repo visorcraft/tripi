@@ -3420,7 +3420,8 @@ int tripi_engine_set_mrope(TriPiEngine *eng, const int32_t *pos_3xn, int n_pos,
     if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe && tripi_v4_moe_set_mrope) {
         return tripi_v4_moe_set_mrope(eng->v4_moe, pos_3xn, n_pos, rope_delta, sec);
     }
-    return 0;
+    if (!pos_3xn || n_pos <= 0) return 0;
+    return -1;
 }
 
 void tripi_engine_clear_mrope(TriPiEngine *eng) {
@@ -3457,7 +3458,7 @@ static inline void eng_clear_logits_on_err(const TriPiEngine *eng, float *out_lo
     }
 }
 
-void tripi_engine_reset(TriPiEngine *eng) {
+void tripi_eng_reset_kv_only(TriPiEngine *eng) {
     if (!eng) return;
     eng_g4_inval_cache(eng, TRIPI_G4_INVAL_RESET);
     if (eng->ops) {
@@ -3500,6 +3501,12 @@ void tripi_engine_reset(TriPiEngine *eng) {
             eng->nh_logits_ready = false;
             break;
     }
+}
+
+void tripi_engine_reset(TriPiEngine *eng) {
+    if (!eng) return;
+    tripi_engine_clear_mrope(eng);
+    tripi_eng_reset_kv_only(eng);
 }
 
 /* ============================================================================

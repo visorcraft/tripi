@@ -61,6 +61,11 @@ FTYPE_MOSTLY_Q4_K_M = 15
 FTYPE_MOSTLY_BF16 = 32
 
 
+def assert_finite(arr: np.ndarray, label: str = "tensor") -> None:
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Non-finite values (NaN/Inf) encountered in {label}")
+
+
 def bf16_bytes_to_f32(raw: bytes, shape: tuple[int, ...]) -> np.ndarray:
     u16 = np.frombuffer(raw, dtype=np.uint16)
     u32 = u16.astype(np.uint32) << 16
@@ -69,6 +74,7 @@ def bf16_bytes_to_f32(raw: bytes, shape: tuple[int, ...]) -> np.ndarray:
 
 def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    assert_finite(f32, "bf16 weight")
     u32 = f32.view(np.uint32)
     # Round-to-nearest-even matching IEEE 754 / PyTorch bfloat16
     rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
@@ -79,11 +85,14 @@ def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
 def quantize_q8_0(arr: np.ndarray) -> bytes:
     """GGML Q8_0 (34 B / 32 elements): fp16 d + int8 qs[32]."""
     f = np.ascontiguousarray(arr, dtype=np.float32)
+    assert_finite(f, "q8_0 input")
     assert f.shape[-1] % 32 == 0, f"Q8_0 requires inner dim % 32 == 0, got {f.shape}"
     blocks = f.reshape(-1, 32)
     amax = np.max(np.abs(blocks), axis=1)
     d = (amax / 127.0).astype(np.float32)
-    d_f16 = d.astype(np.float16)
+    with np.errstate(over="ignore", invalid="ignore"):
+        d_f16 = d.astype(np.float16)
+    assert_finite(d_f16, "q8_0 fp16 scale")
     d_eff = d_f16.astype(np.float32)
     inv_d = np.divide(1.0, d_eff, out=np.zeros_like(d_eff), where=d_eff > 0.0)
     qs = np.clip(np.rint(blocks * inv_d[:, None]), -127, 127).astype(np.int8)
@@ -98,6 +107,7 @@ def quantize_q8_0(arr: np.ndarray) -> bytes:
 def quantize_q4_k(arr: np.ndarray) -> bytes:
     """GGML Q4_K (144 B / 256 elements): 8 sub-blocks of 32 with 6-bit scale/min."""
     f = np.ascontiguousarray(arr, dtype=np.float32)
+    assert_finite(f, "q4_k input")
     assert f.shape[-1] % 256 == 0, f"Q4_K requires inner dim % 256 == 0, got {f.shape}"
     sb = f.reshape(-1, 8, 32)  # [nb, 8, 32]
     nb = sb.shape[0]
@@ -111,8 +121,11 @@ def quantize_q4_k(arr: np.ndarray) -> bytes:
     max_sc = np.max(scales, axis=1)             # [nb]
     max_mn = np.max(mins, axis=1)               # [nb]
 
-    d_f16 = (max_sc / 63.0).astype(np.float16)
-    dmin_f16 = (max_mn / 63.0).astype(np.float16)
+    with np.errstate(over="ignore", invalid="ignore"):
+        d_f16 = (max_sc / 63.0).astype(np.float16)
+        dmin_f16 = (max_mn / 63.0).astype(np.float16)
+    assert_finite(d_f16, "q4_k fp16 scale")
+    assert_finite(dmin_f16, "q4_k fp16 dmin")
     d = d_f16.astype(np.float32)
     dmin = dmin_f16.astype(np.float32)
 
@@ -148,6 +161,7 @@ def quantize_q4_k(arr: np.ndarray) -> bytes:
 def quantize_q6_k(arr: np.ndarray) -> bytes:
     """GGML Q6_K (210 B / 256 elements): 16 sub-blocks of 16, 6-bit signed centered at 32."""
     f = np.ascontiguousarray(arr, dtype=np.float32)
+    assert_finite(f, "q6_k input")
     assert f.shape[-1] % 256 == 0, f"Q6_K requires inner dim % 256 == 0, got {f.shape}"
     sb = f.reshape(-1, 16, 16)  # [nb, 16, 16]
     nb = sb.shape[0]
@@ -157,7 +171,9 @@ def quantize_q6_k(arr: np.ndarray) -> bytes:
     sb_scales = amax / 31.0            # [nb, 16]
     max_s = np.max(sb_scales, axis=1)  # [nb]
 
-    d_f16 = (max_s / 127.0).astype(np.float16)
+    with np.errstate(over="ignore", invalid="ignore"):
+        d_f16 = (max_s / 127.0).astype(np.float16)
+    assert_finite(d_f16, "q6_k fp16 scale")
     d = d_f16.astype(np.float32)
     inv_d = np.divide(1.0, d, out=np.zeros_like(d), where=d > 0.0)
 
@@ -187,35 +203,114 @@ def quantize_q6_k(arr: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+_SAFETENSORS_DTYPE_BYTES = {
+    "F64": 8, "I64": 8, "U64": 8,
+    "F32": 4, "I32": 4, "U32": 4,
+    "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+    "I8": 1, "U8": 1, "BOOL": 1,
+}
+
+
 class SafetensorsReader:
-    """Minimal zero-copy single- or multi-shard safetensors reader."""
+    """Minimal zero-copy single- or multi-shard safetensors reader with strict validation."""
 
     def __init__(self, hf_dir: Path):
-        self.hf_dir = hf_dir
+        self.hf_dir = hf_dir.resolve()
         self.files: dict[str, BinaryIO] = {}
         self.index: dict[str, tuple[str, int, str, tuple[int, ...], int, int]] = {}
 
-        idx_path = hf_dir / "model.safetensors.index.json"
+        idx_path = self.hf_dir / "model.safetensors.index.json"
+        weight_map: dict[str, str] | None = None
         if idx_path.exists():
-            weight_map = json.loads(idx_path.read_text(encoding="utf-8"))["weight_map"]
+            raw_idx = json.loads(idx_path.read_text(encoding="utf-8"))
+            wm = raw_idx.get("weight_map")
+            if not isinstance(wm, dict) or not wm:
+                raise ValueError(f"Invalid or empty weight_map in {idx_path}")
+            for k, v in wm.items():
+                if not isinstance(k, str) or not isinstance(v, str) or not k or not v:
+                    raise ValueError(f"Invalid weight_map entry in {idx_path}: {k!r} -> {v!r}")
+            weight_map = wm
             shard_names = sorted(set(weight_map.values()))
         else:
             shard_names = ["model.safetensors"]
 
-        for sname in shard_names:
-            spath = hf_dir / sname
-            if not spath.exists():
-                raise FileNotFoundError(f"Missing safetensors shard: {spath}")
-            fh = open(spath, "rb")
-            self.files[sname] = fh
-            hlen = struct.unpack("<Q", fh.read(8))[0]
-            hdr = json.loads(fh.read(hlen).decode("utf-8"))
-            base = 8 + hlen
-            for k, meta in hdr.items():
-                if k == "__metadata__":
-                    continue
-                o0, o1 = meta["data_offsets"]
-                self.index[k] = (sname, base, meta["dtype"], tuple(meta["shape"]), o0, o1)
+        try:
+            for sname in shard_names:
+                spath = (self.hf_dir / sname).resolve()
+                try:
+                    spath.relative_to(self.hf_dir)
+                except ValueError as exc:
+                    raise ValueError(f"Safetensors shard escapes hf_dir: {sname}") from exc
+                if not spath.is_file():
+                    raise FileNotFoundError(f"Missing safetensors shard: {spath}")
+                fsize = spath.stat().st_size
+                if fsize < 8:
+                    raise ValueError(f"Truncated safetensors shard {sname} ({fsize} bytes)")
+                fh = open(spath, "rb")
+                self.files[sname] = fh
+                raw_hlen = fh.read(8)
+                if len(raw_hlen) != 8:
+                    raise ValueError(f"Short header-length read in {sname}")
+                hlen = struct.unpack("<Q", raw_hlen)[0]
+                if hlen == 0 or hlen > 256 * 1024 * 1024 or 8 + hlen > fsize:
+                    raise ValueError(f"Invalid safetensors header length {hlen} in {sname} (file={fsize})")
+                raw_hdr = fh.read(hlen)
+                if len(raw_hdr) != hlen:
+                    raise ValueError(f"Short header read in {sname}")
+                hdr = json.loads(raw_hdr.decode("utf-8"))
+                if not isinstance(hdr, dict):
+                    raise ValueError(f"Safetensors header is not a JSON object in {sname}")
+                base = 8 + hlen
+                for k, meta in hdr.items():
+                    if k == "__metadata__":
+                        continue
+                    if weight_map is not None:
+                        owner = weight_map.get(k)
+                        if owner != sname:
+                            continue
+                    if k in self.index:
+                        raise ValueError(f"Duplicate tensor {k!r} across safetensors shards")
+                    if not isinstance(meta, dict):
+                        raise ValueError(f"Malformed tensor metadata for {k!r} in {sname}")
+                    dtype = meta.get("dtype")
+                    shape_raw = meta.get("shape")
+                    offs = meta.get("data_offsets")
+                    if (
+                        not isinstance(dtype, str)
+                        or not isinstance(shape_raw, list)
+                        or not isinstance(offs, list)
+                        or len(offs) != 2
+                    ):
+                        raise ValueError(f"Malformed dtype/shape/data_offsets for {k!r} in {sname}")
+                    shape = tuple(int(d) for d in shape_raw)
+                    if any(d < 0 for d in shape):
+                        raise ValueError(f"Negative dimension in {k!r}: {shape}")
+                    o0, o1 = int(offs[0]), int(offs[1])
+                    if o0 < 0 or o1 < o0 or base + o1 > fsize:
+                        raise ValueError(
+                            f"Out-of-bounds data_offsets [{o0}, {o1}] for {k!r} in {sname} (base={base}, file={fsize})"
+                        )
+                    bpe = _SAFETENSORS_DTYPE_BYTES.get(dtype)
+                    if bpe is not None:
+                        nelem = math.prod(shape) if shape else 1
+                        expected_bytes = nelem * bpe
+                        if (o1 - o0) != expected_bytes:
+                            raise ValueError(
+                                f"Byte-length mismatch for {k!r} in {sname}: "
+                                f"offsets span {o1 - o0}B != shape {shape} * {dtype} ({expected_bytes}B)"
+                            )
+                    self.index[k] = (sname, base, dtype, shape, o0, o1)
+
+            if weight_map is not None:
+                missing = [k for k in weight_map if k not in self.index]
+                if missing:
+                    raise ValueError(
+                        f"weight_map references {len(missing)} missing tensor(s) in designated shards, "
+                        f"e.g. {missing[0]!r} -> {weight_map[missing[0]]!r}"
+                    )
+        except BaseException:
+            self.close()
+            raise
 
     def keys(self) -> list[str]:
         return sorted(self.index.keys())
@@ -225,19 +320,26 @@ class SafetensorsReader:
 
     def read_raw_bf16_or_f32(self, name: str) -> tuple[str, tuple[int, ...], bytes]:
         sname, base, dtype, shape, o0, o1 = self.index[name]
+        want = o1 - o0
         fh = self.files[sname]
         fh.seek(base + o0)
-        return dtype, shape, fh.read(o1 - o0)
+        raw = fh.read(want)
+        if len(raw) != want:
+            raise IOError(f"Short read for tensor {name!r} in {sname}: got {len(raw)}B, want {want}B")
+        return dtype, shape, raw
 
     def read_f32(self, name: str) -> np.ndarray:
         dtype, shape, raw = self.read_raw_bf16_or_f32(name)
         if dtype == "BF16":
-            return bf16_bytes_to_f32(raw, shape)
-        if dtype == "F32":
-            return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
-        if dtype == "F16":
-            return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape).copy()
-        raise ValueError(f"Unsupported safetensors dtype {dtype} for {name}")
+            arr = bf16_bytes_to_f32(raw, shape)
+        elif dtype == "F32":
+            arr = np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
+        elif dtype == "F16":
+            arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(shape).copy()
+        else:
+            raise ValueError(f"Unsupported safetensors dtype {dtype} for {name}")
+        assert_finite(arr, name)
+        return arr
 
     def close(self) -> None:
         for fh in self.files.values():
@@ -322,46 +424,54 @@ class GgufWriter:
             offsets.append(cur_off)
             cur_off += len(payload)
 
-        with open(tmp_path, "wb") as f:
-            f.write(GGUF_MAGIC)
-            f.write(struct.pack("<IQQ", GGUF_VERSION, len(self.tensors), len(self.kvs)))
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(GGUF_MAGIC)
+                f.write(struct.pack("<IQQ", GGUF_VERSION, len(self.tensors), len(self.kvs)))
 
-            for key, vtype, val in self.kvs:
-                f.write(self._pack_str(key))
-                f.write(struct.pack("<I", vtype))
-                f.write(self._pack_kv_val(vtype, val))
+                for key, vtype, val in self.kvs:
+                    f.write(self._pack_str(key))
+                    f.write(struct.pack("<I", vtype))
+                    f.write(self._pack_kv_val(vtype, val))
 
-            for (name, dims, gtype, _), off in zip(self.tensors, offsets):
-                f.write(self._pack_str(name))
-                f.write(struct.pack("<I", len(dims)))
-                for d in dims:
-                    f.write(struct.pack("<Q", int(d)))
-                f.write(struct.pack("<IQ", gtype, off))
+                for (name, dims, gtype, _), off in zip(self.tensors, offsets):
+                    f.write(self._pack_str(name))
+                    f.write(struct.pack("<I", len(dims)))
+                    for d in dims:
+                        f.write(struct.pack("<Q", int(d)))
+                    f.write(struct.pack("<IQ", gtype, off))
 
-            pos = f.tell()
-            rem = pos % self.alignment
-            if rem != 0:
-                f.write(b"\x00" * (self.alignment - rem))
+                pos = f.tell()
+                rem = pos % self.alignment
+                if rem != 0:
+                    f.write(b"\x00" * (self.alignment - rem))
 
-            data_written = 0
-            for (_, _, _, payload), off in zip(self.tensors, offsets):
-                if off > data_written:
-                    f.write(b"\x00" * (off - data_written))
-                    data_written = off
-                f.write(payload)
-                data_written += len(payload)
+                data_written = 0
+                for (_, _, _, payload), off in zip(self.tensors, offsets):
+                    if off > data_written:
+                        f.write(b"\x00" * (off - data_written))
+                        data_written = off
+                    f.write(payload)
+                    data_written += len(payload)
 
-            f.flush()
-            os.fsync(f.fileno())
+                f.flush()
+                os.fsync(f.fileno())
 
-        os.replace(tmp_path, self.out_path)
+            os.replace(tmp_path, self.out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def encode_weight(arr: np.ndarray, target_type: int) -> tuple[int, bytes]:
+    assert_finite(arr, "encode_weight input")
     if target_type == GGML_TYPE_F32:
         return GGML_TYPE_F32, np.ascontiguousarray(arr, dtype="<f4").tobytes()
     if target_type == GGML_TYPE_F16:
-        return GGML_TYPE_F16, np.ascontiguousarray(arr, dtype="<f2").tobytes()
+        with np.errstate(over="ignore", invalid="ignore"):
+            f16 = np.ascontiguousarray(arr, dtype="<f2")
+        assert_finite(f16, "f16 weight")
+        return GGML_TYPE_F16, f16.tobytes()
     if target_type == GGML_TYPE_BF16:
         return GGML_TYPE_BF16, f32_to_bf16_bytes(arr)
     if target_type == GGML_TYPE_Q8_0:
@@ -532,16 +642,12 @@ def build_llm_gguf(
     hf_dir: Path,
     out_path: Path,
     llm_type: str,
-    thinking_default: bool,
 ) -> None:
     cfg = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
     tcfg = cfg["text_config"]
     tj = json.loads((hf_dir / "tokenizer.json").read_text(encoding="utf-8"))
     ct_path = hf_dir / "chat_template.jinja"
     chat_template = ct_path.read_text(encoding="utf-8") if ct_path.exists() else ""
-    if chat_template and not thinking_default:
-        # Match official openbmb/MiniCPM-V-4.7-1B-gguf default: non-thinking unless enable_thinking=true
-        pass  # chat_template.jinja already defaults to <think>\n\n</think>\n\n unless enable_thinking is true
 
     vocab_size = int(tcfg["vocab_size"])
     nl = int(tcfg["num_hidden_layers"])
@@ -665,17 +771,24 @@ def build_llm_gguf(
         gtype, payload = encode_weight(arr, target_type)
         w.add_tensor(gguf_name, gguf_dims_from_shape(arr.shape), gtype, payload)
 
-    # Token embedding & LM head
+    # Token embedding & LM head (respect tie_word_embeddings when lm_head.weight is absent)
+    tie_word_embeddings = bool(tcfg.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False)))
     emb = reader.read_f32("model.language_model.embed_tokens.weight")
     emit_arr("token_embd.weight", emb, pick_type("token_embd.weight"))
-    del emb
 
     out_norm = reader.read_f32("model.language_model.norm.weight") + 1.0
+    assert_finite(out_norm, "output_norm.weight")
     emit_arr("output_norm.weight", out_norm, GGML_TYPE_F32)
 
-    lm_head = reader.read_f32("lm_head.weight")
+    if reader.has("lm_head.weight"):
+        lm_head = reader.read_f32("lm_head.weight")
+    elif tie_word_embeddings:
+        lm_head = emb
+    else:
+        raise KeyError("Missing lm_head.weight and tie_word_embeddings is False")
     emit_arr("output.weight", lm_head, pick_type("output.weight"))
     del lm_head
+    del emb
 
     layer_types = tcfg.get("layer_types")
     for l in range(nl):
@@ -700,7 +813,10 @@ def build_llm_gguf(
         else:
             # GDN linear attention: A_log -> -exp(A_log), conv1d squeezed [C, 4], norm already 1-centered!
             a_log = reader.read_f32(f"{p}.linear_attn.A_log")
-            emit_arr(f"blk.{l}.ssm_a", -np.exp(a_log), GGML_TYPE_F32)
+            with np.errstate(over="ignore", invalid="ignore"):
+                ssm_a = -np.exp(a_log)
+            assert_finite(ssm_a, f"blk.{l}.ssm_a")
+            emit_arr(f"blk.{l}.ssm_a", ssm_a, GGML_TYPE_F32)
             emit_arr(f"blk.{l}.ssm_dt.bias", reader.read_f32(f"{p}.linear_attn.dt_bias"), GGML_TYPE_F32)
             conv1d = reader.read_f32(f"{p}.linear_attn.conv1d.weight").squeeze(1)  # [6144, 4]
             emit_arr(f"blk.{l}.ssm_conv1d.weight", conv1d, GGML_TYPE_F32)
@@ -736,18 +852,20 @@ def main() -> int:
     ap.add_argument("--downsample", choices=("16x", "4x"), default="16x", help="Vision downsample mode (16x or 4x)")
     ap.add_argument("--llm-out", type=Path, default=None, help="Output path for LLM GGUF")
     ap.add_argument("--llm-type", choices=("f32", "f16", "bf16", "q8_0", "q4_k_m"), default="q8_0", help="LLM weight type")
-    ap.add_argument("--thinking", action="store_true", help="Mark thinking mode in output metadata")
     args = ap.parse_args()
 
     if args.mmproj_out is None and args.llm_out is None:
         ap.error("Specify at least one of --mmproj-out or --llm-out")
+    if args.mmproj_out is not None and args.llm_out is not None:
+        if args.mmproj_out.resolve() == args.llm_out.resolve():
+            ap.error("--mmproj-out and --llm-out must resolve to distinct paths")
 
     reader = SafetensorsReader(args.hf_dir)
     try:
         if args.mmproj_out is not None:
             build_mmproj_gguf(reader, args.hf_dir, args.mmproj_out, args.mmproj_type, args.downsample)
         if args.llm_out is not None:
-            build_llm_gguf(reader, args.hf_dir, args.llm_out, args.llm_type, args.thinking)
+            build_llm_gguf(reader, args.hf_dir, args.llm_out, args.llm_type)
     finally:
         reader.close()
     return 0

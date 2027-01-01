@@ -2042,18 +2042,47 @@ static int run_vision_target_json(const BenchTarget *bt, const char *root, int r
         tripi_engine_reset(eng);
         int32_t *mrope_pos = NULL;
         int32_t mrope_delta = 0;
-        if (mprep.vis_arch == 6 /* TRIPI_VIS_ARCH_MINICPMV47 */ &&
-            tripi_mm_compute_canvas_mrope(tok, &mprep, prompt_ids, n_prompt_toks,
-                                          &mrope_pos, &mrope_delta) == 0 && mrope_pos) {
+        if (mprep.vis_arch == 6 /* TRIPI_VIS_ARCH_MINICPMV47 */) {
             int32_t sec[3] = { 11, 11, 10 };
-            const TriPiGgufKv *ks = tripi_gguf_arch_kv(tripi_engine_gguf(eng), "rope.dimension_sections");
-            if (ks && ks->vtype == TRIPI_GGUF_TYPE_ARRAY && ks->v.arr.count >= 3u) {
-                int32_t s0 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 0);
-                int32_t s1 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 1);
-                int32_t s2 = (int32_t)tripi_gguf_arr_i64(&ks->v.arr, 2);
-                if (s0 > 0 && s1 > 0 && s2 > 0) { sec[0] = s0; sec[1] = s1; sec[2] = s2; }
+            const TriPiGguf *eg = tripi_engine_gguf(eng);
+            int64_t rot_dim = eg ? tripi_gguf_arch_i64(eg, "rope.dimension_count", 0) : 0;
+            if (rot_dim <= 0 && eg) rot_dim = tripi_gguf_arch_i64(eg, "attention.key_length", 0);
+            int64_t half_lim = (rot_dim > 0) ? (rot_dim / 2) : 256;
+            if (half_lim > 256) half_lim = 256;
+            bool sec_ok = (half_lim > 0);
+            const TriPiGgufKv *ks = eg ? tripi_gguf_arch_kv(eg, "rope.dimension_sections") : NULL;
+            if (ks) {
+                if (ks->vtype != TRIPI_GGUF_TYPE_ARRAY || ks->v.arr.count < 3u) {
+                    sec_ok = false;
+                } else {
+                    int64_t s0 = tripi_gguf_arr_i64(&ks->v.arr, 0);
+                    int64_t s1 = tripi_gguf_arr_i64(&ks->v.arr, 1);
+                    int64_t s2 = tripi_gguf_arr_i64(&ks->v.arr, 2);
+                    if (s0 <= 0 || s1 <= 0 || s2 <= 0 ||
+                        s0 > half_lim || s1 > half_lim || s2 > half_lim ||
+                        s0 + s1 + s2 > half_lim) {
+                        sec_ok = false;
+                    } else {
+                        sec[0] = (int32_t)s0; sec[1] = (int32_t)s1; sec[2] = (int32_t)s2;
+                    }
+                }
+            } else if ((int64_t)sec[0] + (int64_t)sec[1] + (int64_t)sec[2] > half_lim) {
+                sec_ok = false;
             }
-            (void)tripi_engine_set_mrope(eng, mrope_pos, n_prompt_toks, mrope_delta, sec);
+            if (!sec_ok ||
+                tripi_mm_compute_canvas_mrope(tok, &mprep, prompt_ids, n_prompt_toks,
+                                              &mrope_pos, &mrope_delta) != 0 || !mrope_pos ||
+                tripi_engine_set_mrope(eng, mrope_pos, n_prompt_toks, mrope_delta, sec) != 0) {
+                fprintf(stderr, "[bench] ERR  %-28s Canvas M-RoPE setup/install failed\n", bt->id);
+                tripi_engine_clear_mrope(eng);
+                free(mrope_pos);
+                free(prompt_ids);
+                free(prompt_embeds);
+                tripi_mm_prepared_free(&mprep);
+                tripi_mm_close(mm);
+                tripi_engine_destroy(eng);
+                return -1;
+            }
         }
         TriPiGenStats st;
         memset(&st, 0, sizeof(st));

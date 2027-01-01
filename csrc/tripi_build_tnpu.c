@@ -230,6 +230,11 @@ static int emit_rms_pack_cl(int c, int nrb, int real, bool compact, int ks,
 
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
+    if (rc != 0) {
+        free(*out_desc);
+        *out_desc = NULL;
+        *out_desc_len = 0;
+    }
     return rc;
 }
 
@@ -278,6 +283,10 @@ static void sb_append_had_sw_block_body(TriPiV3Sb *sb, int up_off) {
 static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_hadamard, int ks,
                           TriPiV3Image *out_img, uint8_t **out_desc, size_t *out_desc_len,
                           char *err, size_t err_cap) {
+    if (down_hadamard && ks == 8) {
+        snprintf(err, err_cap, "down_hadamard is unsupported with dense-q8 (ks=8)");
+        return -1;
+    }
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 12288);
     sb_append_v3_prelude(&sb);
@@ -475,6 +484,11 @@ static int emit_swiglu_cl(int m_dim, int nrb, int real, bool compact, bool down_
 
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
+    if (rc != 0) {
+        free(*out_desc);
+        *out_desc = NULL;
+        *out_desc_len = 0;
+    }
     return rc;
 }
 
@@ -578,6 +592,11 @@ static int emit_rows_unpack_cl(int c, int nrb, int real, bool compact,
 
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
+    if (rc != 0) {
+        free(*out_desc);
+        *out_desc = NULL;
+        *out_desc_len = 0;
+    }
     return rc;
 }
 
@@ -656,6 +675,10 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
     if (!is_f16_sc) {
         fprintf(stderr, "tripi-build-tnpu: Dense-27B TNPU0002 VLIW kernels require tscale=f16 (meta.json has tscale='%s'); "
                         "repack with --tscale f16 (the default)\n", tstr_copy);
+        return -1;
+    }
+    if (is_q8 && down_had) {
+        fprintf(stderr, "tripi-build-tnpu: down_hadamard is unsupported with Dense-27B fmt='q8'\n");
         return -1;
     }
     if (nl64 <= 0 || nl64 > 1024 ||
@@ -804,7 +827,7 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
         gdescs[gi].bid_wo_out = bid_wo_out;
 
         /* Compile kernels for geometry m */
-        TriPiV3Image img_rms_h, img_sw, img_un_h, img_gemm;
+        TriPiV3Image img_rms_h = {0}, img_sw = {0}, img_un_h = {0}, img_gemm = {0};
         uint8_t *d_rms_h = NULL, *d_sw = NULL, *d_un_h = NULL, *d_gemm = NULL;
         size_t dl_rms_h = 0, dl_sw = 0, dl_un_h = 0, dl_gemm = 0;
 
@@ -814,6 +837,9 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
             tripi_v3_build_gemm_gs(gfmt, gemm_ks, 3, nrb, rows_g, (uint32_t)cs_bytes, true, &img_gemm, err, sizeof(err)) != 0 ||
             tripi_v3_gemm_gs_descs(gfmt, gemm_ks, 3, rows_g, true, &d_gemm, &dl_gemm) != 0) {
             fprintf(stderr, "tripi-build-tnpu: compile M=%d failed: %s\n", m, err);
+            tripi_v3_image_free(&img_rms_h); tripi_v3_image_free(&img_sw);
+            tripi_v3_image_free(&img_un_h);  tripi_v3_image_free(&img_gemm);
+            free(d_rms_h); free(d_sw); free(d_un_h); free(d_gemm);
             tripi_v3_bundle_destroy(b);
             return -1;
         }
@@ -832,9 +858,10 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
 
         int32_t iid_un_ap = -1, bid_d_unap = -1;
         if (an_m > 0) {
-            TriPiV3Image img_un_ap; uint8_t *d_un_ap = NULL; size_t dl_un_ap = 0;
+            TriPiV3Image img_un_ap = {0}; uint8_t *d_un_ap = NULL; size_t dl_un_ap = 0;
             if (emit_rows_unpack_cl(an_m, nrb, m, compact, &img_un_ap, &d_un_ap, &dl_un_ap, err, sizeof(err)) != 0) {
                 fprintf(stderr, "tripi-build-tnpu: compile attn unpack M=%d failed: %s\n", m, err);
+                tripi_v3_image_free(&img_un_ap); free(d_un_ap);
                 tripi_v3_bundle_destroy(b); return -1;
             }
             iid_un_ap  = tripi_v3_bundle_add_image(b, &img_un_ap, false);
@@ -844,10 +871,12 @@ static int build_dense27b_tnpu(const char *cache_dir, const int *geom_list, int 
 
         int32_t iid_rms_wo = -1, bid_d_rmswo = -1, iid_un_wo = -1, bid_d_unwo = -1;
         if (has_wo) {
-            TriPiV3Image img_rwo, img_uwo; uint8_t *d_rwo = NULL, *d_uwo = NULL; size_t dl_rwo = 0, dl_uwo = 0;
+            TriPiV3Image img_rwo = {0}, img_uwo = {0}; uint8_t *d_rwo = NULL, *d_uwo = NULL; size_t dl_rwo = 0, dl_uwo = 0;
             if (emit_rms_pack_cl(wo_k, nrb, m, false, gemm_ks, &img_rwo, &d_rwo, &dl_rwo, err, sizeof(err)) != 0 ||
                 emit_rows_unpack_cl(wo_npu, nrb, m, false, &img_uwo, &d_uwo, &dl_uwo, err, sizeof(err)) != 0) {
                 fprintf(stderr, "tripi-build-tnpu: compile wo M=%d failed: %s\n", m, err);
+                tripi_v3_image_free(&img_rwo); tripi_v3_image_free(&img_uwo);
+                free(d_rwo); free(d_uwo);
                 tripi_v3_bundle_destroy(b); return -1;
             }
             iid_rms_wo  = tripi_v3_bundle_add_image(b, &img_rwo, false);
