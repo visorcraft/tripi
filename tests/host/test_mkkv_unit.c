@@ -2899,6 +2899,20 @@ static void test_mkkv_stat_verified_hydrated_first_fast_path(void) {
                &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0);
     assert(hp_bad == NULL && pst.file_read_count == 0u);
 
+    /* 2b. Zero-delta RoPE parameter & layer-geometry validation MUST fail closed on warm path cache hits too! */
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, -1, 1e6, &good_pins, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, NAN, &good_pins, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 514, 1e6, &good_pins, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+
     /* 3. strict_disk_reverify=true (and env var) forces full re-read + re-hash! */
     TriPiMkkvPathLoadOpts strict_opts;
     memset(&strict_opts, 0, sizeof(strict_opts));
@@ -3038,14 +3052,668 @@ static void test_mkkv_stat_verified_hydrated_first_fast_path(void) {
     printf("ok stat-verified hydrated-first path fast path (ASan+TSan)\n");
 }
 
+static uint32_t ref_crc32_ieee_bitwise(const uint8_t *p, size_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < n; i++) {
+        c ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+    }
+    return c ^ 0xFFFFFFFFu;
+}
+
+static void test_crc32_unaligned_and_multi_kib_parity(void) {
+    assert(tripi_mkkv_crc32(NULL, 0u) == 0u);
+    assert(tripi_mkkv_crc32((const uint8_t *)"", 0u) == 0u);
+    assert(tripi_mkkv_crc32((const uint8_t *)"123456789", 9u) == 0xCBF43926u);
+
+    uint8_t buf[128];
+    for (size_t i = 0u; i < sizeof(buf); i++) {
+        buf[i] = (uint8_t)((i * 73u + 19u) ^ (i >> 2));
+    }
+    for (size_t off = 0u; off < 8u; off++) {
+        for (size_t len = 0u; len <= 63u; len++) {
+            uint32_t got = tripi_mkkv_crc32(buf + off, len);
+            uint32_t ref = ref_crc32_ieee_bitwise(buf + off, len);
+            assert(got == ref);
+        }
+    }
+
+    const size_t big_n = 65537u;
+    uint8_t *big = (uint8_t *)malloc(big_n + 8u);
+    assert(big != NULL);
+    for (size_t i = 0u; i < big_n + 8u; i++) {
+        big[i] = (uint8_t)((i * 131u + 37u) ^ (i >> 5));
+    }
+    assert(tripi_mkkv_crc32(big + 3u, big_n) == ref_crc32_ieee_bitwise(big + 3u, big_n));
+    free(big);
+    printf("ok IEEE-802.3 CRC32 parity (NULL/empty + offsets 0..7 x len 0..63 + 64KiB unaligned)\n");
+}
+
+static uint8_t *read_file_all_test(const char *path, size_t *out_len) {
+    *out_len = 0u;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(f); return NULL; }
+    if (sz > 0 && fread(buf, 1u, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static void sha256_update_f32_le(TriPiSha256 *ctx, const float *vals, size_t n) {
+    uint8_t tmp[256];
+    size_t i = 0u;
+    while (i < n) {
+        size_t chunk = n - i;
+        if (chunk > 64u) chunk = 64u;
+        for (size_t j = 0u; j < chunk; j++) {
+            uint32_t u = 0u;
+            memcpy(&u, &vals[i + j], sizeof(u));
+            put_u32_le(tmp + j * 4u, u);
+        }
+        tripi_sha256_update(ctx, tmp, chunk * 4u);
+        i += chunk;
+    }
+}
+
+static void test_v120_fwht_swar_mla_and_conformance(void) {
+    char err[256] = {0};
+
+    /* 1. Zero-borrow SWAR int4_g32 unpack exhaustively verified across all 256 packed byte values. */
+    {
+        uint16_t lids[1] = { 0u };
+        uint16_t hds[1]  = { 512u };
+        uint8_t  qs[1]   = { 3u }; /* int4_g32 */
+        uint16_t zeros[512] = {0};
+        const uint16_t *sk[1] = { zeros };
+        const uint16_t *sv[1] = { zeros };
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lids, hds, 1u, qs, 1u, 1u, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        uint8_t *kd = (uint8_t *)mp.layers[0].k_data;
+        uint8_t *ks = (uint8_t *)mp.layers[0].k_scales_f16;
+        for (size_t b = 0u; b < 256u; b++) kd[b] = (uint8_t)b;
+        for (size_t g = 0u; g < 16u; g++) put_u16_le(ks + g * 2u, tripi_mkkv_f32_to_f16_bits(0.5f));
+        float out_k[512], out_v[512];
+        assert(tripi_mkkv_dequant_layer_to_f32(&mp, 0u, out_k, out_v, 512u, err, sizeof(err)) == 0);
+        for (size_t b = 0u; b < 256u; b++) {
+            int lo = (int)((b & 0x0Fu) >= 8u ? (int)(b & 0x0Fu) - 16 : (int)(b & 0x0Fu));
+            int hi = (int)(((b >> 4) & 0x0Fu) >= 8u ? (int)((b >> 4) & 0x0Fu) - 16 : (int)((b >> 4) & 0x0Fu));
+            assert(out_k[b * 2u]     == (float)lo * 0.5f);
+            assert(out_k[b * 2u + 1] == (float)hi * 0.5f);
+        }
+        free(blob);
+    }
+
+    /* 2. Canonical Sylvester FWHT H_d and MLA block-FWHT (H_512 (+) I_64) invariants. */
+    {
+        static const size_t dims[] = { 32u, 64u, 128u, 256u, 512u, 1024u };
+        float x[1024], y[1024], hx[1024], hy[1024], back[1024];
+        for (size_t di = 0u; di < sizeof(dims) / sizeof(dims[0]); di++) {
+            size_t d = dims[di];
+            double dot_xy = 0.0, dot_h = 0.0;
+            for (size_t i = 0u; i < d; i++) {
+                x[i] = sinf((float)i * 0.173f) * 3.0f + ((i == 7u) ? 25.0f : 0.0f);
+                y[i] = cosf((float)i * 0.211f) * 2.0f;
+                dot_xy += (double)x[i] * (double)y[i];
+            }
+            assert(tripi_mkkv_fwht_f32_rows(x, 1u, d, hx) == 0);
+            assert(tripi_mkkv_fwht_f32_rows(y, 1u, d, hy) == 0);
+            for (size_t i = 0u; i < d; i++) dot_h += (double)hx[i] * (double)hy[i];
+            assert(fabs(dot_xy - dot_h) < 1e-3);
+            assert(tripi_mkkv_fwht_f32_rows(hx, 1u, d, back) == 0);
+            for (size_t i = 0u; i < d; i++) assert(fabsf(back[i] - x[i]) < 1e-4f);
+            /* In-place alias matches out-of-place bit-for-bit. */
+            memcpy(back, x, d * sizeof(float));
+            assert(tripi_mkkv_fwht_f32_rows(back, 1u, d, back) == 0);
+            assert(memcmp(back, hx, d * sizeof(float)) == 0);
+        }
+        /* Reject non-power-of-2, too-small, partial overlap, and NaN atomically. */
+        assert(tripi_mkkv_fwht_f32_rows(x, 1u, 16u, hx) != 0);
+        assert(tripi_mkkv_fwht_f32_rows(x, 1u, 96u, hx) != 0);
+        assert(tripi_mkkv_fwht_f32_rows(x, 1u, 64u, x + 1) != 0);
+        float save0 = x[0];
+        x[63] = NAN;
+        assert(tripi_mkkv_fwht_f32_rows(x, 1u, 64u, x) != 0);
+        assert(x[0] == save0);
+
+        /* H_512 (+) I_64: [0..512) self-inverse, [512..576) preserved BIT-FOR-BIT (including -0.0f). */
+        float mla_in[576], mla_rot[576], mla_back[576];
+        for (size_t i = 0u; i < 576u; i++) {
+            mla_in[i] = (i == 512u) ? -0.0f : (sinf((float)i * 0.071f) * 2.5f);
+        }
+        assert(tripi_mkkv_fwht_block512_f32_rows(mla_in, 1u, mla_rot) == 0);
+        assert(memcmp(mla_rot + 512u, mla_in + 512u, 64u * sizeof(float)) == 0);
+        assert(tripi_mkkv_fwht_block512_f32_rows(mla_rot, 1u, mla_back) == 0);
+        for (size_t i = 0u; i < 512u; i++) assert(fabsf(mla_back[i] - mla_in[i]) < 1e-4f);
+        assert(memcmp(mla_back + 512u, mla_in + 512u, 64u * sizeof(float)) == 0);
+    }
+
+    /* 3. v1.2.0 layer_quant_id 4..=5 (FA4 + generic_global) encode/parse/validate/dequant+RoPE round-trip. */
+    {
+        const uint32_t n_tok = 4u;
+        const uint16_t nkv = 2u, hd = 512u;
+        const size_t n_el = (size_t)n_tok * nkv * hd;
+        uint16_t *ks[4], *vs[4];
+        for (int li = 0; li < 4; li++) {
+            ks[li] = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+            vs[li] = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+            assert(ks[li] && vs[li]);
+            for (size_t e = 0u; e < n_el; e++) {
+                float fk = sinf((float)(e + (size_t)li * 19u) * 0.031f) * 1.5f;
+                float fv = cosf((float)(e + (size_t)li * 23u) * 0.027f) * 1.5f;
+                if ((e % hd) == 13u) fv *= 8.0f; /* heavy-tailed V channel outlier */
+                ks[li][e] = tripi_mkkv_f32_to_f16_bits(fk);
+                vs[li][e] = tripi_mkkv_f32_to_f16_bits(fv);
+            }
+        }
+        const uint8_t lqs[4] = { 4u, 5u, 4u, 2u }; /* k8_v4_fwht, k4_v4_fwht, k8_v4_fwht, int8_g32 */
+        const uint16_t *kc[4] = { ks[0], ks[1], ks[2], ks[3] };
+        const uint16_t *vc[4] = { vs[0], vs[1], vs[2], vs[3] };
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        assert(tripi_mkkv_encode_v2_from_f16_layers(
+                   TRIPI_MKKV_SCOPE_FA_5_11_17_23, lqs, nkv, n_tok, kc, vc,
+                   &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_delta(&mp, 64, 0, 128, 1e6, err, sizeof(err)) == 0);
+        assert(mp.layers[0].quant == TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT);
+        assert(mp.layers[0].k_len == n_el && mp.layers[0].v_len == n_el / 2u);
+        assert(mp.layers[1].quant == TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT);
+        assert(mp.layers[1].k_len == n_el / 2u && mp.layers[1].v_len == n_el / 2u);
+
+        TriPiMkkvPageSummary sum;
+        tripi_mkkv_summarize_parsed(&mp, &sum);
+        assert(sum.quant_mask == (uint8_t)(TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT |
+                                           TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT |
+                                           TRIPI_MKKV_QUANT_MASK_INT8_G32));
+        assert(strcmp(tripi_mkkv_quant_name(TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT), "k_int8_v_int4_g32_fwht") == 0);
+        assert(strcmp(tripi_mkkv_quant_name(TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT), "k_int4_v_int4_g32_fwht") == 0);
+
+        uint16_t *kr = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        uint16_t *vr = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+        assert(kr && vr);
+        for (int li = 0; li < 4; li++) {
+            assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[li], n_tok, nkv, kr, vr,
+                                                   (int32_t)n_tok, 0, 64, 128, 1e6,
+                                                   err, sizeof(err)) == 0);
+        }
+        /* Reject MLA quant IDs 6/7 on non-MLA scope. */
+        const uint8_t bad_lqs[4] = { 6u, 6u, 6u, 6u };
+        uint8_t *bad_b = NULL;
+        size_t bad_l = 0u;
+        assert(tripi_mkkv_encode_v2_from_f16_layers(
+                   TRIPI_MKKV_SCOPE_FA_5_11_17_23, bad_lqs, nkv, n_tok, kc, vc,
+                   &bad_b, &bad_l, err, sizeof(err)) != 0);
+
+        free(kr); free(vr); free(blob);
+        for (int li = 0; li < 4; li++) { free(ks[li]); free(vs[li]); }
+    }
+
+    /* 4. v1.2.0 scope_id=9 (generic_mla) + layer_quant_id 6/7 encode, parse, validate, dequant, hydrate & negatives. */
+    {
+        const uint16_t lids[2] = { 0u, 1u };
+        const uint16_t hds[2]  = { 512u, 576u };
+        const uint8_t  lqs[2]  = { 6u, 7u }; /* mla_int4_g32_fwht, mla_int4_g32_fwht_b512 */
+        const uint32_t n_tok   = 4u;
+        uint16_t *k0 = (uint16_t *)calloc(n_tok * 512u, sizeof(uint16_t));
+        uint16_t *k1 = (uint16_t *)calloc(n_tok * 576u, sizeof(uint16_t));
+        assert(k0 && k1);
+        for (size_t i = 0u; i < n_tok * 512u; i++) k0[i] = tripi_mkkv_f32_to_f16_bits(sinf((float)i * 0.043f) * 2.0f);
+        for (size_t i = 0u; i < n_tok * 576u; i++) k1[i] = tripi_mkkv_f32_to_f16_bits(cosf((float)i * 0.037f) * 2.0f);
+        const uint16_t *sk[2] = { k0, k1 };
+
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(
+                   lids, hds, 2u, lqs, 1u, n_tok, sk, &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(mp.scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA);
+        assert(!tripi_mkkv_scope_has_local(mp.scope_id));
+        assert(strcmp(tripi_mkkv_scope_name(mp.scope_id), "generic_mla") == 0);
+        assert(strcmp(tripi_mkkv_quant_name(TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT), "mla_int4_g32_fwht") == 0);
+        assert(strcmp(tripi_mkkv_quant_name(TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512), "mla_int4_g32_fwht_b512") == 0);
+        assert(mp.layers[0].v_data == NULL && mp.layers[0].v_len == 0u && mp.layers[0].v_scales_len == 0u);
+        assert(mp.layers[1].v_data == NULL && mp.layers[1].v_len == 0u && mp.layers[1].v_scales_len == 0u);
+        assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_delta(&mp, 16, 0, 128, 1e6, err, sizeof(err)) != 0);
+
+        /* Dequant F32 & F16 require NULL V plane on MLA; non-NULL V must fail closed. */
+        float fk[4u * 576u], fv_dummy[4u * 576u];
+        assert(tripi_mkkv_dequant_layer_to_f32(&mp, 0u, fk, fv_dummy, 4u * 512u, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_dequant_layer_to_f32(&mp, 0u, fk, NULL, 4u * 512u, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_dequant_layer_to_f32(&mp, 1u, fk, NULL, 4u * 576u, err, sizeof(err)) == 0);
+
+        uint16_t hk[4u * 576u], hv_dummy[4u * 576u];
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk, hv_dummy, (int32_t)n_tok, 0, 0, 0, 1e6, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk, NULL, (int32_t)n_tok, 0, 0, 0, 1e6, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk, NULL, (int32_t)n_tok, 0, 16, 64, 1e6, err, sizeof(err)) != 0);
+
+        /* Hydrated cache 1-plane MLA support. */
+        TriPiMkkvCache *mc = tripi_mkkv_cache_create(4u * 1024u * 1024u, 8u);
+        assert(mc != NULL);
+        assert(tripi_mkkv_cache_put(mc, "t-mla", "mla_page", blob, blen, n_tok, false) == TRIPI_MKKV_CACHE_OK);
+        TriPiMkkvHydratedPage *hp = NULL;
+        bool was_hit = false;
+        assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                   mc, "t-mla", blob, blen, 0, 0, 0, 1e6, NULL, &hp, &was_hit, err, sizeof(err)) == 0);
+        assert(hp != NULL && !was_hit && hp->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA);
+        assert(hp->layers[0].k_f16 != NULL && hp->layers[0].v_f16 == NULL);
+        assert(hp->layers[1].k_f16 != NULL && hp->layers[1].v_f16 == NULL);
+        tripi_mkkv_cache_hydrated_release(mc, hp);
+        tripi_mkkv_cache_destroy(mc);
+
+        /* Post-FWHT FP16 overflow detection: scale=2048.0 (0x6800) fits pre-FWHT (8*2048=16384 < 65504)
+         * but constant -8 across 512 elements yields -16384 * sqrt(512) = -370727 -> overflows FP16! */
+        {
+            uint8_t *ov_blob = (uint8_t *)malloc(blen);
+            assert(ov_blob != NULL);
+            memcpy(ov_blob, blob, blen);
+            TriPiMkkvParsed omp;
+            assert(tripi_mkkv_parse(ov_blob, blen, &omp, err, sizeof(err)) == 0);
+            memset((uint8_t *)omp.layers[0].k_data, 0x88u, omp.layers[0].k_len); /* all -8 nibbles */
+            for (size_t g = 0u; g < omp.layers[0].k_scales_len / 2u; g++) {
+                put_u16_le((uint8_t *)omp.layers[0].k_scales_f16 + g * 2u, 0x6800u); /* 2048.0 */
+            }
+            assert(tripi_mkkv_validate_numeric(&omp, err, sizeof(err)) != 0);
+            free(ov_blob);
+        }
+
+        /* Reject bad quant/head_dim combos on generic_mla. */
+        uint8_t *bad_b = NULL;
+        size_t bad_l = 0u;
+        const uint8_t bad_q4[2] = { 4u, 4u };
+        const uint8_t bad_q8[2] = { 8u, 8u };
+        const uint16_t bad_hd96[2] = { 96u, 576u };
+        const uint16_t bad_hd512[2] = { 512u, 512u };
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(lids, hds, 2u, bad_q4, 1u, n_tok, sk, &bad_b, &bad_l, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(lids, hds, 2u, bad_q8, 1u, n_tok, sk, &bad_b, &bad_l, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(lids, bad_hd96, 2u, lqs, 1u, n_tok, sk, &bad_b, &bad_l, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(lids, bad_hd512, 2u, lqs, 1u, n_tok, sk, &bad_b, &bad_l, err, sizeof(err)) != 0);
+
+        free(blob);
+        free(k0);
+        free(k1);
+    }
+
+    /* 4b. Atomic DMA target ring_bytes capacity enforcement (MLA + 2-plane + offset-pushed). */
+    {
+        /* MLA (scope_id=9, quant=6): 1 token * 1 head * 32 hd = 64 bytes required; reject ring_bytes=62. */
+        uint16_t k_src[32];
+        for (size_t i = 0u; i < 32u; i++) k_src[i] = tripi_mkkv_f32_to_f16_bits((float)((int)i - 16) * 0.125f);
+        const uint16_t *sk[1] = { k_src };
+        const uint16_t lid[1] = { 1u };
+        const uint16_t hd[1]  = { 32u };
+        const uint8_t  lq[1]  = { 6u };
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(
+                   lid, hd, 1u, lq, 1u, 1u, sk, &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        uint16_t dst_k[64];
+        memset(dst_k, 0xAB, sizeof(dst_k));
+        TriPiMkkvLayerDmaTarget tg_small = { dst_k, NULL, 1, 62u };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(
+                   &mp, &tg_small, 0, 0, 0, 1e6, NULL, err, sizeof(err)) != 0);
+        for (size_t i = 0u; i < 64u; i++) assert(dst_k[i] == 0xABABu);
+        TriPiMkkvLayerDmaTarget tg_exact = { dst_k, NULL, 1, 64u };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(
+                   &mp, &tg_exact, 0, 0, 0, 1e6, NULL, err, sizeof(err)) == 0);
+        assert(dst_k[32] == 0xABABu);
+        free(blob);
+
+        /* 2-plane (scope_id=8, quant=4): 64 bytes required at offset 0, 128 bytes at offset 1. */
+        uint16_t v_src[32];
+        for (size_t i = 0u; i < 32u; i++) v_src[i] = tripi_mkkv_f32_to_f16_bits((float)((int)i - 10) * 0.25f);
+        const uint16_t *sv[1] = { v_src };
+        const uint8_t  lq4[1] = { 4u };
+        blob = NULL;
+        blen = 0u;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lid, hd, 1u, lq4, 1u, 1u, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        uint16_t dst_v[64];
+        memset(dst_k, 0xCD, sizeof(dst_k));
+        memset(dst_v, 0xEF, sizeof(dst_v));
+        TriPiMkkvLayerDmaTarget tg2_small = { dst_k, dst_v, 2, 62u };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(
+                   &mp, &tg2_small, 0, 0, 16, 1e6, NULL, err, sizeof(err)) != 0);
+        for (size_t i = 0u; i < 64u; i++) assert(dst_k[i] == 0xCDCDu && dst_v[i] == 0xEFEFu);
+        /* Offset=1 requires 128 bytes; ring_bytes=64 must fail without touching dst_k or dst_v. */
+        TriPiMkkvLayerDmaTarget tg2_off_small = { dst_k, dst_v, 2, 64u };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(
+                   &mp, &tg2_off_small, 1, 0, 16, 1e6, NULL, err, sizeof(err)) != 0);
+        for (size_t i = 0u; i < 64u; i++) assert(dst_k[i] == 0xCDCDu && dst_v[i] == 0xEFEFu);
+        /* Exact 128 bytes at offset=1 succeeds and leaves tail untouched. */
+        TriPiMkkvLayerDmaTarget tg2_off_ok = { dst_k, dst_v, 2, 128u };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(
+                   &mp, &tg2_off_ok, 1, 0, 16, 1e6, NULL, err, sizeof(err)) == 0);
+        free(blob);
+    }
+
+    /* 4c. Valid FWHT head_dim > 1024 (head_dim=2048 dynamic scratch path for MLA & 2-plane). */
+    {
+        const uint16_t hd2048 = 2048u;
+        const uint32_t n_tok = 2u;
+        uint16_t *k_hi = (uint16_t *)malloc((size_t)n_tok * hd2048 * sizeof(uint16_t));
+        uint16_t *v_hi = (uint16_t *)malloc((size_t)n_tok * hd2048 * sizeof(uint16_t));
+        assert(k_hi != NULL && v_hi != NULL);
+        for (size_t i = 0u; i < (size_t)n_tok * hd2048; i++) {
+            k_hi[i] = tripi_mkkv_f32_to_f16_bits(sinf((float)i * 0.017f) * 1.5f);
+            v_hi[i] = tripi_mkkv_f32_to_f16_bits(cosf((float)i * 0.023f) * 1.25f);
+        }
+        /* scope_id=9, layer_quant_id=6, head_dim=2048 */
+        const uint16_t lid[1] = { 0u };
+        const uint16_t hds[1] = { hd2048 };
+        const uint8_t  lq6[1] = { 6u };
+        const uint16_t *sk[1] = { k_hi };
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(
+                   lid, hds, 1u, lq6, 1u, n_tok, sk, &blob, &blen, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp;
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+        float *kf = (float *)malloc((size_t)n_tok * hd2048 * sizeof(float));
+        uint16_t *dk = (uint16_t *)calloc((size_t)n_tok * hd2048, sizeof(uint16_t));
+        assert(kf != NULL && dk != NULL);
+        assert(tripi_mkkv_dequant_layer_to_f32(&mp, 0u, kf, NULL, (size_t)n_tok * hd2048, err, sizeof(err)) == 0);
+        TriPiMkkvLayerDmaTarget tg_mla = { dk, NULL, (int32_t)n_tok, (size_t)n_tok * hd2048 * sizeof(uint16_t) };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(&mp, &tg_mla, 0, 0, 0, 1e6, NULL, err, sizeof(err)) == 0);
+        for (size_t i = 0u; i < (size_t)n_tok * hd2048; i++) {
+            assert(fabsf(tripi_mkkv_f16_to_f32(dk[i]) - kf[i]) < 0.02f);
+        }
+        free(blob);
+
+        /* scope_id=8, layer_quant_id=4, head_dim=2048 with delta_pos=16 & rope_dim=1280 (>1024 trig scratch!) */
+        const uint8_t lq4[1] = { 4u };
+        const uint16_t *sv[1] = { v_hi };
+        blob = NULL;
+        blen = 0u;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lid, hds, 1u, lq4, 1u, n_tok, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_validate_numeric_at_delta(&mp, 16, 0, 1280, 1e6, err, sizeof(err)) == 0);
+        uint16_t *dv = (uint16_t *)calloc((size_t)n_tok * hd2048, sizeof(uint16_t));
+        uint16_t *dk2 = (uint16_t *)calloc((size_t)(16u + n_tok) * hd2048, sizeof(uint16_t));
+        uint16_t *dv2 = (uint16_t *)calloc((size_t)(16u + n_tok) * hd2048, sizeof(uint16_t));
+        assert(dv != NULL && dk2 != NULL && dv2 != NULL);
+        TriPiMkkvLayerDmaTarget tg_2p = { dk2, dv2, (int32_t)(16u + n_tok),
+                                          (size_t)(16u + n_tok) * hd2048 * sizeof(uint16_t) };
+        assert(tripi_mkkv_dequant_layers_to_f16_atomic(&mp, &tg_2p, 16, 0, 1280, 1e6, NULL, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_rebase_proportional_rope_f32(kf, n_tok, (int)hd2048, 1280, 1e6, 16) == 0);
+        free(dv2);
+        free(dk2);
+        free(dv);
+        free(dk);
+        free(kf);
+        free(blob);
+        free(v_hi);
+        free(k_hi);
+    }
+
+    /* 4d. Wide generic non-FWHT geometries (>32768) & consistent RoPE parameter validation. */
+    {
+        /* BF16 head_dim=32769 (odd > 32768) and head_dim=65535 (max u16) + INT8_G32 head_dim=32800 */
+        const uint16_t wide_hds[3] = { 32769u, 65535u, 32800u };
+        const uint8_t  wide_qs[3]  = { 1u, 1u, 2u };
+        for (size_t wi = 0u; wi < 3u; wi++) {
+            uint16_t hd = wide_hds[wi];
+            uint16_t *ka = (uint16_t *)calloc((size_t)hd, sizeof(uint16_t));
+            uint16_t *va = (uint16_t *)calloc((size_t)hd, sizeof(uint16_t));
+            assert(ka != NULL && va != NULL);
+            ka[0] = tripi_mkkv_f32_to_f16_bits(1.5f);
+            va[0] = tripi_mkkv_f32_to_f16_bits(-0.75f);
+            ka[hd - 1u] = tripi_mkkv_f32_to_f16_bits(-2.0f);
+            va[hd - 1u] = tripi_mkkv_f32_to_f16_bits(3.25f);
+            const uint16_t *sk[1] = { ka };
+            const uint16_t *sv[1] = { va };
+            const uint16_t lid[1] = { 0u };
+            uint8_t *blob = NULL;
+            size_t blen = 0u;
+            assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                       lid, &hd, 1u, &wide_qs[wi], 1u, 1u, sk, sv, &blob, &blen, err, sizeof(err)) == 0);
+            TriPiMkkvParsed mp;
+            assert(tripi_mkkv_parse(blob, blen, &mp, err, sizeof(err)) == 0);
+            assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+            /* NoPE (rope_dim=0, delta_pos=0) preserves odd-width BF16 wire support. */
+            assert(tripi_mkkv_validate_numeric_at_delta(&mp, 0, 0, 0, 1e6, err, sizeof(err)) == 0);
+            float *kf = (float *)malloc((size_t)hd * sizeof(float));
+            float *vf = (float *)malloc((size_t)hd * sizeof(float));
+            uint16_t *dk = (uint16_t *)calloc((size_t)hd, sizeof(uint16_t));
+            uint16_t *dv = (uint16_t *)calloc((size_t)hd, sizeof(uint16_t));
+            assert(kf != NULL && vf != NULL && dk != NULL && dv != NULL);
+            assert(tripi_mkkv_dequant_layer_to_f32(&mp, 0u, kf, vf, (size_t)hd, err, sizeof(err)) == 0);
+            assert(fabsf(kf[0] - 1.5f) < 0.05f && fabsf(vf[hd - 1u] - 3.25f) < 0.05f);
+            assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[0], 1u, 1u, dk, dv, 1, 0, 0, 0, 1e6, err, sizeof(err)) == 0);
+            assert(fabsf(tripi_mkkv_f16_to_f32(dk[hd - 1u]) - (-2.0f)) < 0.05f);
+            free(dv); free(dk); free(vf); free(kf); free(blob); free(va); free(ka);
+        }
+
+        /* Consistent RoPE parameter validation across standalone helper, numeric validator & FP16 dequantizer. */
+        uint16_t ka33[33] = { 0 }, va33[33] = { 0 }, dk33[33] = { 0 }, dv33[33] = { 0 };
+        float f33[33] = { 0 };
+        const uint16_t *sk33[1] = { ka33 }, *sv33[1] = { va33 };
+        const uint16_t lid33[1] = { 0u }, hd33[1] = { 33u };
+        const uint8_t  qbf16[1] = { 1u };
+        uint8_t *blob33 = NULL;
+        size_t blen33 = 0u;
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lid33, hd33, 1u, qbf16, 1u, 1u, sk33, sv33, &blob33, &blen33, err, sizeof(err)) == 0);
+        TriPiMkkvParsed mp33;
+        assert(tripi_mkkv_parse(blob33, blen33, &mp33, err, sizeof(err)) == 0);
+        /* Odd head_dim=33 with rope_dim=2: ALL THREE reject! */
+        assert(tripi_mkkv_rebase_proportional_rope_f32(f33, 1u, 33, 2, 1e6, 1) != 0);
+        assert(tripi_mkkv_validate_numeric_at_delta(&mp33, 1, 0, 2, 1e6, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp33.layers[0], 1u, 1u, dk33, dv33, 1, 0, 1, 2, 1e6, err, sizeof(err)) != 0);
+        /* Odd head_dim=33 with rope_dim=0, delta_pos=0: wire validate/dequant accept, standalone RoPE helper rejects. */
+        assert(tripi_mkkv_rebase_proportional_rope_f32(f33, 1u, 33, 0, 1e6, 0) != 0);
+        assert(tripi_mkkv_validate_numeric_at_delta(&mp33, 0, 0, 0, 1e6, err, sizeof(err)) == 0);
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp33.layers[0], 1u, 1u, dk33, dv33, 1, 0, 0, 0, 1e6, err, sizeof(err)) == 0);
+        /* Invalid rope_dim=-1 / rope_base=NAN at delta_pos=0: ALL THREE reject! */
+        assert(tripi_mkkv_rebase_proportional_rope_f32(f33, 1u, 32, -1, NAN, 0) != 0);
+        assert(tripi_mkkv_validate_numeric_at_delta(&mp33, 0, 0, -1, NAN, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp33.layers[0], 1u, 1u, dk33, dv33, 1, 0, 0, -1, NAN, err, sizeof(err)) != 0);
+        /* Overflow guard on n_vecs * head_dim * sizeof(float) in standalone RoPE helper. */
+        assert(tripi_mkkv_rebase_proportional_rope_f32(f33, SIZE_MAX / 4u, 8, 4, 1e6, 0) != 0);
+        /* Hydrated cache MUST enforce zero-delta RoPE validation on BOTH cold and warm lookups! */
+        {
+            TriPiMkkvCache *rc = tripi_mkkv_cache_create(4u * 1024u * 1024u, 8u);
+            assert(rc != NULL);
+            TriPiMkkvHydratedPage *hp_ok = NULL, *hp_bad = NULL;
+            bool was_hit = false;
+            /* Cold rejects invalid rope_dim / rope_base / odd-hd rope_dim=2 */
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, -1, 1e6, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 0, NAN, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 2, 1e6, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            /* Valid cold hydrate (rope_dim=0, rope_base=1e6) populates warm cache */
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 0, 1e6, NULL, &hp_ok, &was_hit, err, sizeof(err)) == 0 && hp_ok && !was_hit);
+            /* Warm cache MUST ALSO reject rope_dim=-1, rope_base=NAN, odd-hd rope_dim=2, and rope_dim > head_dim! */
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, -1, 1e6, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 0, NAN, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 2, 1e6, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 64, 1e6, NULL, &hp_bad, &was_hit, err, sizeof(err)) != 0 && !hp_bad);
+            /* Valid warm hit still succeeds */
+            TriPiMkkvHydratedPage *hp_warm = NULL;
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       rc, "t-rope", blob33, blen33, 0, 0, 0, 1e6, NULL, &hp_warm, &was_hit, err, sizeof(err)) == 0 &&
+                   hp_warm == hp_ok && was_hit);
+            tripi_mkkv_cache_hydrated_release(rc, hp_warm);
+            tripi_mkkv_cache_hydrated_release(rc, hp_ok);
+            tripi_mkkv_cache_destroy(rc);
+        }
+        free(blob33);
+    }
+
+    /* 5. Official MongrelKV v1.2.0 MKKV conformance binary parity (9 positive + 20 negative) when fixture dir is present. */
+    {
+        const char *cdir = getenv("MONGRELKV_CONFORMANCE_DIR");
+        bool explicit_dir = (cdir != NULL && cdir[0] != '\0');
+        struct stat st;
+        if (!explicit_dir) {
+            if (stat("../mongrelkv/conformance/vectors.json", &st) == 0) {
+                cdir = "../mongrelkv/conformance";
+            } else if (stat("../../mongrelkv/conformance/vectors.json", &st) == 0) {
+                cdir = "../../mongrelkv/conformance";
+            }
+        }
+        if (cdir != NULL && cdir[0] != '\0') {
+            static const struct {
+                const char *id;
+                const char *rel;
+                size_t      byte_len;
+                uint32_t    crc32;
+                const char *sha256;
+                const char *deq_sha256;
+            } k_pos[] = {
+                { "mkkv_v1_bf16", "positive/mkkv_v1_bf16.mkkv", 65644u, 0x3819A644u, "9fe679fa6717f90237d722b4c6845226fe9e743cb7ab10f126a493acd37dcf0c", "3edafa604180b8ea3e0bf22231df6434fcf9f13f033877ac840e7a3bb327178f" },
+                { "mkkv_v1_int8_g32", "positive/mkkv_v1_int8_g32.mkkv", 34924u, 0xEE35FA9Du, "efdcc4e7d1e7dcb3f53cf3d2da3586ed760565e9f4cfe1cfad5d9e7828184775", "c8f03c35933af39972517d5f088f8808bdebe629590ff9cec87d268b5cc41f6c" },
+                { "mkkv_v1_int4_g32", "positive/mkkv_v1_int4_g32.mkkv", 18540u, 0xE6BE6B97u, "ef7998b261a52f80c2d79f611a502f10e2332298dbfa3e096a6732d50e0317ab", "944eae0fcc0f8cc0c19f5d815a566e2f2be8df8bf6882d8819c3fdeb458ddc9e" },
+                { "mkkv_v2_mixed_l23q8_restq4", "positive/mkkv_v2_mixed_l23q8_restq4.mkkv", 22644u, 0x4C54DC27u, "99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746", "6f893fc8f01c75b488d5d76a77c773e2e039218f7994a177664bd1a7492c1a85" },
+                { "mkkv_v1_fa_plus_22_int4", "positive/mkkv_v1_fa_plus_22_int4.mkkv", 20866u, 0x1FF72017u, "ab0def03f571a17c5ac7f38e31fd8fb8efeaaa84c22b985c87e511fce89715b5", "776648e2aadfa36917174c99a6eefdebc293136b1ff126ffd8bf74ec27009af8" },
+                { "mkkv_v2_fa_k8_v4_fwht", "positive/mkkv_v2_fa_k8_v4_fwht.mkkv", 28788u, 0x9981E5F3u, "2358ba1f61cb58d02c21c5e7e053726e082c51955c5cb2f805a060f50eaa30fa", "68184ca32ae0f0ec81ee15023e416513ae7517bd1d2a2ecdf879d3b68649ced9" },
+                { "mkkv_v2_fa_k4_v4_fwht", "positive/mkkv_v2_fa_k4_v4_fwht.mkkv", 18548u, 0x1FF5BC44u, "76266b5c15f2afb171560f5b8869872906d28627ecf88b228d6938f4e68b099f", "32666b280ead1da3542272a7c1d0f916600560678116d9acb96e8b0f3afcc201" },
+                { "mkkv_v2_mla_d512_int4_fwht", "positive/mkkv_v2_mla_d512_int4_fwht.mkkv", 2372u, 0x5CBF4BF6u, "5047759d23e4a9b2d703d1ac956080f8f650bb6b130fa5b4b84001c743eeb8e4", "7ac75ab4a13f062dc2e53349d3ecd4ce778e5e47af117c4d4ba878395afe7dd6" },
+                { "mkkv_v2_mla_d576_int4_fwht_b512", "positive/mkkv_v2_mla_d576_int4_fwht_b512.mkkv", 2660u, 0x1659B778u, "4be22341f3b326cef90f5e4e7ec81f3d719d0f4d0013a072d46f88cde7ff2a63", "374612834d0afdf254a34ccc488505c882d8cc393f7b35f1a76d71d377e6c1ea" },
+            };
+            static const struct {
+                const char *id;
+                const char *rel;
+                bool        expect_parse_fail;
+            } k_neg[] = {
+                { "mkkv_bad_version", "negative/mkkv_bad_version.mkkv", true },
+                { "mkkv_truncated_header", "negative/mkkv_truncated_header.mkkv", true },
+                { "mkkv_truncated_payload", "negative/mkkv_truncated_payload.mkkv", true },
+                { "mkkv_trailing_bytes", "negative/mkkv_trailing_bytes.mkkv", true },
+                { "mkkv_nonzero_flags", "negative/mkkv_nonzero_flags.mkkv", true },
+                { "mkkv_v2_quant_id_zero", "negative/mkkv_v2_quant_id_zero.mkkv", true },
+                { "mkkv_nan_bf16", "negative/mkkv_nan_bf16.mkkv", false },
+                { "mkkv_nan_scale", "negative/mkkv_nan_scale.mkkv", false },
+                { "mkkv_inf_scale", "negative/mkkv_inf_scale.mkkv", false },
+                { "mkkv_out_of_range_layer", "negative/mkkv_out_of_range_layer.mkkv", true },
+                { "mkkv_int8_q_min_i8", "negative/mkkv_int8_q_min_i8.mkkv", false },
+                { "mkkv_int8_neg_scale", "negative/mkkv_int8_neg_scale.mkkv", false },
+                { "mkkv_int8_neg_zero_scale", "negative/mkkv_int8_neg_zero_scale.mkkv", false },
+                { "mkkv_int8_zero_scale_nonzero_q", "negative/mkkv_int8_zero_scale_nonzero_q.mkkv", false },
+                { "mkkv_spoofed_is_global", "negative/mkkv_spoofed_is_global.mkkv", true },
+                { "mkkv_v2_fwht_unknown_quant_id", "negative/mkkv_v2_fwht_unknown_quant_id.mkkv", true },
+                { "mkkv_v2_fwht_mla_wrong_scope", "negative/mkkv_v2_fwht_mla_wrong_scope.mkkv", true },
+                { "mkkv_v2_fwht_non_pow2_hd", "negative/mkkv_v2_fwht_non_pow2_hd.mkkv", true },
+                { "mkkv_v2_fwht_b512_bad_hd", "negative/mkkv_v2_fwht_b512_bad_hd.mkkv", true },
+                { "mkkv_v2_fwht_kv_on_mla_scope", "negative/mkkv_v2_fwht_kv_on_mla_scope.mkkv", true },
+            };
+            for (size_t i = 0u; i < sizeof(k_pos) / sizeof(k_pos[0]); i++) {
+                char fpath[512];
+                snprintf(fpath, sizeof(fpath), "%s/%s", cdir, k_pos[i].rel);
+                size_t raw_len = 0u;
+                uint8_t *raw = read_file_all_test(fpath, &raw_len);
+                assert(raw != NULL);
+                assert(raw_len == k_pos[i].byte_len);
+                assert(tripi_mkkv_crc32(raw, raw_len) == k_pos[i].crc32);
+                char got_sha[TRIPI_SHA256_HEX];
+                tripi_sha256_bytes_hex(raw, raw_len, got_sha);
+                assert(strcmp(got_sha, k_pos[i].sha256) == 0);
+
+                TriPiMkkvParsed mp;
+                assert(tripi_mkkv_parse(raw, raw_len, &mp, err, sizeof(err)) == 0);
+                assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) == 0);
+
+                TriPiSha256 dctx;
+                tripi_sha256_init(&dctx);
+                bool is_mla = (mp.scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA);
+                for (uint16_t li = 0u; li < mp.n_layers; li++) {
+                    size_t n_el = (size_t)mp.n_tokens * (size_t)mp.n_kv_heads * (size_t)mp.layers[li].head_dim;
+                    float *kf = (float *)malloc(n_el * sizeof(float));
+                    float *vf = is_mla ? NULL : (float *)malloc(n_el * sizeof(float));
+                    assert(kf != NULL && (is_mla || vf != NULL));
+                    assert(tripi_mkkv_dequant_layer_to_f32(&mp, li, kf, vf, n_el, err, sizeof(err)) == 0);
+                    sha256_update_f32_le(&dctx, kf, n_el);
+                    if (!is_mla) sha256_update_f32_le(&dctx, vf, n_el);
+                    free(kf);
+                    free(vf);
+                }
+                uint8_t ddig[TRIPI_SHA256_BYTES];
+                char deq_hex[TRIPI_SHA256_HEX];
+                tripi_sha256_final(&dctx, ddig);
+                tripi_sha256_hex(ddig, deq_hex);
+                assert(strcmp(deq_hex, k_pos[i].deq_sha256) == 0);
+                free(raw);
+            }
+            for (size_t i = 0u; i < sizeof(k_neg) / sizeof(k_neg[0]); i++) {
+                char fpath[512];
+                snprintf(fpath, sizeof(fpath), "%s/%s", cdir, k_neg[i].rel);
+                size_t raw_len = 0u;
+                uint8_t *raw = read_file_all_test(fpath, &raw_len);
+                assert(raw != NULL);
+                TriPiMkkvParsed mp;
+                int prc = tripi_mkkv_parse(raw, raw_len, &mp, err, sizeof(err));
+                if (k_neg[i].expect_parse_fail) {
+                    assert(prc != 0);
+                } else {
+                    assert(prc == 0);
+                    assert(tripi_mkkv_validate_numeric(&mp, err, sizeof(err)) != 0);
+                    /* Also confirm FP32 dequant rejects the invalid numeric payload. */
+                    bool any_dq_fail = false;
+                    bool is_mla = (mp.scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA);
+                    for (uint16_t li = 0u; li < mp.n_layers; li++) {
+                        size_t n_el = (size_t)mp.n_tokens * (size_t)mp.n_kv_heads * (size_t)mp.layers[li].head_dim;
+                        float *kf = (float *)malloc(n_el * sizeof(float));
+                        float *vf = is_mla ? NULL : (float *)malloc(n_el * sizeof(float));
+                        assert(kf != NULL && (is_mla || vf != NULL));
+                        if (tripi_mkkv_dequant_layer_to_f32(&mp, li, kf, vf, n_el, err, sizeof(err)) != 0) {
+                            any_dq_fail = true;
+                        }
+                        free(kf);
+                        free(vf);
+                        if (any_dq_fail) break;
+                    }
+                    assert(any_dq_fail);
+                }
+                free(raw);
+            }
+            printf("ok MongrelKV v1.2.0 conformance binary fixtures (9/9 positive bit-exact FP32 SHA-256 + 13 structural + 7 numeric negative fail-closed)\n");
+        }
+    }
+
+    printf("ok MongrelKV v1.2.0 FWHT (layer_quant_id 4..=7), generic_mla (scope_id=9), and zero-borrow SWAR int4_g32\n");
+}
+
 int main(void) {
     test_sha256_hw_vs_scalar_bit_exact();
+    test_crc32_unaligned_and_multi_kib_parity();
     test_f16_bf16_roundtrip();
     test_mkkv_validate_numeric_bit_exact_fast_bounds();
     test_v2_mixed_parse_dequant_and_reject();
     test_proportional_rope_rebase();
     test_encode_decode_roundtrip();
     test_dequant_rope_rebase_all_quants();
+    test_v120_fwht_swar_mla_and_conformance();
     test_mkkv_v2_conformance_hardening();
     test_mkkv_generic_global_and_completeness();
     test_f2_swa_and_global_rollback_scrub();

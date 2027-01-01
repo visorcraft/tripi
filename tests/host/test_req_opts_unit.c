@@ -100,9 +100,11 @@ struct TriPiGemma4Runner {
     int32_t phys_offset;
     int32_t rebase_count;
     int     inject_calls;
+    int     reset_calls;
     int     last_inject_offset;
     size_t  last_inject_len;
     bool    fail_next_inject;
+    int     fail_next_inject_rc;
 };
 
 typedef struct {
@@ -523,7 +525,8 @@ int tripi_gemma4_inject_mkkv_v2(TriPiGemma4Runner *r, const uint8_t *blob, size_
                                 char *err, size_t err_cap) {
     if (!r || !blob || len == 0u || r->fail_next_inject) {
         if (err && err_cap > 0) snprintf(err, err_cap, "synthetic inject failed");
-        return -1;
+        int rc = (r && r->fail_next_inject_rc != 0) ? r->fail_next_inject_rc : -1;
+        return rc;
     }
     r->inject_calls++;
     r->last_inject_offset = pos_offset;
@@ -602,6 +605,7 @@ void tripi_gemma4_stats(const TriPiGemma4Runner *r, TriPiGemma4Stats *out) {
 }
 void tripi_gemma4_reset(TriPiGemma4Runner *r) {
     if (!r) return;
+    r->reset_calls++;
     r->live.state = 0x1122334455667788ULL;
     r->live.n_pos = 0;
     r->phys_offset = 0;
@@ -1638,6 +1642,56 @@ static void test_mkkv_ownership_and_lifecycle(void) {
         CHECK(tripi_scheduler_run_exclusive(sched, syn_sched_barrier, NULL) == 0, "sched barrier 4a");
         CHECK(atomic_load_explicit(&tr.release_count, memory_order_acquire) == 1,
               "borrowed MKKV ref released exactly once on completion");
+
+        /* 4a-preflight: Populate live Gemma-4 KV via a normal non-MKKV request, then verify:
+         * - Preflight MKKV rejection (rc=-1) preserves live runner KV state (zero reset);
+         * - Post-mutation failure (rc=-3) resets live runner KV state. */
+        {
+            TriPiSchedSubmit wsub;
+            memset(&wsub, 0, sizeof(wsub));
+            wsub.prompt_ids = prompt;
+            wsub.n_prompt   = 12;
+            tripi_gen_params_default(&wsub.gp);
+            wsub.gp.max_new = 4;
+            TriPiSchedReq *rw = tripi_scheduler_submit(sched, &wsub);
+            CHECK(rw != NULL, "warmup submit");
+            CHECK(tripi_sched_req_wait_done(rw, NULL, NULL, NULL) == 0, "warmup done");
+            tripi_sched_req_release(rw);
+            CHECK(tripi_scheduler_run_exclusive(sched, syn_sched_barrier, NULL) == 0, "sched barrier warmup");
+        }
+        uint64_t saved_state = g4->gemma4_runner->live.state;
+        int32_t  saved_pos   = g4->gemma4_runner->live.n_pos;
+        int      resets_pre  = g4->gemma4_runner->reset_calls;
+        CHECK(saved_pos > 0, "live runner has populated KV state");
+
+        g4->gemma4_runner->fail_next_inject    = true;
+        g4->gemma4_runner->fail_next_inject_rc = -1;
+        sub.opts                = NULL;
+        sub.mkkv_v2_ref         = NULL;
+        sub.mkkv_v2_ref_ctx     = NULL;
+        sub.mkkv_v2_ref_release = NULL;
+        TriPiSchedReq *r_pre = tripi_scheduler_submit(sched, &sub);
+        CHECK(r_pre != NULL, "preflight reject submit");
+        CHECK(tripi_sched_req_wait_done(r_pre, NULL, NULL, NULL) != 0, "preflight reject fails");
+        tripi_sched_req_release(r_pre);
+        CHECK(tripi_scheduler_run_exclusive(sched, syn_sched_barrier, NULL) == 0, "sched barrier preflight");
+        CHECK(g4->gemma4_runner->live.state == saved_state &&
+              g4->gemma4_runner->live.n_pos == saved_pos &&
+              g4->gemma4_runner->reset_calls == resets_pre,
+              "preflight MKKV rejection must NOT reset live Gemma-4 KV state");
+
+        g4->gemma4_runner->fail_next_inject    = true;
+        g4->gemma4_runner->fail_next_inject_rc = -3;
+        TriPiSchedReq *r_post = tripi_scheduler_submit(sched, &sub);
+        CHECK(r_post != NULL, "post-mutation fail submit");
+        CHECK(tripi_sched_req_wait_done(r_post, NULL, NULL, NULL) != 0, "post-mutation fail fails");
+        tripi_sched_req_release(r_post);
+        CHECK(tripi_scheduler_run_exclusive(sched, syn_sched_barrier, NULL) == 0, "sched barrier post");
+        CHECK(g4->gemma4_runner->reset_calls == resets_pre + 1 &&
+              g4->gemma4_runner->live.n_pos == 0,
+              "post-mutation MKKV failure (-3) must reset live Gemma-4 KV state");
+        g4->gemma4_runner->fail_next_inject    = false;
+        g4->gemma4_runner->fail_next_inject_rc = 0;
     }
 
     /* 4b: Rejected submit (invalid opts / conflicting tenant / OOM) MUST NOT release borrowed MKKV ref */

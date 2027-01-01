@@ -2136,6 +2136,10 @@ int tripi_gemma4_inject_mkkv_v2_ex(
     if (tripi_mkkv_parse(blob, blob_len, &parsed, err, err_cap) != 0) {
         return -1;
     }
+    if (parsed.scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
+        set_err(err, err_cap, "MKKV scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner");
+        return -1;
+    }
     if ((pos_offset > 0 || delta_pos != 0) && tripi_mkkv_scope_has_local(parsed.scope_id)) {
         set_err(err, err_cap,
                 "nonzero pos_offset/delta_pos (%d/%lld) unsupported for scope_id=%u with local SWA layers",
@@ -2222,6 +2226,16 @@ int tripi_gemma4_inject_mkkv_v2_ex(
         return -1;
     }
 
+    double theta_glo = (r->npu_info.rope_theta_global > 1.0f)
+                     ? (double)r->npu_info.rope_theta_global : 1000000.0;
+    /* Normative preflight: validate all numeric payloads and RoPE delta BEFORE
+     * detaching or resetting any live runner KV state. */
+    if (tripi_mkkv_validate_numeric_at_delta(&parsed, pos_offset, captured_token_origin,
+                                             (int)(r->hd_glob / 4), theta_glo,
+                                             err, err_cap) != 0) {
+        return -1;
+    }
+
     double t_inj0 = mono_sec();
     tripi_gemma4_slot_detach_active(r);
     tripi_gemma4_reset(r);
@@ -2255,8 +2269,6 @@ int tripi_gemma4_inject_mkkv_v2_ex(
         }
     }
 
-    double theta_glo = (r->npu_info.rope_theta_global > 1.0f)
-                     ? (double)r->npu_info.rope_theta_global : 1000000.0;
     G4MkkvLayerTask tasks[TRIPI_MKKV_MAX_LAYERS];
     TriPiMkkvLayerDmaTarget dma_targets[TRIPI_MKKV_MAX_LAYERS];
     memset(tasks, 0, (size_t)parsed.n_layers * sizeof(tasks[0]));
@@ -2341,7 +2353,7 @@ int tripi_gemma4_inject_mkkv_v2_ex(
             /* F2 fail-closed zero-leak cleanup: scrub ALL touched global AND local SWA DMA layers. */
             tripi_mkkv_scrub_layer_targets(&parsed, dma_targets, pos_offset, r->fn_clean);
             tripi_gemma4_reset(r);
-            return -1;
+            return -3;
         }
     }
 
@@ -2396,6 +2408,10 @@ int tripi_gemma4_inject_mkkv_hydrated(
     }
     if (pos_offset < 0) {
         set_err(err, err_cap, "MKKV pos_offset must be >= 0");
+        return -1;
+    }
+    if (hp->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
+        set_err(err, err_cap, "MKKV hydrated scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner");
         return -1;
     }
     if ((pos_offset > 0 || hp->delta_pos != 0) && hp->has_local) {

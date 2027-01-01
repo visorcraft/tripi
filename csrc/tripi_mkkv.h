@@ -24,11 +24,14 @@ extern "C" {
 #define TRIPI_MKKV_HEADER_BYTES     20u
 #define TRIPI_MKKV_V1_DESC_BYTES    22u
 #define TRIPI_MKKV_V2_DESC_BYTES    24u
-/* Default MKKV wire and worst-case FP32 decoded ceilings sized for 16-32 GB
- * ARM64/NPU unified memory while supporting 30B-class models at 4K-12K+ tokens
- * out of the box (2 GiB expanded FP32 = 1 GiB hydrated FP16 slab). Both can be
- * overridden fail-closed via TRIPI_MKKV_MAX_BLOB_BYTES / MONGRELKV_MAX_BLOB_BYTES
- * and TRIPI_MKKV_MAX_DECODED_BYTES / MONGRELKV_MAX_DECODED_BYTES. */
+/* Default MKKV wire and worst-case FP32 decoded ceilings use TriPi's
+ * conservative 16-32 GB ARM64/NPU unified-memory resource profile (512 MiB
+ * wire / 2 GiB FP32 decoded, hard 2 GiB / 8 GiB, narrower than MongrelKV
+ * v1.2.0's 1 GiB / 4 GiB defaults and 4 GiB / 16 GiB hard caps) while
+ * supporting 30B-class models at 4K-12K+ tokens out of the box. Both ceilings
+ * can be overridden fail-closed via TRIPI_MKKV_MAX_BLOB_BYTES /
+ * MONGRELKV_MAX_BLOB_BYTES and TRIPI_MKKV_MAX_DECODED_BYTES /
+ * MONGRELKV_MAX_DECODED_BYTES. */
 #define TRIPI_MKKV_MAX_BLOB_BYTES          ((size_t)(512u * 1024u * 1024u))
 #if SIZE_MAX > 0xFFFFFFFFu
 #define TRIPI_MKKV_MAX_DECODED_BYTES       ((size_t)(2ULL * 1024ULL * 1024ULL * 1024ULL))
@@ -41,7 +44,12 @@ extern "C" {
 #endif
 #define TRIPI_MKKV_MAX_LAYERS              64u
 #define TRIPI_MKKV_GENERIC_MAX_LAYERS      64u
-#define TRIPI_MKKV_MAX_HEAD_DIM            512u
+#define TRIPI_MKKV_MAX_HEAD_DIM            65535u
+#define TRIPI_MKKV_FWHT_MAX_HEAD_DIM       32768u
+#define TRIPI_MKKV_ROPE_MAX_HEAD_DIM       65536u
+#define TRIPI_MKKV_STACK_HEAD_DIM          1024u
+#define TRIPI_MKKV_MLA_B512_ROT_DIM        512u
+#define TRIPI_MKKV_MLA_B512_HEAD_DIM       576u
 
 static inline int tripi_mkkv_parse_strict_positive_size_env(const char *env_name,
                                                             const char *raw,
@@ -142,16 +150,32 @@ static inline int tripi_mkkv_resolve_max_decoded_bytes(size_t *out, char *err, s
         err_cap);
 }
 
-/* Canonical normalized quant kinds matching mindfall::memory_page::KvQuantKind. */
+/* Canonical normalized quant kinds matching MongrelKV v1.2.0 / mk_mkkv_quant_t. */
 typedef enum {
-    TRIPI_MKKV_QUANT_BF16     = 0,
-    TRIPI_MKKV_QUANT_INT8_G32 = 1,
-    TRIPI_MKKV_QUANT_INT4_G32 = 2
+    TRIPI_MKKV_QUANT_BF16                   = 0,
+    TRIPI_MKKV_QUANT_INT8_G32               = 1,
+    TRIPI_MKKV_QUANT_INT4_G32               = 2,
+    TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT = 4,
+    TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT = 5,
+    TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT      = 6,
+    TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512 = 7
 } TriPiMkkvQuant;
 
-#define TRIPI_MKKV_QUANT_MASK_BF16     (1u << TRIPI_MKKV_QUANT_BF16)
-#define TRIPI_MKKV_QUANT_MASK_INT8_G32 (1u << TRIPI_MKKV_QUANT_INT8_G32)
-#define TRIPI_MKKV_QUANT_MASK_INT4_G32 (1u << TRIPI_MKKV_QUANT_INT4_G32)
+#define TRIPI_MKKV_QUANT_MASK_BF16                   (1u << TRIPI_MKKV_QUANT_BF16)
+#define TRIPI_MKKV_QUANT_MASK_INT8_G32               (1u << TRIPI_MKKV_QUANT_INT8_G32)
+#define TRIPI_MKKV_QUANT_MASK_INT4_G32               (1u << TRIPI_MKKV_QUANT_INT4_G32)
+#define TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT (1u << TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT)
+#define TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT (1u << TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT)
+#define TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT      (1u << TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT)
+#define TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT_B512 (1u << TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512)
+#define TRIPI_MKKV_QUANT_MASK_ALL                    ((uint8_t)( \
+    TRIPI_MKKV_QUANT_MASK_BF16 | \
+    TRIPI_MKKV_QUANT_MASK_INT8_G32 | \
+    TRIPI_MKKV_QUANT_MASK_INT4_G32 | \
+    TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT | \
+    TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT | \
+    TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT | \
+    TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT_B512))
 
 typedef enum {
     TRIPI_MKKV_SCOPE_FULL_0_23       = 0,
@@ -162,7 +186,8 @@ typedef enum {
     TRIPI_MKKV_SCOPE_FA_PLUS_22      = 5,
     TRIPI_MKKV_SCOPE_FA_PLUS_TOP17   = 6,
     TRIPI_MKKV_SCOPE_TOP_11_23       = 7,
-    TRIPI_MKKV_SCOPE_GENERIC_GLOBAL  = 8
+    TRIPI_MKKV_SCOPE_GENERIC_GLOBAL  = 8,
+    TRIPI_MKKV_SCOPE_GENERIC_MLA     = 9
 } TriPiMkkvScope;
 
 /* Zero-copy view into one validated layer inside an MKKV v1 or v2 blob. */
@@ -237,7 +262,8 @@ static inline void tripi_mkkv_summarize_parsed(const TriPiMkkvParsed *p,
     for (uint16_t i = 0; i < p->n_layers; i++) {
         const TriPiMkkvLayerView *lv = &p->layers[i];
         if (lv->layer_id < 64u) lmask |= (1ULL << lv->layer_id);
-        if ((unsigned)lv->quant <= (unsigned)TRIPI_MKKV_QUANT_INT4_G32) {
+        if ((unsigned)lv->quant <= (unsigned)TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512 &&
+            (unsigned)lv->quant != 3u) {
             qmask |= (uint8_t)(1u << (unsigned)lv->quant);
         }
         if (!lv->is_global) local = true;
@@ -268,16 +294,21 @@ static inline const char *tripi_mkkv_scope_name(uint8_t scope_id) {
         case TRIPI_MKKV_SCOPE_FA_PLUS_TOP17: return "fa_plus_top17";
         case TRIPI_MKKV_SCOPE_TOP_11_23:     return "top_11_23";
         case TRIPI_MKKV_SCOPE_GENERIC_GLOBAL: return "generic_global";
+        case TRIPI_MKKV_SCOPE_GENERIC_MLA:    return "generic_mla";
         default:                             return "unknown";
     }
 }
 
 static inline const char *tripi_mkkv_quant_name(TriPiMkkvQuant q) {
     switch (q) {
-        case TRIPI_MKKV_QUANT_BF16:     return "bf16";
-        case TRIPI_MKKV_QUANT_INT8_G32: return "int8_g32";
-        case TRIPI_MKKV_QUANT_INT4_G32: return "int4_g32";
-        default:                        return "unknown";
+        case TRIPI_MKKV_QUANT_BF16:                   return "bf16";
+        case TRIPI_MKKV_QUANT_INT8_G32:               return "int8_g32";
+        case TRIPI_MKKV_QUANT_INT4_G32:               return "int4_g32";
+        case TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT: return "k_int8_v_int4_g32_fwht";
+        case TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT: return "k_int4_v_int4_g32_fwht";
+        case TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT:      return "mla_int4_g32_fwht";
+        case TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512: return "mla_int4_g32_fwht_b512";
+        default:                                      return "unknown";
     }
 }
 
@@ -398,8 +429,29 @@ int tripi_mkkv_dequant_layers_to_f16_atomic(const TriPiMkkvParsed *p,
 int tripi_mkkv_rebase_proportional_rope_f32(float *keys, size_t n_vecs, int head_dim,
                                             int rope_dim, double rope_base, int64_t delta_pos);
 
+/* Canonical orthonormal self-inverse FP64 Sylvester FWHT helpers (MKKV-v2.md §5.4).
+ * Buffers must be identical (in_f32 == out_f32, atomic on error) or non-overlapping.
+ * tripi_mkkv_fwht_f32_rows requires power-of-2 head_dim in [32, 32768].
+ * tripi_mkkv_fwht_block512_f32_rows applies H_512 (+) I_64 across rows of width 576,
+ * preserving [512..576) bit-for-bit. Returns 0 on success, -1 on invalid/non-finite. */
+int tripi_mkkv_fwht_f32_rows(const float *in_f32, size_t n_rows, size_t head_dim, float *out_f32);
+int tripi_mkkv_fwht_block512_f32_rows(const float *in_f32, size_t n_rows, float *out_f32);
+
+/* Dequantize one validated layer directly to canonical IEEE-754 FP32 (matching
+ * MongrelKV v1.2.0 mk_mkkv_dequantize_layer bit-for-bit, including inverse FWHT on
+ * layer_quant_id 4..=7). For K-only generic_mla (scope_id=9), out_v_f32 MUST be NULL;
+ * for scopes 0..=8, out_v_f32 MUST be non-NULL. Returns 0 on success, -1 on error. */
+int tripi_mkkv_dequant_layer_to_f32(const TriPiMkkvParsed *p,
+                                    size_t layer_idx,
+                                    float *out_k_f32,
+                                    float *out_v_f32,
+                                    size_t out_elems,
+                                    char *err,
+                                    size_t err_cap);
+
 /* Dequantize one validated layer's K and V tensors into caller-owned IEEE-754 FP16
  * ring buffers `[ring_cap, n_kv_heads, head_dim]` at slots `[pos_offset .. pos_offset + n_tokens)`.
+ * For K-only MLA layers (v_len == 0), dst_v_f16 MUST be NULL; otherwise non-NULL.
  * Rejects non-finite BF16 values / F16 scales / outputs and nonzero delta_pos on local layers.
  * Returns 0 on success, -1 on error. */
 int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
@@ -445,7 +497,7 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
                                          size_t err_cap);
 
 /* Encode canonical MKKV v2 `scope_id = 8` (`generic_global`) blob from explicit strictly
- * ascending global layer IDs and per-layer head_dims. Self-validates with tripi_mkkv_parse. */
+ * ascending global layer IDs and per-layer head_dims (v2 quant ids 1..=5). Self-validates. */
 int tripi_mkkv_encode_v2_generic_global_from_f16_layers(const uint16_t *layer_ids,
                                                         const uint16_t *head_dims,
                                                         size_t n_layers,
@@ -458,6 +510,21 @@ int tripi_mkkv_encode_v2_generic_global_from_f16_layers(const uint16_t *layer_id
                                                         size_t *out_len,
                                                         char *err,
                                                         size_t err_cap);
+
+/* Encode canonical MKKV v2 `scope_id = 9` (`generic_mla`, K-only 1-plane latent) blob from
+ * explicit strictly ascending layer IDs and per-layer head_dims (v2 quant ids 1,2,3,6,7).
+ * Self-validates with tripi_mkkv_parse before returning. Caller frees *out_blob. */
+int tripi_mkkv_encode_v2_generic_mla_from_f16_layers(const uint16_t *layer_ids,
+                                                     const uint16_t *head_dims,
+                                                     size_t n_layers,
+                                                     const uint8_t *layer_quants_v2,
+                                                     uint16_t n_kv_heads,
+                                                     uint32_t n_tokens,
+                                                     const uint16_t *const *src_k_f16,
+                                                     uint8_t **out_blob,
+                                                     size_t *out_len,
+                                                     char *err,
+                                                     size_t err_cap);
 
 /* ============================================================================
  * p10b MongrelKV Attention Sculpting & Live Post-Citation Cite-Lock

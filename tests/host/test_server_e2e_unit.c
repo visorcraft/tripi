@@ -2927,6 +2927,71 @@ static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
           "E2 missing page_handle preserves HTTP 404 before span bounds check (got %d)", r.status);
     http_resp_free(&r);
 
+    /* E2b. Generic MLA (scope_id=9): cacheable via /v1/mongrelkv/pages, but rejected HTTP 400
+     * during Gemma-4 preflight for BOTH inline and handle-based requests (non-stream AND SSE). */
+    {
+        uint16_t mla_k[2u * 512u];
+        for (size_t i = 0u; i < 2u * 512u; i++) {
+            mla_k[i] = tripi_mkkv_f32_to_f16_bits(((float)((int)(i % 15u) - 7)) * 0.125f);
+        }
+        const uint16_t *sk[1] = { mla_k };
+        const uint16_t lid[1] = { 0u };
+        const uint16_t hd[1]  = { 512u };
+        const uint8_t  lq[1]  = { 6u };
+        uint8_t *mla_blob = NULL;
+        size_t mla_len = 0u;
+        char merr[256] = {0};
+        REQUIRE(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(
+                    lid, hd, 1u, lq, 1u, 2u, sk, &mla_blob, &mla_len, merr, sizeof(merr)) == 0,
+                "encode generic_mla page: %s", merr);
+        char *mla_b64 = e2e_b64_encode(mla_blob, mla_len);
+        REQUIRE(mla_b64 != NULL, "b64 encode mla blob");
+        size_t cap = strlen(mla_b64) + 512u;
+        char *body = (char *)malloc(cap);
+        REQUIRE(body != NULL, "alloc mla http body");
+
+        /* Generic cache PUT succeeds */
+        snprintf(body, cap,
+                 "{\"model\":\"g4-p10b\",\"page_handle\":\"page_mla_s9\",\"mongrel_kv_v2_b64\":\"%s\"}",
+                 mla_b64);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/mongrelkv/pages", NULL, body, &r) == 0 &&
+              (r.status == 200 || r.status == 201),
+              "E2b PUT generic_mla page -> 200/201 (got %d body=%s)", r.status, r.body ? r.body : "");
+        http_resp_free(&r);
+
+        /* Handle-based non-streaming & streaming -> HTTP 400 before scheduler */
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                               "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                               "\"mongrel_kv_page_handle\":\"page_mla_s9\"}", &r) == 0 && r.status == 400,
+              "E2b Gemma4 handle generic_mla non-stream -> 400 (got %d)", r.status);
+        http_resp_free(&r);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                               "{\"model\":\"g4-p10b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                               "\"mongrel_kv_page_handle\":\"page_mla_s9\"}", &r) == 0 && r.status == 400,
+              "E2b Gemma4 handle generic_mla stream -> 400 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* Inline non-streaming & streaming -> HTTP 400 before scheduler */
+        snprintf(body, cap,
+                 "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                 "\"mongrel_kv_v2_b64\":\"%s\"}", mla_b64);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, body, &r) == 0 &&
+              r.status == 400,
+              "E2b Gemma4 inline generic_mla non-stream -> 400 (got %d)", r.status);
+        http_resp_free(&r);
+        snprintf(body, cap,
+                 "{\"model\":\"g4-p10b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                 "\"mongrel_kv_v2_b64\":\"%s\"}", mla_b64);
+        CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, body, &r) == 0 &&
+              r.status == 400,
+              "E2b Gemma4 inline generic_mla stream -> 400 (got %d)", r.status);
+        http_resp_free(&r);
+
+        free(body);
+        free(mla_b64);
+        free(mla_blob);
+    }
+
     /* E3. Baseline bit-exact invariance: omitted AND explicit null sculpt -> 0 sculpt calls, legacy stats */
     const char *null_variants[2] = {
         "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"

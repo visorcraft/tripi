@@ -1473,6 +1473,140 @@ static void test_scope8_over24l_auto_route_and_skip_numeric_scan(void) {
     printf("[PASS] test_scope8_over24l_auto_route_and_skip_numeric_scan\n");
 }
 
+static void test_fwht_opt_in_auto_route_and_mla_exclusion(void) {
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(64u * 1024u * 1024u, 16u);
+    assert(cache != NULL);
+
+    TriPiMkkvRouteBackendCtx b;
+    fill_default_backend(&b);
+    b.model_fp = "gemma4-fwht-route-v1";
+    b.n_kv_heads = 2;
+    b.hd_glob = 128;
+    b.rope_dim = 64;
+    uint8_t is_swa[8] = { 1, 1, 1, 0, 1, 1, 1, 0 };
+    uint16_t glids[2] = { 3u, 7u };
+    tripi_mkkv_route_backend_set_global_layers(&b, is_swa, 8);
+
+    int32_t toks[256];
+    for (int i = 0; i < 256; i++) toks[i] = 3000 + i;
+
+    /* Put verified layer_quant_id=4 (k_int8_v_int4_g32_fwht) and 5 (k_int4_v_int4_g32_fwht) pages. */
+    assert(put_verified_generic_global_page(
+               cache, &b, "tenant-alpha", "fwht_q4_pg", "docs/fwht4.md", "v1",
+               glids, 2u, 128u, 4u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    assert(put_verified_generic_global_page(
+               cache, &b, "tenant-alpha", "fwht_q5_pg", "docs/fwht5.md", "v1",
+               glids, 2u, 128u, 5u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+
+    /* Default router config MUST NOT route FWHT pages (default allowed_quant_mask excludes IDs 4 & 5). */
+    TriPiMkkvRouteConfig cfg_def;
+    tripi_mkkv_route_config_default(&cfg_def);
+    cfg_def.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    TriPiMkkvRouter *r_def = tripi_mkkv_router_create(&cfg_def);
+    assert(r_def != NULL);
+    TriPiMkkvRouteDocCandidate c4 = { "docs/fwht4.md", "v1", 9.0, true };
+    TriPiMkkvRouteInput in;
+    TriPiMkkvRouteDecision dec;
+    fill_good_input(&in, cache, &b, &c4, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(r_def, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_CACHE_MISS);
+    tripi_mkkv_router_destroy(r_def);
+
+    /* Router configured with ONLY MLA bits MUST strip them (leaving allowed_quant_mask=0 -> reject). */
+    TriPiMkkvRouteConfig cfg_mla_only;
+    tripi_mkkv_route_config_default(&cfg_mla_only);
+    cfg_mla_only.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    cfg_mla_only.allowed_quant_mask = (uint8_t)(TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT |
+                                                TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT_B512);
+    TriPiMkkvRouter *r_mla = tripi_mkkv_router_create(&cfg_mla_only);
+    assert(r_mla != NULL);
+    assert(tripi_mkkv_route_decide(r_mla, &in, &dec) == 0 && !dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL);
+    tripi_mkkv_router_destroy(r_mla);
+
+    /* Opt-in router config enabling 2-plane FWHT bits (MLA bits stripped, IDs 4 & 5 routed). */
+    TriPiMkkvRouteConfig cfg_fwht;
+    tripi_mkkv_route_config_default(&cfg_fwht);
+    cfg_fwht.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    cfg_fwht.allowed_quant_mask = TRIPI_MKKV_QUANT_MASK_ALL;
+    TriPiMkkvRouter *r_fwht = tripi_mkkv_router_create(&cfg_fwht);
+    assert(r_fwht != NULL);
+
+    assert(tripi_mkkv_route_decide(r_fwht, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_ROUTED);
+    assert(dec.page_ref->quant_mask == TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    TriPiMkkvRouteDocCandidate c5 = { "docs/fwht5.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &b, &c5, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(r_fwht, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.reason == TRIPI_MKKV_ROUTE_REASON_ROUTED);
+    assert(dec.page_ref->quant_mask == TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* Mixed legacy INT4 (id=3, bit 2 = 0x04) + FWHT ID 5 (bit 5 = 0x20) => quant_mask = 0x24! */
+    {
+        uint16_t *k_arr = (uint16_t *)calloc(256u * 2u * 128u, sizeof(uint16_t));
+        uint16_t *v_arr = (uint16_t *)calloc(256u * 2u * 128u, sizeof(uint16_t));
+        assert(k_arr != NULL && v_arr != NULL);
+        for (size_t i = 0u; i < 256u * 2u * 128u; i++) {
+            k_arr[i] = tripi_mkkv_f32_to_f16_bits(((float)((int)(i % 19u) - 9)) * 0.05f);
+            v_arr[i] = tripi_mkkv_f32_to_f16_bits(((float)((int)(i % 17u) - 8)) * 0.05f);
+        }
+        const uint16_t *sk[2] = { k_arr, k_arr };
+        const uint16_t *sv[2] = { v_arr, v_arr };
+        const uint16_t hds[2] = { 128u, 128u };
+        const uint8_t  lqs[2] = { 3u, 5u }; /* int4_g32 + k_int4_v_int4_g32_fwht => mask 0x24 */
+        uint8_t *mblob = NULL;
+        size_t mlen = 0u;
+        char merr[256] = {0};
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   glids, hds, 2u, lqs, 2u, 256u, sk, sv, &mblob, &mlen, merr, sizeof(merr)) == 0);
+        TriPiMkkvParsed mmp;
+        assert(tripi_mkkv_parse(mblob, mlen, &mmp, merr, sizeof(merr)) == 0);
+        char psha[65];
+        assert(tripi_mkkv_compute_token_prefix_sha256(toks, 256u, psha) == 0);
+        TriPiMkkvCtxCompatInput cci;
+        memset(&cci, 0, sizeof(cci));
+        cci.model_fp                 = b.model_fp;
+        cci.tokenizer_fp             = b.tokenizer_fp;
+        cci.adapter_digest           = b.adapter_digest;
+        cci.template_id              = "gemma";
+        cci.renderer_digest          = "rdr-v1";
+        cci.enable_thinking          = false;
+        cci.tenant_id                = "tenant-alpha";
+        cci.doc_id                   = "docs/fwht_mixed24.md";
+        cci.doc_rev                  = "v1";
+        cci.compatible_prefix_sha256 = psha;
+        cci.pos_policy               = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+        cci.pos_offset               = 0;
+        cci.kv_window                = b.kv_window;
+        cci.global_kv_ring           = b.global_kv_ring;
+        cci.rope_dim                 = b.rope_dim;
+        cci.rope_base                = b.rope_base;
+        tripi_mkkv_ctx_compat_bind_parsed(&cci, &mmp);
+        TriPiMkkvPutMeta pm;
+        assert(tripi_mkkv_put_meta_set_server_verified(&pm, &cci) == 0);
+        assert(tripi_mkkv_cache_put_ex(cache, "tenant-alpha", "fwht_mix24", mblob, mlen, &pm) == TRIPI_MKKV_CACHE_OK);
+        free(mblob);
+        free(v_arr);
+        free(k_arr);
+
+        TriPiMkkvRouteDocCandidate cmix = { "docs/fwht_mixed24.md", "v1", 9.0, true };
+        fill_good_input(&in, cache, &b, &cmix, 1u, toks, 256u, 64u);
+        assert(tripi_mkkv_route_decide(r_fwht, &in, &dec) == 0 && dec.use_mkkv &&
+               dec.reason == TRIPI_MKKV_ROUTE_REASON_ROUTED);
+        assert(dec.page_ref->quant_mask ==
+               (uint8_t)(TRIPI_MKKV_QUANT_MASK_INT4_G32 | TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT));
+        tripi_mkkv_cache_release(cache, dec.page_ref);
+    }
+
+    assert(tripi_mkkv_cache_active_refs(cache) == 0u);
+    tripi_mkkv_router_destroy(r_fwht);
+    tripi_mkkv_cache_destroy(cache);
+    printf("[PASS] test_fwht_opt_in_auto_route_and_mla_exclusion\n");
+}
+
 int main(void) {
     test_opt_in_off_default();
     test_shadow_mode_vs_r5();
@@ -1486,6 +1620,7 @@ int main(void) {
     test_r5_probe_dry_run();
     test_fa_5_11_17_23_l23q8_restq4_auto_route();
     test_scope8_over24l_auto_route_and_skip_numeric_scan();
+    test_fwht_opt_in_auto_route_and_mla_exclusion();
     printf("ALL test_mkkv_route_unit tests PASSED!\n");
     return 0;
 }

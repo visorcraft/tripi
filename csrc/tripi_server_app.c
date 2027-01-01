@@ -6148,6 +6148,22 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             return;
         }
         char merr[256] = {0};
+        if (rt->info.family == TRIPI_FAMILY_GEMMA4) {
+            TriPiMkkvParsed mp_pre;
+            if (tripi_mkkv_parse(mkkv_blob, mkkv_len, &mp_pre, merr, sizeof(merr)) == 0 &&
+                mp_pre.scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
+                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                            "MKKV scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner");
+                return;
+            }
+            merr[0] = '\0';
+        }
         const TriPiGemma4Runner *g4r = tripi_engine_gemma4_runner(rt->eng);
         bool hyd_hit = false;
         /* Single-pass pin verification + parse + numeric validation + dequant + RoPE
@@ -6170,6 +6186,18 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             tripi_json_free(j);
             (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
                                         merr[0] ? merr : "invalid MKKV v1/v2 payload");
+            return;
+        }
+        if (rt->info.family == TRIPI_FAMILY_GEMMA4 &&
+            mkkv_hydrated->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
+            mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_v2_b64",
+                                        "MKKV scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner");
             return;
         }
         (void)hyd_hit;
@@ -6638,6 +6666,25 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                     (void)send_http_error_param(conn, 404, "Not Found", "mongrel_kv_page_handle",
                                                 "resident MKKV page handle not found for tenant and model");
                 }
+                return;
+            }
+            if (rt->info.family == TRIPI_FAMILY_GEMMA4 &&
+                mkkv_ref->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
+                tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
+                tripi_ctx_policy_result_free(&shift_res);
+                tripi_req_opts_destroy(&req_opts);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_fim_prepared_free(&fim_prep);
+                tripi_prompt_prepared_free(&prep);
+                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                tripi_mm_prepared_free(&mprep);
+                tripi_json_free(ctx_mod_jmsgs);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
+                                            "MKKV scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner");
                 return;
             }
             if (!has_mkkv_origin) {

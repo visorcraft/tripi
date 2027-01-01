@@ -308,14 +308,12 @@ int tripi_mkkv_compute_ctx_compat_sha256(const TriPiMkkvCtxCompatInput *in,
     if (!pos_policy_valid(in->pos_policy)) return -1;
     if (in->pos_offset < 0) return -1;
     if (in->pos_policy == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT && in->pos_offset != 0) return -1;
-    if (in->scope_id > (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) return -1;
+    if (in->scope_id > (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_MLA) return -1;
     if (in->pos_policy == TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED &&
         tripi_mkkv_scope_has_local(in->scope_id)) {
         return -1;
     }
-    if ((in->quant_mask & (uint8_t)~(TRIPI_MKKV_QUANT_MASK_BF16 |
-                                     TRIPI_MKKV_QUANT_MASK_INT8_G32 |
-                                     TRIPI_MKKV_QUANT_MASK_INT4_G32)) != 0u) {
+    if ((in->quant_mask & (uint8_t)~TRIPI_MKKV_QUANT_MASK_ALL) != 0u) {
         return -1;
     }
     if (in->kv_window < 0 || in->global_kv_ring < 0) return -1;
@@ -2136,6 +2134,8 @@ static int hydrate_parsed_to_page_once(const char *tenant_id,
         cache_set_err(err, err_cap, "invalid parsed MKKV page for hydration");
         return -1;
     }
+    const bool is_mla = (mp->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA);
+    const size_t n_planes = is_mla ? 1u : 2u;
     size_t total_elems = 0u;
     size_t layer_elems[TRIPI_MKKV_MAX_LAYERS];
     for (uint16_t i = 0u; i < mp->n_layers; i++) {
@@ -2150,12 +2150,12 @@ static int hydrate_parsed_to_page_once(const char *tenant_id,
             return -1;
         }
         size_t le = t * (size_t)mp->layers[i].head_dim;
-        if (le > (SIZE_MAX / 2u) || (2u * le) > (SIZE_MAX - total_elems)) {
+        if (le > (SIZE_MAX / n_planes) || (n_planes * le) > (SIZE_MAX - total_elems)) {
             cache_set_err(err, err_cap, "hydrated FP16 page slab overflow");
             return -1;
         }
         layer_elems[i] = le;
-        total_elems += 2u * le;
+        total_elems += n_planes * le;
     }
     if (total_elems > (SIZE_MAX / sizeof(uint16_t))) {
         cache_set_err(err, err_cap, "hydrated FP16 page byte overflow");
@@ -2229,8 +2229,11 @@ static int hydrate_parsed_to_page_once(const char *tenant_id,
         const TriPiMkkvLayerView *lv = &mp->layers[i];
         uint16_t *kptr = hp->slab + cursor;
         cursor += layer_elems[i];
-        uint16_t *vptr = hp->slab + cursor;
-        cursor += layer_elems[i];
+        uint16_t *vptr = NULL;
+        if (!is_mla) {
+            vptr = hp->slab + cursor;
+            cursor += layer_elems[i];
+        }
 
         hp->layers[i].layer_id    = lv->layer_id;
         hp->layers[i].head_dim    = lv->head_dim;
@@ -2250,6 +2253,40 @@ static int hydrate_parsed_to_page_once(const char *tenant_id,
         }
     }
     *out_page = hp;
+    return 0;
+}
+
+static int validate_hydrate_rope_params(int rope_dim, double rope_base,
+                                        char *err, size_t err_cap) {
+    if (rope_dim < 0 || (rope_dim % 2) != 0 || !isfinite(rope_base) || rope_base <= 1.0) {
+        cache_set_err(err, err_cap, "invalid RoPE parameters (rope_dim=%d)", rope_dim);
+        return -1;
+    }
+    return 0;
+}
+
+static int validate_hydrated_page_rope_geometry(const TriPiMkkvHydratedPage *hp,
+                                                int rope_dim,
+                                                int64_t delta_pos,
+                                                char *err,
+                                                size_t err_cap) {
+    if (!hp) return -1;
+    if (hp->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA && delta_pos != 0 && rope_dim != 0) {
+        cache_set_err(err, err_cap, "MKKV MLA scope_id=9 proportional RoPE rebase unsupported");
+        return -1;
+    }
+    for (uint16_t i = 0u; i < hp->n_layers; i++) {
+        const TriPiMkkvHydratedLayer *hl = &hp->layers[i];
+        int hd = (int)hl->head_dim;
+        int l_rope_dim = hl->is_global ? rope_dim : hd;
+        if (l_rope_dim < 0 || (l_rope_dim % 2) != 0 || l_rope_dim > hd ||
+            (l_rope_dim > 0 && (hd % 2) != 0)) {
+            cache_set_err(err, err_cap,
+                          "MKKV layer %u incompatible RoPE dim %d for head_dim %d",
+                          (unsigned)hl->layer_id, l_rope_dim, hd);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -2291,10 +2328,7 @@ static int hydrate_get_or_build_common(TriPiMkkvCache *cache,
                                           &delta_pos, err, err_cap) != 0) {
         return -1;
     }
-    if (delta_pos != 0 &&
-        (rope_dim < 0 || (rope_dim % 2) != 0 || !isfinite(rope_base) || rope_base <= 1.0)) {
-        cache_set_err(err, err_cap, "invalid RoPE parameters for nonzero delta_pos=%lld",
-                      (long long)delta_pos);
+    if (validate_hydrate_rope_params(rope_dim, rope_base, err, err_cap) != 0) {
         return -1;
     }
 
@@ -2328,6 +2362,10 @@ static int hydrate_get_or_build_common(TriPiMkkvCache *cache,
                 pthread_mutex_unlock(&cache->mu);
                 cache_set_err(err, err_cap,
                               "MKKV nonzero pos_offset/delta_pos unsupported on scope with local SWA layers");
+                return -1;
+            }
+            if (validate_hydrated_page_rope_geometry(hit, rope_dim, delta_pos, err, err_cap) != 0) {
+                pthread_mutex_unlock(&cache->mu);
                 return -1;
             }
             hit->lru_seq = ++cache->hydrated_lru_clock;
@@ -3026,10 +3064,7 @@ int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
                                           &delta_pos, err, err_cap) != 0) {
         return -1;
     }
-    if (delta_pos != 0 &&
-        (rope_dim < 0 || (rope_dim % 2) != 0 || !isfinite(rope_base) || rope_base <= 1.0)) {
-        cache_set_err(err, err_cap, "invalid RoPE parameters for nonzero delta_pos=%lld",
-                      (long long)delta_pos);
+    if (validate_hydrate_rope_params(rope_dim, rope_base, err, err_cap) != 0) {
         return -1;
     }
 
@@ -3111,6 +3146,10 @@ int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
                                                  eff_model_fp);
             if (hidx >= 0) {
                 TriPiMkkvHydratedPage *hit = cache->hydrated_slots[hidx];
+                if (validate_hydrated_page_rope_geometry(hit, rope_dim, delta_pos, err, err_cap) != 0) {
+                    pthread_mutex_unlock(&cache->mu);
+                    return -1;
+                }
                 hit->lru_seq = ++cache->hydrated_lru_clock;
                 hit->refcount++;
                 cache->hydrated_active_refs++;

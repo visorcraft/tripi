@@ -298,9 +298,13 @@ TriPiMkkvRouter *tripi_mkkv_router_create(const TriPiMkkvRouteConfig *cfg) {
                     ? cfg->mode : TRIPI_MKKV_ROUTE_MODE_OFF;
         /* Strictly mask allowed_modes to proven zero-offset Bolt E4B scopes only. */
         r->cfg.allowed_modes = (cfg->allowed_modes & TRIPI_MKKV_ROUTE_ALLOWED_PROVEN_MASK);
+        /* Permit 2-plane quantization formats (legacy BF16/INT8/INT4 + opt-in FWHT IDs 4 & 5);
+         * 1-plane MLA bits remain excluded from 2-plane Gemma-4 auto-routing. */
         uint8_t valid_qmask = (uint8_t)(TRIPI_MKKV_QUANT_MASK_BF16 |
                                         TRIPI_MKKV_QUANT_MASK_INT8_G32 |
-                                        TRIPI_MKKV_QUANT_MASK_INT4_G32);
+                                        TRIPI_MKKV_QUANT_MASK_INT4_G32 |
+                                        TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT |
+                                        TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT);
         r->cfg.allowed_quant_mask        = (uint8_t)(cfg->allowed_quant_mask & valid_qmask);
         r->cfg.min_page_tokens           = (cfg->min_page_tokens > 0u) ? cfg->min_page_tokens : TRIPI_MKKV_ROUTE_DEFAULT_MIN_TOKENS;
         r->cfg.max_page_tokens           = (cfg->max_page_tokens >= r->cfg.min_page_tokens) ? cfg->max_page_tokens : r->cfg.min_page_tokens;
@@ -667,12 +671,17 @@ static double estimate_dequant_ms_per_tok(const TriPiMkkvRouteConfig *cfg, uint8
     if (quant_mask == TRIPI_MKKV_QUANT_MASK_BF16)     return cfg->dequant_ms_per_tok_bf16;
     if (quant_mask == TRIPI_MKKV_QUANT_MASK_INT8_G32) return cfg->dequant_ms_per_tok_i8;
     if (quant_mask == TRIPI_MKKV_QUANT_MASK_INT4_G32) return cfg->dequant_ms_per_tok_i4;
-    /* Mixed v2: conservative upper bound across present formats. */
+    /* Mixed v2 and FWHT 2-plane formats: conservative upper bound across present formats. */
     double r = cfg->dequant_ms_per_tok_bf16;
-    if ((quant_mask & TRIPI_MKKV_QUANT_MASK_INT8_G32) && cfg->dequant_ms_per_tok_i8 > r) {
+    if ((quant_mask & (TRIPI_MKKV_QUANT_MASK_INT8_G32 |
+                       TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT)) &&
+        cfg->dequant_ms_per_tok_i8 > r) {
         r = cfg->dequant_ms_per_tok_i8;
     }
-    if ((quant_mask & TRIPI_MKKV_QUANT_MASK_INT4_G32) && cfg->dequant_ms_per_tok_i4 > r) {
+    if ((quant_mask & (TRIPI_MKKV_QUANT_MASK_INT4_G32 |
+                       TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT |
+                       TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT)) &&
+        cfg->dequant_ms_per_tok_i4 > r) {
         r = cfg->dequant_ms_per_tok_i4;
     }
     return r;
@@ -922,7 +931,10 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
     if (can_try_fa4)     scope_probe[n_scope_probe++] = TRIPI_MKKV_SCOPE_FA_5_11_17_23;
     if (can_try_generic) scope_probe[n_scope_probe++] = TRIPI_MKKV_SCOPE_GENERIC_GLOBAL;
 
-    static const uint8_t k_quant_probe[8] = {
+    static const uint8_t k_quant_probe[] = {
+        TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT,
+        TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT,
+        (uint8_t)(TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT | TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT),
         TRIPI_MKKV_QUANT_MASK_INT4_G32,
         (uint8_t)(TRIPI_MKKV_QUANT_MASK_INT8_G32 | TRIPI_MKKV_QUANT_MASK_INT4_G32),
         TRIPI_MKKV_QUANT_MASK_INT8_G32,
@@ -932,6 +944,8 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
         TRIPI_MKKV_QUANT_MASK_BF16,
         0u,
     };
+    const uint8_t fwht_bits = (uint8_t)(TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT |
+                                        TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT);
 
     TriPiMkkvCtxCompatInput cci;
     memset(&cci, 0, sizeof(cci));
@@ -972,6 +986,30 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
                 matched_scope_id = scope_probe[si];
                 memcpy(matched_ctx_sha, ctx_sha, sizeof(ctx_sha));
                 break;
+            }
+        }
+        /* When caller explicitly opted into 2-plane FWHT formats, enumerate EVERY remaining
+         * nonempty subset of cfg.allowed_quant_mask (incl. mixed masks with FWHT ID 5 = 0x20,
+         * e.g. 0x24 = INT4_G32 | K_INT4_V_INT4_G32_FWHT). */
+        if (!ref && (cfg.allowed_quant_mask & fwht_bits) != 0u) {
+            const uint8_t allowed = cfg.allowed_quant_mask;
+            for (uint8_t qm = allowed; qm != 0u; qm = (uint8_t)((qm - 1u) & allowed)) {
+                bool seen = false;
+                for (size_t qi = 0u; qi < sizeof(k_quant_probe) / sizeof(k_quant_probe[0]); qi++) {
+                    if (k_quant_probe[qi] == qm) { seen = true; break; }
+                }
+                if (seen) continue;
+                cci.quant_mask = qm;
+                char ctx_sha[65];
+                if (tripi_mkkv_compute_ctx_compat_sha256(&cci, ctx_sha) != 0) continue;
+                TriPiMkkvPageRef *cand = tripi_mkkv_cache_lookup_auto_by_doc(
+                    in->cache, in->tenant_id, doc_id, ctx_sha, prefix_sha);
+                if (cand) {
+                    ref = cand;
+                    matched_scope_id = scope_probe[si];
+                    memcpy(matched_ctx_sha, ctx_sha, sizeof(ctx_sha));
+                    break;
+                }
             }
         }
     }

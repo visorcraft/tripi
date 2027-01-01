@@ -522,8 +522,12 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_mkkv_compute_rope_delta_pos;
         tripi_mkkv_crc32;
         tripi_mkkv_dequant_layer_to_f16;
+        tripi_mkkv_dequant_layer_to_f32;
         tripi_mkkv_dequant_layers_to_f16_atomic;
         tripi_mkkv_encode_v2_generic_global_from_f16_layers;
+        tripi_mkkv_encode_v2_generic_mla_from_f16_layers;
+        tripi_mkkv_fwht_block512_f32_rows;
+        tripi_mkkv_fwht_f32_rows;
         tripi_mkkv_parse;
         tripi_mkkv_parse_crc32_hex;
         tripi_mkkv_parse_sha256_hex;

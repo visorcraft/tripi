@@ -3487,9 +3487,13 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         }
         if (inj_rc != 0) {
             fprintf(stderr, "tripi-sched: MKKV injection failed: %s\n", merr[0] ? merr : "unknown error");
-            sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
-            tripi_gemma4_slot_detach_active(g4);
-            tripi_gemma4_reset(g4);
+            /* Only invalidate/reset live runner KV state if mutation already began
+             * (inj_rc == -3); preflight rejections (-1 / -2) leave live KV intact. */
+            if (inj_rc == -3) {
+                sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
+                tripi_gemma4_slot_detach_active(g4);
+                tripi_gemma4_reset(g4);
+            }
             snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
             pthread_mutex_lock(&s->mu);
             s->single_active = NULL;

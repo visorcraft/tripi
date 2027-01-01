@@ -285,6 +285,11 @@ void tripi_gemma4_set_mkkv_export_hook(TriPiGemma4Runner *r,
                                        void (*fn)(void *ctx),
                                        void *ctx);
 
+/* Return codes for tripi_gemma4_inject_mkkv_v2{,_ex,_hydrated}:
+ *   0 : injection succeeded
+ *  -1 : preflight rejection (live runner KV state untouched)
+ *  -2 : runner quarantined (live runner KV state untouched)
+ *  -3 : post-mutation DMA/dequant failure (touched layers scrubbed & runner reset) */
 int tripi_gemma4_inject_mkkv_v2(
     TriPiGemma4Runner *r,
     const uint8_t *blob,
