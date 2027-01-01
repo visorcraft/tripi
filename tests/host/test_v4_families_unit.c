@@ -2839,6 +2839,63 @@ static void test_suite_15_moe_qwen35_mhsp(void) {
     CHECK(sizes[1] < sizes[0] && sizes[2] < sizes[0],
           "v2 recurrent quant shrinks MHSP page (%zu, %zu < %zu)", sizes[1], sizes[2], sizes[0]);
 
+    /* Negative gate (P1-03): valid-CRC MHSP page missing required GDN or KV presence MUST fail closed */
+    for (int drop_layer = 0; drop_layer < 2; drop_layer++) {
+        TriPiQ4MhspLayer bad_layers[2];
+        memset(bad_layers, 0, sizeof(bad_layers));
+        bad_layers[0].layer_id    = 0u;
+        bad_layers[0].layer_type  = TRIPI_Q4_MHSP_LAYER_TYPE_GDN;
+        bad_layers[0].pool_stride = 1u;
+        bad_layers[1].layer_id    = 1u;
+        bad_layers[1].layer_type  = TRIPI_Q4_MHSP_LAYER_TYPE_QSA;
+        bad_layers[1].pool_stride = 1u;
+        float dummy_ple = 0.0f;
+        float zero_nextn[64] = {0};
+        uint8_t dummy_kv[6 * 2 * 32 * 2] = {0};
+        float dummy_conv[3 * (2 * 2 * 16 + 4 * 16)] = {0};
+        float dummy_gdn[4 * 16 * 16] = {0};
+        if (drop_layer == 0) {
+            /* Drop CONV|GDN on GDN layer 0 while keeping KV on Full-Attn layer 1 */
+            bad_layers[0].presence = 0u;
+            bad_layers[1].presence = TRIPI_Q4_MHSP_PRESENCE_KV;
+            bad_layers[1].k_bytes  = dummy_kv;
+            bad_layers[1].v_bytes  = dummy_kv;
+        } else {
+            /* Keep CONV|GDN on layer 0 while dropping KV on Full-Attn layer 1 */
+            bad_layers[0].presence   = (uint8_t)(TRIPI_Q4_MHSP_PRESENCE_CONV | TRIPI_Q4_MHSP_PRESENCE_GDN);
+            bad_layers[0].conv_state = dummy_conv;
+            bad_layers[0].gdn_state  = dummy_gdn;
+            bad_layers[1].presence   = 0u;
+        }
+        TriPiQ4MhspView bv;
+        memset(&bv, 0, sizeof(bv));
+        bv.geom.hidden = 64u; bv.geom.n_layers = 2u; bv.geom.n_qsa = 1u; bv.geom.n_gdn = 1u;
+        bv.geom.n_kv_heads = 2u; bv.geom.head_dim = 32u; bv.geom.hc = 1u;
+        bv.geom.gdn_nk = 2u; bv.geom.gdn_nv = 4u; bv.geom.gdn_dk = 16u; bv.geom.gdn_dv = 16u;
+        bv.geom.gdn_dconv = 4u; bv.geom.ple_conv_k = 1u; bv.geom.vocab = 32u;
+        bv.geom.kv_type = TRIPI_Q4_MHSP_KV_TYPE_F16; bv.geom.has_mtp = 0u;
+        bv.n_pos = 6u; bv.tmax = 64u; bv.mtp_pos = 6u; bv.kv_cap = 64u; bv.n_rows = 2u;
+        bv.layers = bad_layers; bv.ple_conv = &dummy_ple; bv.tok_hist = (int32_t *)full;
+        bv.last_h_nextn = zero_nextn;
+        memcpy(bv.model_fingerprint, mfp, 32u);
+        memcpy(bv.tokenizer_fingerprint, tfp, 32u);
+        memcpy(bv.adapter_fingerprint, afp, 32u);
+        memcpy(bv.prefix_token_sha256, psha, 32u);
+
+        size_t bsz = tripi_q4_mhsp_size_ex(&bv, TRIPI_HYBRID_RECURRENT_FP32, NULL, 0u);
+        CHECK(bsz > TRIPI_Q4_MHSP_HEADER_BYTES, "crafted missing-presence size=%zu", bsz);
+        uint8_t *bbuf = (uint8_t *)bag_calloc(&bag, bsz);
+        size_t bw = 0u;
+        char berr[256] = {0};
+        CHECK(tripi_q4_mhsp_serialize_ex(&bv, TRIPI_HYBRID_RECURRENT_FP32, bbuf, bsz, &bw, berr, sizeof(berr)) == 0 && bw == bsz,
+              "crafted missing-presence serialize: %s", berr);
+        CHECK(tripi_v4_moe_mhsp_validate(m, bbuf, bw, mfp, tfp, afp, berr, sizeof(berr)) != 0,
+              "v4_moe validate MUST reject missing presence on layer %d", drop_layer);
+        int bad_pos = 0;
+        CHECK(tripi_v4_moe_mhsp_restore(m, bbuf, bw, mfp, tfp, afp, NULL, &bad_pos, berr, sizeof(berr)) != 0,
+              "v4_moe restore MUST reject missing presence on layer %d", drop_layer);
+    }
+
     tripi_v4_moe_destroy(m);
     tripi_runtime_destroy(rt);
     bag_free(&bag);

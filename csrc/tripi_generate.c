@@ -2341,8 +2341,10 @@ static int generate_embeds_handoff_impl(
                 } else {
                     gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + tpos, ce, cur_n, tpos, is_last, eng->h_buf, &nt);
                     if (gen_rc == 0) {
-                        if (eng->info.family == TRIPI_FAMILY_MOE) tripi_v4_moe_get_aux(eng->v4_moe, aux_pf, cur_n);
-                        else                                      tripi_v4_q4_get_aux(eng->v4_q4, aux_pf, cur_n);
+                        int got_aux = (eng->info.family == TRIPI_FAMILY_MOE)
+                                    ? tripi_v4_moe_get_aux(eng->v4_moe, aux_pf, cur_n)
+                                    : tripi_v4_q4_get_aux(eng->v4_q4, aux_pf, cur_n);
+                        if (got_aux != cur_n) gen_rc = -1;
                     }
                 }
                 if (gen_rc != 0) break;
