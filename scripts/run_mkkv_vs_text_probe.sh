@@ -51,9 +51,11 @@ AA_BLOCKS=2
 WARM_TURNS=3
 TAIL_TOKENS=96
 MAX_NEW=128
+MAX_NEW_EXPLICIT=0
 CONCURRENCY=1
 QA_SAMPLES=24
 TIMEOUT_SEC="${TRIPI_R5_TIMEOUT:-180}"
+TIMEOUT_EXPLICIT=0
 PORT=18945
 KV_TYPE="f16"
 THREADS=8
@@ -149,7 +151,7 @@ while [[ $# -gt 0 ]]; do
         --aa-blocks)        AA_BLOCKS="$2"; shift 2 ;;
         --warm-turns)       WARM_TURNS="$2"; shift 2 ;;
         --tail-tokens)      TAIL_TOKENS="$2"; shift 2 ;;
-        --max-new)          MAX_NEW="$2"; shift 2 ;;
+        --max-new)          MAX_NEW="$2"; MAX_NEW_EXPLICIT=1; shift 2 ;;
         --concurrency)      CONCURRENCY="$2"; shift 2 ;;
         --qa-samples)       QA_SAMPLES="$2"; shift 2 ;;
         --port)             PORT="$2"; shift 2 ;;
@@ -163,7 +165,7 @@ while [[ $# -gt 0 ]]; do
         --decoy-text)       DECOY_TEXT="$2"; shift 2 ;;
         --decoy-expected)   DECOY_EXPECTED="$2"; shift 2 ;;
         --question)         QUESTION="$2"; shift 2 ;;
-        --timeout)          TIMEOUT_SEC="$2"; shift 2 ;;
+        --timeout)          TIMEOUT_SEC="$2"; TIMEOUT_EXPLICIT=1; shift 2 ;;
         --no-perf-mode)     NO_PERF_MODE=1; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -202,6 +204,12 @@ if [[ "$FAMILY" == "muse" ]]; then
     fi
     if [[ "$TOKENS_EXPLICIT" -eq 0 ]]; then
         TOKEN_SWEEP="0"
+    fi
+    if [[ "$MAX_NEW_EXPLICIT" -eq 0 ]]; then
+        MAX_NEW=256
+    fi
+    if [[ "$TIMEOUT_EXPLICIT" -eq 0 && -z "${TRIPI_R5_TIMEOUT:-}" ]]; then
+        TIMEOUT_SEC=300
     fi
 fi
 
@@ -659,6 +667,7 @@ def run_muse_probe():
         reasoning_parts = []
         final_stats = {}
         usage = {}
+        mkkv_inj_top = False
         with urllib.request.urlopen(req, timeout=timeout_muse) as resp:
             http_status = resp.status
             for raw_line in resp:
@@ -688,6 +697,8 @@ def run_muse_probe():
                         if content_ttft_ms is None:
                             content_ttft_ms = now_dt
                         text_parts.append(content)
+                if ev.get("mongrel_kv_injected") is True:
+                    mkkv_inj_top = True
                 if "tripi_stats" in ev and isinstance(ev["tripi_stats"], dict):
                     final_stats = ev["tripi_stats"]
                 if "usage" in ev and isinstance(ev["usage"], dict):
@@ -710,6 +721,7 @@ def run_muse_probe():
             "prompt_tokens": prompt_toks,
             "completion_tokens": gen_toks,
             "tg_tps": round(tg_tps, 3) if tg_tps is not None else None,
+            "mongrel_kv_injected": bool(mkkv_inj_top or final_stats.get("mongrel_kv_injected")),
             "tripi_stats": final_stats,
             "usage": usage,
         }
@@ -904,6 +916,8 @@ def run_muse_probe():
                 "max_tokens": max_new_muse,
                 "reasoning_effort": "low",
                 "use_recall": False,
+                "include_tripi_stats": True,
+                "stream_options": {"include_usage": True},
             }
             if page_handle is not None:
                 p["mongrel_kv_page_handle"] = page_handle
@@ -946,10 +960,13 @@ def run_muse_probe():
                 "prompt_tokens": res["prompt_tokens"],
                 "completion_tokens": res["completion_tokens"],
                 "tg_tps": res["tg_tps"],
-                "mongrel_kv_injected": bool(ts.get("mongrel_kv_injected")),
+                "mongrel_kv_injected": bool(res["mongrel_kv_injected"]),
+                "mkkv_tokens": ts.get("mkkv_tokens"),
                 "mkkv_dequant_ms": ts.get("mkkv_dequant_ms"),
                 "mkkv_inject_ms": ts.get("mkkv_inject_ms"),
-                "prefill_ms": ts.get("prefill_ms"),
+                "server_ttft_ms": ts.get("ttft_ms"),
+                "pp_tps": ts.get("pp_tps"),
+                "decode_tps": ts.get("decode_tps"),
             }
 
         ran_negative_http400 = False
@@ -1118,7 +1135,7 @@ def run_muse_probe():
                     "tg_tps": summarize_vals([x["tg_tps"] for x in items]),
                     "mkkv_dequant_ms": summarize_vals([x["mkkv_dequant_ms"] for x in items]),
                     "mkkv_inject_ms": summarize_vals([x["mkkv_inject_ms"] for x in items]),
-                    "prefill_ms": summarize_vals([x["prefill_ms"] for x in items]),
+                    "server_ttft_ms": summarize_vals([x["server_ttft_ms"] for x in items]),
                     "sample_answers": [x["answer_text"] for x in items],
                 }
 
