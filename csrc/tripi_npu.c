@@ -898,8 +898,12 @@ static int validate_common_bufs_relocs_jobs(
         uint64_t tb = ((uint64_t)jobs[j].ntasks + 3ULL) * TRIPI_TCB_LEN, et = 0;
         if (!u64_add_ok((uint64_t)jobs[j].tcb_off, tb, &et) || et > bdescs[jobs[j].tcb_bid].nbytes) return -21;
     }
+    if (preload_tcb_bid >= 0 && (uint32_t)preload_tcb_bid >= n_bufs) {
+        set_err(err_buf, err_cap, "preload_tcb_bid=%d out of range (n_bufs=%u)", preload_tcb_bid, n_bufs);
+        return -22;
+    }
     if (preload_tcb_bid >= 0 && preload_ntasks > 0) {
-        if ((uint32_t)preload_tcb_bid >= n_bufs || preload_ntasks > 65536u) {
+        if (preload_ntasks > 65536u) {
             set_err(err_buf, err_cap, "preload_tcb_bid=%d ntasks=%u invalid", preload_tcb_bid, preload_ntasks);
             return -22;
         }
@@ -1027,8 +1031,10 @@ int tripi_npu_dense_validate_buffer(const uint8_t *data, size_t file_size,
     if (h.bid_h_in < 0 || (uint32_t)h.bid_h_in >= h.n_bufs) { set_err(err_buf, err_cap, "bad bid_h_in"); return -14; }
     uint8_t reserved_bid[8192];
     memset(reserved_bid, 0, h.n_bufs);
-    if (h.bid_gm >= 0) reserved_bid[(uint32_t)h.bid_gm] = 1u;
-    if (h.preload_tcb_bid >= 0) reserved_bid[(uint32_t)h.preload_tcb_bid] = 1u;
+    if (h.bid_gm >= 0 && (uint32_t)h.bid_gm < h.n_bufs) reserved_bid[(uint32_t)h.bid_gm] = 1u;
+    if (h.preload_tcb_bid >= 0 && h.preload_ntasks > 0 && (uint32_t)h.preload_tcb_bid < h.n_bufs) {
+        reserved_bid[(uint32_t)h.preload_tcb_bid] = 1u;
+    }
     for (uint32_t i = 0; i < h.n_bufs; i++) {
         if ((bdescs[i].flags & TRIPI_NPU_BFLAG_HAS_INIT) != 0u) reserved_bid[i] = 1u;
     }

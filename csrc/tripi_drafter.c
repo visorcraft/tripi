@@ -124,25 +124,26 @@ typedef struct {
     bool   oom;
 } DrKeep;
 
-static void dr_keep_add(DrKeep *k, void *p) {
-    if (!p) return;
+static int dr_keep_add(DrKeep *k, void *p) {
+    if (!p) return 0;
     if (k->n == k->cap) {
         int new_cap = k->cap ? k->cap * 2 : 64;
         if (new_cap < k->cap || (size_t)new_cap > SIZE_MAX / sizeof(void *)) {
             k->oom = true;
             free(p);
-            return;
+            return -1;
         }
         void **np = (void **)realloc(k->ptrs, (size_t)new_cap * sizeof(void *));
         if (!np) {
             k->oom = true;
             free(p);
-            return;
+            return -1;
         }
         k->ptrs = np;
         k->cap  = new_cap;
     }
     k->ptrs[k->n++] = p;
+    return 0;
 }
 
 static void dr_keep_free(DrKeep *k) {
@@ -768,8 +769,11 @@ static int dr_init_dspark_gguf(TriPiDrafter *dr, TriPiGguf *dg, const char *gguf
         }
         mk2_rows = d2t_i32;
     }
-    dr_keep_add(&dr->keep, d2t_i32);
-    if (dr->keep.oom) { tripi_gguf_close(dg); dr_set_err(err, err_cap, "OOM tracking DSpark buffers"); return -1; }
+    if (dr_keep_add(&dr->keep, d2t_i32) != 0) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "OOM tracking DSpark buffers");
+        return -1;
+    }
 
     int bf = (body_fmt == 0) ? 0 : 1;
     int hf = (head_fmt == 0) ? 0 : 1;
@@ -1112,7 +1116,17 @@ static int dr_init_from_gguf(TriPiDrafter *dr, const char *gguf_path, const TriP
     int hN = 0;
     int eff_hv = (head_vocab > 0) ? head_vocab : ((has_conv && has_sel) ? target_vocab : 65536);
     int32_t *d2t = build_hot_vocab_ids(target_tok, target_vocab, eff_hv, &hN);
-    dr_keep_add(&dr->keep, d2t);
+    if (!d2t || hN <= 0) {
+        free(d2t);
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "failed building drafter hot vocab");
+        return -1;
+    }
+    if (dr_keep_add(&dr->keep, d2t) != 0) {
+        tripi_gguf_close(dg);
+        dr_set_err(err, err_cap, "OOM tracking drafter buffers");
+        return -1;
+    }
 
     const char *fc_name = tripi_gguf_find_tensor(dg, "dflash.fc.weight") ? "dflash.fc.weight" : "fc.weight";
     const char *fc_n[1] = { fc_name };
@@ -1386,6 +1400,11 @@ static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const Tri
     if (t_d2t && t_d2t->dtype == TRIPI_ST_I64 && t_d2t->n_elems > 0) {
         hN = (int)t_d2t->n_elems;
         d2t = (int32_t *)dr_alloc64((size_t)hN * sizeof(int32_t));
+        if (!d2t) {
+            tripi_st_close(sf); tripi_json_free(cfg);
+            dr_set_err(err, err_cap, "OOM allocating drafter d2t map");
+            return -1;
+        }
         const int64_t *off = (const int64_t *)t_d2t->ptr;
         for (int i = 0; i < hN; i++) d2t[i] = (int32_t)((int64_t)i + off[i]);
     } else {
@@ -1393,7 +1412,17 @@ static int dr_init_from_safetensors(TriPiDrafter *dr, const char *dir, const Tri
         d2t = build_hot_vocab_ids(target_tok, target_vocab, eff_hv, &hN);
         head_src_rows = d2t;
     }
-    dr_keep_add(&dr->keep, d2t);
+    if (!d2t || hN <= 0) {
+        free(d2t);
+        tripi_st_close(sf); tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "failed building drafter vocab map");
+        return -1;
+    }
+    if (dr_keep_add(&dr->keep, d2t) != 0) {
+        tripi_st_close(sf); tripi_json_free(cfg);
+        dr_set_err(err, err_cap, "OOM tracking drafter buffers");
+        return -1;
+    }
 
     /* Pack fc, norms, embed, head, optional markov/conf/selector, and layers */
     const char *fc_name = tripi_st_find(sf, "fc.weight") ? "fc.weight" : "dflash.fc.weight";
@@ -2088,7 +2117,12 @@ TriPiZayaHeads *tripi_zaya_heads_open(
         dr_set_err(err_buf, err_cap, "failed building zaya hot vocab");
         return NULL;
     }
-    dr_keep_add(&zh->keep, hids);
+    if (dr_keep_add(&zh->keep, hids) != 0) {
+        tripi_st_close(sf);
+        tripi_zaya_heads_close(zh);
+        dr_set_err(err_buf, err_cap, "OOM tracking zaya hot vocab");
+        return NULL;
+    }
 
     int fmt = (head_fmt == 0) ? 0 : 1;
     int8_t *hwq = NULL; uint16_t *hws = NULL;
@@ -2118,6 +2152,13 @@ TriPiZayaHeads *tripi_zaya_heads_open(
         }
         dr_keep_add(&zh->keep, mk1_wq); dr_keep_add(&zh->keep, mk1_ws);
         dr_keep_add(&zh->keep, mk2_wq); dr_keep_add(&zh->keep, mk2_ws);
+        if (zh->keep.oom) {
+            free(head_w);
+            tripi_st_close(sf);
+            tripi_zaya_heads_close(zh);
+            dr_set_err(err_buf, err_cap, "OOM tracking zaya markov buffers");
+            return NULL;
+        }
     }
     tripi_st_close(sf);
 

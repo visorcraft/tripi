@@ -1097,6 +1097,12 @@ static void test_npu_dense_q8_validator(void) {
     assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -14);
     memcpy(blob, &h, sizeof(h));
 
+    /* P0-02 (v3): Reject OOB preload_tcb_bid even when preload_ntasks == 0 (no stack OOB write on reserved_bid[8192]) */
+    bad = h; bad.preload_ntasks = 0; bad.preload_tcb_bid = 9000;
+    memcpy(blob, &bad, sizeof(bad));
+    assert(tripi_npu_dense_validate_buffer(blob, total, NULL, err, sizeof(err)) == -22);
+    memcpy(blob, &h, sizeof(h));
+
     /* P1-01: Reject incomplete graph coverage (missing WO par 1) */
     bad = h; bad.n_graphs = 5;
     memcpy(blob, &bad, sizeof(bad));
