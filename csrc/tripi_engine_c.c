@@ -2405,6 +2405,9 @@ TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) {
         tripi_engine_destroy(eng);
         return NULL;
     }
+    if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe && eng->model_fp[0]) {
+        (void)tripi_v4_moe_set_mkkv_model_fp(eng->v4_moe, eng->model_fp);
+    }
     if (eng->HC < 1) eng->HC = 1;
     eng->plan.mem.host_anon_bytes += eng->info.kv_bytes;
 

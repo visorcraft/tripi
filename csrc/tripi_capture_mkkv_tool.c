@@ -10,10 +10,12 @@
  */
 #define _GNU_SOURCE
 
+#include "tripi_engine_c.h"
 #include "tripi_gemma4.h"
 #include "tripi_gguf.h"
 #include "tripi_mkkv.h"
 #include "tripi_tokenizer.h"
+#include "tripi_v4_families.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -34,13 +36,14 @@ static double now_ms(void) {
 
 static void print_usage(FILE *f) {
     fprintf(f,
-        "Usage: tripi-capture-mkkv --model <gemma4.gguf> --npu-cache <tnpu_dir>\n"
-        "                          --scope-id <0..7> --quant-v2 <1|2|3|csv>\n"
+        "Usage: tripi-capture-mkkv --model <model.gguf> [--npu-cache <tnpu_dir>]\n"
+        "                          --scope-id <0..8> --quant-v2 <1|2|3|csv>\n"
         "                          --n-tokens <N> --prefix-text <text> --out <out.mkkv>\n"
         "Options:\n"
-        "  --model PATH         Gemma-4 GGUF path (required)\n"
-        "  --npu-cache DIR      Gemma-4 TNPU bundle directory (required)\n"
-        "  --scope-id ID        MKKV scope_id 0..7 (required)\n"
+        "  --model PATH         Gemma-4 or Muse Glimmer GGUF path (required)\n"
+        "  --npu-cache DIR      Gemma-4 TNPU bundle directory (required for Gemma-4)\n"
+        "  --family NAME        gemma4 | muse (default: detect from GGUF architecture)\n"
+        "  --scope-id ID        MKKV scope_id 0..7 for Gemma-4, 8 for Muse (required)\n"
         "  --quant-v2 SPEC      MKKV v2 quant id (1=bf16, 2=int8_g32, 3=int4_g32) or per-layer CSV\n"
         "  --n-tokens N         Exact prefix token count to prefill and capture (required)\n"
         "  --prefix-text TEXT   Prefix text to tokenize/render and capture\n"
@@ -176,6 +179,8 @@ static int build_capture_tokens(const TriPiTokenizer *tok,
                                 const char *base_text,
                                 int32_t target_tokens,
                                 bool raw_prefix,
+                                const char *tmpl_arch,
+                                const char *tmpl_name,
                                 int32_t **out_rendered_ids,
                                 int32_t *out_rendered_n) {
     *out_rendered_ids = NULL;
@@ -203,7 +208,9 @@ static int build_capture_tokens(const TriPiTokenizer *tok,
             TriPiChatMessage msg;
             msg.role = "user";
             msg.content = acc;
-            rendered = tripi_chat_render("gemma4", "gemma4", &msg, 1, false, &ren_len);
+            rendered = tripi_chat_render(tmpl_arch ? tmpl_arch : "gemma4",
+                                         tmpl_name ? tmpl_name : "gemma4",
+                                         &msg, 1, false, &ren_len);
             if (!rendered) { free(acc); return -1; }
         }
 
@@ -250,6 +257,7 @@ int main(int argc, char **argv) {
     const char *prefix_file = NULL;
     const char *out_path = NULL;
     const char *spv_dir = "build";
+    const char *family_opt = NULL;
     int32_t scope_id = -1;
     int32_t n_tokens = 0;
     bool allow_split = true;
@@ -283,6 +291,7 @@ int main(int argc, char **argv) {
             else if (strcmp(a, "--prefix-file") == 0) prefix_file = v;
             else if (strcmp(a, "--out") == 0) out_path = v;
             else if (strcmp(a, "--spv-dir") == 0) spv_dir = v;
+            else if (strcmp(a, "--family") == 0) family_opt = v;
             else {
                 fprintf(stderr, "tripi-capture-mkkv: unknown option '%s'\n", a);
                 print_usage(stderr);
@@ -295,27 +304,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!model_path || !npu_cache || !quant_spec || !out_path ||
+    if (!model_path || !quant_spec || !out_path ||
         scope_id < 0 || scope_id > 255 || n_tokens <= 0 ||
         (!prefix_text && !prefix_file)) {
         fprintf(stderr, "tripi-capture-mkkv: missing required arguments\n");
         print_usage(stderr);
-        return 2;
-    }
-
-    const uint16_t *scope_ids = NULL;
-    size_t n_layers = 0;
-    if (tripi_mkkv_scope_layers((uint8_t)scope_id, &scope_ids, &n_layers) != 0 ||
-        n_layers == 0 || n_layers > TRIPI_MKKV_MAX_LAYERS) {
-        fprintf(stderr, "tripi-capture-mkkv: unsupported scope_id=%d\n", scope_id);
-        return 2;
-    }
-
-    uint8_t layer_quants[TRIPI_MKKV_MAX_LAYERS];
-    memset(layer_quants, 0, sizeof(layer_quants));
-    if (parse_quant_v2_spec(quant_spec, n_layers, layer_quants) != 0) {
-        fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1|2|3)\n",
-                quant_spec, n_layers);
         return 2;
     }
 
@@ -333,51 +326,163 @@ int main(int argc, char **argv) {
     TriPiGguf *gguf = NULL;
     TriPiTokenizer *tok = NULL;
     TriPiGemma4Runner *runner = NULL;
+    TriPiEngine *engine = NULL;
     int32_t *rendered_ids = NULL;
     int32_t rendered_n = 0;
     uint8_t *blob = NULL;
     size_t blob_len = 0;
     char err[512] = {0};
     int exit_rc = 1;
+    uint8_t layer_quants[TRIPI_MKKV_MAX_LAYERS];
+    size_t n_layers = 0;
+    memset(layer_quants, 0, sizeof(layer_quants));
 
     gguf = tripi_gguf_open(model_path);
     if (!gguf) {
         fprintf(stderr, "tripi-capture-mkkv: failed opening GGUF '%s'\n", model_path);
         goto cleanup;
     }
+    const char *arch = tripi_gguf_get_str(gguf, "general.architecture", "");
+    bool is_muse = (family_opt && strcmp(family_opt, "muse") == 0) ||
+                   (!family_opt && (strcmp(arch, "muse-glimmer") == 0 || strcmp(arch, "muse_glimmer") == 0));
+    if (family_opt && strcmp(family_opt, "muse") != 0 && strcmp(family_opt, "gemma4") != 0) {
+        fprintf(stderr, "tripi-capture-mkkv: invalid --family '%s' (expected gemma4|muse)\n", family_opt);
+        goto cleanup;
+    }
+
     tok = tripi_tok_from_gguf(gguf);
     if (!tok) {
         fprintf(stderr, "tripi-capture-mkkv: failed initializing tokenizer from '%s'\n", model_path);
         goto cleanup;
     }
-    if (build_capture_tokens(tok, prefix_text, n_tokens, raw_prefix, &rendered_ids, &rendered_n) != 0 ||
-        rendered_n < n_tokens) {
-        fprintf(stderr, "tripi-capture-mkkv: failed tokenizing prefix to %d tokens\n", n_tokens);
-        goto cleanup;
-    }
 
-    runner = tripi_gemma4_open(npu_cache, gguf, spv_dir, allow_split, err, sizeof(err));
-    if (!runner) {
-        fprintf(stderr, "tripi-capture-mkkv: tripi_gemma4_open failed: %s\n", err);
-        goto cleanup;
-    }
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+    if (is_muse) {
+        if (scope_id != (int32_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) {
+            fprintf(stderr, "tripi-capture-mkkv: Muse capture requires --scope-id 8\n");
+            goto cleanup;
+        }
+        if (build_capture_tokens(tok, prefix_text, n_tokens, raw_prefix,
+                                 "muse-glimmer", "muse-glimmer",
+                                 &rendered_ids, &rendered_n) != 0 ||
+            rendered_n < n_tokens) {
+            fprintf(stderr, "tripi-capture-mkkv: failed tokenizing prefix to %d tokens\n", n_tokens);
+            goto cleanup;
+        }
 
-    tripi_gemma4_reset(runner);
-    double t0 = now_ms();
-    if (tripi_gemma4_prefill(runner, rendered_ids, n_tokens, false, false, 0,
-                             NULL, NULL, NULL, NULL) != 0) {
-        fprintf(stderr, "tripi-capture-mkkv: tripi_gemma4_prefill(%d) failed (err=%d quarantined=%d)\n",
-                n_tokens, tripi_gemma4_last_error(runner), tripi_gemma4_is_quarantined(runner));
-        goto cleanup;
-    }
-    double t1 = now_ms();
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path = model_path;
+        cfg.n_threads = 8;
+        cfg.tmax = (n_tokens > 4096) ? n_tokens : 4096;
+        cfg.kv_type = 0; /* FP16 KV */
+        cfg.drafter_path = NULL;
+        cfg.npu_cache_dir = NULL;
+        cfg.gpu_head_frac = 0.0f;
+        cfg.npu_policy = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.load_mtp = 0;
+        engine = tripi_engine_create(&cfg);
+        if (!engine) {
+            fprintf(stderr, "tripi-capture-mkkv: tripi_engine_create failed for Muse GGUF\n");
+            goto cleanup;
+        }
+        TriPiEngineInfo info;
+        tripi_engine_info(engine, &info);
+        if (info.family != TRIPI_FAMILY_MOE) {
+            fprintf(stderr, "tripi-capture-mkkv: loaded model is not TRIPI_FAMILY_MOE\n");
+            goto cleanup;
+        }
+        TriPiV4Moe *moe = tripi_engine_v4_moe(engine);
+        if (!moe) {
+            fprintf(stderr, "tripi-capture-mkkv: Muse engine has no MoE handle\n");
+            goto cleanup;
+        }
+        if (info.model_fp[0]) {
+            (void)tripi_v4_moe_set_mkkv_model_fp(moe, info.model_fp);
+        }
+        n_layers = 0;
+        const TriPiGgufKv *swa_pat = tripi_gguf_arch_kv(gguf, "attention.sliding_window_pattern");
+        for (int32_t l = 0; l < info.nl; l++) {
+            int is_swa;
+            if (swa_pat && swa_pat->vtype == TRIPI_GGUF_TYPE_ARRAY &&
+                (uint64_t)l < swa_pat->v.arr.count) {
+                is_swa = (tripi_gguf_arr_i64(&swa_pat->v.arr, (uint64_t)l) != 0) ? 1 : 0;
+            } else {
+                is_swa = ((l % 4) != 3) ? 1 : 0;
+            }
+            if (!is_swa) n_layers++;
+        }
+        if (n_layers == 0 || n_layers > TRIPI_MKKV_MAX_LAYERS) {
+            fprintf(stderr, "tripi-capture-mkkv: Muse model has no global layers\n");
+            goto cleanup;
+        }
+        if (parse_quant_v2_spec(quant_spec, n_layers, layer_quants) != 0) {
+            fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1|2|3)\n",
+                    quant_spec, n_layers);
+            goto cleanup;
+        }
 
-    if (tripi_gemma4_capture_mkkv_v2(runner, (uint8_t)scope_id, layer_quants, n_tokens,
-                                     &blob, &blob_len, err, sizeof(err)) != 0) {
-        fprintf(stderr, "tripi-capture-mkkv: tripi_gemma4_capture_mkkv_v2 failed: %s\n", err);
-        goto cleanup;
+        tripi_engine_reset(engine);
+        t0 = now_ms();
+        if (tripi_engine_prefill_ex(engine, rendered_ids, n_tokens, 0, false, NULL, NULL) != 0) {
+            fprintf(stderr, "tripi-capture-mkkv: Muse CPU prefill(%d) failed\n", n_tokens);
+            goto cleanup;
+        }
+        t1 = now_ms();
+        if (tripi_v4_moe_capture_mkkv_v2(moe, (uint8_t)scope_id, layer_quants, n_tokens,
+                                         &blob, &blob_len, err, sizeof(err)) != 0) {
+            fprintf(stderr, "tripi-capture-mkkv: tripi_v4_moe_capture_mkkv_v2 failed: %s\n", err);
+            goto cleanup;
+        }
+        t2 = now_ms();
+    } else {
+        if (!npu_cache) {
+            fprintf(stderr, "tripi-capture-mkkv: Gemma-4 capture requires --npu-cache\n");
+            goto cleanup;
+        }
+        const uint16_t *scope_ids = NULL;
+        if (tripi_mkkv_scope_layers((uint8_t)scope_id, &scope_ids, &n_layers) != 0 ||
+            n_layers == 0 || n_layers > TRIPI_MKKV_MAX_LAYERS) {
+            fprintf(stderr, "tripi-capture-mkkv: unsupported scope_id=%d\n", scope_id);
+            goto cleanup;
+        }
+        if (parse_quant_v2_spec(quant_spec, n_layers, layer_quants) != 0) {
+            fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1|2|3)\n",
+                    quant_spec, n_layers);
+            goto cleanup;
+        }
+        if (build_capture_tokens(tok, prefix_text, n_tokens, raw_prefix,
+                                 "gemma4", "gemma4",
+                                 &rendered_ids, &rendered_n) != 0 ||
+            rendered_n < n_tokens) {
+            fprintf(stderr, "tripi-capture-mkkv: failed tokenizing prefix to %d tokens\n", n_tokens);
+            goto cleanup;
+        }
+
+        runner = tripi_gemma4_open(npu_cache, gguf, spv_dir, allow_split, err, sizeof(err));
+        if (!runner) {
+            fprintf(stderr, "tripi-capture-mkkv: tripi_gemma4_open failed: %s\n", err);
+            goto cleanup;
+        }
+
+        tripi_gemma4_reset(runner);
+        t0 = now_ms();
+        if (tripi_gemma4_prefill(runner, rendered_ids, n_tokens, false, false, 0,
+                                 NULL, NULL, NULL, NULL) != 0) {
+            fprintf(stderr, "tripi-capture-mkkv: tripi_gemma4_prefill(%d) failed (err=%d quarantined=%d)\n",
+                    n_tokens, tripi_gemma4_last_error(runner), tripi_gemma4_is_quarantined(runner));
+            goto cleanup;
+        }
+        t1 = now_ms();
+
+        if (tripi_gemma4_capture_mkkv_v2(runner, (uint8_t)scope_id, layer_quants, n_tokens,
+                                         &blob, &blob_len, err, sizeof(err)) != 0) {
+            fprintf(stderr, "tripi-capture-mkkv: tripi_gemma4_capture_mkkv_v2 failed: %s\n", err);
+            goto cleanup;
+        }
+        t2 = now_ms();
     }
-    double t2 = now_ms();
 
     /* Strict self-validation of captured wire blob before atomic disk write */
     TriPiMkkvParsed parsed;
@@ -386,6 +491,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "tripi-capture-mkkv: captured blob failed validation: %s\n", err);
         goto cleanup;
     }
+    if (is_muse) n_layers = parsed.n_layers;
 
     if (write_blob_atomic(out_path, blob, blob_len, err, sizeof(err)) != 0) {
         fprintf(stderr, "tripi-capture-mkkv: %s\n", err);
@@ -424,6 +530,7 @@ int main(int argc, char **argv) {
 cleanup:
     free(blob);
     tripi_gemma4_close(runner);
+    if (engine) tripi_engine_destroy(engine);
     free(rendered_ids);
     tripi_tok_free(tok);
     tripi_gguf_close(gguf);

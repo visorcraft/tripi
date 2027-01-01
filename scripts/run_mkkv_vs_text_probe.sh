@@ -28,6 +28,7 @@ NPU_CACHE="${TRIPI_GEMMA4_NPU_CACHE:-}"
 DRAFTER_PATH="${TRIPI_GEMMA4_DRAFTER:-}"
 RECALL_DIR=""
 MODEL_PROFILE="gemma4-e4b"
+FAMILY="gemma4"
 OWN_LIM=""
 SWA_STRIDE=""
 NKV=""
@@ -67,6 +68,7 @@ Usage: scripts/run_mkkv_vs_text_probe.sh [options]
   --npu-cache DIR          Gemma-4 TNPU bundle directory (live mode)
   --drafter PATH           Optional Gemma-4 DSpark drafter GGUF
   --recall-dir DIR         Optional MongrelDB recall directory (auto-created temp dir if omitted)
+  --family NAME            gemma4 (default) | muse (Muse Glimmer scope_id=8 generic_global)
   --model-profile NAME     Geometry profile: gemma4-e4b (own_lim=24,swa=6) | gemma4-e2b (own_lim=15,swa=5) (default: gemma4-e4b)
   --own-lim N              Override KV-owning layer count (default from profile)
   --swa-stride N           Override SWA stride (default from profile: 6 for e4b, 5 for e2b)
@@ -106,6 +108,7 @@ while [[ $# -gt 0 ]]; do
         --npu-cache)        NPU_CACHE="$2"; shift 2 ;;
         --drafter)          DRAFTER_PATH="$2"; shift 2 ;;
         --recall-dir)       RECALL_DIR="$2"; shift 2 ;;
+        --family)           FAMILY="$2"; shift 2 ;;
         --model-profile)    MODEL_PROFILE="$2"; shift 2 ;;
         --own-lim)          OWN_LIM="$2"; shift 2 ;;
         --swa-stride)       SWA_STRIDE="$2"; shift 2 ;;
@@ -134,7 +137,30 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+case "$FAMILY" in
+    gemma4|muse) ;;
+    *)
+        echo "Invalid --family '$FAMILY' (expected gemma4|muse)" >&2
+        exit 2
+        ;;
+esac
+
+if [[ "$FAMILY" == "muse" ]]; then
+    MODEL_PROFILE="muse-glimmer"
+    OWN_LIM="${OWN_LIM:-52}"
+    SWA_STRIDE="${SWA_STRIDE:-4}"
+    NKV="${NKV:-2}"
+    HD_SWA=128
+    HD_GLOB=128
+    SCOPE_SWEEP="GENERIC_GLOBAL@0"
+fi
+
 case "$MODEL_PROFILE" in
+    muse-glimmer)
+        OWN_LIM="${OWN_LIM:-52}"
+        SWA_STRIDE="${SWA_STRIDE:-4}"
+        NKV="${NKV:-2}"
+        ;;
     gemma4-e4b)
         OWN_LIM="${OWN_LIM:-24}"
         SWA_STRIDE="${SWA_STRIDE:-6}"
@@ -146,7 +172,7 @@ case "$MODEL_PROFILE" in
         NKV="${NKV:-1}"
         ;;
     *)
-        echo "Invalid --model-profile '$MODEL_PROFILE' (expected gemma4-e4b|gemma4-e2b)" >&2
+        echo "Invalid --model-profile '$MODEL_PROFILE' (expected gemma4-e4b|gemma4-e2b|muse-glimmer)" >&2
         exit 2
         ;;
 esac
@@ -175,7 +201,7 @@ python3 - "$ROOT" "$OUT_JSON" "$SERVER_BIN" "$LIB_ENGINE" "$CAPTURE_HELPER" "$SE
           "$LOCAL_KV_RING" "$GLOBAL_KV_RING" "$GLOBAL_KV_WINDOW" "$TMAX" \
           "$MAX_BODY_MB" "$MKKV_CACHE_MB" "$TOKEN_SWEEP" "$QUANT_SWEEP" "$SCOPE_SWEEP" \
           "$BLOCKS" "$AA_BLOCKS" "$WARM_TURNS" "$TAIL_TOKENS" "$MAX_NEW" \
-          "$CONCURRENCY" "$QA_SAMPLES" "$TIMEOUT_SEC" "$PORT" "$DRY_RUN" <<'PYEOF'
+          "$CONCURRENCY" "$QA_SAMPLES" "$TIMEOUT_SEC" "$PORT" "$DRY_RUN" "$FAMILY" <<'PYEOF'
 import base64
 import ctypes
 import hashlib
@@ -205,10 +231,56 @@ if hasattr(signal, "SIGPIPE"):
     local_ring_s, global_ring_s, global_win_s, tmax_s,
     max_body_mb_s, mkkv_cache_mb_s, token_sweep_s, quant_sweep_s, scope_sweep_s,
     blocks_s, aa_blocks_s, warm_turns_s, tail_tokens_s, max_new_s,
-    concurrency_s, qa_samples_s, timeout_s, port_s, dry_run_s,
-) = sys.argv[1:36]
+    concurrency_s, qa_samples_s, timeout_s, port_s, dry_run_s, family_s,
+) = sys.argv[1:37]
 
 dry_run = (dry_run_s == "1")
+family = (family_s or "gemma4").strip().lower()
+if family not in ("gemma4", "muse"):
+    sys.stderr.write(f"Invalid --family '{family_s}' (expected gemma4|muse)\n")
+    sys.exit(2)
+if family == "muse" and dry_run:
+    own_lim_muse = int(own_lim_s)
+    swa_stride_muse = int(swa_stride_s)
+    global_layers = [lid for lid in range(own_lim_muse) if (lid % swa_stride_muse) == (swa_stride_muse - 1)]
+    report = {
+        "mode": "dry_run",
+        "family": "muse",
+        "measured": False,
+        "wrote_output_file": False,
+        "status": "PENDING_CIX_P1_BOARD_RUN",
+        "geometry": {
+            "profile": "muse-glimmer",
+            "own_lim": own_lim_muse,
+            "swa_stride": swa_stride_muse,
+            "nkv": int(nkv_s),
+            "hd": int(hd_glob_s),
+            "global_layers": global_layers,
+            "n_global_layers": len(global_layers),
+            "scope_id": 8,
+            "scope_name": "generic_global",
+        },
+        "capture": {
+            "helper": "tripi-capture-mkkv --family muse --scope-id 8",
+            "kv_type": "f16",
+            "drafter": False,
+            "cpu_only": True,
+        },
+        "inject": {
+            "api": "tripi_v4_moe_inject_mkkv_v2_ex",
+            "hydrated_api": "tripi_v4_moe_inject_mkkv_hydrated",
+            "sliding_window_kv_min_pos": "n_tokens",
+            "global_kv_min_pos": 0,
+        },
+        "safety": {
+            "graceful_signals_only": ["SIGTERM", "SIGINT"],
+            "sigkill_forbidden": True,
+            "perf_mode_trap": "EXIT INT TERM -> ./scripts/perf_mode.sh off",
+        },
+        "pass": bool(own_lim_muse > 0 and len(global_layers) > 0 and (own_lim_muse % swa_stride_muse) == 0),
+    }
+    sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    sys.exit(0 if report["pass"] else 1)
 own_lim = int(own_lim_s)
 swa_stride = int(swa_stride_s)
 nkv = int(nkv_s)

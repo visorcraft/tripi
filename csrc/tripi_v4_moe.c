@@ -11,8 +11,14 @@
  * Dual-platform: ARMv9.2 NEON/FP16/USMMLA/SMMLA on AArch64 + clean scalar on x86_64.
  */
 #include "tripi_v4_moe_internal.h"
+#include "tripi_mkkv.h"
+#include "tripi_mkkv_cache.h"
 
+#include <limits.h>
 #include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1022,6 +1028,8 @@ int tripi_v4_moe_create(TriPiRuntime *rt, const TriPiV4MoeSpec *spec, TriPiV4Moe
 void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
     if (!m || !m->active) return;
     m->last_chunk_n = 0;
+    m->kv_min_pos = 0;
+    m->kv_seq_pos = 0;
     m->gdn_spec_active = 0;
     m->gdn_spec_written = 0;
     m->in_verify = 0;
@@ -1056,11 +1064,31 @@ void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
     v4_moe_kv_page_reset_state(m);
 }
 
-void tripi_v4_moe_set_kv_f16(
+static int v4_moe_kv_f16_validate(
+    const TriPiV4Moe *m, int layer, int pos0, int n, const uint16_t *k_f16, const uint16_t *v_f16
+) {
+    if (!m || !m->active || !k_f16 || !v_f16 || n <= 0 || pos0 < 0) return -1;
+    if (layer < 0 || layer >= v4_moe_nl_mem(m) || !m->k_cache || !m->v_cache) return -1;
+    if (!m->k_cache[layer] || !m->v_cache[layer]) return -1;
+    if (m->spec.NKV <= 0 || m->spec.HD <= 0) return -1;
+    if (m->kv_type != 0 && m->kv_type != 1) return -1;
+    if (m->kv_type == 1 && (m->spec.HD % 32) != 0) return -1;
+    const int pl = v4_moe_phys_layer(m, layer);
+    if (pl < 0 || pl >= m->spec.nl) return -1;
+    if (!v4_moe_layer_has_kv(m->layers[pl].is_conv)) return -1;
+    const int cap = v4_moe_layer_kv_cap(m, &m->layers[pl]);
+    if (cap <= 0 || n > cap) return -1;
+    if (pos0 > (INT32_MAX - n)) return -1;
+    const int rcap = v4_moe_layer_rcap(m, &m->layers[pl]);
+    if (rcap <= 0 && (pos0 + n) > cap) return -1;
+    if (m->spec.tmax > 0 && rcap <= 0 && (pos0 + n) > m->spec.tmax) return -1;
+    return 0;
+}
+
+int tripi_v4_moe_set_kv_f16_checked(
     TriPiV4Moe *m, int layer, int pos0, int n, const uint16_t *k_f16, const uint16_t *v_f16
 ) {
-    if (!m || !m->active || layer < 0 || layer >= v4_moe_nl_mem(m) || !m->k_cache || !m->v_cache ||
-        !m->k_cache[layer] || !m->v_cache[layer] || !k_f16 || !v_f16 || n <= 0) return;
+    if (v4_moe_kv_f16_validate(m, layer, pos0, n, k_f16, v_f16) != 0) return -1;
     v4_moe_int_kv_page_invalidate_layer(m, layer);
     const int NKV = m->spec.NKV, HD = m->spec.HD;
     const size_t kv_dim = (size_t)NKV * (size_t)HD;
@@ -1075,27 +1103,30 @@ void tripi_v4_moe_set_kv_f16(
             memcpy(kc + (size_t)pk * kv_dim, k_f16 + (size_t)t * kv_dim, kv_dim * sizeof(uint16_t));
             memcpy(vc + (size_t)pk * kv_dim, v_f16 + (size_t)t * kv_dim, kv_dim * sizeof(uint16_t));
         }
-    } else {
-        float *kt = (float *)malloc(kv_dim * sizeof(float));
-        float *vt = (float *)malloc(kv_dim * sizeof(float));
-        if (kt && vt) {
-            for (int t = 0; t < n; t++) {
-                v4_f16_to_f32_vec(k_f16 + (size_t)t * kv_dim, kt, (int)kv_dim);
-                v4_f16_to_f32_vec(v_f16 + (size_t)t * kv_dim, vt, (int)kv_dim);
-                const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
-                v4_kv_store_row(m->k_cache[layer], m->v_cache[layer], pk, kt, vt, NKV, HD, m->kv_type);
-            }
-        }
+        return 0;
+    }
+    float *kt = (float *)malloc(kv_dim * sizeof(float));
+    float *vt = (float *)malloc(kv_dim * sizeof(float));
+    if (!kt || !vt) {
         free(kt);
         free(vt);
+        return -1;
     }
+    for (int t = 0; t < n; t++) {
+        v4_f16_to_f32_vec(k_f16 + (size_t)t * kv_dim, kt, (int)kv_dim);
+        v4_f16_to_f32_vec(v_f16 + (size_t)t * kv_dim, vt, (int)kv_dim);
+        const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
+        v4_kv_store_row(m->k_cache[layer], m->v_cache[layer], pk, kt, vt, NKV, HD, m->kv_type);
+    }
+    free(kt);
+    free(vt);
+    return 0;
 }
 
-void tripi_v4_moe_get_kv_f16(
+int tripi_v4_moe_get_kv_f16_checked(
     TriPiV4Moe *m, int layer, int pos0, int n, uint16_t *k_f16, uint16_t *v_f16
 ) {
-    if (!m || !m->active || layer < 0 || layer >= v4_moe_nl_mem(m) || !m->k_cache || !m->v_cache ||
-        !m->k_cache[layer] || !m->v_cache[layer] || !k_f16 || !v_f16 || n <= 0) return;
+    if (v4_moe_kv_f16_validate(m, layer, pos0, n, k_f16, v_f16) != 0) return -1;
     const int NKV = m->spec.NKV, HD = m->spec.HD;
     const size_t kv_dim = (size_t)NKV * (size_t)HD;
     const int pl = v4_moe_phys_layer(m, layer);
@@ -1109,25 +1140,37 @@ void tripi_v4_moe_get_kv_f16(
             memcpy(k_f16 + (size_t)t * kv_dim, kc + (size_t)pk * kv_dim, kv_dim * sizeof(uint16_t));
             memcpy(v_f16 + (size_t)t * kv_dim, vc + (size_t)pk * kv_dim, kv_dim * sizeof(uint16_t));
         }
-    } else {
-        const size_t hb = v4_kv_head_bytes(HD, m->kv_type);
-        const size_t rb = (size_t)NKV * hb;
-        float *tmp = (float *)malloc((size_t)HD * sizeof(float));
-        if (tmp) {
-            for (int t = 0; t < n; t++) {
-                const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
-                const uint8_t *kr = m->k_cache[layer] + (size_t)pk * rb;
-                const uint8_t *vr = m->v_cache[layer] + (size_t)pk * rb;
-                for (int h = 0; h < NKV; h++) {
-                    v4_kv_dequant_head_q8_0(kr + (size_t)h * hb, HD, tmp);
-                    v4_f32_to_f16_vec(tmp, k_f16 + (size_t)t * kv_dim + (size_t)h * (size_t)HD, HD);
-                    v4_kv_dequant_head_q8_0(vr + (size_t)h * hb, HD, tmp);
-                    v4_f32_to_f16_vec(tmp, v_f16 + (size_t)t * kv_dim + (size_t)h * (size_t)HD, HD);
-                }
-            }
-        }
-        free(tmp);
+        return 0;
     }
+    const size_t hb = v4_kv_head_bytes(HD, m->kv_type);
+    const size_t rb = (size_t)NKV * hb;
+    float *tmp = (float *)malloc((size_t)HD * sizeof(float));
+    if (!tmp) return -1;
+    for (int t = 0; t < n; t++) {
+        const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
+        const uint8_t *kr = m->k_cache[layer] + (size_t)pk * rb;
+        const uint8_t *vr = m->v_cache[layer] + (size_t)pk * rb;
+        for (int h = 0; h < NKV; h++) {
+            v4_kv_dequant_head_q8_0(kr + (size_t)h * hb, HD, tmp);
+            v4_f32_to_f16_vec(tmp, k_f16 + (size_t)t * kv_dim + (size_t)h * (size_t)HD, HD);
+            v4_kv_dequant_head_q8_0(vr + (size_t)h * hb, HD, tmp);
+            v4_f32_to_f16_vec(tmp, v_f16 + (size_t)t * kv_dim + (size_t)h * (size_t)HD, HD);
+        }
+    }
+    free(tmp);
+    return 0;
+}
+
+void tripi_v4_moe_set_kv_f16(
+    TriPiV4Moe *m, int layer, int pos0, int n, const uint16_t *k_f16, const uint16_t *v_f16
+) {
+    (void)tripi_v4_moe_set_kv_f16_checked(m, layer, pos0, n, k_f16, v_f16);
+}
+
+void tripi_v4_moe_get_kv_f16(
+    TriPiV4Moe *m, int layer, int pos0, int n, uint16_t *k_f16, uint16_t *v_f16
+) {
+    (void)tripi_v4_moe_get_kv_f16_checked(m, layer, pos0, n, k_f16, v_f16);
 }
 
 int tripi_v4_moe_set_lora(TriPiV4Moe *m, const TriPiLoraSpec *spec) {
@@ -3142,7 +3185,8 @@ static void v4_moe_run_layer_attn_ex(
             .kv_type       = m->kv_type,
             .v_kv_type     = -1,
             .kv_ring_cap   = rcap,
-            .kv_ring_sinks = rsinks
+            .kv_ring_sinks = rsinks,
+            .kv_min_pos    = v4_moe_layer_kv_min_pos(m, L)
         };
         if (__builtin_expect(m->kv_page.mode != TRIPI_V4_KV_PAGE_MODE_OFF, 0)) {
             v4_moe_int_kv_page_note_kv_write(m, l, pos0, n);
@@ -4126,6 +4170,7 @@ int32_t tripi_v4_moe_prefill_embeds(
         done += cur;
         last_n = cur;
     }
+    m->kv_seq_pos = pos0 + n;
     float *h_last = m->tmp_h_buf;
     float *h_rot  = m->tmp_h2_buf;
     v4_rmsnorm(m->x_buf + (size_t)(last_n - 1) * (size_t)s->H, s->out_norm, s->H, s->eps, h_last);
@@ -4159,6 +4204,7 @@ int tripi_v4_moe_prefill_all_h(
         }
         done += cur;
     }
+    m->kv_seq_pos = pos0 + n;
     return 0;
 }
 
@@ -4169,6 +4215,7 @@ int32_t tripi_v4_moe_step(
     const TriPiV4MoeSpec *s = &m->spec;
     v4_moe_int_forward_chunk_ex(m, &tok, NULL, 1, pos);
     if (m->stream_last_err != 0) return -1;
+    m->kv_seq_pos = pos + 1;
     float *h_last = m->tmp_h_buf;
     float *h_rot  = m->tmp_h2_buf;
     v4_rmsnorm(m->x_buf, s->out_norm, s->H, s->eps, h_last);
@@ -5027,7 +5074,8 @@ static void v4_dense_attn_post_npu(
             .kv_type       = m->kv_type,
             .v_kv_type     = -1,
             .kv_ring_cap   = rcap,
-            .kv_ring_sinks = rsinks
+            .kv_ring_sinks = rsinks,
+            .kv_min_pos    = v4_moe_layer_kv_min_pos(m, L)
         };
         tripi_v4_attn_exec(m->rt, &m->fd, &ap);
         if (s->attn_q_gated) {
@@ -5608,7 +5656,8 @@ int tripi_v4_moe_cpu_layer_prep_npu_ex(
             .kv_type       = m->kv_type,
             .v_kv_type     = -1,
             .kv_ring_cap   = rcap,
-            .kv_ring_sinks = rsinks
+            .kv_ring_sinks = rsinks,
+            .kv_min_pos    = v4_moe_layer_kv_min_pos(m, L)
         };
         tripi_v4_attn_exec(m->rt, &m->fd, &ap);
         if (s->attn_q_gated == 3 && L->wattn_gate) {
@@ -6153,4 +6202,407 @@ void tripi_v4_moe_get_last_x(TriPiV4Moe *m, int n, float *out_x_raw, float *out_
     const float *xl = m->x_buf + (size_t)(eff_n - 1) * (size_t)s->H;
     if (out_x_raw)  memcpy(out_x_raw, xl, (size_t)s->H * sizeof(float));
     if (out_h_norm) v4_rmsnorm(xl, s->out_norm, s->H, s->eps, out_h_norm);
+}
+
+/* ============================================================================
+ * MongrelKV scope_id=8 generic_global capture / inject (Muse Glimmer CPU path)
+ * ============================================================================ */
+
+static void v4_moe_mkkv_set_err(char *err, size_t err_cap, const char *fmt, ...) {
+    if (!err || err_cap == 0u || !fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(err, err_cap, fmt, ap);
+    va_end(ap);
+}
+
+static int v4_moe_layer_is_global_kv(const TriPiV4Moe *m, int layer) {
+    if (!m || layer < 0 || layer >= m->spec.nl) return 0;
+    const int pl = v4_moe_phys_layer(m, layer);
+    if (!v4_moe_layer_has_kv(m->layers[pl].is_conv)) return 0;
+    return m->layers[pl].is_swa ? 0 : 1;
+}
+
+static int v4_moe_fill_is_swa(const TriPiV4Moe *m, uint8_t *is_swa, int own_lim) {
+    if (!m || !is_swa || own_lim <= 0 || own_lim > (int)TRIPI_MKKV_MAX_LAYERS) return -1;
+    for (int l = 0; l < own_lim; l++) {
+        /* Non-KV mixers are treated as non-global so coverage only requires real global KV layers. */
+        is_swa[l] = v4_moe_layer_is_global_kv(m, l) ? 0u : 1u;
+    }
+    return 0;
+}
+
+static int v4_moe_mkkv_fp_ok(const TriPiV4Moe *m, const char *model_fp, char *err, size_t err_cap) {
+    if (!m || !m->mkkv_model_fp[0]) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV model fingerprint is not bound on the MoE handle");
+        return -1;
+    }
+    if (!model_fp || !model_fp[0]) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV model fingerprint is required");
+        return -1;
+    }
+    if (strcmp(m->mkkv_model_fp, model_fp) != 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV model fingerprint mismatch");
+        return -1;
+    }
+    return 0;
+}
+
+static void v4_moe_mkkv_fail_reset(TriPiV4Moe *m) {
+    if (m) tripi_v4_moe_reset_kv(m);
+}
+
+int tripi_v4_moe_set_mkkv_model_fp(TriPiV4Moe *m, const char *model_fp) {
+    if (!m || !m->active) return -1;
+    memset(m->mkkv_model_fp, 0, sizeof(m->mkkv_model_fp));
+    if (!model_fp || !model_fp[0]) return 0;
+    if (strlen(model_fp) >= sizeof(m->mkkv_model_fp)) return -1;
+    memcpy(m->mkkv_model_fp, model_fp, strlen(model_fp) + 1u);
+    return 0;
+}
+
+const char *tripi_v4_moe_mkkv_model_fp(const TriPiV4Moe *m) {
+    return (m && m->mkkv_model_fp[0]) ? m->mkkv_model_fp : "";
+}
+
+int tripi_v4_moe_kv_min_pos(const TriPiV4Moe *m) {
+    return (m && m->active) ? m->kv_min_pos : 0;
+}
+
+int tripi_v4_moe_seq_pos(const TriPiV4Moe *m) {
+    return (m && m->active) ? m->kv_seq_pos : 0;
+}
+
+int tripi_v4_moe_capture_mkkv_v2(
+    TriPiV4Moe *m, uint8_t scope_id, const uint8_t *layer_quants_v2, int32_t n_tokens,
+    uint8_t **out_blob, size_t *out_len, char *err, size_t err_cap
+) {
+    if (out_blob) *out_blob = NULL;
+    if (out_len) *out_len = 0u;
+    if (!m || !m->active || !layer_quants_v2 || !out_blob || !out_len || n_tokens <= 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "invalid arguments to tripi_v4_moe_capture_mkkv_v2");
+        return -1;
+    }
+    if (scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) {
+        v4_moe_mkkv_set_err(err, err_cap, "Muse MoE capture requires scope_id=8 generic_global");
+        return -1;
+    }
+    if (!m->mkkv_model_fp[0]) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV capture requires a bound model fingerprint");
+        return -1;
+    }
+    if (m->kv_type != 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV capture requires FP16 KV");
+        return -1;
+    }
+    if (n_tokens > m->kv_seq_pos || n_tokens > m->spec.tmax) {
+        v4_moe_mkkv_set_err(err, err_cap, "capture n_tokens=%d out of bounds (seq_pos=%d tmax=%d)",
+                            n_tokens, m->kv_seq_pos, m->spec.tmax);
+        return -1;
+    }
+    if (m->spec.nl <= 0 || m->spec.nl > (int)TRIPI_MKKV_MAX_LAYERS) {
+        v4_moe_mkkv_set_err(err, err_cap, "capture layer count %d exceeds MKKV max", m->spec.nl);
+        return -1;
+    }
+
+    uint16_t gen_ids[TRIPI_MKKV_MAX_LAYERS];
+    uint16_t gen_hds[TRIPI_MKKV_MAX_LAYERS];
+    uint16_t *kbufs[TRIPI_MKKV_MAX_LAYERS];
+    uint16_t *vbufs[TRIPI_MKKV_MAX_LAYERS];
+    const uint16_t *src_k[TRIPI_MKKV_MAX_LAYERS];
+    const uint16_t *src_v[TRIPI_MKKV_MAX_LAYERS];
+    memset(kbufs, 0, sizeof(kbufs));
+    memset(vbufs, 0, sizeof(vbufs));
+    size_t n_layers = 0u;
+    const size_t kv_dim = (size_t)m->spec.NKV * (size_t)m->spec.HD;
+    const size_t layer_elems = (size_t)n_tokens * kv_dim;
+
+    for (int lid = 0; lid < m->spec.nl; lid++) {
+        if (!v4_moe_layer_is_global_kv(m, lid)) continue;
+        if (n_layers >= TRIPI_MKKV_MAX_LAYERS) {
+            v4_moe_mkkv_set_err(err, err_cap, "capture generic_global exceeds max layers");
+            goto capture_fail;
+        }
+        kbufs[n_layers] = (uint16_t *)malloc(layer_elems * sizeof(uint16_t));
+        vbufs[n_layers] = (uint16_t *)malloc(layer_elems * sizeof(uint16_t));
+        if (!kbufs[n_layers] || !vbufs[n_layers]) {
+            v4_moe_mkkv_set_err(err, err_cap, "capture OOM reading layer %d", lid);
+            goto capture_fail;
+        }
+        if (tripi_v4_moe_get_kv_f16_checked(m, lid, 0, n_tokens, kbufs[n_layers], vbufs[n_layers]) != 0) {
+            v4_moe_mkkv_set_err(err, err_cap, "capture failed reading global layer %d KV", lid);
+            goto capture_fail;
+        }
+        gen_ids[n_layers] = (uint16_t)lid;
+        gen_hds[n_layers] = (uint16_t)m->spec.HD;
+        src_k[n_layers] = kbufs[n_layers];
+        src_v[n_layers] = vbufs[n_layers];
+        n_layers++;
+    }
+    if (n_layers == 0u) {
+        v4_moe_mkkv_set_err(err, err_cap, "capture generic_global found zero global KV layers");
+        goto capture_fail;
+    }
+
+    int erc = tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+        gen_ids, gen_hds, n_layers, layer_quants_v2,
+        (uint16_t)m->spec.NKV, (uint32_t)n_tokens,
+        src_k, src_v, out_blob, out_len, err, err_cap);
+    for (size_t i = 0; i < n_layers; i++) {
+        free(kbufs[i]);
+        free(vbufs[i]);
+    }
+    return erc;
+
+capture_fail:
+    for (size_t i = 0; i < TRIPI_MKKV_MAX_LAYERS; i++) {
+        free(kbufs[i]);
+        free(vbufs[i]);
+    }
+    return -1;
+}
+
+static int v4_moe_mkkv_write_layer_f16(
+    TriPiV4Moe *m, int lid, int n_tokens, const uint16_t *k_f16, const uint16_t *v_f16,
+    char *err, size_t err_cap
+) {
+    if (tripi_v4_moe_set_kv_f16_checked(m, lid, 0, n_tokens, k_f16, v_f16) != 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV failed writing global layer %d KV", lid);
+        return -1;
+    }
+    return 0;
+}
+
+int tripi_v4_moe_inject_mkkv_v2_ex(
+    TriPiV4Moe *m, const uint8_t *blob, size_t blob_len, int32_t pos_offset,
+    int64_t captured_token_origin, const char *model_fp,
+    TriPiV4MoeMkkvInjectStats *out_stats, char *err, size_t err_cap
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!m || !m->active || !blob || blob_len == 0u) {
+        v4_moe_mkkv_set_err(err, err_cap, "invalid arguments to tripi_v4_moe_inject_mkkv_v2_ex");
+        if (m) v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (v4_moe_mkkv_fp_ok(m, model_fp, err, err_cap) != 0) {
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (pos_offset != 0 || captured_token_origin != 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "Muse MoE MKKV Stage 1 requires pos_offset=0 and origin=0");
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+
+    TriPiMkkvParsed parsed;
+    if (tripi_mkkv_parse(blob, blob_len, &parsed, err, err_cap) != 0) {
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (parsed.scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL) {
+        v4_moe_mkkv_set_err(err, err_cap, "Muse MoE inject requires scope_id=8 generic_global");
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if ((int)parsed.n_kv_heads != m->spec.NKV) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV n_kv_heads=%u != MoE NKV=%d",
+                            (unsigned)parsed.n_kv_heads, m->spec.NKV);
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (parsed.n_tokens == 0u || (int)parsed.n_tokens > m->spec.tmax) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV n_tokens=%u exceeds tmax=%d",
+                            (unsigned)parsed.n_tokens, m->spec.tmax);
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (tripi_mkkv_validate_numeric(&parsed, err, err_cap) != 0) {
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+
+    uint8_t is_swa[TRIPI_MKKV_MAX_LAYERS];
+    memset(is_swa, 0, sizeof(is_swa));
+    if (v4_moe_fill_is_swa(m, is_swa, m->spec.nl) != 0 ||
+        tripi_mkkv_validate_global_coverage(&parsed, is_swa, m->spec.nl, err, err_cap) != 0) {
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    for (uint16_t i = 0; i < parsed.n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &parsed.layers[i];
+        if ((int)lv->head_dim != m->spec.HD) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV layer %u head_dim=%u mismatches MoE HD=%d",
+                                (unsigned)lv->layer_id, (unsigned)lv->head_dim, m->spec.HD);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        if (!lv->is_global || !v4_moe_layer_is_global_kv(m, (int)lv->layer_id)) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV layer %u is not a global KV layer",
+                                (unsigned)lv->layer_id);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+    }
+
+    const double t0 = v4_now_ms();
+    tripi_v4_moe_reset_kv(m);
+
+    const size_t layer_elems = (size_t)parsed.n_tokens * (size_t)m->spec.NKV * (size_t)m->spec.HD;
+    uint16_t *k_tmp = (uint16_t *)malloc(layer_elems * sizeof(uint16_t));
+    uint16_t *v_tmp = (uint16_t *)malloc(layer_elems * sizeof(uint16_t));
+    if (!k_tmp || !v_tmp) {
+        free(k_tmp);
+        free(v_tmp);
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV inject OOM");
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+
+    const double td0 = v4_now_ms();
+    for (uint16_t i = 0; i < parsed.n_layers; i++) {
+        const TriPiMkkvLayerView *lv = &parsed.layers[i];
+        if (tripi_mkkv_dequant_layer_to_f16(lv, parsed.n_tokens, parsed.n_kv_heads,
+                                            k_tmp, v_tmp, (int32_t)parsed.n_tokens, 0, 0,
+                                            0, (double)m->spec.rope_theta, err, err_cap) != 0) {
+            free(k_tmp);
+            free(v_tmp);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        if (v4_moe_mkkv_write_layer_f16(m, (int)lv->layer_id, (int)parsed.n_tokens,
+                                        k_tmp, v_tmp, err, err_cap) != 0) {
+            free(k_tmp);
+            free(v_tmp);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+    }
+    const double td1 = v4_now_ms();
+    free(k_tmp);
+    free(v_tmp);
+
+    m->kv_min_pos = (int)parsed.n_tokens;
+    m->kv_seq_pos = (int)parsed.n_tokens;
+    if (out_stats) {
+        out_stats->injected_tokens = (int32_t)parsed.n_tokens;
+        out_stats->n_layers_written = (int32_t)parsed.n_layers;
+        out_stats->dequant_ms = td1 - td0;
+        out_stats->inject_ms = v4_now_ms() - t0;
+    }
+    return 0;
+}
+
+int tripi_v4_moe_inject_mkkv_v2(
+    TriPiV4Moe *m, const uint8_t *blob, size_t blob_len, int32_t pos_offset,
+    const char *model_fp, TriPiV4MoeMkkvInjectStats *out_stats, char *err, size_t err_cap
+) {
+    return tripi_v4_moe_inject_mkkv_v2_ex(m, blob, blob_len, pos_offset, 0, model_fp,
+                                         out_stats, err, err_cap);
+}
+
+int tripi_v4_moe_inject_mkkv_hydrated(
+    TriPiV4Moe *m, const struct TriPiMkkvHydratedPage *hp, int32_t pos_offset,
+    TriPiV4MoeMkkvInjectStats *out_stats, char *err, size_t err_cap
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!m || !m->active || !hp || hp->n_tokens == 0u || hp->n_layers == 0u ||
+        hp->n_layers > TRIPI_MKKV_MAX_LAYERS) {
+        v4_moe_mkkv_set_err(err, err_cap, "invalid arguments to tripi_v4_moe_inject_mkkv_hydrated");
+        if (m) v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (v4_moe_mkkv_fp_ok(m, hp->model_fp, err, err_cap) != 0) {
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (pos_offset != 0 || hp->delta_pos != 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "Muse MoE hydrated inject requires pos_offset=0 and delta_pos=0");
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if (hp->scope_id != (uint8_t)TRIPI_MKKV_SCOPE_GENERIC_GLOBAL || hp->has_local) {
+        v4_moe_mkkv_set_err(err, err_cap, "Muse MoE hydrated inject requires scope_id=8 generic_global");
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if ((int)hp->n_kv_heads != m->spec.NKV) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated n_kv_heads=%u != MoE NKV=%d",
+                            (unsigned)hp->n_kv_heads, m->spec.NKV);
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    if ((int)hp->n_tokens > m->spec.tmax) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated n_tokens=%u exceeds tmax=%d",
+                            (unsigned)hp->n_tokens, m->spec.tmax);
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+
+    uint8_t is_swa[TRIPI_MKKV_MAX_LAYERS];
+    memset(is_swa, 0, sizeof(is_swa));
+    if (v4_moe_fill_is_swa(m, is_swa, m->spec.nl) != 0) {
+        v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated failed building SWA schedule");
+        v4_moe_mkkv_fail_reset(m);
+        return -1;
+    }
+    bool covered[TRIPI_MKKV_MAX_LAYERS];
+    memset(covered, 0, sizeof(covered));
+    for (uint16_t i = 0; i < hp->n_layers; i++) {
+        const TriPiMkkvHydratedLayer *hl = &hp->layers[i];
+        int lid = (int)hl->layer_id;
+        if (lid < 0 || lid >= m->spec.nl) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated layer %d out of range", lid);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        if (covered[lid]) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated duplicate layer %d", lid);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        if (!hl->is_global || is_swa[lid] != 0u) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated layer %d is not a global KV layer", lid);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        if ((int)hl->head_dim != m->spec.HD) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated layer %d head_dim mismatch", lid);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        size_t exp_bytes = (size_t)hp->n_tokens * (size_t)hp->n_kv_heads * (size_t)m->spec.HD * sizeof(uint16_t);
+        if (!hl->k_f16 || !hl->v_f16 || hl->layer_bytes != exp_bytes) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated layer %d invalid FP16 slice", lid);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+        covered[lid] = true;
+    }
+    for (int l = 0; l < m->spec.nl; l++) {
+        if (is_swa[l] == 0u && !covered[l]) {
+            v4_moe_mkkv_set_err(err, err_cap, "MKKV hydrated page omits required global layer %d", l);
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+    }
+
+    const double t0 = v4_now_ms();
+    tripi_v4_moe_reset_kv(m);
+    for (uint16_t i = 0; i < hp->n_layers; i++) {
+        const TriPiMkkvHydratedLayer *hl = &hp->layers[i];
+        if (v4_moe_mkkv_write_layer_f16(m, (int)hl->layer_id, (int)hp->n_tokens,
+                                        hl->k_f16, hl->v_f16, err, err_cap) != 0) {
+            v4_moe_mkkv_fail_reset(m);
+            return -1;
+        }
+    }
+    m->kv_min_pos = (int)hp->n_tokens;
+    m->kv_seq_pos = (int)hp->n_tokens;
+    if (out_stats) {
+        out_stats->injected_tokens = (int32_t)hp->n_tokens;
+        out_stats->n_layers_written = (int32_t)hp->n_layers;
+        out_stats->dequant_ms = 0.0;
+        out_stats->inject_ms = v4_now_ms() - t0;
+    }
+    return 0;
 }

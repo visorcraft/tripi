@@ -336,6 +336,11 @@ struct TriPiV4Moe {
     /* Continuous batching slots & native 1-layer MTP drafter */
     TriPiV4MoeSlot         slots[TRIPI_V4_MOE_MAX_SLOTS];
     TriPiV4MoeMtp          mtp;
+
+    /* MongrelKV injected-prefix tracking (sliding-window layers skip [0, kv_min_pos)) */
+    int                    kv_min_pos;
+    int                    kv_seq_pos;
+    char                   mkkv_model_fp[65];
 };
 
 /* ============================================================================
@@ -394,6 +399,11 @@ static inline int v4_moe_ss_rope_pos(const TriPiV4Moe *m, int pos0, int t) {
 
 static inline int v4_moe_kv_page_is_approx(const TriPiV4Moe *m) {
     return (m && m->active && m->kv_page.approx_state != 0) ? 1 : 0;
+}
+
+static inline int v4_moe_layer_kv_min_pos(const TriPiV4Moe *m, const TriPiV4MoeLayer *L) {
+    if (!m || !L || !L->is_swa) return 0;
+    return (m->kv_min_pos > 0) ? m->kv_min_pos : 0;
 }
 
 static inline int v4_moe_layer_has_ffn_gu_lora(const TriPiV4Moe *m, int layer) {
