@@ -3,6 +3,7 @@
  *                    and csrc/tripi_mkkv_cache.c (including R4 trusted provenance).
  */
 #include <assert.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -10,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "tripi_hash.h"
 #include "tripi_mkkv.h"
@@ -2728,6 +2732,270 @@ static void test_scope8_over24l_and_origin_and_pins_and_hydrated_cache(void) {
     printf("ok scope_id=8 (>24L 30L/60L/64L), captured_token_origin, CRC32/SHA-256 pins & hydrated FP16 cache\n");
 }
 
+static int write_file_all(const char *path, const uint8_t *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t nw = write(fd, data + off, len - off);
+        if (nw <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)nw;
+    }
+    close(fd);
+    return 0;
+}
+
+typedef struct {
+    TriPiMkkvCache    *cache;
+    const char        *base_dir;
+    const char        *rel_path;
+    TriPiMkkvDigestPins pins;
+    int                iters;
+} PathTsanArg;
+
+static void *path_tsan_worker(void *arg) {
+    PathTsanArg *a = (PathTsanArg *)arg;
+    char err[256];
+    for (int i = 0; i < a->iters; i++) {
+        TriPiMkkvHydratedPage *hp = NULL;
+        bool hit = false;
+        TriPiMkkvPathLoadStats st;
+        int rc = tripi_mkkv_cache_get_or_hydrate_path(
+            a->cache, "tenant-A", a->base_dir, a->rel_path,
+            0, 0, 128, 1e6, &a->pins, NULL, &hp, &hit, &st, err, sizeof(err));
+        assert(rc == 0 && hp != NULL);
+        tripi_mkkv_cache_hydrated_release(a->cache, hp);
+        if ((i % 7) == 0) {
+            (void)tripi_mkkv_cache_path_meta_wipe_tenant(a->cache, "tenant-B");
+        }
+    }
+    return NULL;
+}
+
+static void test_mkkv_stat_verified_hydrated_first_fast_path(void) {
+    char dir_tmpl[] = "/tmp/tripi_mkkv_statfp_XXXXXX";
+    char *base_dir = mkdtemp(dir_tmpl);
+    assert(base_dir != NULL);
+
+    char page_path[512];
+    char sym_path[512];
+    (void)snprintf(page_path, sizeof(page_path), "%s/doc1.mkkv", base_dir);
+    (void)snprintf(sym_path, sizeof(sym_path), "%s/sym_doc1.mkkv", base_dir);
+
+    size_t blen = 0u;
+    TriPiMkkvQuant fq[4] = {
+        TRIPI_MKKV_QUANT_BF16, TRIPI_MKKV_QUANT_BF16,
+        TRIPI_MKKV_QUANT_BF16, TRIPI_MKKV_QUANT_BF16
+    };
+    uint8_t *blob1 = build_fa4_v2_blob(4u, fq, &blen, false);
+    assert(blob1 != NULL && blen > 0u);
+    assert(write_file_all(page_path, blob1, blen) == 0);
+
+    char sha1[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(blob1, blen, sha1);
+    uint32_t crc1 = tripi_mkkv_crc32(blob1, blen);
+
+    TriPiMkkvDigestPins good_pins;
+    memset(&good_pins, 0, sizeof(good_pins));
+    good_pins.has_expected_crc32  = true;
+    good_pins.expected_crc32      = crc1;
+    good_pins.has_expected_sha256 = true;
+    memcpy(good_pins.expected_sha256, sha1, 65u);
+
+    TriPiMkkvCache *cache = tripi_mkkv_cache_create(32u * 1024u * 1024u, 16u);
+    assert(cache != NULL);
+    TriPiMkkvHydratedStats hst;
+    tripi_mkkv_cache_hydrated_stats(cache, &hst);
+    assert(hst.path_meta_max_entries == TRIPI_MKKV_PATH_META_DEFAULT_MAX_ENTRIES);
+
+    char err[256];
+    TriPiMkkvHydratedPage *hp_cold = NULL;
+    bool was_hit = false;
+    TriPiMkkvPathLoadStats pst;
+
+    /* Cold load reads disk once, hashes once, populates hydrated & path_meta caches. */
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_cold, &was_hit, &pst, err, sizeof(err)) == 0);
+    assert(hp_cold != NULL && !was_hit && pst.file_read_count == 1u && pst.hash_count == 1u);
+    tripi_mkkv_cache_hydrated_stats(cache, &hst);
+    assert(hst.path_meta_entries == 1u && hst.disk_reads == 1u && hst.stat_fast_path_hits == 0u);
+
+    /* 1. Warm hydrated hit under default immutable_page_cache=false performs ZERO blob read
+     *    and ZERO re-hash, returning exact same hydrated page! */
+    TriPiMkkvHydratedPage *hp_warm = NULL;
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_warm, &was_hit, &pst, err, sizeof(err)) == 0);
+    assert(hp_warm == hp_cold && was_hit);
+    assert(pst.path_meta_hit && pst.hydrated_fast_path_hit &&
+           pst.file_read_count == 0u && pst.hash_count == 0u);
+    tripi_mkkv_cache_hydrated_stats(cache, &hst);
+    assert(hst.stat_fast_path_hits == 1u && hst.disk_reads == 1u);
+    tripi_mkkv_cache_hydrated_release(cache, hp_warm);
+
+    /* 2. Fail-closed digest-pin mismatch rejection on warm stat-verified hit! */
+    TriPiMkkvDigestPins bad_sha = good_pins;
+    bad_sha.expected_sha256[0] = (bad_sha.expected_sha256[0] == 'a') ? 'b' : 'a';
+    TriPiMkkvHydratedPage *hp_bad = NULL;
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &bad_sha, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0);
+    assert(hp_bad == NULL && pst.file_read_count == 0u);
+
+    TriPiMkkvDigestPins bad_crc = good_pins;
+    bad_crc.expected_crc32 ^= 1u;
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &bad_crc, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0);
+    assert(hp_bad == NULL && pst.file_read_count == 0u);
+
+    /* 3. strict_disk_reverify=true (and env var) forces full re-read + re-hash! */
+    TriPiMkkvPathLoadOpts strict_opts;
+    memset(&strict_opts, 0, sizeof(strict_opts));
+    strict_opts.strict_disk_reverify = true;
+    TriPiMkkvHydratedPage *hp_strict = NULL;
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, &strict_opts,
+               &hp_strict, &was_hit, &pst, err, sizeof(err)) == 0);
+    assert(hp_strict == hp_cold && pst.file_read_count == 1u && pst.hash_count == 1u);
+    tripi_mkkv_cache_hydrated_release(cache, hp_strict);
+
+    assert(setenv("TRIPI_MKKV_STRICT_DISK_REVERIFY", "1", 1) == 0);
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_strict, &was_hit, &pst, err, sizeof(err)) == 0);
+    assert(hp_strict == hp_cold && pst.file_read_count == 1u && pst.hash_count == 1u);
+    tripi_mkkv_cache_hydrated_release(cache, hp_strict);
+    assert(unsetenv("TRIPI_MKKV_STRICT_DISK_REVERIFY") == 0);
+
+    /* 4. Symlink rejection (O_NOFOLLOW / AT_SYMLINK_NOFOLLOW)! */
+    assert(symlink(page_path, sym_path) == 0);
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "sym_doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0);
+    assert(hp_bad == NULL);
+    (void)unlink(sym_path);
+
+    /* Tenant isolation + wipe_tenant leaves tenant-A warm with 0 disk reads! */
+    TriPiMkkvHydratedPage *hp_b = NULL;
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-B", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_b, &was_hit, &pst, err, sizeof(err)) == 0);
+    assert(hp_b != NULL && hp_b != hp_cold && !was_hit);
+    tripi_mkkv_cache_hydrated_release(cache, hp_b);
+    (void)tripi_mkkv_cache_wipe_tenant(cache, "tenant-B");
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_warm, &was_hit, &pst, err, sizeof(err)) == 0);
+    assert(hp_warm == hp_cold && pst.hydrated_fast_path_hit && pst.file_read_count == 0u);
+    tripi_mkkv_cache_hydrated_release(cache, hp_warm);
+
+    /* Concurrent TSan stress on warm stat-verified hits + sibling tenant invalidations. */
+    {
+        pthread_t th[4];
+        PathTsanArg args[4];
+        for (int t = 0; t < 4; t++) {
+            args[t].cache    = cache;
+            args[t].base_dir = base_dir;
+            args[t].rel_path = "doc1.mkkv";
+            args[t].pins     = good_pins;
+            args[t].iters    = 32;
+            assert(pthread_create(&th[t], NULL, path_tsan_worker, &args[t]) == 0);
+        }
+        for (int t = 0; t < 4; t++) {
+            assert(pthread_join(th[t], NULL) == 0);
+        }
+    }
+
+    /* 5. Same-size in-place O_WRONLY overwrite + utimensat() mtime restore -> ctime changes ->
+     *    MUST evict stale path_meta, re-read disk, and detect corrupted bytes fail-closed! */
+    struct stat st_orig;
+    assert(stat(page_path, &st_orig) == 0);
+    struct timespec slp = {0, 20 * 1000 * 1000L}; /* 20ms */
+    (void)nanosleep(&slp, NULL);
+
+    uint8_t *corrupt = (uint8_t *)malloc(blen);
+    assert(corrupt != NULL);
+    memcpy(corrupt, blob1, blen);
+    corrupt[0] = 'X';
+    corrupt[1] = 'X';
+    corrupt[2] = 'X';
+    corrupt[3] = 'X';
+    int wfd = open(page_path, O_WRONLY);
+    assert(wfd >= 0);
+    size_t woff = 0u;
+    while (woff < blen) {
+        ssize_t nw = write(wfd, corrupt + woff, blen - woff);
+        assert(nw > 0);
+        woff += (size_t)nw;
+    }
+    close(wfd);
+    free(corrupt);
+
+    struct timespec orig_ts[2];
+#if defined(__APPLE__)
+    orig_ts[0] = st_orig.st_atimespec;
+    orig_ts[1] = st_orig.st_mtimespec;
+#else
+    orig_ts[0] = st_orig.st_atim;
+    orig_ts[1] = st_orig.st_mtim;
+#endif
+    assert(utimensat(AT_FDCWD, page_path, orig_ts, 0) == 0);
+
+    struct stat st_after;
+    assert(stat(page_path, &st_after) == 0);
+    assert(st_after.st_ino == st_orig.st_ino && st_after.st_size == st_orig.st_size);
+#if defined(__APPLE__)
+    assert(st_after.st_mtimespec.tv_sec == st_orig.st_mtimespec.tv_sec &&
+           st_after.st_mtimespec.tv_nsec == st_orig.st_mtimespec.tv_nsec);
+    assert(st_after.st_ctimespec.tv_sec != st_orig.st_ctimespec.tv_sec ||
+           st_after.st_ctimespec.tv_nsec != st_orig.st_ctimespec.tv_nsec);
+#else
+    assert(st_after.st_mtim.tv_sec == st_orig.st_mtim.tv_sec &&
+           st_after.st_mtim.tv_nsec == st_orig.st_mtim.tv_nsec);
+    assert(st_after.st_ctim.tv_sec != st_orig.st_ctim.tv_sec ||
+           st_after.st_ctim.tv_nsec != st_orig.st_ctim.tv_nsec);
+#endif
+
+    tripi_mkkv_cache_hydrated_stats(cache, &hst);
+    uint64_t stale_before = hst.stat_stale_evictions;
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, &good_pins, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0);
+    assert(hp_bad == NULL && pst.stale_eviction && pst.file_read_count == 1u);
+    tripi_mkkv_cache_hydrated_stats(cache, &hst);
+    assert(hst.stat_stale_evictions == stale_before + 1u);
+    assert(hst.path_meta_entries == 0u);
+
+    /* Without pins: corrupted magic still fails closed! */
+    assert(tripi_mkkv_cache_get_or_hydrate_path(
+               cache, "tenant-A", base_dir, "doc1.mkkv",
+               0, 0, 128, 1e6, NULL, NULL,
+               &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0);
+    assert(hp_bad == NULL);
+
+    tripi_mkkv_cache_hydrated_release(cache, hp_cold);
+    tripi_mkkv_cache_destroy(cache);
+    free(blob1);
+    (void)unlink(page_path);
+    (void)rmdir(base_dir);
+    printf("ok stat-verified hydrated-first path fast path (ASan+TSan)\n");
+}
+
 int main(void) {
     test_sha256_hw_vs_scalar_bit_exact();
     test_f16_bf16_roundtrip();
@@ -2740,6 +3008,7 @@ int main(void) {
     test_mkkv_generic_global_and_completeness();
     test_f2_swa_and_global_rollback_scrub();
     test_scope8_over24l_and_origin_and_pins_and_hydrated_cache();
+    test_mkkv_stat_verified_hydrated_first_fast_path();
     test_pld_l2_only();
     test_pld_hint_local_vs_private_guard();
     test_mkkv_cache();

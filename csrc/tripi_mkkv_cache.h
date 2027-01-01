@@ -22,6 +22,8 @@ extern "C" {
 #define TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES 64u
 #define TRIPI_MKKV_HYDRATED_DEFAULT_MAX_BYTES   (512u * 1024u * 1024u)
 #define TRIPI_MKKV_HYDRATED_DEFAULT_MAX_ENTRIES 16u
+#define TRIPI_MKKV_PATH_META_DEFAULT_MAX_ENTRIES 1024u
+#define TRIPI_MKKV_PATH_MAX_LEN                 4096u
 #define TRIPI_MKKV_CACHE_HANDLE_MAX_LEN      64u
 #define TRIPI_MKKV_CACHE_TENANT_MAX_LEN      63u
 #define TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN      128u
@@ -327,13 +329,77 @@ typedef struct {
     uint64_t evictions;
     uint64_t invalidations;
     uint64_t hydrate_ops;
+    size_t   path_meta_entries;
+    size_t   path_meta_max_entries;
+    uint64_t stat_fast_path_hits;
+    uint64_t stat_fast_path_misses;
+    uint64_t stat_stale_evictions;
+    uint64_t disk_reads;
 } TriPiMkkvHydratedStats;
+
+typedef struct {
+    bool     valid;
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t size;
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    int64_t  ctime_sec;
+    int64_t  ctime_nsec;
+} TriPiMkkvFileIdentity;
+
+typedef struct {
+    bool immutable_page_cache; /* default false (TOCTOU-safe) */
+    bool strict_disk_reverify; /* default false; env TRIPI_MKKV_STRICT_DISK_REVERIFY=1 / MONGRELKV_STRICT_DISK_REVERIFY=1 */
+} TriPiMkkvPathLoadOpts;
+
+typedef struct {
+    bool   path_meta_hit;
+    bool   hydrated_fast_path_hit;
+    bool   stale_eviction;
+    size_t file_read_count;
+    size_t hash_count;
+} TriPiMkkvPathLoadStats;
 
 /* Configure hydrated FP16 cache bounds (0 disables caching while still allowing single-pass
  * standalone hydration). Evicts excess unreferenced entries immediately. */
 int tripi_mkkv_cache_set_hydrated_limits(TriPiMkkvCache *cache,
                                          size_t max_bytes,
                                          size_t max_entries);
+
+/* Configure bounded LRU path-metadata cache entry cap (default 1024; 0 disables). */
+int tripi_mkkv_cache_set_path_meta_limit(TriPiMkkvCache *cache, size_t max_entries);
+
+/* Stat-verified hydrated-first confined path loader for .mkkv pages.
+ * Under default immutable_page_cache=false and strict_disk_reverify=false:
+ *   - Confines base_dir/rel_path via component-wise O_NOFOLLOW + fstatat(AT_SYMLINK_NOFOLLOW, S_ISREG).
+ *   - If (dev, ino, size, mtime, ctime) matches lightweight cached metadata, verifies caller
+ *     expected_crc32 / expected_sha256 pins in constant time and checks hydrated residency
+ *     BEFORE reading the blob from disk (0 disk read / 0 re-hash on warm hydrated hit).
+ *   - On any stat mismatch (including same-size in-place overwrite with restored mtime where
+ *     ctime changes) or hydrated miss: evicts stale metadata fail-closed and falls back to full
+ *     confined disk read with pre/post fstat(fd) verification + SHA-256/CRC32 hashing. */
+int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
+                                         const char *tenant_id,
+                                         const char *base_dir,
+                                         const char *rel_path,
+                                         int32_t pos_offset,
+                                         int64_t captured_token_origin,
+                                         int rope_dim,
+                                         double rope_base,
+                                         const TriPiMkkvDigestPins *pins_opt,
+                                         const TriPiMkkvPathLoadOpts *opts_opt,
+                                         TriPiMkkvHydratedPage **out_page,
+                                         bool *out_was_hit,
+                                         TriPiMkkvPathLoadStats *out_stats,
+                                         char *err,
+                                         size_t err_cap);
+
+size_t tripi_mkkv_cache_path_meta_clear(TriPiMkkvCache *cache);
+size_t tripi_mkkv_cache_path_meta_wipe_tenant(TriPiMkkvCache *cache, const char *tenant_id);
+size_t tripi_mkkv_cache_path_meta_wipe_path(TriPiMkkvCache *cache,
+                                            const char *tenant_id,
+                                            const char *canonical_path);
 
 /* Single-pass validate + dequant + RoPE (at delta_pos = pos_offset - captured_token_origin)
  * backed by the bounded tenant-isolated hydrated FP16 cache (cache may be NULL for standalone

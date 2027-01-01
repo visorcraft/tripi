@@ -7,14 +7,31 @@
 #include "tripi_mkkv_cache.h"
 #include "tripi_hash.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define MKKV_JSON_MAX_DEPTH 64u
+
+typedef struct TriPiMkkvPathMetaEntry {
+    char                  tenant_id[64];
+    char                  model_fp[TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN + 1u];
+    char                 *canonical_path;
+    TriPiMkkvFileIdentity file_id;
+    char                  content_sha256[65];
+    uint32_t              content_crc32;
+    uint8_t               scope_id;
+    bool                  has_local;
+    uint32_t              n_tokens;
+    uint64_t              lru_seq;
+} TriPiMkkvPathMetaEntry;
 
 struct TriPiMkkvCache {
     pthread_mutex_t       mu;
@@ -53,6 +70,17 @@ struct TriPiMkkvCache {
     uint64_t                hydrated_hydrate_ops;
     TriPiMkkvHydratedPage **hydrated_slots;
     size_t                  hydrated_slot_cap;
+    /* Lightweight bounded LRU path-metadata index (never retains raw page blobs). */
+    TriPiMkkvPathMetaEntry **path_meta_slots;
+    size_t                   path_meta_max_entries;
+    size_t                   path_meta_slot_cap;
+    size_t                   path_meta_n_entries;
+    uint64_t                 path_meta_lru_clock;
+    uint64_t                 path_meta_generation;
+    uint64_t                 stat_fast_path_hits;
+    uint64_t                 stat_fast_path_misses;
+    uint64_t                 stat_stale_evictions;
+    uint64_t                 disk_reads;
 };
 
 /* ============================================================================
@@ -1439,7 +1467,65 @@ static size_t next_pow2_min16(size_t v) {
     return cap;
 }
 
+static void path_meta_entry_free(TriPiMkkvPathMetaEntry *e) {
+    if (!e) return;
+    free(e->canonical_path);
+    free(e);
+}
+
+static size_t path_meta_clear_locked(TriPiMkkvCache *c) {
+    size_t removed = 0u;
+    c->path_meta_generation++;
+    for (size_t i = 0u; i < c->path_meta_slot_cap; i++) {
+        if (c->path_meta_slots && c->path_meta_slots[i]) {
+            path_meta_entry_free(c->path_meta_slots[i]);
+            c->path_meta_slots[i] = NULL;
+            removed++;
+        }
+    }
+    c->path_meta_n_entries = 0u;
+    return removed;
+}
+
+static size_t path_meta_wipe_tenant_locked(TriPiMkkvCache *c, const char *tenant_id) {
+    size_t removed = 0u;
+    c->path_meta_generation++;
+    for (size_t i = 0u; i < c->path_meta_slot_cap; i++) {
+        TriPiMkkvPathMetaEntry *e = c->path_meta_slots ? c->path_meta_slots[i] : NULL;
+        if (e && strcmp(e->tenant_id, tenant_id) == 0) {
+            path_meta_entry_free(e);
+            c->path_meta_slots[i] = NULL;
+            if (c->path_meta_n_entries > 0u) c->path_meta_n_entries--;
+            removed++;
+        }
+    }
+    return removed;
+}
+
+static size_t path_meta_wipe_model_locked(TriPiMkkvCache *c, const char *model_fp, bool keep_matching) {
+    size_t removed = 0u;
+    c->path_meta_generation++;
+    for (size_t i = 0u; i < c->path_meta_slot_cap; i++) {
+        TriPiMkkvPathMetaEntry *e = c->path_meta_slots ? c->path_meta_slots[i] : NULL;
+        if (!e) continue;
+        bool eq = (strcmp(e->model_fp, model_fp) == 0);
+        if (keep_matching ? !eq : eq) {
+            path_meta_entry_free(e);
+            c->path_meta_slots[i] = NULL;
+            if (c->path_meta_n_entries > 0u) c->path_meta_n_entries--;
+            removed++;
+        }
+    }
+    return removed;
+}
+
 static void cache_final_free(TriPiMkkvCache *cache) {
+    if (cache->path_meta_slots) {
+        for (size_t i = 0u; i < cache->path_meta_slot_cap; i++) {
+            path_meta_entry_free(cache->path_meta_slots[i]);
+        }
+        free(cache->path_meta_slots);
+    }
     free(cache->slots);
     free(cache->doc_idx);
     free(cache->hydrated_slots);
@@ -1463,21 +1549,26 @@ TriPiMkkvCache *tripi_mkkv_cache_create(size_t max_bytes, size_t max_entries) {
     c->doc_idx = (TriPiMkkvCacheEntry **)calloc(idx_cap, sizeof(TriPiMkkvCacheEntry *));
     size_t hyd_cap = TRIPI_MKKV_HYDRATED_DEFAULT_MAX_ENTRIES;
     c->hydrated_slots = (TriPiMkkvHydratedPage **)calloc(hyd_cap, sizeof(TriPiMkkvHydratedPage *));
-    if (!c->slots || !c->doc_idx || !c->hydrated_slots) {
+    size_t pm_cap = TRIPI_MKKV_PATH_META_DEFAULT_MAX_ENTRIES;
+    c->path_meta_slots = (TriPiMkkvPathMetaEntry **)calloc(pm_cap, sizeof(TriPiMkkvPathMetaEntry *));
+    if (!c->slots || !c->doc_idx || !c->hydrated_slots || !c->path_meta_slots) {
         free(c->slots);
         free(c->doc_idx);
         free(c->hydrated_slots);
+        free(c->path_meta_slots);
         free(c);
         return NULL;
     }
     pthread_mutex_init(&c->mu, NULL);
-    c->max_bytes            = max_bytes;
-    c->max_entries          = max_entries;
-    c->slot_cap             = max_entries;
-    c->doc_idx_cap          = idx_cap;
-    c->hydrated_max_bytes   = TRIPI_MKKV_HYDRATED_DEFAULT_MAX_BYTES;
-    c->hydrated_max_entries = hyd_cap;
-    c->hydrated_slot_cap    = hyd_cap;
+    c->max_bytes             = max_bytes;
+    c->max_entries           = max_entries;
+    c->slot_cap              = max_entries;
+    c->doc_idx_cap           = idx_cap;
+    c->hydrated_max_bytes    = TRIPI_MKKV_HYDRATED_DEFAULT_MAX_BYTES;
+    c->hydrated_max_entries  = hyd_cap;
+    c->hydrated_slot_cap     = hyd_cap;
+    c->path_meta_max_entries = pm_cap;
+    c->path_meta_slot_cap    = pm_cap;
     return c;
 }
 
@@ -1500,6 +1591,7 @@ void tripi_mkkv_cache_destroy(TriPiMkkvCache *cache) {
         }
     }
     (void)hydrated_clear_locked(cache, &hyd_to_free);
+    (void)path_meta_clear_locked(cache);
     free_cache = (cache->active_refs == 0u && cache->hydrated_active_refs == 0u);
     pthread_mutex_unlock(&cache->mu);
 
@@ -2383,6 +2475,664 @@ int tripi_mkkv_cache_get_or_hydrate_entry(TriPiMkkvCache *cache,
                                        out_page, out_was_hit, err, err_cap);
 }
 
+static bool env_strict_disk_reverify(void) {
+    static const char *const k_vars[] = {
+        "TRIPI_MKKV_STRICT_DISK_REVERIFY",
+        "MONGRELKV_STRICT_DISK_REVERIFY",
+    };
+    for (size_t i = 0u; i < sizeof(k_vars) / sizeof(k_vars[0]); i++) {
+        const char *v = getenv(k_vars[i]);
+        if (!v || v[0] == '\0') continue;
+        if (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0 ||
+            strcmp(v, "yes") == 0 || strcmp(v, "YES") == 0 || strcmp(v, "on") == 0 || strcmp(v, "ON") == 0) {
+            return true;
+        }
+        if (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 || strcmp(v, "FALSE") == 0 ||
+            strcmp(v, "no") == 0 || strcmp(v, "NO") == 0 || strcmp(v, "off") == 0 || strcmp(v, "OFF") == 0) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static TriPiMkkvFileIdentity make_file_identity(const struct stat *st) {
+    TriPiMkkvFileIdentity id;
+    memset(&id, 0, sizeof(id));
+    id.valid = true;
+    id.dev   = (uint64_t)st->st_dev;
+    id.ino   = (uint64_t)st->st_ino;
+    id.size  = (uint64_t)st->st_size;
+#if defined(__APPLE__)
+    id.mtime_sec  = (int64_t)st->st_mtimespec.tv_sec;
+    id.mtime_nsec = (int64_t)st->st_mtimespec.tv_nsec;
+    id.ctime_sec  = (int64_t)st->st_ctimespec.tv_sec;
+    id.ctime_nsec = (int64_t)st->st_ctimespec.tv_nsec;
+#else
+    id.mtime_sec  = (int64_t)st->st_mtim.tv_sec;
+    id.mtime_nsec = (int64_t)st->st_mtim.tv_nsec;
+    id.ctime_sec  = (int64_t)st->st_ctim.tv_sec;
+    id.ctime_nsec = (int64_t)st->st_ctim.tv_nsec;
+#endif
+    return id;
+}
+
+static bool file_identity_eq(const TriPiMkkvFileIdentity *a, const TriPiMkkvFileIdentity *b) {
+    return a && b && a->valid && b->valid &&
+           a->dev == b->dev &&
+           a->ino == b->ino &&
+           a->size == b->size &&
+           a->mtime_sec == b->mtime_sec &&
+           a->mtime_nsec == b->mtime_nsec &&
+           a->ctime_sec == b->ctime_sec &&
+           a->ctime_nsec == b->ctime_nsec;
+}
+
+static int open_confined_parent_dirfd(const char *base_dir,
+                                      const char *rel_path,
+                                      int *out_dir_fd,
+                                      char *out_leaf,
+                                      size_t leaf_cap,
+                                      char *out_canon,
+                                      size_t canon_cap,
+                                      char *err,
+                                      size_t err_cap) {
+    *out_dir_fd = -1;
+    out_leaf[0] = '\0';
+    out_canon[0] = '\0';
+
+    if (!base_dir || !base_dir[0] || !rel_path || !rel_path[0]) {
+        cache_set_err(err, err_cap, "base_dir and rel_path must be non-empty");
+        return -1;
+    }
+    if (rel_path[0] == '/' || rel_path[0] == '~') {
+        cache_set_err(err, err_cap, "rel_path must be relative inside base_dir");
+        return -1;
+    }
+    size_t blen = strlen(base_dir);
+    size_t rlen = strlen(rel_path);
+    if (blen + 1u + rlen + 1u > canon_cap) {
+        cache_set_err(err, err_cap, "canonical MKKV path exceeds limit");
+        return -1;
+    }
+    for (size_t i = 0u; i < rlen; i++) {
+        if (rel_path[i] == '\\') {
+            cache_set_err(err, err_cap, "backslash forbidden in MKKV rel_path");
+            return -1;
+        }
+    }
+
+    struct stat bst;
+    if (lstat(base_dir, &bst) != 0 || S_ISLNK(bst.st_mode) || !S_ISDIR(bst.st_mode)) {
+        cache_set_err(err, err_cap, "base_dir must be a real non-symlink directory");
+        return -1;
+    }
+
+    int dflags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int cur_fd = open(base_dir, dflags);
+    if (cur_fd < 0) {
+        cache_set_err(err, err_cap, "failed to open base_dir safely");
+        return -1;
+    }
+
+    const char *p = rel_path;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (seg_len == 0u ||
+            (seg_len == 1u && p[0] == '.') ||
+            (seg_len == 2u && p[0] == '.' && p[1] == '.')) {
+            close(cur_fd);
+            cache_set_err(err, err_cap, "unsafe path component in MKKV rel_path");
+            return -1;
+        }
+        if (!slash) {
+            if (seg_len >= leaf_cap) {
+                close(cur_fd);
+                cache_set_err(err, err_cap, "MKKV leaf filename too long");
+                return -1;
+            }
+            memcpy(out_leaf, p, seg_len);
+            out_leaf[seg_len] = '\0';
+            break;
+        }
+        char comp[256];
+        if (seg_len >= sizeof(comp)) {
+            close(cur_fd);
+            cache_set_err(err, err_cap, "MKKV directory component too long");
+            return -1;
+        }
+        memcpy(comp, p, seg_len);
+        comp[seg_len] = '\0';
+        int next_fd = openat(cur_fd, comp, dflags);
+        if (next_fd < 0) {
+            close(cur_fd);
+            cache_set_err(err, err_cap, "confined MKKV directory component rejected");
+            return -1;
+        }
+        close(cur_fd);
+        cur_fd = next_fd;
+        p = slash + 1;
+    }
+
+    while (blen > 1u && base_dir[blen - 1u] == '/') blen--;
+    (void)snprintf(out_canon, canon_cap, "%.*s/%s", (int)blen, base_dir, rel_path);
+    *out_dir_fd = cur_fd;
+    return 0;
+}
+
+static int stat_confined_mkkv_file(const char *base_dir,
+                                   const char *rel_path,
+                                   char *out_canon,
+                                   size_t canon_cap,
+                                   TriPiMkkvFileIdentity *out_id,
+                                   char *err,
+                                   size_t err_cap) {
+    memset(out_id, 0, sizeof(*out_id));
+    int dir_fd = -1;
+    char leaf[256];
+    if (open_confined_parent_dirfd(base_dir, rel_path, &dir_fd,
+                                   leaf, sizeof(leaf), out_canon, canon_cap,
+                                   err, err_cap) != 0) {
+        return -1;
+    }
+    struct stat st;
+    int rc = fstatat(dir_fd, leaf, &st, AT_SYMLINK_NOFOLLOW);
+    close(dir_fd);
+    if (rc != 0) {
+        cache_set_err(err, err_cap, "confined stat failed for MKKV page");
+        return -1;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        cache_set_err(err, err_cap, "refusing symlinked MKKV page file");
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        cache_set_err(err, err_cap, "MKKV page path is not a regular file");
+        return -1;
+    }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)TRIPI_MKKV_MAX_BLOB_BYTES) {
+        cache_set_err(err, err_cap, "MKKV page file empty or exceeds maximum blob limit");
+        return -1;
+    }
+    *out_id = make_file_identity(&st);
+    return 0;
+}
+
+static int read_confined_mkkv_file_with_id(const char *base_dir,
+                                           const char *rel_path,
+                                           uint8_t **out_blob,
+                                           size_t *out_len,
+                                           char *out_canon,
+                                           size_t canon_cap,
+                                           TriPiMkkvFileIdentity *out_id,
+                                           char *err,
+                                           size_t err_cap) {
+    *out_blob = NULL;
+    *out_len = 0u;
+    memset(out_id, 0, sizeof(*out_id));
+
+    int dir_fd = -1;
+    char leaf[256];
+    if (open_confined_parent_dirfd(base_dir, rel_path, &dir_fd,
+                                   leaf, sizeof(leaf), out_canon, canon_cap,
+                                   err, err_cap) != 0) {
+        return -1;
+    }
+    int fd = openat(dir_fd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(dir_fd);
+    if (fd < 0) {
+        cache_set_err(err, err_cap, "failed to open confined MKKV page file");
+        return -1;
+    }
+    struct stat st_pre;
+    if (fstat(fd, &st_pre) != 0 || !S_ISREG(st_pre.st_mode)) {
+        close(fd);
+        cache_set_err(err, err_cap, "MKKV page path must reference a regular file");
+        return -1;
+    }
+    if (st_pre.st_size <= 0 || (uint64_t)st_pre.st_size > (uint64_t)TRIPI_MKKV_MAX_BLOB_BYTES) {
+        close(fd);
+        cache_set_err(err, err_cap, "MKKV page file empty or exceeds maximum blob limit");
+        return -1;
+    }
+    TriPiMkkvFileIdentity id_pre = make_file_identity(&st_pre);
+    size_t cap = (size_t)st_pre.st_size;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        close(fd);
+        cache_set_err(err, err_cap, "out of memory reading MKKV page file");
+        return -1;
+    }
+    size_t total = 0u;
+    for (;;) {
+        if (total == cap) {
+            uint8_t probe[1];
+            ssize_t nr = read(fd, probe, 1u);
+            if (nr < 0) {
+                if (errno == EINTR) continue;
+                free(buf);
+                close(fd);
+                cache_set_err(err, err_cap, "I/O error reading MKKV page file");
+                return -1;
+            }
+            if (nr == 0) break;
+            if (total + 1u > TRIPI_MKKV_MAX_BLOB_BYTES) {
+                free(buf);
+                close(fd);
+                cache_set_err(err, err_cap, "MKKV page file grew past maximum blob limit");
+                return -1;
+            }
+            size_t ncap = cap * 2u;
+            if (ncap < cap || ncap > TRIPI_MKKV_MAX_BLOB_BYTES) ncap = TRIPI_MKKV_MAX_BLOB_BYTES;
+            uint8_t *nbuf = (uint8_t *)realloc(buf, ncap);
+            if (!nbuf) {
+                free(buf);
+                close(fd);
+                cache_set_err(err, err_cap, "out of memory growing MKKV page buffer");
+                return -1;
+            }
+            buf = nbuf;
+            cap = ncap;
+            buf[total++] = probe[0];
+            continue;
+        }
+        ssize_t nr = read(fd, buf + total, cap - total);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            cache_set_err(err, err_cap, "I/O error reading MKKV page file");
+            return -1;
+        }
+        if (nr == 0) break;
+        total += (size_t)nr;
+    }
+    if (total == 0u) {
+        free(buf);
+        close(fd);
+        cache_set_err(err, err_cap, "MKKV page file is empty");
+        return -1;
+    }
+    struct stat st_post;
+    if (fstat(fd, &st_post) == 0 && S_ISREG(st_post.st_mode)) {
+        TriPiMkkvFileIdentity id_post = make_file_identity(&st_post);
+        if (file_identity_eq(&id_pre, &id_post) && (uint64_t)total == id_post.size) {
+            *out_id = id_post;
+        }
+    }
+    close(fd);
+    *out_blob = buf;
+    *out_len = total;
+    return 0;
+}
+
+static int path_meta_find_slot_locked(const TriPiMkkvCache *c,
+                                      const char *tenant_id,
+                                      const char *canonical_path,
+                                      const char *model_fp) {
+    if (!c->path_meta_slots) return -1;
+    for (size_t i = 0u; i < c->path_meta_slot_cap; i++) {
+        TriPiMkkvPathMetaEntry *e = c->path_meta_slots[i];
+        if (e &&
+            strcmp(e->tenant_id, tenant_id) == 0 &&
+            strcmp(e->model_fp, model_fp) == 0 &&
+            strcmp(e->canonical_path, canonical_path) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void path_meta_insert_locked(TriPiMkkvCache *c,
+                                    const char *tenant_id,
+                                    const char *canonical_path,
+                                    const char *model_fp,
+                                    const TriPiMkkvFileIdentity *fid,
+                                    const char sha256_hex[65],
+                                    uint32_t crc32_val,
+                                    uint8_t scope_id,
+                                    bool has_local,
+                                    uint32_t n_tokens) {
+    if (c->destroying || c->path_meta_max_entries == 0u || !c->path_meta_slots) return;
+    int existing = path_meta_find_slot_locked(c, tenant_id, canonical_path, model_fp);
+    if (existing >= 0) {
+        TriPiMkkvPathMetaEntry *e = c->path_meta_slots[existing];
+        e->file_id       = *fid;
+        memcpy(e->content_sha256, sha256_hex, 65u);
+        e->content_crc32 = crc32_val;
+        e->scope_id      = scope_id;
+        e->has_local     = has_local;
+        e->n_tokens      = n_tokens;
+        e->lru_seq       = ++c->path_meta_lru_clock;
+        return;
+    }
+    int free_idx = -1;
+    if (c->path_meta_n_entries < c->path_meta_max_entries) {
+        for (size_t i = 0u; i < c->path_meta_slot_cap; i++) {
+            if (!c->path_meta_slots[i]) {
+                free_idx = (int)i;
+                break;
+            }
+        }
+    }
+    if (free_idx < 0) {
+        /* Evict LRU path-meta entry. */
+        int best = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (size_t i = 0u; i < c->path_meta_slot_cap; i++) {
+            TriPiMkkvPathMetaEntry *e = c->path_meta_slots[i];
+            if (e && e->lru_seq < best_seq) {
+                best_seq = e->lru_seq;
+                best = (int)i;
+            }
+        }
+        if (best < 0) return;
+        path_meta_entry_free(c->path_meta_slots[best]);
+        c->path_meta_slots[best] = NULL;
+        if (c->path_meta_n_entries > 0u) c->path_meta_n_entries--;
+        free_idx = best;
+    }
+    TriPiMkkvPathMetaEntry *ne = (TriPiMkkvPathMetaEntry *)calloc(1, sizeof(TriPiMkkvPathMetaEntry));
+    if (!ne) return;
+    size_t plen = strlen(canonical_path);
+    ne->canonical_path = (char *)malloc(plen + 1u);
+    if (!ne->canonical_path) {
+        free(ne);
+        return;
+    }
+    memcpy(ne->canonical_path, canonical_path, plen + 1u);
+    strncpy(ne->tenant_id, tenant_id, sizeof(ne->tenant_id) - 1u);
+    strncpy(ne->model_fp, model_fp, sizeof(ne->model_fp) - 1u);
+    ne->file_id       = *fid;
+    memcpy(ne->content_sha256, sha256_hex, 65u);
+    ne->content_crc32 = crc32_val;
+    ne->scope_id      = scope_id;
+    ne->has_local     = has_local;
+    ne->n_tokens      = n_tokens;
+    ne->lru_seq       = ++c->path_meta_lru_clock;
+    c->path_meta_slots[free_idx] = ne;
+    c->path_meta_n_entries++;
+}
+
+int tripi_mkkv_cache_set_path_meta_limit(TriPiMkkvCache *cache, size_t max_entries) {
+    if (!cache || max_entries > (SIZE_MAX / sizeof(TriPiMkkvPathMetaEntry *))) return -1;
+    pthread_mutex_lock(&cache->mu);
+    if (cache->destroying) {
+        pthread_mutex_unlock(&cache->mu);
+        return -1;
+    }
+    if (max_entries > cache->path_meta_slot_cap) {
+        TriPiMkkvPathMetaEntry **nslots = (TriPiMkkvPathMetaEntry **)calloc(
+            max_entries, sizeof(TriPiMkkvPathMetaEntry *));
+        if (!nslots) {
+            pthread_mutex_unlock(&cache->mu);
+            return -1;
+        }
+        size_t w = 0u;
+        for (size_t i = 0u; i < cache->path_meta_slot_cap; i++) {
+            if (cache->path_meta_slots[i]) nslots[w++] = cache->path_meta_slots[i];
+        }
+        free(cache->path_meta_slots);
+        cache->path_meta_slots    = nslots;
+        cache->path_meta_slot_cap = max_entries;
+    }
+    cache->path_meta_max_entries = max_entries;
+    while (cache->path_meta_n_entries > max_entries) {
+        int best = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (size_t i = 0u; i < cache->path_meta_slot_cap; i++) {
+            TriPiMkkvPathMetaEntry *e = cache->path_meta_slots[i];
+            if (e && e->lru_seq < best_seq) {
+                best_seq = e->lru_seq;
+                best = (int)i;
+            }
+        }
+        if (best < 0) break;
+        path_meta_entry_free(cache->path_meta_slots[best]);
+        cache->path_meta_slots[best] = NULL;
+        cache->path_meta_n_entries--;
+    }
+    pthread_mutex_unlock(&cache->mu);
+    return 0;
+}
+
+size_t tripi_mkkv_cache_path_meta_clear(TriPiMkkvCache *cache) {
+    if (!cache) return 0u;
+    size_t removed = 0u;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying) {
+        removed = path_meta_clear_locked(cache);
+    }
+    pthread_mutex_unlock(&cache->mu);
+    return removed;
+}
+
+size_t tripi_mkkv_cache_path_meta_wipe_tenant(TriPiMkkvCache *cache, const char *tenant_id) {
+    if (!cache || !tenant_valid(tenant_id)) return 0u;
+    size_t removed = 0u;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying) {
+        removed = path_meta_wipe_tenant_locked(cache, tenant_id);
+    }
+    pthread_mutex_unlock(&cache->mu);
+    return removed;
+}
+
+size_t tripi_mkkv_cache_path_meta_wipe_path(TriPiMkkvCache *cache,
+                                            const char *tenant_id,
+                                            const char *canonical_path) {
+    if (!cache || !canonical_path || !canonical_path[0]) return 0u;
+    size_t removed = 0u;
+    pthread_mutex_lock(&cache->mu);
+    if (!cache->destroying && cache->path_meta_slots) {
+        cache->path_meta_generation++;
+        for (size_t i = 0u; i < cache->path_meta_slot_cap; i++) {
+            TriPiMkkvPathMetaEntry *e = cache->path_meta_slots[i];
+            if (e &&
+                (!tenant_id || !tenant_id[0] || strcmp(e->tenant_id, tenant_id) == 0) &&
+                strcmp(e->canonical_path, canonical_path) == 0) {
+                path_meta_entry_free(e);
+                cache->path_meta_slots[i] = NULL;
+                if (cache->path_meta_n_entries > 0u) cache->path_meta_n_entries--;
+                removed++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cache->mu);
+    return removed;
+}
+
+int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
+                                         const char *tenant_id,
+                                         const char *base_dir,
+                                         const char *rel_path,
+                                         int32_t pos_offset,
+                                         int64_t captured_token_origin,
+                                         int rope_dim,
+                                         double rope_base,
+                                         const TriPiMkkvDigestPins *pins_opt,
+                                         const TriPiMkkvPathLoadOpts *opts_opt,
+                                         TriPiMkkvHydratedPage **out_page,
+                                         bool *out_was_hit,
+                                         TriPiMkkvPathLoadStats *out_stats,
+                                         char *err,
+                                         size_t err_cap) {
+    if (out_page) *out_page = NULL;
+    if (out_was_hit) *out_was_hit = false;
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!base_dir || !rel_path || !out_page) {
+        cache_set_err(err, err_cap, "invalid arguments to tripi_mkkv_cache_get_or_hydrate_path");
+        return -1;
+    }
+    if (cache && !tenant_valid(tenant_id)) {
+        cache_set_err(err, err_cap, "invalid tenant_id for hydrated MKKV path load");
+        return -1;
+    }
+
+    int64_t delta_pos = 0;
+    if (tripi_mkkv_compute_rope_delta_pos(pos_offset, captured_token_origin,
+                                          &delta_pos, err, err_cap) != 0) {
+        return -1;
+    }
+    if (delta_pos != 0 &&
+        (rope_dim < 0 || (rope_dim % 2) != 0 || !isfinite(rope_base) || rope_base <= 1.0)) {
+        cache_set_err(err, err_cap, "invalid RoPE parameters for nonzero delta_pos=%lld",
+                      (long long)delta_pos);
+        return -1;
+    }
+
+    const bool strict = (opts_opt && opts_opt->strict_disk_reverify) || env_strict_disk_reverify();
+    const bool imm_mode = (!strict && opts_opt && opts_opt->immutable_page_cache);
+    const int32_t key_rope_dim = (delta_pos != 0) ? rope_dim : 0;
+    const double  key_rope_base = (delta_pos != 0) ? rope_base : 0.0;
+    const uint64_t key_rope_bits = f64_canon_bits(key_rope_base);
+
+    char canon_path[TRIPI_MKKV_PATH_MAX_LEN];
+    canon_path[0] = '\0';
+
+    if (cache && !strict) {
+        TriPiMkkvFileIdentity cur_fid;
+        memset(&cur_fid, 0, sizeof(cur_fid));
+        if (stat_confined_mkkv_file(base_dir, rel_path, canon_path, sizeof(canon_path),
+                                    &cur_fid, err, err_cap) != 0) {
+            return -1;
+        }
+
+        char meta_sha[65];
+        uint32_t meta_crc = 0u;
+        bool meta_has_local = false;
+        bool meta_found = false;
+        char eff_model_fp[TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN + 1u];
+        eff_model_fp[0] = '\0';
+
+        pthread_mutex_lock(&cache->mu);
+        if (cache->destroying) {
+            pthread_mutex_unlock(&cache->mu);
+            cache_set_err(err, err_cap, "MKKV cache is destroying");
+            return -1;
+        }
+        memcpy(eff_model_fp, cache->active_model_fp, sizeof(eff_model_fp));
+        if (cache->path_meta_max_entries > 0u && cache->hydrated_max_entries > 0u &&
+            cache->hydrated_max_bytes > 0u) {
+            int pidx = path_meta_find_slot_locked(cache, tenant_id, canon_path, eff_model_fp);
+            if (pidx >= 0) {
+                TriPiMkkvPathMetaEntry *pm = cache->path_meta_slots[pidx];
+                if (!imm_mode && !file_identity_eq(&pm->file_id, &cur_fid)) {
+                    /* Fail-closed stale eviction on ANY stat identity mismatch (incl. ctime). */
+                    path_meta_entry_free(pm);
+                    cache->path_meta_slots[pidx] = NULL;
+                    if (cache->path_meta_n_entries > 0u) cache->path_meta_n_entries--;
+                    cache->stat_stale_evictions++;
+                    cache->stat_fast_path_misses++;
+                    if (out_stats) out_stats->stale_eviction = true;
+                } else {
+                    pm->lru_seq = ++cache->path_meta_lru_clock;
+                    memcpy(meta_sha, pm->content_sha256, 65u);
+                    meta_crc       = pm->content_crc32;
+                    meta_has_local = pm->has_local;
+                    meta_found     = true;
+                }
+            } else {
+                cache->stat_fast_path_misses++;
+            }
+        }
+        pthread_mutex_unlock(&cache->mu);
+
+        if (meta_found) {
+            if (out_stats) out_stats->path_meta_hit = true;
+            if (pins_opt && tripi_mkkv_verify_pins(meta_sha, meta_crc, pins_opt, err, err_cap) != 0) {
+                return -1;
+            }
+            if ((pos_offset > 0 || delta_pos != 0) && meta_has_local) {
+                cache_set_err(err, err_cap,
+                              "MKKV nonzero pos_offset/delta_pos unsupported on scope with local SWA layers");
+                return -1;
+            }
+            pthread_mutex_lock(&cache->mu);
+            if (cache->destroying) {
+                pthread_mutex_unlock(&cache->mu);
+                cache_set_err(err, err_cap, "MKKV cache is destroying");
+                return -1;
+            }
+            int hidx = hydrated_find_slot_locked(cache, tenant_id, meta_sha, meta_crc,
+                                                 delta_pos, key_rope_dim, key_rope_bits,
+                                                 eff_model_fp);
+            if (hidx >= 0) {
+                TriPiMkkvHydratedPage *hit = cache->hydrated_slots[hidx];
+                hit->lru_seq = ++cache->hydrated_lru_clock;
+                hit->refcount++;
+                cache->hydrated_active_refs++;
+                cache->hydrated_hits++;
+                cache->stat_fast_path_hits++;
+                pthread_mutex_unlock(&cache->mu);
+                *out_page = hit;
+                if (out_was_hit) *out_was_hit = true;
+                if (out_stats) out_stats->hydrated_fast_path_hit = true;
+                return 0;
+            }
+            cache->stat_fast_path_misses++;
+            pthread_mutex_unlock(&cache->mu);
+        }
+    }
+
+    /* Fallback: full confined disk read with pre/post fstat + SHA-256/CRC32 verification. */
+    uint64_t pm_gen_before = 0u;
+    char eff_model_fp_read[TRIPI_MKKV_CACHE_MODEL_ID_MAX_LEN + 1u];
+    eff_model_fp_read[0] = '\0';
+    if (cache) {
+        pthread_mutex_lock(&cache->mu);
+        pm_gen_before = cache->path_meta_generation;
+        memcpy(eff_model_fp_read, cache->active_model_fp, sizeof(eff_model_fp_read));
+        pthread_mutex_unlock(&cache->mu);
+    }
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0u;
+    TriPiMkkvFileIdentity read_fid;
+    if (read_confined_mkkv_file_with_id(base_dir, rel_path, &blob, &blob_len,
+                                        canon_path, sizeof(canon_path),
+                                        &read_fid, err, err_cap) != 0) {
+        return -1;
+    }
+    if (out_stats) {
+        out_stats->file_read_count = 1u;
+        out_stats->hash_count      = 1u;
+    }
+    if (cache) {
+        pthread_mutex_lock(&cache->mu);
+        cache->disk_reads++;
+        pthread_mutex_unlock(&cache->mu);
+    }
+
+    char sha_hex[TRIPI_SHA256_HEX];
+    tripi_sha256_bytes_hex(blob, blob_len, sha_hex);
+    uint32_t crc_val = tripi_mkkv_crc32(blob, blob_len);
+
+    TriPiMkkvHydratedPage *hp = NULL;
+    bool was_hit = false;
+    int rc = hydrate_get_or_build_common(cache, tenant_id, blob, blob_len,
+                                         sha_hex, crc_val, NULL,
+                                         pos_offset, captured_token_origin,
+                                         rope_dim, rope_base, pins_opt,
+                                         &hp, &was_hit, err, err_cap);
+    free(blob);
+    if (rc != 0) return rc;
+
+    if (cache && !strict && (read_fid.valid || imm_mode)) {
+        pthread_mutex_lock(&cache->mu);
+        if (!cache->destroying && cache->path_meta_generation == pm_gen_before) {
+            path_meta_insert_locked(cache, tenant_id, canon_path, eff_model_fp_read,
+                                    &read_fid, hp->content_sha256, hp->content_crc32,
+                                    hp->scope_id, hp->has_local, hp->n_tokens);
+        }
+        pthread_mutex_unlock(&cache->mu);
+    }
+
+    *out_page = hp;
+    if (out_was_hit) *out_was_hit = was_hit;
+    return 0;
+}
+
 void tripi_mkkv_cache_hydrated_release(TriPiMkkvCache *cache, TriPiMkkvHydratedPage *page) {
     if (!page) return;
     if (!page->cache_owned || !cache) {
@@ -2415,6 +3165,7 @@ size_t tripi_mkkv_cache_hydrated_clear(TriPiMkkvCache *cache) {
     pthread_mutex_lock(&cache->mu);
     if (!cache->destroying) {
         removed = hydrated_clear_locked(cache, &to_free);
+        (void)path_meta_clear_locked(cache);
     }
     pthread_mutex_unlock(&cache->mu);
     hydrated_page_free_list(to_free);
@@ -2428,6 +3179,7 @@ size_t tripi_mkkv_cache_hydrated_wipe_tenant(TriPiMkkvCache *cache, const char *
     pthread_mutex_lock(&cache->mu);
     if (!cache->destroying) {
         removed = hydrated_wipe_tenant_locked(cache, tenant_id, &to_free);
+        (void)path_meta_wipe_tenant_locked(cache, tenant_id);
     }
     pthread_mutex_unlock(&cache->mu);
     hydrated_page_free_list(to_free);
@@ -2447,8 +3199,14 @@ void tripi_mkkv_cache_hydrated_stats(TriPiMkkvCache *cache, TriPiMkkvHydratedSta
     out->hits          = cache->hydrated_hits;
     out->misses        = cache->hydrated_misses;
     out->evictions     = cache->hydrated_evictions;
-    out->invalidations = cache->hydrated_invalidations;
-    out->hydrate_ops   = cache->hydrated_hydrate_ops;
+    out->invalidations         = cache->hydrated_invalidations;
+    out->hydrate_ops           = cache->hydrated_hydrate_ops;
+    out->path_meta_entries     = cache->path_meta_n_entries;
+    out->path_meta_max_entries = cache->path_meta_max_entries;
+    out->stat_fast_path_hits   = cache->stat_fast_path_hits;
+    out->stat_fast_path_misses = cache->stat_fast_path_misses;
+    out->stat_stale_evictions  = cache->stat_stale_evictions;
+    out->disk_reads            = cache->disk_reads;
     pthread_mutex_unlock(&cache->mu);
 }
 
@@ -2504,6 +3262,7 @@ size_t tripi_mkkv_cache_wipe_tenant(TriPiMkkvCache *cache, const char *tenant_id
             }
         }
         (void)hydrated_wipe_tenant_locked(cache, tenant_id, &hyd_to_free);
+        (void)path_meta_wipe_tenant_locked(cache, tenant_id);
     }
     pthread_mutex_unlock(&cache->mu);
     entry_free_list(to_free);
@@ -2529,6 +3288,7 @@ size_t tripi_mkkv_cache_wipe_model(TriPiMkkvCache *cache, const char *model_fp) 
             }
         }
         (void)hydrated_wipe_model_locked(cache, model_fp, false, &hyd_to_free);
+        (void)path_meta_wipe_model_locked(cache, model_fp, false);
         if (strcmp(cache->active_model_fp, model_fp) == 0) {
             cache->active_model_fp[0] = '\0';
         }
@@ -2561,6 +3321,7 @@ int tripi_mkkv_cache_set_model(TriPiMkkvCache *cache, const char *model_fp, size
             }
         }
         (void)hydrated_wipe_model_locked(cache, model_fp, true, &hyd_to_free);
+        (void)path_meta_wipe_model_locked(cache, model_fp, true);
         memcpy(cache->active_model_fp, model_fp, strlen(model_fp) + 1u);
     }
     pthread_mutex_unlock(&cache->mu);
@@ -2584,6 +3345,7 @@ size_t tripi_mkkv_cache_clear(TriPiMkkvCache *cache) {
             }
         }
         (void)hydrated_clear_locked(cache, &hyd_to_free);
+        (void)path_meta_clear_locked(cache);
         cache->active_model_fp[0] = '\0';
     }
     pthread_mutex_unlock(&cache->mu);
