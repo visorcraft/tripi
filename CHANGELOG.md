@@ -2,6 +2,13 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [3.1.0] - 2027-01-01
+
+### Added
+- **TOCTOU-Safe Stat-Verified Hydrated-First MKKV Fast Path (`csrc/tripi_mkkv_cache.{h,c}`, `tests/host/test_mkkv_unit.c`):**
+  - Added `tripi_mkkv_cache_get_or_hydrate_path`, bounded path-metadata LRU control (`tripi_mkkv_cache_set_path_meta_limit`), and explicit invalidation helpers (`tripi_mkkv_cache_path_meta_{clear,wipe_tenant,wipe_path}`) with component-wise `O_NOFOLLOW` confinement, `(dev, ino, size, mtime, ctime)` verification, constant-time CRC32/SHA-256 pin checks, fail-closed stale eviction, and opt-in `TRIPI_MKKV_STRICT_DISK_REVERIFY=1` / `MONGRELKV_STRICT_DISK_REVERIFY=1` fallback.
+  - Sized the default hydrated FP16 page cache (`TRIPI_MKKV_HYDRATED_DEFAULT_MAX_BYTES`) to `512 MiB` and expanded `TriPiMkkvHydratedStats` telemetry with path-metadata and stat fast-path counters.
+
 ## [3.0.2] - 2026-12-31
 
 ### Added & Fixed
