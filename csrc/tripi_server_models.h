@@ -267,7 +267,7 @@ typedef struct TriPiServerRuntimeFactory {
 
 typedef struct TriPiServerModelsConfig {
     TriPiModelManagerConfig   mgr_cfg;
-    size_t                    mkkv_max_bytes;         /* default TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES */
+    size_t                    mkkv_max_bytes;         /* 0 = default 512 MiB, scaling with MONGRELKV_MAX_BLOB_BYTES */
     size_t                    mkkv_max_entries;       /* default TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES */
     uint32_t                  acquire_wait_timeout_ms;/* 0 = wait for coalesced load completion */
     TriPiToolParserMode       default_tool_parser;    /* default TRIPI_TOOL_PARSER_AUTO */

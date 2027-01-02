@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -3874,18 +3875,45 @@ static void test_cross_engine_parity_fixes(void) {
         bool was_hit = false;
         TriPiMkkvPathLoadStats pst;
 
-        /* 2b: Final-component symlinked base_dir MUST still fail closed */
+        /* 2b: Final-component symlinked base_dir (including trailing slashes and "/.") MUST fail closed */
+        char direct_link_slash[540], direct_link_slashes[540], sub_dot[620], via_link_slash[620];
+        snprintf(direct_link_slash,   sizeof(direct_link_slash),   "%s/",   direct_link);
+        snprintf(direct_link_slashes, sizeof(direct_link_slashes), "%s///", direct_link);
+        snprintf(sub_dot,             sizeof(sub_dot),             "%s/.",  sub_base);
+        snprintf(via_link_slash,      sizeof(via_link_slash),      "%s/",   via_link_base);
+
         assert(tripi_mkkv_cache_get_or_hydrate_path(
                    cache, "t-2bc", direct_link, "bundle.mkkv",
                    0, 0, 128, 1e6, NULL, NULL,
                    &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", direct_link_slash, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", direct_link_slashes, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_dot, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
 
-        /* 2b: Ancestor-symlinked base_dir canonicalizes via realpath() and hits warm cache! */
+        /* 2b: Ancestor-symlinked base_dir (with or without trailing slash) canonicalizes via realpath()
+         *     and shares exact warm cache entry with sub_base (0 blob reads)! */
         assert(tripi_mkkv_cache_get_or_hydrate_path(
                    cache, "t-2bc", via_link_base, "bundle.mkkv",
                    0, 0, 128, 1e6, NULL, NULL,
                    &hp1, &was_hit, &pst, err, sizeof(err)) == 0 && hp1 != NULL && !was_hit);
         assert(pst.file_read_count == 1u);
+
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", via_link_slash, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp2, &was_hit, &pst, err, sizeof(err)) == 0 &&
+               hp2 == hp1 && was_hit && pst.hydrated_fast_path_hit &&
+               pst.file_read_count == 0u && pst.hash_count == 0u);
+        tripi_mkkv_cache_hydrated_release(cache, hp2);
 
         /* Warm hit via canonical real path shares exact same path_meta entry & does 0 blob reads! */
         assert(tripi_mkkv_cache_get_or_hydrate_path(
@@ -3923,60 +3951,140 @@ static void test_cross_engine_parity_fixes(void) {
         unsetenv("TRIPI_MKKV_STRICT_DISK_REVERIFY");
         unsetenv("MONGRELKV_STRICT_DISK_REVERIFY");
 
-        /* 2c: Coarse-tick same-size in-place overwrite of .raw sidecar (mtime restored!) MUST fail closed */
-        struct stat st_raw;
-        assert(stat(f_raw, &st_raw) == 0);
-        char raw_tamper[sizeof(raw_txt)];
-        memcpy(raw_tamper, raw_txt, raw_len);
-        raw_tamper[0] ^= 0x01;
-        int rfd = open(f_raw, O_WRONLY);
-        assert(rfd >= 0 && write(rfd, raw_tamper, raw_len) == (ssize_t)raw_len);
-        close(rfd);
-        struct timespec raw_ts[2];
+        /* 2c (P2-05 non-vacuous): TRUE identical-stat (dev, ino, size, mtime_ns, ctime_ns ALL identical!)
+         * in-place overwrite via pre-faulted MAP_SHARED PTE proves verify_sidecar_digests_on_stat_hit()
+         * itself catches tampering on BOTH .raw AND .manifest.json when sidecar_bundle_stat_eq() matches! */
+        {
+            int rw_raw_fd = open(f_raw, O_RDWR);
+            assert(rw_raw_fd >= 0);
+            uint8_t *raw_map = (uint8_t *)mmap(NULL, raw_len, PROT_READ | PROT_WRITE, MAP_SHARED, rw_raw_fd, 0);
+            assert(raw_map != MAP_FAILED);
+            /* Fault page writable BEFORE re-warming path_meta so subsequent store does not touch ctime/mtime. */
+            raw_map[0] = (uint8_t)raw_txt[0];
+
+            (void)tripi_mkkv_cache_path_meta_clear(cache);
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp2, &was_hit, &pst, err, sizeof(err)) == 0 && hp2 != NULL);
+            tripi_mkkv_cache_hydrated_release(cache, hp2);
+
+            struct stat st_r1, st_r2;
+            assert(stat(f_raw, &st_r1) == 0);
+            raw_map[0] ^= 0x01u;
+            assert(stat(f_raw, &st_r2) == 0);
+            assert(st_r1.st_dev == st_r2.st_dev && st_r1.st_ino == st_r2.st_ino && st_r1.st_size == st_r2.st_size);
 #if defined(__APPLE__)
-        raw_ts[0] = st_raw.st_atimespec; raw_ts[1] = st_raw.st_mtimespec;
+            assert(st_r1.st_mtimespec.tv_sec == st_r2.st_mtimespec.tv_sec &&
+                   st_r1.st_mtimespec.tv_nsec == st_r2.st_mtimespec.tv_nsec &&
+                   st_r1.st_ctimespec.tv_sec == st_r2.st_ctimespec.tv_sec &&
+                   st_r1.st_ctimespec.tv_nsec == st_r2.st_ctimespec.tv_nsec);
 #else
-        raw_ts[0] = st_raw.st_atim; raw_ts[1] = st_raw.st_mtim;
+            assert(st_r1.st_mtim.tv_sec == st_r2.st_mtim.tv_sec &&
+                   st_r1.st_mtim.tv_nsec == st_r2.st_mtim.tv_nsec &&
+                   st_r1.st_ctim.tv_sec == st_r2.st_ctim.tv_sec &&
+                   st_r1.st_ctim.tv_nsec == st_r2.st_ctim.tv_nsec);
 #endif
-        assert(utimensat(AT_FDCWD, f_raw, raw_ts, 0) == 0);
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 &&
+                   hp_bad == NULL && pst.stale_eviction && pst.file_read_count == 1u);
+
+            raw_map[0] = (uint8_t)raw_txt[0];
+            assert(munmap(raw_map, raw_len) == 0);
+            close(rw_raw_fd);
+        }
+
+        /* Repeat identical-stat MAP_SHARED tamper directly on .manifest.json! */
+        {
+            const size_t mlen = strlen(man_json);
+            int rw_man_fd = open(f_man, O_RDWR);
+            assert(rw_man_fd >= 0);
+            char *man_map = (char *)mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, rw_man_fd, 0);
+            assert(man_map != MAP_FAILED);
+            man_map[0] = '{'; /* fault page writable before caching path_meta */
+
+            (void)tripi_mkkv_cache_path_meta_clear(cache);
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp2, &was_hit, &pst, err, sizeof(err)) == 0 && hp2 != NULL);
+            tripi_mkkv_cache_hydrated_release(cache, hp2);
+
+            char bad_sha[65];
+            memcpy(bad_sha, page_sha, sizeof(bad_sha));
+            bad_sha[0] = (bad_sha[0] == 'a') ? 'b' : 'a';
+            char bad_man[1024];
+            snprintf(bad_man, sizeof(bad_man),
+                     "{\"page_sha256\":\"%s\",\"page_crc32\":\"%08x\","
+                     "\"raw_sha256\":\"%s\",\"combined_sha256\":\"%s\",\"page_bytes\":%zu}",
+                     bad_sha, (unsigned)page_crc, raw_sha, comb_sha, blen);
+            assert(strlen(bad_man) == mlen);
+
+            struct stat st_m1, st_m2;
+            assert(stat(f_man, &st_m1) == 0);
+            memcpy(man_map, bad_man, mlen);
+            assert(stat(f_man, &st_m2) == 0);
+            assert(st_m1.st_dev == st_m2.st_dev && st_m1.st_ino == st_m2.st_ino && st_m1.st_size == st_m2.st_size);
+#if defined(__APPLE__)
+            assert(st_m1.st_mtimespec.tv_sec == st_m2.st_mtimespec.tv_sec &&
+                   st_m1.st_mtimespec.tv_nsec == st_m2.st_mtimespec.tv_nsec &&
+                   st_m1.st_ctimespec.tv_sec == st_m2.st_ctimespec.tv_sec &&
+                   st_m1.st_ctimespec.tv_nsec == st_m2.st_ctimespec.tv_nsec);
+#else
+            assert(st_m1.st_mtim.tv_sec == st_m2.st_mtim.tv_sec &&
+                   st_m1.st_mtim.tv_nsec == st_m2.st_mtim.tv_nsec &&
+                   st_m1.st_ctim.tv_sec == st_m2.st_ctim.tv_sec &&
+                   st_m1.st_ctim.tv_nsec == st_m2.st_ctim.tv_nsec);
+#endif
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 &&
+                   hp_bad == NULL && pst.stale_eviction && pst.file_read_count == 1u);
+
+            memcpy(man_map, man_json, mlen);
+            assert(munmap(man_map, mlen) == 0);
+            close(rw_man_fd);
+        }
+
+        /* 2c (P1-03): Reject {}, null digest fields, duplicate keys, and missing raw binding when .raw present */
+        {
+            char dup_man[512], alias_dup_man[512], no_raw_bind[512];
+            snprintf(dup_man, sizeof(dup_man),
+                     "{\"page_sha256\":\"%s\",\"page_sha256\":\"%s\",\"raw_sha256\":\"%s\"}",
+                     page_sha, page_sha, raw_sha);
+            snprintf(alias_dup_man, sizeof(alias_dup_man),
+                     "{\"page_sha256\":\"%s\",\"sha256\":\"%s\",\"raw_sha256\":\"%s\"}",
+                     page_sha, page_sha, raw_sha);
+            snprintf(no_raw_bind, sizeof(no_raw_bind),
+                     "{\"page_sha256\":\"%s\"}", page_sha);
+            const char *bad_manifests[] = {
+                "{}",
+                "{\"page_sha256\":null,\"raw_sha256\":null}",
+                "{\"page_bytes\":123}",
+                dup_man,
+                alias_dup_man,
+                no_raw_bind,
+            };
+            for (size_t bi = 0u; bi < sizeof(bad_manifests) / sizeof(bad_manifests[0]); bi++) {
+                write_file_exact_test(f_man, bad_manifests[bi], strlen(bad_manifests[bi]));
+                assert(tripi_mkkv_cache_get_or_hydrate_path(
+                           cache, "t-2bc", sub_base, "bundle.mkkv",
+                           0, 0, 128, 1e6, NULL, NULL,
+                           &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+            }
+            write_file_exact_test(f_man, man_json, strlen(man_json));
+        }
+
+        /* 2c (P1-04): Orphan .raw sidecar without .manifest.json MUST fail closed! */
+        assert(unlink(f_man) == 0);
         assert(tripi_mkkv_cache_get_or_hydrate_path(
                    cache, "t-2bc", sub_base, "bundle.mkkv",
                    0, 0, 128, 1e6, NULL, NULL,
                    &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
-
-        /* Restore valid .raw, re-warm, then tamper manifest page_sha256 in-place (same size + mtime) -> fail closed! */
-        write_file_exact_test(f_raw, raw_txt, raw_len);
-        assert(tripi_mkkv_cache_get_or_hydrate_path(
-                   cache, "t-2bc", sub_base, "bundle.mkkv",
-                   0, 0, 128, 1e6, NULL, NULL,
-                   &hp2, &was_hit, &pst, err, sizeof(err)) == 0 && hp2 != NULL);
-        tripi_mkkv_cache_hydrated_release(cache, hp2);
-
-        struct stat st_man;
-        assert(stat(f_man, &st_man) == 0);
-        char bad_sha[65];
-        memcpy(bad_sha, page_sha, sizeof(bad_sha));
-        bad_sha[0] = (bad_sha[0] == 'a') ? 'b' : 'a';
-        char bad_man[1024];
-        snprintf(bad_man, sizeof(bad_man),
-                 "{\"page_sha256\":\"%s\",\"page_crc32\":\"%08x\","
-                 "\"raw_sha256\":\"%s\",\"combined_sha256\":\"%s\",\"page_bytes\":%zu}",
-                 bad_sha, (unsigned)page_crc, raw_sha, comb_sha, blen);
-        assert(strlen(bad_man) == strlen(man_json));
-        int mfd = open(f_man, O_WRONLY);
-        assert(mfd >= 0 && write(mfd, bad_man, strlen(bad_man)) == (ssize_t)strlen(bad_man));
-        close(mfd);
-        struct timespec man_ts[2];
-#if defined(__APPLE__)
-        man_ts[0] = st_man.st_atimespec; man_ts[1] = st_man.st_mtimespec;
-#else
-        man_ts[0] = st_man.st_atim; man_ts[1] = st_man.st_mtim;
-#endif
-        assert(utimensat(AT_FDCWD, f_man, man_ts, 0) == 0);
-        assert(tripi_mkkv_cache_get_or_hydrate_path(
-                   cache, "t-2bc", sub_base, "bundle.mkkv",
-                   0, 0, 128, 1e6, NULL, NULL,
-                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        write_file_exact_test(f_man, man_json, strlen(man_json));
 
         /* 2c: Symlinked sidecar manifest MUST fail closed */
         char f_ext[700];
@@ -4168,6 +4276,8 @@ static void test_cross_engine_parity_fixes(void) {
 
         char h0[65], h64[65], h128[65];
         assert(tripi_mkkv_compute_ctx_compat_sha256(&in0, h0) == 0);
+        /* P1-01 golden pre-commit (4450ec2) backward-compatibility digest for captured_token_origin == 0 */
+        assert(strcmp(h0, "759f31ea9094e3bcd6855b88b292c298d7ee7334081e4f6de95a2052ba07cb38") == 0);
         assert(tripi_mkkv_compute_ctx_compat_sha256(&in64, h64) == 0);
         assert(tripi_mkkv_compute_ctx_compat_sha256(&in128, h128) == 0);
         assert(strcmp(h0, h64) != 0 && strcmp(h64, h128) != 0 && strcmp(h0, h128) != 0);
@@ -4175,6 +4285,22 @@ static void test_cross_engine_parity_fixes(void) {
         TriPiMkkvPutMeta sv;
         assert(tripi_mkkv_put_meta_set_server_verified(&sv, &in64) == 0);
         assert(sv.captured_token_origin == 64 && strcmp(sv.ctx_compat_sha256, h64) == 0);
+
+        /* P2-01: normalize_and_validate_meta MUST reject ZERO_OFFSET_EXACT with nonzero origin */
+        size_t p2_blen = 0u;
+        uint8_t *p2_blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_FA_5_11_17_23, 2,
+                                                TRIPI_MKKV_QUANT_INT4_G32, 7, &p2_blen);
+        assert(p2_blob != NULL);
+        TriPiMkkvCache *p2_c = tripi_mkkv_cache_create(p2_blen * 4u, 4u);
+        assert(p2_c != NULL);
+        TriPiMkkvPutMeta bad_m;
+        tripi_mkkv_put_meta_init(&bad_m);
+        bad_m.pos_policy = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+        bad_m.captured_token_origin = 64;
+        assert(tripi_mkkv_cache_put_ex(p2_c, "t-orig", "bad_zero_origin", p2_blob, p2_blen, &bad_m) ==
+               TRIPI_MKKV_CACHE_ERR_INVALID);
+        tripi_mkkv_cache_destroy(p2_c);
+        free(p2_blob);
     }
 
     printf("ok cross-engine parity fixes (1b/1e/2b/2c/3c/3e)\n");

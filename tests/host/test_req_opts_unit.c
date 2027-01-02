@@ -1275,6 +1275,64 @@ static void test_v2_keys_and_disk_invalidation(void) {
     tripi_sched_req_release(r2);
     tripi_scheduler_destroy(s2);
 
+    /* P1-05: Scheduler turn-boundary save/load MUST isolate checkpoints by captured_token_origin! */
+    {
+        TriPiSchedulerConfig ocfg;
+        tripi_scheduler_config_default(&ocfg);
+        ocfg.max_batch        = 2;
+        ocfg.max_prefix_slots = 4;
+        ocfg.force_batch_path = true;
+        TriPiScheduler *so = tripi_scheduler_create(eng, &ocfg);
+        CHECK(so != NULL, "create origin sched");
+
+        TriPiSchedSubmit sub_o64 = sub;
+        sub_o64.save_turn_checkpoint       = true;
+        sub_o64.mkkv_captured_token_origin = 64;
+        TriPiSchedReq *ro1 = tripi_scheduler_submit(so, &sub_o64);
+        CHECK(ro1 != NULL, "submit ro1 origin=64");
+        int32_t *oid1 = NULL;
+        int on1 = 0;
+        CHECK(tripi_sched_req_wait_done(ro1, &oid1, &on1, NULL) == 0 && on1 == 8, "ro1 done");
+        CHECK(!tripi_sched_req_was_prefix_hit(ro1), "ro1 cold miss");
+
+        /* Follow-up with identical prompt & tenant but origin=0 MUST NOT hit origin=64 checkpoint! */
+        TriPiSchedSubmit sub_o0 = sub_o64;
+        sub_o0.save_turn_checkpoint       = false;
+        sub_o0.mkkv_captured_token_origin = 0;
+        TriPiSchedReq *ro_zero = tripi_scheduler_submit(so, &sub_o0);
+        CHECK(ro_zero != NULL, "submit ro_zero origin=0");
+        int32_t *oid_z = NULL;
+        int on_z = 0;
+        CHECK(tripi_sched_req_wait_done(ro_zero, &oid_z, &on_z, NULL) == 0 && on_z == 8, "ro_zero done");
+        CHECK(!tripi_sched_req_was_prefix_hit(ro_zero),
+              "origin=0 request MUST NOT hit origin=64 saved checkpoint");
+        CHECK(strcmp(tripi_sched_req_ctx_key(ro1), tripi_sched_req_ctx_key(ro_zero)) != 0,
+              "origin=64 vs origin=0 ctx_keys differ");
+
+        /* Follow-up with matching origin=64 + longer turn prompt MUST hit the saved turn checkpoint! */
+        int32_t turn2[32];
+        memcpy(turn2, sub_o64.prompt_ids, (size_t)sub_o64.n_prompt * sizeof(int32_t));
+        memcpy(turn2 + sub_o64.n_prompt, oid1, 4u * sizeof(int32_t));
+        TriPiSchedSubmit sub_o64_t2 = sub_o64;
+        sub_o64_t2.prompt_ids           = turn2;
+        sub_o64_t2.n_prompt             = sub_o64.n_prompt + 4;
+        sub_o64_t2.prefix_len           = sub_o64.n_prompt;
+        sub_o64_t2.save_turn_checkpoint = false;
+        TriPiSchedReq *ro2 = tripi_scheduler_submit(so, &sub_o64_t2);
+        CHECK(ro2 != NULL, "submit ro2 origin=64");
+        int32_t *oid2 = NULL;
+        int on2 = 0;
+        CHECK(tripi_sched_req_wait_done(ro2, &oid2, &on2, NULL) == 0 && on2 == 8, "ro2 done");
+        CHECK(tripi_sched_req_was_prefix_hit(ro2) && tripi_sched_req_cached_tokens(ro2) >= sub_o64.prefix_len,
+              "matching origin=64 follow-up hits saved turn checkpoint");
+
+        free(oid1); free(oid_z); free(oid2);
+        tripi_sched_req_release(ro1);
+        tripi_sched_req_release(ro_zero);
+        tripi_sched_req_release(ro2);
+        tripi_scheduler_destroy(so);
+    }
+
     /* Corrupt saved .tckp header version from 2 -> 1 (recomputing valid v1 header SHA-256!)
      * and verify cold scheduler s3 cleanly REJECTS legacy v1 format and still matches parity. */
     char ckpt_path[640];

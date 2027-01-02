@@ -5309,7 +5309,7 @@ static void server_handle_completions_fanout(
         if (src == 0) {
             TriPiJsonBuf tail;
             tripi_jb_init(&tail, 256u);
-            if (is_chat && include_usage) {
+            if (include_usage) {
                 tripi_jb_raw(&tail, env_hdr.buf, env_hdr.len);
                 tripi_jb_puts(&tail, ",\"choices\":[],");
                 tripi_format_usage(&tail, fusage.prompt_tokens, fusage.completion_tokens, fusage.cached_tokens);
@@ -7173,9 +7173,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             return;
         }
-        bool was_canc = tripi_sched_req_was_cancelled(sreq);
-        bool was_to   = tripi_sched_req_was_timed_out(sreq);
-        int cached_s  = tripi_sched_req_cached_tokens(sreq);
+        bool was_canc   = tripi_sched_req_was_cancelled(sreq);
+        bool was_to     = tripi_sched_req_was_timed_out(sreq);
+        int  cached_s   = tripi_sched_req_cached_tokens(sreq);
+        bool mkkv_inj_s = tripi_sched_req_was_mkkv_injected(sreq);
         if (was_to) {
             tripi_metrics_inc_queue_timeout(srv->metrics);
         }
@@ -7192,7 +7193,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         server_record_infer_complete_sync(mguard, t_enq_ns, prc == 0, was_canc, was_to, cached_s, &st);
         if (prc == 0 && st.prefill_s > 0.0) {
-            int32_t uncached = (st.prompt_tokens > cached_s) ? (st.prompt_tokens - cached_s) : st.prompt_tokens;
+            int32_t uncached = (!mkkv_inj_s && st.prompt_tokens > cached_s)
+                             ? (st.prompt_tokens - cached_s) : st.prompt_tokens;
             if (uncached > 0) {
                 tripi_recall_arbiter_observe_prefill(srv->arbiter, rt->model_id, uncached, st.prefill_s * 1e3);
             }

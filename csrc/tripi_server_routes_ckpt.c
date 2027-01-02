@@ -405,14 +405,24 @@ int tripi_server_ckpt_routes_init(
     st->max_age_ms           = cfg->max_age_ms;
     st->max_future_skew_ms   = cfg->max_future_skew_ms;
     size_t max_body_cap = TRIPI_CKPT_ROUTES_MAX_BODY_CAP;
-    {
+    size_t default_body = TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
+    if (getenv("TRIPI_MKKV_MAX_BLOB_BYTES") != NULL || getenv("MONGRELKV_MAX_BLOB_BYTES") != NULL) {
         size_t env_blob_cap = 0u;
-        if (tripi_mkkv_resolve_max_blob_bytes(&env_blob_cap, NULL, 0u) == 0 && env_blob_cap > max_body_cap) {
-            max_body_cap = env_blob_cap;
+        if (tripi_mkkv_resolve_max_blob_bytes(&env_blob_cap, err_buf, err_cap) != 0) {
+            tripi_server_ckpt_routes_destroy(st);
+            return -1;
         }
+        /* Include base64 + JSON envelope headroom for payload_b64 checkpoint imports. */
+        size_t env_b64_cap = env_blob_cap;
+        if (env_blob_cap <= (SIZE_MAX - 65536u) / 4u * 3u) {
+            env_b64_cap = ((env_blob_cap + 2u) / 3u) * 4u + 65536u;
+        } else {
+            env_b64_cap = SIZE_MAX;
+        }
+        if (env_b64_cap > max_body_cap) max_body_cap = env_b64_cap;
+        if (env_b64_cap > default_body) default_body = env_b64_cap;
     }
-    st->max_body_bytes       = (cfg->max_body_bytes > 0u) ? cfg->max_body_bytes
-                                                          : TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
+    st->max_body_bytes       = (cfg->max_body_bytes > 0u) ? cfg->max_body_bytes : default_body;
     if (st->max_body_bytes > max_body_cap) {
         st->max_body_bytes = max_body_cap;
     }

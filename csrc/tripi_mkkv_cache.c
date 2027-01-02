@@ -361,7 +361,10 @@ int tripi_mkkv_compute_ctx_compat_sha256(const TriPiMkkvCtxCompatInput *in,
     hash_i32_le(&h, in->global_kv_ring);
     hash_i32_le(&h, in->rope_dim);
     hash_f64_canon_le(&h, in->rope_base);
-    hash_u64_le(&h, (uint64_t)in->captured_token_origin);
+    if (in->captured_token_origin != 0) {
+        hash_u8(&h, 0x4Fu);
+        hash_u64_le(&h, (uint64_t)in->captured_token_origin);
+    }
 
     uint8_t dig[TRIPI_SHA256_BYTES];
     tripi_sha256_final(&h, dig);
@@ -1677,7 +1680,8 @@ static int normalize_and_validate_meta(const TriPiMkkvPutMeta *meta,
     if (meta->captured_token_origin < 0 || meta->captured_token_origin > 9007199254740991LL) {
         return -1;
     }
-    if (meta->pos_policy == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT && meta->pos_offset != 0) {
+    if (meta->pos_policy == TRIPI_MKKV_POS_ZERO_OFFSET_EXACT &&
+        (meta->pos_offset != 0 || meta->captured_token_origin != 0)) {
         return -1;
     }
     /* Local sliding-window layers cannot be RoPE-rebased to a nonzero offset. */
@@ -2715,8 +2719,8 @@ static int open_confined_parent_dirfd(const char *base_dir,
     }
     size_t blen = strlen(base_dir);
     size_t rlen = strlen(rel_path);
-    if (blen + 1u + rlen + 1u > canon_cap) {
-        cache_set_err(err, err_cap, "canonical MKKV path exceeds limit");
+    if (blen == 0u || blen >= 2048u) {
+        cache_set_err(err, err_cap, "base_dir path exceeds limit");
         return -1;
     }
     for (size_t i = 0u; i < rlen; i++) {
@@ -2726,30 +2730,89 @@ static int open_confined_parent_dirfd(const char *base_dir,
         }
     }
 
-    struct stat bst;
-    if (lstat(base_dir, &bst) != 0 || S_ISLNK(bst.st_mode) || !S_ISDIR(bst.st_mode)) {
-        cache_set_err(err, err_cap, "base_dir must be a real non-symlink directory");
-        return -1;
-    }
-
-    char *real_base = realpath(base_dir, NULL);
-    if (!real_base) {
-        cache_set_err(err, err_cap, "failed to canonicalize base_dir");
-        return -1;
-    }
-    size_t rblen = strlen(real_base);
-    while (rblen > 1u && real_base[rblen - 1u] == '/') rblen--;
-    if (rblen + 1u + rlen + 1u > canon_cap) {
-        free(real_base);
-        cache_set_err(err, err_cap, "canonical MKKV path exceeds limit");
-        return -1;
+    /* Strip trailing slashes on a local copy (preserving "/") BEFORE splitting (parent, leaf),
+     * so trailing-slash symlink paths like "/dir/link/" cannot bypass final-component O_NOFOLLOW,
+     * and open the final directory atomically via openat(parent_fd, leaf, O_NOFOLLOW) with zero
+     * lstat -> realpath -> open TOCTOU window. */
+    char base_norm[2048];
+    memcpy(base_norm, base_dir, blen + 1u);
+    size_t bn_len = blen;
+    while (bn_len > 1u && base_norm[bn_len - 1u] == '/') {
+        base_norm[--bn_len] = '\0';
     }
 
     int dflags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-    int cur_fd = open(real_base, dflags);
-    if (cur_fd < 0) {
-        free(real_base);
-        cache_set_err(err, err_cap, "failed to open base_dir safely");
+    int cur_fd = -1;
+    char real_base_buf[2048];
+    size_t rblen = 0u;
+
+    if (bn_len == 1u && base_norm[0] == '/') {
+        cur_fd = open("/", dflags);
+        if (cur_fd < 0) {
+            cache_set_err(err, err_cap, "failed to open root base_dir safely");
+            return -1;
+        }
+        real_base_buf[0] = '/';
+        real_base_buf[1] = '\0';
+        rblen = 1u;
+    } else {
+        const char *last_slash = strrchr(base_norm, '/');
+        const char *base_leaf  = last_slash ? (last_slash + 1) : base_norm;
+        if (!base_leaf[0] ||
+            strcmp(base_leaf, ".") == 0 ||
+            strcmp(base_leaf, "..") == 0) {
+            cache_set_err(err, err_cap, "base_dir final component must not be '.' or '..'");
+            return -1;
+        }
+        char parent_buf[2048];
+        const char *parent_str = NULL;
+        if (!last_slash) {
+            parent_str = ".";
+        } else if (last_slash == base_norm) {
+            parent_str = "/";
+        } else {
+            size_t plen = (size_t)(last_slash - base_norm);
+            while (plen > 1u && base_norm[plen - 1u] == '/') plen--;
+            memcpy(parent_buf, base_norm, plen);
+            parent_buf[plen] = '\0';
+            parent_str = parent_buf;
+        }
+        char *real_parent = realpath(parent_str, NULL);
+        if (!real_parent) {
+            cache_set_err(err, err_cap, "failed to canonicalize base_dir parent");
+            return -1;
+        }
+        size_t rplen = strlen(real_parent);
+        while (rplen > 1u && real_parent[rplen - 1u] == '/') rplen--;
+        int parent_fd = open(real_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (parent_fd < 0) {
+            free(real_parent);
+            cache_set_err(err, err_cap, "failed to open base_dir parent safely");
+            return -1;
+        }
+        cur_fd = openat(parent_fd, base_leaf, dflags);
+        close(parent_fd);
+        if (cur_fd < 0) {
+            free(real_parent);
+            cache_set_err(err, err_cap, "base_dir must be a real non-symlink directory");
+            return -1;
+        }
+        int rb_n = (rplen == 1u && real_parent[0] == '/')
+                 ? snprintf(real_base_buf, sizeof(real_base_buf), "/%s", base_leaf)
+                 : snprintf(real_base_buf, sizeof(real_base_buf), "%.*s/%s", (int)rplen, real_parent, base_leaf);
+        free(real_parent);
+        if (rb_n <= 0 || (size_t)rb_n >= sizeof(real_base_buf)) {
+            close(cur_fd);
+            cache_set_err(err, err_cap, "canonical base_dir exceeds limit");
+            return -1;
+        }
+        rblen = (size_t)rb_n;
+    }
+
+    size_t sep_extra = (rblen == 1u && real_base_buf[0] == '/') ? 0u : 1u;
+    if (rblen + sep_extra + rlen + 1u > canon_cap) {
+        close(cur_fd);
+        cache_set_err(err, err_cap, "canonical MKKV path exceeds limit");
         return -1;
     }
 
@@ -2761,14 +2824,12 @@ static int open_confined_parent_dirfd(const char *base_dir,
             (seg_len == 1u && p[0] == '.') ||
             (seg_len == 2u && p[0] == '.' && p[1] == '.')) {
             close(cur_fd);
-            free(real_base);
             cache_set_err(err, err_cap, "unsafe path component in MKKV rel_path");
             return -1;
         }
         if (!slash) {
             if (seg_len >= leaf_cap) {
                 close(cur_fd);
-                free(real_base);
                 cache_set_err(err, err_cap, "MKKV leaf filename too long");
                 return -1;
             }
@@ -2779,7 +2840,6 @@ static int open_confined_parent_dirfd(const char *base_dir,
         char comp[256];
         if (seg_len >= sizeof(comp)) {
             close(cur_fd);
-            free(real_base);
             cache_set_err(err, err_cap, "MKKV directory component too long");
             return -1;
         }
@@ -2788,7 +2848,6 @@ static int open_confined_parent_dirfd(const char *base_dir,
         int next_fd = openat(cur_fd, comp, dflags);
         if (next_fd < 0) {
             close(cur_fd);
-            free(real_base);
             cache_set_err(err, err_cap, "confined MKKV directory component rejected");
             return -1;
         }
@@ -2797,8 +2856,11 @@ static int open_confined_parent_dirfd(const char *base_dir,
         p = slash + 1;
     }
 
-    (void)snprintf(out_canon, canon_cap, "%.*s/%s", (int)rblen, real_base, rel_path);
-    free(real_base);
+    if (rblen == 1u && real_base_buf[0] == '/') {
+        (void)snprintf(out_canon, canon_cap, "/%s", rel_path);
+    } else {
+        (void)snprintf(out_canon, canon_cap, "%.*s/%s", (int)rblen, real_base_buf, rel_path);
+    }
     *out_dir_fd = cur_fd;
     return 0;
 }
@@ -3041,6 +3103,15 @@ static int verify_sidecar_manifest_digests(const uint8_t *m_json,
         cache_set_err(err, err_cap, "MKKV sidecar manifest is empty");
         return -1;
     }
+    enum {
+        SM_SEEN_PAGE_SHA = 1u << 0,
+        SM_SEEN_PAGE_CRC = 1u << 1,
+        SM_SEEN_RAW_SHA  = 1u << 2,
+        SM_SEEN_COMB_SHA = 1u << 3,
+        SM_SEEN_PAGE_SZ  = 1u << 4,
+    };
+    unsigned seen_mask = 0u;
+
     MkkvJsonScan sc = { (const char *)m_json, (const char *)m_json + m_len, err, err_cap };
     jscan_ws(&sc);
     if (sc.p >= sc.end || *sc.p != '{') {
@@ -3070,107 +3141,122 @@ static int verify_sidecar_manifest_digests(const uint8_t *m_json,
             jscan_ws(&sc);
 
             if (!long_key && (strcmp(key_buf, "page_sha256") == 0 || strcmp(key_buf, "sha256") == 0)) {
-                if (!jscan_consume_null(&sc)) {
-                    char raw_v[128];
+                if ((seen_mask & SM_SEEN_PAGE_SHA) != 0u) {
+                    cache_set_err(err, err_cap, "duplicate %s key in sidecar manifest", key_buf);
+                    return -1;
+                }
+                seen_mask |= SM_SEEN_PAGE_SHA;
+                char raw_v[128];
+                bool vtrunc = false;
+                if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc) {
+                    cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
+                    return -1;
+                }
+                char want_sha[65];
+                if (tripi_mkkv_parse_sha256_hex(raw_v, want_sha) != 0) {
+                    cache_set_err(err, err_cap, "malformed %s in sidecar manifest", key_buf);
+                    return -1;
+                }
+                if (!ct_eq_hex64(want_sha, page_sha)) {
+                    cache_set_err(err, err_cap, "sidecar manifest %s mismatch against MKKV page", key_buf);
+                    return -1;
+                }
+            } else if (!long_key && (strcmp(key_buf, "page_crc32") == 0 || strcmp(key_buf, "crc32") == 0)) {
+                if ((seen_mask & SM_SEEN_PAGE_CRC) != 0u) {
+                    cache_set_err(err, err_cap, "duplicate %s key in sidecar manifest", key_buf);
+                    return -1;
+                }
+                seen_mask |= SM_SEEN_PAGE_CRC;
+                uint32_t want_crc = 0u;
+                if (sc.p < sc.end && *sc.p == '"') {
+                    char raw_v[64];
                     bool vtrunc = false;
-                    if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc) {
-                        cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
-                        return -1;
-                    }
-                    char want_sha[65];
-                    if (tripi_mkkv_parse_sha256_hex(raw_v, want_sha) != 0) {
+                    if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc ||
+                        tripi_mkkv_parse_crc32_hex(raw_v, &want_crc) != 0) {
                         cache_set_err(err, err_cap, "malformed %s in sidecar manifest", key_buf);
                         return -1;
                     }
-                    if (!ct_eq_hex64(want_sha, page_sha)) {
-                        cache_set_err(err, err_cap, "sidecar manifest %s mismatch against MKKV page", key_buf);
+                } else {
+                    uint64_t u = 0u;
+                    if (jscan_parse_u64_exact(&sc, 0xFFFFFFFFULL, &u) != 0) {
+                        cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
                         return -1;
                     }
+                    want_crc = (uint32_t)u;
                 }
-            } else if (!long_key && (strcmp(key_buf, "page_crc32") == 0 || strcmp(key_buf, "crc32") == 0)) {
-                if (!jscan_consume_null(&sc)) {
-                    uint32_t want_crc = 0u;
-                    if (sc.p < sc.end && *sc.p == '"') {
-                        char raw_v[64];
-                        bool vtrunc = false;
-                        if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc ||
-                            tripi_mkkv_parse_crc32_hex(raw_v, &want_crc) != 0) {
-                            cache_set_err(err, err_cap, "malformed %s in sidecar manifest", key_buf);
-                            return -1;
-                        }
-                    } else {
-                        uint64_t u = 0u;
-                        if (jscan_parse_u64_exact(&sc, 0xFFFFFFFFULL, &u) != 0) {
-                            cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
-                            return -1;
-                        }
-                        want_crc = (uint32_t)u;
-                    }
-                    if (want_crc != page_crc32) {
-                        cache_set_err(err, err_cap, "sidecar manifest %s mismatch against MKKV page", key_buf);
-                        return -1;
-                    }
+                if (want_crc != page_crc32) {
+                    cache_set_err(err, err_cap, "sidecar manifest %s mismatch against MKKV page", key_buf);
+                    return -1;
                 }
             } else if (!long_key && strcmp(key_buf, "raw_sha256") == 0) {
-                if (!jscan_consume_null(&sc)) {
-                    char raw_v[128];
-                    bool vtrunc = false;
-                    if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc) {
-                        cache_set_err(err, err_cap, "invalid raw_sha256 in sidecar manifest");
-                        return -1;
-                    }
-                    char want_sha[65];
-                    if (tripi_mkkv_parse_sha256_hex(raw_v, want_sha) != 0) {
-                        cache_set_err(err, err_cap, "malformed raw_sha256 in sidecar manifest");
-                        return -1;
-                    }
-                    if (!has_raw || !ct_eq_hex64(want_sha, raw_sha)) {
-                        cache_set_err(err, err_cap, "sidecar manifest raw_sha256 mismatch or missing .raw sidecar");
-                        return -1;
-                    }
+                if ((seen_mask & SM_SEEN_RAW_SHA) != 0u) {
+                    cache_set_err(err, err_cap, "duplicate raw_sha256 key in sidecar manifest");
+                    return -1;
+                }
+                seen_mask |= SM_SEEN_RAW_SHA;
+                char raw_v[128];
+                bool vtrunc = false;
+                if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc) {
+                    cache_set_err(err, err_cap, "invalid raw_sha256 in sidecar manifest");
+                    return -1;
+                }
+                char want_sha[65];
+                if (tripi_mkkv_parse_sha256_hex(raw_v, want_sha) != 0) {
+                    cache_set_err(err, err_cap, "malformed raw_sha256 in sidecar manifest");
+                    return -1;
+                }
+                if (!has_raw || !ct_eq_hex64(want_sha, raw_sha)) {
+                    cache_set_err(err, err_cap, "sidecar manifest raw_sha256 mismatch or missing .raw sidecar");
+                    return -1;
                 }
             } else if (!long_key &&
                        (strcmp(key_buf, "combined_sha256") == 0 || strcmp(key_buf, "combined_checksum") == 0)) {
-                if (!jscan_consume_null(&sc)) {
-                    char raw_v[128];
-                    bool vtrunc = false;
-                    if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc) {
-                        cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
-                        return -1;
-                    }
-                    char want_sha[65];
-                    if (tripi_mkkv_parse_sha256_hex(raw_v, want_sha) != 0) {
-                        cache_set_err(err, err_cap, "malformed %s in sidecar manifest", key_buf);
-                        return -1;
-                    }
-                    if (!has_raw) {
-                        cache_set_err(err, err_cap, "sidecar manifest %s requires sibling .raw sidecar", key_buf);
-                        return -1;
-                    }
-                    TriPiSha256 sh;
-                    tripi_sha256_init(&sh);
-                    if (raw_bytes && raw_len > 0u) tripi_sha256_update(&sh, raw_bytes, raw_len);
-                    if (page_bytes && page_len > 0u) tripi_sha256_update(&sh, page_bytes, page_len);
-                    uint8_t dig[TRIPI_SHA256_BYTES];
-                    char got_comb[65];
-                    tripi_sha256_final(&sh, dig);
-                    tripi_sha256_hex(dig, got_comb);
-                    if (!ct_eq_hex64(want_sha, got_comb)) {
-                        cache_set_err(err, err_cap, "sidecar manifest %s mismatch", key_buf);
-                        return -1;
-                    }
+                if ((seen_mask & SM_SEEN_COMB_SHA) != 0u) {
+                    cache_set_err(err, err_cap, "duplicate %s key in sidecar manifest", key_buf);
+                    return -1;
+                }
+                seen_mask |= SM_SEEN_COMB_SHA;
+                char raw_v[128];
+                bool vtrunc = false;
+                if (jscan_string(&sc, raw_v, sizeof(raw_v), NULL, &vtrunc, true) != 0 || vtrunc) {
+                    cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
+                    return -1;
+                }
+                char want_sha[65];
+                if (tripi_mkkv_parse_sha256_hex(raw_v, want_sha) != 0) {
+                    cache_set_err(err, err_cap, "malformed %s in sidecar manifest", key_buf);
+                    return -1;
+                }
+                if (!has_raw) {
+                    cache_set_err(err, err_cap, "sidecar manifest %s requires sibling .raw sidecar", key_buf);
+                    return -1;
+                }
+                TriPiSha256 sh;
+                tripi_sha256_init(&sh);
+                if (raw_bytes && raw_len > 0u) tripi_sha256_update(&sh, raw_bytes, raw_len);
+                if (page_bytes && page_len > 0u) tripi_sha256_update(&sh, page_bytes, page_len);
+                uint8_t dig[TRIPI_SHA256_BYTES];
+                char got_comb[65];
+                tripi_sha256_final(&sh, dig);
+                tripi_sha256_hex(dig, got_comb);
+                if (!ct_eq_hex64(want_sha, got_comb)) {
+                    cache_set_err(err, err_cap, "sidecar manifest %s mismatch", key_buf);
+                    return -1;
                 }
             } else if (!long_key && (strcmp(key_buf, "page_bytes") == 0 || strcmp(key_buf, "size_bytes") == 0)) {
-                if (!jscan_consume_null(&sc)) {
-                    uint64_t want_sz = 0u;
-                    if (jscan_parse_u64_exact(&sc, (uint64_t)SIZE_MAX, &want_sz) != 0) {
-                        cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
-                        return -1;
-                    }
-                    if (want_sz != (uint64_t)page_len) {
-                        cache_set_err(err, err_cap, "sidecar manifest %s mismatch against MKKV page", key_buf);
-                        return -1;
-                    }
+                if ((seen_mask & SM_SEEN_PAGE_SZ) != 0u) {
+                    cache_set_err(err, err_cap, "duplicate %s key in sidecar manifest", key_buf);
+                    return -1;
+                }
+                seen_mask |= SM_SEEN_PAGE_SZ;
+                uint64_t want_sz = 0u;
+                if (jscan_parse_u64_exact(&sc, (uint64_t)SIZE_MAX, &want_sz) != 0) {
+                    cache_set_err(err, err_cap, "invalid %s in sidecar manifest", key_buf);
+                    return -1;
+                }
+                if (want_sz != (uint64_t)page_len) {
+                    cache_set_err(err, err_cap, "sidecar manifest %s mismatch against MKKV page", key_buf);
+                    return -1;
                 }
             } else {
                 if (jscan_skip_value(&sc, 1u) != 0) {
@@ -3198,6 +3284,16 @@ static int verify_sidecar_manifest_digests(const uint8_t *m_json,
     jscan_ws(&sc);
     if (sc.p != sc.end) {
         cache_set_err(err, err_cap, "unexpected trailing data in sidecar manifest JSON");
+        return -1;
+    }
+    if ((seen_mask & (SM_SEEN_PAGE_SHA | SM_SEEN_COMB_SHA)) == 0u) {
+        cache_set_err(err, err_cap,
+                      "sidecar manifest must bind MKKV page via page_sha256/sha256 or combined_sha256");
+        return -1;
+    }
+    if (has_raw && (seen_mask & (SM_SEEN_RAW_SHA | SM_SEEN_COMB_SHA)) == 0u) {
+        cache_set_err(err, err_cap,
+                      "sidecar manifest must bind sibling .raw via raw_sha256 or combined_sha256");
         return -1;
     }
     return 0;
@@ -3293,6 +3389,12 @@ static int stat_confined_mkkv_bundle_dirfd(int dir_fd,
             return -1;
         }
         if (out_sidecars->has_raw) {
+            if (!out_sidecars->has_manifest) {
+                cache_set_err(err, err_cap,
+                              "orphan MKKV .raw sidecar '%s' requires sibling .manifest.json",
+                              raw_name);
+                return -1;
+            }
             snprintf(out_sidecars->raw_leaf, sizeof(out_sidecars->raw_leaf), "%s", raw_name);
         }
     }
@@ -3669,6 +3771,7 @@ int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
 
     char canon_path[TRIPI_MKKV_PATH_MAX_LEN];
     canon_path[0] = '\0';
+    bool manifest_stat_verify_failed = false;
 
     if (cache && !strict) {
         int dir_fd = -1;
@@ -3739,6 +3842,7 @@ int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
             char sc_err[256] = {0};
             if (!verify_sidecar_digests_on_stat_hit(dir_fd, max_blob, &meta_sc,
                                                     sc_err, sizeof(sc_err))) {
+                if (meta_sc.has_manifest) manifest_stat_verify_failed = true;
                 pthread_mutex_lock(&cache->mu);
                 if (!cache->destroying) {
                     int pidx = path_meta_find_slot_locked(cache, tenant_id, canon_path, eff_model_fp);
@@ -3840,6 +3944,21 @@ int tripi_mkkv_cache_get_or_hydrate_path(TriPiMkkvCache *cache,
     tripi_sha256_bytes_hex(blob, blob_len, sha_hex);
     uint32_t crc_val = tripi_mkkv_crc32(blob, blob_len);
 
+    if (read_sc.has_raw && !read_sc.has_manifest) {
+        free(manifest_bytes);
+        free(raw_bytes);
+        free(blob);
+        cache_set_err(err, err_cap, "orphan MKKV .raw sidecar requires sibling .manifest.json");
+        return -1;
+    }
+    if (manifest_stat_verify_failed && !read_sc.has_manifest) {
+        free(manifest_bytes);
+        free(raw_bytes);
+        free(blob);
+        cache_set_err(err, err_cap,
+                      "MKKV sidecar manifest disappeared after stat-hit digest mismatch");
+        return -1;
+    }
     if (read_sc.has_manifest) {
         if (verify_sidecar_manifest_digests(manifest_bytes, manifest_len,
                                             sha_hex, crc_val,

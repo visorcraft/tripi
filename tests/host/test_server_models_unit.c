@@ -2608,6 +2608,63 @@ static void test_group13_p42_embed_and_rerank_roles(void) {
     mock_factory_destroy(&fc);
 }
 
+static void test_group14_mkkv_cache_budget_env_vs_explicit(void) {
+    /* P2-04: Default unset mkkv_max_bytes (0) scales up with MONGRELKV_MAX_BLOB_BYTES,
+     * while an explicit mkkv_max_bytes == 512 MiB is NOT overridden by the env var. */
+    fprintf(stderr, "[test_server_models_unit] Group 14: MKKV cache cap env scaling vs explicit 512 MiB...\n");
+    const char *cat_json =
+        "{\"ram_budget_bytes\":1073741824,\"models\":["
+        "{\"id\":\"g4-cap\",\"model_path\":\"/tmp/g4cap.gguf\",\"role\":\"chat\","
+        "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}";
+
+    unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+    setenv("MONGRELKV_MAX_BLOB_BYTES", "1073741824", 1); /* 1 GiB */
+
+    for (int mode = 0; mode < 2; mode++) {
+        TriPiModelCatalog cat;
+        tripi_model_catalog_init(&cat);
+        char err[256] = {0};
+        REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+                "g14 parse");
+        MockFactoryCtx fc;
+        mock_factory_init(&fc);
+        TriPiServerRuntimeFactory factory = make_mock_factory(&fc);
+        TriPiServerModelsConfig cfg;
+        tripi_server_models_config_default(&cfg);
+        cfg.mgr_cfg.disable_reaper_thread = true;
+        if (mode == 0) {
+            CHECK(cfg.mkkv_max_bytes == 0u, "default mkkv_max_bytes == 0 (unset)");
+        } else {
+            cfg.mkkv_max_bytes = TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES; /* explicit 512 MiB */
+        }
+
+        TriPiServerModels *sm = tripi_server_models_create(&cat, &factory, &cfg, err, sizeof(err));
+        tripi_model_catalog_free(&cat);
+        REQUIRE(sm != NULL && tripi_server_models_preload(sm, err, sizeof(err)) == TRIPI_MM_OK, "g14 preload");
+
+        TriPiModelLease lease;
+        int http_st = 0;
+        REQUIRE(tripi_server_models_resolve_and_acquire(sm, "g4-cap", TRIPI_SRV_OP_CHAT, false,
+                                                        &lease, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK,
+                "g14 acquire");
+        TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&lease);
+        REQUIRE(rt != NULL && rt->mkkv_cache != NULL, "g14 mkkv_cache created");
+        size_t got = tripi_mkkv_cache_max_bytes(rt->mkkv_cache);
+        if (mode == 0) {
+            CHECK(got == 1073741824u,
+                  "unset mkkv_max_bytes scales to MONGRELKV_MAX_BLOB_BYTES (got %zu)", got);
+        } else {
+            CHECK(got == TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES,
+                  "explicit 512 MiB mkkv_max_bytes NOT overridden by env (got %zu)", got);
+        }
+        CHECK(tripi_server_models_release_lease(sm, &lease) == TRIPI_MM_OK, "g14 release");
+        tripi_server_models_destroy(sm);
+        mock_factory_destroy(&fc);
+    }
+
+    unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+}
+
 int main(void) {
     test_group1_2_routing_aliases_snapshots_and_embeds();
     test_group3_simultaneous_streams_two_models();
@@ -2620,6 +2677,7 @@ int main(void) {
     test_group11_ollama_http_multimodel_and_embed();
     test_group12_p3a_per_domain_fallback_metrics_and_unpinned_sched();
     test_group13_p42_embed_and_rerank_roles();
+    test_group14_mkkv_cache_budget_env_vs_explicit();
 
     int pass = atomic_load(&g_pass);
     int fail = atomic_load(&g_fail);

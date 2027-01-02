@@ -1372,6 +1372,7 @@ static int sched_prefix_index_publish_slot(TriPiScheduler *s,
                                            int slot_id,
                                            const TriPiPrefixIdentity *pid,
                                            const TriPiReqOptions *opts,
+                                           int64_t captured_token_origin,
                                            const int32_t *toks,
                                            int32_t n_toks) {
     if (!s || !s->prefix_idx || !tripi_prefix_index_publish ||
@@ -1389,7 +1390,7 @@ static int sched_prefix_index_publish_slot(TriPiScheduler *s,
         return -1;
     }
     TriPiKeyIdentity kid;
-    sched_make_key_identity(pid, 0, &kid);
+    sched_make_key_identity(pid, captured_token_origin, &kid);
     TriPiPrefixPublishResult pres;
     memset(&pres, 0, sizeof(pres));
     int rc = tripi_prefix_index_publish(s->prefix_idx, &s->info, &kid, opts,
@@ -3186,9 +3187,12 @@ static void req_finish_ex(TriPiScheduler *s, TriPiSchedReq *r, int rc,
             if (n_gn > 0 && r->gen_ids && n_gn <= r->n_gen) {
                 memcpy(turn_toks + n_pf, r->gen_ids, (size_t)n_gn * sizeof(int32_t));
             }
-            compute_prefix_key(&s->info, &r->prefix_id, &r->opts, turn_toks, turn_pos, turn_key);
+            compute_prefix_key_origin(&s->info, &r->prefix_id, &r->opts,
+                                      r->mkkv_captured_token_origin,
+                                      turn_toks, turn_pos, turn_key);
             if (s->prefix_idx) {
                 (void)sched_prefix_index_publish_slot(s, r->slot_id, &r->prefix_id, &r->opts,
+                                                      r->mkkv_captured_token_origin,
                                                       turn_toks, turn_pos);
             }
         }
@@ -3670,7 +3674,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     if (g4_ckpt_eligible && r->n_prompt >= 32 && r->n_prompt <= win_lim &&
         resume_pos < pre_len && (r->pin_checkpoint || r->n_prompt >= 64)) {
         char pre_key[TRIPI_SHA256_HEX];
-        compute_prefix_key(&s->info, &r->prefix_id, &r->opts, r->prompt_ids, pre_len, pre_key);
+        compute_prefix_key_origin(&s->info, &r->prefix_id, &r->opts,
+                                  r->mkkv_captured_token_origin,
+                                  r->prompt_ids, pre_len, pre_key);
         int eidx = -1;
         pthread_mutex_lock(&s->mu);
         int dst_sid = sched_reserve_prefix_slot_locked(
@@ -3867,7 +3873,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                     memcpy(turn_toks + n_pf, r->gen_ids, (size_t)n_gn * sizeof(int32_t));
                 }
                 char turn_key[TRIPI_SHA256_HEX];
-                compute_prefix_key(&s->info, &r->prefix_id, &r->opts, turn_toks, live_pos, turn_key);
+                compute_prefix_key_origin(&s->info, &r->prefix_id, &r->opts,
+                                          r->mkkv_captured_token_origin,
+                                          turn_toks, live_pos, turn_key);
                 int eidx = -1;
                 pthread_mutex_lock(&s->mu);
                 int dst_sid = sched_reserve_prefix_slot_locked(
@@ -4839,6 +4847,7 @@ static void sched_step_active_batch(TriPiScheduler *s) {
                         }
                         if (s->prefix_idx) {
                             (void)sched_prefix_index_publish_slot(s, r->slot_id, &r->prefix_id, &r->opts,
+                                                                  r->mkkv_captured_token_origin,
                                                                   r->prompt_ids, r->prefix_len);
                         }
                         if (s->checkpoint_dir[0]) {
@@ -6334,10 +6343,12 @@ int      tripi_sched_req_wake_fd(const TriPiSchedReq *r) { return r ? r->wake_ef
 bool     tripi_sched_req_was_prefix_hit(const TriPiSchedReq *r) { return r ? r->prefix_hit : false; }
 int      tripi_sched_req_cached_tokens(const TriPiSchedReq *r) {
     if (!r) return 0;
-    if (r->prefix_hit && r->restored_prefix_len > 0) return r->restored_prefix_len;
-    if (r->mkkv_injected && r->mkkv_tokens > 0) return r->mkkv_tokens;
-    if (r->hybrid_restored && r->hybrid_state_n_pos > 0) return r->hybrid_state_n_pos;
-    return 0;
+    int cached = 0;
+    if (r->prefix_hit && r->restored_prefix_len > 0) cached = r->restored_prefix_len;
+    else if (r->mkkv_injected && r->mkkv_tokens > 0) cached = r->mkkv_tokens;
+    else if (r->hybrid_restored && r->hybrid_state_n_pos > 0) cached = r->hybrid_state_n_pos;
+    if (r->n_prompt > 0 && cached > r->n_prompt) cached = r->n_prompt;
+    return cached;
 }
 const char *tripi_sched_req_prefix_key(const TriPiSchedReq *r) { return r ? r->prefix_key : ""; }
 const char *tripi_sched_req_ctx_key(const TriPiSchedReq *r) { return r ? r->ctx_key : ""; }

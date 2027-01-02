@@ -3013,24 +3013,33 @@ static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
             TriPiJson *je3 = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
             const TriPiJson *usg = je3 ? tripi_json_get(je3, "usage") : NULL;
             const TriPiJson *ptd = usg ? tripi_json_get(usg, "prompt_tokens_details") : NULL;
-            CHECK(ptd != NULL && tripi_json_get_i64(ptd, "cached_tokens", 0) == 200,
-                  "E3 non-stream MKKV reports usage.prompt_tokens_details.cached_tokens == 200 (body=%s)",
-                  r.body);
+            const TriPiJson *ts3 = je3 ? tripi_json_get(je3, "tripi_stats") : NULL;
+            int64_t pt = usg ? tripi_json_get_i64(usg, "prompt_tokens", 0) : 0;
+            int64_t ct = ptd ? tripi_json_get_i64(ptd, "cached_tokens", 0) : 0;
+            CHECK(pt > 0 && ct > 0 && ct <= pt && ct == pt,
+                  "E3 non-stream MKKV clamps usage.cached_tokens to prompt_tokens (ct=%lld pt=%lld body=%s)",
+                  (long long)ct, (long long)pt, r.body);
+            CHECK(ts3 != NULL && tripi_json_get_i64(ts3, "mkkv_tokens", 0) == 200,
+                  "E3 non-stream MKKV tripi_stats.mkkv_tokens == 200 (body=%s)", r.body);
             tripi_json_free(je3);
         }
         http_resp_free(&r);
     }
 
-    /* E3b. Cross-engine parity fix 4b: streaming include_usage on BOTH /v1/chat/completions
-     * AND /v1/completions emits usage.prompt_tokens_details.cached_tokens == 200 + tripi_stats + mongrel_kv_injected. */
+    /* E3b. Cross-engine parity fix 4b + P2-02 + P2-03: streaming include_usage on BOTH
+     * /v1/chat/completions, /v1/completions (single & n=2 fanout) emits usage.cached_tokens <= prompt_tokens
+     * plus tripi_stats.mkkv_tokens == 200 and mongrel_kv_injected:true. */
     CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
                            "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
                            "\"max_tokens\":16,\"stream\":true,\"stream_options\":{\"include_usage\":true},"
                            "\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\"}",
                            &r) == 0 && r.status == 200 && r.body != NULL &&
           strstr(r.body, "\"mongrel_kv_injected\":true") != NULL &&
-          strstr(r.body, "\"cached_tokens\":200") != NULL,
-          "E3b SSE /v1/chat/completions MKKV include_usage reports cached_tokens=200 (status=%d body=%s)",
+          strstr(r.body, "\"mkkv_tokens\":200") != NULL &&
+          strstr(r.body, "\"cached_tokens\":") != NULL &&
+          strstr(r.body, "\"cached_tokens\":0") == NULL &&
+          strstr(r.body, "\"cached_tokens\":200") == NULL,
+          "E3b SSE /v1/chat/completions MKKV include_usage reports clamped cached_tokens + mkkv_tokens=200 (status=%d body=%s)",
           r.status, r.body ? r.body : "");
     http_resp_free(&r);
 
@@ -3042,8 +3051,22 @@ static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
           strstr(r.body, "\"object\":\"text_completion\"") != NULL &&
           strstr(r.body, "\"mongrel_kv_injected\":true") != NULL &&
           strstr(r.body, "\"tripi_stats\":{") != NULL &&
-          strstr(r.body, "\"cached_tokens\":200") != NULL,
-          "E3b SSE /v1/completions MKKV include_usage emits text_completion usage cached_tokens=200 + tripi_stats (status=%d body=%s)",
+          strstr(r.body, "\"mkkv_tokens\":200") != NULL &&
+          strstr(r.body, "\"cached_tokens\":") != NULL &&
+          strstr(r.body, "\"cached_tokens\":0") == NULL &&
+          strstr(r.body, "\"cached_tokens\":200") == NULL,
+          "E3b SSE /v1/completions MKKV include_usage emits clamped cached_tokens + tripi_stats (status=%d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
+
+    /* P2-03: Multi-choice fanout (n=2) streaming /v1/completions with include_usage emits trailing usage chunk */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/completions", NULL,
+                           "{\"model\":\"g4-p10b\",\"prompt\":\"q\",\"n\":2,\"temperature\":0.7,"
+                           "\"max_tokens\":8,\"stream\":true,\"stream_options\":{\"include_usage\":true}}",
+                           &r) == 0 && r.status == 200 && r.body != NULL &&
+          strstr(r.body, "\"choices\":[],\"usage\":{") != NULL &&
+          strstr(r.body, "\"cached_tokens\":") != NULL,
+          "E3b P2-03 SSE /v1/completions fanout n=2 include_usage emits trailing usage chunk (status=%d body=%s)",
           r.status, r.body ? r.body : "");
     http_resp_free(&r);
 
@@ -4433,6 +4456,49 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         free(hctx2.stored_blob);
         pthread_mutex_destroy(&hctx.mu);
         pthread_mutex_destroy(&hctx2.mu);
+    }
+
+    /* M7 (P1-06): tripi_server_ckpt_routes_init scales default max_body_bytes + base64 headroom when
+     * MONGRELKV_MAX_BLOB_BYTES is raised, preserves 64 MiB default when unset, and fails closed on invalid env! */
+    {
+        unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+        unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+
+        TriPiCkptRoutesConfig rcfg;
+        tripi_server_ckpt_routes_config_default(&rcfg);
+        rcfg.enabled         = true;
+        rcfg.local_peer_id   = "m7-peer";
+        rcfg.peer_secret     = (const uint8_t *)k_secret;
+        rcfg.peer_secret_len = strlen(k_secret);
+        rcfg.max_body_bytes  = 0u; /* unset -> use default */
+
+        TriPiCkptRoutesState rst;
+        char cerr[256] = {0};
+        CHECK(tripi_server_ckpt_routes_init(&rst, &rcfg, cerr, sizeof(cerr)) == 0 &&
+              rst.max_body_bytes == TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY,
+              "M7 unset env preserves 64 MiB default max_body_bytes (got %zu)", rst.max_body_bytes);
+        tripi_server_ckpt_routes_destroy(&rst);
+
+        const size_t blob_128m = 128u * 1024u * 1024u;
+        const size_t exp_b64   = ((blob_128m + 2u) / 3u) * 4u + 65536u;
+        setenv("MONGRELKV_MAX_BLOB_BYTES", "134217728", 1);
+        CHECK(tripi_server_ckpt_routes_init(&rst, &rcfg, cerr, sizeof(cerr)) == 0 &&
+              rst.max_body_bytes == exp_b64,
+              "M7 MONGRELKV_MAX_BLOB_BYTES=128MiB scales default max_body_bytes with b64 headroom (got %zu exp %zu)",
+              rst.max_body_bytes, exp_b64);
+        tripi_server_ckpt_routes_destroy(&rst);
+
+        rcfg.max_body_bytes = 100u * 1024u * 1024u;
+        CHECK(tripi_server_ckpt_routes_init(&rst, &rcfg, cerr, sizeof(cerr)) == 0 &&
+              rst.max_body_bytes == 100u * 1024u * 1024u,
+              "M7 explicit max_body_bytes=100MiB honored under raised cap (got %zu)", rst.max_body_bytes);
+        tripi_server_ckpt_routes_destroy(&rst);
+
+        rcfg.max_body_bytes = 0u;
+        setenv("MONGRELKV_MAX_BLOB_BYTES", "not_a_number", 1);
+        CHECK(tripi_server_ckpt_routes_init(&rst, &rcfg, cerr, sizeof(cerr)) != 0,
+              "M7 invalid MONGRELKV_MAX_BLOB_BYTES rejected fail-closed");
+        unsetenv("MONGRELKV_MAX_BLOB_BYTES");
     }
     printf("  [PASS] Suite M Phase 5B live 2-replica checkpoint transfer (TV4S + MKKV v2 + CHSP/MHSP v1 + HMAC/replay + S4 admin)\n");
 }
