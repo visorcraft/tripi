@@ -379,6 +379,24 @@ int tripi_engine_generate_embeds_resume_opts(
     TriPiGenStats *out_stats
 );
 
+int tripi_engine_generate_from_kv_opts(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    int n_prompt,
+    int kv_injected_pos,
+    const TriPiGenParams *params,
+    const TriPiReqOptions *opts,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+);
+
 int tripi_engine_generate_gemma4_from_kv_opts(
     TriPiEngine *eng,
     const int32_t *prompt_ids,

@@ -662,6 +662,13 @@ int tripi_engine_generate_gemma4_from_kv_opts(TriPiEngine *e, const int32_t *p, 
     (void)e; (void)p; (void)np; (void)pos; (void)gp; (void)o; (void)cb; (void)u;
     (void)yf; (void)yu; (void)rng; (void)ho; (void)oi; (void)on; (void)st; return -1;
 }
+int tripi_engine_generate_from_kv_opts(TriPiEngine *e, const int32_t *p, int np, int pos,
+                                       const TriPiGenParams *gp, const TriPiReqOptions *o,
+                                       TriPiTokenCallback cb, void *u, TriPiYieldCheck yf, void *yu,
+                                       uint64_t *rng, TriPiGenEmitHandoff *ho,
+                                       int32_t **oi, int *on, TriPiGenStats *st) {
+    return tripi_engine_generate_gemma4_from_kv_opts(e, p, np, pos, gp, o, cb, u, yf, yu, rng, ho, oi, on, st);
+}
 int tripi_engine_generate_gemma4_resume_opts(TriPiEngine *e, const int32_t *p, int np, int pos0,
                                              const TriPiGenParams *gp, const TriPiReqOptions *o,
                                              TriPiTokenCallback cb, void *u, TriPiYieldCheck yf, void *yu,

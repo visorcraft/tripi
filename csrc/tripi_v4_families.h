@@ -190,6 +190,7 @@ typedef struct TriPiV4AttnParams {
     int            v_kv_type;     /* <0 => same as kv_type; else TriPiKvFormat for V (supports K8V4_HAD!) */
     int            kv_ring_cap;   /* 0 = linear, >0 = physically bounded ring capacity */
     int            kv_ring_sinks; /* permanent sink prefix preserved in [0..kv_ring_sinks) */
+    int            kv_min_pos;    /* skip KV positions < kv_min_pos; 0 = attend from position 0 */
 } TriPiV4AttnParams;
 
 int tripi_v4_attn_f16_run(
@@ -491,7 +492,40 @@ void    tripi_v4_moe_logits(TriPiV4Moe *m, const float *h_normed, float *out_log
 
 void    tripi_v4_moe_set_kv_f16(TriPiV4Moe *m, int layer, int pos0, int n, const uint16_t *k_f16, const uint16_t *v_f16);
 void    tripi_v4_moe_get_kv_f16(TriPiV4Moe *m, int layer, int pos0, int n, uint16_t *k_f16, uint16_t *v_f16);
+int     tripi_v4_moe_set_kv_f16_checked(TriPiV4Moe *m, int layer, int pos0, int n, const uint16_t *k_f16, const uint16_t *v_f16);
+int     tripi_v4_moe_get_kv_f16_checked(TriPiV4Moe *m, int layer, int pos0, int n, uint16_t *k_f16, uint16_t *v_f16);
 void    tripi_v4_moe_import_npu_kv_f32(TriPiV4Moe *m, int layer, int pos0, int n, const float *k_va, const float *v_va);
+
+typedef struct {
+    int32_t injected_tokens;
+    int32_t n_layers_written;
+    double  dequant_ms;
+    double  inject_ms;
+} TriPiV4MoeMkkvInjectStats;
+
+struct TriPiMkkvHydratedPage;
+
+int     tripi_v4_moe_set_mkkv_model_fp(TriPiV4Moe *m, const char *model_fp);
+const char *tripi_v4_moe_mkkv_model_fp(const TriPiV4Moe *m);
+int     tripi_v4_moe_kv_min_pos(const TriPiV4Moe *m);
+int     tripi_v4_moe_seq_pos(const TriPiV4Moe *m);
+int     tripi_v4_moe_capture_mkkv_v2(
+    TriPiV4Moe *m, uint8_t scope_id, const uint8_t *layer_quants_v2, int32_t n_tokens,
+    uint8_t **out_blob, size_t *out_len, char *err, size_t err_cap
+);
+int     tripi_v4_moe_inject_mkkv_v2(
+    TriPiV4Moe *m, const uint8_t *blob, size_t blob_len, int32_t pos_offset,
+    const char *model_fp, TriPiV4MoeMkkvInjectStats *out_stats, char *err, size_t err_cap
+);
+int     tripi_v4_moe_inject_mkkv_v2_ex(
+    TriPiV4Moe *m, const uint8_t *blob, size_t blob_len, int32_t pos_offset,
+    int64_t captured_token_origin, const char *model_fp,
+    TriPiV4MoeMkkvInjectStats *out_stats, char *err, size_t err_cap
+);
+int     tripi_v4_moe_inject_mkkv_hydrated(
+    TriPiV4Moe *m, const struct TriPiMkkvHydratedPage *hp, int32_t pos_offset,
+    TriPiV4MoeMkkvInjectStats *out_stats, char *err, size_t err_cap
+);
 
 int     tripi_v4_moe_hybrid_prep(
     TriPiV4Moe *m, int layer, int n, int split_e, int ER, int SMAX, int Sg, int Sd, int zero_row,

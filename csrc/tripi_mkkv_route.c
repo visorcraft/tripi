@@ -615,7 +615,8 @@ static bool verify_page_geometry_and_numeric(
         set_detail(detail, detail_cap, "MKKV parse failed: %s", merr[0] ? merr : "corrupt");
         return false;
     }
-    if (tripi_mkkv_validate_numeric_at_offset(&mp, 0, b->rope_dim, b->rope_base,
+    double eff_rope_base = (b->rope_dim == 0 && b->rope_base == 0.0) ? 10000.0 : b->rope_base;
+    if (tripi_mkkv_validate_numeric_at_offset(&mp, 0, b->rope_dim, eff_rope_base,
                                               merr, sizeof(merr)) != 0) {
         set_detail(detail, detail_cap, "MKKV numeric check failed: %s", merr[0] ? merr : "nonfinite");
         return false;
@@ -744,7 +745,10 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
     const bool generic_allowed = (generic_mode_cfg && eff_generic_global_mask != 0ULL);
     const bool any_glob_only   = (fa4_allowed || generic_allowed);
 
-    if (b->family != TRIPI_FAMILY_GEMMA4 ||
+    const bool family_ok = (b->family == TRIPI_FAMILY_GEMMA4) ||
+                           (b->family == TRIPI_FAMILY_MOE && generic_allowed &&
+                            !full_allowed && !fa4_allowed);
+    if (!family_ok ||
         (!full_allowed && !fa4_allowed && !generic_allowed) ||
         cfg.allowed_quant_mask == 0u ||
         b->global_kv_ring <= 0 || b->tmax <= 0 ||
@@ -754,7 +758,7 @@ int tripi_mkkv_route_decide(TriPiMkkvRouter *router,
         !b->tokenizer_fp || !b->tokenizer_fp[0]) {
         out->reason = TRIPI_MKKV_ROUTE_REASON_UNSUPPORTED_MODEL;
         set_detail(out->detail, sizeof(out->detail),
-                   "model/geometry ineligible for proven zero-offset Gemma-4 auto-route");
+                   "model/geometry ineligible for proven zero-offset Gemma-4 or Muse Glimmer auto-route");
         record_decision_stats(router, out);
         return 0;
     }

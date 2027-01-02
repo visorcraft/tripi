@@ -83,6 +83,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_generate_embeds_handoff_opts;
         tripi_engine_generate_embeds_opts;
         tripi_engine_generate_embeds_resume_opts;
+        tripi_engine_generate_from_kv_opts;
         tripi_engine_generate_gemma4_from_kv;
         tripi_engine_generate_gemma4_from_kv_opts;
         tripi_engine_generate_gemma4_resume;

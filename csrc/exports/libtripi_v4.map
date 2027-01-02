@@ -138,7 +138,7 @@ TRIPI_V4_2.0 {
         tripi_stream_routing_prefetch_reset;
         tripi_stream_routing_prefetch_reset_slot;
 
-        /* Explicit handle-based model families, packers, attention & verify API (csrc/tripi_v4_families.h) (237 symbols) */
+        /* Explicit handle-based model families, packers, attention & verify API (csrc/tripi_v4_families.h) (249 symbols) */
         tripi_v4_attn_f16_run;
         tripi_v4_attn_f16_run_masked;
         tripi_v4_attn_run;
@@ -197,6 +197,7 @@ TRIPI_V4_2.0 {
         tripi_v4_moe_body_step;
         tripi_v4_moe_capture_aux_at;
         tripi_v4_moe_capture_final_aux;
+        tripi_v4_moe_capture_mkkv_v2;
         tripi_v4_moe_clear_error;
         tripi_v4_moe_commit_spec_path;
         tripi_v4_moe_commit_spec_state;
@@ -223,10 +224,13 @@ TRIPI_V4_2.0 {
         tripi_v4_moe_get_aux;
         tripi_v4_moe_get_kv_bytes;
         tripi_v4_moe_get_kv_f16;
+        tripi_v4_moe_get_kv_f16_checked;
         tripi_v4_moe_get_kv_type;
         tripi_v4_moe_get_last_error;
         tripi_v4_moe_get_last_x;
         tripi_v4_moe_get_loopres_info;
+        tripi_v4_moe_kv_min_pos;
+        tripi_v4_moe_mkkv_model_fp;
         tripi_v4_moe_get_policy_stats;
         tripi_v4_moe_get_prefetch_stats;
         tripi_v4_moe_get_prof;
@@ -237,6 +241,9 @@ TRIPI_V4_2.0 {
         tripi_v4_moe_head_slice;
         tripi_v4_moe_hybrid_prep;
         tripi_v4_moe_import_npu_kv_f32;
+        tripi_v4_moe_inject_mkkv_hydrated;
+        tripi_v4_moe_inject_mkkv_v2;
+        tripi_v4_moe_inject_mkkv_v2_ex;
         tripi_v4_moe_logits;
         tripi_v4_moe_loopres_route;
         tripi_v4_moe_loopres_store_bank;
@@ -267,9 +274,11 @@ TRIPI_V4_2.0 {
         tripi_v4_moe_set_gpu_shexp;
         tripi_v4_moe_set_hadamard;
         tripi_v4_moe_set_kv_f16;
+        tripi_v4_moe_set_kv_f16_checked;
         tripi_v4_moe_set_loopres;
         tripi_v4_moe_set_lora;
         tripi_v4_moe_set_lora_scale;
+        tripi_v4_moe_set_mkkv_model_fp;
         tripi_v4_moe_set_next_verify_keep_rows;
         tripi_v4_moe_set_routing;
         tripi_v4_moe_set_solospec_lora;
@@ -280,6 +289,7 @@ TRIPI_V4_2.0 {
         tripi_v4_moe_set_trace;
         tripi_v4_moe_set_transition_table;
         tripi_v4_moe_set_zaya_canvas;
+        tripi_v4_moe_seq_pos;
         tripi_v4_moe_skip_loop_final_norm;
         tripi_v4_moe_slot_copy;
         tripi_v4_moe_slot_deserialize;

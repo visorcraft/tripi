@@ -19,15 +19,18 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_JSON="${ROOT}/bench/mkkv_vs_text_probe.json"
+OUT_JSON_EXPLICIT=0
 SERVER_BIN="${ROOT}/build/tripi-server"
 LIB_ENGINE="${ROOT}/build/libtripi_engine.so"
 CAPTURE_HELPER=""
+CAPTURE_HELPER_EXPLICIT=0
 SERVER_URL="${TRIPI_SERVER_URL:-}"
 MODEL_PATH="${TRIPI_GEMMA4_MODEL:-}"
 NPU_CACHE="${TRIPI_GEMMA4_NPU_CACHE:-}"
 DRAFTER_PATH="${TRIPI_GEMMA4_DRAFTER:-}"
 RECALL_DIR=""
 MODEL_PROFILE="gemma4-e4b"
+FAMILY="gemma4"
 OWN_LIM=""
 SWA_STRIDE=""
 NKV=""
@@ -40,6 +43,7 @@ TMAX=4096
 MAX_BODY_MB=32
 MKKV_CACHE_MB=128
 TOKEN_SWEEP="128,256,512,1024"
+TOKENS_EXPLICIT=0
 QUANT_SWEEP="BF16,INT8_G32,INT4_G32"
 SCOPE_SWEEP="FULL_0_23@0,TOP_17_23@0,FA_5_11_17_23@64"
 BLOCKS=2
@@ -47,10 +51,22 @@ AA_BLOCKS=2
 WARM_TURNS=3
 TAIL_TOKENS=96
 MAX_NEW=128
+MAX_NEW_EXPLICIT=0
 CONCURRENCY=1
 QA_SAMPLES=24
 TIMEOUT_SEC="${TRIPI_R5_TIMEOUT:-180}"
+TIMEOUT_EXPLICIT=0
 PORT=18945
+KV_TYPE="f16"
+THREADS=8
+REPEATS=3
+SEED=42
+RAW_PREFIX=0
+FACT_TEXT="The access code for the blue cabinet is 7319."
+FACT_EXPECTED="7319"
+DECOY_TEXT="The access code for the blue cabinet is 4826."
+DECOY_EXPECTED="4826"
+QUESTION="What is the access code for the blue cabinet?"
 NO_PERF_MODE=0
 DRY_RUN=0
 
@@ -67,6 +83,7 @@ Usage: scripts/run_mkkv_vs_text_probe.sh [options]
   --npu-cache DIR          Gemma-4 TNPU bundle directory (live mode)
   --drafter PATH           Optional Gemma-4 DSpark drafter GGUF
   --recall-dir DIR         Optional MongrelDB recall directory (auto-created temp dir if omitted)
+  --family NAME            gemma4 (default) | muse (Muse Glimmer scope_id=8 generic_global)
   --model-profile NAME     Geometry profile: gemma4-e4b (own_lim=24,swa=6) | gemma4-e2b (own_lim=15,swa=5) (default: gemma4-e4b)
   --own-lim N              Override KV-owning layer count (default from profile)
   --swa-stride N           Override SWA stride (default from profile: 6 for e4b, 5 for e2b)
@@ -88,6 +105,16 @@ Usage: scripts/run_mkkv_vs_text_probe.sh [options]
   --concurrency N          Concurrent client level for queueing/batching probe (default: 1)
   --qa-samples N           Pre-declared exact-match QA sample size across strata (default: 24)
   --port N                 Loopback port when launching tripi-server (default: 18945)
+  --kv-type TYPE           Server KV cache dtype for Muse live mode: f16|q8_0 (default: f16)
+  --threads N              CPU thread count for Muse live mode (default: 8)
+  --repeats N              Interleaved 4-arm repeats for Muse live mode (default: 3, min: 3)
+  --seed N                 Fixed greedy decode seed for Muse live mode (default: 42)
+  --raw-prefix             Pass --raw-prefix to tripi-capture-mkkv (Muse live mode)
+  --fact-text TEXT         Memory fact sentence for Muse 4-arm probe
+  --fact-expected TEXT     Expected substring for Muse fact/text_rag/page arms
+  --decoy-text TEXT        Decoy memory sentence for Muse decoy_page arm
+  --decoy-expected TEXT    Expected substring for Muse decoy_page arm
+  --question TEXT          Question prompt for Muse 4-arm probe
   --timeout SEC            Per-request/subprocess timeout seconds (default: 180; SIGTERM/SIGINT only)
   --no-perf-mode           Skip ./scripts/perf_mode.sh on/off wrapper in live mode
   -h, --help               Show this help
@@ -97,15 +124,16 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)          DRY_RUN=1; shift ;;
-        --out)              OUT_JSON="$2"; shift 2 ;;
+        --out)              OUT_JSON="$2"; OUT_JSON_EXPLICIT=1; shift 2 ;;
         --server-url)       SERVER_URL="$2"; shift 2 ;;
         --server-bin)       SERVER_BIN="$2"; shift 2 ;;
         --lib-engine)       LIB_ENGINE="$2"; shift 2 ;;
-        --capture-helper)   CAPTURE_HELPER="$2"; shift 2 ;;
+        --capture-helper)   CAPTURE_HELPER="$2"; CAPTURE_HELPER_EXPLICIT=1; shift 2 ;;
         --model)            MODEL_PATH="$2"; shift 2 ;;
         --npu-cache)        NPU_CACHE="$2"; shift 2 ;;
         --drafter)          DRAFTER_PATH="$2"; shift 2 ;;
         --recall-dir)       RECALL_DIR="$2"; shift 2 ;;
+        --family)           FAMILY="$2"; shift 2 ;;
         --model-profile)    MODEL_PROFILE="$2"; shift 2 ;;
         --own-lim)          OWN_LIM="$2"; shift 2 ;;
         --swa-stride)       SWA_STRIDE="$2"; shift 2 ;;
@@ -116,25 +144,81 @@ while [[ $# -gt 0 ]]; do
         --tmax)             TMAX="$2"; shift 2 ;;
         --max-body-mb)      MAX_BODY_MB="$2"; shift 2 ;;
         --mongrelkv-cache-mb|--mkkv-cache-mb) MKKV_CACHE_MB="$2"; shift 2 ;;
-        --tokens)           TOKEN_SWEEP="$2"; shift 2 ;;
+        --tokens)           TOKEN_SWEEP="$2"; TOKENS_EXPLICIT=1; shift 2 ;;
         --quants)           QUANT_SWEEP="$2"; shift 2 ;;
         --scopes)           SCOPE_SWEEP="$2"; shift 2 ;;
         --blocks)           BLOCKS="$2"; shift 2 ;;
         --aa-blocks)        AA_BLOCKS="$2"; shift 2 ;;
         --warm-turns)       WARM_TURNS="$2"; shift 2 ;;
         --tail-tokens)      TAIL_TOKENS="$2"; shift 2 ;;
-        --max-new)          MAX_NEW="$2"; shift 2 ;;
+        --max-new)          MAX_NEW="$2"; MAX_NEW_EXPLICIT=1; shift 2 ;;
         --concurrency)      CONCURRENCY="$2"; shift 2 ;;
         --qa-samples)       QA_SAMPLES="$2"; shift 2 ;;
         --port)             PORT="$2"; shift 2 ;;
-        --timeout)          TIMEOUT_SEC="$2"; shift 2 ;;
+        --kv-type)          KV_TYPE="$2"; shift 2 ;;
+        --threads)          THREADS="$2"; shift 2 ;;
+        --repeats)          REPEATS="$2"; shift 2 ;;
+        --seed)             SEED="$2"; shift 2 ;;
+        --raw-prefix)       RAW_PREFIX=1; shift ;;
+        --fact-text)        FACT_TEXT="$2"; shift 2 ;;
+        --fact-expected)    FACT_EXPECTED="$2"; shift 2 ;;
+        --decoy-text)       DECOY_TEXT="$2"; shift 2 ;;
+        --decoy-expected)   DECOY_EXPECTED="$2"; shift 2 ;;
+        --question)         QUESTION="$2"; shift 2 ;;
+        --timeout)          TIMEOUT_SEC="$2"; TIMEOUT_EXPLICIT=1; shift 2 ;;
         --no-perf-mode)     NO_PERF_MODE=1; shift ;;
         -h|--help)          usage; exit 0 ;;
         *)                  echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
+case "$FAMILY" in
+    gemma4|muse) ;;
+    *)
+        echo "Invalid --family '$FAMILY' (expected gemma4|muse)" >&2
+        exit 2
+        ;;
+esac
+
+case "$KV_TYPE" in
+    f16|q8_0) ;;
+    *)
+        echo "Invalid --kv-type '$KV_TYPE' (expected f16|q8_0)" >&2
+        exit 2
+        ;;
+esac
+
+if [[ "$FAMILY" == "muse" ]]; then
+    MODEL_PROFILE="muse-glimmer"
+    OWN_LIM="${OWN_LIM:-52}"
+    SWA_STRIDE="${SWA_STRIDE:-4}"
+    NKV="${NKV:-2}"
+    HD_SWA=128
+    HD_GLOB=128
+    SCOPE_SWEEP="GENERIC_GLOBAL@0"
+    if [[ "$OUT_JSON_EXPLICIT" -eq 0 ]]; then
+        OUT_JSON="${ROOT}/bench/mkkv_vs_text_probe_muse.json"
+    fi
+    if [[ "$CAPTURE_HELPER_EXPLICIT" -eq 0 ]]; then
+        CAPTURE_HELPER="${ROOT}/build/tripi-capture-mkkv"
+    fi
+    if [[ "$TOKENS_EXPLICIT" -eq 0 ]]; then
+        TOKEN_SWEEP="0"
+    fi
+    if [[ "$MAX_NEW_EXPLICIT" -eq 0 ]]; then
+        MAX_NEW=256
+    fi
+    if [[ "$TIMEOUT_EXPLICIT" -eq 0 && -z "${TRIPI_R5_TIMEOUT:-}" ]]; then
+        TIMEOUT_SEC=300
+    fi
+fi
+
 case "$MODEL_PROFILE" in
+    muse-glimmer)
+        OWN_LIM="${OWN_LIM:-52}"
+        SWA_STRIDE="${SWA_STRIDE:-4}"
+        NKV="${NKV:-2}"
+        ;;
     gemma4-e4b)
         OWN_LIM="${OWN_LIM:-24}"
         SWA_STRIDE="${SWA_STRIDE:-6}"
@@ -146,7 +230,7 @@ case "$MODEL_PROFILE" in
         NKV="${NKV:-1}"
         ;;
     *)
-        echo "Invalid --model-profile '$MODEL_PROFILE' (expected gemma4-e4b|gemma4-e2b)" >&2
+        echo "Invalid --model-profile '$MODEL_PROFILE' (expected gemma4-e4b|gemma4-e2b|muse-glimmer)" >&2
         exit 2
         ;;
 esac
@@ -175,7 +259,9 @@ python3 - "$ROOT" "$OUT_JSON" "$SERVER_BIN" "$LIB_ENGINE" "$CAPTURE_HELPER" "$SE
           "$LOCAL_KV_RING" "$GLOBAL_KV_RING" "$GLOBAL_KV_WINDOW" "$TMAX" \
           "$MAX_BODY_MB" "$MKKV_CACHE_MB" "$TOKEN_SWEEP" "$QUANT_SWEEP" "$SCOPE_SWEEP" \
           "$BLOCKS" "$AA_BLOCKS" "$WARM_TURNS" "$TAIL_TOKENS" "$MAX_NEW" \
-          "$CONCURRENCY" "$QA_SAMPLES" "$TIMEOUT_SEC" "$PORT" "$DRY_RUN" <<'PYEOF'
+          "$CONCURRENCY" "$QA_SAMPLES" "$TIMEOUT_SEC" "$PORT" "$DRY_RUN" "$FAMILY" \
+          "$KV_TYPE" "$THREADS" "$REPEATS" "$SEED" "$RAW_PREFIX" \
+          "$FACT_TEXT" "$FACT_EXPECTED" "$DECOY_TEXT" "$DECOY_EXPECTED" "$QUESTION" <<'PYEOF'
 import base64
 import ctypes
 import hashlib
@@ -205,10 +291,968 @@ if hasattr(signal, "SIGPIPE"):
     local_ring_s, global_ring_s, global_win_s, tmax_s,
     max_body_mb_s, mkkv_cache_mb_s, token_sweep_s, quant_sweep_s, scope_sweep_s,
     blocks_s, aa_blocks_s, warm_turns_s, tail_tokens_s, max_new_s,
-    concurrency_s, qa_samples_s, timeout_s, port_s, dry_run_s,
-) = sys.argv[1:36]
+    concurrency_s, qa_samples_s, timeout_s, port_s, dry_run_s, family_s,
+    kv_type_s, threads_s, repeats_s, seed_s, raw_prefix_s,
+    fact_text, fact_expected, decoy_text, decoy_expected, question_text,
+) = sys.argv[1:47]
 
 dry_run = (dry_run_s == "1")
+family = (family_s or "gemma4").strip().lower()
+kv_type = (kv_type_s or "f16").strip().lower()
+threads = max(1, int(threads_s))
+repeats = max(3, int(repeats_s))
+seed = int(seed_s)
+raw_prefix = (raw_prefix_s == "1")
+if family not in ("gemma4", "muse"):
+    sys.stderr.write(f"Invalid --family '{family_s}' (expected gemma4|muse)\n")
+    sys.exit(2)
+
+MKKV_HEADER_BYTES = 20
+MKKV_V2_DESC_BYTES = 24
+MKKV_MAX_BLOB_BYTES = 256 * 1024 * 1024
+MKKV_GLOBAL_LAYERS = {5, 11, 17, 23, 29, 35, 41}
+
+QUANT_SPECS = {
+    "BF16":     {"v2_id": 1, "quant_enum": 0, "group_size": 0},
+    "INT8_G32": {"v2_id": 2, "quant_enum": 1, "group_size": 32},
+    "INT4_G32": {"v2_id": 3, "quant_enum": 2, "group_size": 32},
+}
+
+
+def compute_generic_global_v2_blob_bytes(n_layers, quant_name, n_tokens, n_kv_heads, head_dim):
+    """Exact MKKV v2 wire size for scope_id=8 generic_global matching csrc/tripi_mkkv.c."""
+    elems = n_tokens * n_kv_heads * head_dim
+    if quant_name == "BF16":
+        dlen = elems * 2
+        slen = 0
+    elif quant_name == "INT8_G32":
+        dlen = elems
+        slen = (elems // 32) * 2
+    else:  # INT4_G32
+        dlen = elems // 2
+        slen = (elems // 32) * 2
+    return MKKV_HEADER_BYTES + n_layers * (MKKV_V2_DESC_BYTES + 2 * (dlen + slen))
+
+
+def build_synthetic_mkkv_v2_bf16_blob(scope_id, layers, head_dim, n_kv_heads, n_tokens):
+    """Build a valid-wire all-zero BF16 MKKV v2 blob for negative HTTP 400 validation."""
+    out = bytearray()
+    out += struct.pack(
+        "<4sHBBHHIHH",
+        b"MKKV",
+        2,              # version = 2
+        scope_id,
+        0xFF,           # mixed_v2 sentinel
+        0,              # header group_size = 0
+        n_kv_heads,
+        n_tokens,
+        len(layers),
+        0,              # flags = 0
+    )
+    elems = n_tokens * n_kv_heads * head_dim
+    klen = elems * 2
+    zero_kv = b"\x00" * klen
+    for lid in layers:
+        out += struct.pack(
+            "<HHBBBBIIII",
+            lid,
+            head_dim,
+            1,          # layer_quant_id = 1 (BF16)
+            0,          # group_size = 0
+            0,          # reserved0
+            0,          # reserved1
+            klen,       # k_len
+            klen,       # v_len
+            0,          # ks_len
+            0,          # vs_len
+        )
+        out += zero_kv
+        out += zero_kv
+    return bytes(out)
+
+
+def build_muse_4arm_schedule(n_repeats):
+    """Balanced 4-arm ABBA/BAAB interleaved schedule (at least 3 repeats per arm)."""
+    patterns = [
+        ["no_memory", "text_rag", "page", "decoy_page"],
+        ["decoy_page", "page", "text_rag", "no_memory"],
+        ["page", "no_memory", "decoy_page", "text_rag"],
+        ["text_rag", "decoy_page", "no_memory", "page"],
+    ]
+    eff_repeats = max(3, int(n_repeats))
+    return [{"repeat": r, "order": list(patterns[r % len(patterns)])} for r in range(eff_repeats)]
+
+
+def run_muse_probe():
+    own_lim_muse = int(own_lim_s)
+    swa_stride_muse = int(swa_stride_s)
+    nkv_muse = int(nkv_s)
+    hd_muse = int(hd_glob_s)
+    tmax_muse = int(tmax_s)
+    max_body_mb_muse = int(max_body_mb_s)
+    max_new_muse = max(1, int(max_new_s))
+    timeout_muse = max(5.0, float(timeout_s))
+    port_muse = int(port_s)
+    global_layers = [lid for lid in range(own_lim_muse) if (lid % swa_stride_muse) == (swa_stride_muse - 1)]
+
+    quants_muse = [x.strip().upper() for x in quant_sweep_s.split(",") if x.strip()]
+    if not quants_muse or any(q not in QUANT_SPECS for q in quants_muse):
+        sys.stderr.write(f"[r5-probe] ERR invalid --quants '{quant_sweep_s}'\n")
+        sys.exit(2)
+
+    scope_tokens = [x.strip().upper() for x in scope_sweep_s.split(",") if x.strip()]
+    if scope_tokens != ["GENERIC_GLOBAL@0"]:
+        sys.stderr.write(
+            f"[r5-probe] ERR Muse requires --scopes GENERIC_GLOBAL@0 (got '{scope_sweep_s}')\n"
+        )
+        sys.exit(2)
+
+    raw_tok_list = [int(x.strip()) for x in token_sweep_s.split(",") if x.strip()]
+    if not raw_tok_list or any(t < 0 for t in raw_tok_list):
+        sys.stderr.write(f"[r5-probe] ERR invalid --tokens '{token_sweep_s}' for Muse\n")
+        sys.exit(2)
+    capture_n_tokens = raw_tok_list[0]
+
+    schedule = build_muse_4arm_schedule(repeats)
+    arm_counts = {a: 0 for a in ("no_memory", "text_rag", "page", "decoy_page")}
+    for blk in schedule:
+        for a in blk["order"]:
+            arm_counts[a] += 1
+
+    # Negative-test blobs (valid MKKV v2 wire format, wrong model or wrong geometry for Muse)
+    wrong_model_blob = build_synthetic_mkkv_v2_bf16_blob(4, [5, 11, 17, 23], 512, 2, 4)
+    wrong_geom_blob = build_synthetic_mkkv_v2_bf16_blob(8, [3, 7, 11, 15], 256, 1, 4)
+
+    gemma_default_json = os.path.abspath(os.path.join(root, "bench", "mkkv_vs_text_probe.json"))
+    out_abs = os.path.abspath(out_json)
+    never_overwrites_gemma = (out_abs != gemma_default_json)
+
+    bytes_per_token_preview = {
+        q: {
+            "quant_v2_id": QUANT_SPECS[q]["v2_id"],
+            "bytes_for_128_tokens": compute_generic_global_v2_blob_bytes(
+                len(global_layers), q, 128, nkv_muse, hd_muse
+            ),
+            "bytes_for_256_tokens": compute_generic_global_v2_blob_bytes(
+                len(global_layers), q, 256, nkv_muse, hd_muse
+            ),
+        }
+        for q in quants_muse
+    }
+
+    planned_server_argv = [
+        server_bin,
+        "-m", model_path or "<model.gguf>",
+        "--cpu-only",
+        "--no-spec",
+        "--kv-type", kv_type,
+        "--threads", str(threads),
+        "--tmax", str(tmax_muse),
+        "--max-body-mb", str(max_body_mb_muse),
+        "--host", "127.0.0.1",
+        "--port", str(port_muse),
+    ]
+    planned_capture_argv = [
+        capture_helper or os.path.join(root, "build", "tripi-capture-mkkv"),
+        "--family", "muse",
+        "--scope-id", "8",
+        "--model", model_path or "<model.gguf>",
+        "--quant-v2", "<1|2|3>",
+        "--n-tokens", str(capture_n_tokens),
+        "--prefix-text", fact_text,
+        "--out", "<out.mkkv>",
+    ]
+    if raw_prefix:
+        planned_capture_argv.append("--raw-prefix")
+
+    geom_doc = {
+        "profile": "muse-glimmer",
+        "own_lim": own_lim_muse,
+        "swa_stride": swa_stride_muse,
+        "nkv": nkv_muse,
+        "hd": hd_muse,
+        "global_layers": global_layers,
+        "n_global_layers": len(global_layers),
+        "scope_id": 8,
+        "scope_name": "generic_global",
+        "pos_offset": 0,
+        "tmax": tmax_muse,
+    }
+
+    if dry_run:
+        self_checks = {
+            "geometry_valid": (
+                own_lim_muse == 52 and swa_stride_muse == 4 and nkv_muse == 2
+                and hd_muse == 128 and len(global_layers) == 13
+                and global_layers == [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51]
+            ),
+            "schedule_balanced_min3": all(c == repeats and c >= 3 for c in arm_counts.values()),
+            "wrong_model_blob_valid_header": (
+                len(wrong_model_blob) == compute_generic_global_v2_blob_bytes(4, "BF16", 4, 2, 512)
+                and wrong_model_blob[:4] == b"MKKV"
+                and wrong_model_blob[6] == 4
+            ),
+            "wrong_geometry_blob_valid_header": (
+                len(wrong_geom_blob) == compute_generic_global_v2_blob_bytes(4, "BF16", 4, 1, 256)
+                and wrong_geom_blob[:4] == b"MKKV"
+                and wrong_geom_blob[6] == 8
+            ),
+            "server_cpu_only_no_npu_no_drafter": (
+                "--cpu-only" in planned_server_argv
+                and "--no-spec" in planned_server_argv
+                and "--npu-cache" not in planned_server_argv
+                and "--drafter" not in planned_server_argv
+            ),
+            "capture_muse_scope8_no_npu": (
+                "--family" in planned_capture_argv
+                and "muse" in planned_capture_argv
+                and "--scope-id" in planned_capture_argv
+                and "8" in planned_capture_argv
+                and "--npu-cache" not in planned_capture_argv
+            ),
+            "never_overwrites_gemma_json": never_overwrites_gemma,
+        }
+        report = {
+            "mode": "dry_run",
+            "family": "muse",
+            "measured": False,
+            "wrote_output_file": False,
+            "planned_live_out_json": out_json,
+            "status": "PENDING_CIX_P1_BOARD_RUN",
+            "geometry": geom_doc,
+            "capture": {
+                "helper": "tripi-capture-mkkv --family muse --scope-id 8",
+                "argv_template": planned_capture_argv,
+                "n_tokens_mode": "auto_exact_rendered" if capture_n_tokens == 0 else capture_n_tokens,
+                "raw_prefix": raw_prefix,
+                "kv_type": kv_type,
+                "drafter": False,
+                "npu_cache": False,
+                "cpu_only": True,
+            },
+            "server_plan": {
+                "argv": planned_server_argv,
+                "kv_type": kv_type,
+                "threads": threads,
+                "tmax": tmax_muse,
+                "decoding": {"temperature": 0.0, "seed": seed, "reasoning_effort": "low", "max_tokens": max_new_muse},
+            },
+            "inject": {
+                "api": "tripi_v4_moe_inject_mkkv_v2_ex",
+                "hydrated_api": "tripi_v4_moe_inject_mkkv_hydrated",
+                "sliding_window_kv_min_pos": "n_tokens",
+                "global_kv_min_pos": 0,
+            },
+            "quants": quants_muse,
+            "wire_size_preview": bytes_per_token_preview,
+            "arms": {
+                "no_memory": {"description": "Question only, no page", "expect_absent": fact_expected},
+                "text_rag": {"description": "Fact text in prompt + question", "expect_present": fact_expected},
+                "page": {"description": "Question only + injected fact page", "expect_present": fact_expected},
+                "decoy_page": {
+                    "description": "Question only + injected decoy page",
+                    "expect_present": decoy_expected,
+                    "expect_absent": fact_expected,
+                },
+            },
+            "prompts": {
+                "fact_text": fact_text,
+                "fact_expected": fact_expected,
+                "decoy_text": decoy_text,
+                "decoy_expected": decoy_expected,
+                "question": question_text,
+            },
+            "schedule": schedule,
+            "repeats_per_arm": repeats,
+            "safety_checks_plan": [
+                "reset_isolation_post_page",
+                "wrong_model_http_400",
+                "wrong_geometry_http_400",
+                "post_rejection_state_integrity",
+            ],
+            "self_checks": self_checks,
+            "safety": {
+                "graceful_signals_only": ["SIGTERM", "SIGINT"],
+                "sigkill_forbidden": True,
+                "perf_mode_trap": "EXIT INT TERM -> ./scripts/perf_mode.sh off",
+                "never_overwrites_gemma_json": never_overwrites_gemma,
+                "precapture_before_server_launch": True,
+            },
+            "pass": all(self_checks.values()),
+        }
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        sys.exit(0 if report["pass"] else 1)
+
+    # ---- Muse Live Hardware Mode ----
+    if not never_overwrites_gemma:
+        sys.stderr.write(
+            "[r5-probe] ERR refusing to overwrite Gemma output bench/mkkv_vs_text_probe.json in Muse mode\n"
+        )
+        sys.exit(2)
+
+    board_unsafe_m = False
+
+    def stop_proc_muse(proc, label):
+        nonlocal board_unsafe_m
+        if proc is None or proc.poll() is not None:
+            return True
+        sys.stderr.write(f"[r5-probe:muse] stopping {label} pid={proc.pid} via SIGTERM\n")
+        proc.terminate()
+        try:
+            proc.wait(timeout=15.0)
+            return True
+        except subprocess.TimeoutExpired:
+            sys.stderr.write(f"[r5-probe:muse] WARN {label} pid={proc.pid} alive after SIGTERM; sending SIGINT\n")
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=10.0)
+                return True
+            except subprocess.TimeoutExpired:
+                board_unsafe_m = True
+                sys.stderr.write(
+                    f"[r5-probe:muse] ERR BOARD_UNSAFE: {label} pid={proc.pid} hung past SIGTERM+SIGINT\n"
+                )
+                return False
+
+    def run_cmd_muse(cmd):
+        if board_unsafe_m:
+            raise RuntimeError("board_unsafe set; refusing to start additional hardware commands")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out_s, err_s = proc.communicate(timeout=timeout_muse)
+            return proc.returncode, out_s, err_s
+        except subprocess.TimeoutExpired:
+            ok = stop_proc_muse(proc, cmd[0])
+            if not ok:
+                raise RuntimeError(f"BOARD_UNSAFE: hung pid={proc.pid}")
+            raise RuntimeError(f"subprocess timed out gracefully: {' '.join(cmd[:4])}")
+
+    def http_json_status_muse(url, method="GET", payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_muse) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                elapsed_ms = (time.monotonic() - t0) * 1e3
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = {"raw": raw}
+                return resp.status, parsed, elapsed_ms
+        except urllib.error.HTTPError as herr:
+            raw = herr.read().decode("utf-8", errors="replace")
+            elapsed_ms = (time.monotonic() - t0) * 1e3
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {"raw": raw}
+            return herr.code, parsed, elapsed_ms
+
+    def http_chat_stream_muse(base_url, payload):
+        body = dict(payload)
+        body["stream"] = True
+        data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.monotonic()
+        ttft_ms = None
+        content_ttft_ms = None
+        text_parts = []
+        reasoning_parts = []
+        final_stats = {}
+        usage = {}
+        mkkv_inj_top = False
+        with urllib.request.urlopen(req, timeout=timeout_muse) as resp:
+            http_status = resp.status
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_s = line[5:].strip()
+                if chunk_s == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(chunk_s)
+                except Exception:
+                    continue
+                choices = ev.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    rc_piece = delta.get("reasoning_content")
+                    if rc_piece:
+                        if ttft_ms is None:
+                            ttft_ms = (time.monotonic() - t0) * 1e3
+                        reasoning_parts.append(rc_piece)
+                    content = delta.get("content")
+                    if content:
+                        now_dt = (time.monotonic() - t0) * 1e3
+                        if ttft_ms is None:
+                            ttft_ms = now_dt
+                        if content_ttft_ms is None:
+                            content_ttft_ms = now_dt
+                        text_parts.append(content)
+                if ev.get("mongrel_kv_injected") is True:
+                    mkkv_inj_top = True
+                if "tripi_stats" in ev and isinstance(ev["tripi_stats"], dict):
+                    final_stats = ev["tripi_stats"]
+                if "usage" in ev and isinstance(ev["usage"], dict):
+                    usage = ev["usage"]
+        e2e_ms = (time.monotonic() - t0) * 1e3
+        if ttft_ms is None:
+            ttft_ms = e2e_ms
+        decode_ms = max(0.0, e2e_ms - ttft_ms)
+        prompt_toks = int(usage.get("prompt_tokens", 0) or 0)
+        gen_toks = int(usage.get("completion_tokens", 0) or 0)
+        tg_tps = ((gen_toks - 1) * 1000.0 / decode_ms) if (gen_toks > 1 and decode_ms > 1e-3) else None
+        return {
+            "http_status": http_status,
+            "text": "".join(text_parts).strip(),
+            "reasoning_text": "".join(reasoning_parts).strip(),
+            "ttft_ms": round(ttft_ms, 3),
+            "content_ttft_ms": round(content_ttft_ms, 3) if content_ttft_ms is not None else None,
+            "decode_ms": round(decode_ms, 3),
+            "e2e_ms": round(e2e_ms, 3),
+            "prompt_tokens": prompt_toks,
+            "completion_tokens": gen_toks,
+            "tg_tps": round(tg_tps, 3) if tg_tps is not None else None,
+            "mongrel_kv_injected": bool(mkkv_inj_top or final_stats.get("mongrel_kv_injected")),
+            "tripi_stats": final_stats,
+            "usage": usage,
+        }
+
+    def summarize_vals(vals):
+        clean = [v for v in vals if v is not None]
+        if not clean:
+            return {"median": None, "min": None, "max": None, "iqr": None, "n": 0}
+        sv = sorted(clean)
+        q1 = sv[len(sv) // 4]
+        q3 = sv[(3 * len(sv)) // 4]
+        return {
+            "median": round(statistics.median(sv), 3),
+            "min": round(sv[0], 3),
+            "max": round(sv[-1], 3),
+            "iqr": round(q3 - q1, 3),
+            "n": len(sv),
+        }
+
+    def read_rss_mib(pid):
+        try:
+            rss_kb = hwm_kb = None
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+                for ln in f:
+                    if ln.startswith("VmRSS:"):
+                        rss_kb = int(ln.split()[1])
+                    elif ln.startswith("VmHWM:"):
+                        hwm_kb = int(ln.split()[1])
+            return (
+                round(rss_kb / 1024.0, 2) if rss_kb is not None else None,
+                round(hwm_kb / 1024.0, 2) if hwm_kb is not None else None,
+            )
+        except OSError:
+            return None, None
+
+    def collect_muse_provenance():
+        git_rev = "unknown"
+        try:
+            p = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root,
+                               capture_output=True, text=True, timeout=5)
+            if p.returncode == 0 and p.stdout.strip():
+                git_rev = p.stdout.strip()
+        except Exception:
+            pass
+        return {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "host": f"{platform.system()} {platform.release()} {platform.machine()}",
+            "git_rev": git_rev,
+            "model_path": model_path,
+            "server_bin": server_bin,
+            "capture_helper": capture_helper,
+        }
+
+    def capture_muse_page(quant_name, prefix_text, out_blob_path):
+        if not capture_helper or not os.path.isfile(capture_helper):
+            raise RuntimeError(f"missing Muse capture helper binary at {capture_helper}")
+        qv2 = QUANT_SPECS[quant_name]["v2_id"]
+        cmd = [
+            capture_helper,
+            "--family", "muse",
+            "--scope-id", "8",
+            "--model", model_path,
+            "--quant-v2", str(qv2),
+            "--n-tokens", str(capture_n_tokens),
+            "--prefix-text", prefix_text,
+            "--out", out_blob_path,
+        ]
+        if raw_prefix:
+            cmd.append("--raw-prefix")
+        t0 = time.monotonic()
+        rc, out_s, err_s = run_cmd_muse(cmd)
+        wall_ms = (time.monotonic() - t0) * 1e3
+        if rc != 0 or not os.path.isfile(out_blob_path):
+            raise RuntimeError(
+                f"tripi-capture-mkkv failed rc={rc}: {(err_s or out_s).strip()[-320:]}"
+            )
+        meta = json.loads(out_s)
+        with open(out_blob_path, "rb") as bf:
+            blob = bf.read()
+        n_tok = int(meta.get("n_tokens", 0))
+        rendered_toks = meta.get("rendered_prefix_tokens") or []
+        if capture_n_tokens > 0 and rendered_toks and len(rendered_toks) > n_tok:
+            raise RuntimeError(
+                f"captured n_tokens={n_tok} truncated rendered prefix ({len(rendered_toks)} tokens); "
+                f"increase --tokens or omit --tokens for exact auto length"
+            )
+        if int(meta.get("scope_id", -1)) != 8 or int(meta.get("n_layers", 0)) != len(global_layers):
+            raise RuntimeError(
+                f"unexpected Muse capture metadata scope_id={meta.get('scope_id')} n_layers={meta.get('n_layers')}"
+            )
+        return {
+            "blob_path": out_blob_path,
+            "blob_bytes": len(blob),
+            "n_tokens": n_tok,
+            "n_layers": int(meta.get("n_layers", 0)),
+            "quant_v2": qv2,
+            "prefill_ms": round(float(meta.get("prefill_ms", 0.0)), 3),
+            "encode_ms": round(float(meta.get("encode_ms", 0.0)), 3),
+            "capture_ms": round(float(meta.get("capture_ms", wall_ms)), 3),
+            "wall_ms": round(wall_ms, 3),
+            "prefix_tokens_count": len(meta.get("prefix_tokens") or []),
+            "rendered_prefix_tokens_count": len(rendered_toks),
+        }
+
+    srv_proc_m = None
+    srv_stderr_f = None
+    tmp_dir_m = tempfile.mkdtemp(prefix="tripi_muse_probe_")
+    live_errors_m = []
+    quant_results = {}
+    safety_results = {}
+    health_doc_m = {}
+    captured_pages = {}
+
+    try:
+        if not model_path or not os.path.isfile(model_path):
+            raise RuntimeError("Muse live mode requires --model <Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf>")
+
+        # Phase 1: pre-capture all quant blobs sequentially before launching tripi-server
+        # so host RAM never holds two copies of the 30B model simultaneously.
+        for q_name in quants_muse:
+            if board_unsafe_m:
+                break
+            sys.stderr.write(f"[r5-probe:muse] capturing fact and decoy pages for quant={q_name}\n")
+            fact_path = os.path.join(tmp_dir_m, f"muse_fact_{q_name}.mkkv")
+            decoy_path = os.path.join(tmp_dir_m, f"muse_decoy_{q_name}.mkkv")
+            captured_pages[q_name] = {
+                "fact": capture_muse_page(q_name, fact_text, fact_path),
+                "decoy": capture_muse_page(q_name, decoy_text, decoy_path),
+            }
+
+        if board_unsafe_m:
+            raise RuntimeError("board_unsafe set during Muse pre-capture")
+
+        # Phase 2: launch CPU-only tripi-server (no NPU, no drafter) or connect to --server-url
+        base_url = server_url.rstrip("/")
+        if not base_url:
+            if not (os.path.isfile(server_bin) and os.access(server_bin, os.X_OK)):
+                raise RuntimeError(f"missing executable tripi-server at {server_bin}")
+            srv_cmd = [
+                server_bin,
+                "-m", model_path,
+                "--cpu-only",
+                "--no-spec",
+                "--kv-type", kv_type,
+                "--threads", str(threads),
+                "--tmax", str(tmax_muse),
+                "--max-body-mb", str(max_body_mb_muse),
+                "--host", "127.0.0.1",
+                "--port", str(port_muse),
+            ]
+            srv_stderr_path = os.path.join(tmp_dir_m, "tripi_server_muse.stderr.log")
+            srv_stderr_f = open(srv_stderr_path, "w", encoding="utf-8")
+            srv_proc_m = subprocess.Popen(
+                srv_cmd, stdout=subprocess.DEVNULL, stderr=srv_stderr_f, text=True
+            )
+            base_url = f"http://127.0.0.1:{port_muse}"
+            deadline = time.monotonic() + min(180.0, timeout_muse)
+            ready = False
+            while time.monotonic() < deadline:
+                if srv_proc_m.poll() is not None:
+                    err_tail = ""
+                    try:
+                        srv_stderr_f.flush()
+                        with open(srv_stderr_path, "r", encoding="utf-8", errors="replace") as ef:
+                            err_tail = ef.read().strip()[-320:]
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"tripi-server exited early rc={srv_proc_m.returncode}: {err_tail}"
+                    )
+                try:
+                    st, hdoc, _ = http_json_status_muse(f"{base_url}/health")
+                    if st == 200 and isinstance(hdoc, dict) and hdoc.get("status") == "ok":
+                        health_doc_m = hdoc
+                        ready = True
+                        break
+                except Exception:
+                    time.sleep(0.5)
+            if not ready:
+                raise RuntimeError("tripi-server did not become healthy before timeout")
+        else:
+            st, hdoc, _ = http_json_status_muse(f"{base_url}/health")
+            if st != 200:
+                raise RuntimeError(f"existing server /health returned HTTP {st}")
+            health_doc_m = hdoc
+
+        def make_req_payload(user_content, page_handle=None):
+            p = {
+                "messages": [{"role": "user", "content": user_content}],
+                "temperature": 0.0,
+                "seed": seed,
+                "max_tokens": max_new_muse,
+                "reasoning_effort": "low",
+                "use_recall": False,
+                "include_tripi_stats": True,
+                "stream_options": {"include_usage": True},
+            }
+            if page_handle is not None:
+                p["mongrel_kv_page_handle"] = page_handle
+                p["mongrel_kv_pos_offset"] = 0
+            return p
+
+        def run_arm_turn(arm_name, fact_handle, decoy_handle):
+            if arm_name == "no_memory":
+                res = http_chat_stream_muse(base_url, make_req_payload(question_text))
+                em = (fact_expected not in res["text"])
+            elif arm_name == "text_rag":
+                res = http_chat_stream_muse(
+                    base_url, make_req_payload(f"{fact_text}\n\n{question_text}")
+                )
+                em = (fact_expected in res["text"])
+            elif arm_name == "page":
+                res = http_chat_stream_muse(
+                    base_url, make_req_payload(question_text, page_handle=fact_handle)
+                )
+                em = (fact_expected in res["text"]) and (decoy_expected not in res["text"])
+            elif arm_name == "decoy_page":
+                res = http_chat_stream_muse(
+                    base_url, make_req_payload(question_text, page_handle=decoy_handle)
+                )
+                em = (decoy_expected in res["text"]) and (fact_expected not in res["text"])
+            else:
+                raise RuntimeError(f"unknown arm '{arm_name}'")
+            ts = res["tripi_stats"] or {}
+            return {
+                "arm": arm_name,
+                "answer_text": res["text"],
+                "reasoning_text": res["reasoning_text"],
+                "exact_match": bool(em),
+                "contains_fact": bool(fact_expected in res["text"]),
+                "contains_decoy": bool(decoy_expected in res["text"]),
+                "ttft_ms": res["ttft_ms"],
+                "content_ttft_ms": res["content_ttft_ms"],
+                "decode_ms": res["decode_ms"],
+                "e2e_ms": res["e2e_ms"],
+                "prompt_tokens": res["prompt_tokens"],
+                "completion_tokens": res["completion_tokens"],
+                "tg_tps": res["tg_tps"],
+                "mongrel_kv_injected": bool(res["mongrel_kv_injected"]),
+                "mkkv_tokens": ts.get("mkkv_tokens"),
+                "mkkv_dequant_ms": ts.get("mkkv_dequant_ms"),
+                "mkkv_inject_ms": ts.get("mkkv_inject_ms"),
+                "server_ttft_ms": ts.get("ttft_ms"),
+                "pp_tps": ts.get("pp_tps"),
+                "decode_tps": ts.get("decode_tps"),
+            }
+
+        ran_negative_http400 = False
+        for q_name in quants_muse:
+            if board_unsafe_m:
+                break
+            cap_fact = captured_pages[q_name]["fact"]
+            cap_decoy = captured_pages[q_name]["decoy"]
+            with open(cap_fact["blob_path"], "rb") as bf:
+                fact_b64 = base64.b64encode(bf.read()).decode("ascii")
+            with open(cap_decoy["blob_path"], "rb") as bf:
+                decoy_b64 = base64.b64encode(bf.read()).decode("ascii")
+
+            st_f, doc_f, up_fact_ms = http_json_status_muse(
+                f"{base_url}/v1/mongrelkv/pages",
+                method="POST",
+                payload={"mongrel_kv_v2_b64": fact_b64},
+            )
+            fact_handle = doc_f.get("page_handle", "") if isinstance(doc_f, dict) else ""
+            if st_f != 200 or not fact_handle:
+                raise RuntimeError(f"fact page upload failed quant={q_name} status={st_f}: {doc_f}")
+
+            st_d, doc_d, up_decoy_ms = http_json_status_muse(
+                f"{base_url}/v1/mongrelkv/pages",
+                method="POST",
+                payload={"mongrel_kv_v2_b64": decoy_b64},
+            )
+            decoy_handle = doc_d.get("page_handle", "") if isinstance(doc_d, dict) else ""
+            if st_d != 200 or not decoy_handle:
+                raise RuntimeError(f"decoy page upload failed quant={q_name} status={st_d}: {doc_d}")
+
+            raw_samples = []
+            by_arm = {a: [] for a in ("no_memory", "text_rag", "page", "decoy_page")}
+            step_idx = 0
+            for blk in schedule:
+                for arm_name in blk["order"]:
+                    sys.stderr.write(
+                        f"[r5-probe:muse] quant={q_name} repeat={blk['repeat']} arm={arm_name}\n"
+                    )
+                    sample = run_arm_turn(arm_name, fact_handle, decoy_handle)
+                    sample["repeat"] = blk["repeat"]
+                    sample["step"] = step_idx
+                    step_idx += 1
+                    raw_samples.append(sample)
+                    by_arm[arm_name].append(sample)
+
+            # Safety Check 1: immediate post-page reset isolation
+            sys.stderr.write(f"[r5-probe:muse] quant={q_name} running post-page reset isolation check\n")
+            iso_page = run_arm_turn("page", fact_handle, decoy_handle)
+            iso_nomem = run_arm_turn("no_memory", fact_handle, decoy_handle)
+            iso_pass = (
+                iso_page["mongrel_kv_injected"] is True
+                and iso_nomem["mongrel_kv_injected"] is False
+                and (fact_expected not in iso_nomem["answer_text"])
+                and (fact_expected not in iso_nomem["reasoning_text"])
+            )
+            reset_iso_doc = {
+                "pass": bool(iso_pass),
+                "priming_page_answer": iso_page["answer_text"],
+                "priming_page_injected": iso_page["mongrel_kv_injected"],
+                "followup_no_memory_answer": iso_nomem["answer_text"],
+                "followup_no_memory_reasoning": iso_nomem["reasoning_text"],
+                "followup_no_memory_injected": iso_nomem["mongrel_kv_injected"],
+                "leaked_fact": bool(
+                    (fact_expected in iso_nomem["answer_text"])
+                    or (fact_expected in iso_nomem["reasoning_text"])
+                ),
+            }
+
+            # Safety Check 2: wrong-model & wrong-geometry HTTP 400 rejection + post-reject state check
+            if not ran_negative_http400:
+                ran_negative_http400 = True
+                sys.stderr.write("[r5-probe:muse] running wrong-model and wrong-geometry HTTP 400 checks\n")
+                wm_b64 = base64.b64encode(wrong_model_blob).decode("ascii")
+                wg_b64 = base64.b64encode(wrong_geom_blob).decode("ascii")
+
+                st_wm_put, doc_wm_put, _ = http_json_status_muse(
+                    f"{base_url}/v1/mongrelkv/pages",
+                    method="POST",
+                    payload={"mongrel_kv_v2_b64": wm_b64},
+                )
+                st_wm_chat, doc_wm_chat, _ = http_json_status_muse(
+                    f"{base_url}/v1/chat/completions",
+                    method="POST",
+                    payload={
+                        "messages": [{"role": "user", "content": question_text}],
+                        "temperature": 0.0,
+                        "seed": seed,
+                        "max_tokens": 16,
+                        "reasoning_effort": "low",
+                        "use_recall": False,
+                        "mongrel_kv_v2_b64": wm_b64,
+                        "mongrel_kv_pos_offset": 0,
+                    },
+                )
+                st_wg_put, doc_wg_put, _ = http_json_status_muse(
+                    f"{base_url}/v1/mongrelkv/pages",
+                    method="POST",
+                    payload={"mongrel_kv_v2_b64": wg_b64},
+                )
+                st_wg_chat, doc_wg_chat, _ = http_json_status_muse(
+                    f"{base_url}/v1/chat/completions",
+                    method="POST",
+                    payload={
+                        "messages": [{"role": "user", "content": question_text}],
+                        "temperature": 0.0,
+                        "seed": seed,
+                        "max_tokens": 16,
+                        "reasoning_effort": "low",
+                        "use_recall": False,
+                        "mongrel_kv_v2_b64": wg_b64,
+                        "mongrel_kv_pos_offset": 0,
+                    },
+                )
+                post_nomem = run_arm_turn("no_memory", fact_handle, decoy_handle)
+                post_page = run_arm_turn("page", fact_handle, decoy_handle)
+                neg_pass = (
+                    st_wm_put == 400
+                    and st_wm_chat == 400
+                    and st_wg_put == 400
+                    and st_wg_chat == 400
+                    and (fact_expected not in post_nomem["answer_text"])
+                    and post_nomem["mongrel_kv_injected"] is False
+                    and post_page["mongrel_kv_injected"] is True
+                )
+                safety_results["wrong_model_and_geometry_http400"] = {
+                    "pass": bool(neg_pass),
+                    "wrong_model_gemma4_put_status": st_wm_put,
+                    "wrong_model_gemma4_put_body": doc_wm_put,
+                    "wrong_model_gemma4_chat_status": st_wm_chat,
+                    "wrong_model_gemma4_chat_body": doc_wm_chat,
+                    "wrong_geometry_scope8_put_status": st_wg_put,
+                    "wrong_geometry_scope8_put_body": doc_wg_put,
+                    "wrong_geometry_scope8_chat_status": st_wg_chat,
+                    "wrong_geometry_scope8_chat_body": doc_wg_chat,
+                    "post_rejection_no_memory_answer": post_nomem["answer_text"],
+                    "post_rejection_no_memory_clean": bool(
+                        (fact_expected not in post_nomem["answer_text"])
+                        and not post_nomem["mongrel_kv_injected"]
+                    ),
+                    "post_rejection_valid_page_injected": post_page["mongrel_kv_injected"],
+                    "post_rejection_valid_page_answer": post_page["answer_text"],
+                }
+
+            # Clean up handles
+            http_json_status_muse(f"{base_url}/v1/mongrelkv/pages/{fact_handle}", method="DELETE")
+            http_json_status_muse(f"{base_url}/v1/mongrelkv/pages/{decoy_handle}", method="DELETE")
+
+            rss_mib, hwm_mib = read_rss_mib(srv_proc_m.pid) if srv_proc_m else (None, None)
+            arm_summaries = {}
+            for arm_name, items in by_arm.items():
+                arm_summaries[arm_name] = {
+                    "repeats": len(items),
+                    "exact_match_pass": sum(1 for x in items if x["exact_match"]),
+                    "exact_match_rate": round(
+                        sum(1 for x in items if x["exact_match"]) / max(1, len(items)), 4
+                    ),
+                    "contains_fact_count": sum(1 for x in items if x["contains_fact"]),
+                    "contains_decoy_count": sum(1 for x in items if x["contains_decoy"]),
+                    "ttft_ms": summarize_vals([x["ttft_ms"] for x in items]),
+                    "content_ttft_ms": summarize_vals([x["content_ttft_ms"] for x in items]),
+                    "decode_ms": summarize_vals([x["decode_ms"] for x in items]),
+                    "e2e_ms": summarize_vals([x["e2e_ms"] for x in items]),
+                    "prompt_tokens": summarize_vals([x["prompt_tokens"] for x in items]),
+                    "completion_tokens": summarize_vals([x["completion_tokens"] for x in items]),
+                    "tg_tps": summarize_vals([x["tg_tps"] for x in items]),
+                    "mkkv_dequant_ms": summarize_vals([x["mkkv_dequant_ms"] for x in items]),
+                    "mkkv_inject_ms": summarize_vals([x["mkkv_inject_ms"] for x in items]),
+                    "server_ttft_ms": summarize_vals([x["server_ttft_ms"] for x in items]),
+                    "sample_answers": [x["answer_text"] for x in items],
+                }
+
+            quant_results[q_name] = {
+                "quant": q_name,
+                "quant_v2_id": QUANT_SPECS[q_name]["v2_id"],
+                "fact_page": {
+                    "n_tokens": cap_fact["n_tokens"],
+                    "n_layers": cap_fact["n_layers"],
+                    "page_bytes": cap_fact["blob_bytes"],
+                    "capture_ms": cap_fact["capture_ms"],
+                    "prefill_ms": cap_fact["prefill_ms"],
+                    "encode_ms": cap_fact["encode_ms"],
+                    "upload_ms": round(up_fact_ms, 3),
+                },
+                "decoy_page": {
+                    "n_tokens": cap_decoy["n_tokens"],
+                    "n_layers": cap_decoy["n_layers"],
+                    "page_bytes": cap_decoy["blob_bytes"],
+                    "capture_ms": cap_decoy["capture_ms"],
+                    "prefill_ms": cap_decoy["prefill_ms"],
+                    "encode_ms": cap_decoy["encode_ms"],
+                    "upload_ms": round(up_decoy_ms, 3),
+                },
+                "rss_mib": rss_mib,
+                "hwm_mib": hwm_mib,
+                "arms": arm_summaries,
+                "reset_isolation": reset_iso_doc,
+                "raw_samples": raw_samples,
+            }
+
+        safety_results["reset_isolation_all_quants_pass"] = bool(
+            quant_results and all(v["reset_isolation"]["pass"] for v in quant_results.values())
+        )
+    except Exception as exc:
+        live_errors_m.append(str(exc))
+    finally:
+        if srv_proc_m is not None:
+            stop_proc_muse(srv_proc_m, "tripi-server")
+        if srv_stderr_f is not None:
+            try:
+                srv_stderr_f.close()
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir_m, ignore_errors=True)
+
+    all_safety_pass = bool(
+        not live_errors_m
+        and safety_results.get("reset_isolation_all_quants_pass") is True
+        and (safety_results.get("wrong_model_and_geometry_http400") or {}).get("pass") is True
+    )
+    frozen_reads_pages = bool(
+        not live_errors_m
+        and quant_results
+        and any(
+            qdoc["arms"]["page"]["exact_match_pass"] == qdoc["arms"]["page"]["repeats"]
+            and qdoc["arms"]["decoy_page"]["exact_match_pass"] == qdoc["arms"]["decoy_page"]["repeats"]
+            for qdoc in quant_results.values()
+        )
+    )
+
+    live_report = {
+        "mode": "live_board",
+        "family": "muse",
+        "measured": bool(not live_errors_m and quant_results),
+        "board_unsafe": board_unsafe_m,
+        "status": "FAILED" if live_errors_m else "MEASURED",
+        "provenance": collect_muse_provenance(),
+        "server_health": health_doc_m,
+        "geometry": geom_doc,
+        "config": {
+            "kv_type": kv_type,
+            "threads": threads,
+            "tmax": tmax_muse,
+            "max_new": max_new_muse,
+            "seed": seed,
+            "temperature": 0.0,
+            "reasoning_effort": "low",
+            "raw_prefix": raw_prefix,
+            "capture_n_tokens_arg": capture_n_tokens,
+            "repeats_per_arm": repeats,
+            "quants": quants_muse,
+            "cpu_only": True,
+            "drafter": False,
+            "npu_cache": False,
+        },
+        "prompts": {
+            "fact_text": fact_text,
+            "fact_expected": fact_expected,
+            "decoy_text": decoy_text,
+            "decoy_expected": decoy_expected,
+            "question": question_text,
+        },
+        "schedule": schedule,
+        "quants": quant_results,
+        "safety_checks": safety_results,
+        "summary": {
+            "all_safety_checks_pass": all_safety_pass,
+            "frozen_muse_reads_injected_pages": frozen_reads_pages,
+        },
+        "errors": live_errors_m,
+    }
+
+    out_dir = os.path.dirname(os.path.abspath(out_json))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    tmp_out = out_json + ".tmp"
+    with open(tmp_out, "w", encoding="utf-8") as f:
+        json.dump(live_report, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_out, out_json)
+    sys.stdout.write(json.dumps(live_report, indent=2) + "\n")
+    sys.exit(0 if (not live_errors_m and all_safety_pass) else 1)
+
+
+if family == "muse":
+    run_muse_probe()
 own_lim = int(own_lim_s)
 swa_stride = int(swa_stride_s)
 nkv = int(nkv_s)
@@ -230,12 +1274,6 @@ qa_samples = max(6, int(qa_samples_s))
 timeout_sec = max(5.0, float(timeout_s))
 port = int(port_s)
 
-# Exact MKKV wire definitions matching csrc/tripi_mkkv.c
-MKKV_HEADER_BYTES = 20
-MKKV_V2_DESC_BYTES = 24
-MKKV_MAX_BLOB_BYTES = 256 * 1024 * 1024
-MKKV_GLOBAL_LAYERS = {5, 11, 17, 23, 29, 35, 41}
-
 SCOPE_SPECS = {
     "FULL_0_23": {
         "scope_id": 0,
@@ -255,12 +1293,6 @@ SCOPE_SPECS = {
         "has_local": False,
         "is_complete_prefix": False,
     },
-}
-
-QUANT_SPECS = {
-    "BF16":     {"v2_id": 1, "quant_enum": 0, "group_size": 0},
-    "INT8_G32": {"v2_id": 2, "quant_enum": 1, "group_size": 32},
-    "INT4_G32": {"v2_id": 3, "quant_enum": 2, "group_size": 32},
 }
 
 

@@ -685,11 +685,25 @@ static int mock_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle
     eng->info.can_batch = false;
 
     bool is_g4 = atomic_load(&fc->enable_gemma4_mkkv) || (strncmp(spec->id, "g4-", 3) == 0);
+    bool is_muse = (strncmp(spec->id, "muse-", 5) == 0);
+    bool is_moe = (strncmp(spec->id, "moe-", 4) == 0);
     if (is_g4) {
         eng->info.family         = TRIPI_FAMILY_GEMMA4;
         eng->info.global_kv_ring = 512;
         eng->gemma4_runner       = (TriPiGemma4Runner *)calloc(1u, sizeof(TriPiGemma4Runner));
         rt->supports_mkkv        = true;
+        snprintf(eng->info.arch, sizeof(eng->info.arch), "gemma4");
+    } else if (is_muse) {
+        eng->info.family = TRIPI_FAMILY_MOE;
+        eng->info.NE     = 0;
+        eng->info.nl     = 52;
+        eng->info.HD     = 128;
+        snprintf(eng->info.arch, sizeof(eng->info.arch), "muse-glimmer");
+        /* Leave supports_mkkv unset so server_models auto-enable is exercised. */
+    } else if (is_moe) {
+        eng->info.family = TRIPI_FAMILY_MOE;
+        eng->info.NE     = 8;
+        snprintf(eng->info.arch, sizeof(eng->info.arch), "qwen3moe");
     } else {
         eng->info.family = TRIPI_FAMILY_DENSE;
     }
@@ -2665,6 +2679,101 @@ static void test_group14_mkkv_cache_budget_env_vs_explicit(void) {
     unsetenv("MONGRELKV_MAX_BLOB_BYTES");
 }
 
+static void test_group15_muse_mkkv_supports_and_health(void) {
+    fprintf(stderr, "[test_server_models_unit] Group 15: Muse Glimmer MKKV supports_mkkv & health...\n");
+    const char *cat_json =
+        "{"
+        "  \"ram_budget_bytes\": 1073741824,"
+        "  \"models\": ["
+        "    {\"id\":\"muse-glimmer-a\",\"model_path\":\"/tmp/muse.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+        "    {\"id\":\"moe-qwen3-a\",\"model_path\":\"/tmp/moe.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true},"
+        "    {\"id\":\"g4-muse-peer\",\"model_path\":\"/tmp/g4m.gguf\",\"role\":\"chat\",\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}"
+        "  ]"
+        "}";
+
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char err[256] = {0};
+    REQUIRE(tripi_model_catalog_parse_json(cat_json, strlen(cat_json), &cat, err, sizeof(err)) == 0,
+            "catalog parse failed: %s", err);
+
+    MockFactoryCtx fc;
+    mock_factory_init(&fc);
+    TriPiServerRuntimeFactory factory = make_mock_factory(&fc);
+    TriPiServerModelsConfig scfg;
+    tripi_server_models_config_default(&scfg);
+    scfg.mgr_cfg.disable_reaper_thread = true;
+    TriPiServerModels *sm = tripi_server_models_create(&cat, &factory, &scfg, err, sizeof(err));
+    tripi_model_catalog_free(&cat);
+    REQUIRE(sm != NULL, "create server_models for Muse MKKV: %s", err);
+
+    TriPiEngineInfo muse_info, moe_info, g4_info;
+    memset(&muse_info, 0, sizeof(muse_info));
+    memset(&moe_info, 0, sizeof(moe_info));
+    memset(&g4_info, 0, sizeof(g4_info));
+    muse_info.family = TRIPI_FAMILY_MOE;
+    snprintf(muse_info.arch, sizeof(muse_info.arch), "muse-glimmer");
+    moe_info.family = TRIPI_FAMILY_MOE;
+    snprintf(moe_info.arch, sizeof(moe_info.arch), "qwen3moe");
+    g4_info.family = TRIPI_FAMILY_GEMMA4;
+    g4_info.global_kv_ring = 512;
+    CHECK(tripi_engine_info_supports_mkkv(&muse_info), "Muse Glimmer info supports MKKV");
+    CHECK(!tripi_engine_info_supports_mkkv(&moe_info), "non-Muse MoE info does not support MKKV");
+    CHECK(tripi_engine_info_supports_mkkv(&g4_info), "Gemma-4 bounded ring still supports MKKV");
+
+    TriPiModelLease lm, lo, lg;
+    int http_st = 0;
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, "muse-glimmer-a", TRIPI_SRV_OP_MKKV, false,
+                                                    &lm, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK,
+            "acquire Muse for OP_MKKV");
+    TriPiModelRuntime *rtm = tripi_server_models_lease_runtime(&lm);
+    REQUIRE(rtm != NULL, "Muse runtime");
+    CHECK(rtm->supports_mkkv && rtm->mkkv_cache != NULL, "Muse Glimmer auto-enables MKKV cache");
+    CHECK(strcmp(rtm->info.arch, "muse-glimmer") == 0, "Muse arch reported");
+    (void)tripi_server_models_release_lease(sm, &lm);
+
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, "moe-qwen3-a", TRIPI_SRV_OP_CHAT, false,
+                                                    &lo, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK,
+            "acquire non-Muse MoE");
+    TriPiModelRuntime *rto = tripi_server_models_lease_runtime(&lo);
+    REQUIRE(rto != NULL, "MoE runtime");
+    CHECK(!rto->supports_mkkv && rto->mkkv_cache == NULL, "non-Muse MoE stays MKKV-disabled");
+    (void)tripi_server_models_release_lease(sm, &lo);
+
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, "g4-muse-peer", TRIPI_SRV_OP_MKKV, false,
+                                                    &lg, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK,
+            "acquire Gemma-4 peer for OP_MKKV");
+    TriPiModelRuntime *rtg = tripi_server_models_lease_runtime(&lg);
+    REQUIRE(rtg != NULL && rtg->supports_mkkv, "Gemma-4 peer still supports MKKV");
+    (void)tripi_server_models_release_lease(sm, &lg);
+
+    /* PUT-equivalent cache registration: Muse accepts a stored page; unsupported MoE has no cache. */
+    REQUIRE(tripi_server_models_resolve_and_acquire(sm, "muse-glimmer-a", TRIPI_SRV_OP_MKKV, false,
+                                                    &lm, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK,
+            "reacquire Muse for page put");
+    rtm = tripi_server_models_lease_runtime(&lm);
+    CHECK(rtm && rtm->mkkv_cache != NULL, "Muse PUT target cache exists");
+    (void)tripi_server_models_release_lease(sm, &lm);
+
+    CHECK(tripi_server_models_resolve_and_acquire(sm, "moe-qwen3-a", TRIPI_SRV_OP_MKKV, false,
+                                                  &lo, &http_st, err, sizeof(err)) == TRIPI_SRV_MODELS_OK,
+          "role-compatible OP_MKKV still resolves non-Muse MoE");
+    rto = tripi_server_models_lease_runtime(&lo);
+    CHECK(rto && !rto->supports_mkkv, "unsupported MoE remains gated after OP_MKKV resolve");
+    (void)tripi_server_models_release_lease(sm, &lo);
+
+    TriPiServerHealthSummary hs;
+    memset(&hs, 0, sizeof(hs));
+    tripi_server_models_health_summary(sm, &hs);
+    CHECK(hs.has_primary, "health has primary");
+    /* Primary is the first preloaded model: muse-glimmer-a */
+    CHECK(hs.primary_supports_mkkv, "health primary_supports_mkkv for Muse Glimmer");
+    CHECK(strcmp(hs.primary_info.arch, "muse-glimmer") == 0, "health arch muse-glimmer");
+
+    tripi_server_models_destroy(sm);
+    mock_factory_destroy(&fc);
+}
+
 int main(void) {
     test_group1_2_routing_aliases_snapshots_and_embeds();
     test_group3_simultaneous_streams_two_models();
@@ -2678,6 +2787,7 @@ int main(void) {
     test_group12_p3a_per_domain_fallback_metrics_and_unpinned_sched();
     test_group13_p42_embed_and_rerank_roles();
     test_group14_mkkv_cache_budget_env_vs_explicit();
+    test_group15_muse_mkkv_supports_and_health();
 
     int pass = atomic_load(&g_pass);
     int fail = atomic_load(&g_fail);

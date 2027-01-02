@@ -42,6 +42,8 @@ extern __typeof__(tripi_v4_moe_mhsp_restore_qsa_only) tripi_v4_moe_mhsp_restore_
 extern __typeof__(tripi_v4_moe_set_mrope)             tripi_v4_moe_set_mrope             __attribute__((weak));
 extern __typeof__(tripi_v4_moe_clear_mrope)           tripi_v4_moe_clear_mrope           __attribute__((weak));
 extern __typeof__(tripi_dense27b_set_phase_threads)   tripi_dense27b_set_phase_threads   __attribute__((weak));
+extern __typeof__(tripi_v4_moe_kv_min_pos)            tripi_v4_moe_kv_min_pos            __attribute__((weak));
+extern __typeof__(tripi_v4_moe_set_mkkv_model_fp)     tripi_v4_moe_set_mkkv_model_fp     __attribute__((weak));
 #endif
 #include "tripi_json.h"
 #include "tripi_stop_match.h"
@@ -2686,6 +2688,12 @@ TriPiEngine *tripi_engine_create_ex(const TriPiEngineConfig *cfg,
         tripi_engine_destroy(eng);
         return NULL;
     }
+    if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe && eng->model_fp[0]) {
+#if defined(__GNUC__)
+        if (tripi_v4_moe_set_mkkv_model_fp)
+#endif
+            (void)tripi_v4_moe_set_mkkv_model_fp(eng->v4_moe, eng->model_fp);
+    }
     if (eng->HC < 1) eng->HC = 1;
     eng->plan.mem.host_anon_bytes += eng->info.kv_bytes;
 
@@ -3593,7 +3601,23 @@ void tripi_engine_destroy(TriPiEngine *eng) {
 }
 
 bool tripi_engine_has_kv_min_pos(const TriPiEngine *eng) {
-    return (eng && eng->gemma4_runner) ? tripi_gemma4_has_kv_min_pos(eng->gemma4_runner) : false;
+    if (!eng) return false;
+    if (eng->gemma4_runner) return tripi_gemma4_has_kv_min_pos(eng->gemma4_runner);
+    return tripi_engine_info_is_muse_mkkv(&eng->info) && eng->v4_moe != NULL;
+}
+
+static bool eng_moe_mkkv_cpu_required(const TriPiEngine *eng) {
+    if (!eng || eng->info.family != TRIPI_FAMILY_MOE || !eng->v4_moe) return false;
+#if defined(__GNUC__)
+    if (!tripi_v4_moe_kv_min_pos) return false;
+#endif
+    return tripi_v4_moe_kv_min_pos(eng->v4_moe) > 0;
+}
+
+static bool eng_moe_try_dense27b(TriPiEngine *eng) {
+    if (!eng || eng_moe_mkkv_cpu_required(eng)) return false;
+    return (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
+           !tripi_dense27b_is_quarantined(eng->dense27b_runner);
 }
 
 bool tripi_engine_has_mkkv_attn_sculpt(const TriPiEngine *eng) {
@@ -4055,8 +4079,7 @@ int tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_ver,
                                    int32_t *out_g_ids, float *out_h_all_opt) {
     float *h_dst = out_h_all_opt ? out_h_all_opt : eng->spec_hall;
     int cpu_ver_max = eng->resolved_cfg.initialized ? eng->resolved_cfg.model.d27_cpu_verify_max : 8;
-    if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-        !tripi_dense27b_is_quarantined(eng->dense27b_runner) &&
+    if (eng_moe_try_dense27b(eng) &&
         !(cpu_ver_max > 0 && m_ver <= cpu_ver_max && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) &&
         tripi_dense27b_pick_verify_geom(eng->dense27b_runner, m_ver) > 0) {
         tripi_v4_moe_set_next_verify_keep_rows(eng->v4_moe, 0);
@@ -4361,10 +4384,9 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
         }
         case TRIPI_FAMILY_MOE: {
             bool used_ext_runner = false;
-            /* pos0 > 0 is a hybrid-state continuation: keep it on the state-preserving
-             * CPU prefill path so restored live KV/GDN state is never reset or bypassed. */
-            if (pos0 == 0 && (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-                !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+            /* pos0 > 0 is a hybrid-state or MKKV continuation: keep it on the state-preserving
+             * CPU prefill path so restored/injected live KV/GDN state is never reset or bypassed. */
+            if (pos0 == 0 && eng_moe_try_dense27b(eng)) {
                 used_ext_runner = true;
                 tripi_eng_sync_dense27b_phase_threads(eng);
                 rc = tripi_dense27b_prefill(eng->dense27b_runner, ids, embeds_opt, n, pos0,
@@ -4372,7 +4394,7 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
                 if (rc == 0 && do_head) {
                     tok = tripi_eng_run_moe_head_ex(eng, eng->x_raw_buf, h, eng_gpu_head_enabled_for(eng, TRIPI_PHASE_PREFILL));
                 }
-            } else if (pos0 == 0 && n >= 64 && eng_npu_prefill_enabled(eng) &&
+            } else if (pos0 == 0 && n >= 64 && !eng_moe_mkkv_cpu_required(eng) && eng_npu_prefill_enabled(eng) &&
                 (eng->npu_runner || tripi_eng_try_lazy_npu_init(eng)) &&
                 !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
                 used_ext_runner = true;
@@ -4470,8 +4492,7 @@ int tripi_engine_prefill_all_h_ex(TriPiEngine *eng, const int32_t *ids, int n, i
     tripi_eng_clear_backend_err(eng);
     int rc = -1;
     if (eng->info.family == TRIPI_FAMILY_MOE) {
-        if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-            !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+        if (eng_moe_try_dense27b(eng)) {
             tripi_eng_sync_dense27b_phase_threads(eng);
             rc = tripi_dense27b_prefill(eng->dense27b_runner, ids, NULL, n, pos0,
                                         NULL, NULL, out_all_h, NULL, 0);
@@ -4513,8 +4534,7 @@ int tripi_engine_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out_h, i
             break;
         }
         case TRIPI_FAMILY_MOE:
-            if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-                !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+            if (eng_moe_try_dense27b(eng)) {
                 tripi_eng_sync_dense27b_phase_threads(eng);
                 if (tripi_dense27b_body_step(eng->dense27b_runner, tok, pos, eng->x_raw_buf, h) != 0) {
                     if (out_tok) *out_tok = -1;
@@ -4597,8 +4617,7 @@ int tripi_engine_body_step_ex(TriPiEngine *eng, int32_t tok, int pos, float *out
             (void)tripi_v4_dense_step(eng->v4_dense, tok, pos, h, 0, 0, NULL);
             break;
         case TRIPI_FAMILY_MOE:
-            if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
-                !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+            if (eng_moe_try_dense27b(eng)) {
                 tripi_eng_sync_dense27b_phase_threads(eng);
                 int drc = tripi_dense27b_body_step(eng->dense27b_runner, tok, pos, eng->x_raw_buf, h);
                 if (drc != 0) return drc;
@@ -4910,7 +4929,7 @@ int tripi_engine_batch_forward(TriPiEngine *eng, int B, const int *slot_ids, con
 
     int rc = -1;
     bool ran_npu = false;
-    if (eng->info.NE == 0 &&
+    if (eng->info.NE == 0 && !eng_moe_mkkv_cpu_required(eng) &&
         (eng->dense27b_runner || (total_n >= 2 && tripi_eng_try_lazy_dense27b_init(eng))) &&
         !tripi_dense27b_is_quarantined(eng->dense27b_runner) &&
         !(total_n == 1 && tripi_dense27b_uses_cpu_m1(eng->dense27b_runner)) &&

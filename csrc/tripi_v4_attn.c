@@ -31,6 +31,20 @@
 _Static_assert(TRIPI_V4_F22_TILE == TRIPI_V4_ATTN_TILE,
                "M=1 GQA tile must match fast-path attention tile");
 
+static inline int v4_attn_kv_min_pos(const TriPiV4AttnParams *c) {
+    return (c && c->kv_min_pos > 0) ? c->kv_min_pos : 0;
+}
+
+static inline int v4_attn_clamp_start(int t0, int kv_min) {
+    return (t0 < kv_min) ? kv_min : t0;
+}
+
+static inline int v4_attn_clamp_sinks(int sinks, int kv_min) {
+    if (sinks <= 0) return 0;
+    if (kv_min >= sinks) return 0;
+    return sinks;
+}
+
 /* ============================================================================
  * 1. Flash-Decode Split-K Merge Helper (Explicit Scratch)
  * ============================================================================ */
@@ -118,10 +132,13 @@ static inline void v4_attn_single_query_fast(
     const int kvh = h / gqa;
     const int amode = c->attn_mode;
     const int qpos = amode ? (c->pos0 + M - 1) : (c->pos0 + t);
-    const int sinks = (c->swa_window > 0 && c->kv_sinks > 0 && c->kv_sinks < c->swa_window &&
-                       (qpos + 1) > c->swa_window) ? c->kv_sinks : 0;
-    const int t0 = (c->swa_window > 0 && qpos + 1 > c->swa_window)
-                   ? (qpos + 1 - (c->swa_window - sinks)) : 0;
+    const int kv_min = v4_attn_kv_min_pos(c);
+    int sinks = (c->swa_window > 0 && c->kv_sinks > 0 && c->kv_sinks < c->swa_window &&
+                 (qpos + 1) > c->swa_window) ? c->kv_sinks : 0;
+    int t0 = (c->swa_window > 0 && qpos + 1 > c->swa_window)
+             ? (qpos + 1 - (c->swa_window - sinks)) : 0;
+    sinks = v4_attn_clamp_sinks(sinks, kv_min);
+    t0 = v4_attn_clamp_start(t0, kv_min);
     const uint8_t *bmt = (amode == 2 && c->block_mask)
                          ? (c->block_mask + (size_t)t * (size_t)c->bm_stride) : NULL;
     const float *qh = c->q_all + (size_t)t * q_row_stride + (size_t)h * (size_t)HD;
@@ -143,7 +160,7 @@ static inline void v4_attn_single_query_fast(
             float tmx = -1e30f;
             for (int i = 0; i < tlen; i++) {
                 const int kpos = kb + i;
-                if (bmt && kpos >= c->pos0 && !bmt[kpos - c->pos0]) {
+                if (kpos < kv_min || (bmt && kpos >= c->pos0 && !bmt[kpos - c->pos0])) {
                     scores[i] = -1e30f;
                     continue;
                 }
@@ -211,6 +228,7 @@ static void v4_attn_fast_task(int tid, int nt, void *p) {
             const int tc = (M - t_start < 4) ? (M - t_start) : 4;
             const int amode = c->attn_mode;
             const int qpos_last = amode ? (c->pos0 + M - 1) : (c->pos0 + t_start + tc - 1);
+            const int kv_min = v4_attn_kv_min_pos(c);
 
             int qpos_a[4] = { -1, -1, -1, -1 };
             int sinks_a[4] = { 0, 0, 0, 0 };
@@ -219,10 +237,12 @@ static void v4_attn_fast_task(int tid, int nt, void *p) {
             int min_rect0 = qpos_last + 1;
             for (int q = 0; q < tc; q++) {
                 const int qp = amode ? qpos_last : (c->pos0 + t_start + q);
-                const int sk = (c->swa_window > 0 && c->kv_sinks > 0 && c->kv_sinks < c->swa_window &&
-                                (qp + 1) > c->swa_window) ? c->kv_sinks : 0;
-                const int rt0 = (c->swa_window > 0 && (qp + 1) > c->swa_window)
-                                ? (qp + 1 - (c->swa_window - sk)) : 0;
+                int sk = (c->swa_window > 0 && c->kv_sinks > 0 && c->kv_sinks < c->swa_window &&
+                          (qp + 1) > c->swa_window) ? c->kv_sinks : 0;
+                int rt0 = (c->swa_window > 0 && (qp + 1) > c->swa_window)
+                          ? (qp + 1 - (c->swa_window - sk)) : 0;
+                sk = v4_attn_clamp_sinks(sk, kv_min);
+                rt0 = v4_attn_clamp_start(rt0, kv_min);
                 qpos_a[q]  = qp;
                 sinks_a[q] = sk;
                 rect0_a[q] = rt0;
@@ -319,15 +339,15 @@ static void v4_attn_fast_task(int tid, int nt, void *p) {
                         int v0, v1, v2, v3;
                         if (amode == 2 && kpos >= c->pos0) {
                             const int kj = kpos - c->pos0;
-                            v0 = (bm0 != NULL) && (bm0[kj] != 0);
-                            v1 = (bm1 != NULL) && (bm1[kj] != 0);
-                            v2 = (bm2 != NULL) && (bm2[kj] != 0);
-                            v3 = (bm3 != NULL) && (bm3[kj] != 0);
+                            v0 = (kpos >= kv_min) && (bm0 != NULL) && (bm0[kj] != 0);
+                            v1 = (tc > 1) && (kpos >= kv_min) && (bm1 != NULL) && (bm1[kj] != 0);
+                            v2 = (tc > 2) && (kpos >= kv_min) && (bm2 != NULL) && (bm2[kj] != 0);
+                            v3 = (tc > 3) && (kpos >= kv_min) && (bm3 != NULL) && (bm3[kj] != 0);
                         } else {
-                            v0 = (kpos <= qpos_a[0]) && (kpos < sinks_a[0] || kpos >= rect0_a[0]);
-                            v1 = (tc > 1) && (kpos <= qpos_a[1]) && (kpos < sinks_a[1] || kpos >= rect0_a[1]);
-                            v2 = (tc > 2) && (kpos <= qpos_a[2]) && (kpos < sinks_a[2] || kpos >= rect0_a[2]);
-                            v3 = (tc > 3) && (kpos <= qpos_a[3]) && (kpos < sinks_a[3] || kpos >= rect0_a[3]);
+                            v0 = (kpos >= kv_min) && (kpos <= qpos_a[0]) && (kpos < sinks_a[0] || kpos >= rect0_a[0]);
+                            v1 = (tc > 1) && (kpos >= kv_min) && (kpos <= qpos_a[1]) && (kpos < sinks_a[1] || kpos >= rect0_a[1]);
+                            v2 = (tc > 2) && (kpos >= kv_min) && (kpos <= qpos_a[2]) && (kpos < sinks_a[2] || kpos >= rect0_a[2]);
+                            v3 = (tc > 3) && (kpos >= kv_min) && (kpos <= qpos_a[3]) && (kpos < sinks_a[3] || kpos >= rect0_a[3]);
                         }
                         float s0 = v0 ? (d0 * scale) : -1e30f;
                         float s1 = v1 ? (d1 * scale) : -1e30f;
@@ -498,6 +518,10 @@ static void v4_attn_m1_gqa_task(int tid, int nt, void *p) {
             for (int g = 0; g < G; g++) tmx[g] = -1e30f;
             for (int i = 0; i < tlen; i++) {
                 const int kpos = v4_seg_kpos(gc, kb + i);
+                if (kpos < v4_attn_kv_min_pos(c)) {
+                    for (int g = 0; g < G; g++) scores[g][i] = -1e30f;
+                    continue;
+                }
                 const int pk = v4_kv_phys_pos(kpos, ring_cap, ring_sinks);
                 const uint8_t *kh_raw = k_base + (size_t)pk * kv_rb + (size_t)kvh * kv_hb;
                 float ds[8];
@@ -1039,10 +1063,13 @@ static void v4_attn_general_task(int tid, int nt, void *p) {
         const int kvh = h / gqa;
         const int amode = c->attn_mode;
         const int qpos = amode ? (c->pos0 + M - 1) : (c->pos0 + t);
-        const int sinks = (c->swa_window > 0 && c->kv_sinks > 0 && c->kv_sinks < c->swa_window &&
-                           (qpos + 1) > c->swa_window) ? c->kv_sinks : 0;
-        const int t0 = (c->swa_window > 0 && qpos + 1 > c->swa_window)
-                       ? (qpos + 1 - (c->swa_window - sinks)) : 0;
+        const int kv_min = v4_attn_kv_min_pos(c);
+        int sinks = (c->swa_window > 0 && c->kv_sinks > 0 && c->kv_sinks < c->swa_window &&
+                     (qpos + 1) > c->swa_window) ? c->kv_sinks : 0;
+        int t0 = (c->swa_window > 0 && qpos + 1 > c->swa_window)
+                 ? (qpos + 1 - (c->swa_window - sinks)) : 0;
+        sinks = v4_attn_clamp_sinks(sinks, kv_min);
+        t0 = v4_attn_clamp_start(t0, kv_min);
         const uint8_t *bmt = (amode == 2 && c->block_mask)
                              ? (c->block_mask + (size_t)t * (size_t)c->bm_stride) : NULL;
         const float *qh = c->q_all + (size_t)t * q_row_stride + (size_t)h * (size_t)HD;
@@ -1071,7 +1098,7 @@ static void v4_attn_general_task(int tid, int nt, void *p) {
                 float tmx = -1e30f;
                 for (int i = 0; i < tlen; i++) {
                     const int kpos = kb + i;
-                    if (bmt && kpos >= c->pos0 && !bmt[kpos - c->pos0]) {
+                    if (kpos < kv_min || (bmt && kpos >= c->pos0 && !bmt[kpos - c->pos0])) {
                         scores[i] = -1e30f;
                         continue;
                     }
@@ -1178,6 +1205,10 @@ static void v4_attn_general_m1_split_task(int tid, int nt, void *p) {
             float tmx = -1e30f;
             for (int i = 0; i < tlen; i++) {
                 const int kpos = v4_gen_seg_kpos(gc, kb + i);
+                if (kpos < v4_attn_kv_min_pos(c)) {
+                    scores[i] = -1e30f;
+                    continue;
+                }
                 const int pk = v4_kv_phys_pos(kpos, ring_cap, ring_sinks);
                 const uint8_t *kh_raw = k_base + (size_t)pk * k_rb + (size_t)kvh * k_hb;
                 float s = tripi_kv_had_dot_q_k(q_use, kh_raw, HD, gc->k_fmt) * scale;
@@ -1268,6 +1299,7 @@ int tripi_v4_attn_exec(
     if (params->attn_mode == 2 && (!params->block_mask || params->bm_stride <= 0)) return -1;
     if (params->kv_ring_cap < 0 || params->kv_ring_sinks < 0) return -1;
     if (params->kv_ring_cap > 0 && params->kv_ring_sinks >= params->kv_ring_cap) return -1;
+    if (params->kv_min_pos < 0) return -1;
 
     TriPiKvFormat k_fmt = TRIPI_KV_F16, v_fmt = TRIPI_KV_F16;
     if (v4_resolve_kv_formats(params, &k_fmt, &v_fmt) != 0) return -1;
@@ -1286,11 +1318,14 @@ int tripi_v4_attn_exec(
             params->NH <= TRIPI_V4_FD_MAX_NH && params->HD <= TRIPI_V4_FD_MAX_HD &&
             (params->HD & 7) == 0) {
             const int qpos = params->pos0;
-            const int sinks = (params->swa_window > 0 && params->kv_sinks > 0 &&
-                               params->kv_sinks < params->swa_window &&
-                               (qpos + 1) > params->swa_window) ? params->kv_sinks : 0;
-            const int kstart = (params->swa_window > 0 && qpos + 1 > params->swa_window)
-                               ? (qpos + 1 - (params->swa_window - sinks)) : 0;
+            const int kv_min = v4_attn_kv_min_pos(params);
+            int sinks = (params->swa_window > 0 && params->kv_sinks > 0 &&
+                         params->kv_sinks < params->swa_window &&
+                         (qpos + 1) > params->swa_window) ? params->kv_sinks : 0;
+            int kstart = (params->swa_window > 0 && qpos + 1 > params->swa_window)
+                         ? (qpos + 1 - (params->swa_window - sinks)) : 0;
+            sinks = v4_attn_clamp_sinks(sinks, kv_min);
+            kstart = v4_attn_clamp_start(kstart, kv_min);
             TriPiV4AttnM1GqaCtx gc;
             gc.ac = params;
             gc.fd = NULL;
@@ -1356,8 +1391,10 @@ int tripi_v4_attn_exec(
             }
         }
         /* Keep M <= 8 (including DSpark verify_batch) on zero-malloc L1-resident v4_attn_fast_task;
-         * engage GQA-shared blocked SDPA at M >= 16 where KV reuse amortizes panel dequantization. */
-        if (params->M >= 16 && params->attn_mode == 0 && params->swa_window == 0) {
+         * engage GQA-shared blocked SDPA at M >= 16 where KV reuse amortizes panel dequantization
+         * (only when kv_min_pos == 0; masked prefix paths use v4_attn_fast_task). */
+        if (params->M >= 16 && params->attn_mode == 0 && params->swa_window == 0 &&
+            params->kv_min_pos == 0) {
             const char *e_gqa = getenv("TRIPI_ATTN_GQA_BLOCK");
             if (!e_gqa || e_gqa[0] != '0') {
                 const int n_qblk = (params->M + V4_ATTN_QBLK - 1) / V4_ATTN_QBLK;
@@ -1399,11 +1436,14 @@ int tripi_v4_attn_exec(
     if (params->M == 1 && params->attn_mode == 0 && nt > 1 && params->NH < nt &&
         params->NH <= TRIPI_V4_FD_MAX_NH && params->HD <= TRIPI_V4_FD_MAX_HD) {
         const int qpos = params->pos0;
-        const int sinks = (params->swa_window > 0 && params->kv_sinks > 0 &&
-                           params->kv_sinks < params->swa_window &&
-                           (qpos + 1) > params->swa_window) ? params->kv_sinks : 0;
-        const int kstart = (params->swa_window > 0 && qpos + 1 > params->swa_window)
-                           ? (qpos + 1 - (params->swa_window - sinks)) : 0;
+        const int kv_min = v4_attn_kv_min_pos(params);
+        int sinks = (params->swa_window > 0 && params->kv_sinks > 0 &&
+                     params->kv_sinks < params->swa_window &&
+                     (qpos + 1) > params->swa_window) ? params->kv_sinks : 0;
+        int kstart = (params->swa_window > 0 && qpos + 1 > params->swa_window)
+                     ? (qpos + 1 - (params->swa_window - sinks)) : 0;
+        sinks = v4_attn_clamp_sinks(sinks, kv_min);
+        kstart = v4_attn_clamp_start(kstart, kv_min);
         if (sinks > 0) {
             gc.seg_beg[gc.n_seg] = 0;
             gc.seg_end[gc.n_seg] = sinks;
@@ -1527,6 +1567,10 @@ static void v4_attn_m1_paged_gqa_task(int tid, int nt, void *p) {
             for (int g = 0; g < G; g++) tmx[g] = -1e30f;
             for (int i = 0; i < tlen; i++) {
                 const uint32_t kpos = v4_paged_kpos(pc, kb + (uint32_t)i);
+                if ((int)kpos < v4_attn_kv_min_pos(c)) {
+                    for (int g = 0; g < G; g++) scores[g][i] = -1e30f;
+                    continue;
+                }
                 const uint8_t *kh_raw = k_base + (size_t)kpos * kv_rb + (size_t)kvh * kv_hb;
                 float ds[8];
                 if (kv_type == TRIPI_KV_Q8_0) {
@@ -1611,6 +1655,10 @@ static void v4_attn_m1_paged_single_task(int tid, int nt, void *p) {
             float tmx = -1e30f;
             for (int i = 0; i < tlen; i++) {
                 const uint32_t kpos = v4_paged_kpos(pc, kb + (uint32_t)i);
+                if ((int)kpos < v4_attn_kv_min_pos(c)) {
+                    scores[i] = -1e30f;
+                    continue;
+                }
                 const uint8_t *kh_raw = k_base + (size_t)kpos * kv_rb + (size_t)kvh * kv_hb;
                 float s = (kv_type == TRIPI_KV_F16)
                     ? (v4_dot_f32_f16(qh, (const uint16_t *)kh_raw, HD) * scale)
@@ -1659,7 +1707,7 @@ int tripi_v4_attn_exec_m1_paged(
     if (ac->NH <= 0 || ac->NKV <= 0 || (ac->NH % ac->NKV) != 0) return -1;
     if (ac->HD <= 0 || (ac->HD & 7) != 0) return -1;
     if (ac->kv_type == TRIPI_KV_Q8_0 && (ac->HD % 32) != 0) return -1;
-    if (ac->pos0 < 0 || !isfinite(ac->scale)) return -1;
+    if (ac->pos0 < 0 || ac->kv_min_pos < 0 || !isfinite(ac->scale)) return -1;
 
     const uint32_t seq_len = (uint32_t)ac->pos0 + 1u;
     const uint32_t n_full = seq_len / 16u;

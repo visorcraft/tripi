@@ -1768,7 +1768,8 @@ static void v4_moe_batch_attn_and_ffn_norm(
                 .kv_type       = m->kv_type,
                 .v_kv_type     = -1,
                 .kv_ring_cap   = rcap,
-                .kv_ring_sinks = rsinks
+                .kv_ring_sinks = rsinks,
+                .kv_min_pos    = v4_moe_layer_kv_min_pos(m, L)
             };
             tripi_v4_attn_exec(m->rt, &m->fd, &ap);
         }

@@ -250,6 +250,29 @@ static inline bool tripi_info_supports_q4_mhsp(const TriPiEngineInfo *info) {
 
 typedef struct TriPiEngine TriPiEngine;
 
+/* Muse Glimmer is TRIPI_FAMILY_MOE with the documented 3:1 SWA / global-NoPE layout.
+ * MongrelKV is opened only for this arch, never for arbitrary MoE models. */
+static inline bool tripi_arch_is_muse_glimmer(const char *arch) {
+    return arch && (strcmp(arch, "muse-glimmer") == 0 || strcmp(arch, "muse_glimmer") == 0);
+}
+
+static inline bool tripi_engine_info_is_muse_mkkv(const TriPiEngineInfo *info) {
+    return info && info->family == TRIPI_FAMILY_MOE && tripi_arch_is_muse_glimmer(info->arch);
+}
+
+static inline bool tripi_engine_info_supports_mkkv(const TriPiEngineInfo *info) {
+    if (!info) return false;
+    if (info->family == TRIPI_FAMILY_GEMMA4 && info->global_kv_ring > 0) return true;
+    return tripi_engine_info_is_muse_mkkv(info);
+}
+
+static inline int32_t tripi_engine_info_mkkv_ring(const TriPiEngineInfo *info) {
+    if (!info) return 0;
+    if (info->global_kv_ring > 0) return info->global_kv_ring;
+    if (tripi_engine_info_is_muse_mkkv(info) && info->tmax > 0) return info->tmax;
+    return 0;
+}
+
 /* Optional streaming callback invoked per newly decoded UTF-8 piece. Return non-zero to cancel. */
 typedef int (*TriPiTokenCallback)(int32_t token_id, const char *utf8_piece, size_t piece_len, void *user);
 

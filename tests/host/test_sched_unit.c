@@ -1830,6 +1830,32 @@ static void test_max_batch_one_single_stream_routing(void) {
     printf("ok (14) --max-batch 1 routes plain text single-stream, keeps prefix-cache and B>1 routing\n");
 }
 
+/* ================================================================= (15) Muse Glimmer MKKV family gates */
+static void test_muse_mkkv_family_gates(void) {
+    TriPiEngineInfo muse, moe, g4;
+    memset(&muse, 0, sizeof(muse));
+    memset(&moe, 0, sizeof(moe));
+    memset(&g4, 0, sizeof(g4));
+    muse.family = TRIPI_FAMILY_MOE;
+    snprintf(muse.arch, sizeof(muse.arch), "muse-glimmer");
+    muse.tmax = 8192;
+    moe.family = TRIPI_FAMILY_MOE;
+    snprintf(moe.arch, sizeof(moe.arch), "qwen3moe");
+    moe.tmax = 8192;
+    g4.family = TRIPI_FAMILY_GEMMA4;
+    g4.global_kv_ring = 2112;
+    CHECK(tripi_engine_info_is_muse_mkkv(&muse), "muse-glimmer is Muse MKKV");
+    CHECK(tripi_engine_info_supports_mkkv(&muse), "Muse Glimmer supports_mkkv");
+    CHECK(!tripi_engine_info_supports_mkkv(&moe), "non-Muse MoE does not support MKKV");
+    CHECK(tripi_engine_info_supports_mkkv(&g4), "Gemma-4 still supports MKKV");
+    CHECK(tripi_engine_info_mkkv_ring(&muse) == 8192, "Muse MKKV ring falls back to tmax");
+    CHECK(!tripi_engine_info_is_muse_mkkv(&moe), "qwen3moe is not Muse");
+    snprintf(muse.arch, sizeof(muse.arch), "muse_glimmer");
+    CHECK(tripi_engine_info_is_muse_mkkv(&muse), "muse_glimmer alias is Muse MKKV");
+    CHECK(tripi_engine_info_supports_mkkv(&muse), "muse_glimmer alias supports_mkkv");
+    printf("ok (15) Muse Glimmer MKKV family gates: supports_mkkv true only for Muse/Gemma-4\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1857,6 +1883,7 @@ static const TestGroup k_groups[] = {
     { "12", test_lora_scale_batch_isolation_and_sync },
     { "13", test_submit_pending_vs_stop_destroy_and_monotonic },
     { "14", test_max_batch_one_single_stream_routing },
+    { "15", test_muse_mkkv_family_gates },
 };
 
 int main(int argc, char **argv) {

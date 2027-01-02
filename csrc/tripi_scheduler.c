@@ -107,6 +107,11 @@ extern __typeof__(tripi_gemma4_set_attn_sculpt)          tripi_gemma4_set_attn_s
 extern __typeof__(tripi_gemma4_clear_attn_sculpt)        tripi_gemma4_clear_attn_sculpt        __attribute__((weak));
 extern __typeof__(tripi_gemma4_inject_mkkv_v2_ex)        tripi_gemma4_inject_mkkv_v2_ex        __attribute__((weak));
 extern __typeof__(tripi_gemma4_inject_mkkv_hydrated)     tripi_gemma4_inject_mkkv_hydrated     __attribute__((weak));
+extern __typeof__(tripi_v4_moe_inject_mkkv_v2_ex)        tripi_v4_moe_inject_mkkv_v2_ex        __attribute__((weak));
+extern __typeof__(tripi_v4_moe_inject_mkkv_hydrated)     tripi_v4_moe_inject_mkkv_hydrated     __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mkkv_model_fp)            tripi_v4_moe_mkkv_model_fp            __attribute__((weak));
+extern __typeof__(tripi_v4_moe_set_mkkv_model_fp)        tripi_v4_moe_set_mkkv_model_fp        __attribute__((weak));
+extern __typeof__(tripi_v4_moe_reset_kv)                 tripi_v4_moe_reset_kv                 __attribute__((weak));
 #endif
 
 static double sched_mono_sec(void) {
@@ -3484,6 +3489,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     TriPiGemma4Runner *g4 = (s->info.family == TRIPI_FAMILY_GEMMA4)
                           ? tripi_engine_gemma4_runner(s->eng)
                           : NULL;
+    const bool muse_mkkv = tripi_engine_info_is_muse_mkkv(&s->info);
     TriPiV4Moe *moe = (s->info.family == TRIPI_FAMILY_MOE && s->eng != NULL)
                     ? tripi_engine_v4_moe(s->eng)
                     : NULL;
@@ -3507,7 +3513,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     bool moe_mm_restored = false;
     int32_t mkkv_kv_pos = 0;
     if (is_mkkv) {
-        if (!g4) {
+        if (!g4 && !(muse_mkkv && moe)) {
             r->stats.finish_reason[0] = '\0';
             snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
             pthread_mutex_lock(&s->mu);
@@ -3517,34 +3523,68 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             req_finish(s, r, -1, "error");
             return false;
         }
-        TriPiMkkvInjectStats mst;
-        memset(&mst, 0, sizeof(mst));
         char merr[256] = {0};
         int inj_rc = -1;
-        if (r->mkkv_hydrated_page != NULL && tripi_gemma4_inject_mkkv_hydrated) {
-            inj_rc = tripi_gemma4_inject_mkkv_hydrated(
-                g4, (const struct TriPiMkkvHydratedPage *)r->mkkv_hydrated_page,
-                r->mkkv_pos_offset, &mst, merr, sizeof(merr));
-        } else if (mkkv_ptr != NULL && r->mkkv_v2_len > 0u) {
-            if (tripi_gemma4_inject_mkkv_v2_ex) {
-                inj_rc = tripi_gemma4_inject_mkkv_v2_ex(
-                    g4, mkkv_ptr, r->mkkv_v2_len,
-                    r->mkkv_pos_offset, r->mkkv_captured_token_origin,
-                    &mst, merr, sizeof(merr));
-            } else {
-                inj_rc = tripi_gemma4_inject_mkkv_v2(
-                    g4, mkkv_ptr, r->mkkv_v2_len,
+        int32_t inj_tokens = 0;
+        double inj_dequant_ms = 0.0;
+        double inj_inject_ms = 0.0;
+        if (g4) {
+            TriPiMkkvInjectStats mst;
+            memset(&mst, 0, sizeof(mst));
+            if (r->mkkv_hydrated_page != NULL && tripi_gemma4_inject_mkkv_hydrated) {
+                inj_rc = tripi_gemma4_inject_mkkv_hydrated(
+                    g4, (const struct TriPiMkkvHydratedPage *)r->mkkv_hydrated_page,
                     r->mkkv_pos_offset, &mst, merr, sizeof(merr));
+            } else if (mkkv_ptr != NULL && r->mkkv_v2_len > 0u) {
+                if (tripi_gemma4_inject_mkkv_v2_ex) {
+                    inj_rc = tripi_gemma4_inject_mkkv_v2_ex(
+                        g4, mkkv_ptr, r->mkkv_v2_len,
+                        r->mkkv_pos_offset, r->mkkv_captured_token_origin,
+                        &mst, merr, sizeof(merr));
+                } else {
+                    inj_rc = tripi_gemma4_inject_mkkv_v2(
+                        g4, mkkv_ptr, r->mkkv_v2_len,
+                        r->mkkv_pos_offset, &mst, merr, sizeof(merr));
+                }
             }
+            inj_tokens = mst.injected_tokens;
+            inj_dequant_ms = mst.dequant_ms;
+            inj_inject_ms = mst.inject_ms;
+        } else {
+            TriPiV4MoeMkkvInjectStats mst;
+            memset(&mst, 0, sizeof(mst));
+            const char *fp = (tripi_v4_moe_mkkv_model_fp) ? tripi_v4_moe_mkkv_model_fp(moe) : "";
+            if ((!fp || !fp[0]) && s->info.model_fp[0] && tripi_v4_moe_set_mkkv_model_fp) {
+                (void)tripi_v4_moe_set_mkkv_model_fp(moe, s->info.model_fp);
+                fp = s->info.model_fp;
+            }
+            if (r->mkkv_hydrated_page != NULL && tripi_v4_moe_inject_mkkv_hydrated) {
+                inj_rc = tripi_v4_moe_inject_mkkv_hydrated(
+                    moe, (const struct TriPiMkkvHydratedPage *)r->mkkv_hydrated_page,
+                    r->mkkv_pos_offset, &mst, merr, sizeof(merr));
+            } else if (mkkv_ptr != NULL && r->mkkv_v2_len > 0u && tripi_v4_moe_inject_mkkv_v2_ex) {
+                inj_rc = tripi_v4_moe_inject_mkkv_v2_ex(
+                    moe, mkkv_ptr, r->mkkv_v2_len,
+                    r->mkkv_pos_offset, r->mkkv_captured_token_origin,
+                    fp, &mst, merr, sizeof(merr));
+            }
+            inj_tokens = mst.injected_tokens;
+            inj_dequant_ms = mst.dequant_ms;
+            inj_inject_ms = mst.inject_ms;
         }
         if (inj_rc != 0) {
             fprintf(stderr, "tripi-sched: MKKV injection failed: %s\n", merr[0] ? merr : "unknown error");
-            /* Only invalidate/reset live runner KV state if mutation already began
-             * (inj_rc == -3); preflight rejections (-1 / -2) leave live KV intact. */
-            if (inj_rc == -3) {
-                sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
-                tripi_gemma4_slot_detach_active(g4);
-                tripi_gemma4_reset(g4);
+            if (g4) {
+                /* Only invalidate/reset live runner KV state if mutation already began
+                 * (inj_rc == -3); preflight rejections (-1 / -2) leave live KV intact. */
+                if (inj_rc == -3) {
+                    sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
+                    tripi_gemma4_slot_detach_active(g4);
+                    tripi_gemma4_reset(g4);
+                }
+            } else if (muse_mkkv && moe) {
+                if (tripi_v4_moe_reset_kv) tripi_v4_moe_reset_kv(moe);
+                tripi_engine_reset(s->eng);
             }
             snprintf(r->stats.finish_reason, sizeof(r->stats.finish_reason), "error");
             pthread_mutex_lock(&s->mu);
@@ -3554,14 +3594,14 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             req_finish(s, r, -1, "error");
             return false;
         }
-        sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
+        if (g4) sched_g4_inval_cache(s, TRIPI_G4_INVAL_SLOT_CHANGE);
         r->mkkv_injected   = true;
-        r->mkkv_tokens     = mst.injected_tokens;
-        r->mkkv_dequant_ms = mst.dequant_ms;
-        r->mkkv_inject_ms  = mst.inject_ms;
-        mkkv_kv_pos        = r->mkkv_pos_offset + mst.injected_tokens;
-        if (r->has_mkkv_attn_sculpt && r->mkkv_attn_sculpt.enabled) {
-            size_t bias_cap = (size_t)r->mkkv_pos_offset + (size_t)mst.injected_tokens;
+        r->mkkv_tokens     = inj_tokens;
+        r->mkkv_dequant_ms = inj_dequant_ms;
+        r->mkkv_inject_ms  = inj_inject_ms;
+        mkkv_kv_pos        = r->mkkv_pos_offset + inj_tokens;
+        if (g4 && r->has_mkkv_attn_sculpt && r->mkkv_attn_sculpt.enabled) {
+            size_t bias_cap = (size_t)r->mkkv_pos_offset + (size_t)r->mkkv_tokens;
             float *bias_buf = NULL;
             int32_t bias_len = 0;
             int s_rc = -1;
@@ -3571,7 +3611,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
                 }
                 if (bias_cap == 0u || bias_buf != NULL) {
                     s_rc = tripi_mkkv_sculpt_build_precite_bias(
-                        &r->mkkv_attn_sculpt, (uint32_t)mst.injected_tokens,
+                        &r->mkkv_attn_sculpt, (uint32_t)r->mkkv_tokens,
                         r->mkkv_pos_offset, bias_buf, bias_cap, &bias_len);
                     if (s_rc == 0) {
                         s_rc = tripi_gemma4_set_attn_sculpt(
@@ -3878,7 +3918,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     int rc = (mrope_rc != 0)
         ? mrope_rc
         : is_mkkv
-        ? tripi_engine_generate_gemma4_from_kv_opts(
+        ? tripi_engine_generate_from_kv_opts(
             s->eng, r->prompt_ids, r->n_prompt, mkkv_kv_pos, &r->gp, &r->opts,
             r->stream ? single_token_cb : NULL,
             r->stream ? &sc : NULL,
@@ -3929,6 +3969,11 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         sched_g4_inval_cache(s, TRIPI_G4_INVAL_RESET);
         tripi_gemma4_slot_detach_active(g4);
         tripi_gemma4_reset(g4);
+    }
+    if (is_mkkv && muse_mkkv && moe) {
+        /* Muse Glimmer: always drop injected global KV and kv_min_pos after the turn. */
+        if (tripi_v4_moe_reset_kv) tripi_v4_moe_reset_kv(moe);
+        tripi_engine_reset(s->eng);
     }
 
     double pre_wall_s = (t_pf0 > t_req_pf_wall0) ? (t_pf0 - t_req_pf_wall0) : 0.0;
