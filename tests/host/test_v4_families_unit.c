@@ -3514,7 +3514,7 @@ static void test_suite_17_phase_thread_switching_parity(void) {
     printf("  [PASS] Suite 17: Real 8T Prefill / 4T Decode Active-Thread Switching Parity (MoE GDN + Qwen4)\n");
 }
 
-static TriPiV4Moe *build_muse_like_moe(TestBag *bag, TriPiRuntime *rt, uint64_t seed, int nl) {
+static TriPiV4Moe *build_muse_like_moe_kv(TestBag *bag, TriPiRuntime *rt, uint64_t seed, int nl, int kv_type) {
     uint64_t rng = seed;
     const int H = 64, NH = 4, NKV = 2, HD = 32;
     const int NE = 4, TOPK = 2, FF = 64, V = 32, tmax = 64;
@@ -3563,9 +3563,13 @@ static TriPiV4Moe *build_muse_like_moe(TestBag *bag, TriPiRuntime *rt, uint64_t 
     spec.embd_rms_norm = 1;
     spec.post_norm_eps = 1e-8f;
     TriPiV4Moe *m = NULL;
-    CHECK(tripi_v4_moe_create_kv(rt, &spec, 0, 0, 0, &m) == 0 && m != NULL, "muse-like moe create");
+    CHECK(tripi_v4_moe_create_kv(rt, &spec, kv_type, 0, 0, &m) == 0 && m != NULL, "muse-like moe create");
     CHECK(tripi_v4_moe_set_mkkv_model_fp(m, "muse-glimmer-test-fp") == 0, "bind muse fingerprint");
     return m;
+}
+
+static TriPiV4Moe *build_muse_like_moe(TestBag *bag, TriPiRuntime *rt, uint64_t seed, int nl) {
+    return build_muse_like_moe_kv(bag, rt, seed, nl, 0);
 }
 
 static int kv_rows_are_zero(TriPiV4Moe *m, int layer, int n) {
@@ -3766,6 +3770,119 @@ static void test_suite_18_muse_mkkv_scope8(void) {
     tripi_v4_moe_reset_kv(hyd);
     CHECK(tripi_v4_moe_kv_min_pos(hyd) == 0 && kv_rows_are_zero(hyd, 7, n_tok),
           "hydrated reset clears injected KV");
+
+    /* MongrelKV v1.2.0/v1.3.0 FWHT (layer_quant_id 4 & 5) mixed capture/inject/hydrated/Q8_0 KV parity. */
+    {
+        uint8_t q_fwht[2] = { 4, 5 }; /* k_int8_v_int4_g32_fwht + k_int4_v_int4_g32_fwht */
+        uint8_t *fblob = NULL;
+        size_t fblob_len = 0u;
+        CHECK(tripi_v4_moe_capture_mkkv_v2(src, 8, q_fwht, n_tok, &fblob, &fblob_len, err, sizeof(err)) == 0,
+              "muse FWHT capture scope8: %s", err);
+        TriPiMkkvParsed fparsed;
+        CHECK(tripi_mkkv_parse(fblob, fblob_len, &fparsed, err, sizeof(err)) == 0 &&
+              tripi_mkkv_validate_numeric(&fparsed, err, sizeof(err)) == 0, "parse/validate FWHT page");
+        CHECK(fparsed.n_layers == 2 &&
+              fparsed.layers[0].quant == TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT &&
+              fparsed.layers[1].quant == TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT,
+              "FWHT layer quant IDs preserved");
+
+        /* Direct FWHT inject vs hydrated FP16 FWHT inject must produce identical continuation logits. */
+        CHECK(tripi_v4_moe_inject_mkkv_v2(dst, fblob, fblob_len, 0, "muse-glimmer-test-fp",
+                                          &st, err, sizeof(err)) == 0, "direct FWHT inject: %s", err);
+        float h_fw_dir[64], lg_fw_dir[32];
+        (void)tripi_v4_moe_prefill(dst, tail, 3, n_tok, h_fw_dir, 0);
+        tripi_v4_moe_logits(dst, h_fw_dir, lg_fw_dir);
+
+        uint16_t fk0[8 * 2 * 32], fv0[8 * 2 * 32], fk1[8 * 2 * 32], fv1[8 * 2 * 32];
+        CHECK(tripi_mkkv_dequant_layer_to_f16(&fparsed.layers[0], fparsed.n_tokens, fparsed.n_kv_heads,
+                                              fk0, fv0, n_tok, 0, 0, 0, 10000.0, err, sizeof(err)) == 0,
+              "dequant FWHT layer 3");
+        CHECK(tripi_mkkv_dequant_layer_to_f16(&fparsed.layers[1], fparsed.n_tokens, fparsed.n_kv_heads,
+                                              fk1, fv1, n_tok, 0, 0, 0, 10000.0, err, sizeof(err)) == 0,
+              "dequant FWHT layer 7");
+        TriPiMkkvHydratedPage fhp;
+        memset(&fhp, 0, sizeof(fhp));
+        snprintf(fhp.model_fp, sizeof(fhp.model_fp), "muse-glimmer-test-fp");
+        fhp.scope_id = 8;
+        fhp.n_kv_heads = 2;
+        fhp.n_tokens = (uint32_t)n_tok;
+        fhp.n_layers = 2;
+        fhp.layers[0].layer_id = 3; fhp.layers[0].head_dim = 32; fhp.layers[0].is_global = true;
+        fhp.layers[0].quant = TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT;
+        fhp.layers[0].k_f16 = fk0; fhp.layers[0].v_f16 = fv0; fhp.layers[0].layer_bytes = sizeof(fk0);
+        fhp.layers[1].layer_id = 7; fhp.layers[1].head_dim = 32; fhp.layers[1].is_global = true;
+        fhp.layers[1].quant = TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT;
+        fhp.layers[1].k_f16 = fk1; fhp.layers[1].v_f16 = fv1; fhp.layers[1].layer_bytes = sizeof(fk1);
+        CHECK(tripi_v4_moe_inject_mkkv_hydrated(hyd, &fhp, 0, &st, err, sizeof(err)) == 0,
+              "hydrated FWHT inject: %s", err);
+        float h_fw_hyd[64], lg_fw_hyd[32];
+        (void)tripi_v4_moe_prefill(hyd, tail, 3, n_tok, h_fw_hyd, 0);
+        tripi_v4_moe_logits(hyd, h_fw_hyd, lg_fw_hyd);
+        CHECK(max_abs_diff(lg_fw_dir, lg_fw_hyd, 32u) < 1e-6f, "direct vs hydrated FWHT logits match");
+
+        /* Q8_0 KV target accepts FWHT Muse inject + continuation and resets cleanly. */
+        TriPiV4Moe *q8_dst = build_muse_like_moe_kv(&bag, rt, 0x51510001ULL, nl, 1);
+        CHECK(tripi_v4_moe_get_kv_type(q8_dst) == 1, "muse-like Q8_0 KV");
+        CHECK(tripi_v4_moe_inject_mkkv_v2(q8_dst, fblob, fblob_len, 0, "muse-glimmer-test-fp",
+                                          &st, err, sizeof(err)) == 0, "Q8_0 KV FWHT inject: %s", err);
+        CHECK(tripi_v4_moe_kv_min_pos(q8_dst) == n_tok && tripi_v4_moe_seq_pos(q8_dst) == n_tok,
+              "Q8_0 KV FWHT sets prefix tracking");
+        CHECK(tripi_v4_moe_prefill(q8_dst, tail, 3, n_tok, NULL, 0) == -1, "Q8_0 KV FWHT continuation");
+        CHECK(tripi_v4_moe_seq_pos(q8_dst) == n_tok + 3, "Q8_0 KV seq_pos after continuation");
+        tripi_v4_moe_reset_kv(q8_dst);
+        CHECK(tripi_v4_moe_kv_min_pos(q8_dst) == 0 && kv_rows_are_zero(q8_dst, 3, n_tok),
+              "Q8_0 KV reset clears injected KV");
+        tripi_v4_moe_destroy(q8_dst);
+
+        /* Scope 9 (generic_mla, K-only) must fail closed on 2-plane Muse MoE inject. */
+        uint16_t mla_ids[1] = { 3u };
+        uint16_t mla_hds[1] = { 32u };
+        uint8_t  mla_q[1]   = { 6u }; /* mla_int4_g32_fwht */
+        const uint16_t *mla_k[1] = { fk0 };
+        uint8_t *mblob = NULL;
+        size_t mblob_len = 0u;
+        CHECK(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(
+                  mla_ids, mla_hds, 1u, mla_q, 2u, (uint32_t)n_tok, mla_k,
+                  &mblob, &mblob_len, err, sizeof(err)) == 0, "encode generic_mla negative fixture");
+        CHECK(tripi_v4_moe_inject_mkkv_v2(dst, mblob, mblob_len, 0, "muse-glimmer-test-fp",
+                                          NULL, err, sizeof(err)) != 0, "generic_mla rejected by Muse MoE");
+        CHECK(tripi_v4_moe_kv_min_pos(dst) == 0 && kv_rows_are_zero(dst, 3, n_tok),
+              "generic_mla reject resets Muse MoE state");
+        free(mblob);
+        free(fblob);
+    }
+
+    /* M >= 16 swa_window == 0 attention with kv_min_pos > 0 must ignore poisoned [0, kv_min_pos). */
+    {
+        const int M = 16, NH = 4, NKV = 2, HD = 32, kv_min = 8, seq = kv_min + M;
+        float q[16 * 4 * 32], out_clean[16 * 4 * 32], out_poison[16 * 4 * 32];
+        uint16_t k_clean[24 * 2 * 32], v_clean[24 * 2 * 32];
+        uint16_t k_poison[24 * 2 * 32], v_poison[24 * 2 * 32];
+        for (int i = 0; i < M * NH * HD; i++) q[i] = 0.05f * (float)((i % 13) - 6);
+        for (int i = 0; i < seq * NKV * HD; i++) {
+            float fv = 0.03f * (float)((i % 11) - 5);
+            k_clean[i] = tripi_mkkv_f32_to_f16_bits(fv);
+            v_clean[i] = tripi_mkkv_f32_to_f16_bits(-fv);
+            k_poison[i] = k_clean[i];
+            v_poison[i] = v_clean[i];
+        }
+        for (int i = 0; i < kv_min * NKV * HD; i++) {
+            k_poison[i] = tripi_mkkv_f32_to_f16_bits(12.5f);
+            v_poison[i] = tripi_mkkv_f32_to_f16_bits(-12.5f);
+        }
+        TriPiV4AttnParams ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.q_all = q; ap.M = M; ap.pos0 = kv_min;
+        ap.NH = NH; ap.NKV = NKV; ap.HD = HD;
+        ap.swa_window = 0; ap.scale = 1.0f / sqrtf((float)HD);
+        ap.kv_type = 0; ap.v_kv_type = -1; ap.kv_min_pos = kv_min;
+        ap.k_cache = k_clean; ap.v_cache = v_clean; ap.out_all = out_clean;
+        CHECK(tripi_v4_attn_run(rt, &ap) == 0, "M=16 kv_min_pos clean attn");
+        ap.k_cache = k_poison; ap.v_cache = v_poison; ap.out_all = out_poison;
+        CHECK(tripi_v4_attn_run(rt, &ap) == 0, "M=16 kv_min_pos poisoned attn");
+        CHECK(max_abs_diff(out_clean, out_poison, (size_t)(M * NH * HD)) == 0.0f,
+              "M=16 swa=0 kv_min_pos strictly masks [0, kv_min_pos)");
+    }
 
     free(blob4);
     free(blob);

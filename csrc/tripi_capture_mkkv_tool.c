@@ -37,14 +37,15 @@ static double now_ms(void) {
 static void print_usage(FILE *f) {
     fprintf(f,
         "Usage: tripi-capture-mkkv --model <model.gguf> [--npu-cache <tnpu_dir>]\n"
-        "                          --scope-id <0..8> --quant-v2 <1|2|3|csv>\n"
+        "                          --scope-id <0..8> --quant-v2 <1..5|csv>\n"
         "                          --n-tokens <N> --prefix-text <text> --out <out.mkkv>\n"
         "Options:\n"
         "  --model PATH         Gemma-4 or Muse Glimmer GGUF path (required)\n"
         "  --npu-cache DIR      Gemma-4 TNPU bundle directory (required for Gemma-4)\n"
         "  --family NAME        gemma4 | muse (default: detect from GGUF architecture)\n"
         "  --scope-id ID        MKKV scope_id 0..7 for Gemma-4, 8 for Muse (required)\n"
-        "  --quant-v2 SPEC      MKKV v2 quant id (1=bf16, 2=int8_g32, 3=int4_g32) or per-layer CSV\n"
+        "  --quant-v2 SPEC      MKKV v2 quant id (1=bf16, 2=int8_g32, 3=int4_g32,\n"
+        "                       4=k_int8_v_int4_g32_fwht, 5=k_int4_v_int4_g32_fwht) or per-layer CSV\n"
         "  --n-tokens N         Prefix token count to capture (0 or 'auto' = exact rendered length)\n"
         "  --prefix-text TEXT   Prefix text to tokenize/render and capture\n"
         "  --prefix-file PATH   Alternative UTF-8 file containing prefix text\n"
@@ -71,7 +72,7 @@ static int parse_quant_v2_spec(const char *spec, size_t n_layers, uint8_t *out_q
     }
     if (!strchr(spec, ',')) {
         int32_t q = 0;
-        if (!parse_i32_strict(spec, &q) || q < 1 || q > 3) return -1;
+        if (!parse_i32_strict(spec, &q) || q < 1 || q > 5) return -1;
         for (size_t i = 0; i < n_layers; i++) out_quants[i] = (uint8_t)q;
         return 0;
     }
@@ -83,7 +84,7 @@ static int parse_quant_v2_spec(const char *spec, size_t n_layers, uint8_t *out_q
         while (*p && *p != ',' && tlen + 1u < sizeof(tok)) tok[tlen++] = *p++;
         tok[tlen] = '\0';
         int32_t q = 0;
-        if (!parse_i32_strict(tok, &q) || q < 1 || q > 3) return -1;
+        if (!parse_i32_strict(tok, &q) || q < 1 || q > 5) return -1;
         out_quants[idx++] = (uint8_t)q;
         if (*p == ',') p++;
     }
@@ -423,7 +424,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         if (parse_quant_v2_spec(quant_spec, n_layers, layer_quants) != 0) {
-            fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1|2|3)\n",
+            fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1..5)\n",
                     quant_spec, n_layers);
             goto cleanup;
         }
@@ -453,7 +454,7 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         if (parse_quant_v2_spec(quant_spec, n_layers, layer_quants) != 0) {
-            fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1|2|3)\n",
+            fprintf(stderr, "tripi-capture-mkkv: invalid --quant-v2 '%s' for %zu layers (expected 1..5)\n",
                     quant_spec, n_layers);
             goto cleanup;
         }

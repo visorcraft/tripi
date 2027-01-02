@@ -2193,6 +2193,9 @@ static int quantize_f16_fwht_to_int4_g32(const uint16_t *src_f16, uint32_t n_tok
         head_dim == 0u || head_dim > TRIPI_MKKV_FWHT_MAX_HEAD_DIM) {
         return -1;
     }
+    if (block512 && head_dim != TRIPI_MKKV_MLA_B512_HEAD_DIM) {
+        return -1;
+    }
     size_t n_rows = 0u;
     if (mul_overflow_size((size_t)n_tokens, (size_t)n_kv_heads, &n_rows)) return -1;
     const size_t row_packed = (size_t)head_dim / 2u;

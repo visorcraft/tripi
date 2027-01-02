@@ -1119,6 +1119,41 @@ static void test_r5_probe_dry_run(void) {
         assert(stat("bench/mkkv_vs_text_probe_muse.json", &st_muse_after) != 0);
     }
 
+    /* Verify Muse Glimmer dry-run with MongrelKV v1.2.0/v1.3.0 FWHT quant formats (IDs 4 & 5). */
+    FILE *fp4 = popen("bash scripts/run_mkkv_vs_text_probe.sh --family muse --quants K_INT8_V_INT4_G32_FWHT,K_INT4_V_INT4_G32_FWHT --dry-run", "r");
+    assert(fp4 != NULL);
+    cap = 65536u;
+    len = 0u;
+    buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    for (;;) {
+        if (len + 4096u > cap) {
+            cap *= 2u;
+            buf = (char *)realloc(buf, cap);
+            assert(buf != NULL);
+        }
+        size_t n = fread(buf + len, 1u, cap - len - 1u, fp4);
+        len += n;
+        if (n == 0u) break;
+    }
+    buf[len] = '\0';
+    rc = pclose(fp4);
+    assert(rc == 0);
+    assert(strstr(buf, "\"K_INT8_V_INT4_G32_FWHT\"") != NULL);
+    assert(strstr(buf, "\"K_INT4_V_INT4_G32_FWHT\"") != NULL);
+    assert(strstr(buf, "\"quant_v2_id\": 4") != NULL);
+    assert(strstr(buf, "\"quant_v2_id\": 5") != NULL);
+    assert(strstr(buf, "\"bytes_for_128_tokens\": 692556") != NULL);
+    assert(strstr(buf, "\"bytes_for_128_tokens\": 479564") != NULL);
+    assert(strstr(buf, "\"wrote_output_file\": false") != NULL);
+    assert(strstr(buf, "\"pass\": true") != NULL);
+    free(buf);
+
+    if (!muse_existed_before) {
+        struct stat st_muse_after2;
+        assert(stat("bench/mkkv_vs_text_probe_muse.json", &st_muse_after2) != 0);
+    }
+
     printf("[PASS] test_r5_probe_dry_run\n");
 }
 
@@ -1731,6 +1766,44 @@ static void test_muse_glimmer_scope8_route_and_hydrated_reuse(void) {
     tripi_mkkv_cache_hydrated_release(cache, hyd1);
     tripi_mkkv_cache_hydrated_release(cache, hyd2);
     tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    /* MongrelKV v1.2.0/v1.3.0 FWHT (IDs 4 & 5) opt-in auto-routing & hydration for Muse Glimmer. */
+    assert(put_verified_generic_global_page(
+               cache, &bmuse, "tenant-alpha", "muse_fwht4", "docs/muse_fwht4.md", "v1",
+               glids, 2u, 128u, 4u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    assert(put_verified_generic_global_page(
+               cache, &bmuse, "tenant-alpha", "muse_fwht5", "docs/muse_fwht5.md", "v1",
+               glids, 2u, 128u, 5u, toks, 256u) == TRIPI_MKKV_CACHE_OK);
+    TriPiMkkvRouteConfig cfg_fwht;
+    tripi_mkkv_route_config_default(&cfg_fwht);
+    cfg_fwht.mode = TRIPI_MKKV_ROUTE_MODE_ON;
+    cfg_fwht.allowed_quant_mask = TRIPI_MKKV_QUANT_MASK_ALL;
+    TriPiMkkvRouter *r_fwht = tripi_mkkv_router_create(&cfg_fwht);
+    assert(r_fwht != NULL);
+    TriPiMkkvRouteDocCandidate cf4 = { "docs/muse_fwht4.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &bmuse, &cf4, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(r_fwht, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL &&
+           dec.page_ref->quant_mask == TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT);
+    hyd1 = NULL; hit1 = true;
+    assert(tripi_mkkv_cache_get_or_hydrate_entry(
+               cache, dec.page_ref, 0, 0, 0, 10000.0, NULL, &hyd1, &hit1, herr, sizeof(herr)) == 0);
+    assert(hyd1 != NULL && !hit1 && hyd1->layers[0].quant == TRIPI_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT);
+    tripi_mkkv_cache_hydrated_release(cache, hyd1);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+
+    TriPiMkkvRouteDocCandidate cf5 = { "docs/muse_fwht5.md", "v1", 9.0, true };
+    fill_good_input(&in, cache, &bmuse, &cf5, 1u, toks, 256u, 64u);
+    assert(tripi_mkkv_route_decide(r_fwht, &in, &dec) == 0 && dec.use_mkkv &&
+           dec.scope_id == TRIPI_MKKV_SCOPE_GENERIC_GLOBAL &&
+           dec.page_ref->quant_mask == TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT);
+    hyd1 = NULL; hit1 = true;
+    assert(tripi_mkkv_cache_get_or_hydrate_entry(
+               cache, dec.page_ref, 0, 0, 0, 10000.0, NULL, &hyd1, &hit1, herr, sizeof(herr)) == 0);
+    assert(hyd1 != NULL && !hit1 && hyd1->layers[0].quant == TRIPI_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT);
+    tripi_mkkv_cache_hydrated_release(cache, hyd1);
+    tripi_mkkv_cache_release(cache, dec.page_ref);
+    tripi_mkkv_router_destroy(r_fwht);
 
     /* Non-Muse MoE geometry without a generic-global mask stays unsupported. */
     TriPiMkkvRouteBackendCtx bmoe;

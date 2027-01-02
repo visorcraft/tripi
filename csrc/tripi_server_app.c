@@ -7725,7 +7725,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 }
                 return;
             }
-            if (rt->info.family == TRIPI_FAMILY_GEMMA4 &&
+            if ((rt->info.family == TRIPI_FAMILY_GEMMA4 || server_rt_is_muse_mkkv(rt)) &&
                 mkkv_ref->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
                 tripi_mkkv_cache_release(rt->mkkv_cache, mkkv_ref);
                 tripi_ctx_policy_result_free(&shift_res);
@@ -7741,7 +7741,9 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                 tripi_fim_request_free(&fim_req);
                 tripi_json_free(j);
                 (void)send_http_error_param(conn, 400, "Bad Request", "mongrel_kv_page_handle",
-                                            "MKKV scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner");
+                                            (rt->info.family == TRIPI_FAMILY_GEMMA4)
+                                                ? "MKKV scope_id=9 (generic_mla) is K-only and unsupported on 2-plane Gemma-4 runner"
+                                                : "Muse Glimmer requires scope_id=8 generic_global MKKV pages");
                 return;
             }
             if (!has_mkkv_origin) {
@@ -16427,7 +16429,7 @@ static void print_usage(const char *prog) {
         "  --episodic-state-dir <dir> Optional directory for persisted episodic archive FIFO/epoch metadata\n"
         "  --episodic-pressure-ratio <f> Logical context pressure trigger ratio (0.0..1.0, default: 0.70)\n"
         "  --episodic-tool-chars <n>  Oversized tool output archival threshold in UTF-8 chars (default: 2048)\n"
-        "  --mongrelkv-auto-route     Opt-in automatic resident Gemma-4 MongrelKV page routing (alias: --mkkv-auto-route; default: off)\n"
+        "  --mongrelkv-auto-route     Opt-in automatic resident Gemma-4 or Muse Glimmer MongrelKV page routing (alias: --mkkv-auto-route; default: off)\n"
         "  --mongrelkv-auto-route-shadow Opt-in shadow evaluation for MongrelKV auto-routing (alias: --mkkv-auto-route-shadow; exclusive with on)\n"
         "  --max-body-mb <1..4096>    Maximum HTTP request body size in MiB (default: 32)\n"
         "  --model-fingerprint <hex> 64-hex SHA-256 model fingerprint for hybrid-state routes\n"

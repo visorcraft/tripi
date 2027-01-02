@@ -95,7 +95,7 @@ Usage: scripts/run_mkkv_vs_text_probe.sh [options]
   --max-body-mb N          Server HTTP max body MiB (default: 32)
   --mongrelkv-cache-mb N   Server resident MongrelKV cache cap MiB (alias: --mkkv-cache-mb; default: 128)
   --tokens CSV             Token lengths to sweep (default: 128,256,512,1024)
-  --quants CSV             Quantizations to sweep (default: BF16,INT8_G32,INT4_G32)
+  --quants CSV             Quantizations to sweep (default: BF16,INT8_G32,INT4_G32; also supports K_INT8_V_INT4_G32_FWHT,K_INT4_V_INT4_G32_FWHT)
   --scopes CSV             Scopes@offset to sweep (default: FULL_0_23@0,TOP_17_23@0,FA_5_11_17_23@64)
   --blocks N               ABBA/BAAB interleaved paired blocks (default: 2)
   --aa-blocks N            A/A noise calibration blocks (default: 2)
@@ -309,29 +309,37 @@ if family not in ("gemma4", "muse"):
 
 MKKV_HEADER_BYTES = 20
 MKKV_V2_DESC_BYTES = 24
-MKKV_MAX_BLOB_BYTES = 256 * 1024 * 1024
+MKKV_MAX_BLOB_BYTES = 512 * 1024 * 1024
 MKKV_GLOBAL_LAYERS = {5, 11, 17, 23, 29, 35, 41}
 
 QUANT_SPECS = {
-    "BF16":     {"v2_id": 1, "quant_enum": 0, "group_size": 0},
-    "INT8_G32": {"v2_id": 2, "quant_enum": 1, "group_size": 32},
-    "INT4_G32": {"v2_id": 3, "quant_enum": 2, "group_size": 32},
+    "BF16":                   {"v2_id": 1, "quant_enum": 0, "group_size": 0},
+    "INT8_G32":               {"v2_id": 2, "quant_enum": 1, "group_size": 32},
+    "INT4_G32":               {"v2_id": 3, "quant_enum": 2, "group_size": 32},
+    "K_INT8_V_INT4_G32_FWHT": {"v2_id": 4, "quant_enum": 4, "group_size": 32},
+    "K_INT4_V_INT4_G32_FWHT": {"v2_id": 5, "quant_enum": 5, "group_size": 32},
 }
+
+
+def compute_v2_layer_payload_bytes(quant_name, elems):
+    """Exact K+V data+scale payload bytes for one 2-plane MKKV v2 layer matching csrc/tripi_mkkv.c."""
+    if quant_name == "BF16":
+        return 2 * (elems * 2)
+    if quant_name == "INT8_G32":
+        return 2 * (elems + (elems // 32) * 2)
+    if quant_name == "K_INT8_V_INT4_G32_FWHT":
+        slen = (elems // 32) * 2
+        return (elems + slen) + (elems // 2 + slen)
+    # INT4_G32 or K_INT4_V_INT4_G32_FWHT
+    return 2 * (elems // 2 + (elems // 32) * 2)
 
 
 def compute_generic_global_v2_blob_bytes(n_layers, quant_name, n_tokens, n_kv_heads, head_dim):
     """Exact MKKV v2 wire size for scope_id=8 generic_global matching csrc/tripi_mkkv.c."""
     elems = n_tokens * n_kv_heads * head_dim
-    if quant_name == "BF16":
-        dlen = elems * 2
-        slen = 0
-    elif quant_name == "INT8_G32":
-        dlen = elems
-        slen = (elems // 32) * 2
-    else:  # INT4_G32
-        dlen = elems // 2
-        slen = (elems // 32) * 2
-    return MKKV_HEADER_BYTES + n_layers * (MKKV_V2_DESC_BYTES + 2 * (dlen + slen))
+    return MKKV_HEADER_BYTES + n_layers * (
+        MKKV_V2_DESC_BYTES + compute_v2_layer_payload_bytes(quant_name, elems)
+    )
 
 
 def build_synthetic_mkkv_v2_bf16_blob(scope_id, layers, head_dim, n_kv_heads, n_tokens):
@@ -457,7 +465,7 @@ def run_muse_probe():
         "--family", "muse",
         "--scope-id", "8",
         "--model", model_path or "<model.gguf>",
-        "--quant-v2", "<1|2|3>",
+        "--quant-v2", "<1|2|3|4|5>",
         "--n-tokens", str(capture_n_tokens),
         "--prefix-text", fact_text,
         "--out", "<out.mkkv>",
@@ -1340,16 +1348,7 @@ def compute_mkkv_v2_blob_bytes(scope_name, quant_name, n_tokens, n_kv_heads, hd_
         is_glob = lid in MKKV_GLOBAL_LAYERS
         hd = hd_g if is_glob else hd_s
         elems = n_tokens * n_kv_heads * hd
-        if quant_name == "BF16":
-            dlen = elems * 2
-            slen = 0
-        elif quant_name == "INT8_G32":
-            dlen = elems
-            slen = (elems // 32) * 2
-        else:  # INT4_G32
-            dlen = elems // 2
-            slen = (elems // 32) * 2
-        total += MKKV_V2_DESC_BYTES + 2 * (dlen + slen)
+        total += MKKV_V2_DESC_BYTES + compute_v2_layer_payload_bytes(quant_name, elems)
     return total
 
 
