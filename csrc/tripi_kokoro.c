@@ -811,9 +811,11 @@ static void kk_linear_ex(TriPiExecutor *ex, const float *W, const float *b,
     free(wbuf);
 }
 
+/* Default wrapper stays exact FP32 (used by acoustic/duration/F0 frontend);
+ * heavy decoder/vocoder call sites opt into BF16 via kk_linear_ex/kk_conv1d_ex. */
 static void kk_linear(TriPiExecutor *ex, const float *W, const float *b,
                       const float *X, uint32_t M, uint32_t in_dim, uint32_t out_dim, float *Y) {
-    kk_linear_ex(ex, W, b, X, M, in_dim, out_dim, Y, KK_EPI_NONE, kk_env_bf16_enabled());
+    kk_linear_ex(ex, W, b, X, M, in_dim, out_dim, Y, KK_EPI_NONE, false);
 }
 
 /* ============================================================================
@@ -1443,7 +1445,7 @@ static void kk_conv1d(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t
                       uint32_t K, uint32_t stride, uint32_t pad, uint32_t dilation,
                       float *Y, uint32_t T_out) {
     kk_conv1d_ex(ex, X, C_in, T_in, W, b, C_out, K, stride, pad, dilation,
-                 Y, T_out, KK_CONV_EPI_NONE, kk_env_bf16_enabled());
+                 Y, T_out, KK_CONV_EPI_NONE, false);
 }
 
 /* ============================================================================
@@ -4422,10 +4424,10 @@ static int kk_run_bilstm(TriPiExecutor *ex, const KkBiLstmW *l,
         return -1;
     }
 
-    /* Batch-project W_ih * X + b_total for all T steps using blocked GEMM */
-    const bool use_bf16 = kk_env_bf16_enabled();
-    kk_linear_ex(ex, l->w_ih_f, l->b_f, X, T, I, H4, ih_f, KK_EPI_NONE, use_bf16);
-    kk_linear_ex(ex, l->w_ih_r, l->b_r, X, T, I, H4, ih_r, KK_EPI_NONE, use_bf16);
+    /* Batch-project W_ih * X + b_total for all T steps using blocked FP32 GEMM
+     * (BiLSTM only runs in the acoustic/duration/F0 frontend; FP32 locks duration + F0 phase). */
+    kk_linear_ex(ex, l->w_ih_f, l->b_f, X, T, I, H4, ih_f, KK_EPI_NONE, false);
+    kk_linear_ex(ex, l->w_ih_r, l->b_r, X, T, I, H4, ih_r, KK_EPI_NONE, false);
 
     /* Run forward and reverse recurrent passes in parallel across worker pool! */
     KkBiLstmDirTask dtask = { l, ih_f, ih_r, h_f, c_f, g_f, h_r, c_r, g_r, Y, T };
@@ -4604,13 +4606,12 @@ static int kk_run_adain1d_fused(TriPiExecutor *ex, const KkAdaIn1dW *a,
 }
 
 /* AdainResBlk1d: X [dim_in, T] -> Y [dim_out, T_out] (T_out = upsample ? 2*T : T) */
-static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
-                                 const float *x, const float *s, uint32_t T,
-                                 float **out_y, uint32_t *out_T) {
+static int kk_run_adain_resblk1d_ex(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
+                                    const float *x, const float *s, uint32_t T,
+                                    float **out_y, uint32_t *out_T, bool use_bf16) {
     const uint32_t C_in  = b->dim_in;
     const uint32_t C_out = b->dim_out;
     const uint32_t T_out = b->upsample ? (T * 2u) : T;
-    const bool use_bf16  = kk_env_bf16_enabled();
 
     float *r1   = (float *)kk_aligned_alloc((size_t)C_in * T * sizeof(float));
     float *r_up = b->upsample ? (float *)kk_aligned_alloc((size_t)C_in * T_out * sizeof(float)) : NULL;
@@ -4667,6 +4668,12 @@ static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
 fail:
     free(r1); free(r_up); free(r2); free(r3); free(sc);
     return -1;
+}
+
+static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
+                                 const float *x, const float *s, uint32_t T,
+                                 float **out_y, uint32_t *out_T) {
+    return kk_run_adain_resblk1d_ex(ex, b, x, s, T, out_y, out_T, false);
 }
 
 /* AdaINResBlock1 (Generator ResBlock with fused parallel AdaIN + Snake1D, reusable scratch,
@@ -5121,7 +5128,9 @@ static TriPiAudioError kk_run_plbert(const TriPiKokoro *k, const int32_t *input_
     const uint32_t PI = c->plbert_intermediate_size;
     const uint32_t NH = c->plbert_num_heads;
     const uint32_t hd = PH / NH;
-    const bool use_bf16 = kk_env_bf16_enabled();
+    /* Keep PLBERT exact FP32 (<1% of vocoder compute) so discrete phoneme durations
+     * and F0 pitch alignment stay phase-locked to FP32 baseline even under BF16 vocoder. */
+    const bool use_bf16 = false;
 
     float *emb   = (float *)kk_aligned_alloc((size_t)T * PE * sizeof(float));
     float *x     = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
@@ -5447,10 +5456,11 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
     memcpy(enc_in + (size_t)H * L,          f0_ds, (size_t)L * sizeof(float));
     memcpy(enc_in + (size_t)(H + 1u) * L,   n_ds,  (size_t)L * sizeof(float));
 
-    /* 2. Decoder encode + 4 decode AdainResBlk1d blocks */
+    /* 2. Decoder encode + 4 decode AdainResBlk1d blocks (heavy vocoder -> BF16 when enabled) */
+    const bool use_bf16  = kk_env_bf16_enabled();
     float *x = NULL;
     uint32_t cur_T = 0u;
-    if (kk_run_adain_resblk1d(k->executor, &k->dec_encode, enc_in, s_ac, L, &x, &cur_T) != 0) {
+    if (kk_run_adain_resblk1d_ex(k->executor, &k->dec_encode, enc_in, s_ac, L, &x, &cur_T, use_bf16) != 0) {
         free(f0_ds); free(n_ds); free(asr_res); free(enc_in); return TRIPI_AUDIO_ERR_OOM;
     }
     free(enc_in);
@@ -5471,7 +5481,7 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
         memcpy(cat_buf + (size_t)(EC + AC + 1u) * L,    n_ds,    (size_t)L * sizeof(float));
         free(x);
         x = NULL;
-        if (kk_run_adain_resblk1d(k->executor, &k->dec_decode[bi], cat_buf, s_ac, L, &x, &cur_T) != 0) {
+        if (kk_run_adain_resblk1d_ex(k->executor, &k->dec_decode[bi], cat_buf, s_ac, L, &x, &cur_T, use_bf16) != 0) {
             free(cat_buf); free(f0_ds); free(n_ds); free(asr_res);
             return TRIPI_AUDIO_ERR_OOM;
         }
@@ -5479,7 +5489,6 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
     free(cat_buf); free(f0_ds); free(n_ds); free(asr_res);
 
     /* 3. Generator: SourceModuleHnNSF -> STFT -> upsamples + noise + resblocks -> conv_post -> iSTFT */
-    const bool use_bf16  = kk_env_bf16_enabled();
     const bool exact_sin = kk_env_exact_sin();
 
     uint32_t up_prod = 1u;

@@ -573,10 +573,12 @@ static void test_adain_bilstm_ln_stft_parity(TriPiExecutor *ex) {
         CHECK(m4.cos_sim >= 0.999999 && m4.max_abs < 5e-5, "kk_run_bilstm FP32 4T parity");
         CHECK(md.max_abs < 1e-6, "kk_run_bilstm 1T vs 4T determinism");
 
+        /* BiLSTM stays exact FP32 even when TRIPI_KOKORO_BF16=1 (locks duration + F0 phase). */
         setenv("TRIPI_KOKORO_BF16", "1", 1);
-        CHECK(kk_run_bilstm(ex, &l, X, T, Y4) == 0, "kk_run_bilstm BF16 succeeds");
+        CHECK(kk_run_bilstm(ex, &l, X, T, Y4) == 0, "kk_run_bilstm under TRIPI_KOKORO_BF16=1 succeeds");
         ParityMetrics mb = compare_vec(Y4, Yr, (size_t)T * 2u * H);
-        CHECK(mb.cos_sim >= 0.9999 && mb.rel_l2 < 1.5e-2, "kk_run_bilstm BF16 parity");
+        CHECK(mb.cos_sim >= 0.999999 && mb.max_abs < 5e-5,
+              "kk_run_bilstm remains exact FP32 under TRIPI_KOKORO_BF16=1");
         unsetenv("TRIPI_KOKORO_BF16");
 
         kk_bilstm_free(&l);
