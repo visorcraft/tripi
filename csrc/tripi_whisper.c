@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -179,6 +180,167 @@ static inline uint16_t wh_f32_to_fp16(float x) {
 
 static inline float wh_gelu_exact(float x) {
     return 0.5f * x * (1.0f + erff(x * (float)M_SQRT1_2));
+}
+
+/* Runtime optimization knobs (read once at entry to top-level API, never inside workers). */
+static bool wh_env_bf16_enabled(void) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    const char *e = getenv("TRIPI_WHISPER_BF16");
+    if (e && e[0]) {
+        if (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 ||
+            strcasecmp(e, "false") == 0 || strcasecmp(e, "no") == 0) {
+            return false;
+        }
+        return true;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* Return 0 = full 30s exact context (default), 1 = dynamic short-clip trimming,
+ * 2 = explicit encoder frame budget in *out_explicit_ctx. */
+static int wh_env_audio_ctx_mode(uint32_t *out_explicit_ctx) {
+    if (out_explicit_ctx) *out_explicit_ctx = 0u;
+    const char *e = getenv("TRIPI_WHISPER_AUDIO_CTX");
+    if (!e || !e[0] || strcmp(e, "0") == 0 ||
+        strcasecmp(e, "full") == 0 || strcasecmp(e, "off") == 0) {
+        return 0;
+    }
+    if (strcasecmp(e, "auto") == 0 || strcasecmp(e, "trim") == 0 ||
+        strcasecmp(e, "dynamic") == 0) {
+        return 1;
+    }
+    if (e[0] >= '0' && e[0] <= '9') {
+        errno = 0;
+        char *endp = NULL;
+        long v = strtol(e, &endp, 10);
+        if (errno == 0 && endp != e && *endp == '\0' && v > 0 && v <= (long)WH_MAX_SRC_POS) {
+            if (out_explicit_ctx) *out_explicit_ctx = (uint32_t)v;
+            return 2;
+        }
+    }
+    return 0;
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+/* 5th-order Cephes minimax expf on [-ln2/2, ln2/2] (< 2e-7 relative error). */
+static inline float32x4_t wh_fast_exp_f32x4(float32x4_t x) {
+    const float32x4_t max_x  = vdupq_n_f32(88.3762626647949f);
+    const float32x4_t min_x  = vdupq_n_f32(-87.3365447505531f);
+    uint32x4_t underflow     = vcltq_f32(x, min_x);
+    x = vmaxq_f32(vminq_f32(x, max_x), min_x);
+    const float32x4_t log2e  = vdupq_n_f32(1.44269504088896341f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2_lo = vdupq_n_f32(-2.12194440e-4f);
+    float32x4_t fx = vrndnq_f32(vmulq_f32(x, log2e));
+    float32x4_t z  = vfmsq_f32(vfmsq_f32(x, fx, ln2_hi), fx, ln2_lo);
+    float32x4_t y  = vdupq_n_f32(1.9875691500e-4f);
+    y = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), y, z);
+    y = vfmaq_f32(z, y, vmulq_f32(z, z));
+    y = vaddq_f32(y, vdupq_n_f32(1.0f));
+    int32x4_t emm0 = vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127));
+    float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(emm0, 23));
+    float32x4_t res = vmulq_f32(y, pow2n);
+    return vbslq_f32(underflow, vdupq_n_f32(0.0f), res);
+}
+
+/* Abramowitz & Stegun 7.1.26 erf (max abs error <= 1.5e-7). */
+static inline float32x4_t wh_erf_f32x4(float32x4_t x) {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    float32x4_t z = vabsq_f32(x);
+    float32x4_t t = vdivq_f32(one, vfmaq_f32(one, vdupq_n_f32(0.3275911f), z));
+    float32x4_t p = vdupq_n_f32(1.061405429f);
+    p = vfmaq_f32(vdupq_n_f32(-1.453152027f), p, t);
+    p = vfmaq_f32(vdupq_n_f32( 1.421413741f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(-0.284496736f), p, t);
+    p = vfmaq_f32(vdupq_n_f32( 0.254829592f), p, t);
+    float32x4_t e = wh_fast_exp_f32x4(vnegq_f32(vmulq_f32(z, z)));
+    float32x4_t r = vfmsq_f32(one, vmulq_f32(p, t), e);
+    return vbslq_f32(vcltq_f32(x, zero), vnegq_f32(r), r);
+}
+
+static inline float32x4_t wh_gelu_f32x4(float32x4_t x) {
+    const float32x4_t half      = vdupq_n_f32(0.5f);
+    const float32x4_t one       = vdupq_n_f32(1.0f);
+    const float32x4_t inv_sqrt2 = vdupq_n_f32((float)M_SQRT1_2);
+    float32x4_t e = wh_erf_f32x4(vmulq_f32(x, inv_sqrt2));
+    return vmulq_f32(vmulq_f32(half, x), vaddq_f32(one, e));
+}
+#else
+static inline float wh_fast_exp_f32(float x) {
+    if (x < -87.3365447505531f) return 0.0f;
+    if (x > 88.3762626647949f)  x = 88.3762626647949f;
+    float fx = rintf(x * 1.44269504088896341f);
+    float z  = (x - fx * 0.693359375f) - fx * (-2.12194440e-4f);
+    float y  = 1.9875691500e-4f;
+    y = y * z + 1.3981999507e-3f;
+    y = y * z + 8.3334519073e-3f;
+    y = y * z + 4.1665795894e-2f;
+    y = y * z + 1.6666665459e-1f;
+    y = y * z + 5.0000001201e-1f;
+    y = y * (z * z) + z + 1.0f;
+    int32_t emm0 = (int32_t)fx + 127;
+    uint32_t bits = (uint32_t)emm0 << 23;
+    float pow2n = 0.0f;
+    memcpy(&pow2n, &bits, 4u);
+    return y * pow2n;
+}
+
+static inline float wh_gelu_fast_f32(float x) {
+    float z = fabsf(x * (float)M_SQRT1_2);
+    float t = 1.0f / (1.0f + 0.3275911f * z);
+    float p = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t
+                - 0.284496736f) * t + 0.254829592f) * t;
+    float r = 1.0f - p * wh_fast_exp_f32(-z * z);
+    float e = (x < 0.0f) ? -r : r;
+    return 0.5f * x * (1.0f + e);
+}
+#endif
+
+typedef struct {
+    float         *buf;
+    const float   *src;
+    size_t         n;
+    TriPiExecutor *ex;
+} WhElemTask;
+
+static void wh_add_worker(int tid, int nt, void *ctx) {
+    WhElemTask *t = (WhElemTask *)ctx;
+    int chunks = (int)((t->n + 255u) / 256u);
+    int lo = 0, hi = chunks;
+    if (nt > 1 && t->ex && wh_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, chunks, 1, &lo, &hi);
+    }
+    size_t i = (size_t)lo * 256u;
+    size_t end = (size_t)hi * 256u;
+    if (end > t->n) end = t->n;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (; i + 8u <= end; i += 8u) {
+        vst1q_f32(t->buf + i,      vaddq_f32(vld1q_f32(t->buf + i),      vld1q_f32(t->src + i)));
+        vst1q_f32(t->buf + i + 4u, vaddq_f32(vld1q_f32(t->buf + i + 4u), vld1q_f32(t->src + i + 4u)));
+    }
+    for (; i + 4u <= end; i += 4u) {
+        vst1q_f32(t->buf + i, vaddq_f32(vld1q_f32(t->buf + i), vld1q_f32(t->src + i)));
+    }
+#endif
+    for (; i < end; i++) t->buf[i] += t->src[i];
+}
+
+static void wh_add_inplace_par(TriPiExecutor *ex, float *dst, const float *src, size_t n) {
+    if (n == 0u) return;
+    WhElemTask task = { dst, src, n, ex };
+    if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 && n >= 16384u) {
+        tripi_executor_dispatch(ex, wh_add_worker, &task);
+    } else {
+        wh_add_worker(0, 1, &task);
+    }
 }
 
 /* ============================================================================
@@ -444,131 +606,1351 @@ static inline float wh_dot_f16_f32(const uint16_t *w, const float *x, uint32_t n
 #endif
 }
 
-static inline float wh_dot_q8_0_f32(const uint8_t *w_row, const float *x, uint32_t n) {
-    uint32_t nb = n / 32u;
+/* Quantize one activation row x[0..cols-1] into Q8_0 (int8_t xq[cols] + float xd[cols/32]). */
+static inline void wh_quant_row_q8_0(const float * restrict x, uint32_t cols,
+                                     int8_t * restrict xq, float * restrict xd) {
+    const uint32_t nb = cols / 32u;
+    for (uint32_t b = 0u; b < nb; b++) {
+        const float *xb = x + (size_t)b * 32u;
+        int8_t *qb = xq + (size_t)b * 32u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vmax0 = vabsq_f32(vld1q_f32(xb));
+        float32x4_t vmax1 = vabsq_f32(vld1q_f32(xb + 4u));
+        float32x4_t vmax2 = vabsq_f32(vld1q_f32(xb + 8u));
+        float32x4_t vmax3 = vabsq_f32(vld1q_f32(xb + 12u));
+        vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(xb + 16u)));
+        vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(xb + 20u)));
+        vmax2 = vmaxq_f32(vmax2, vabsq_f32(vld1q_f32(xb + 24u)));
+        vmax3 = vmaxq_f32(vmax3, vabsq_f32(vld1q_f32(xb + 28u)));
+        float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3)));
+        if (amax == 0.0f) {
+            xd[b] = 0.0f;
+            vst1q_s8(qb, vdupq_n_s8(0));
+            vst1q_s8(qb + 16u, vdupq_n_s8(0));
+            continue;
+        }
+        xd[b] = amax * (1.0f / 127.0f);
+        const float inv = 127.0f / amax;
+        const int32x4_t vlo = vdupq_n_s32(-127);
+        const int32x4_t vhi = vdupq_n_s32(127);
+        for (int j = 0; j < 32; j += 16) {
+            int32x4_t i0 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j + 0),  inv))));
+            int32x4_t i1 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j + 4),  inv))));
+            int32x4_t i2 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j + 8),  inv))));
+            int32x4_t i3 = vmaxq_s32(vlo, vminq_s32(vhi, vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j + 12), inv))));
+            int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+            int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+            vst1q_s8(qb + j, vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
+        }
+#else
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        if (amax == 0.0f) {
+            xd[b] = 0.0f;
+            memset(qb, 0, 32u);
+            continue;
+        }
+        xd[b] = amax * (1.0f / 127.0f);
+        float inv = 127.0f / amax;
+        for (int j = 0; j < 32; j++) {
+            long q = lrintf(xb[j] * inv);
+            if (q > 127L) q = 127L;
+            if (q < -127L) q = -127L;
+            qb[j] = (int8_t)q;
+        }
+#endif
+    }
+}
+
+/* Dot pre-quantized activation row (xq, xd) against one Q8_0 weight row. */
+static inline float wh_dot_q8_0_prequant(const uint8_t * restrict w_row,
+                                         const int8_t * restrict xq,
+                                         const float * restrict xd,
+                                         uint32_t nb) {
     float sum = 0.0f;
-    for (uint32_t b = 0; b < nb; b++) {
+    for (uint32_t b = 0u; b < nb; b++) {
         const uint8_t *blk = w_row + (size_t)b * 34u;
-        uint16_t dh = 0;
+        uint16_t dh = 0u;
         memcpy(&dh, blk, 2u);
         float dw = wh_fp16_to_f32(dh);
+        float dx = xd[b];
+        if (dw == 0.0f || dx == 0.0f) continue;
         const int8_t *wq = (const int8_t *)(blk + 2u);
-        const float *xb = x + (size_t)b * 32u;
+        const int8_t *xb = xq + (size_t)b * 32u;
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
-        float32x4_t vmaxv = vdupq_n_f32(0.0f);
-        for (int j = 0; j < 32; j += 4) {
-            vmaxv = vmaxq_f32(vmaxv, vabsq_f32(vld1q_f32(xb + j)));
-        }
-        float amax = vmaxvq_f32(vmaxv);
-        if (amax == 0.0f || dw == 0.0f) continue;
-        float dx = amax / 127.0f;
-        float inv = 127.0f / amax;
-        int8_t xq[32];
-        for (int j = 0; j < 32; j += 4) {
-            int32x4_t vi = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(xb + j), inv));
-            xq[j + 0] = (int8_t)vgetq_lane_s32(vi, 0);
-            xq[j + 1] = (int8_t)vgetq_lane_s32(vi, 1);
-            xq[j + 2] = (int8_t)vgetq_lane_s32(vi, 2);
-            xq[j + 3] = (int8_t)vgetq_lane_s32(vi, 3);
-        }
         int32x4_t idot = vdupq_n_s32(0);
-        idot = vdotq_s32(idot, vld1q_s8(wq),      vld1q_s8(xq));
-        idot = vdotq_s32(idot, vld1q_s8(wq + 16), vld1q_s8(xq + 16));
+        idot = vdotq_s32(idot, vld1q_s8(wq),      vld1q_s8(xb));
+        idot = vdotq_s32(idot, vld1q_s8(wq + 16), vld1q_s8(xb + 16));
         sum += (float)vaddvq_s32(idot) * (dw * dx);
 #else
-        float bsum = 0.0f;
-        for (int j = 0; j < 32; j++) bsum += (float)wq[j] * xb[j];
-        sum += bsum * dw;
+        int32_t idot = 0;
+        for (int j = 0; j < 32; j++) idot += (int32_t)wq[j] * (int32_t)xb[j];
+        sum += (float)idot * (dw * dx);
 #endif
     }
     return sum;
 }
 
-typedef struct {
-    const WhMat *mat;
-    const float *X;    /* [M, cols] */
-    const float *bias; /* [rows] or NULL */
-    float       *Y;    /* [M, rows] */
-    uint32_t     M;
-    TriPiExecutor *ex;
-} WhGemmTask;
-
-static void wh_gemm_worker(int tid, int nt, void *ctx) {
-    WhGemmTask *t = (WhGemmTask *)ctx;
-    int lo = 0, hi = 0;
-    if (nt <= 1 || !t->ex || !wh_executor_linked()) {
-        lo = 0;
-        hi = (int)t->mat->rows;
-    } else {
-        tripi_executor_split_range(t->ex, tid, nt, (int)t->mat->rows, 1, &lo, &hi);
+/* 4-row-unrolled GEMV inner helpers (M == 1 fast path: 4x X reuse). */
+static inline void wh_dot_f32_4rows(const float * restrict w0, const float * restrict w1,
+                                    const float * restrict w2, const float * restrict w3,
+                                    const float * restrict x, uint32_t n, float out[4]) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+    float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f);
+    float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+    uint32_t k = 0u;
+    for (; k + 8u <= n; k += 8u) {
+        float32x4_t xl = vld1q_f32(x + k);
+        float32x4_t xh = vld1q_f32(x + k + 4u);
+        a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), xl); a1 = vfmaq_f32(a1, vld1q_f32(w0 + k + 4u), xh);
+        b0 = vfmaq_f32(b0, vld1q_f32(w1 + k), xl); b1 = vfmaq_f32(b1, vld1q_f32(w1 + k + 4u), xh);
+        c0 = vfmaq_f32(c0, vld1q_f32(w2 + k), xl); c1 = vfmaq_f32(c1, vld1q_f32(w2 + k + 4u), xh);
+        d0 = vfmaq_f32(d0, vld1q_f32(w3 + k), xl); d1 = vfmaq_f32(d1, vld1q_f32(w3 + k + 4u), xh);
     }
-    const uint32_t cols = t->mat->cols;
-    const uint32_t rows = t->mat->rows;
-    const uint32_t M    = t->M;
-    const size_t q8_rb  = (size_t)(cols / 32u) * 34u;
+    a0 = vaddq_f32(a0, a1); b0 = vaddq_f32(b0, b1);
+    c0 = vaddq_f32(c0, c1); d0 = vaddq_f32(d0, d1);
+    for (; k + 4u <= n; k += 4u) {
+        float32x4_t xv = vld1q_f32(x + k);
+        a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), xv);
+        b0 = vfmaq_f32(b0, vld1q_f32(w1 + k), xv);
+        c0 = vfmaq_f32(c0, vld1q_f32(w2 + k), xv);
+        d0 = vfmaq_f32(d0, vld1q_f32(w3 + k), xv);
+    }
+    float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(b0), s2 = vaddvq_f32(c0), s3 = vaddvq_f32(d0);
+    for (; k < n; k++) {
+        float xv = x[k];
+        s0 += w0[k] * xv; s1 += w1[k] * xv; s2 += w2[k] * xv; s3 += w3[k] * xv;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t k = 0u; k < n; k++) {
+        float xv = x[k];
+        s0 += w0[k] * xv; s1 += w1[k] * xv; s2 += w2[k] * xv; s3 += w3[k] * xv;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+#endif
+}
 
-    for (uint32_t m = 0; m < M; m++) {
-        const float *xm = t->X + (size_t)m * cols;
-        float *ym = t->Y + (size_t)m * rows;
-        if (t->mat->dtype == TRIPI_WHISPER_DTYPE_F32) {
-            for (int r = lo; r < hi; r++) {
-                float v = wh_dot_f32(t->mat->f32 + (size_t)r * cols, xm, cols);
-                ym[r] = t->bias ? (v + t->bias[r]) : v;
-            }
-        } else if (t->mat->dtype == TRIPI_WHISPER_DTYPE_F16) {
-            for (int r = lo; r < hi; r++) {
-                float v = wh_dot_f16_f32(t->mat->f16 + (size_t)r * cols, xm, cols);
-                ym[r] = t->bias ? (v + t->bias[r]) : v;
+static inline void wh_dot_f16_4rows(const uint16_t * restrict w0, const uint16_t * restrict w1,
+                                    const uint16_t * restrict w2, const uint16_t * restrict w3,
+                                    const float * restrict x, uint32_t n, float out[4]) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+    float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f);
+    float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+    uint32_t k = 0u;
+    for (; k + 8u <= n; k += 8u) {
+        float32x4_t xl = vld1q_f32(x + k);
+        float32x4_t xh = vld1q_f32(x + k + 4u);
+        float16x8_t h0 = vld1q_f16((const __fp16 *)(w0 + k));
+        float16x8_t h1 = vld1q_f16((const __fp16 *)(w1 + k));
+        float16x8_t h2 = vld1q_f16((const __fp16 *)(w2 + k));
+        float16x8_t h3 = vld1q_f16((const __fp16 *)(w3 + k));
+        a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(h0)), xl); a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(h0)), xh);
+        b0 = vfmaq_f32(b0, vcvt_f32_f16(vget_low_f16(h1)), xl); b1 = vfmaq_f32(b1, vcvt_f32_f16(vget_high_f16(h1)), xh);
+        c0 = vfmaq_f32(c0, vcvt_f32_f16(vget_low_f16(h2)), xl); c1 = vfmaq_f32(c1, vcvt_f32_f16(vget_high_f16(h2)), xh);
+        d0 = vfmaq_f32(d0, vcvt_f32_f16(vget_low_f16(h3)), xl); d1 = vfmaq_f32(d1, vcvt_f32_f16(vget_high_f16(h3)), xh);
+    }
+    float s0 = vaddvq_f32(vaddq_f32(a0, a1));
+    float s1 = vaddvq_f32(vaddq_f32(b0, b1));
+    float s2 = vaddvq_f32(vaddq_f32(c0, c1));
+    float s3 = vaddvq_f32(vaddq_f32(d0, d1));
+    for (; k < n; k++) {
+        float xv = x[k];
+        s0 += wh_fp16_to_f32(w0[k]) * xv;
+        s1 += wh_fp16_to_f32(w1[k]) * xv;
+        s2 += wh_fp16_to_f32(w2[k]) * xv;
+        s3 += wh_fp16_to_f32(w3[k]) * xv;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t k = 0u; k < n; k++) {
+        float xv = x[k];
+        s0 += wh_fp16_to_f32(w0[k]) * xv;
+        s1 += wh_fp16_to_f32(w1[k]) * xv;
+        s2 += wh_fp16_to_f32(w2[k]) * xv;
+        s3 += wh_fp16_to_f32(w3[k]) * xv;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+#endif
+}
+
+static inline void wh_dot_q8_0_4rows_prequant(const uint8_t * restrict w0,
+                                              const uint8_t * restrict w1,
+                                              const uint8_t * restrict w2,
+                                              const uint8_t * restrict w3,
+                                              const int8_t * restrict xq,
+                                              const float * restrict xd,
+                                              uint32_t nb, float out[4]) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t b = 0u; b < nb; b++) {
+        float dx = xd[b];
+        if (dx == 0.0f) continue;
+        const size_t boff = (size_t)b * 34u;
+        const int8_t *xb  = xq + (size_t)b * 32u;
+        uint16_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+        memcpy(&h0, w0 + boff, 2u); memcpy(&h1, w1 + boff, 2u);
+        memcpy(&h2, w2 + boff, 2u); memcpy(&h3, w3 + boff, 2u);
+        float d0 = wh_fp16_to_f32(h0) * dx;
+        float d1 = wh_fp16_to_f32(h1) * dx;
+        float d2 = wh_fp16_to_f32(h2) * dx;
+        float d3 = wh_fp16_to_f32(h3) * dx;
+        const int8_t *q0 = (const int8_t *)(w0 + boff + 2u);
+        const int8_t *q1 = (const int8_t *)(w1 + boff + 2u);
+        const int8_t *q2 = (const int8_t *)(w2 + boff + 2u);
+        const int8_t *q3 = (const int8_t *)(w3 + boff + 2u);
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+        int8x16_t xl = vld1q_s8(xb);
+        int8x16_t xh = vld1q_s8(xb + 16);
+        int32x4_t i0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q0), xl), vld1q_s8(q0 + 16), xh);
+        int32x4_t i1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q1), xl), vld1q_s8(q1 + 16), xh);
+        int32x4_t i2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q2), xl), vld1q_s8(q2 + 16), xh);
+        int32x4_t i3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(q3), xl), vld1q_s8(q3 + 16), xh);
+        s0 += (float)vaddvq_s32(i0) * d0;
+        s1 += (float)vaddvq_s32(i1) * d1;
+        s2 += (float)vaddvq_s32(i2) * d2;
+        s3 += (float)vaddvq_s32(i3) * d3;
+#else
+        int32_t i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+        for (int j = 0; j < 32; j++) {
+            int32_t xv = (int32_t)xb[j];
+            i0 += (int32_t)q0[j] * xv;
+            i1 += (int32_t)q1[j] * xv;
+            i2 += (int32_t)q2[j] * xv;
+            i3 += (int32_t)q3[j] * xv;
+        }
+        s0 += (float)i0 * d0; s1 += (float)i1 * d1; s2 += (float)i2 * d2; s3 += (float)i3 * d3;
+#endif
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+}
+
+/* ============================================================================
+ * L1/L2-Blocked GEMM (FP32 NEON 8x8, BF16 BFMMLA 8x8, Q8_0 I8MM/SDOT, Portable)
+ * ============================================================================ */
+
+typedef enum {
+    WH_EPI_NONE = 0,
+    WH_EPI_ADD  = 1, /* Y += acc + bias (fused residual add) */
+    WH_EPI_GELU = 2  /* Y  = gelu(acc + bias) (fused FFN FC1 / Conv stem) */
+} WhEpilogue;
+
+/* Blocking constants tuned for Cortex-A720 (64 KiB L1D, 512 KiB private L2/core):
+ * Per-worker working set (FP32):
+ *   packW: NC * KC * 4 = 32 * 256 * 4 = 32 KiB
+ *   packX: MC * KC * 4 = 32 * 256 * 4 = 32 KiB
+ *   y_loc: MB * NC * 4 = 256 * 32 * 4 = 32 KiB
+ *   Total per worker = 96 KiB (<< 512 KiB private L2; 8x8 micro-panels fit in L1D).
+ * Per-worker working set (BF16 BFMMLA):
+ *   packW: NC * KC_BF * 2 = 32 * 512 * 2 = 32 KiB
+ *   packX: MC * KC_BF * 2 = 32 * 512 * 2 = 32 KiB
+ *   y_loc: MB * NC * 4    = 256 * 32 * 4 = 32 KiB
+ *   Total per worker = 96 KiB. */
+#define WH_GEMM_NC     32u
+#define WH_GEMM_MC     32u
+#define WH_GEMM_MB     256u
+#define WH_GEMM_KC_F32 256u
+#define WH_GEMM_KC_BF  512u
+#define WH_GEMM_SLOT_BYTES (128u * 1024u) /* 128 KiB aligned per worker slot */
+
+typedef struct {
+    uint8_t *worker_buf;  /* [n_slots * WH_GEMM_SLOT_BYTES] 64B-aligned */
+    int      n_slots;
+    int8_t  *q8_xq;       /* Reusable pre-quantized X buffer for Q8_0 [cap_xq] */
+    size_t   cap_xq;
+    float   *q8_xd;       /* Reusable pre-quantized X scales [cap_xd] */
+    size_t   cap_xd;
+} WhGemmScratch;
+
+static void wh_gemm_scratch_free(WhGemmScratch *s) {
+    if (!s) return;
+    free(s->worker_buf);
+    free(s->q8_xq);
+    free(s->q8_xd);
+    memset(s, 0, sizeof(*s));
+}
+
+static int wh_gemm_scratch_ensure(WhGemmScratch *s, int n_slots, size_t need_xq, size_t need_xd) {
+    if (n_slots < 1) n_slots = 1;
+    if (n_slots > TRIPI_EXEC_MAX_THREADS) n_slots = TRIPI_EXEC_MAX_THREADS;
+    if (s->n_slots < n_slots || !s->worker_buf) {
+        free(s->worker_buf);
+        s->worker_buf = (uint8_t *)wh_aligned_alloc((size_t)n_slots * WH_GEMM_SLOT_BYTES);
+        if (!s->worker_buf) { s->n_slots = 0; return -1; }
+        s->n_slots = n_slots;
+    }
+    if (need_xq > s->cap_xq) {
+        free(s->q8_xq);
+        s->q8_xq = (int8_t *)wh_aligned_alloc(need_xq);
+        if (!s->q8_xq) { s->cap_xq = 0u; return -1; }
+        s->cap_xq = need_xq;
+    }
+    if (need_xd > s->cap_xd) {
+        free(s->q8_xd);
+        s->q8_xd = (float *)wh_aligned_alloc(need_xd * sizeof(float));
+        if (!s->q8_xd) { s->cap_xd = 0u; return -1; }
+        s->cap_xd = need_xd;
+    }
+    return 0;
+}
+
+static inline void wh_apply_epilogue_row(float * restrict dst, const float * restrict acc,
+                                         const float * restrict bias, uint32_t nc,
+                                         WhEpilogue epi) {
+    uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (epi == WH_EPI_NONE) {
+        if (bias) {
+            for (; j + 4u <= nc; j += 4u) {
+                vst1q_f32(dst + j, vaddq_f32(vld1q_f32(acc + j), vld1q_f32(bias + j)));
             }
         } else {
-            for (int r = lo; r < hi; r++) {
-                float v = wh_dot_q8_0_f32(t->mat->q8_0 + (size_t)r * q8_rb, xm, cols);
-                ym[r] = t->bias ? (v + t->bias[r]) : v;
+            for (; j + 4u <= nc; j += 4u) {
+                vst1q_f32(dst + j, vld1q_f32(acc + j));
+            }
+        }
+    } else if (epi == WH_EPI_ADD) {
+        if (bias) {
+            for (; j + 4u <= nc; j += 4u) {
+                float32x4_t v = vaddq_f32(vld1q_f32(acc + j), vld1q_f32(bias + j));
+                vst1q_f32(dst + j, vaddq_f32(vld1q_f32(dst + j), v));
+            }
+        } else {
+            for (; j + 4u <= nc; j += 4u) {
+                vst1q_f32(dst + j, vaddq_f32(vld1q_f32(dst + j), vld1q_f32(acc + j)));
+            }
+        }
+    } else {
+        if (bias) {
+            for (; j + 4u <= nc; j += 4u) {
+                float32x4_t v = vaddq_f32(vld1q_f32(acc + j), vld1q_f32(bias + j));
+                vst1q_f32(dst + j, wh_gelu_f32x4(v));
+            }
+        } else {
+            for (; j + 4u <= nc; j += 4u) {
+                vst1q_f32(dst + j, wh_gelu_f32x4(vld1q_f32(acc + j)));
+            }
+        }
+    }
+#endif
+    for (; j < nc; j++) {
+        float v = bias ? (acc[j] + bias[j]) : acc[j];
+        if (epi == WH_EPI_ADD) dst[j] += v;
+        else if (epi == WH_EPI_GELU) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            dst[j] = wh_gelu_exact(v);
+#else
+            dst[j] = wh_gelu_fast_f32(v);
+#endif
+        } else {
+            dst[j] = v;
+        }
+    }
+}
+
+/* Pack up to 8 W rows [n0..n0+nr-1, k0..k0+kc-1] into [kc, 8] FP32 (widening F16 once). */
+static void wh_pack_w_f32_nr8(const WhMat *mat, uint32_t n0, uint32_t nr,
+                              uint32_t k0, uint32_t kc, float * restrict dst) {
+    const uint32_t cols = mat->cols;
+    if (mat->dtype == TRIPI_WHISPER_DTYPE_F32) {
+        const float *r[8];
+        for (uint32_t i = 0u; i < nr; i++) r[i] = mat->f32 + (size_t)(n0 + i) * cols + k0;
+        for (uint32_t k = 0u; k < kc; k++) {
+            float *d = dst + (size_t)k * 8u;
+            for (uint32_t i = 0u; i < nr; i++) d[i] = r[i][k];
+            for (uint32_t i = nr; i < 8u; i++) d[i] = 0.0f;
+        }
+    } else {
+        const uint16_t *r[8];
+        for (uint32_t i = 0u; i < nr; i++) r[i] = mat->f16 + (size_t)(n0 + i) * cols + k0;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+        if (nr == 8u) {
+            uint32_t k = 0u;
+            for (; k + 4u <= kc; k += 4u) {
+                float32x4_t f0 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[0] + k)));
+                float32x4_t f1 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[1] + k)));
+                float32x4_t f2 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[2] + k)));
+                float32x4_t f3 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[3] + k)));
+                float32x4_t f4 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[4] + k)));
+                float32x4_t f5 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[5] + k)));
+                float32x4_t f6 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[6] + k)));
+                float32x4_t f7 = vcvt_f32_f16(vld1_f16((const __fp16 *)(r[7] + k)));
+                /* Transpose two 4x4 blocks -> 4 rows of 8 floats */
+                float32x4_t a0 = vtrn1q_f32(f0, f1), a1 = vtrn2q_f32(f0, f1);
+                float32x4_t a2 = vtrn1q_f32(f2, f3), a3 = vtrn2q_f32(f2, f3);
+                float32x4_t b0 = vtrn1q_f32(f4, f5), b1 = vtrn2q_f32(f4, f5);
+                float32x4_t b2 = vtrn1q_f32(f6, f7), b3 = vtrn2q_f32(f6, f7);
+                vst1q_f32(dst + (size_t)(k + 0u) * 8u + 0u, vcombine_f32(vget_low_f32(a0),  vget_low_f32(a2)));
+                vst1q_f32(dst + (size_t)(k + 0u) * 8u + 4u, vcombine_f32(vget_low_f32(b0),  vget_low_f32(b2)));
+                vst1q_f32(dst + (size_t)(k + 1u) * 8u + 0u, vcombine_f32(vget_low_f32(a1),  vget_low_f32(a3)));
+                vst1q_f32(dst + (size_t)(k + 1u) * 8u + 4u, vcombine_f32(vget_low_f32(b1),  vget_low_f32(b3)));
+                vst1q_f32(dst + (size_t)(k + 2u) * 8u + 0u, vcombine_f32(vget_high_f32(a0), vget_high_f32(a2)));
+                vst1q_f32(dst + (size_t)(k + 2u) * 8u + 4u, vcombine_f32(vget_high_f32(b0), vget_high_f32(b2)));
+                vst1q_f32(dst + (size_t)(k + 3u) * 8u + 0u, vcombine_f32(vget_high_f32(a1), vget_high_f32(a3)));
+                vst1q_f32(dst + (size_t)(k + 3u) * 8u + 4u, vcombine_f32(vget_high_f32(b1), vget_high_f32(b3)));
+            }
+            for (; k < kc; k++) {
+                float *d = dst + (size_t)k * 8u;
+                for (uint32_t i = 0u; i < 8u; i++) d[i] = wh_fp16_to_f32(r[i][k]);
+            }
+            return;
+        }
+#endif
+        for (uint32_t k = 0u; k < kc; k++) {
+            float *d = dst + (size_t)k * 8u;
+            for (uint32_t i = 0u; i < nr; i++) d[i] = wh_fp16_to_f32(r[i][k]);
+            for (uint32_t i = nr; i < 8u; i++) d[i] = 0.0f;
+        }
+    }
+}
+
+/* FP32 microkernel: accumulates C[0..mr-1, 0..7] += X[0..mr-1, 0..kc-1] * packW[0..kc-1, 0..7]. */
+static void wh_ukernel_f32_8x8(const float * restrict x_panel, uint32_t x_stride,
+                               const float * restrict w_panel, uint32_t kc,
+                               float * restrict c_buf, uint32_t c_stride,
+                               uint32_t mr, bool first_k) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (mr == 8u) {
+        float32x4_t c00, c01, c10, c11, c20, c21, c30, c31;
+        float32x4_t c40, c41, c50, c51, c60, c61, c70, c71;
+        if (first_k) {
+            c00 = c01 = c10 = c11 = c20 = c21 = c30 = c31 = vdupq_n_f32(0.0f);
+            c40 = c41 = c50 = c51 = c60 = c61 = c70 = c71 = vdupq_n_f32(0.0f);
+        } else {
+            c00 = vld1q_f32(c_buf + (size_t)0 * c_stride);     c01 = vld1q_f32(c_buf + (size_t)0 * c_stride + 4u);
+            c10 = vld1q_f32(c_buf + (size_t)1 * c_stride);     c11 = vld1q_f32(c_buf + (size_t)1 * c_stride + 4u);
+            c20 = vld1q_f32(c_buf + (size_t)2 * c_stride);     c21 = vld1q_f32(c_buf + (size_t)2 * c_stride + 4u);
+            c30 = vld1q_f32(c_buf + (size_t)3 * c_stride);     c31 = vld1q_f32(c_buf + (size_t)3 * c_stride + 4u);
+            c40 = vld1q_f32(c_buf + (size_t)4 * c_stride);     c41 = vld1q_f32(c_buf + (size_t)4 * c_stride + 4u);
+            c50 = vld1q_f32(c_buf + (size_t)5 * c_stride);     c51 = vld1q_f32(c_buf + (size_t)5 * c_stride + 4u);
+            c60 = vld1q_f32(c_buf + (size_t)6 * c_stride);     c61 = vld1q_f32(c_buf + (size_t)6 * c_stride + 4u);
+            c70 = vld1q_f32(c_buf + (size_t)7 * c_stride);     c71 = vld1q_f32(c_buf + (size_t)7 * c_stride + 4u);
+        }
+        const float *x0 = x_panel + (size_t)0 * x_stride;
+        const float *x1 = x_panel + (size_t)1 * x_stride;
+        const float *x2 = x_panel + (size_t)2 * x_stride;
+        const float *x3 = x_panel + (size_t)3 * x_stride;
+        const float *x4 = x_panel + (size_t)4 * x_stride;
+        const float *x5 = x_panel + (size_t)5 * x_stride;
+        const float *x6 = x_panel + (size_t)6 * x_stride;
+        const float *x7 = x_panel + (size_t)7 * x_stride;
+        const float *wp = w_panel;
+        uint32_t k = 0u;
+        for (; k + 4u <= kc; k += 4u) {
+            float32x4_t v0 = vld1q_f32(x0 + k), v1 = vld1q_f32(x1 + k);
+            float32x4_t v2 = vld1q_f32(x2 + k), v3 = vld1q_f32(x3 + k);
+            float32x4_t v4 = vld1q_f32(x4 + k), v5 = vld1q_f32(x5 + k);
+            float32x4_t v6 = vld1q_f32(x6 + k), v7 = vld1q_f32(x7 + k);
+            #define WH_F32_8X8_STEP(LANE) do { \
+                float32x4_t wl = vld1q_f32(wp); \
+                float32x4_t wh = vld1q_f32(wp + 4u); \
+                wp += 8u; \
+                c00 = vfmaq_laneq_f32(c00, wl, v0, LANE); c01 = vfmaq_laneq_f32(c01, wh, v0, LANE); \
+                c10 = vfmaq_laneq_f32(c10, wl, v1, LANE); c11 = vfmaq_laneq_f32(c11, wh, v1, LANE); \
+                c20 = vfmaq_laneq_f32(c20, wl, v2, LANE); c21 = vfmaq_laneq_f32(c21, wh, v2, LANE); \
+                c30 = vfmaq_laneq_f32(c30, wl, v3, LANE); c31 = vfmaq_laneq_f32(c31, wh, v3, LANE); \
+                c40 = vfmaq_laneq_f32(c40, wl, v4, LANE); c41 = vfmaq_laneq_f32(c41, wh, v4, LANE); \
+                c50 = vfmaq_laneq_f32(c50, wl, v5, LANE); c51 = vfmaq_laneq_f32(c51, wh, v5, LANE); \
+                c60 = vfmaq_laneq_f32(c60, wl, v6, LANE); c61 = vfmaq_laneq_f32(c61, wh, v6, LANE); \
+                c70 = vfmaq_laneq_f32(c70, wl, v7, LANE); c71 = vfmaq_laneq_f32(c71, wh, v7, LANE); \
+            } while (0)
+            WH_F32_8X8_STEP(0);
+            WH_F32_8X8_STEP(1);
+            WH_F32_8X8_STEP(2);
+            WH_F32_8X8_STEP(3);
+            #undef WH_F32_8X8_STEP
+        }
+        for (; k < kc; k++) {
+            float32x4_t wl = vld1q_f32(wp), wh = vld1q_f32(wp + 4u);
+            wp += 8u;
+            c00 = vfmaq_n_f32(c00, wl, x0[k]); c01 = vfmaq_n_f32(c01, wh, x0[k]);
+            c10 = vfmaq_n_f32(c10, wl, x1[k]); c11 = vfmaq_n_f32(c11, wh, x1[k]);
+            c20 = vfmaq_n_f32(c20, wl, x2[k]); c21 = vfmaq_n_f32(c21, wh, x2[k]);
+            c30 = vfmaq_n_f32(c30, wl, x3[k]); c31 = vfmaq_n_f32(c31, wh, x3[k]);
+            c40 = vfmaq_n_f32(c40, wl, x4[k]); c41 = vfmaq_n_f32(c41, wh, x4[k]);
+            c50 = vfmaq_n_f32(c50, wl, x5[k]); c51 = vfmaq_n_f32(c51, wh, x5[k]);
+            c60 = vfmaq_n_f32(c60, wl, x6[k]); c61 = vfmaq_n_f32(c61, wh, x6[k]);
+            c70 = vfmaq_n_f32(c70, wl, x7[k]); c71 = vfmaq_n_f32(c71, wh, x7[k]);
+        }
+        vst1q_f32(c_buf + (size_t)0 * c_stride, c00); vst1q_f32(c_buf + (size_t)0 * c_stride + 4u, c01);
+        vst1q_f32(c_buf + (size_t)1 * c_stride, c10); vst1q_f32(c_buf + (size_t)1 * c_stride + 4u, c11);
+        vst1q_f32(c_buf + (size_t)2 * c_stride, c20); vst1q_f32(c_buf + (size_t)2 * c_stride + 4u, c21);
+        vst1q_f32(c_buf + (size_t)3 * c_stride, c30); vst1q_f32(c_buf + (size_t)3 * c_stride + 4u, c31);
+        vst1q_f32(c_buf + (size_t)4 * c_stride, c40); vst1q_f32(c_buf + (size_t)4 * c_stride + 4u, c41);
+        vst1q_f32(c_buf + (size_t)5 * c_stride, c50); vst1q_f32(c_buf + (size_t)5 * c_stride + 4u, c51);
+        vst1q_f32(c_buf + (size_t)6 * c_stride, c60); vst1q_f32(c_buf + (size_t)6 * c_stride + 4u, c61);
+        vst1q_f32(c_buf + (size_t)7 * c_stride, c70); vst1q_f32(c_buf + (size_t)7 * c_stride + 4u, c71);
+        return;
+    }
+    /* Tail mr < 8 */
+    for (uint32_t m = 0u; m < mr; m++) {
+        float32x4_t a0 = first_k ? vdupq_n_f32(0.0f) : vld1q_f32(c_buf + (size_t)m * c_stride);
+        float32x4_t a1 = first_k ? vdupq_n_f32(0.0f) : vld1q_f32(c_buf + (size_t)m * c_stride + 4u);
+        const float *xm = x_panel + (size_t)m * x_stride;
+        const float *wp = w_panel;
+        for (uint32_t k = 0u; k < kc; k++) {
+            a0 = vfmaq_n_f32(a0, vld1q_f32(wp), xm[k]);
+            a1 = vfmaq_n_f32(a1, vld1q_f32(wp + 4u), xm[k]);
+            wp += 8u;
+        }
+        vst1q_f32(c_buf + (size_t)m * c_stride, a0);
+        vst1q_f32(c_buf + (size_t)m * c_stride + 4u, a1);
+    }
+#else
+    for (uint32_t m = 0u; m < mr; m++) {
+        float *cm = c_buf + (size_t)m * c_stride;
+        float acc[8];
+        if (first_k) {
+            for (int j = 0; j < 8; j++) acc[j] = 0.0f;
+        } else {
+            for (int j = 0; j < 8; j++) acc[j] = cm[j];
+        }
+        const float *xm = x_panel + (size_t)m * x_stride;
+        const float *wp = w_panel;
+        for (uint32_t k = 0u; k < kc; k++) {
+            float xv = xm[k];
+            for (int j = 0; j < 8; j++) acc[j] += wp[j] * xv;
+            wp += 8u;
+        }
+        for (int j = 0; j < 8; j++) cm[j] = acc[j];
+    }
+#endif
+}
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+/* Pack up to 8 W rows into BFMMLA-ready [nk4][4 row-pairs x 8 bf16] (zero vcombine in K-loop!). */
+static void wh_pack_w_bf16_nr8(const WhMat *mat, uint32_t n0, uint32_t nr,
+                               uint32_t k0, uint32_t kc, bfloat16_t * restrict dst) {
+    const uint32_t cols = mat->cols;
+    const uint32_t nk4  = (kc + 3u) / 4u;
+    if (mat->dtype == TRIPI_WHISPER_DTYPE_F32) {
+        for (uint32_t p = 0u; p < 4u; p++) {
+            uint32_t r0 = p * 2u, r1 = r0 + 1u;
+            const float *p0 = (r0 < nr) ? (mat->f32 + (size_t)(n0 + r0) * cols + k0) : NULL;
+            const float *p1 = (r1 < nr) ? (mat->f32 + (size_t)(n0 + r1) * cols + k0) : NULL;
+            uint32_t g = 0u;
+            for (; g * 4u + 4u <= kc; g++) {
+                float32x4_t v0 = p0 ? vld1q_f32(p0 + g * 4u) : vdupq_n_f32(0.0f);
+                float32x4_t v1 = p1 ? vld1q_f32(p1 + g * 4u) : vdupq_n_f32(0.0f);
+                bfloat16x8_t bf = vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(v0), v1);
+                vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, bf);
+            }
+            if (g < nk4) {
+                float t0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float t1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                uint32_t rem = kc - g * 4u;
+                for (uint32_t i = 0u; i < rem; i++) {
+                    if (p0) t0[i] = p0[g * 4u + i];
+                    if (p1) t1[i] = p1[g * 4u + i];
+                }
+                bfloat16x8_t bf = vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(vld1q_f32(t0)), vld1q_f32(t1));
+                vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, bf);
+            }
+        }
+    } else {
+        for (uint32_t p = 0u; p < 4u; p++) {
+            uint32_t r0 = p * 2u, r1 = r0 + 1u;
+            const uint16_t *p0 = (r0 < nr) ? (mat->f16 + (size_t)(n0 + r0) * cols + k0) : NULL;
+            const uint16_t *p1 = (r1 < nr) ? (mat->f16 + (size_t)(n0 + r1) * cols + k0) : NULL;
+            uint32_t g = 0u;
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+            for (; g * 4u + 4u <= kc; g++) {
+                float32x4_t v0 = p0 ? vcvt_f32_f16(vld1_f16((const __fp16 *)(p0 + g * 4u))) : vdupq_n_f32(0.0f);
+                float32x4_t v1 = p1 ? vcvt_f32_f16(vld1_f16((const __fp16 *)(p1 + g * 4u))) : vdupq_n_f32(0.0f);
+                bfloat16x8_t bf = vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(v0), v1);
+                vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, bf);
+            }
+#endif
+            for (; g < nk4; g++) {
+                float t0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float t1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                uint32_t rem = (g * 4u + 4u <= kc) ? 4u : (kc - g * 4u);
+                for (uint32_t i = 0u; i < rem; i++) {
+                    if (p0) t0[i] = wh_fp16_to_f32(p0[g * 4u + i]);
+                    if (p1) t1[i] = wh_fp16_to_f32(p1[g * 4u + i]);
+                }
+                bfloat16x8_t bf = vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(vld1q_f32(t0)), vld1q_f32(t1));
+                vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, bf);
             }
         }
     }
 }
 
-static void wh_gemm(TriPiExecutor *ex, const WhMat *mat, const float *X, uint32_t M,
-                    const float *bias, float *Y) {
+/* Pack up to 8 X rows into BFMMLA-ready [nk4][4 row-pairs x 8 bf16]. */
+static void wh_pack_x_bf16_mr8(const float * restrict X, size_t x_stride,
+                               uint32_t m0, uint32_t mr,
+                               uint32_t k0, uint32_t kc, bfloat16_t * restrict dst) {
+    const uint32_t nk4 = (kc + 3u) / 4u;
+    for (uint32_t p = 0u; p < 4u; p++) {
+        uint32_t r0 = p * 2u, r1 = r0 + 1u;
+        const float *p0 = (r0 < mr) ? (X + (size_t)(m0 + r0) * x_stride + k0) : NULL;
+        const float *p1 = (r1 < mr) ? (X + (size_t)(m0 + r1) * x_stride + k0) : NULL;
+        uint32_t g = 0u;
+        for (; g * 4u + 4u <= kc; g++) {
+            float32x4_t v0 = p0 ? vld1q_f32(p0 + g * 4u) : vdupq_n_f32(0.0f);
+            float32x4_t v1 = p1 ? vld1q_f32(p1 + g * 4u) : vdupq_n_f32(0.0f);
+            bfloat16x8_t bf = vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(v0), v1);
+            vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, bf);
+        }
+        if (g < nk4) {
+            float t0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float t1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            uint32_t rem = kc - g * 4u;
+            for (uint32_t i = 0u; i < rem; i++) {
+                if (p0) t0[i] = p0[g * 4u + i];
+                if (p1) t1[i] = p1[g * 4u + i];
+            }
+            bfloat16x8_t bf = vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(vld1q_f32(t0)), vld1q_f32(t1));
+            vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, bf);
+        }
+    }
+}
+
+/* 8x8 BFMMLA microkernel: 8 loads -> 16 vbfmmlaq_f32 (256 FLOPs) per k+=4 step. */
+static void wh_ukernel_bf16_8x8(const bfloat16_t * restrict x_panel,
+                                const bfloat16_t * restrict w_panel,
+                                uint32_t nk4, float * restrict c_buf,
+                                uint32_t c_stride, uint32_t mr, bool first_k) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+    const bfloat16_t *wp = w_panel;
+    const bfloat16_t *xp = x_panel;
+    for (uint32_t g = 0u; g < nk4; g++) {
+        bfloat16x8_t w0 = vld1q_bf16(wp + 0u),  w1 = vld1q_bf16(wp + 8u);
+        bfloat16x8_t w2 = vld1q_bf16(wp + 16u), w3 = vld1q_bf16(wp + 24u);
+        bfloat16x8_t x0 = vld1q_bf16(xp + 0u),  x1 = vld1q_bf16(xp + 8u);
+        bfloat16x8_t x2 = vld1q_bf16(xp + 16u), x3 = vld1q_bf16(xp + 24u);
+        wp += 32u;
+        xp += 32u;
+        c00 = vbfmmlaq_f32(c00, w0, x0); c01 = vbfmmlaq_f32(c01, w0, x1);
+        c02 = vbfmmlaq_f32(c02, w0, x2); c03 = vbfmmlaq_f32(c03, w0, x3);
+        c10 = vbfmmlaq_f32(c10, w1, x0); c11 = vbfmmlaq_f32(c11, w1, x1);
+        c12 = vbfmmlaq_f32(c12, w1, x2); c13 = vbfmmlaq_f32(c13, w1, x3);
+        c20 = vbfmmlaq_f32(c20, w2, x0); c21 = vbfmmlaq_f32(c21, w2, x1);
+        c22 = vbfmmlaq_f32(c22, w2, x2); c23 = vbfmmlaq_f32(c23, w2, x3);
+        c30 = vbfmmlaq_f32(c30, w3, x0); c31 = vbfmmlaq_f32(c31, w3, x1);
+        c32 = vbfmmlaq_f32(c32, w3, x2); c33 = vbfmmlaq_f32(c33, w3, x3);
+    }
+
+    /* Transpose 2x2 BFMMLA outputs [w0x0, w0x1, w1x0, w1x1] into row-major c_buf[m, n] */
+    float32x4_t acc[4][4] = {
+        { c00, c10, c20, c30 }, /* x-pair 0 (rows m=0,1) across w-pairs 0..3 */
+        { c01, c11, c21, c31 }, /* x-pair 1 (rows m=2,3) */
+        { c02, c12, c22, c32 }, /* x-pair 2 (rows m=4,5) */
+        { c03, c13, c23, c33 }  /* x-pair 3 (rows m=6,7) */
+    };
+    for (uint32_t xp_i = 0u; xp_i < 4u; xp_i++) {
+        uint32_t m_even = xp_i * 2u;
+        if (m_even >= mr) break;
+        /* For each w-pair j, acc[xp_i][j] = [w(2j)m0, w(2j)m1, w(2j+1)m0, w(2j+1)m1] */
+        float32x4_t p0 = acc[xp_i][0], p1 = acc[xp_i][1];
+        float32x4_t p2 = acc[xp_i][2], p3 = acc[xp_i][3];
+        /* Even-m lane extraction: [p0[0], p0[2], p1[0], p1[2]] and [p2[0], p2[2], p3[0], p3[2]] */
+        float32x4_t m0_lo = vuzp1q_f32(p0, p1);
+        float32x4_t m0_hi = vuzp1q_f32(p2, p3);
+        float *cm0 = c_buf + (size_t)m_even * c_stride;
+        if (first_k) {
+            vst1q_f32(cm0,      m0_lo);
+            vst1q_f32(cm0 + 4u, m0_hi);
+        } else {
+            vst1q_f32(cm0,      vaddq_f32(vld1q_f32(cm0),      m0_lo));
+            vst1q_f32(cm0 + 4u, vaddq_f32(vld1q_f32(cm0 + 4u), m0_hi));
+        }
+        if (m_even + 1u < mr) {
+            float32x4_t m1_lo = vuzp2q_f32(p0, p1);
+            float32x4_t m1_hi = vuzp2q_f32(p2, p3);
+            float *cm1 = c_buf + (size_t)(m_even + 1u) * c_stride;
+            if (first_k) {
+                vst1q_f32(cm1,      m1_lo);
+                vst1q_f32(cm1 + 4u, m1_hi);
+            } else {
+                vst1q_f32(cm1,      vaddq_f32(vld1q_f32(cm1),      m1_lo));
+                vst1q_f32(cm1 + 4u, vaddq_f32(vld1q_f32(cm1 + 4u), m1_hi));
+            }
+        }
+    }
+}
+#endif /* __ARM_FEATURE_BF16_VECTOR_ARITHMETIC */
+
+typedef struct {
+    const float   *X;
+    size_t         x_stride;
+    uint32_t       M;
+    uint32_t       cols;
+    int8_t        *xq;
+    float         *xd;
+    TriPiExecutor *ex;
+} WhQuantXTask;
+
+static void wh_quant_x_worker(int tid, int nt, void *ctx) {
+    WhQuantXTask *t = (WhQuantXTask *)ctx;
+    int lo = 0, hi = (int)t->M;
+    if (nt > 1 && t->ex && wh_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)t->M, 1, &lo, &hi);
+    }
+    const uint32_t cols = t->cols;
+    const uint32_t nb   = cols / 32u;
+    for (int m = lo; m < hi; m++) {
+        wh_quant_row_q8_0(t->X + (size_t)m * t->x_stride, cols,
+                          t->xq + (size_t)m * cols,
+                          t->xd + (size_t)m * nb);
+    }
+}
+
+typedef struct {
+    const WhMat   *mat;
+    const float   *X;          /* [M, x_stride] */
+    size_t         x_stride;
+    const float   *bias;       /* [rows] or NULL */
+    float         *Y;          /* [M, rows] */
+    uint32_t       M;
+    WhEpilogue     epi;
+    bool           use_bf16;
+    uint8_t       *worker_buf; /* [scratch_slots * WH_GEMM_SLOT_BYTES] or NULL */
+    int            scratch_slots;
+    const int8_t  *q8_xq;      /* [M, cols] when Q8_0 */
+    const float   *q8_xd;      /* [M, cols/32] when Q8_0 */
+    TriPiExecutor *ex;
+} WhGemmTask;
+
+static void wh_gemm_q8_block(const WhGemmTask *t, int lo, int hi) {
+    const uint32_t cols = t->mat->cols;
+    const uint32_t rows = t->mat->rows;
+    const uint32_t M    = t->M;
+    const uint32_t nb   = cols / 32u;
+    const size_t   rb   = (size_t)nb * 34u;
+    const uint8_t *W    = t->mat->q8_0;
+    const int8_t  *XQ   = t->q8_xq;
+    const float   *XD   = t->q8_xd;
+
+    for (uint32_t m0 = 0u; m0 < M; m0 += 4u) {
+        uint32_t mr = (M - m0 < 4u) ? (M - m0) : 4u;
+        int r = lo;
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
+        if (mr == 4u) {
+            const int8_t *xm0 = XQ + (size_t)(m0 + 0u) * cols;
+            const int8_t *xm1 = XQ + (size_t)(m0 + 1u) * cols;
+            const int8_t *xm2 = XQ + (size_t)(m0 + 2u) * cols;
+            const int8_t *xm3 = XQ + (size_t)(m0 + 3u) * cols;
+            const float  *xd0 = XD + (size_t)(m0 + 0u) * nb;
+            const float  *xd1 = XD + (size_t)(m0 + 1u) * nb;
+            const float  *xd2 = XD + (size_t)(m0 + 2u) * nb;
+            const float  *xd3 = XD + (size_t)(m0 + 3u) * nb;
+            for (; r + 4 <= hi; r += 4) {
+                const uint8_t *wr0 = W + (size_t)(r + 0) * rb;
+                const uint8_t *wr1 = W + (size_t)(r + 1) * rb;
+                const uint8_t *wr2 = W + (size_t)(r + 2) * rb;
+                const uint8_t *wr3 = W + (size_t)(r + 3) * rb;
+                float32x4_t f00 = vdupq_n_f32(0.0f), f01 = vdupq_n_f32(0.0f);
+                float32x4_t f10 = vdupq_n_f32(0.0f), f11 = vdupq_n_f32(0.0f);
+                for (uint32_t b = 0u; b < nb; b++) {
+                    const size_t bo = (size_t)b * 34u;
+                    uint16_t h0 = 0u, h1 = 0u, h2 = 0u, h3 = 0u;
+                    memcpy(&h0, wr0 + bo, 2u); memcpy(&h1, wr1 + bo, 2u);
+                    memcpy(&h2, wr2 + bo, 2u); memcpy(&h3, wr3 + bo, 2u);
+                    float dw0 = wh_fp16_to_f32(h0), dw1 = wh_fp16_to_f32(h1);
+                    float dw2 = wh_fp16_to_f32(h2), dw3 = wh_fp16_to_f32(h3);
+                    const int8_t *q0 = (const int8_t *)(wr0 + bo + 2u);
+                    const int8_t *q1 = (const int8_t *)(wr1 + bo + 2u);
+                    const int8_t *q2 = (const int8_t *)(wr2 + bo + 2u);
+                    const int8_t *q3 = (const int8_t *)(wr3 + bo + 2u);
+                    const size_t xo  = (size_t)b * 32u;
+                    int32x4_t i00 = vdupq_n_s32(0), i01 = vdupq_n_s32(0);
+                    int32x4_t i10 = vdupq_n_s32(0), i11 = vdupq_n_s32(0);
+                    for (uint32_t c = 0u; c < 32u; c += 8u) {
+                        int8x16_t w01 = vcombine_s8(vld1_s8(q0 + c), vld1_s8(q1 + c));
+                        int8x16_t w23 = vcombine_s8(vld1_s8(q2 + c), vld1_s8(q3 + c));
+                        int8x16_t x01 = vcombine_s8(vld1_s8(xm0 + xo + c), vld1_s8(xm1 + xo + c));
+                        int8x16_t x23 = vcombine_s8(vld1_s8(xm2 + xo + c), vld1_s8(xm3 + xo + c));
+                        i00 = vmmlaq_s32(i00, w01, x01);
+                        i01 = vmmlaq_s32(i01, w01, x23);
+                        i10 = vmmlaq_s32(i10, w23, x01);
+                        i11 = vmmlaq_s32(i11, w23, x23);
+                    }
+                    float s01_a[4] = { dw0 * xd0[b], dw0 * xd1[b], dw1 * xd0[b], dw1 * xd1[b] };
+                    float s01_b[4] = { dw0 * xd2[b], dw0 * xd3[b], dw1 * xd2[b], dw1 * xd3[b] };
+                    float s23_a[4] = { dw2 * xd0[b], dw2 * xd1[b], dw3 * xd0[b], dw3 * xd1[b] };
+                    float s23_b[4] = { dw2 * xd2[b], dw2 * xd3[b], dw3 * xd2[b], dw3 * xd3[b] };
+                    f00 = vfmaq_f32(f00, vcvtq_f32_s32(i00), vld1q_f32(s01_a));
+                    f01 = vfmaq_f32(f01, vcvtq_f32_s32(i01), vld1q_f32(s01_b));
+                    f10 = vfmaq_f32(f10, vcvtq_f32_s32(i10), vld1q_f32(s23_a));
+                    f11 = vfmaq_f32(f11, vcvtq_f32_s32(i11), vld1q_f32(s23_b));
+                }
+                float o0[4] = { vgetq_lane_f32(f00, 0), vgetq_lane_f32(f00, 2), vgetq_lane_f32(f10, 0), vgetq_lane_f32(f10, 2) };
+                float o1[4] = { vgetq_lane_f32(f00, 1), vgetq_lane_f32(f00, 3), vgetq_lane_f32(f10, 1), vgetq_lane_f32(f10, 3) };
+                float o2[4] = { vgetq_lane_f32(f01, 0), vgetq_lane_f32(f01, 2), vgetq_lane_f32(f11, 0), vgetq_lane_f32(f11, 2) };
+                float o3[4] = { vgetq_lane_f32(f01, 1), vgetq_lane_f32(f01, 3), vgetq_lane_f32(f11, 1), vgetq_lane_f32(f11, 3) };
+                const float *br = t->bias ? (t->bias + r) : NULL;
+                wh_apply_epilogue_row(t->Y + (size_t)(m0 + 0u) * rows + r, o0, br, 4u, t->epi);
+                wh_apply_epilogue_row(t->Y + (size_t)(m0 + 1u) * rows + r, o1, br, 4u, t->epi);
+                wh_apply_epilogue_row(t->Y + (size_t)(m0 + 2u) * rows + r, o2, br, 4u, t->epi);
+                wh_apply_epilogue_row(t->Y + (size_t)(m0 + 3u) * rows + r, o3, br, 4u, t->epi);
+            }
+        }
+#endif
+        for (uint32_t mi = 0u; mi < mr; mi++) {
+            uint32_t m = m0 + mi;
+            const int8_t *xm = XQ + (size_t)m * cols;
+            const float  *xd = XD + (size_t)m * nb;
+            float *ym = t->Y + (size_t)m * rows;
+            int rr = r;
+            for (; rr + 4 <= hi; rr += 4) {
+                float o4[4];
+                wh_dot_q8_0_4rows_prequant(W + (size_t)(rr + 0) * rb, W + (size_t)(rr + 1) * rb,
+                                           W + (size_t)(rr + 2) * rb, W + (size_t)(rr + 3) * rb,
+                                           xm, xd, nb, o4);
+                wh_apply_epilogue_row(ym + rr, o4, t->bias ? (t->bias + rr) : NULL, 4u, t->epi);
+            }
+            for (; rr < hi; rr++) {
+                float v = wh_dot_q8_0_prequant(W + (size_t)rr * rb, xm, xd, nb);
+                wh_apply_epilogue_row(ym + rr, &v, t->bias ? (t->bias + rr) : NULL, 1u, t->epi);
+            }
+        }
+    }
+}
+
+static void wh_gemm_worker(int tid, int nt, void *ctx) {
+    WhGemmTask *t = (WhGemmTask *)ctx;
+    int lo = 0, hi = (int)t->mat->rows;
+    if (nt > 1 && t->ex && wh_executor_linked()) {
+        int align = (t->M >= 2u && t->mat->rows >= 8u) ? 8 : 4;
+        if ((int)t->mat->rows < align * nt) align = 1;
+        tripi_executor_split_range(t->ex, tid, nt, (int)t->mat->rows, align, &lo, &hi);
+    }
+    if (lo >= hi) return;
+
+    const uint32_t cols = t->mat->cols;
+    const uint32_t rows = t->mat->rows;
+    const uint32_t M    = t->M;
+
+    /* Fast path 1: M == 1 (4-row-unrolled GEMV; Q8_0 uses pre-quantized X). */
+    if (M == 1u) {
+        const float *xm = t->X;
+        float *ym = t->Y;
+        if (t->mat->dtype == TRIPI_WHISPER_DTYPE_F32) {
+            int r = lo;
+            for (; r + 4 <= hi; r += 4) {
+                float o4[4];
+                wh_dot_f32_4rows(t->mat->f32 + (size_t)(r + 0) * cols,
+                                 t->mat->f32 + (size_t)(r + 1) * cols,
+                                 t->mat->f32 + (size_t)(r + 2) * cols,
+                                 t->mat->f32 + (size_t)(r + 3) * cols, xm, cols, o4);
+                wh_apply_epilogue_row(ym + r, o4, t->bias ? (t->bias + r) : NULL, 4u, t->epi);
+            }
+            for (; r < hi; r++) {
+                float v = wh_dot_f32(t->mat->f32 + (size_t)r * cols, xm, cols);
+                wh_apply_epilogue_row(ym + r, &v, t->bias ? (t->bias + r) : NULL, 1u, t->epi);
+            }
+        } else if (t->mat->dtype == TRIPI_WHISPER_DTYPE_F16) {
+            int r = lo;
+            for (; r + 4 <= hi; r += 4) {
+                float o4[4];
+                wh_dot_f16_4rows(t->mat->f16 + (size_t)(r + 0) * cols,
+                                 t->mat->f16 + (size_t)(r + 1) * cols,
+                                 t->mat->f16 + (size_t)(r + 2) * cols,
+                                 t->mat->f16 + (size_t)(r + 3) * cols, xm, cols, o4);
+                wh_apply_epilogue_row(ym + r, o4, t->bias ? (t->bias + r) : NULL, 4u, t->epi);
+            }
+            for (; r < hi; r++) {
+                float v = wh_dot_f16_f32(t->mat->f16 + (size_t)r * cols, xm, cols);
+                wh_apply_epilogue_row(ym + r, &v, t->bias ? (t->bias + r) : NULL, 1u, t->epi);
+            }
+        } else {
+            const uint32_t nb = cols / 32u;
+            const size_t rb = (size_t)nb * 34u;
+            int r = lo;
+            for (; r + 4 <= hi; r += 4) {
+                float o4[4];
+                wh_dot_q8_0_4rows_prequant(t->mat->q8_0 + (size_t)(r + 0) * rb,
+                                           t->mat->q8_0 + (size_t)(r + 1) * rb,
+                                           t->mat->q8_0 + (size_t)(r + 2) * rb,
+                                           t->mat->q8_0 + (size_t)(r + 3) * rb,
+                                           t->q8_xq, t->q8_xd, nb, o4);
+                wh_apply_epilogue_row(ym + r, o4, t->bias ? (t->bias + r) : NULL, 4u, t->epi);
+            }
+            for (; r < hi; r++) {
+                float v = wh_dot_q8_0_prequant(t->mat->q8_0 + (size_t)r * rb, t->q8_xq, t->q8_xd, nb);
+                wh_apply_epilogue_row(ym + r, &v, t->bias ? (t->bias + r) : NULL, 1u, t->epi);
+            }
+        }
+        return;
+    }
+
+    /* Fast path 2: Q8_0 blocked GEMM (hoisted X quant + I8MM SMMLA / SDOT). */
+    if (t->mat->dtype == TRIPI_WHISPER_DTYPE_Q8_0) {
+        wh_gemm_q8_block(t, lo, hi);
+        return;
+    }
+
+    /* Fast path 3: L1/L2-blocked GEMM for F32/F16 (BFMMLA Tier 3 or FP32 NEON Tier 2). */
+    uint8_t *slot_mem = NULL;
+    uint8_t *owned_slot = NULL;
+    if (t->worker_buf && tid >= 0 && tid < t->scratch_slots) {
+        slot_mem = t->worker_buf + (size_t)tid * WH_GEMM_SLOT_BYTES;
+    } else {
+        /* Fallback only if thread count grew dynamically past pre-allocated slots */
+        owned_slot = (uint8_t *)wh_aligned_alloc(WH_GEMM_SLOT_BYTES);
+        slot_mem = owned_slot;
+    }
+
+    if (!slot_mem) {
+        /* Allocation-free safe scalar fallback (never silent corruption) */
+        for (uint32_t m = 0u; m < M; m++) {
+            const float *xm = t->X + (size_t)m * t->x_stride;
+            float *ym = t->Y + (size_t)m * rows;
+            for (int r = lo; r < hi; r++) {
+                float v = (t->mat->dtype == TRIPI_WHISPER_DTYPE_F32)
+                              ? wh_dot_f32(t->mat->f32 + (size_t)r * cols, xm, cols)
+                              : wh_dot_f16_f32(t->mat->f16 + (size_t)r * cols, xm, cols);
+                wh_apply_epilogue_row(ym + r, &v, t->bias ? (t->bias + r) : NULL, 1u, t->epi);
+            }
+        }
+        return;
+    }
+
+    /* Partition 128 KiB slot: [0..32K) packW, [32K..64K) packX, [64K..96K) y_local */
+    void  *pack_w_raw = slot_mem;
+    void  *pack_x_raw = slot_mem + 32u * 1024u;
+    float *y_local    = (float *)(slot_mem + 64u * 1024u);
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if (t->use_bf16 && M >= 8u && cols >= 32u) {
+        bfloat16_t *pack_w = (bfloat16_t *)pack_w_raw;
+        bfloat16_t *pack_x = (bfloat16_t *)pack_x_raw;
+        for (uint32_t m_out = 0u; m_out < M; m_out += WH_GEMM_MB) {
+            uint32_t mb = (M - m_out < WH_GEMM_MB) ? (M - m_out) : WH_GEMM_MB;
+            for (uint32_t n0 = (uint32_t)lo; n0 < (uint32_t)hi; n0 += WH_GEMM_NC) {
+                uint32_t nc = ((uint32_t)hi - n0 < WH_GEMM_NC) ? ((uint32_t)hi - n0) : WH_GEMM_NC;
+                uint32_t nc_pad = (nc + 7u) & ~7u; /* <= WH_GEMM_NC (32) */
+                for (uint32_t k0 = 0u; k0 < cols; k0 += WH_GEMM_KC_BF) {
+                    uint32_t kc = (cols - k0 < WH_GEMM_KC_BF) ? (cols - k0) : WH_GEMM_KC_BF;
+                    uint32_t nk4 = (kc + 3u) / 4u;
+                    const size_t w_strip_elems = (size_t)nk4 * 32u;
+                    for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                        uint32_t nr = (nc - nr_off < 8u) ? (nc - nr_off) : 8u;
+                        wh_pack_w_bf16_nr8(t->mat, n0 + nr_off, nr, k0, kc,
+                                           pack_w + (size_t)(nr_off / 8u) * w_strip_elems);
+                    }
+                    bool first_k = (k0 == 0u);
+                    for (uint32_t mc_off = 0u; mc_off < mb; mc_off += WH_GEMM_MC) {
+                        uint32_t mc = (mb - mc_off < WH_GEMM_MC) ? (mb - mc_off) : WH_GEMM_MC;
+                        for (uint32_t mr_off = 0u; mr_off < mc; mr_off += 8u) {
+                            uint32_t mr = (mc - mr_off < 8u) ? (mc - mr_off) : 8u;
+                            wh_pack_x_bf16_mr8(t->X, t->x_stride, m_out + mc_off + mr_off, mr,
+                                               k0, kc, pack_x + (size_t)(mr_off / 8u) * w_strip_elems);
+                        }
+                        for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                            const bfloat16_t *wp = pack_w + (size_t)(nr_off / 8u) * w_strip_elems;
+                            for (uint32_t mr_off = 0u; mr_off < mc; mr_off += 8u) {
+                                uint32_t mr = (mc - mr_off < 8u) ? (mc - mr_off) : 8u;
+                                const bfloat16_t *xp = pack_x + (size_t)(mr_off / 8u) * w_strip_elems;
+                                float *cb = y_local + (size_t)(mc_off + mr_off) * nc_pad + nr_off;
+                                wh_ukernel_bf16_8x8(xp, wp, nk4, cb, nc_pad, mr, first_k);
+                            }
+                        }
+                    }
+                }
+                const float *bn = t->bias ? (t->bias + n0) : NULL;
+                for (uint32_t mi = 0u; mi < mb; mi++) {
+                    wh_apply_epilogue_row(t->Y + (size_t)(m_out + mi) * rows + n0,
+                                          y_local + (size_t)mi * nc_pad, bn, nc, t->epi);
+                }
+            }
+        }
+        free(owned_slot);
+        return;
+    }
+#endif
+
+    /* Tier 2 FP32 L1/L2-blocked GEMM (exact FP32 arithmetic for both F32 and F16 weights). */
+    float *pack_w = (float *)pack_w_raw;
+    float *pack_x = (float *)pack_x_raw;
+    for (uint32_t m_out = 0u; m_out < M; m_out += WH_GEMM_MB) {
+        uint32_t mb = (M - m_out < WH_GEMM_MB) ? (M - m_out) : WH_GEMM_MB;
+        for (uint32_t n0 = (uint32_t)lo; n0 < (uint32_t)hi; n0 += WH_GEMM_NC) {
+            uint32_t nc = ((uint32_t)hi - n0 < WH_GEMM_NC) ? ((uint32_t)hi - n0) : WH_GEMM_NC;
+            uint32_t nc_pad = (nc + 7u) & ~7u;
+            for (uint32_t k0 = 0u; k0 < cols; k0 += WH_GEMM_KC_F32) {
+                uint32_t kc = (cols - k0 < WH_GEMM_KC_F32) ? (cols - k0) : WH_GEMM_KC_F32;
+                const size_t w_strip = (size_t)kc * 8u;
+                for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                    uint32_t nr = (nc - nr_off < 8u) ? (nc - nr_off) : 8u;
+                    wh_pack_w_f32_nr8(t->mat, n0 + nr_off, nr, k0, kc,
+                                      pack_w + (size_t)(nr_off / 8u) * w_strip);
+                }
+                bool first_k = (k0 == 0u);
+                for (uint32_t mc_off = 0u; mc_off < mb; mc_off += WH_GEMM_MC) {
+                    uint32_t mc = (mb - mc_off < WH_GEMM_MC) ? (mb - mc_off) : WH_GEMM_MC;
+                    for (uint32_t mi = 0u; mi < mc; mi++) {
+                        memcpy(pack_x + (size_t)mi * kc,
+                               t->X + (size_t)(m_out + mc_off + mi) * t->x_stride + k0,
+                               (size_t)kc * sizeof(float));
+                    }
+                    for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                        const float *wp = pack_w + (size_t)(nr_off / 8u) * w_strip;
+                        for (uint32_t mr_off = 0u; mr_off < mc; mr_off += 8u) {
+                            uint32_t mr = (mc - mr_off < 8u) ? (mc - mr_off) : 8u;
+                            wh_ukernel_f32_8x8(pack_x + (size_t)mr_off * kc, kc, wp, kc,
+                                               y_local + (size_t)(mc_off + mr_off) * nc_pad + nr_off,
+                                               nc_pad, mr, first_k);
+                        }
+                    }
+                }
+            }
+            const float *bn = t->bias ? (t->bias + n0) : NULL;
+            for (uint32_t mi = 0u; mi < mb; mi++) {
+                wh_apply_epilogue_row(t->Y + (size_t)(m_out + mi) * rows + n0,
+                                      y_local + (size_t)mi * nc_pad, bn, nc, t->epi);
+            }
+        }
+    }
+    free(owned_slot);
+}
+
+static void wh_gemm_ex(TriPiExecutor *ex, const WhMat *mat, const float *X, size_t x_stride,
+                       uint32_t M, const float *bias, float *Y, WhEpilogue epi,
+                       bool use_bf16, WhGemmScratch *scratch) {
+    if (!mat || !X || !Y || M == 0u || mat->rows == 0u || mat->cols == 0u) return;
+
+    const bool use_par = (ex && wh_executor_linked() &&
+                          tripi_executor_get_active_threads(ex) > 1 &&
+                          (uint64_t)M * (uint64_t)mat->rows * (uint64_t)mat->cols >= 32768ULL);
+    int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+
+    WhGemmScratch local_s;
+    memset(&local_s, 0, sizeof(local_s));
+    int8_t stack_xq[4096];
+    float  stack_xd[128];
+
+    const int8_t *xq_ptr = NULL;
+    const float  *xd_ptr = NULL;
+    uint8_t      *wbuf   = NULL;
+    int           wslots = 0;
+
+    if (mat->dtype == TRIPI_WHISPER_DTYPE_Q8_0) {
+        size_t need_xq = (size_t)M * mat->cols;
+        size_t need_xd = (size_t)M * (mat->cols / 32u);
+        if (M == 1u && need_xq <= sizeof(stack_xq) && need_xd <= 128u) {
+            wh_quant_row_q8_0(X, mat->cols, stack_xq, stack_xd);
+            xq_ptr = stack_xq;
+            xd_ptr = stack_xd;
+        } else {
+            WhGemmScratch *use_s = scratch ? scratch : &local_s;
+            if (wh_gemm_scratch_ensure(use_s, 1, need_xq, need_xd) != 0) {
+                /* Low-memory safe fallback: quantize row-by-row on stack or dot directly */
+                for (uint32_t m = 0u; m < M; m++) {
+                    const float *xm = X + (size_t)m * x_stride;
+                    float *ym = Y + (size_t)m * mat->rows;
+                    const size_t rb = (size_t)(mat->cols / 32u) * 34u;
+                    for (uint32_t r = 0u; r < mat->rows; r++) {
+                        float v = 0.0f;
+                        const uint8_t *wr = mat->q8_0 + (size_t)r * rb;
+                        for (uint32_t b = 0u; b < mat->cols / 32u; b++) {
+                            const uint8_t *blk = wr + (size_t)b * 34u;
+                            uint16_t dh = 0u;
+                            memcpy(&dh, blk, 2u);
+                            float dw = wh_fp16_to_f32(dh);
+                            const int8_t *wq = (const int8_t *)(blk + 2u);
+                            const float *xb = xm + (size_t)b * 32u;
+                            float bs = 0.0f;
+                            for (int j = 0; j < 32; j++) bs += (float)wq[j] * xb[j];
+                            v += bs * dw;
+                        }
+                        wh_apply_epilogue_row(ym + r, &v, bias ? (bias + r) : NULL, 1u, epi);
+                    }
+                }
+                wh_gemm_scratch_free(&local_s);
+                return;
+            }
+            WhQuantXTask qt = { X, x_stride, M, mat->cols, use_s->q8_xq, use_s->q8_xd, ex };
+            if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+                M >= 8u && need_xq >= 32768u) {
+                tripi_executor_dispatch(ex, wh_quant_x_worker, &qt);
+            } else {
+                wh_quant_x_worker(0, 1, &qt);
+            }
+            xq_ptr = use_s->q8_xq;
+            xd_ptr = use_s->q8_xd;
+        }
+    } else if (M >= 2u) {
+        WhGemmScratch *use_s = scratch ? scratch : &local_s;
+        if (wh_gemm_scratch_ensure(use_s, n_slots, 0u, 0u) == 0) {
+            wbuf   = use_s->worker_buf;
+            wslots = use_s->n_slots;
+        }
+    }
+
     WhGemmTask task;
-    task.mat  = mat;
-    task.X    = X;
-    task.bias = bias;
-    task.Y    = Y;
-    task.M    = M;
-    task.ex   = ex;
-    if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
-        (uint64_t)M * (uint64_t)mat->rows * (uint64_t)mat->cols >= 32768ULL) {
+    task.mat           = mat;
+    task.X             = X;
+    task.x_stride      = x_stride;
+    task.bias          = bias;
+    task.Y             = Y;
+    task.M             = M;
+    task.epi           = epi;
+    task.use_bf16      = use_bf16;
+    task.worker_buf    = wbuf;
+    task.scratch_slots = wslots;
+    task.q8_xq         = xq_ptr;
+    task.q8_xd         = xd_ptr;
+    task.ex            = ex;
+
+    if (use_par) {
         tripi_executor_dispatch(ex, wh_gemm_worker, &task);
     } else {
         wh_gemm_worker(0, 1, &task);
     }
+    wh_gemm_scratch_free(&local_s);
 }
 
-static void wh_layer_norm(const float *x, const float *w, const float *b,
-                          float *y, uint32_t n_rows, uint32_t d, float eps) {
-    for (uint32_t r = 0; r < n_rows; r++) {
-        const float *xr = x + (size_t)r * d;
-        float *yr = y + (size_t)r * d;
+/* Fused 3-way M=1 Q/K/V GEMV: single barrier, reads x once per worker! */
+typedef struct {
+    const WhMat   *w[3];
+    const float   *b[3];
+    float         *y[3];
+    const float   *x;
+    const int8_t  *xq;
+    const float   *xd;
+    uint32_t       D;
+    TriPiExecutor *ex;
+} WhQkv1Task;
+
+static void wh_qkv1_worker(int tid, int nt, void *ctx) {
+    WhQkv1Task *t = (WhQkv1Task *)ctx;
+    int total = (int)(3u * t->D);
+    int lo = 0, hi = total;
+    if (nt > 1 && t->ex && wh_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, total, 4, &lo, &hi);
+    }
+    const uint32_t D = t->D;
+    const uint32_t nb = D / 32u;
+    const size_t rb = (size_t)nb * 34u;
+    for (int mat_i = 0; mat_i < 3; mat_i++) {
+        int m_lo = lo - mat_i * (int)D;
+        int m_hi = hi - mat_i * (int)D;
+        if (m_lo < 0) m_lo = 0;
+        if (m_hi > (int)D) m_hi = (int)D;
+        if (m_lo >= m_hi) continue;
+        const WhMat *mat = t->w[mat_i];
+        const float *bias = t->b[mat_i];
+        float *ym = t->y[mat_i];
+        if (mat->dtype == TRIPI_WHISPER_DTYPE_F32) {
+            int r = m_lo;
+            for (; r + 4 <= m_hi; r += 4) {
+                float o4[4];
+                wh_dot_f32_4rows(mat->f32 + (size_t)(r + 0) * D, mat->f32 + (size_t)(r + 1) * D,
+                                 mat->f32 + (size_t)(r + 2) * D, mat->f32 + (size_t)(r + 3) * D,
+                                 t->x, D, o4);
+                wh_apply_epilogue_row(ym + r, o4, bias ? (bias + r) : NULL, 4u, WH_EPI_NONE);
+            }
+            for (; r < m_hi; r++) {
+                float v = wh_dot_f32(mat->f32 + (size_t)r * D, t->x, D);
+                ym[r] = bias ? (v + bias[r]) : v;
+            }
+        } else if (mat->dtype == TRIPI_WHISPER_DTYPE_F16) {
+            int r = m_lo;
+            for (; r + 4 <= m_hi; r += 4) {
+                float o4[4];
+                wh_dot_f16_4rows(mat->f16 + (size_t)(r + 0) * D, mat->f16 + (size_t)(r + 1) * D,
+                                 mat->f16 + (size_t)(r + 2) * D, mat->f16 + (size_t)(r + 3) * D,
+                                 t->x, D, o4);
+                wh_apply_epilogue_row(ym + r, o4, bias ? (bias + r) : NULL, 4u, WH_EPI_NONE);
+            }
+            for (; r < m_hi; r++) {
+                float v = wh_dot_f16_f32(mat->f16 + (size_t)r * D, t->x, D);
+                ym[r] = bias ? (v + bias[r]) : v;
+            }
+        } else if (mat->dtype == TRIPI_WHISPER_DTYPE_Q8_0 && t->xq && t->xd) {
+            int r = m_lo;
+            for (; r + 4 <= m_hi; r += 4) {
+                float o4[4];
+                wh_dot_q8_0_4rows_prequant(mat->q8_0 + (size_t)(r + 0) * rb, mat->q8_0 + (size_t)(r + 1) * rb,
+                                           mat->q8_0 + (size_t)(r + 2) * rb, mat->q8_0 + (size_t)(r + 3) * rb,
+                                           t->xq, t->xd, nb, o4);
+                wh_apply_epilogue_row(ym + r, o4, bias ? (bias + r) : NULL, 4u, WH_EPI_NONE);
+            }
+            for (; r < m_hi; r++) {
+                float v = wh_dot_q8_0_prequant(mat->q8_0 + (size_t)r * rb, t->xq, t->xd, nb);
+                ym[r] = bias ? (v + bias[r]) : v;
+            }
+        }
+    }
+}
+
+static void wh_gemv_qkv_3way(TriPiExecutor *ex,
+                             const WhMat *wq, const float *bq, float *yq,
+                             const WhMat *wk, const float *bk, float *yk,
+                             const WhMat *wv, const float *bv, float *yv,
+                             const float *x, uint32_t D, WhGemmScratch *scratch) {
+    int8_t stack_xq[4096];
+    float  stack_xd[128];
+    const int8_t *xq = NULL;
+    const float  *xd = NULL;
+    bool need_q8 = (wq->dtype == TRIPI_WHISPER_DTYPE_Q8_0 ||
+                    wk->dtype == TRIPI_WHISPER_DTYPE_Q8_0 ||
+                    wv->dtype == TRIPI_WHISPER_DTYPE_Q8_0);
+    if (need_q8) {
+        if (D <= sizeof(stack_xq) && (D / 32u) <= 128u) {
+            wh_quant_row_q8_0(x, D, stack_xq, stack_xd);
+            xq = stack_xq;
+            xd = stack_xd;
+        } else if (scratch && wh_gemm_scratch_ensure(scratch, 1, D, D / 32u) == 0) {
+            wh_quant_row_q8_0(x, D, scratch->q8_xq, scratch->q8_xd);
+            xq = scratch->q8_xq;
+            xd = scratch->q8_xd;
+        } else {
+            wh_gemm_ex(ex, wq, x, D, 1u, bq, yq, WH_EPI_NONE, false, scratch);
+            wh_gemm_ex(ex, wk, x, D, 1u, bk, yk, WH_EPI_NONE, false, scratch);
+            wh_gemm_ex(ex, wv, x, D, 1u, bv, yv, WH_EPI_NONE, false, scratch);
+            return;
+        }
+    }
+    WhQkv1Task task;
+    task.w[0] = wq; task.w[1] = wk; task.w[2] = wv;
+    task.b[0] = bq; task.b[1] = bk; task.b[2] = bv;
+    task.y[0] = yq; task.y[1] = yk; task.y[2] = yv;
+    task.x = x; task.xq = xq; task.xd = xd; task.D = D; task.ex = ex;
+    if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        (uint64_t)3u * (uint64_t)D * (uint64_t)D >= 32768ULL) {
+        tripi_executor_dispatch(ex, wh_qkv1_worker, &task);
+    } else {
+        wh_qkv1_worker(0, 1, &task);
+    }
+}
+
+/* Parallel + NEON-vectorized LayerNorm (FP64 mean/variance reduction). */
+typedef struct {
+    const float   *x;
+    const float   *w;
+    const float   *b;
+    float         *y;
+    uint32_t       n_rows;
+    uint32_t       d;
+    float          eps;
+    TriPiExecutor *ex;
+} WhLnTask;
+
+static void wh_layer_norm_worker(int tid, int nt, void *ctx) {
+    WhLnTask *t = (WhLnTask *)ctx;
+    int lo = 0, hi = (int)t->n_rows;
+    if (nt > 1 && t->ex && wh_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)t->n_rows, 1, &lo, &hi);
+    }
+    const uint32_t d = t->d;
+    const float *w = t->w;
+    const float *b = t->b;
+    const double inv_d = 1.0 / (double)d;
+
+    for (int r = lo; r < hi; r++) {
+        const float *xr = t->x + (size_t)r * d;
+        float *yr = t->y + (size_t)r * d;
         double mean = 0.0;
-        for (uint32_t i = 0; i < d; i++) mean += (double)xr[i];
-        mean /= (double)d;
         double var = 0.0;
-        for (uint32_t i = 0; i < d; i++) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t sm0 = vdupq_n_f64(0.0), sm1 = vdupq_n_f64(0.0);
+        uint32_t i = 0u;
+        for (; i + 4u <= d; i += 4u) {
+            float32x4_t vx = vld1q_f32(xr + i);
+            sm0 = vaddq_f64(sm0, vcvt_f64_f32(vget_low_f32(vx)));
+            sm1 = vaddq_f64(sm1, vcvt_f64_f32(vget_high_f32(vx)));
+        }
+        mean = vaddvq_f64(vaddq_f64(sm0, sm1));
+        for (; i < d; i++) mean += (double)xr[i];
+        mean *= inv_d;
+
+        float64x2_t vm = vdupq_n_f64(mean);
+        float64x2_t sv0 = vdupq_n_f64(0.0), sv1 = vdupq_n_f64(0.0);
+        i = 0u;
+        for (; i + 4u <= d; i += 4u) {
+            float32x4_t vx = vld1q_f32(xr + i);
+            float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(vx)),  vm);
+            float64x2_t d1 = vsubq_f64(vcvt_f64_f32(vget_high_f32(vx)), vm);
+            sv0 = vfmaq_f64(sv0, d0, d0);
+            sv1 = vfmaq_f64(sv1, d1, d1);
+        }
+        var = vaddvq_f64(vaddq_f64(sv0, sv1));
+        for (; i < d; i++) {
             double diff = (double)xr[i] - mean;
             var += diff * diff;
         }
-        var /= (double)d;
-        float inv_std = (float)(1.0 / sqrt(var + (double)eps));
+        var *= inv_d;
+        float inv_std = (float)(1.0 / sqrt(var + (double)t->eps));
         float mf = (float)mean;
-        for (uint32_t i = 0; i < d; i++) {
+        float32x4_t vmf = vdupq_n_f32(mf);
+        float32x4_t vis = vdupq_n_f32(inv_std);
+        i = 0u;
+        if (w && b) {
+            for (; i + 4u <= d; i += 4u) {
+                float32x4_t n = vmulq_f32(vsubq_f32(vld1q_f32(xr + i), vmf), vis);
+                vst1q_f32(yr + i, vfmaq_f32(vld1q_f32(b + i), n, vld1q_f32(w + i)));
+            }
+        } else if (w) {
+            for (; i + 4u <= d; i += 4u) {
+                float32x4_t n = vmulq_f32(vsubq_f32(vld1q_f32(xr + i), vmf), vis);
+                vst1q_f32(yr + i, vmulq_f32(n, vld1q_f32(w + i)));
+            }
+        } else if (b) {
+            for (; i + 4u <= d; i += 4u) {
+                float32x4_t n = vmulq_f32(vsubq_f32(vld1q_f32(xr + i), vmf), vis);
+                vst1q_f32(yr + i, vaddq_f32(n, vld1q_f32(b + i)));
+            }
+        } else {
+            for (; i + 4u <= d; i += 4u) {
+                vst1q_f32(yr + i, vmulq_f32(vsubq_f32(vld1q_f32(xr + i), vmf), vis));
+            }
+        }
+        for (; i < d; i++) {
             float norm = (xr[i] - mf) * inv_std;
             if (w) norm *= w[i];
             if (b) norm += b[i];
             yr[i] = norm;
         }
+#else
+        for (uint32_t i = 0u; i < d; i++) mean += (double)xr[i];
+        mean *= inv_d;
+        for (uint32_t i = 0u; i < d; i++) {
+            double diff = (double)xr[i] - mean;
+            var += diff * diff;
+        }
+        var *= inv_d;
+        float inv_std = (float)(1.0 / sqrt(var + (double)t->eps));
+        float mf = (float)mean;
+        for (uint32_t i = 0u; i < d; i++) {
+            float norm = (xr[i] - mf) * inv_std;
+            if (w) norm *= w[i];
+            if (b) norm += b[i];
+            yr[i] = norm;
+        }
+#endif
     }
+}
+
+static void wh_layer_norm_par(TriPiExecutor *ex, const float *x, const float *w, const float *b,
+                              float *y, uint32_t n_rows, uint32_t d, float eps) {
+    if (n_rows == 0u || d == 0u) return;
+    WhLnTask task = { x, w, b, y, n_rows, d, eps, ex };
+    if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        n_rows >= 8u && (uint64_t)n_rows * (uint64_t)d >= 8192ULL) {
+        tripi_executor_dispatch(ex, wh_layer_norm_worker, &task);
+    } else {
+        wh_layer_norm_worker(0, 1, &task);
+    }
+}
+
+static void wh_layer_norm(const float *x, const float *w, const float *b,
+                          float *y, uint32_t n_rows, uint32_t d, float eps) {
+    wh_layer_norm_par(NULL, x, w, b, y, n_rows, d, eps);
 }
 
 /* ============================================================================
@@ -2239,121 +3621,434 @@ TriPiAudioError tripi_whisper_decode_tokens(const TriPiWhisper *w,
  * Whisper Encoder Forward Pass
  * ============================================================================ */
 
-typedef struct {
-    const float *x;     /* [T_in, C_in] */
-    const float *w;     /* [C_out, 3 * C_in] */
-    const float *b;     /* [C_out] */
-    float       *y;     /* [T_out, C_out] */
-    uint32_t     T_in;
-    uint32_t     T_out;
-    uint32_t     C_in;
-    uint32_t     C_out;
-    uint32_t     stride;
-    TriPiExecutor *ex;
-} WhConv1dTask;
-
-static void wh_conv1d_k3_gelu_worker(int tid, int nt, void *ctx) {
-    WhConv1dTask *t = (WhConv1dTask *)ctx;
-    int lo = 0, hi = 0;
-    if (nt <= 1 || !t->ex || !wh_executor_linked()) {
-        lo = 0;
-        hi = (int)t->T_out;
-    } else {
-        tripi_executor_split_range(t->ex, tid, nt, (int)t->T_out, 1, &lo, &hi);
-    }
-    const uint32_t C_in  = t->C_in;
-    const uint32_t C_out = t->C_out;
-    const uint32_t T_in  = t->T_in;
-    const uint32_t stride = t->stride;
-
-    for (int to = lo; to < hi; to++) {
-        int ti_center = to * (int)stride;
-        int ti0 = ti_center - 1;
-        int ti1 = ti_center;
-        int ti2 = ti_center + 1;
-        const float *x0 = (ti0 >= 0 && (uint32_t)ti0 < T_in) ? (t->x + (size_t)ti0 * C_in) : NULL;
-        const float *x1 = (ti1 >= 0 && (uint32_t)ti1 < T_in) ? (t->x + (size_t)ti1 * C_in) : NULL;
-        const float *x2 = (ti2 >= 0 && (uint32_t)ti2 < T_in) ? (t->x + (size_t)ti2 * C_in) : NULL;
-        float *yo = t->y + (size_t)to * C_out;
-
-        for (uint32_t o = 0; o < C_out; o++) {
-            const float *wo = t->w + (size_t)o * 3u * C_in;
-            float sum = t->b ? t->b[o] : 0.0f;
-            if (x0) sum += wh_dot_f32(wo,               x0, C_in);
-            if (x1) sum += wh_dot_f32(wo + C_in,        x1, C_in);
-            if (x2) sum += wh_dot_f32(wo + 2u * C_in,   x2, C_in);
-            yo[o] = wh_gelu_exact(sum);
-        }
+static void wh_conv1d_k3_boundary_frame(const float *x, uint32_t T_in, uint32_t C_in,
+                                        const float *w, const float *b, uint32_t C_out,
+                                        uint32_t stride, float *y, uint32_t to) {
+    int ti_center = (int)(to * stride);
+    int ti0 = ti_center - 1;
+    int ti1 = ti_center;
+    int ti2 = ti_center + 1;
+    const float *x0 = (ti0 >= 0 && (uint32_t)ti0 < T_in) ? (x + (size_t)ti0 * C_in) : NULL;
+    const float *x1 = (ti1 >= 0 && (uint32_t)ti1 < T_in) ? (x + (size_t)ti1 * C_in) : NULL;
+    const float *x2 = (ti2 >= 0 && (uint32_t)ti2 < T_in) ? (x + (size_t)ti2 * C_in) : NULL;
+    float *yo = y + (size_t)to * C_out;
+    for (uint32_t o = 0u; o < C_out; o++) {
+        const float *wo = w + (size_t)o * 3u * C_in;
+        float sum = b ? b[o] : 0.0f;
+        if (x0) sum += wh_dot_f32(wo,               x0, C_in);
+        if (x1) sum += wh_dot_f32(wo + C_in,        x1, C_in);
+        if (x2) sum += wh_dot_f32(wo + 2u * C_in,   x2, C_in);
+        yo[o] = wh_gelu_exact(sum);
     }
 }
 
 static void wh_conv1d_k3_gelu(TriPiExecutor *ex, const float *x, uint32_t T_in, uint32_t C_in,
                               const float *w, const float *b, uint32_t C_out,
-                              uint32_t stride, float *y, uint32_t T_out) {
-    WhConv1dTask task = { x, w, b, y, T_in, T_out, C_in, C_out, stride, ex };
-    if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 && T_out >= 16u) {
-        tripi_executor_dispatch(ex, wh_conv1d_k3_gelu_worker, &task);
+                              uint32_t stride, float *y, uint32_t T_out,
+                              bool use_bf16, WhGemmScratch *scratch) {
+    if (T_out == 0u || C_out == 0u || C_in == 0u || stride == 0u) return;
+
+    /* Interior frames have contiguous [x[ti-1], x[ti], x[ti+1]] of width 3*C_in,
+     * which maps directly onto our L1/L2-blocked GEMM with fused GELU epilogue! */
+    uint32_t to_start = 1u;
+    uint32_t to_end   = 1u;
+    if (T_in >= 3u && T_out >= 2u) {
+        uint32_t max_int_to = (T_in - 2u) / stride; /* largest to with to*stride + 1 < T_in */
+        to_end = max_int_to + 1u;
+        if (to_end > T_out) to_end = T_out;
+    }
+    if (to_end > to_start) {
+        /* Boundary frame to == 0 */
+        wh_conv1d_k3_boundary_frame(x, T_in, C_in, w, b, C_out, stride, y, 0u);
+
+        WhMat w_mat;
+        memset(&w_mat, 0, sizeof(w_mat));
+        w_mat.rows  = C_out;
+        w_mat.cols  = 3u * C_in;
+        w_mat.dtype = TRIPI_WHISPER_DTYPE_F32;
+        w_mat.f32   = (float *)(uintptr_t)w;
+
+        const float *x_int = x + (size_t)(to_start * stride - 1u) * C_in;
+        float       *y_int = y + (size_t)to_start * C_out;
+        wh_gemm_ex(ex, &w_mat, x_int, (size_t)stride * C_in, to_end - to_start,
+                   b, y_int, WH_EPI_GELU, use_bf16, scratch);
+
+        for (uint32_t to = to_end; to < T_out; to++) {
+            wh_conv1d_k3_boundary_frame(x, T_in, C_in, w, b, C_out, stride, y, to);
+        }
     } else {
-        wh_conv1d_k3_gelu_worker(0, 1, &task);
+        for (uint32_t to = 0u; to < T_out; to++) {
+            wh_conv1d_k3_boundary_frame(x, T_in, C_in, w, b, C_out, stride, y, to);
+        }
+    }
+}
+
+/* ============================================================================
+ * Flash-Style Head + Query-Block Encoder Attention (Contiguous K/V, Zero Malloc)
+ * ============================================================================ */
+
+#define WH_ATTN_BQ 16u
+#define WH_ATTN_BK 128u
+#define WH_ATTN_STACK_HD 256u
+
+typedef struct {
+    const float   *K;
+    const float   *V;
+    float         *Kp; /* [n_heads, T, hd] */
+    float         *Vp; /* [n_heads, T, hd] */
+    uint32_t       T;
+    uint32_t       D;
+    uint32_t       n_heads;
+    TriPiExecutor *ex;
+} WhPackKvTask;
+
+static void wh_pack_kv_worker(int tid, int nt, void *ctx) {
+    WhPackKvTask *p = (WhPackKvTask *)ctx;
+    int lo = 0, hi = (int)p->T;
+    if (nt > 1 && p->ex && wh_executor_linked()) {
+        tripi_executor_split_range(p->ex, tid, nt, (int)p->T, 1, &lo, &hi);
+    }
+    const uint32_t T  = p->T;
+    const uint32_t D  = p->D;
+    const uint32_t nh = p->n_heads;
+    const uint32_t hd = D / nh;
+    for (int t = lo; t < hi; t++) {
+        const float *kt = p->K + (size_t)t * D;
+        const float *vt = p->V + (size_t)t * D;
+        for (uint32_t h = 0u; h < nh; h++) {
+            size_t dst_off = ((size_t)h * T + (size_t)t) * hd;
+            memcpy(p->Kp + dst_off, kt + (size_t)h * hd, (size_t)hd * sizeof(float));
+            memcpy(p->Vp + dst_off, vt + (size_t)h * hd, (size_t)hd * sizeof(float));
+        }
     }
 }
 
 typedef struct {
-    const float *Q; /* [T, D] */
-    const float *K; /* [T, D] */
-    const float *V; /* [T, D] */
-    float       *O; /* [T, D] */
-    uint32_t     T;
-    uint32_t     D;
-    uint32_t     n_heads;
+    const float   *Q;  /* [T, D] */
+    const float   *Kp; /* [n_heads, T, hd] */
+    const float   *Vp; /* [n_heads, T, hd] */
+    float         *O;  /* [T, D] */
+    float         *o_scratch; /* Optional [TRIPI_EXEC_MAX_THREADS * 4 * hd] only if hd > WH_ATTN_STACK_HD */
+    uint32_t       T;
+    uint32_t       D;
+    uint32_t       n_heads;
+    _Atomic int    oom;
     TriPiExecutor *ex;
 } WhEncAttnTask;
 
-static void wh_enc_attn_worker(int tid, int nt, void *ctx) {
-    WhEncAttnTask *a = (WhEncAttnTask *)ctx;
-    int lo = 0, hi = 0;
-    if (nt <= 1 || !a->ex || !wh_executor_linked()) {
-        lo = 0;
-        hi = (int)a->n_heads;
-    } else {
-        tripi_executor_split_range(a->ex, tid, nt, (int)a->n_heads, 1, &lo, &hi);
+static inline void wh_attn_qkt_4x4(const float * restrict q0, const float * restrict q1,
+                                   const float * restrict q2, const float * restrict q3,
+                                   const float * restrict k0, const float * restrict k1,
+                                   const float * restrict k2, const float * restrict k3,
+                                   uint32_t hd, float scale,
+                                   float * restrict s0, float * restrict s1,
+                                   float * restrict s2, float * restrict s3) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = vdupq_n_f32(0.0f), a02 = vdupq_n_f32(0.0f), a03 = vdupq_n_f32(0.0f);
+    float32x4_t a10 = vdupq_n_f32(0.0f), a11 = vdupq_n_f32(0.0f), a12 = vdupq_n_f32(0.0f), a13 = vdupq_n_f32(0.0f);
+    float32x4_t a20 = vdupq_n_f32(0.0f), a21 = vdupq_n_f32(0.0f), a22 = vdupq_n_f32(0.0f), a23 = vdupq_n_f32(0.0f);
+    float32x4_t a30 = vdupq_n_f32(0.0f), a31 = vdupq_n_f32(0.0f), a32 = vdupq_n_f32(0.0f), a33 = vdupq_n_f32(0.0f);
+    uint32_t d = 0u;
+    for (; d + 4u <= hd; d += 4u) {
+        float32x4_t vq0 = vld1q_f32(q0 + d), vq1 = vld1q_f32(q1 + d);
+        float32x4_t vq2 = vld1q_f32(q2 + d), vq3 = vld1q_f32(q3 + d);
+        float32x4_t vk0 = vld1q_f32(k0 + d), vk1 = vld1q_f32(k1 + d);
+        float32x4_t vk2 = vld1q_f32(k2 + d), vk3 = vld1q_f32(k3 + d);
+        a00 = vfmaq_f32(a00, vq0, vk0); a01 = vfmaq_f32(a01, vq0, vk1); a02 = vfmaq_f32(a02, vq0, vk2); a03 = vfmaq_f32(a03, vq0, vk3);
+        a10 = vfmaq_f32(a10, vq1, vk0); a11 = vfmaq_f32(a11, vq1, vk1); a12 = vfmaq_f32(a12, vq1, vk2); a13 = vfmaq_f32(a13, vq1, vk3);
+        a20 = vfmaq_f32(a20, vq2, vk0); a21 = vfmaq_f32(a21, vq2, vk1); a22 = vfmaq_f32(a22, vq2, vk2); a23 = vfmaq_f32(a23, vq2, vk3);
+        a30 = vfmaq_f32(a30, vq3, vk0); a31 = vfmaq_f32(a31, vq3, vk1); a32 = vfmaq_f32(a32, vq3, vk2); a33 = vfmaq_f32(a33, vq3, vk3);
     }
-    const uint32_t T  = a->T;
-    const uint32_t D  = a->D;
-    const uint32_t hd = D / a->n_heads;
-    const float scale = 1.0f / sqrtf((float)hd);
-
-    float *scores = (float *)malloc((size_t)T * sizeof(float));
-    if (!scores) return;
-
-    for (int h = lo; h < hi; h++) {
-        uint32_t hoff = (uint32_t)h * hd;
-        for (uint32_t qi = 0; qi < T; qi++) {
-            const float *qh = a->Q + (size_t)qi * D + hoff;
-            float max_s = -1e30f;
-            for (uint32_t ki = 0; ki < T; ki++) {
-                const float *kh = a->K + (size_t)ki * D + hoff;
-                float s = wh_dot_f32(qh, kh, hd) * scale;
-                scores[ki] = s;
-                if (s > max_s) max_s = s;
-            }
-            double sum_e = 0.0;
-            for (uint32_t ki = 0; ki < T; ki++) {
-                float e = expf(scores[ki] - max_s);
-                scores[ki] = e;
-                sum_e += (double)e;
-            }
-            float inv = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
-            float *oh = a->O + (size_t)qi * D + hoff;
-            memset(oh, 0, hd * sizeof(float));
-            for (uint32_t ki = 0; ki < T; ki++) {
-                float p = scores[ki] * inv;
-                const float *vh = a->V + (size_t)ki * D + hoff;
-                for (uint32_t d = 0; d < hd; d++) oh[d] += p * vh[d];
-            }
+    float32x4_t r0 = vpaddq_f32(vpaddq_f32(a00, a01), vpaddq_f32(a02, a03));
+    float32x4_t r1 = vpaddq_f32(vpaddq_f32(a10, a11), vpaddq_f32(a12, a13));
+    float32x4_t r2 = vpaddq_f32(vpaddq_f32(a20, a21), vpaddq_f32(a22, a23));
+    float32x4_t r3 = vpaddq_f32(vpaddq_f32(a30, a31), vpaddq_f32(a32, a33));
+    if (d < hd) {
+        float t0[4] = {0,0,0,0}, t1[4] = {0,0,0,0}, t2[4] = {0,0,0,0}, t3[4] = {0,0,0,0};
+        for (; d < hd; d++) {
+            float x0 = q0[d], x1 = q1[d], x2 = q2[d], x3 = q3[d];
+            float y0 = k0[d], y1 = k1[d], y2 = k2[d], y3 = k3[d];
+            t0[0] += x0 * y0; t0[1] += x0 * y1; t0[2] += x0 * y2; t0[3] += x0 * y3;
+            t1[0] += x1 * y0; t1[1] += x1 * y1; t1[2] += x1 * y2; t1[3] += x1 * y3;
+            t2[0] += x2 * y0; t2[1] += x2 * y1; t2[2] += x2 * y2; t2[3] += x2 * y3;
+            t3[0] += x3 * y0; t3[1] += x3 * y1; t3[2] += x3 * y2; t3[3] += x3 * y3;
+        }
+        r0 = vaddq_f32(r0, vld1q_f32(t0)); r1 = vaddq_f32(r1, vld1q_f32(t1));
+        r2 = vaddq_f32(r2, vld1q_f32(t2)); r3 = vaddq_f32(r3, vld1q_f32(t3));
+    }
+    float32x4_t vsc = vdupq_n_f32(scale);
+    vst1q_f32(s0, vmulq_f32(r0, vsc));
+    vst1q_f32(s1, vmulq_f32(r1, vsc));
+    vst1q_f32(s2, vmulq_f32(r2, vsc));
+    vst1q_f32(s3, vmulq_f32(r3, vsc));
+#else
+    const float *qs[4] = { q0, q1, q2, q3 };
+    const float *ks[4] = { k0, k1, k2, k3 };
+    float *ss[4] = { s0, s1, s2, s3 };
+    for (int qi = 0; qi < 4; qi++) {
+        for (int ki = 0; ki < 4; ki++) {
+            ss[qi][ki] = wh_dot_f32(qs[qi], ks[ki], hd) * scale;
         }
     }
-    free(scores);
+#endif
+}
+
+static inline void wh_attn_pv_4q(float * restrict o0, float * restrict o1,
+                                 float * restrict o2, float * restrict o3,
+                                 const float * restrict p0, const float * restrict p1,
+                                 const float * restrict p2, const float * restrict p3,
+                                 const float * restrict V_blk, uint32_t bk, uint32_t hd) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    uint32_t d = 0u;
+    for (; d + 16u <= hd; d += 16u) {
+        float32x4_t a0 = vld1q_f32(o0 + d), a1 = vld1q_f32(o0 + d + 4u), a2 = vld1q_f32(o0 + d + 8u), a3 = vld1q_f32(o0 + d + 12u);
+        float32x4_t b0 = vld1q_f32(o1 + d), b1 = vld1q_f32(o1 + d + 4u), b2 = vld1q_f32(o1 + d + 8u), b3 = vld1q_f32(o1 + d + 12u);
+        float32x4_t c0 = vld1q_f32(o2 + d), c1 = vld1q_f32(o2 + d + 4u), c2 = vld1q_f32(o2 + d + 8u), c3 = vld1q_f32(o2 + d + 12u);
+        float32x4_t e0 = vld1q_f32(o3 + d), e1 = vld1q_f32(o3 + d + 4u), e2 = vld1q_f32(o3 + d + 8u), e3 = vld1q_f32(o3 + d + 12u);
+        for (uint32_t j = 0u; j < bk; j++) {
+            const float *vj = V_blk + (size_t)j * hd + d;
+            float32x4_t v0 = vld1q_f32(vj), v1 = vld1q_f32(vj + 4u), v2 = vld1q_f32(vj + 8u), v3 = vld1q_f32(vj + 12u);
+            float w0 = p0[j], w1 = p1[j], w2 = p2[j], w3 = p3[j];
+            a0 = vfmaq_n_f32(a0, v0, w0); a1 = vfmaq_n_f32(a1, v1, w0); a2 = vfmaq_n_f32(a2, v2, w0); a3 = vfmaq_n_f32(a3, v3, w0);
+            b0 = vfmaq_n_f32(b0, v0, w1); b1 = vfmaq_n_f32(b1, v1, w1); b2 = vfmaq_n_f32(b2, v2, w1); b3 = vfmaq_n_f32(b3, v3, w1);
+            c0 = vfmaq_n_f32(c0, v0, w2); c1 = vfmaq_n_f32(c1, v1, w2); c2 = vfmaq_n_f32(c2, v2, w2); c3 = vfmaq_n_f32(c3, v3, w2);
+            e0 = vfmaq_n_f32(e0, v0, w3); e1 = vfmaq_n_f32(e1, v1, w3); e2 = vfmaq_n_f32(e2, v2, w3); e3 = vfmaq_n_f32(e3, v3, w3);
+        }
+        vst1q_f32(o0 + d, a0); vst1q_f32(o0 + d + 4u, a1); vst1q_f32(o0 + d + 8u, a2); vst1q_f32(o0 + d + 12u, a3);
+        vst1q_f32(o1 + d, b0); vst1q_f32(o1 + d + 4u, b1); vst1q_f32(o1 + d + 8u, b2); vst1q_f32(o1 + d + 12u, b3);
+        vst1q_f32(o2 + d, c0); vst1q_f32(o2 + d + 4u, c1); vst1q_f32(o2 + d + 8u, c2); vst1q_f32(o2 + d + 12u, c3);
+        vst1q_f32(o3 + d, e0); vst1q_f32(o3 + d + 4u, e1); vst1q_f32(o3 + d + 8u, e2); vst1q_f32(o3 + d + 12u, e3);
+    }
+    for (; d + 4u <= hd; d += 4u) {
+        float32x4_t a0 = vld1q_f32(o0 + d), b0 = vld1q_f32(o1 + d), c0 = vld1q_f32(o2 + d), e0 = vld1q_f32(o3 + d);
+        for (uint32_t j = 0u; j < bk; j++) {
+            float32x4_t v0 = vld1q_f32(V_blk + (size_t)j * hd + d);
+            a0 = vfmaq_n_f32(a0, v0, p0[j]);
+            b0 = vfmaq_n_f32(b0, v0, p1[j]);
+            c0 = vfmaq_n_f32(c0, v0, p2[j]);
+            e0 = vfmaq_n_f32(e0, v0, p3[j]);
+        }
+        vst1q_f32(o0 + d, a0); vst1q_f32(o1 + d, b0); vst1q_f32(o2 + d, c0); vst1q_f32(o3 + d, e0);
+    }
+    for (; d < hd; d++) {
+        float a = o0[d], b = o1[d], c = o2[d], e = o3[d];
+        for (uint32_t j = 0u; j < bk; j++) {
+            float v = V_blk[(size_t)j * hd + d];
+            a += p0[j] * v; b += p1[j] * v; c += p2[j] * v; e += p3[j] * v;
+        }
+        o0[d] = a; o1[d] = b; o2[d] = c; o3[d] = e;
+    }
+#else
+    for (uint32_t j = 0u; j < bk; j++) {
+        const float *vj = V_blk + (size_t)j * hd;
+        float w0 = p0[j], w1 = p1[j], w2 = p2[j], w3 = p3[j];
+        for (uint32_t d = 0u; d < hd; d++) {
+            float v = vj[d];
+            o0[d] += w0 * v; o1[d] += w1 * v; o2[d] += w2 * v; o3[d] += w3 * v;
+        }
+    }
+#endif
+}
+
+static inline void wh_attn_online_softmax_update(float * restrict scores, uint32_t bk,
+                                                 float * restrict o_acc, uint32_t hd,
+                                                 float *io_max, double *io_sum, bool first_blk) {
+    float tile_max = scores[0];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    uint32_t j = 0u;
+    if (bk >= 4u) {
+        float32x4_t vm = vld1q_f32(scores);
+        for (j = 4u; j + 4u <= bk; j += 4u) vm = vmaxq_f32(vm, vld1q_f32(scores + j));
+        tile_max = vmaxvq_f32(vm);
+    }
+    for (; j < bk; j++) if (scores[j] > tile_max) tile_max = scores[j];
+#else
+    for (uint32_t j = 1u; j < bk; j++) if (scores[j] > tile_max) tile_max = scores[j];
+#endif
+
+    float new_max = first_blk ? tile_max : ((tile_max > *io_max) ? tile_max : *io_max);
+    if (first_blk) {
+        memset(o_acc, 0, (size_t)hd * sizeof(float));
+        *io_sum = 0.0;
+    } else if (new_max > *io_max) {
+        float alpha = expf(*io_max - new_max);
+        *io_sum *= (double)alpha;
+        uint32_t d = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t va = vdupq_n_f32(alpha);
+        for (; d + 4u <= hd; d += 4u) vst1q_f32(o_acc + d, vmulq_f32(vld1q_f32(o_acc + d), va));
+#endif
+        for (; d < hd; d++) o_acc[d] *= alpha;
+    }
+    *io_max = new_max;
+
+    double tile_sum = 0.0;
+    uint32_t k = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t vmx = vdupq_n_f32(new_max);
+    float32x4_t vs  = vdupq_n_f32(0.0f);
+    for (; k + 4u <= bk; k += 4u) {
+        float32x4_t e = wh_fast_exp_f32x4(vsubq_f32(vld1q_f32(scores + k), vmx));
+        vst1q_f32(scores + k, e);
+        vs = vaddq_f32(vs, e);
+    }
+    tile_sum = (double)vaddvq_f32(vs);
+    for (; k < bk; k++) {
+        float e = expf(scores[k] - new_max);
+        scores[k] = e;
+        tile_sum += (double)e;
+    }
+#else
+    for (; k < bk; k++) {
+        float e = wh_fast_exp_f32(scores[k] - new_max);
+        scores[k] = e;
+        tile_sum += (double)e;
+    }
+#endif
+    *io_sum += tile_sum;
+}
+
+static void wh_enc_attn_worker(int tid, int nt, void *ctx) {
+    WhEncAttnTask *a = (WhEncAttnTask *)ctx;
+    const uint32_t T  = a->T;
+    const uint32_t D  = a->D;
+    const uint32_t nh = a->n_heads;
+    const uint32_t hd = D / nh;
+    const uint32_t n_qblocks = (T + WH_ATTN_BQ - 1u) / WH_ATTN_BQ;
+    const uint32_t total_tasks = nh * n_qblocks;
+
+    int lo = 0, hi = (int)total_tasks;
+    if (nt > 1 && a->ex && wh_executor_linked()) {
+        tripi_executor_split_range(a->ex, tid, nt, (int)total_tasks, 1, &lo, &hi);
+    }
+    if (lo >= hi) return;
+
+    const float scale = 1.0f / sqrtf((float)hd);
+    float scores[4][WH_ATTN_BK];
+    float o_stack[4 * WH_ATTN_STACK_HD];
+    float *o_base = o_stack;
+    float *o_heap = NULL;
+    if (hd > WH_ATTN_STACK_HD) {
+        if (a->o_scratch && tid >= 0 && tid < TRIPI_EXEC_MAX_THREADS) {
+            o_base = a->o_scratch + (size_t)tid * 4u * hd;
+        } else {
+            o_heap = (float *)wh_aligned_alloc((size_t)4u * hd * sizeof(float));
+            if (!o_heap) {
+                atomic_store_explicit(&a->oom, 1, memory_order_relaxed);
+                return;
+            }
+            o_base = o_heap;
+        }
+    }
+    float *o_acc[4] = { o_base, o_base + hd, o_base + 2u * hd, o_base + 3u * hd };
+
+    for (int task_i = lo; task_i < hi; task_i++) {
+        uint32_t h  = (uint32_t)task_i / n_qblocks;
+        uint32_t qb = (uint32_t)task_i % n_qblocks;
+        uint32_t q_start = qb * WH_ATTN_BQ;
+        uint32_t q_end   = q_start + WH_ATTN_BQ;
+        if (q_end > T) q_end = T;
+
+        const uint32_t hoff = h * hd;
+        const float *Kh = a->Kp + (size_t)h * T * hd;
+        const float *Vh = a->Vp + (size_t)h * T * hd;
+
+        uint32_t qi = q_start;
+        for (; qi + 4u <= q_end; qi += 4u) {
+            const float *q0 = a->Q + (size_t)(qi + 0u) * D + hoff;
+            const float *q1 = a->Q + (size_t)(qi + 1u) * D + hoff;
+            const float *q2 = a->Q + (size_t)(qi + 2u) * D + hoff;
+            const float *q3 = a->Q + (size_t)(qi + 3u) * D + hoff;
+            float  m_max[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            double l_sum[4] = { 0.0,  0.0,  0.0,  0.0  };
+
+            for (uint32_t k0 = 0u; k0 < T; k0 += WH_ATTN_BK) {
+                uint32_t bk = (T - k0 < WH_ATTN_BK) ? (T - k0) : WH_ATTN_BK;
+                const float *Kb = Kh + (size_t)k0 * hd;
+                const float *Vb = Vh + (size_t)k0 * hd;
+                uint32_t j = 0u;
+                for (; j + 4u <= bk; j += 4u) {
+                    wh_attn_qkt_4x4(q0, q1, q2, q3,
+                                    Kb + (size_t)(j + 0u) * hd, Kb + (size_t)(j + 1u) * hd,
+                                    Kb + (size_t)(j + 2u) * hd, Kb + (size_t)(j + 3u) * hd,
+                                    hd, scale,
+                                    scores[0] + j, scores[1] + j, scores[2] + j, scores[3] + j);
+                }
+                for (; j < bk; j++) {
+                    const float *kj = Kb + (size_t)j * hd;
+                    scores[0][j] = wh_dot_f32(q0, kj, hd) * scale;
+                    scores[1][j] = wh_dot_f32(q1, kj, hd) * scale;
+                    scores[2][j] = wh_dot_f32(q2, kj, hd) * scale;
+                    scores[3][j] = wh_dot_f32(q3, kj, hd) * scale;
+                }
+                bool first_blk = (k0 == 0u);
+                for (int q = 0; q < 4; q++) {
+                    wh_attn_online_softmax_update(scores[q], bk, o_acc[q], hd,
+                                                  &m_max[q], &l_sum[q], first_blk);
+                }
+                wh_attn_pv_4q(o_acc[0], o_acc[1], o_acc[2], o_acc[3],
+                              scores[0], scores[1], scores[2], scores[3], Vb, bk, hd);
+            }
+            for (int q = 0; q < 4; q++) {
+                float inv = (l_sum[q] > 0.0) ? (float)(1.0 / l_sum[q]) : 0.0f;
+                float *oh = a->O + (size_t)(qi + (uint32_t)q) * D + hoff;
+                uint32_t d = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                float32x4_t vinv = vdupq_n_f32(inv);
+                for (; d + 4u <= hd; d += 4u) vst1q_f32(oh + d, vmulq_f32(vld1q_f32(o_acc[q] + d), vinv));
+#endif
+                for (; d < hd; d++) oh[d] = o_acc[q][d] * inv;
+            }
+        }
+        /* Tail queries (< 4) */
+        for (; qi < q_end; qi++) {
+            const float *qh = a->Q + (size_t)qi * D + hoff;
+            float  m_max = 0.0f;
+            double l_sum = 0.0;
+            for (uint32_t k0 = 0u; k0 < T; k0 += WH_ATTN_BK) {
+                uint32_t bk = (T - k0 < WH_ATTN_BK) ? (T - k0) : WH_ATTN_BK;
+                const float *Kb = Kh + (size_t)k0 * hd;
+                const float *Vb = Vh + (size_t)k0 * hd;
+                uint32_t j = 0u;
+                for (; j + 4u <= bk; j += 4u) {
+                    float s4[4];
+                    wh_dot_f32_4rows(Kb + (size_t)(j + 0u) * hd, Kb + (size_t)(j + 1u) * hd,
+                                     Kb + (size_t)(j + 2u) * hd, Kb + (size_t)(j + 3u) * hd,
+                                     qh, hd, s4);
+                    scores[0][j + 0u] = s4[0] * scale;
+                    scores[0][j + 1u] = s4[1] * scale;
+                    scores[0][j + 2u] = s4[2] * scale;
+                    scores[0][j + 3u] = s4[3] * scale;
+                }
+                for (; j < bk; j++) {
+                    scores[0][j] = wh_dot_f32(qh, Kb + (size_t)j * hd, hd) * scale;
+                }
+                wh_attn_online_softmax_update(scores[0], bk, o_acc[0], hd,
+                                              &m_max, &l_sum, (k0 == 0u));
+                for (uint32_t jj = 0u; jj < bk; jj++) {
+                    float p = scores[0][jj];
+                    const float *vj = Vb + (size_t)jj * hd;
+                    uint32_t d = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    float32x4_t vp = vdupq_n_f32(p);
+                    for (; d + 4u <= hd; d += 4u) {
+                        vst1q_f32(o_acc[0] + d, vfmaq_f32(vld1q_f32(o_acc[0] + d), vld1q_f32(vj + d), vp));
+                    }
+#endif
+                    for (; d < hd; d++) o_acc[0][d] += p * vj[d];
+                }
+            }
+            float inv = (l_sum > 0.0) ? (float)(1.0 / l_sum) : 0.0f;
+            float *oh = a->O + (size_t)qi * D + hoff;
+            uint32_t d = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vinv = vdupq_n_f32(inv);
+            for (; d + 4u <= hd; d += 4u) vst1q_f32(oh + d, vmulq_f32(vld1q_f32(o_acc[0] + d), vinv));
+#endif
+            for (; d < hd; d++) oh[d] = o_acc[0][d] * inv;
+        }
+    }
+    free(o_heap);
 }
 
 TriPiAudioError tripi_whisper_encode_mel(const TriPiWhisper *w,
@@ -2383,6 +4078,7 @@ TriPiAudioError tripi_whisper_encode_mel(const TriPiWhisper *w,
     const uint32_t D   = w->cfg.d_model;
     const uint32_t M   = w->cfg.n_mels;
     const uint32_t EF  = w->cfg.enc_ffn_dim;
+    const uint32_t hd  = D / w->cfg.n_enc_heads;
     const uint32_t T_mel = mel->n_frames;
     if (T_mel == 0u) {
         set_err(err, err_cap, "empty mel spectrogram");
@@ -2395,45 +4091,64 @@ TriPiAudioError tripi_whisper_encode_mel(const TriPiWhisper *w,
     uint32_t T_use = T_enc * 2u;
     if (T_use > T_mel) T_use = T_mel;
 
-    /* Transpose mel [M, T_mel] -> time-major [T_use, M] */
-    float *mel_tm = (float *)wh_aligned_alloc((size_t)T_use * M * sizeof(float));
-    float *c1_out = (float *)wh_aligned_alloc((size_t)T_use * D * sizeof(float));
-    float *x      = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
-    float *norm   = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
-    float *Q      = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
-    float *K      = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
-    float *V      = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
-    float *O      = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
-    float *ffn    = (float *)wh_aligned_alloc((size_t)T_enc * EF * sizeof(float));
+    const bool use_bf16 = wh_env_bf16_enabled();
+    const bool use_par = (w->executor && wh_executor_linked() &&
+                          tripi_executor_get_active_threads(w->executor) > 1);
+    const int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
 
-    if (!mel_tm || !c1_out || !x || !norm || !Q || !K || !V || !O || !ffn) {
+    /* Pre-allocate all encoder activations and reusable GEMM/attention scratch once. */
+    float *mel_tm    = (float *)wh_aligned_alloc((size_t)T_use * M * sizeof(float));
+    float *c1_out    = (float *)wh_aligned_alloc((size_t)T_use * D * sizeof(float));
+    float *x         = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *norm      = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *Q         = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *K         = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *V         = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *Kp        = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *Vp        = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *O         = (float *)wh_aligned_alloc((size_t)T_enc * D * sizeof(float));
+    float *ffn       = (float *)wh_aligned_alloc((size_t)T_enc * EF * sizeof(float));
+    float *attn_oscr = (hd > WH_ATTN_STACK_HD)
+                           ? (float *)wh_aligned_alloc((size_t)TRIPI_EXEC_MAX_THREADS * 4u * hd * sizeof(float))
+                           : NULL;
+    WhGemmScratch gscr;
+    memset(&gscr, 0, sizeof(gscr));
+    size_t q8_max_k = (w->cfg.weight_dtype == TRIPI_WHISPER_DTYPE_Q8_0)
+                          ? ((EF > D ? EF : D) * (size_t)T_enc)
+                          : 0u;
+    size_t q8_max_b = q8_max_k / 32u;
+
+    if (!mel_tm || !c1_out || !x || !norm || !Q || !K || !V || !Kp || !Vp || !O || !ffn ||
+        (hd > WH_ATTN_STACK_HD && !attn_oscr) ||
+        wh_gemm_scratch_ensure(&gscr, n_slots, q8_max_k, q8_max_b) != 0) {
         free(mel_tm); free(c1_out); free(x); free(norm);
-        free(Q); free(K); free(V); free(O); free(ffn);
+        free(Q); free(K); free(V); free(Kp); free(Vp); free(O); free(ffn); free(attn_oscr);
+        wh_gemm_scratch_free(&gscr);
         set_err(err, err_cap, "OOM allocating Whisper encoder buffers");
         return TRIPI_AUDIO_ERR_OOM;
     }
 
-    for (uint32_t t = 0; t < T_use; t++) {
+    for (uint32_t t = 0u; t < T_use; t++) {
         float *dst = mel_tm + (size_t)t * M;
-        for (uint32_t m = 0; m < M; m++) {
+        for (uint32_t m = 0u; m < M; m++) {
             dst[m] = mel->data[(size_t)m * T_mel + t];
         }
     }
 
-    /* 1. Conv1d stem: conv1 (stride 1) + GELU -> conv2 (stride 2) + GELU */
-    wh_conv1d_k3_gelu(w->executor, mel_tm, T_use, M, w->conv1_w, w->conv1_b, D, 1u, c1_out, T_use);
-    wh_conv1d_k3_gelu(w->executor, c1_out, T_use, D, w->conv2_w, w->conv2_b, D, 2u, x, T_enc);
+    /* 1. Blocked Conv1d stem: conv1 (stride 1) + fused GELU -> conv2 (stride 2) + fused GELU */
+    wh_conv1d_k3_gelu(w->executor, mel_tm, T_use, M, w->conv1_w, w->conv1_b, D, 1u,
+                      c1_out, T_use, use_bf16, &gscr);
+    wh_conv1d_k3_gelu(w->executor, c1_out, T_use, D, w->conv2_w, w->conv2_b, D, 2u,
+                      x, T_enc, use_bf16, &gscr);
     free(mel_tm);
     free(c1_out);
 
-    /* 2. Add encoder positional embeddings */
-    for (size_t i = 0; i < (size_t)T_enc * D; i++) {
-        x[i] += w->enc_pos[i];
-    }
+    /* 2. Add encoder positional embeddings (parallel vectorized) */
+    wh_add_inplace_par(w->executor, x, w->enc_pos, (size_t)T_enc * D);
 
     /* 3. Bidirectional Transformer encoder layers */
     TriPiAudioError rc = TRIPI_AUDIO_OK;
-    for (uint32_t li = 0; li < w->cfg.n_enc_layers; li++) {
+    for (uint32_t li = 0u; li < w->cfg.n_enc_layers; li++) {
         if (tripi_audio_cancel_is_set(cancel)) {
             rc = TRIPI_AUDIO_ERR_CANCELLED;
             set_err(err, err_cap, "whisper encoder cancelled at layer %u", li);
@@ -2442,38 +4157,48 @@ TriPiAudioError tripi_whisper_encode_mel(const TriPiWhisper *w,
         const WhEncLayer *l = &w->enc_layers[li];
 
         /* Self-attention sublayer */
-        wh_layer_norm(x, l->attn_ln_w, l->attn_ln_b, norm, T_enc, D, 1e-5f);
-        wh_gemm(w->executor, &l->q_w, norm, T_enc, l->q_b, Q);
-        wh_gemm(w->executor, &l->k_w, norm, T_enc, l->k_b, K);
-        wh_gemm(w->executor, &l->v_w, norm, T_enc, l->v_b, V);
+        wh_layer_norm_par(w->executor, x, l->attn_ln_w, l->attn_ln_b, norm, T_enc, D, 1e-5f);
+        wh_gemm_ex(w->executor, &l->q_w, norm, D, T_enc, l->q_b, Q, WH_EPI_NONE, use_bf16, &gscr);
+        wh_gemm_ex(w->executor, &l->k_w, norm, D, T_enc, l->k_b, K, WH_EPI_NONE, use_bf16, &gscr);
+        wh_gemm_ex(w->executor, &l->v_w, norm, D, T_enc, l->v_b, V, WH_EPI_NONE, use_bf16, &gscr);
 
-        WhEncAttnTask atask = { Q, K, V, O, T_enc, D, w->cfg.n_enc_heads, w->executor };
-        if (w->executor && wh_executor_linked() &&
-            tripi_executor_get_active_threads(w->executor) > 1 && w->cfg.n_enc_heads > 1u) {
+        WhPackKvTask pkv = { K, V, Kp, Vp, T_enc, D, w->cfg.n_enc_heads, w->executor };
+        if (use_par && T_enc >= 32u) {
+            tripi_executor_dispatch(w->executor, wh_pack_kv_worker, &pkv);
+        } else {
+            wh_pack_kv_worker(0, 1, &pkv);
+        }
+
+        WhEncAttnTask atask = { Q, Kp, Vp, O, attn_oscr, T_enc, D, w->cfg.n_enc_heads, 0, w->executor };
+        if (use_par && (w->cfg.n_enc_heads * ((T_enc + WH_ATTN_BQ - 1u) / WH_ATTN_BQ)) > 1u) {
             tripi_executor_dispatch(w->executor, wh_enc_attn_worker, &atask);
         } else {
             wh_enc_attn_worker(0, 1, &atask);
         }
+        if (atomic_load_explicit(&atask.oom, memory_order_relaxed) != 0) {
+            rc = TRIPI_AUDIO_ERR_OOM;
+            set_err(err, err_cap, "OOM in Whisper encoder attention scratch");
+            break;
+        }
 
-        wh_gemm(w->executor, &l->o_w, O, T_enc, l->o_b, norm);
-        for (size_t i = 0; i < (size_t)T_enc * D; i++) x[i] += norm[i];
+        /* O-proj with fused residual add directly into x! */
+        wh_gemm_ex(w->executor, &l->o_w, O, D, T_enc, l->o_b, x, WH_EPI_ADD, use_bf16, &gscr);
 
-        /* FFN sublayer */
-        wh_layer_norm(x, l->ffn_ln_w, l->ffn_ln_b, norm, T_enc, D, 1e-5f);
-        wh_gemm(w->executor, &l->fc1_w, norm, T_enc, l->fc1_b, ffn);
-        for (size_t i = 0; i < (size_t)T_enc * EF; i++) ffn[i] = wh_gelu_exact(ffn[i]);
-        wh_gemm(w->executor, &l->fc2_w, ffn, T_enc, l->fc2_b, norm);
-        for (size_t i = 0; i < (size_t)T_enc * D; i++) x[i] += norm[i];
+        /* FFN sublayer: FC1 with fused GELU epilogue + FC2 with fused residual add! */
+        wh_layer_norm_par(w->executor, x, l->ffn_ln_w, l->ffn_ln_b, norm, T_enc, D, 1e-5f);
+        wh_gemm_ex(w->executor, &l->fc1_w, norm, D, T_enc, l->fc1_b, ffn, WH_EPI_GELU, use_bf16, &gscr);
+        wh_gemm_ex(w->executor, &l->fc2_w, ffn, EF, T_enc, l->fc2_b, x, WH_EPI_ADD, use_bf16, &gscr);
     }
 
-    free(norm); free(Q); free(K); free(V); free(O); free(ffn);
+    free(norm); free(Q); free(K); free(V); free(Kp); free(Vp); free(O); free(ffn); free(attn_oscr);
+    wh_gemm_scratch_free(&gscr);
     if (rc != TRIPI_AUDIO_OK) {
         free(x);
         return rc;
     }
 
-    /* 4. Final encoder LayerNorm */
-    wh_layer_norm(x, w->enc_ln_w, w->enc_ln_b, x, T_enc, D, 1e-5f);
+    /* 4. Final encoder LayerNorm (parallel vectorized) */
+    wh_layer_norm_par(w->executor, x, w->enc_ln_w, w->enc_ln_b, x, T_enc, D, 1e-5f);
 
     *out_enc = x;
     *out_enc_frames = T_enc;
@@ -2489,6 +4214,7 @@ typedef struct {
     uint32_t            enc_frames;
     uint32_t            max_tgt;
     uint32_t            cur_pos;
+    uint32_t            scores_stride; /* max(enc_frames, max_tgt) */
 
     /* Precomputed cross-attention K/V: [n_dec_layers][enc_frames * D] */
     float              *cross_k;
@@ -2503,10 +4229,10 @@ typedef struct {
     float              *norm;   /* [D] */
     float              *q;      /* [D] */
     float              *attn_o; /* [D] */
-    float              *proj;   /* [D] */
     float              *ffn;    /* [dec_ffn_dim] */
-    float              *scores; /* [max(enc_frames, max_tgt)] */
+    float              *scores; /* [n_dec_heads * scores_stride] for lock-free head-parallel MHA */
     float              *logits; /* [vocab_size] */
+    WhGemmScratch       gscr;
 } WhDecState;
 
 static void wh_dec_state_free(WhDecState *ds) {
@@ -2519,10 +4245,10 @@ static void wh_dec_state_free(WhDecState *ds) {
     free(ds->norm);
     free(ds->q);
     free(ds->attn_o);
-    free(ds->proj);
     free(ds->ffn);
     free(ds->scores);
     free(ds->logits);
+    wh_gemm_scratch_free(&ds->gscr);
     memset(ds, 0, sizeof(*ds));
 }
 
@@ -2535,9 +4261,11 @@ static TriPiAudioError wh_dec_state_init(WhDecState *ds, const TriPiWhisper *w,
     ds->max_tgt    = w->cfg.max_target_positions;
     ds->cur_pos    = 0u;
 
-    const uint32_t L = w->cfg.n_dec_layers;
-    const uint32_t D = w->cfg.d_model;
-    const uint32_t S = ds->enc_frames > ds->max_tgt ? ds->enc_frames : ds->max_tgt;
+    const uint32_t L  = w->cfg.n_dec_layers;
+    const uint32_t D  = w->cfg.d_model;
+    const uint32_t NH = w->cfg.n_dec_heads;
+    const uint32_t S  = ds->enc_frames > ds->max_tgt ? ds->enc_frames : ds->max_tgt;
+    ds->scores_stride = S;
 
     ds->cross_k = (float *)wh_aligned_alloc((size_t)L * ds->enc_frames * D * sizeof(float));
     ds->cross_v = (float *)wh_aligned_alloc((size_t)L * ds->enc_frames * D * sizeof(float));
@@ -2547,58 +4275,142 @@ static TriPiAudioError wh_dec_state_init(WhDecState *ds, const TriPiWhisper *w,
     ds->norm    = (float *)wh_aligned_alloc((size_t)D * sizeof(float));
     ds->q       = (float *)wh_aligned_alloc((size_t)D * sizeof(float));
     ds->attn_o  = (float *)wh_aligned_alloc((size_t)D * sizeof(float));
-    ds->proj    = (float *)wh_aligned_alloc((size_t)D * sizeof(float));
     ds->ffn     = (float *)wh_aligned_alloc((size_t)w->cfg.dec_ffn_dim * sizeof(float));
-    ds->scores  = (float *)wh_aligned_alloc((size_t)S * sizeof(float));
+    ds->scores  = (float *)wh_aligned_alloc((size_t)NH * S * sizeof(float));
     ds->logits  = (float *)wh_aligned_alloc((size_t)w->cfg.vocab_size * sizeof(float));
 
+    const bool use_par = (w->executor && wh_executor_linked() &&
+                          tripi_executor_get_active_threads(w->executor) > 1);
+    const int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+    size_t q8_need = (w->cfg.weight_dtype == TRIPI_WHISPER_DTYPE_Q8_0)
+                         ? ((size_t)ds->enc_frames * D > (size_t)w->cfg.dec_ffn_dim
+                                ? (size_t)ds->enc_frames * D
+                                : (size_t)w->cfg.dec_ffn_dim)
+                         : 0u;
+
     if (!ds->cross_k || !ds->cross_v || !ds->self_k || !ds->self_v ||
-        !ds->x || !ds->norm || !ds->q || !ds->attn_o || !ds->proj ||
-        !ds->ffn || !ds->scores || !ds->logits) {
+        !ds->x || !ds->norm || !ds->q || !ds->attn_o ||
+        !ds->ffn || !ds->scores || !ds->logits ||
+        wh_gemm_scratch_ensure(&ds->gscr, n_slots, q8_need, q8_need / 32u) != 0) {
         wh_dec_state_free(ds);
         set_err(err, err_cap, "OOM allocating Whisper decoder KV cache");
         return TRIPI_AUDIO_ERR_OOM;
     }
 
-    /* Precompute cross-attention K and V across all decoder layers ONCE! */
-    for (uint32_t li = 0; li < L; li++) {
+    /* Precompute cross-attention K and V across all decoder layers ONCE using blocked GEMM! */
+    const bool use_bf16 = wh_env_bf16_enabled();
+    for (uint32_t li = 0u; li < L; li++) {
         const WhDecLayer *l = &w->dec_layers[li];
         float *ck = ds->cross_k + (size_t)li * ds->enc_frames * D;
         float *cv = ds->cross_v + (size_t)li * ds->enc_frames * D;
-        wh_gemm(w->executor, &l->cross_k_w, enc_out, ds->enc_frames, l->cross_k_b, ck);
-        wh_gemm(w->executor, &l->cross_v_w, enc_out, ds->enc_frames, l->cross_v_b, cv);
+        wh_gemm_ex(w->executor, &l->cross_k_w, enc_out, D, ds->enc_frames, l->cross_k_b, ck,
+                   WH_EPI_NONE, use_bf16, &ds->gscr);
+        wh_gemm_ex(w->executor, &l->cross_v_w, enc_out, D, ds->enc_frames, l->cross_v_b, cv,
+                   WH_EPI_NONE, use_bf16, &ds->gscr);
     }
     return TRIPI_AUDIO_OK;
 }
 
-static void wh_dec_mha_step(const float *q, const float *K_cache, const float *V_cache,
-                            uint32_t kv_len, uint32_t D, uint32_t n_heads,
-                            float *scores, float *out) {
-    const uint32_t hd = D / n_heads;
-    const float scale = 1.0f / sqrtf((float)hd);
-    memset(out, 0, D * sizeof(float));
-    for (uint32_t h = 0; h < n_heads; h++) {
-        uint32_t hoff = h * hd;
-        const float *qh = q + hoff;
+typedef struct {
+    const float   *q;
+    const float   *K_cache;
+    const float   *V_cache;
+    uint32_t       kv_len;
+    uint32_t       D;
+    uint32_t       n_heads;
+    float         *scores_all;
+    uint32_t       scores_stride;
+    float         *out;
+    TriPiExecutor *ex;
+} WhDecMhaTask;
+
+static void wh_dec_mha_worker(int tid, int nt, void *ctx) {
+    WhDecMhaTask *m = (WhDecMhaTask *)ctx;
+    int lo = 0, hi = (int)m->n_heads;
+    if (nt > 1 && m->ex && wh_executor_linked()) {
+        tripi_executor_split_range(m->ex, tid, nt, (int)m->n_heads, 1, &lo, &hi);
+    }
+    const uint32_t D      = m->D;
+    const uint32_t hd     = D / m->n_heads;
+    const uint32_t kv_len = m->kv_len;
+    const float    scale  = 1.0f / sqrtf((float)hd);
+
+    for (int h = lo; h < hi; h++) {
+        uint32_t hoff = (uint32_t)h * hd;
+        const float *qh = m->q + hoff;
+        float *scores = m->scores_all + (size_t)h * m->scores_stride;
         float max_s = -1e30f;
-        for (uint32_t t = 0; t < kv_len; t++) {
-            float s = wh_dot_f32(qh, K_cache + (size_t)t * D + hoff, hd) * scale;
+        uint32_t t = 0u;
+        for (; t + 4u <= kv_len; t += 4u) {
+            float s4[4];
+            wh_dot_f32_4rows(m->K_cache + (size_t)(t + 0u) * D + hoff,
+                             m->K_cache + (size_t)(t + 1u) * D + hoff,
+                             m->K_cache + (size_t)(t + 2u) * D + hoff,
+                             m->K_cache + (size_t)(t + 3u) * D + hoff,
+                             qh, hd, s4);
+            for (int k = 0; k < 4; k++) {
+                float s = s4[k] * scale;
+                scores[t + (uint32_t)k] = s;
+                if (s > max_s) max_s = s;
+            }
+        }
+        for (; t < kv_len; t++) {
+            float s = wh_dot_f32(qh, m->K_cache + (size_t)t * D + hoff, hd) * scale;
             scores[t] = s;
             if (s > max_s) max_s = s;
         }
         double sum_e = 0.0;
-        for (uint32_t t = 0; t < kv_len; t++) {
-            float e = expf(scores[t] - max_s);
-            scores[t] = e;
+        uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vmx = vdupq_n_f32(max_s);
+        float32x4_t vs  = vdupq_n_f32(0.0f);
+        for (; j + 4u <= kv_len; j += 4u) {
+            float32x4_t e = wh_fast_exp_f32x4(vsubq_f32(vld1q_f32(scores + j), vmx));
+            vst1q_f32(scores + j, e);
+            vs = vaddq_f32(vs, e);
+        }
+        sum_e = (double)vaddvq_f32(vs);
+        for (; j < kv_len; j++) {
+            float e = expf(scores[j] - max_s);
+            scores[j] = e;
             sum_e += (double)e;
         }
-        float inv = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
-        float *oh = out + hoff;
-        for (uint32_t t = 0; t < kv_len; t++) {
-            float p = scores[t] * inv;
-            const float *vh = V_cache + (size_t)t * D + hoff;
-            for (uint32_t d = 0; d < hd; d++) oh[d] += p * vh[d];
+#else
+        for (; j < kv_len; j++) {
+            float e = wh_fast_exp_f32(scores[j] - max_s);
+            scores[j] = e;
+            sum_e += (double)e;
         }
+#endif
+        float inv = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
+        float *oh = m->out + hoff;
+        memset(oh, 0, (size_t)hd * sizeof(float));
+        for (uint32_t k = 0u; k < kv_len; k++) {
+            float p = scores[k] * inv;
+            const float *vh = m->V_cache + (size_t)k * D + hoff;
+            uint32_t d = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vp = vdupq_n_f32(p);
+            for (; d + 4u <= hd; d += 4u) {
+                vst1q_f32(oh + d, vfmaq_f32(vld1q_f32(oh + d), vld1q_f32(vh + d), vp));
+            }
+#endif
+            for (; d < hd; d++) oh[d] += p * vh[d];
+        }
+    }
+}
+
+static void wh_dec_mha_step(TriPiExecutor *ex, const float *q, const float *K_cache,
+                            const float *V_cache, uint32_t kv_len, uint32_t D,
+                            uint32_t n_heads, float *scores_all, uint32_t scores_stride,
+                            float *out) {
+    if (kv_len == 0u || D == 0u || n_heads == 0u) return;
+    WhDecMhaTask task = { q, K_cache, V_cache, kv_len, D, n_heads, scores_all, scores_stride, out, ex };
+    if (ex && wh_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        n_heads >= 4u && (uint64_t)kv_len * (uint64_t)D >= 32768ULL) {
+        tripi_executor_dispatch(ex, wh_dec_mha_worker, &task);
+    } else {
+        wh_dec_mha_worker(0, 1, &task);
     }
 }
 
@@ -2618,51 +4430,55 @@ static TriPiAudioError wh_dec_step(WhDecState *ds, int32_t token_id, bool comput
     const float *te = w->dec_emb_f32 + (size_t)token_id * D;
     const float *pe = w->dec_pos     + (size_t)pos * D;
     float emb_scale = w->cfg.scale_embedding ? sqrtf((float)D) : 1.0f;
-    for (uint32_t i = 0; i < D; i++) {
+    for (uint32_t i = 0u; i < D; i++) {
         ds->x[i] = te[i] * emb_scale + pe[i];
     }
 
-    for (uint32_t li = 0; li < w->cfg.n_dec_layers; li++) {
+    for (uint32_t li = 0u; li < w->cfg.n_dec_layers; li++) {
         const WhDecLayer *l = &w->dec_layers[li];
 
-        /* 1. Causal self-attention */
+        /* 1. Causal self-attention (fused 3-way Q/K/V dispatch + fused residual O-proj) */
         wh_layer_norm(ds->x, l->self_ln_w, l->self_ln_b, ds->norm, 1u, D, 1e-5f);
         float *sk_base = ds->self_k + (size_t)li * ds->max_tgt * D;
         float *sv_base = ds->self_v + (size_t)li * ds->max_tgt * D;
         float *sk_cur  = sk_base + (size_t)pos * D;
         float *sv_cur  = sv_base + (size_t)pos * D;
 
-        wh_gemm(w->executor, &l->self_q_w, ds->norm, 1u, l->self_q_b, ds->q);
-        wh_gemm(w->executor, &l->self_k_w, ds->norm, 1u, l->self_k_b, sk_cur);
-        wh_gemm(w->executor, &l->self_v_w, ds->norm, 1u, l->self_v_b, sv_cur);
+        wh_gemv_qkv_3way(w->executor,
+                         &l->self_q_w, l->self_q_b, ds->q,
+                         &l->self_k_w, l->self_k_b, sk_cur,
+                         &l->self_v_w, l->self_v_b, sv_cur,
+                         ds->norm, D, &ds->gscr);
 
-        wh_dec_mha_step(ds->q, sk_base, sv_base, pos + 1u, D, w->cfg.n_dec_heads,
-                        ds->scores, ds->attn_o);
-        wh_gemm(w->executor, &l->self_o_w, ds->attn_o, 1u, l->self_o_b, ds->proj);
-        for (uint32_t i = 0; i < D; i++) ds->x[i] += ds->proj[i];
+        wh_dec_mha_step(w->executor, ds->q, sk_base, sv_base, pos + 1u, D, w->cfg.n_dec_heads,
+                        ds->scores, ds->scores_stride, ds->attn_o);
+        wh_gemm_ex(w->executor, &l->self_o_w, ds->attn_o, D, 1u, l->self_o_b, ds->x,
+                   WH_EPI_ADD, false, &ds->gscr);
 
         /* 2. Cross-attention against precomputed encoder K/V */
         wh_layer_norm(ds->x, l->cross_ln_w, l->cross_ln_b, ds->norm, 1u, D, 1e-5f);
-        wh_gemm(w->executor, &l->cross_q_w, ds->norm, 1u, l->cross_q_b, ds->q);
+        wh_gemm_ex(w->executor, &l->cross_q_w, ds->norm, D, 1u, l->cross_q_b, ds->q,
+                   WH_EPI_NONE, false, &ds->gscr);
         const float *ck = ds->cross_k + (size_t)li * ds->enc_frames * D;
         const float *cv = ds->cross_v + (size_t)li * ds->enc_frames * D;
-        wh_dec_mha_step(ds->q, ck, cv, ds->enc_frames, D, w->cfg.n_dec_heads,
-                        ds->scores, ds->attn_o);
-        wh_gemm(w->executor, &l->cross_o_w, ds->attn_o, 1u, l->cross_o_b, ds->proj);
-        for (uint32_t i = 0; i < D; i++) ds->x[i] += ds->proj[i];
+        wh_dec_mha_step(w->executor, ds->q, ck, cv, ds->enc_frames, D, w->cfg.n_dec_heads,
+                        ds->scores, ds->scores_stride, ds->attn_o);
+        wh_gemm_ex(w->executor, &l->cross_o_w, ds->attn_o, D, 1u, l->cross_o_b, ds->x,
+                   WH_EPI_ADD, false, &ds->gscr);
 
-        /* 3. FFN */
+        /* 3. FFN (fused GELU on FC1 + fused residual add on FC2) */
         wh_layer_norm(ds->x, l->ffn_ln_w, l->ffn_ln_b, ds->norm, 1u, D, 1e-5f);
-        wh_gemm(w->executor, &l->fc1_w, ds->norm, 1u, l->fc1_b, ds->ffn);
-        for (uint32_t i = 0; i < DF; i++) ds->ffn[i] = wh_gelu_exact(ds->ffn[i]);
-        wh_gemm(w->executor, &l->fc2_w, ds->ffn, 1u, l->fc2_b, ds->proj);
-        for (uint32_t i = 0; i < D; i++) ds->x[i] += ds->proj[i];
+        wh_gemm_ex(w->executor, &l->fc1_w, ds->norm, D, 1u, l->fc1_b, ds->ffn,
+                   WH_EPI_GELU, false, &ds->gscr);
+        wh_gemm_ex(w->executor, &l->fc2_w, ds->ffn, DF, 1u, l->fc2_b, ds->x,
+                   WH_EPI_ADD, false, &ds->gscr);
     }
 
     ds->cur_pos++;
     if (compute_logits) {
         wh_layer_norm(ds->x, w->dec_ln_w, w->dec_ln_b, ds->norm, 1u, D, 1e-5f);
-        wh_gemm(w->executor, &w->proj_out, ds->norm, 1u, NULL, ds->logits);
+        wh_gemm_ex(w->executor, &w->proj_out, ds->norm, D, 1u, NULL, ds->logits,
+                   WH_EPI_NONE, false, &ds->gscr);
     }
     return TRIPI_AUDIO_OK;
 }
@@ -2670,6 +4486,44 @@ static TriPiAudioError wh_dec_step(WhDecState *ds, int32_t token_id, bool comput
 /* ============================================================================
  * Language Detection, Sampling, Timestamp Rules & Compression Ratio
  * ============================================================================ */
+
+static TriPiAudioError wh_detect_language_with_state(const TriPiWhisper *w,
+                                                     WhDecState *ds,
+                                                     char out_lang[TRIPI_AUDIO_LANG_MAX],
+                                                     float *out_prob,
+                                                     int32_t *out_lang_id) {
+    if (!w->cfg.is_multilingual || w->n_langs == 0u || w->cfg.sot_id < 0) {
+        if (out_lang) snprintf(out_lang, TRIPI_AUDIO_LANG_MAX, "en");
+        if (out_prob) *out_prob = 1.0f;
+        if (out_lang_id) *out_lang_id = tripi_whisper_lang_id(w, "en");
+        return TRIPI_AUDIO_OK;
+    }
+
+    ds->cur_pos = 0u;
+    TriPiAudioError rc = wh_dec_step(ds, w->cfg.sot_id, true);
+    if (rc != TRIPI_AUDIO_OK) return rc;
+
+    float max_l = -1e30f;
+    size_t best_i = 0u;
+    for (size_t i = 0u; i < w->n_langs; i++) {
+        int32_t lid = w->langs[i].token_id;
+        float v = ds->logits[lid];
+        if (v > max_l) {
+            max_l = v;
+            best_i = i;
+        }
+    }
+    double sum_e = 0.0;
+    for (size_t i = 0u; i < w->n_langs; i++) {
+        sum_e += exp((double)(ds->logits[w->langs[i].token_id] - max_l));
+    }
+    float prob = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
+
+    if (out_lang) snprintf(out_lang, TRIPI_AUDIO_LANG_MAX, "%s", w->langs[best_i].code);
+    if (out_prob) *out_prob = prob;
+    if (out_lang_id) *out_lang_id = w->langs[best_i].token_id;
+    return TRIPI_AUDIO_OK;
+}
 
 TriPiAudioError tripi_whisper_detect_language(const TriPiWhisper *w,
                                               const float *enc_out,
@@ -2694,34 +4548,9 @@ TriPiAudioError tripi_whisper_detect_language(const TriPiWhisper *w,
     TriPiAudioError rc = wh_dec_state_init(&ds, w, enc_out, enc_frames, err, err_cap);
     if (rc != TRIPI_AUDIO_OK) return rc;
 
-    rc = wh_dec_step(&ds, w->cfg.sot_id, true);
-    if (rc != TRIPI_AUDIO_OK) {
-        wh_dec_state_free(&ds);
-        return rc;
-    }
-
-    float max_l = -1e30f;
-    size_t best_i = 0u;
-    for (size_t i = 0; i < w->n_langs; i++) {
-        int32_t lid = w->langs[i].token_id;
-        float v = ds.logits[lid];
-        if (v > max_l) {
-            max_l = v;
-            best_i = i;
-        }
-    }
-    double sum_e = 0.0;
-    for (size_t i = 0; i < w->n_langs; i++) {
-        sum_e += exp((double)(ds.logits[w->langs[i].token_id] - max_l));
-    }
-    float prob = (sum_e > 0.0) ? (float)(1.0 / sum_e) : 0.0f;
-
-    if (out_lang) snprintf(out_lang, TRIPI_AUDIO_LANG_MAX, "%s", w->langs[best_i].code);
-    if (out_prob) *out_prob = prob;
-    if (out_lang_id) *out_lang_id = w->langs[best_i].token_id;
-
+    rc = wh_detect_language_with_state(w, &ds, out_lang, out_prob, out_lang_id);
     wh_dec_state_free(&ds);
-    return TRIPI_AUDIO_OK;
+    return rc;
 }
 
 static uint64_t wh_xorshift64(uint64_t *state) {
@@ -3142,6 +4971,13 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
     TriPiAudioError rc = tripi_whisper_encode_mel(w, mel, &enc_out, &enc_frames, cancel, err, err_cap);
     if (rc != TRIPI_AUDIO_OK) return rc;
 
+    /* Initialize decoder state (including cross-attention KV projection) ONCE and reuse
+     * it across both auto language detection and all temperature decode trials! */
+    WhDecState ds;
+    rc = wh_dec_state_init(&ds, w, enc_out, enc_frames, err, err_cap);
+    free(enc_out);
+    if (rc != TRIPI_AUDIO_OK) return rc;
+
     int32_t lang_id = -1;
     if (w->cfg.is_multilingual) {
         if (io_lang[0] != '\0') {
@@ -3149,8 +4985,8 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
             if (lang_id < 0) lang_id = tripi_whisper_lang_id(w, "en");
         } else {
             float lprob = 0.0f;
-            rc = tripi_whisper_detect_language(w, enc_out, enc_frames, io_lang, &lprob, &lang_id, err, err_cap);
-            if (rc != TRIPI_AUDIO_OK) { free(enc_out); return rc; }
+            rc = wh_detect_language_with_state(w, &ds, io_lang, &lprob, &lang_id);
+            if (rc != TRIPI_AUDIO_OK) { wh_dec_state_free(&ds); return rc; }
         }
     } else if (io_lang[0] == '\0') {
         snprintf(io_lang, TRIPI_AUDIO_LANG_MAX, "en");
@@ -3188,7 +5024,7 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
 
     int32_t *prompt = (int32_t *)malloc((max_prev + n_base + 2u) * sizeof(int32_t));
     if (!prompt) {
-        free(enc_out);
+        wh_dec_state_free(&ds);
         set_err(err, err_cap, "OOM allocating Whisper decoder prompt buffer");
         return TRIPI_AUDIO_ERR_OOM;
     }
@@ -3199,7 +5035,7 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
         rc = wh_encode_prompt_tokens(w, opt->prompt, prompt + 1u, max_prev, &n_prev);
         if (rc != TRIPI_AUDIO_OK) {
             free(prompt);
-            free(enc_out);
+            wh_dec_state_free(&ds);
             set_err(err, err_cap, "OOM tokenizing Whisper conditioning prompt");
             return rc;
         }
@@ -3211,14 +5047,6 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
     size_t sot_idx = n_prompt;
     memcpy(prompt + n_prompt, base_prompt, n_base * sizeof(int32_t));
     n_prompt += n_base;
-
-    WhDecState ds;
-    rc = wh_dec_state_init(&ds, w, enc_out, enc_frames, err, err_cap);
-    free(enc_out);
-    if (rc != TRIPI_AUDIO_OK) {
-        free(prompt);
-        return rc;
-    }
 
     size_t n_temps = opt->n_temperatures;
     float temps[TRIPI_WHISPER_MAX_TEMPS];
@@ -3338,6 +5166,82 @@ static TriPiAudioError wh_decode_chunk(const TriPiWhisper *w,
     return TRIPI_AUDIO_OK;
 }
 
+/* Exact zero-window Whisper log-mel extractor: skips FFTs on trailing all-zero
+ * padded frames while guaranteeing bit-identical output to full target_frames! */
+static TriPiAudioError wh_extract_whisper_log_mel_fast(const float *samples,
+                                                       size_t n_samples,
+                                                       uint32_t n_mels,
+                                                       uint32_t target_frames,
+                                                       const TriPiAudioCancelToken *cancel,
+                                                       TriPiLogMelSpec *out_spec,
+                                                       char *err,
+                                                       size_t err_cap) {
+    if (!out_spec) {
+        set_err(err, err_cap, "out_spec is NULL");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    memset(out_spec, 0, sizeof(*out_spec));
+    const size_t hop = TRIPI_AUDIO_ASR_DEFAULT_HOP; /* 160 */
+    const size_t pad = TRIPI_AUDIO_ASR_DEFAULT_N_FFT / 2u; /* 200 */
+    /* Frame t has window [t*160 - 200, t*160 + 199]. Requiring extract_frames*160 >= n_samples + 360
+     * ensures: (a) frames 0..extract_frames-2 never trigger right-edge reflection, and
+     * (b) frame extract_frames-1 and its reflected tail are strictly >= n_samples (all zero -> -10.0),
+     * preserving global_max and exact normalized pad value! */
+    uint32_t active_frames = target_frames;
+    if (n_samples > 0u && n_samples <= SIZE_MAX - hop - pad && target_frames >= 8u) {
+        size_t need_samples = n_samples + hop + pad; /* n_samples + 360 */
+        size_t cand = (need_samples + hop - 1u) / hop;
+        if (cand < 4u) cand = 4u;
+        cand = (cand + 1u) & ~(size_t)1u;
+        if (cand + 4u < (size_t)target_frames) {
+            active_frames = (uint32_t)cand;
+        }
+    }
+
+    if (active_frames >= target_frames) {
+        return tripi_audio_extract_whisper_log_mel(samples, n_samples, n_mels, target_frames,
+                                                   cancel, out_spec, err, err_cap);
+    }
+
+    TriPiLogMelSpec sh;
+    memset(&sh, 0, sizeof(sh));
+    TriPiAudioError rc = tripi_audio_extract_whisper_log_mel(samples, n_samples, n_mels,
+                                                             active_frames, cancel, &sh,
+                                                             err, err_cap);
+    if (rc != TRIPI_AUDIO_OK) return rc;
+
+    size_t total_elems = 0u, out_bytes = 0u;
+    if (__builtin_mul_overflow((size_t)n_mels, (size_t)target_frames, &total_elems) ||
+        __builtin_mul_overflow(total_elems, sizeof(float), &out_bytes)) {
+        tripi_audio_log_mel_free(&sh);
+        set_err(err, err_cap, "whisper log-mel expansion size overflow");
+        return TRIPI_AUDIO_ERR_BUFFER_LIMIT;
+    }
+    float *full = (float *)malloc(out_bytes);
+    if (!full) {
+        tripi_audio_log_mel_free(&sh);
+        set_err(err, err_cap, "OOM expanding zero-padded Whisper log-mel");
+        return TRIPI_AUDIO_ERR_OOM;
+    }
+
+    /* Frame (active_frames - 1) was an all-zero window, so its normalized value is exact. */
+    const float pad_val = sh.data[active_frames - 1u];
+    const uint32_t tail = target_frames - active_frames;
+    for (uint32_t m = 0u; m < n_mels; m++) {
+        float *dst = full + (size_t)m * target_frames;
+        memcpy(dst, sh.data + (size_t)m * active_frames, (size_t)active_frames * sizeof(float));
+        for (uint32_t t = 0u; t < tail; t++) dst[active_frames + t] = pad_val;
+    }
+
+    *out_spec = sh;
+    out_spec->data     = full;
+    out_spec->n_frames = target_frames;
+    if (pad_val < out_spec->min_val) out_spec->min_val = pad_val;
+    if (pad_val > out_spec->max_val) out_spec->max_val = pad_val;
+    free(sh.data);
+    return TRIPI_AUDIO_OK;
+}
+
 /* ============================================================================
  * High-Level End-to-End Transcription / Translation (>30s Windowed)
  * ============================================================================ */
@@ -3383,9 +5287,12 @@ TriPiAudioError tripi_whisper_transcribe_pcm(const TriPiWhisper *w,
     }
 
     double total_dur_s = (double)work_len / (double)TRIPI_AUDIO_ASR_TARGET_SR;
-    uint32_t target_frames = w->cfg.max_source_positions * 2u; /* 3000 for 1500 pos */
-    if (target_frames == 0u) target_frames = 3000u;
+    uint32_t max_src_pos = w->cfg.max_source_positions ? w->cfg.max_source_positions : 1500u;
+    uint32_t target_frames = max_src_pos * 2u; /* 3000 for 1500 pos */
     size_t chunk_samples = (size_t)target_frames * TRIPI_AUDIO_ASR_DEFAULT_HOP; /* 480000 = 30s */
+
+    uint32_t explicit_ctx = 0u;
+    const int ctx_mode = wh_env_audio_ctx_mode(&explicit_ctx);
 
     char lang[TRIPI_AUDIO_LANG_MAX] = {0};
     if (opt.language[0]) {
@@ -3409,10 +5316,34 @@ TriPiAudioError tripi_whisper_transcribe_pcm(const TriPiWhisper *w,
         double dur_s    = (double)cur_len     / (double)TRIPI_AUDIO_ASR_TARGET_SR;
         uint32_t seek_f = (uint32_t)(seek_sample / TRIPI_AUDIO_ASR_DEFAULT_HOP);
 
+        /* Determine encoder mel frame count for this chunk:
+         *   ctx_mode == 0 (default): exact 30s window with bit-exact zero-window FFT skip.
+         *   ctx_mode == 1 (auto):    trimmed short-clip encoder bucket (+64 silent enc tail,
+         *                            aligned to 64, floor min(256, max_src_pos)), never truncating audio.
+         *   ctx_mode == 2 (explicit): at least explicit_ctx and never less than active audio. */
+        uint32_t chunk_mel_frames = target_frames;
+        if (ctx_mode != 0 && cur_len < chunk_samples) {
+            size_t need_mel = (cur_len + TRIPI_AUDIO_ASR_DEFAULT_HOP +
+                               TRIPI_AUDIO_ASR_DEFAULT_N_FFT / 2u +
+                               TRIPI_AUDIO_ASR_DEFAULT_HOP - 1u) / TRIPI_AUDIO_ASR_DEFAULT_HOP;
+            uint32_t active_enc = (uint32_t)((need_mel + 1u) / 2u);
+            if (active_enc < 1u) active_enc = 1u;
+            uint32_t want_enc = max_src_pos;
+            if (ctx_mode == 1) {
+                want_enc = (active_enc + 64u + 63u) & ~63u;
+                uint32_t floor_enc = max_src_pos < 256u ? max_src_pos : 256u;
+                if (want_enc < floor_enc) want_enc = floor_enc;
+            } else {
+                want_enc = explicit_ctx < active_enc ? active_enc : explicit_ctx;
+            }
+            if (want_enc > max_src_pos) want_enc = max_src_pos;
+            chunk_mel_frames = want_enc * 2u;
+        }
+
         TriPiLogMelSpec mel;
-        rc = tripi_audio_extract_whisper_log_mel(work_samples + seek_sample, cur_len,
-                                                 w->cfg.n_mels, target_frames,
-                                                 cancel, &mel, err, err_cap);
+        rc = wh_extract_whisper_log_mel_fast(work_samples + seek_sample, cur_len,
+                                             w->cfg.n_mels, chunk_mel_frames,
+                                             cancel, &mel, err, err_cap);
         if (rc != TRIPI_AUDIO_OK) break;
 
         double adv_s = dur_s;

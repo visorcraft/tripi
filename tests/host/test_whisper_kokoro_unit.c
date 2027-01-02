@@ -2184,6 +2184,297 @@ static void test_m4_kokoro_validation_and_bounds(const char *tmp_root, TriPiKoko
     }
 }
 
+/* ============================================================================
+ * Suite 7: Tier 1/2/3 Optimization Determinism & Parity (Whisper + Kokoro)
+ * ============================================================================ */
+
+static double test_vec_cos_and_maxdiff(const float *a, const float *b, size_t n, double *out_maxdiff) {
+    double dot = 0.0, na = 0.0, nb = 0.0, md = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double da = (double)a[i], db = (double)b[i];
+        if (!isfinite(da) || !isfinite(db)) {
+            if (out_maxdiff) *out_maxdiff = 1e30;
+            return -1.0;
+        }
+        double d = fabs(da - db);
+        if (d > md) md = d;
+        dot += da * db; na += da * da; nb += db * db;
+    }
+    if (out_maxdiff) *out_maxdiff = md;
+    if (na > 1e-24 && nb > 1e-24) return dot / (sqrt(na) * sqrt(nb));
+    return (md == 0.0) ? 1.0 : 0.0;
+}
+
+static bool write_medium_kokoro_dir(const char *dir) {
+    mkdir(dir, 0700);
+    char vdir[640];
+    snprintf(vdir, sizeof(vdir), "%.512s/voices", dir);
+    mkdir(vdir, 0700);
+
+    const uint32_t NT = 178u, PE = 16u, PH = 32u, PI = 64u, MP = 64u;
+    const uint32_t H = 32u, S = 8u, EC = 32u, AC = 16u, UP0 = 64u;
+    const uint32_t NFFT = 20u, HOP = 5u;
+
+    char cfg_json[1024];
+    snprintf(cfg_json, sizeof(cfg_json),
+             "{\"n_token\":%u,\"hidden_dim\":%u,\"style_dim\":%u,\"n_layer\":3,\"max_dur\":4,"
+             "\"text_encoder_kernel_size\":5,\"n_mels\":16,"
+             "\"plbert\":{\"hidden_size\":%u,\"num_attention_heads\":4,\"intermediate_size\":%u,"
+             "\"max_position_embeddings\":%u,\"num_hidden_layers\":2},"
+             "\"istftnet\":{\"upsample_initial_channel\":%u,\"upsample_rates\":[4,2],"
+             "\"upsample_kernel_sizes\":[8,4],\"gen_istft_n_fft\":%u,\"gen_istft_hop_size\":%u,"
+             "\"resblock_kernel_sizes\":[3,5,7],"
+             "\"resblock_dilation_sizes\":[[1,3,5],[1,3,5],[1,3,5]]}}",
+             NT, H, S, PH, PI, MP, UP0, NFFT, HOP);
+    char p[640];
+    snprintf(p, sizeof(p), "%.512s/config.json", dir);
+    if (!write_text_file(p, cfg_json)) return false;
+
+    StBuilder sb;
+    memset(&sb, 0, sizeof(sb));
+    uint64_t s1[1], s2[2], s3[3];
+    char k[256];
+
+    s2[0] = NT; s2[1] = PE; stb_add_pattern(&sb, "bert.embeddings.word_embeddings.weight", 0, 2, s2, 0.1f, 1u);
+    s2[0] = MP; s2[1] = PE; stb_add_pattern(&sb, "bert.embeddings.position_embeddings.weight", 0, 2, s2, 0.05f, 2u);
+    s2[0] = 2;  s2[1] = PE; stb_add_const(&sb, "bert.embeddings.token_type_embeddings.weight", 0, 2, s2, 0.0f);
+    s1[0] = PE; stb_add_const(&sb, "bert.embeddings.LayerNorm.weight", 0, 1, s1, 1.0f);
+    stb_add_const(&sb, "bert.embeddings.LayerNorm.bias", 0, 1, s1, 0.0f);
+    add_linear(&sb, "bert.encoder.embedding_hidden_mapping_in", PH, PE, 3u);
+    const char *ap = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+    snprintf(k, sizeof(k), "%s.attention.query", ap); add_linear(&sb, k, PH, PH, 4u);
+    snprintf(k, sizeof(k), "%s.attention.key", ap);   add_linear(&sb, k, PH, PH, 5u);
+    snprintf(k, sizeof(k), "%s.attention.value", ap); add_linear(&sb, k, PH, PH, 6u);
+    snprintf(k, sizeof(k), "%s.attention.dense", ap); add_linear(&sb, k, PH, PH, 7u);
+    s1[0] = PH;
+    snprintf(k, sizeof(k), "%s.attention.LayerNorm.weight", ap); stb_add_const(&sb, k, 0, 1, s1, 1.0f);
+    snprintf(k, sizeof(k), "%s.attention.LayerNorm.bias", ap);   stb_add_const(&sb, k, 0, 1, s1, 0.0f);
+    snprintf(k, sizeof(k), "%s.ffn", ap);        add_linear(&sb, k, PI, PH, 8u);
+    snprintf(k, sizeof(k), "%s.ffn_output", ap); add_linear(&sb, k, PH, PI, 9u);
+    snprintf(k, sizeof(k), "%s.full_layer_layer_norm.weight", ap); stb_add_const(&sb, k, 0, 1, s1, 1.0f);
+    snprintf(k, sizeof(k), "%s.full_layer_layer_norm.bias", ap);   stb_add_const(&sb, k, 0, 1, s1, 0.0f);
+    add_linear(&sb, "bert.pooler", PH, PH, 10u);
+    add_linear(&sb, "bert_encoder", H, PH, 11u);
+
+    s2[0] = NT; s2[1] = H; stb_add_pattern(&sb, "text_encoder.embedding.weight", 0, 2, s2, 0.1f, 12u);
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.0", i); add_wn_conv(&sb, k, H, H, 5, true, 20u + (uint32_t)i);
+        s1[0] = H;
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.1.gamma", i); stb_add_const(&sb, k, 0, 1, s1, 1.0f);
+        snprintf(k, sizeof(k), "text_encoder.cnn.%d.1.beta", i);  stb_add_const(&sb, k, 0, 1, s1, 0.0f);
+    }
+    add_bilstm(&sb, "text_encoder.lstm", H, H / 2u, 30u);
+
+    for (int i = 0; i < 3; i++) {
+        snprintf(k, sizeof(k), "predictor.text_encoder.lstms.%d", 2 * i);
+        add_bilstm(&sb, k, H + S, H / 2u, 40u + (uint32_t)i * 4u);
+        snprintf(k, sizeof(k), "predictor.text_encoder.lstms.%d.fc", 2 * i + 1);
+        add_linear(&sb, k, H * 2u, S, 60u + (uint32_t)i);
+    }
+    add_bilstm(&sb, "predictor.lstm", H + S, H / 2u, 70u);
+    add_linear(&sb, "predictor.duration_proj.linear_layer", 4u, H, 75u);
+    add_bilstm(&sb, "predictor.shared", H + S, H / 2u, 80u);
+    add_adain_resblk1d(&sb, "predictor.F0.0", H, H, S, false, 90u);
+    add_adain_resblk1d(&sb, "predictor.F0.1", H, H / 2u, S, true, 100u);
+    add_adain_resblk1d(&sb, "predictor.F0.2", H / 2u, H / 2u, S, false, 110u);
+    s3[0] = 1; s3[1] = H / 2u; s3[2] = 1;
+    stb_add_pattern(&sb, "predictor.F0_proj.weight", 0, 3, s3, 0.1f, 115u);
+    s1[0] = 1; stb_add_const(&sb, "predictor.F0_proj.bias", 0, 1, s1, 220.0f);
+    add_adain_resblk1d(&sb, "predictor.N.0", H, H, S, false, 120u);
+    add_adain_resblk1d(&sb, "predictor.N.1", H, H / 2u, S, true, 130u);
+    add_adain_resblk1d(&sb, "predictor.N.2", H / 2u, H / 2u, S, false, 140u);
+    stb_add_pattern(&sb, "predictor.N_proj.weight", 0, 3, s3, 0.1f, 145u);
+    stb_add_const(&sb, "predictor.N_proj.bias", 0, 1, s1, 0.0f);
+
+    add_adain_resblk1d(&sb, "decoder.encode", H + 2u, EC, S, false, 150u);
+    add_adain_resblk1d(&sb, "decoder.decode.0", EC + AC + 2u, EC, S, false, 160u);
+    add_adain_resblk1d(&sb, "decoder.decode.1", EC + AC + 2u, EC, S, false, 170u);
+    add_adain_resblk1d(&sb, "decoder.decode.2", EC + AC + 2u, EC, S, false, 180u);
+    add_adain_resblk1d(&sb, "decoder.decode.3", EC + AC + 2u, UP0, S, true, 190u);
+    add_wn_conv(&sb, "decoder.F0_conv", 1, 1, 3, true, 200u);
+    add_wn_conv(&sb, "decoder.N_conv",  1, 1, 3, true, 201u);
+    add_wn_conv(&sb, "decoder.asr_res.0", AC, H, 1, true, 202u);
+
+    add_linear(&sb, "decoder.generator.m_source.l_linear", 1u, 9u, 210u);
+    add_wn_convt(&sb, "decoder.generator.ups.0", UP0, UP0 / 2u, 8u, UP0 / 2u, 220u);
+    add_wn_convt(&sb, "decoder.generator.ups.1", UP0 / 2u, UP0 / 4u, 4u, UP0 / 4u, 225u);
+    s3[0] = UP0 / 2u; s3[1] = NFFT + 2u; s3[2] = 4u;
+    stb_add_pattern(&sb, "decoder.generator.noise_convs.0.weight", 0, 3, s3, 0.05f, 230u);
+    s1[0] = UP0 / 2u; stb_add_const(&sb, "decoder.generator.noise_convs.0.bias", 0, 1, s1, 0.0f);
+    s3[0] = UP0 / 4u; s3[1] = NFFT + 2u; s3[2] = 1u;
+    stb_add_pattern(&sb, "decoder.generator.noise_convs.1.weight", 0, 3, s3, 0.05f, 231u);
+    s1[0] = UP0 / 4u; stb_add_const(&sb, "decoder.generator.noise_convs.1.bias", 0, 1, s1, 0.0f);
+    add_resblock1(&sb, "decoder.generator.noise_res.0", UP0 / 2u, 7u, S, 240u);
+    add_resblock1(&sb, "decoder.generator.noise_res.1", UP0 / 4u, 11u, S, 260u);
+    const uint64_t rks[3] = { 3u, 5u, 7u };
+    for (int i = 0; i < 2; i++) {
+        uint64_t ch = UP0 >> (i + 1);
+        for (int j = 0; j < 3; j++) {
+            snprintf(k, sizeof(k), "decoder.generator.resblocks.%d", i * 3 + j);
+            add_resblock1(&sb, k, ch, rks[j], S, 300u + (uint32_t)(i * 3 + j) * 20u);
+        }
+    }
+    add_wn_conv(&sb, "decoder.generator.conv_post", NFFT + 2u, UP0 / 4u, 7u, true, 500u);
+
+    snprintf(p, sizeof(p), "%.512s/kokoro-v1_0.safetensors", dir);
+    bool ok = stb_write_file(&sb, p);
+    stb_free(&sb);
+    if (!ok) return false;
+
+    StBuilder vsb;
+    memset(&vsb, 0, sizeof(vsb));
+    uint64_t vsh[3] = { 510u, 1u, S * 2u };
+    stb_add_pattern(&vsb, "voice", 0, 3, vsh, 0.25f, 950u);
+    snprintf(p, sizeof(p), "%.512s/voices/af_heart.safetensors", dir);
+    ok = stb_write_file(&vsb, p);
+    stb_free(&vsb);
+    return ok;
+}
+
+static void test_opt_tier123_e2e_parity(const char *tmp_root) {
+    char err[256] = {0};
+
+    /* 1. Whisper larger-shape (D=64, 2 enc, 2 dec, 4 heads, ffn=128, max_src=64)
+     *    1T vs 4T determinism + F32/F16/Q8_0 + BF16 toggle + auto-lang KV reuse + audio_ctx modes */
+    char wdir[512];
+    snprintf(wdir, sizeof(wdir), "%s/whisper_opt_d64", tmp_root);
+    CHECK(write_tiny_whisper_hf_dir(wdir, 1, 80u, 64u, 2u, 2u, 4u, 128u, 64u, 32u, false),
+          "Opt7: write D=64 F16 Whisper checkpoint");
+
+    size_t wav_len = 0u;
+    uint8_t *wav = make_sine_wav(16000u, 0.25, 440.0, &wav_len);
+    TriPiAudioPcmBuffer pcm;
+    CHECK(tripi_audio_wav_parse(wav, wav_len, NULL, NULL, &pcm, err, sizeof(err)) == TRIPI_AUDIO_OK,
+          "Opt7: parse test WAV");
+    TriPiLogMelSpec mel;
+    CHECK(tripi_audio_extract_whisper_log_mel(pcm.samples, pcm.n_samples, 80u, 128u, NULL, &mel, err, sizeof(err)) == TRIPI_AUDIO_OK,
+          "Opt7: extract 128-frame log-mel");
+
+    const TriPiWhisperWeightDtype dts[3] = {
+        TRIPI_WHISPER_DTYPE_F32, TRIPI_WHISPER_DTYPE_F16, TRIPI_WHISPER_DTYPE_Q8_0
+    };
+    for (int di = 0; di < 3; di++) {
+        TriPiWhisperLoadOptions lo1, lo4;
+        tripi_whisper_load_options_default(&lo1);
+        tripi_whisper_load_options_default(&lo4);
+        lo1.weight_dtype = dts[di]; lo1.n_threads = 1;
+        lo4.weight_dtype = dts[di]; lo4.n_threads = 4;
+
+        TriPiWhisper *w1 = NULL, *w4 = NULL;
+        CHECK(tripi_whisper_load(wdir, &lo1, &w1, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+              tripi_whisper_load(wdir, &lo4, &w4, err, sizeof(err)) == TRIPI_AUDIO_OK,
+              "Opt7: load D=64 Whisper in 1T and 4T modes");
+
+        setenv("TRIPI_WHISPER_BF16", "0", 1);
+        float *e1 = NULL, *e4 = NULL, *eb = NULL;
+        size_t n1 = 0u, n4 = 0u, nb = 0u;
+        CHECK(tripi_whisper_encode_mel(w1, &mel, &e1, &n1, NULL, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+              tripi_whisper_encode_mel(w4, &mel, &e4, &n4, NULL, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+              n1 == 64u && n4 == 64u,
+              "Opt7: D=64 Whisper 1T & 4T encoder succeed");
+        double md = 0.0;
+        double cs = test_vec_cos_and_maxdiff(e1, e4, n1 * 64u, &md);
+        CHECK(cs >= 0.999999 && md < 1e-5, "Opt7: Whisper 1T vs 4T encoder deterministic parity");
+
+        setenv("TRIPI_WHISPER_BF16", "1", 1);
+        CHECK(tripi_whisper_encode_mel(w4, &mel, &eb, &nb, NULL, err, sizeof(err)) == TRIPI_AUDIO_OK && nb == 64u,
+              "Opt7: D=64 Whisper BF16-enabled encoder succeeds");
+        double md_bf = 0.0;
+        double cs_bf = test_vec_cos_and_maxdiff(eb, e1, n1 * 64u, &md_bf);
+        CHECK(cs_bf >= 0.9999, "Opt7: Whisper BF16 vs FP32 encoder parity (cos >= 0.9999)");
+        unsetenv("TRIPI_WHISPER_BF16");
+        free(e1); free(e4); free(eb);
+
+        /* Verify auto-lang cross-KV reuse matches explicit lang + audio_ctx modes */
+        TriPiWhisperDecodeOptions dopt;
+        tripi_whisper_decode_options_default(&dopt);
+        TriPiAsrResult r_auto, r_en;
+        CHECK(tripi_whisper_transcribe_wav(w4, wav, wav_len, &dopt, NULL, &r_auto, err, sizeof(err)) == TRIPI_AUDIO_OK,
+              "Opt7: Whisper auto-lang transcribe with reused cross-KV succeeds");
+        snprintf(dopt.language, sizeof(dopt.language), "en");
+        CHECK(tripi_whisper_transcribe_wav(w4, wav, wav_len, &dopt, NULL, &r_en, err, sizeof(err)) == TRIPI_AUDIO_OK,
+              "Opt7: Whisper explicit-lang transcribe succeeds");
+        CHECK(r_auto.text && r_en.text && strcmp(r_auto.text, "Hello world!") == 0 &&
+              strcmp(r_auto.text, r_en.text) == 0 && strcmp(r_auto.language, "en") == 0,
+              "Opt7: Whisper auto-lang cross-KV reuse matches explicit lang verbatim");
+        tripi_audio_asr_result_free(&r_auto);
+        tripi_audio_asr_result_free(&r_en);
+
+        if (di == 0) {
+            const char *ctx_vals[3] = { "0", "auto", "32" };
+            for (int ci = 0; ci < 3; ci++) {
+                setenv("TRIPI_WHISPER_AUDIO_CTX", ctx_vals[ci], 1);
+                TriPiAsrResult rc_res;
+                CHECK(tripi_whisper_transcribe_wav(w4, wav, wav_len, &dopt, NULL, &rc_res, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+                      rc_res.text && strcmp(rc_res.text, "Hello world!") == 0,
+                      "Opt7: Whisper TRIPI_WHISPER_AUDIO_CTX mode decodes cleanly");
+                tripi_audio_asr_result_free(&rc_res);
+            }
+            unsetenv("TRIPI_WHISPER_AUDIO_CTX");
+        }
+        tripi_whisper_free(w1);
+        tripi_whisper_free(w4);
+    }
+    tripi_audio_log_mel_free(&mel);
+    tripi_audio_pcm_free(&pcm);
+    free(wav);
+
+    /* 2. Kokoro medium-shape (H=32, UP0=64, NFFT=20, HOP=5)
+     *    1T vs 4T determinism + exact_sin vs fast_sin + BF16 toggle */
+    char kdir[512];
+    snprintf(kdir, sizeof(kdir), "%s/kokoro_opt_med", tmp_root);
+    CHECK(write_medium_kokoro_dir(kdir), "Opt7: write medium Kokoro checkpoint (UP0=64, NFFT=20)");
+
+    TriPiKokoroLoadOptions kl1, kl4;
+    tripi_kokoro_load_options_default(&kl1);
+    tripi_kokoro_load_options_default(&kl4);
+    kl1.n_threads = 1;
+    kl4.n_threads = 4;
+    TriPiKokoro *k1 = NULL, *k4 = NULL;
+    CHECK(tripi_kokoro_load(kdir, &kl1, &k1, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+          tripi_kokoro_load(kdir, &kl4, &k4, err, sizeof(err)) == TRIPI_AUDIO_OK,
+          "Opt7: load medium Kokoro in 1T and 4T modes");
+
+    TriPiKokoroSynthOptions sopt;
+    tripi_kokoro_synth_options_default(&sopt);
+    sopt.voice = "af_heart";
+    sopt.seed  = 4242ULL;
+
+    float *p1 = NULL, *p4 = NULL, *pe = NULL, *pb = NULL;
+    size_t n1 = 0u, n4 = 0u, ne = 0u, nb = 0u;
+    setenv("TRIPI_KOKORO_BF16", "0", 1);
+    setenv("TRIPI_KOKORO_EXACT_SIN", "1", 1);
+    CHECK(tripi_kokoro_synthesize_pcm(k1, "Hello world!", &sopt, NULL, &p1, &n1, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+          tripi_kokoro_synthesize_pcm(k4, "Hello world!", &sopt, NULL, &p4, &n4, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+          n1 > 0u && n1 == n4,
+          "Opt7: medium Kokoro 1T & 4T synthesis succeed with identical sample count");
+    double k_md = 0.0;
+    double k_cs = test_vec_cos_and_maxdiff(p1, p4, n1, &k_md);
+    CHECK(k_cs >= 0.999999 && k_md < 1e-5, "Opt7: Kokoro 1T vs 4T deterministic waveform parity");
+
+    setenv("TRIPI_KOKORO_EXACT_SIN", "0", 1);
+    CHECK(tripi_kokoro_synthesize_pcm(k4, "Hello world!", &sopt, NULL, &pe, &ne, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+          ne == n1,
+          "Opt7: medium Kokoro fast SIMD Snake1D synthesis succeeds");
+    double ks_md = 0.0;
+    double ks_cs = test_vec_cos_and_maxdiff(pe, p1, n1, &ks_md);
+    CHECK(ks_cs >= 0.9999 && ks_md < 1e-3, "Opt7: Kokoro fast Snake1D vs exact sinf parity (cos >= 0.9999)");
+
+    setenv("TRIPI_KOKORO_BF16", "1", 1);
+    CHECK(tripi_kokoro_synthesize_pcm(k4, "Hello world!", &sopt, NULL, &pb, &nb, err, sizeof(err)) == TRIPI_AUDIO_OK &&
+          nb == n1,
+          "Opt7: medium Kokoro BF16-enabled synthesis succeeds");
+    double kb_md = 0.0;
+    double kb_cs = test_vec_cos_and_maxdiff(pb, p1, n1, &kb_md);
+    CHECK(kb_cs >= 0.999, "Opt7: Kokoro BF16 vs FP32 E2E vocoder parity (cos >= 0.999)");
+    unsetenv("TRIPI_KOKORO_BF16");
+    unsetenv("TRIPI_KOKORO_EXACT_SIN");
+
+    free(p1); free(p4); free(pe); free(pb);
+    tripi_kokoro_free(k1);
+    tripi_kokoro_free(k4);
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wk_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -2214,6 +2505,8 @@ int main(void) {
 
     tripi_whisper_free(w);
     tripi_kokoro_free(k);
+
+    test_opt_tier123_e2e_parity(tmp_root);
 
     /* Clean up temp dir files cleanly */
     char cmd[640];

@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,19 +63,11 @@ static void set_err(char *err, size_t err_cap, const char *fmt, ...) {
 }
 
 static void *kk_aligned_alloc(size_t bytes) {
+    if (bytes > SIZE_MAX - 63u) return NULL;
     if (bytes == 0u) bytes = 64u;
     size_t sz = (bytes + 63u) & ~(size_t)63u;
     void *p = NULL;
     if (posix_memalign(&p, 64u, sz) != 0) return NULL;
-    return p;
-}
-
-static void *kk_aligned_calloc(size_t bytes) {
-    if (bytes == 0u) bytes = 64u;
-    size_t sz = (bytes + 63u) & ~(size_t)63u;
-    void *p = NULL;
-    if (posix_memalign(&p, 64u, sz) != 0) return NULL;
-    memset(p, 0, sz);
     return p;
 }
 
@@ -96,6 +89,228 @@ static inline float kk_gelu_new(float x) {
 
 static inline float kk_leaky_relu(float x, float neg_slope) {
     return x >= 0.0f ? x : (x * neg_slope);
+}
+
+/* Runtime optimization knobs (read once at top-level synthesis entry, never inside workers). */
+static bool kk_env_bf16_enabled(void) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    const char *e = getenv("TRIPI_KOKORO_BF16");
+    if (e && e[0]) {
+        if (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 ||
+            strcasecmp(e, "false") == 0 || strcasecmp(e, "no") == 0) {
+            return false;
+        }
+        return true;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool kk_env_exact_sin(void) {
+    const char *e = getenv("TRIPI_KOKORO_EXACT_SIN");
+    if (!e || !e[0]) return false;
+    return (strcmp(e, "1") == 0 || strcasecmp(e, "on") == 0 ||
+            strcasecmp(e, "true") == 0 || strcasecmp(e, "yes") == 0);
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+/* 5th-order Cephes minimax expf on [-ln2/2, ln2/2] (< 2e-7 relative error). */
+static inline float32x4_t kk_fast_exp_f32x4(float32x4_t x) {
+    const float32x4_t max_x  = vdupq_n_f32(88.3762626647949f);
+    const float32x4_t min_x  = vdupq_n_f32(-87.3365447505531f);
+    uint32x4_t underflow     = vcltq_f32(x, min_x);
+    x = vmaxq_f32(vminq_f32(x, max_x), min_x);
+    const float32x4_t log2e  = vdupq_n_f32(1.44269504088896341f);
+    const float32x4_t ln2_hi = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2_lo = vdupq_n_f32(-2.12194440e-4f);
+    float32x4_t fx = vrndnq_f32(vmulq_f32(x, log2e));
+    float32x4_t z  = vfmsq_f32(vfmsq_f32(x, fx, ln2_hi), fx, ln2_lo);
+    float32x4_t y  = vdupq_n_f32(1.9875691500e-4f);
+    y = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), y, z);
+    y = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), y, z);
+    y = vfmaq_f32(z, y, vmulq_f32(z, z));
+    y = vaddq_f32(y, vdupq_n_f32(1.0f));
+    int32x4_t emm0 = vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127));
+    float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(emm0, 23));
+    return vbslq_f32(underflow, vdupq_n_f32(0.0f), vmulq_f32(y, pow2n));
+}
+
+static inline float32x4_t kk_sigmoid_f32x4(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    return vdivq_f32(one, vaddq_f32(one, kk_fast_exp_f32x4(vnegq_f32(x))));
+}
+
+static inline float32x4_t kk_tanh_f32x4(float32x4_t x) {
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    const float32x4_t mtwo = vdupq_n_f32(-2.0f);
+    const float32x4_t ax   = vabsq_f32(x);
+    float32x4_t e2  = kk_fast_exp_f32x4(vmulq_f32(mtwo, ax));
+    float32x4_t mag = vdivq_f32(vsubq_f32(one, e2), vaddq_f32(one, e2));
+    uint32x4_t sgn  = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000u));
+    return vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(mag), sgn));
+}
+
+static inline float32x4_t kk_gelu_new_f32x4(float32x4_t x) {
+    const float32x4_t k2  = vdupq_n_f32(-1.5957691216057308f); /* -2 * sqrt(2/pi) */
+    const float32x4_t c   = vdupq_n_f32(0.044715f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t x2  = vmulq_f32(x, x);
+    float32x4_t arg = vmulq_f32(k2, vfmaq_f32(x, c, vmulq_f32(x2, x)));
+    return vdivq_f32(x, vaddq_f32(one, kk_fast_exp_f32x4(arg)));
+}
+
+/* Cody-Waite 3-part pi/2 reduction + Cephes minimax sin/cos on [-pi/4, pi/4] (< 3e-7 error).
+ * Safely falls back to libm sinf for |x| > 8192 or non-finite inputs. */
+static inline float32x4_t kk_fast_sin_f32x4(float32x4_t x) {
+    float max_a = vmaxvq_f32(vabsq_f32(x));
+    if (!(max_a <= 8192.0f)) {
+        float tmp[4];
+        vst1q_f32(tmp, x);
+        tmp[0] = sinf(tmp[0]); tmp[1] = sinf(tmp[1]);
+        tmp[2] = sinf(tmp[2]); tmp[3] = sinf(tmp[3]);
+        return vld1q_f32(tmp);
+    }
+    const float32x4_t inv_pio2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t dp1 = vdupq_n_f32(1.5703125f);
+    const float32x4_t dp2 = vdupq_n_f32(4.837512969970703125e-4f);
+    const float32x4_t dp3 = vdupq_n_f32(7.549789948768648e-8f);
+    float32x4_t fn = vrndnq_f32(vmulq_f32(x, inv_pio2));
+    int32x4_t   q  = vcvtq_s32_f32(fn);
+    float32x4_t r  = vfmsq_f32(vfmsq_f32(vfmsq_f32(x, fn, dp1), fn, dp2), fn, dp3);
+    float32x4_t r2 = vmulq_f32(r, r);
+    /* Cephes sin(r) */
+    float32x4_t sp = vdupq_n_f32(-1.9515295891e-4f);
+    sp = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), sp, r2);
+    sp = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), sp, r2);
+    float32x4_t s = vfmaq_f32(r, vmulq_f32(r, r2), sp);
+    /* Cephes cos(r) */
+    float32x4_t cp = vdupq_n_f32(2.443315711809948e-5f);
+    cp = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), cp, r2);
+    float32x4_t c = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), vdupq_n_f32(0.5f), r2),
+                              vmulq_f32(r2, r2), cp);
+    uint32x4_t qu  = vreinterpretq_u32_s32(q);
+    uint32x4_t odd = vtstq_u32(qu, vdupq_n_u32(1u));
+    float32x4_t val = vbslq_f32(odd, c, s);
+    uint32x4_t neg = vshlq_n_u32(vandq_u32(qu, vdupq_n_u32(2u)), 30);
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(val), neg));
+}
+
+/* Fast sin(x)^2 for Snake1D (no sign flip needed!). */
+static inline float32x4_t kk_fast_sin2_f32x4(float32x4_t x) {
+    float max_a = vmaxvq_f32(vabsq_f32(x));
+    if (!(max_a <= 8192.0f)) {
+        float tmp[4];
+        vst1q_f32(tmp, x);
+        for (int i = 0; i < 4; i++) { float s = sinf(tmp[i]); tmp[i] = s * s; }
+        return vld1q_f32(tmp);
+    }
+    const float32x4_t inv_pio2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t dp1 = vdupq_n_f32(1.5703125f);
+    const float32x4_t dp2 = vdupq_n_f32(4.837512969970703125e-4f);
+    const float32x4_t dp3 = vdupq_n_f32(7.549789948768648e-8f);
+    float32x4_t fn = vrndnq_f32(vmulq_f32(x, inv_pio2));
+    int32x4_t   q  = vcvtq_s32_f32(fn);
+    float32x4_t r  = vfmsq_f32(vfmsq_f32(vfmsq_f32(x, fn, dp1), fn, dp2), fn, dp3);
+    float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t sp = vdupq_n_f32(-1.9515295891e-4f);
+    sp = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), sp, r2);
+    sp = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), sp, r2);
+    float32x4_t s = vfmaq_f32(r, vmulq_f32(r, r2), sp);
+    float32x4_t cp = vdupq_n_f32(2.443315711809948e-5f);
+    cp = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), cp, r2);
+    float32x4_t c = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), vdupq_n_f32(0.5f), r2),
+                              vmulq_f32(r2, r2), cp);
+    uint32x4_t odd = vtstq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(1u));
+    float32x4_t val = vbslq_f32(odd, c, s);
+    return vmulq_f32(val, val);
+}
+#else
+static inline float kk_fast_exp_f32(float x) {
+    if (x < -87.3365447505531f) return 0.0f;
+    if (x > 88.3762626647949f)  x = 88.3762626647949f;
+    float fx = rintf(x * 1.44269504088896341f);
+    float z  = (x - fx * 0.693359375f) - fx * (-2.12194440e-4f);
+    float y  = 1.9875691500e-4f;
+    y = y * z + 1.3981999507e-3f;
+    y = y * z + 8.3334519073e-3f;
+    y = y * z + 4.1665795894e-2f;
+    y = y * z + 1.6666665459e-1f;
+    y = y * z + 5.0000001201e-1f;
+    y = y * (z * z) + z + 1.0f;
+    int32_t emm0 = (int32_t)fx + 127;
+    uint32_t bits = (uint32_t)emm0 << 23;
+    float pow2n = 0.0f;
+    memcpy(&pow2n, &bits, 4u);
+    return y * pow2n;
+}
+
+static inline float kk_fast_sin2_f32(float x) {
+    if (!(fabsf(x) <= 8192.0f)) {
+        float s = sinf(x);
+        return s * s;
+    }
+    float fn = rintf(x * 0.63661977236758134308f);
+    int32_t q = (int32_t)fn;
+    float r = ((x - fn * 1.5703125f) - fn * 4.837512969970703125e-4f) - fn * 7.549789948768648e-8f;
+    float r2 = r * r;
+    float val;
+    if ((q & 1) == 0) {
+        float sp = (-1.9515295891e-4f * r2 + 8.3321608736e-3f) * r2 - 1.6666654611e-1f;
+        val = r + r * r2 * sp;
+    } else {
+        float cp = (2.443315711809948e-5f * r2 - 1.388731625493765e-3f) * r2 + 4.166664568298827e-2f;
+        val = (1.0f - 0.5f * r2) + (r2 * r2) * cp;
+    }
+    return val * val;
+}
+#endif
+
+static inline void kk_dot_f32_4rows(const float * restrict w0, const float * restrict w1,
+                                    const float * restrict w2, const float * restrict w3,
+                                    const float * restrict x, uint32_t n, float out[4]) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+    float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f);
+    float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+    uint32_t k = 0u;
+    for (; k + 8u <= n; k += 8u) {
+        float32x4_t xl = vld1q_f32(x + k), xh = vld1q_f32(x + k + 4u);
+        a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), xl); a1 = vfmaq_f32(a1, vld1q_f32(w0 + k + 4u), xh);
+        b0 = vfmaq_f32(b0, vld1q_f32(w1 + k), xl); b1 = vfmaq_f32(b1, vld1q_f32(w1 + k + 4u), xh);
+        c0 = vfmaq_f32(c0, vld1q_f32(w2 + k), xl); c1 = vfmaq_f32(c1, vld1q_f32(w2 + k + 4u), xh);
+        d0 = vfmaq_f32(d0, vld1q_f32(w3 + k), xl); d1 = vfmaq_f32(d1, vld1q_f32(w3 + k + 4u), xh);
+    }
+    a0 = vaddq_f32(a0, a1); b0 = vaddq_f32(b0, b1);
+    c0 = vaddq_f32(c0, c1); d0 = vaddq_f32(d0, d1);
+    for (; k + 4u <= n; k += 4u) {
+        float32x4_t xv = vld1q_f32(x + k);
+        a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), xv);
+        b0 = vfmaq_f32(b0, vld1q_f32(w1 + k), xv);
+        c0 = vfmaq_f32(c0, vld1q_f32(w2 + k), xv);
+        d0 = vfmaq_f32(d0, vld1q_f32(w3 + k), xv);
+    }
+    float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(b0), s2 = vaddvq_f32(c0), s3 = vaddvq_f32(d0);
+    for (; k < n; k++) {
+        float xv = x[k];
+        s0 += w0[k] * xv; s1 += w1[k] * xv; s2 += w2[k] * xv; s3 += w3[k] * xv;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t k = 0u; k < n; k++) {
+        float xv = x[k];
+        s0 += w0[k] * xv; s1 += w1[k] * xv; s2 += w2[k] * xv; s3 += w3[k] * xv;
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2; out[3] = s3;
+#endif
 }
 
 static inline float kk_dot_f32(const float *a, const float *b, uint32_t n) {
@@ -125,84 +340,688 @@ static inline float kk_dot_f32(const float *a, const float *b, uint32_t n) {
 #endif
 }
 
-static inline void kk_axpy_f32(float *dst, const float *src, float scale, uint32_t n) {
+/* ============================================================================
+ * L1/L2-Blocked Linear GEMM (FP32 NEON 8x8 + BF16 BFMMLA + 4-row M=1 GEMV)
+ * ============================================================================ */
+
+typedef enum {
+    KK_EPI_NONE     = 0,
+    KK_EPI_ADD      = 1,
+    KK_EPI_GELU_NEW = 2
+} KkLinearEpi;
+
+#define KK_GEMM_NC     32u
+#define KK_GEMM_MC     32u
+#define KK_GEMM_MB     256u
+#define KK_GEMM_KC_F32 256u
+#define KK_GEMM_KC_BF  512u
+#define KK_WORK_SLOT_BYTES (160u * 1024u) /* 160 KiB aligned per worker slot */
+
+static inline void kk_linear_epilogue_row(float * restrict dst, const float * restrict acc,
+                                          const float * restrict bias, uint32_t nc,
+                                          KkLinearEpi epi) {
+    uint32_t j = 0u;
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    float32x4_t sv = vdupq_n_f32(scale);
-    uint32_t k = 0;
-    for (; k + 8u <= n; k += 8u) {
-        vst1q_f32(dst + k,      vfmaq_f32(vld1q_f32(dst + k),      vld1q_f32(src + k),      sv));
-        vst1q_f32(dst + k + 4u, vfmaq_f32(vld1q_f32(dst + k + 4u), vld1q_f32(src + k + 4u), sv));
+    if (epi == KK_EPI_NONE) {
+        if (bias) {
+            for (; j + 4u <= nc; j += 4u) vst1q_f32(dst + j, vaddq_f32(vld1q_f32(acc + j), vld1q_f32(bias + j)));
+        } else {
+            for (; j + 4u <= nc; j += 4u) vst1q_f32(dst + j, vld1q_f32(acc + j));
+        }
+    } else if (epi == KK_EPI_ADD) {
+        if (bias) {
+            for (; j + 4u <= nc; j += 4u) {
+                float32x4_t v = vaddq_f32(vld1q_f32(acc + j), vld1q_f32(bias + j));
+                vst1q_f32(dst + j, vaddq_f32(vld1q_f32(dst + j), v));
+            }
+        } else {
+            for (; j + 4u <= nc; j += 4u) vst1q_f32(dst + j, vaddq_f32(vld1q_f32(dst + j), vld1q_f32(acc + j)));
+        }
+    } else {
+        if (bias) {
+            for (; j + 4u <= nc; j += 4u) vst1q_f32(dst + j, kk_gelu_new_f32x4(vaddq_f32(vld1q_f32(acc + j), vld1q_f32(bias + j))));
+        } else {
+            for (; j + 4u <= nc; j += 4u) vst1q_f32(dst + j, kk_gelu_new_f32x4(vld1q_f32(acc + j)));
+        }
     }
-    for (; k + 4u <= n; k += 4u) {
-        vst1q_f32(dst + k, vfmaq_f32(vld1q_f32(dst + k), vld1q_f32(src + k), sv));
+#endif
+    for (; j < nc; j++) {
+        float v = bias ? (acc[j] + bias[j]) : acc[j];
+        if (epi == KK_EPI_ADD) dst[j] += v;
+        else if (epi == KK_EPI_GELU_NEW) dst[j] = kk_gelu_new(v);
+        else dst[j] = v;
     }
-    for (; k < n; k++) dst[k] += src[k] * scale;
+}
+
+static void kk_pack_w_f32_nr8(const float * restrict W, uint32_t cols, uint32_t n0, uint32_t nr,
+                              uint32_t k0, uint32_t kc, float * restrict dst) {
+    const float *r[8];
+    for (uint32_t i = 0u; i < nr; i++) r[i] = W + (size_t)(n0 + i) * cols + k0;
+    for (uint32_t k = 0u; k < kc; k++) {
+        float *d = dst + (size_t)k * 8u;
+        for (uint32_t i = 0u; i < nr; i++) d[i] = r[i][k];
+        for (uint32_t i = nr; i < 8u; i++) d[i] = 0.0f;
+    }
+}
+
+static void kk_ukernel_f32_8x8(const float * restrict x_panel, uint32_t x_stride,
+                               const float * restrict w_panel, uint32_t kc,
+                               float * restrict c_buf, uint32_t c_stride,
+                               uint32_t mr, bool first_k) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (mr == 8u) {
+        float32x4_t c00, c01, c10, c11, c20, c21, c30, c31;
+        float32x4_t c40, c41, c50, c51, c60, c61, c70, c71;
+        if (first_k) {
+            c00 = c01 = c10 = c11 = c20 = c21 = c30 = c31 = vdupq_n_f32(0.0f);
+            c40 = c41 = c50 = c51 = c60 = c61 = c70 = c71 = vdupq_n_f32(0.0f);
+        } else {
+            c00 = vld1q_f32(c_buf + (size_t)0 * c_stride); c01 = vld1q_f32(c_buf + (size_t)0 * c_stride + 4u);
+            c10 = vld1q_f32(c_buf + (size_t)1 * c_stride); c11 = vld1q_f32(c_buf + (size_t)1 * c_stride + 4u);
+            c20 = vld1q_f32(c_buf + (size_t)2 * c_stride); c21 = vld1q_f32(c_buf + (size_t)2 * c_stride + 4u);
+            c30 = vld1q_f32(c_buf + (size_t)3 * c_stride); c31 = vld1q_f32(c_buf + (size_t)3 * c_stride + 4u);
+            c40 = vld1q_f32(c_buf + (size_t)4 * c_stride); c41 = vld1q_f32(c_buf + (size_t)4 * c_stride + 4u);
+            c50 = vld1q_f32(c_buf + (size_t)5 * c_stride); c51 = vld1q_f32(c_buf + (size_t)5 * c_stride + 4u);
+            c60 = vld1q_f32(c_buf + (size_t)6 * c_stride); c61 = vld1q_f32(c_buf + (size_t)6 * c_stride + 4u);
+            c70 = vld1q_f32(c_buf + (size_t)7 * c_stride); c71 = vld1q_f32(c_buf + (size_t)7 * c_stride + 4u);
+        }
+        const float *x0 = x_panel + (size_t)0 * x_stride, *x1 = x_panel + (size_t)1 * x_stride;
+        const float *x2 = x_panel + (size_t)2 * x_stride, *x3 = x_panel + (size_t)3 * x_stride;
+        const float *x4 = x_panel + (size_t)4 * x_stride, *x5 = x_panel + (size_t)5 * x_stride;
+        const float *x6 = x_panel + (size_t)6 * x_stride, *x7 = x_panel + (size_t)7 * x_stride;
+        const float *wp = w_panel;
+        uint32_t k = 0u;
+        for (; k + 4u <= kc; k += 4u) {
+            float32x4_t v0 = vld1q_f32(x0 + k), v1 = vld1q_f32(x1 + k);
+            float32x4_t v2 = vld1q_f32(x2 + k), v3 = vld1q_f32(x3 + k);
+            float32x4_t v4 = vld1q_f32(x4 + k), v5 = vld1q_f32(x5 + k);
+            float32x4_t v6 = vld1q_f32(x6 + k), v7 = vld1q_f32(x7 + k);
+            #define KK_F32_8X8_STEP(LANE) do { \
+                float32x4_t wl = vld1q_f32(wp), wh = vld1q_f32(wp + 4u); wp += 8u; \
+                c00 = vfmaq_laneq_f32(c00, wl, v0, LANE); c01 = vfmaq_laneq_f32(c01, wh, v0, LANE); \
+                c10 = vfmaq_laneq_f32(c10, wl, v1, LANE); c11 = vfmaq_laneq_f32(c11, wh, v1, LANE); \
+                c20 = vfmaq_laneq_f32(c20, wl, v2, LANE); c21 = vfmaq_laneq_f32(c21, wh, v2, LANE); \
+                c30 = vfmaq_laneq_f32(c30, wl, v3, LANE); c31 = vfmaq_laneq_f32(c31, wh, v3, LANE); \
+                c40 = vfmaq_laneq_f32(c40, wl, v4, LANE); c41 = vfmaq_laneq_f32(c41, wh, v4, LANE); \
+                c50 = vfmaq_laneq_f32(c50, wl, v5, LANE); c51 = vfmaq_laneq_f32(c51, wh, v5, LANE); \
+                c60 = vfmaq_laneq_f32(c60, wl, v6, LANE); c61 = vfmaq_laneq_f32(c61, wh, v6, LANE); \
+                c70 = vfmaq_laneq_f32(c70, wl, v7, LANE); c71 = vfmaq_laneq_f32(c71, wh, v7, LANE); \
+            } while (0)
+            KK_F32_8X8_STEP(0); KK_F32_8X8_STEP(1); KK_F32_8X8_STEP(2); KK_F32_8X8_STEP(3);
+            #undef KK_F32_8X8_STEP
+        }
+        for (; k < kc; k++) {
+            float32x4_t wl = vld1q_f32(wp), wh = vld1q_f32(wp + 4u); wp += 8u;
+            c00 = vfmaq_n_f32(c00, wl, x0[k]); c01 = vfmaq_n_f32(c01, wh, x0[k]);
+            c10 = vfmaq_n_f32(c10, wl, x1[k]); c11 = vfmaq_n_f32(c11, wh, x1[k]);
+            c20 = vfmaq_n_f32(c20, wl, x2[k]); c21 = vfmaq_n_f32(c21, wh, x2[k]);
+            c30 = vfmaq_n_f32(c30, wl, x3[k]); c31 = vfmaq_n_f32(c31, wh, x3[k]);
+            c40 = vfmaq_n_f32(c40, wl, x4[k]); c41 = vfmaq_n_f32(c41, wh, x4[k]);
+            c50 = vfmaq_n_f32(c50, wl, x5[k]); c51 = vfmaq_n_f32(c51, wh, x5[k]);
+            c60 = vfmaq_n_f32(c60, wl, x6[k]); c61 = vfmaq_n_f32(c61, wh, x6[k]);
+            c70 = vfmaq_n_f32(c70, wl, x7[k]); c71 = vfmaq_n_f32(c71, wh, x7[k]);
+        }
+        vst1q_f32(c_buf + (size_t)0 * c_stride, c00); vst1q_f32(c_buf + (size_t)0 * c_stride + 4u, c01);
+        vst1q_f32(c_buf + (size_t)1 * c_stride, c10); vst1q_f32(c_buf + (size_t)1 * c_stride + 4u, c11);
+        vst1q_f32(c_buf + (size_t)2 * c_stride, c20); vst1q_f32(c_buf + (size_t)2 * c_stride + 4u, c21);
+        vst1q_f32(c_buf + (size_t)3 * c_stride, c30); vst1q_f32(c_buf + (size_t)3 * c_stride + 4u, c31);
+        vst1q_f32(c_buf + (size_t)4 * c_stride, c40); vst1q_f32(c_buf + (size_t)4 * c_stride + 4u, c41);
+        vst1q_f32(c_buf + (size_t)5 * c_stride, c50); vst1q_f32(c_buf + (size_t)5 * c_stride + 4u, c51);
+        vst1q_f32(c_buf + (size_t)6 * c_stride, c60); vst1q_f32(c_buf + (size_t)6 * c_stride + 4u, c61);
+        vst1q_f32(c_buf + (size_t)7 * c_stride, c70); vst1q_f32(c_buf + (size_t)7 * c_stride + 4u, c71);
+        return;
+    }
+    for (uint32_t m = 0u; m < mr; m++) {
+        float32x4_t a0 = first_k ? vdupq_n_f32(0.0f) : vld1q_f32(c_buf + (size_t)m * c_stride);
+        float32x4_t a1 = first_k ? vdupq_n_f32(0.0f) : vld1q_f32(c_buf + (size_t)m * c_stride + 4u);
+        const float *xm = x_panel + (size_t)m * x_stride;
+        const float *wp = w_panel;
+        for (uint32_t k = 0u; k < kc; k++) {
+            a0 = vfmaq_n_f32(a0, vld1q_f32(wp), xm[k]);
+            a1 = vfmaq_n_f32(a1, vld1q_f32(wp + 4u), xm[k]);
+            wp += 8u;
+        }
+        vst1q_f32(c_buf + (size_t)m * c_stride, a0);
+        vst1q_f32(c_buf + (size_t)m * c_stride + 4u, a1);
+    }
 #else
-    for (uint32_t k = 0; k < n; k++) dst[k] += src[k] * scale;
+    for (uint32_t m = 0u; m < mr; m++) {
+        float *cm = c_buf + (size_t)m * c_stride;
+        float acc[8];
+        if (first_k) { for (int j = 0; j < 8; j++) acc[j] = 0.0f; }
+        else         { for (int j = 0; j < 8; j++) acc[j] = cm[j]; }
+        const float *xm = x_panel + (size_t)m * x_stride;
+        const float *wp = w_panel;
+        for (uint32_t k = 0u; k < kc; k++) {
+            float xv = xm[k];
+            for (int j = 0; j < 8; j++) acc[j] += wp[j] * xv;
+            wp += 8u;
+        }
+        for (int j = 0; j < 8; j++) cm[j] = acc[j];
+    }
 #endif
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+static void kk_pack_rows_bf16_8(const float * restrict src, size_t stride,
+                                uint32_t r0_base, uint32_t nr,
+                                uint32_t k0, uint32_t kc, bfloat16_t * restrict dst) {
+    const uint32_t nk4 = (kc + 3u) / 4u;
+    for (uint32_t p = 0u; p < 4u; p++) {
+        uint32_t r0 = p * 2u, r1 = r0 + 1u;
+        const float *p0 = (r0 < nr) ? (src + (size_t)(r0_base + r0) * stride + k0) : NULL;
+        const float *p1 = (r1 < nr) ? (src + (size_t)(r0_base + r1) * stride + k0) : NULL;
+        uint32_t g = 0u;
+        for (; g * 4u + 4u <= kc; g++) {
+            float32x4_t v0 = p0 ? vld1q_f32(p0 + g * 4u) : vdupq_n_f32(0.0f);
+            float32x4_t v1 = p1 ? vld1q_f32(p1 + g * 4u) : vdupq_n_f32(0.0f);
+            vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u, vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(v0), v1));
+        }
+        if (g < nk4) {
+            float t0[4] = {0,0,0,0}, t1[4] = {0,0,0,0};
+            uint32_t rem = kc - g * 4u;
+            for (uint32_t i = 0u; i < rem; i++) {
+                if (p0) t0[i] = p0[g * 4u + i];
+                if (p1) t1[i] = p1[g * 4u + i];
+            }
+            vst1q_bf16(dst + ((size_t)g * 4u + p) * 8u,
+                       vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(vld1q_f32(t0)), vld1q_f32(t1)));
+        }
+    }
+}
+
+/* 8x8 BFMMLA microkernel storing row-major C[mr, 8] (used by kk_linear_ex). */
+static void kk_ukernel_bf16_8x8_rm(const bfloat16_t * restrict x_panel,
+                                   const bfloat16_t * restrict w_panel,
+                                   uint32_t nk4, float * restrict c_buf,
+                                   uint32_t c_stride, uint32_t mr, bool first_k) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    const bfloat16_t *wp = w_panel, *xp = x_panel;
+    for (uint32_t g = 0u; g < nk4; g++) {
+        bfloat16x8_t w0 = vld1q_bf16(wp + 0u),  w1 = vld1q_bf16(wp + 8u);
+        bfloat16x8_t w2 = vld1q_bf16(wp + 16u), w3 = vld1q_bf16(wp + 24u);
+        bfloat16x8_t x0 = vld1q_bf16(xp + 0u),  x1 = vld1q_bf16(xp + 8u);
+        bfloat16x8_t x2 = vld1q_bf16(xp + 16u), x3 = vld1q_bf16(xp + 24u);
+        wp += 32u; xp += 32u;
+        c00 = vbfmmlaq_f32(c00, w0, x0); c01 = vbfmmlaq_f32(c01, w0, x1);
+        c02 = vbfmmlaq_f32(c02, w0, x2); c03 = vbfmmlaq_f32(c03, w0, x3);
+        c10 = vbfmmlaq_f32(c10, w1, x0); c11 = vbfmmlaq_f32(c11, w1, x1);
+        c12 = vbfmmlaq_f32(c12, w1, x2); c13 = vbfmmlaq_f32(c13, w1, x3);
+        c20 = vbfmmlaq_f32(c20, w2, x0); c21 = vbfmmlaq_f32(c21, w2, x1);
+        c22 = vbfmmlaq_f32(c22, w2, x2); c23 = vbfmmlaq_f32(c23, w2, x3);
+        c30 = vbfmmlaq_f32(c30, w3, x0); c31 = vbfmmlaq_f32(c31, w3, x1);
+        c32 = vbfmmlaq_f32(c32, w3, x2); c33 = vbfmmlaq_f32(c33, w3, x3);
+    }
+    float32x4_t acc[4][4] = {
+        { c00, c10, c20, c30 }, { c01, c11, c21, c31 },
+        { c02, c12, c22, c32 }, { c03, c13, c23, c33 }
+    };
+    for (uint32_t xi = 0u; xi < 4u; xi++) {
+        uint32_t me = xi * 2u;
+        if (me >= mr) break;
+        float32x4_t lo0 = vuzp1q_f32(acc[xi][0], acc[xi][1]);
+        float32x4_t hi0 = vuzp1q_f32(acc[xi][2], acc[xi][3]);
+        float *cm0 = c_buf + (size_t)me * c_stride;
+        if (first_k) { vst1q_f32(cm0, lo0); vst1q_f32(cm0 + 4u, hi0); }
+        else { vst1q_f32(cm0, vaddq_f32(vld1q_f32(cm0), lo0)); vst1q_f32(cm0 + 4u, vaddq_f32(vld1q_f32(cm0 + 4u), hi0)); }
+        if (me + 1u < mr) {
+            float32x4_t lo1 = vuzp2q_f32(acc[xi][0], acc[xi][1]);
+            float32x4_t hi1 = vuzp2q_f32(acc[xi][2], acc[xi][3]);
+            float *cm1 = c_buf + (size_t)(me + 1u) * c_stride;
+            if (first_k) { vst1q_f32(cm1, lo1); vst1q_f32(cm1 + 4u, hi1); }
+            else { vst1q_f32(cm1, vaddq_f32(vld1q_f32(cm1), lo1)); vst1q_f32(cm1 + 4u, vaddq_f32(vld1q_f32(cm1 + 4u), hi1)); }
+        }
+    }
+}
+
+/* 8x8 BFMMLA microkernel storing channel-major Y[nr<=8, tr<=8] (zero extra transpose for Conv1d!). */
+static void kk_ukernel_bf16_8x8_cm(const bfloat16_t * restrict x_panel,
+                                   const bfloat16_t * restrict w_panel,
+                                   uint32_t nk4, float * restrict y_cm,
+                                   uint32_t y_stride, uint32_t nr, bool first_k) {
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    const bfloat16_t *wp = w_panel, *xp = x_panel;
+    for (uint32_t g = 0u; g < nk4; g++) {
+        bfloat16x8_t w0 = vld1q_bf16(wp + 0u),  w1 = vld1q_bf16(wp + 8u);
+        bfloat16x8_t w2 = vld1q_bf16(wp + 16u), w3 = vld1q_bf16(wp + 24u);
+        bfloat16x8_t x0 = vld1q_bf16(xp + 0u),  x1 = vld1q_bf16(xp + 8u);
+        bfloat16x8_t x2 = vld1q_bf16(xp + 16u), x3 = vld1q_bf16(xp + 24u);
+        wp += 32u; xp += 32u;
+        c00 = vbfmmlaq_f32(c00, w0, x0); c01 = vbfmmlaq_f32(c01, w0, x1);
+        c02 = vbfmmlaq_f32(c02, w0, x2); c03 = vbfmmlaq_f32(c03, w0, x3);
+        c10 = vbfmmlaq_f32(c10, w1, x0); c11 = vbfmmlaq_f32(c11, w1, x1);
+        c12 = vbfmmlaq_f32(c12, w1, x2); c13 = vbfmmlaq_f32(c13, w1, x3);
+        c20 = vbfmmlaq_f32(c20, w2, x0); c21 = vbfmmlaq_f32(c21, w2, x1);
+        c22 = vbfmmlaq_f32(c22, w2, x2); c23 = vbfmmlaq_f32(c23, w2, x3);
+        c30 = vbfmmlaq_f32(c30, w3, x0); c31 = vbfmmlaq_f32(c31, w3, x1);
+        c32 = vbfmmlaq_f32(c32, w3, x2); c33 = vbfmmlaq_f32(c33, w3, x3);
+    }
+    /* Each c_ij = [oc(2i)t(2j), oc(2i)t(2j+1), oc(2i+1)t(2j), oc(2i+1)t(2j+1)].
+     * Low halves directly form oc(2i)[t0..t7], high halves form oc(2i+1)[t0..t7]! */
+    float32x4_t rows_w[4][4] = {
+        { c00, c01, c02, c03 }, { c10, c11, c12, c13 },
+        { c20, c21, c22, c23 }, { c30, c31, c32, c33 }
+    };
+    for (uint32_t wi = 0u; wi < 4u; wi++) {
+        uint32_t oc0 = wi * 2u;
+        if (oc0 >= nr) break;
+        float32x4_t v_lo = vcombine_f32(vget_low_f32(rows_w[wi][0]), vget_low_f32(rows_w[wi][1]));
+        float32x4_t v_hi = vcombine_f32(vget_low_f32(rows_w[wi][2]), vget_low_f32(rows_w[wi][3]));
+        float *y0 = y_cm + (size_t)oc0 * y_stride;
+        if (first_k) { vst1q_f32(y0, v_lo); vst1q_f32(y0 + 4u, v_hi); }
+        else { vst1q_f32(y0, vaddq_f32(vld1q_f32(y0), v_lo)); vst1q_f32(y0 + 4u, vaddq_f32(vld1q_f32(y0 + 4u), v_hi)); }
+        if (oc0 + 1u < nr) {
+            float32x4_t u_lo = vcombine_f32(vget_high_f32(rows_w[wi][0]), vget_high_f32(rows_w[wi][1]));
+            float32x4_t u_hi = vcombine_f32(vget_high_f32(rows_w[wi][2]), vget_high_f32(rows_w[wi][3]));
+            float *y1 = y_cm + (size_t)(oc0 + 1u) * y_stride;
+            if (first_k) { vst1q_f32(y1, u_lo); vst1q_f32(y1 + 4u, u_hi); }
+            else { vst1q_f32(y1, vaddq_f32(vld1q_f32(y1), u_lo)); vst1q_f32(y1 + 4u, vaddq_f32(vld1q_f32(y1 + 4u), u_hi)); }
+        }
+    }
+}
+#endif
+
 typedef struct {
-    const float *W;    /* [out_dim, in_dim] */
-    const float *b;    /* [out_dim] or NULL */
-    const float *X;    /* [M, in_dim] */
-    float       *Y;    /* [M, out_dim] */
-    uint32_t     M;
-    uint32_t     out_dim;
-    uint32_t     in_dim;
+    const float   *W;    /* [out_dim, in_dim] */
+    const float   *b;    /* [out_dim] or NULL */
+    const float   *X;    /* [M, in_dim] */
+    float         *Y;    /* [M, out_dim] */
+    uint32_t       M;
+    uint32_t       out_dim;
+    uint32_t       in_dim;
+    KkLinearEpi    epi;
+    bool           use_bf16;
+    uint8_t       *worker_buf;
+    int            scratch_slots;
     TriPiExecutor *ex;
 } KkLinearTask;
 
 static void kk_linear_worker(int tid, int nt, void *ctx) {
     KkLinearTask *t = (KkLinearTask *)ctx;
-    int lo = 0, hi = 0;
-    if (nt <= 1 || !t->ex || !kk_executor_linked()) {
-        lo = 0;
-        hi = (int)t->out_dim;
-    } else {
-        tripi_executor_split_range(t->ex, tid, nt, (int)t->out_dim, 1, &lo, &hi);
+    int lo = 0, hi = (int)t->out_dim;
+    if (nt > 1 && t->ex && kk_executor_linked()) {
+        int align = (t->M >= 2u && t->out_dim >= 8u) ? 8 : 4;
+        if ((int)t->out_dim < align * nt) align = 1;
+        tripi_executor_split_range(t->ex, tid, nt, (int)t->out_dim, align, &lo, &hi);
     }
-    for (uint32_t m = 0; m < t->M; m++) {
-        const float *xm = t->X + (size_t)m * t->in_dim;
-        float *ym = t->Y + (size_t)m * t->out_dim;
-        for (int o = lo; o < hi; o++) {
-            float v = kk_dot_f32(t->W + (size_t)o * t->in_dim, xm, t->in_dim);
-            ym[o] = t->b ? (v + t->b[o]) : v;
+    if (lo >= hi) return;
+
+    const uint32_t M       = t->M;
+    const uint32_t in_dim  = t->in_dim;
+    const uint32_t out_dim = t->out_dim;
+
+    if (M == 1u) {
+        int o = lo;
+        for (; o + 4 <= hi; o += 4) {
+            float o4[4];
+            kk_dot_f32_4rows(t->W + (size_t)(o + 0) * in_dim, t->W + (size_t)(o + 1) * in_dim,
+                             t->W + (size_t)(o + 2) * in_dim, t->W + (size_t)(o + 3) * in_dim,
+                             t->X, in_dim, o4);
+            kk_linear_epilogue_row(t->Y + o, o4, t->b ? (t->b + o) : NULL, 4u, t->epi);
+        }
+        for (; o < hi; o++) {
+            float v = kk_dot_f32(t->W + (size_t)o * in_dim, t->X, in_dim);
+            kk_linear_epilogue_row(t->Y + o, &v, t->b ? (t->b + o) : NULL, 1u, t->epi);
+        }
+        return;
+    }
+
+    uint8_t *slot_mem = NULL;
+    uint8_t *owned_slot = NULL;
+    if (t->worker_buf && tid >= 0 && tid < t->scratch_slots) {
+        slot_mem = t->worker_buf + (size_t)tid * KK_WORK_SLOT_BYTES;
+    } else {
+        owned_slot = (uint8_t *)kk_aligned_alloc(KK_WORK_SLOT_BYTES);
+        slot_mem = owned_slot;
+    }
+    if (!slot_mem) {
+        for (uint32_t m = 0u; m < M; m++) {
+            const float *xm = t->X + (size_t)m * in_dim;
+            float *ym = t->Y + (size_t)m * out_dim;
+            for (int o = lo; o < hi; o++) {
+                float v = kk_dot_f32(t->W + (size_t)o * in_dim, xm, in_dim);
+                kk_linear_epilogue_row(ym + o, &v, t->b ? (t->b + o) : NULL, 1u, t->epi);
+            }
+        }
+        return;
+    }
+
+    void  *pack_w_raw = slot_mem;
+    void  *pack_x_raw = slot_mem + 32u * 1024u;
+    float *y_local    = (float *)(slot_mem + 64u * 1024u);
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if (t->use_bf16 && M >= 16u && in_dim >= 32u) {
+        bfloat16_t *pack_w = (bfloat16_t *)pack_w_raw;
+        bfloat16_t *pack_x = (bfloat16_t *)pack_x_raw;
+        for (uint32_t m_out = 0u; m_out < M; m_out += KK_GEMM_MB) {
+            uint32_t mb = (M - m_out < KK_GEMM_MB) ? (M - m_out) : KK_GEMM_MB;
+            for (uint32_t n0 = (uint32_t)lo; n0 < (uint32_t)hi; n0 += KK_GEMM_NC) {
+                uint32_t nc = ((uint32_t)hi - n0 < KK_GEMM_NC) ? ((uint32_t)hi - n0) : KK_GEMM_NC;
+                uint32_t nc_pad = (nc + 7u) & ~7u;
+                for (uint32_t k0 = 0u; k0 < in_dim; k0 += KK_GEMM_KC_BF) {
+                    uint32_t kc = (in_dim - k0 < KK_GEMM_KC_BF) ? (in_dim - k0) : KK_GEMM_KC_BF;
+                    uint32_t nk4 = (kc + 3u) / 4u;
+                    const size_t strip = (size_t)nk4 * 32u;
+                    for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                        uint32_t nr = (nc - nr_off < 8u) ? (nc - nr_off) : 8u;
+                        kk_pack_rows_bf16_8(t->W, in_dim, n0 + nr_off, nr, k0, kc,
+                                            pack_w + (size_t)(nr_off / 8u) * strip);
+                    }
+                    bool first_k = (k0 == 0u);
+                    for (uint32_t mc_off = 0u; mc_off < mb; mc_off += KK_GEMM_MC) {
+                        uint32_t mc = (mb - mc_off < KK_GEMM_MC) ? (mb - mc_off) : KK_GEMM_MC;
+                        for (uint32_t mr_off = 0u; mr_off < mc; mr_off += 8u) {
+                            uint32_t mr = (mc - mr_off < 8u) ? (mc - mr_off) : 8u;
+                            kk_pack_rows_bf16_8(t->X, in_dim, m_out + mc_off + mr_off, mr, k0, kc,
+                                                pack_x + (size_t)(mr_off / 8u) * strip);
+                        }
+                        for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                            const bfloat16_t *wp = pack_w + (size_t)(nr_off / 8u) * strip;
+                            for (uint32_t mr_off = 0u; mr_off < mc; mr_off += 8u) {
+                                uint32_t mr = (mc - mr_off < 8u) ? (mc - mr_off) : 8u;
+                                kk_ukernel_bf16_8x8_rm(pack_x + (size_t)(mr_off / 8u) * strip, wp, nk4,
+                                                       y_local + (size_t)(mc_off + mr_off) * nc_pad + nr_off,
+                                                       nc_pad, mr, first_k);
+                            }
+                        }
+                    }
+                }
+                const float *bn = t->b ? (t->b + n0) : NULL;
+                for (uint32_t mi = 0u; mi < mb; mi++) {
+                    kk_linear_epilogue_row(t->Y + (size_t)(m_out + mi) * out_dim + n0,
+                                           y_local + (size_t)mi * nc_pad, bn, nc, t->epi);
+                }
+            }
+        }
+        free(owned_slot);
+        return;
+    }
+#endif
+
+    float *pack_w = (float *)pack_w_raw;
+    float *pack_x = (float *)pack_x_raw;
+    for (uint32_t m_out = 0u; m_out < M; m_out += KK_GEMM_MB) {
+        uint32_t mb = (M - m_out < KK_GEMM_MB) ? (M - m_out) : KK_GEMM_MB;
+        for (uint32_t n0 = (uint32_t)lo; n0 < (uint32_t)hi; n0 += KK_GEMM_NC) {
+            uint32_t nc = ((uint32_t)hi - n0 < KK_GEMM_NC) ? ((uint32_t)hi - n0) : KK_GEMM_NC;
+            uint32_t nc_pad = (nc + 7u) & ~7u;
+            for (uint32_t k0 = 0u; k0 < in_dim; k0 += KK_GEMM_KC_F32) {
+                uint32_t kc = (in_dim - k0 < KK_GEMM_KC_F32) ? (in_dim - k0) : KK_GEMM_KC_F32;
+                const size_t strip = (size_t)kc * 8u;
+                for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                    uint32_t nr = (nc - nr_off < 8u) ? (nc - nr_off) : 8u;
+                    kk_pack_w_f32_nr8(t->W, in_dim, n0 + nr_off, nr, k0, kc,
+                                      pack_w + (size_t)(nr_off / 8u) * strip);
+                }
+                bool first_k = (k0 == 0u);
+                for (uint32_t mc_off = 0u; mc_off < mb; mc_off += KK_GEMM_MC) {
+                    uint32_t mc = (mb - mc_off < KK_GEMM_MC) ? (mb - mc_off) : KK_GEMM_MC;
+                    for (uint32_t mi = 0u; mi < mc; mi++) {
+                        memcpy(pack_x + (size_t)mi * kc,
+                               t->X + (size_t)(m_out + mc_off + mi) * in_dim + k0,
+                               (size_t)kc * sizeof(float));
+                    }
+                    for (uint32_t nr_off = 0u; nr_off < nc; nr_off += 8u) {
+                        const float *wp = pack_w + (size_t)(nr_off / 8u) * strip;
+                        for (uint32_t mr_off = 0u; mr_off < mc; mr_off += 8u) {
+                            uint32_t mr = (mc - mr_off < 8u) ? (mc - mr_off) : 8u;
+                            kk_ukernel_f32_8x8(pack_x + (size_t)mr_off * kc, kc, wp, kc,
+                                               y_local + (size_t)(mc_off + mr_off) * nc_pad + nr_off,
+                                               nc_pad, mr, first_k);
+                        }
+                    }
+                }
+            }
+            const float *bn = t->b ? (t->b + n0) : NULL;
+            for (uint32_t mi = 0u; mi < mb; mi++) {
+                kk_linear_epilogue_row(t->Y + (size_t)(m_out + mi) * out_dim + n0,
+                                       y_local + (size_t)mi * nc_pad, bn, nc, t->epi);
+            }
         }
     }
+    free(owned_slot);
 }
 
-static void kk_linear(TriPiExecutor *ex, const float *W, const float *b,
-                      const float *X, uint32_t M, uint32_t in_dim, uint32_t out_dim, float *Y) {
-    KkLinearTask task = { W, b, X, Y, M, out_dim, in_dim, ex };
-    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
-        (uint64_t)M * (uint64_t)out_dim * (uint64_t)in_dim >= 32768ULL) {
+static void kk_linear_ex(TriPiExecutor *ex, const float *W, const float *b,
+                         const float *X, uint32_t M, uint32_t in_dim, uint32_t out_dim,
+                         float *Y, KkLinearEpi epi, bool use_bf16) {
+    if (!W || !X || !Y || M == 0u || in_dim == 0u || out_dim == 0u) return;
+    const bool use_par = (ex && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(ex) > 1 &&
+                          (uint64_t)M * (uint64_t)out_dim * (uint64_t)in_dim >= 32768ULL);
+    uint8_t *wbuf = NULL;
+    int slots = 0;
+    if (M >= 2u) {
+        slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+        wbuf = (uint8_t *)kk_aligned_alloc((size_t)slots * KK_WORK_SLOT_BYTES);
+    }
+    KkLinearTask task = { W, b, X, Y, M, out_dim, in_dim, epi, use_bf16, wbuf, wbuf ? slots : 0, ex };
+    if (use_par) {
         tripi_executor_dispatch(ex, kk_linear_worker, &task);
     } else {
         kk_linear_worker(0, 1, &task);
     }
+    free(wbuf);
 }
 
-/* Channel-major Conv1d: X [C_in, T_in], W [C_out, C_in, K], b [C_out], Y [C_out, T_out]. */
+/* Default wrapper stays exact FP32 (used by acoustic/duration/F0 frontend);
+ * heavy decoder/vocoder call sites opt into BF16 via kk_linear_ex/kk_conv1d_ex. */
+static void kk_linear(TriPiExecutor *ex, const float *W, const float *b,
+                      const float *X, uint32_t M, uint32_t in_dim, uint32_t out_dim, float *Y) {
+    kk_linear_ex(ex, W, b, X, M, in_dim, out_dim, Y, KK_EPI_NONE, false);
+}
+
+/* ============================================================================
+ * L1-Tiled Register-Blocked Conv1d (Tier 2 FP32 8x8 + Tier 3 BF16 BFMMLA)
+ * Channel-major: X [C_in, T_in], W [C_out, C_in, K], b [C_out], Y [C_out, T_out].
+ * ============================================================================ */
+
+typedef enum {
+    KK_CONV_EPI_NONE = 0,
+    KK_CONV_EPI_ADD  = 1 /* Y += conv(X) + b (fuses generator residual add!) */
+} KkConvEpi;
+
 typedef struct {
-    const float *X;
-    const float *W;
-    const float *b;
-    float       *Y;
-    uint32_t     C_in, C_out, T_in, T_out, K, stride, pad, dilation;
+    const float   *X;
+    const float   *W;
+    const float   *b;
+    float         *Y;
+    uint32_t       C_in, C_out, T_in, T_out, K, stride, pad, dilation;
+    KkConvEpi      epi;
+    uint8_t       *worker_buf;
+    int            scratch_slots;
     TriPiExecutor *ex;
 } KkConv1dTask;
 
+/* Pack W[oc0..oc0+nr-1, ic0..ic0+ic_cnt-1, 0..K-1] into [ic_cnt * K, 8] FP32. */
+static void kk_conv1d_pack_w_nr8(const float * restrict W, uint32_t C_in, uint32_t K,
+                                 uint32_t oc0, uint32_t nr, uint32_t ic0, uint32_t ic_cnt,
+                                 float * restrict dst) {
+    const size_t oc_stride = (size_t)C_in * K;
+    const float *wr[8];
+    for (uint32_t o = 0u; o < nr; o++) {
+        wr[o] = W + (size_t)(oc0 + o) * oc_stride + (size_t)ic0 * K;
+    }
+    const uint32_t ntaps = ic_cnt * K;
+    for (uint32_t p = 0u; p < ntaps; p++) {
+        float *d = dst + (size_t)p * 8u;
+        for (uint32_t o = 0u; o < nr; o++) d[o] = wr[o][p];
+        for (uint32_t o = nr; o < 8u; o++) d[o] = 0.0f;
+    }
+}
+
+/* Direct FP32 register-tiled interior microkernel: 8 output channels x 8 contiguous time steps
+ * held 100% in 16 NEON registers across the entire (ic, k) reduction (zero output R/W traffic!). */
+static void kk_conv1d_f32_8x8_interior(const float * restrict X, uint32_t T_in,
+                                       const float * restrict w_pack,
+                                       uint32_t ic0, uint32_t ic_cnt, uint32_t K,
+                                       int64_t pad, int64_t dil, uint32_t t0,
+                                       float * restrict Y, uint32_t T_out,
+                                       uint32_t oc0, uint32_t nr,
+                                       const float * restrict bias,
+                                       bool first_ic, bool last_ic, KkConvEpi epi) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t c0a, c0b, c1a, c1b, c2a, c2b, c3a, c3b;
+    float32x4_t c4a, c4b, c5a, c5b, c6a, c6b, c7a, c7b;
+    if (first_ic) {
+        c0a = c0b = vdupq_n_f32((bias && 0u < nr) ? bias[oc0 + 0u] : 0.0f);
+        c1a = c1b = vdupq_n_f32((bias && 1u < nr) ? bias[oc0 + 1u] : 0.0f);
+        c2a = c2b = vdupq_n_f32((bias && 2u < nr) ? bias[oc0 + 2u] : 0.0f);
+        c3a = c3b = vdupq_n_f32((bias && 3u < nr) ? bias[oc0 + 3u] : 0.0f);
+        c4a = c4b = vdupq_n_f32((bias && 4u < nr) ? bias[oc0 + 4u] : 0.0f);
+        c5a = c5b = vdupq_n_f32((bias && 5u < nr) ? bias[oc0 + 5u] : 0.0f);
+        c6a = c6b = vdupq_n_f32((bias && 6u < nr) ? bias[oc0 + 6u] : 0.0f);
+        c7a = c7b = vdupq_n_f32((bias && 7u < nr) ? bias[oc0 + 7u] : 0.0f);
+        if (epi == KK_CONV_EPI_ADD) {
+            if (0u < nr) { c0a = vaddq_f32(c0a, vld1q_f32(Y + (size_t)(oc0 + 0u) * T_out + t0)); c0b = vaddq_f32(c0b, vld1q_f32(Y + (size_t)(oc0 + 0u) * T_out + t0 + 4u)); }
+            if (1u < nr) { c1a = vaddq_f32(c1a, vld1q_f32(Y + (size_t)(oc0 + 1u) * T_out + t0)); c1b = vaddq_f32(c1b, vld1q_f32(Y + (size_t)(oc0 + 1u) * T_out + t0 + 4u)); }
+            if (2u < nr) { c2a = vaddq_f32(c2a, vld1q_f32(Y + (size_t)(oc0 + 2u) * T_out + t0)); c2b = vaddq_f32(c2b, vld1q_f32(Y + (size_t)(oc0 + 2u) * T_out + t0 + 4u)); }
+            if (3u < nr) { c3a = vaddq_f32(c3a, vld1q_f32(Y + (size_t)(oc0 + 3u) * T_out + t0)); c3b = vaddq_f32(c3b, vld1q_f32(Y + (size_t)(oc0 + 3u) * T_out + t0 + 4u)); }
+            if (4u < nr) { c4a = vaddq_f32(c4a, vld1q_f32(Y + (size_t)(oc0 + 4u) * T_out + t0)); c4b = vaddq_f32(c4b, vld1q_f32(Y + (size_t)(oc0 + 4u) * T_out + t0 + 4u)); }
+            if (5u < nr) { c5a = vaddq_f32(c5a, vld1q_f32(Y + (size_t)(oc0 + 5u) * T_out + t0)); c5b = vaddq_f32(c5b, vld1q_f32(Y + (size_t)(oc0 + 5u) * T_out + t0 + 4u)); }
+            if (6u < nr) { c6a = vaddq_f32(c6a, vld1q_f32(Y + (size_t)(oc0 + 6u) * T_out + t0)); c6b = vaddq_f32(c6b, vld1q_f32(Y + (size_t)(oc0 + 6u) * T_out + t0 + 4u)); }
+            if (7u < nr) { c7a = vaddq_f32(c7a, vld1q_f32(Y + (size_t)(oc0 + 7u) * T_out + t0)); c7b = vaddq_f32(c7b, vld1q_f32(Y + (size_t)(oc0 + 7u) * T_out + t0 + 4u)); }
+        }
+    } else {
+        c0a = (0u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 0u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c0b = (0u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 0u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c1a = (1u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 1u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c1b = (1u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 1u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c2a = (2u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 2u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c2b = (2u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 2u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c3a = (3u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 3u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c3b = (3u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 3u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c4a = (4u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 4u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c4b = (4u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 4u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c5a = (5u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 5u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c5b = (5u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 5u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c6a = (6u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 6u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c6b = (6u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 6u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+        c7a = (7u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 7u) * T_out + t0) : vdupq_n_f32(0.0f);
+        c7b = (7u < nr) ? vld1q_f32(Y + (size_t)(oc0 + 7u) * T_out + t0 + 4u) : vdupq_n_f32(0.0f);
+    }
+    (void)last_ic;
+
+    const float *wp = w_pack;
+    for (uint32_t ici = 0u; ici < ic_cnt; ici++) {
+        const float *xi_base = X + (size_t)(ic0 + ici) * T_in + (size_t)((int64_t)t0 - pad);
+        for (uint32_t k = 0u; k < K; k++) {
+            const float *xs = xi_base + (size_t)((int64_t)k * dil);
+            float32x4_t x0 = vld1q_f32(xs);
+            float32x4_t x1 = vld1q_f32(xs + 4u);
+            float32x4_t wl = vld1q_f32(wp);
+            float32x4_t wh = vld1q_f32(wp + 4u);
+            wp += 8u;
+            c0a = vfmaq_laneq_f32(c0a, x0, wl, 0); c0b = vfmaq_laneq_f32(c0b, x1, wl, 0);
+            c1a = vfmaq_laneq_f32(c1a, x0, wl, 1); c1b = vfmaq_laneq_f32(c1b, x1, wl, 1);
+            c2a = vfmaq_laneq_f32(c2a, x0, wl, 2); c2b = vfmaq_laneq_f32(c2b, x1, wl, 2);
+            c3a = vfmaq_laneq_f32(c3a, x0, wl, 3); c3b = vfmaq_laneq_f32(c3b, x1, wl, 3);
+            c4a = vfmaq_laneq_f32(c4a, x0, wh, 0); c4b = vfmaq_laneq_f32(c4b, x1, wh, 0);
+            c5a = vfmaq_laneq_f32(c5a, x0, wh, 1); c5b = vfmaq_laneq_f32(c5b, x1, wh, 1);
+            c6a = vfmaq_laneq_f32(c6a, x0, wh, 2); c6b = vfmaq_laneq_f32(c6b, x1, wh, 2);
+            c7a = vfmaq_laneq_f32(c7a, x0, wh, 3); c7b = vfmaq_laneq_f32(c7b, x1, wh, 3);
+        }
+    }
+    if (0u < nr) { vst1q_f32(Y + (size_t)(oc0 + 0u) * T_out + t0, c0a); vst1q_f32(Y + (size_t)(oc0 + 0u) * T_out + t0 + 4u, c0b); }
+    if (1u < nr) { vst1q_f32(Y + (size_t)(oc0 + 1u) * T_out + t0, c1a); vst1q_f32(Y + (size_t)(oc0 + 1u) * T_out + t0 + 4u, c1b); }
+    if (2u < nr) { vst1q_f32(Y + (size_t)(oc0 + 2u) * T_out + t0, c2a); vst1q_f32(Y + (size_t)(oc0 + 2u) * T_out + t0 + 4u, c2b); }
+    if (3u < nr) { vst1q_f32(Y + (size_t)(oc0 + 3u) * T_out + t0, c3a); vst1q_f32(Y + (size_t)(oc0 + 3u) * T_out + t0 + 4u, c3b); }
+    if (4u < nr) { vst1q_f32(Y + (size_t)(oc0 + 4u) * T_out + t0, c4a); vst1q_f32(Y + (size_t)(oc0 + 4u) * T_out + t0 + 4u, c4b); }
+    if (5u < nr) { vst1q_f32(Y + (size_t)(oc0 + 5u) * T_out + t0, c5a); vst1q_f32(Y + (size_t)(oc0 + 5u) * T_out + t0 + 4u, c5b); }
+    if (6u < nr) { vst1q_f32(Y + (size_t)(oc0 + 6u) * T_out + t0, c6a); vst1q_f32(Y + (size_t)(oc0 + 6u) * T_out + t0 + 4u, c6b); }
+    if (7u < nr) { vst1q_f32(Y + (size_t)(oc0 + 7u) * T_out + t0, c7a); vst1q_f32(Y + (size_t)(oc0 + 7u) * T_out + t0 + 4u, c7b); }
+#else
+    (void)last_ic;
+    float acc[8][8];
+    for (uint32_t o = 0u; o < nr; o++) {
+        float *yo = Y + (size_t)(oc0 + o) * T_out + t0;
+        if (first_ic) {
+            float bv = bias ? bias[oc0 + o] : 0.0f;
+            if (epi == KK_CONV_EPI_ADD) {
+                for (int i = 0; i < 8; i++) acc[o][i] = yo[i] + bv;
+            } else {
+                for (int i = 0; i < 8; i++) acc[o][i] = bv;
+            }
+        } else {
+            for (int i = 0; i < 8; i++) acc[o][i] = yo[i];
+        }
+    }
+    const float *wp = w_pack;
+    for (uint32_t ici = 0u; ici < ic_cnt; ici++) {
+        const float *xi_base = X + (size_t)(ic0 + ici) * T_in + (size_t)((int64_t)t0 - pad);
+        for (uint32_t k = 0u; k < K; k++) {
+            const float *xs = xi_base + (size_t)((int64_t)k * dil);
+            for (uint32_t o = 0u; o < nr; o++) {
+                float wv = wp[o];
+                for (int i = 0; i < 8; i++) acc[o][i] += wv * xs[i];
+            }
+            wp += 8u;
+        }
+    }
+    for (uint32_t o = 0u; o < nr; o++) {
+        memcpy(Y + (size_t)(oc0 + o) * T_out + t0, acc[o], 8u * sizeof(float));
+    }
+#endif
+}
+
+/* Boundary/tail handler for stride == 1 Conv1d over [t_start, t_end) (length <= 8). */
+static void kk_conv1d_f32_boundary(const float * restrict X, uint32_t T_in,
+                                   const float * restrict w_pack,
+                                   uint32_t ic0, uint32_t ic_cnt, uint32_t K,
+                                   int64_t pad, int64_t dil,
+                                   uint32_t t_start, uint32_t t_end,
+                                   float * restrict Y, uint32_t T_out,
+                                   uint32_t oc0, uint32_t nr,
+                                   const float * restrict bias,
+                                   bool first_ic, KkConvEpi epi) {
+    uint32_t len = t_end - t_start;
+    float acc[8][8];
+    for (uint32_t o = 0u; o < nr; o++) {
+        float *yo = Y + (size_t)(oc0 + o) * T_out + t_start;
+        if (first_ic) {
+            float bv = bias ? bias[oc0 + o] : 0.0f;
+            if (epi == KK_CONV_EPI_ADD) {
+                for (uint32_t i = 0u; i < len; i++) acc[o][i] = yo[i] + bv;
+            } else {
+                for (uint32_t i = 0u; i < len; i++) acc[o][i] = bv;
+            }
+        } else {
+            for (uint32_t i = 0u; i < len; i++) acc[o][i] = yo[i];
+        }
+    }
+    const float *wp = w_pack;
+    for (uint32_t ici = 0u; ici < ic_cnt; ici++) {
+        const float *xi = X + (size_t)(ic0 + ici) * T_in;
+        for (uint32_t k = 0u; k < K; k++) {
+            int64_t shift = (int64_t)k * dil - pad;
+            for (uint32_t i = 0u; i < len; i++) {
+                int64_t ti = (int64_t)(t_start + i) + shift;
+                if (ti >= 0 && ti < (int64_t)T_in) {
+                    float xv = xi[ti];
+                    for (uint32_t o = 0u; o < nr; o++) acc[o][i] += wp[o] * xv;
+                }
+            }
+            wp += 8u;
+        }
+    }
+    for (uint32_t o = 0u; o < nr; o++) {
+        memcpy(Y + (size_t)(oc0 + o) * T_out + t_start, acc[o], (size_t)len * sizeof(float));
+    }
+}
+
+#define KK_CONV_TB 128u
+
 static void kk_conv1d_worker(int tid, int nt, void *ctx) {
     KkConv1dTask *t = (KkConv1dTask *)ctx;
-    int lo = 0, hi = 0;
-    if (nt <= 1 || !t->ex || !kk_executor_linked()) {
-        lo = 0;
-        hi = (int)t->C_out;
-    } else {
-        tripi_executor_split_range(t->ex, tid, nt, (int)t->C_out, 1, &lo, &hi);
-    }
     const uint32_t C_in  = t->C_in;
+    const uint32_t C_out = t->C_out;
     const uint32_t T_in  = t->T_in;
     const uint32_t T_out = t->T_out;
     const uint32_t K     = t->K;
@@ -210,49 +1029,347 @@ static void kk_conv1d_worker(int tid, int nt, void *ctx) {
     const uint32_t pad   = t->pad;
     const uint32_t dil   = t->dilation;
 
-    for (int oc = lo; oc < hi; oc++) {
-        float *yo = t->Y + (size_t)oc * T_out;
-        float bv = t->b ? t->b[oc] : 0.0f;
-        for (uint32_t to = 0; to < T_out; to++) yo[to] = bv;
+    if (st == 1u) {
+        const uint32_t n_oc_blks = (C_out + 7u) / 8u;
+        const uint32_t n_t_blks  = (T_out + KK_CONV_TB - 1u) / KK_CONV_TB;
+        const uint32_t total_tasks = n_oc_blks * n_t_blks;
+        int lo = 0, hi = (int)total_tasks;
+        if (nt > 1 && t->ex && kk_executor_linked()) {
+            tripi_executor_split_range(t->ex, tid, nt, (int)total_tasks, 1, &lo, &hi);
+        }
+        if (lo >= hi) return;
 
-        const float *wo = t->W + (size_t)oc * C_in * K;
-        if (st == 1u) {
-            /* Fast contiguous axpy over valid T_out range */
-            for (uint32_t ic = 0; ic < C_in; ic++) {
-                const float *xi = t->X + (size_t)ic * T_in;
-                const float *wk = wo + (size_t)ic * K;
-                for (uint32_t k = 0; k < K; k++) {
-                    float wv = wk[k];
-                    if (wv == 0.0f) continue;
-                    int64_t shift = (int64_t)k * (int64_t)dil - (int64_t)pad;
-                    int64_t to_lo = (shift < 0) ? (-shift) : 0;
-                    int64_t to_hi = (int64_t)T_in - shift;
-                    if (to_hi > (int64_t)T_out) to_hi = (int64_t)T_out;
-                    if (to_lo < to_hi) {
-                        uint32_t cnt = (uint32_t)(to_hi - to_lo);
-                        kk_axpy_f32(yo + to_lo, xi + (to_lo + shift), wv, cnt);
+        /* Per-worker weight pack buffer: fits all Kokoro conv layers (<= 4096 taps * 8 = 128 KiB)
+         * in one pass so W is packed ONCE per 8-channel block across all T_out positions! */
+        uint8_t *slot_mem = NULL;
+        uint8_t *owned_slot = NULL;
+        if (t->worker_buf && tid >= 0 && tid < t->scratch_slots) {
+            slot_mem = t->worker_buf + (size_t)tid * KK_WORK_SLOT_BYTES;
+        } else {
+            owned_slot = (uint8_t *)kk_aligned_alloc(KK_WORK_SLOT_BYTES);
+            slot_mem = owned_slot;
+        }
+        float stack_w[256 * 8];
+        float *w_pack = slot_mem ? (float *)slot_mem : stack_w;
+        uint32_t max_taps = slot_mem ? (uint32_t)(KK_WORK_SLOT_BYTES / (8u * sizeof(float))) : 256u;
+        if (K > max_taps) {
+            free(owned_slot);
+            goto general_conv1d;
+        }
+        uint32_t ic_chunk = max_taps / K;
+        if (ic_chunk > C_in) ic_chunk = C_in;
+        const bool single_ic_pass = (ic_chunk >= C_in);
+
+        const int64_t pad64 = (int64_t)pad;
+        const int64_t dil64 = (int64_t)dil;
+        const int64_t max_shift = (int64_t)(K - 1u) * dil64 - pad64;
+
+        uint32_t packed_oc_b = UINT32_MAX;
+        for (int ti = lo; ti < hi; ti++) {
+            uint32_t oc_b = (uint32_t)ti / n_t_blks;
+            uint32_t t_b  = (uint32_t)ti % n_t_blks;
+            uint32_t oc0  = oc_b * 8u;
+            uint32_t nr   = (C_out - oc0 < 8u) ? (C_out - oc0) : 8u;
+            uint32_t tb0  = t_b * KK_CONV_TB;
+            uint32_t tb1  = tb0 + KK_CONV_TB;
+            if (tb1 > T_out) tb1 = T_out;
+
+            if (single_ic_pass) {
+                if (oc_b != packed_oc_b) {
+                    kk_conv1d_pack_w_nr8(t->W, C_in, K, oc0, nr, 0u, C_in, w_pack);
+                    packed_oc_b = oc_b;
+                }
+                uint32_t t0 = tb0;
+                for (; t0 + 8u <= tb1; t0 += 8u) {
+                    bool is_int = ((int64_t)t0 >= pad64) && ((int64_t)(t0 + 8u) + max_shift <= (int64_t)T_in);
+                    if (is_int) {
+                        kk_conv1d_f32_8x8_interior(t->X, T_in, w_pack, 0u, C_in, K, pad64, dil64,
+                                                   t0, t->Y, T_out, oc0, nr, t->b, true, true, t->epi);
+                    } else {
+                        kk_conv1d_f32_boundary(t->X, T_in, w_pack, 0u, C_in, K, pad64, dil64,
+                                               t0, t0 + 8u, t->Y, T_out, oc0, nr, t->b, true, t->epi);
+                    }
+                }
+                if (t0 < tb1) {
+                    kk_conv1d_f32_boundary(t->X, T_in, w_pack, 0u, C_in, K, pad64, dil64,
+                                           t0, tb1, t->Y, T_out, oc0, nr, t->b, true, t->epi);
+                }
+            } else {
+                for (uint32_t ic0 = 0u; ic0 < C_in; ic0 += ic_chunk) {
+                    uint32_t cnt = (C_in - ic0 < ic_chunk) ? (C_in - ic0) : ic_chunk;
+                    kk_conv1d_pack_w_nr8(t->W, C_in, K, oc0, nr, ic0, cnt, w_pack);
+                    bool first_ic = (ic0 == 0u);
+                    bool last_ic  = (ic0 + cnt >= C_in);
+                    uint32_t t0 = tb0;
+                    for (; t0 + 8u <= tb1; t0 += 8u) {
+                        bool is_int = ((int64_t)t0 >= pad64) && ((int64_t)(t0 + 8u) + max_shift <= (int64_t)T_in);
+                        if (is_int) {
+                            kk_conv1d_f32_8x8_interior(t->X, T_in, w_pack, ic0, cnt, K, pad64, dil64,
+                                                       t0, t->Y, T_out, oc0, nr, t->b, first_ic, last_ic, t->epi);
+                        } else {
+                            kk_conv1d_f32_boundary(t->X, T_in, w_pack, ic0, cnt, K, pad64, dil64,
+                                                   t0, t0 + 8u, t->Y, T_out, oc0, nr, t->b, first_ic, t->epi);
+                        }
+                    }
+                    if (t0 < tb1) {
+                        kk_conv1d_f32_boundary(t->X, T_in, w_pack, ic0, cnt, K, pad64, dil64,
+                                               t0, tb1, t->Y, T_out, oc0, nr, t->b, first_ic, t->epi);
                     }
                 }
             }
+        }
+        free(owned_slot);
+        return;
+    }
+
+    /* Stride > 1 or oversized-K general path (parallel across output channels). */
+general_conv1d:;
+    int lo = 0, hi = (int)C_out;
+    if (nt > 1 && t->ex && kk_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)C_out, 1, &lo, &hi);
+    }
+    for (int oc = lo; oc < hi; oc++) {
+        float *yo = t->Y + (size_t)oc * T_out;
+        float bv = t->b ? t->b[oc] : 0.0f;
+        if (t->epi == KK_CONV_EPI_ADD) {
+            for (uint32_t to = 0u; to < T_out; to++) yo[to] += bv;
         } else {
-            for (uint32_t ic = 0; ic < C_in; ic++) {
-                const float *xi = t->X + (size_t)ic * T_in;
-                const float *wk = wo + (size_t)ic * K;
-                for (uint32_t k = 0; k < K; k++) {
-                    float wv = wk[k];
-                    if (wv == 0.0f) continue;
-                    int64_t off = (int64_t)k * (int64_t)dil - (int64_t)pad;
-                    for (uint32_t to = 0; to < T_out; to++) {
-                        int64_t ti = (int64_t)to * (int64_t)st + off;
-                        if (ti >= 0 && ti < (int64_t)T_in) {
-                            yo[to] += wv * xi[ti];
-                        }
+            for (uint32_t to = 0u; to < T_out; to++) yo[to] = bv;
+        }
+        const float *wo = t->W + (size_t)oc * C_in * K;
+        for (uint32_t ic = 0u; ic < C_in; ic++) {
+            const float *xi = t->X + (size_t)ic * T_in;
+            const float *wk = wo + (size_t)ic * K;
+            for (uint32_t k = 0u; k < K; k++) {
+                float wv = wk[k];
+                if (wv == 0.0f) continue;
+                int64_t off = (int64_t)k * (int64_t)dil - (int64_t)pad;
+                for (uint32_t to = 0u; to < T_out; to++) {
+                    int64_t ti = (int64_t)to * (int64_t)st + off;
+                    if (ti >= 0 && ti < (int64_t)T_in) {
+                        yo[to] += wv * xi[ti];
                     }
                 }
             }
         }
     }
 }
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+/* Tier 3: Time-tiled im2col BFMMLA Conv1d (stride == 1, C_in >= 64, C_out >= 64, T_out >= 32).
+ * Packs W once per call into temporary BFMMLA layout (zero persistent RAM!) and tiles
+ * X_im2col in L1-resident [TB=64, KC=256] blocks reused across all C_out output channels! */
+typedef struct {
+    const float   *W;
+    bfloat16_t    *W_bf;
+    uint32_t       C_out;
+    uint32_t       K_gemm;
+    uint32_t       nk4_total;
+    TriPiExecutor *ex;
+} KkConvPackWBfTask;
+
+static void kk_conv_pack_w_bf_worker(int tid, int nt, void *ctx) {
+    KkConvPackWBfTask *t = (KkConvPackWBfTask *)ctx;
+    uint32_t n_oc_blks = (t->C_out + 7u) / 8u;
+    int lo = 0, hi = (int)n_oc_blks;
+    if (nt > 1 && t->ex && kk_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)n_oc_blks, 1, &lo, &hi);
+    }
+    const size_t strip = (size_t)t->nk4_total * 32u;
+    for (int ob = lo; ob < hi; ob++) {
+        uint32_t oc0 = (uint32_t)ob * 8u;
+        uint32_t nr  = (t->C_out - oc0 < 8u) ? (t->C_out - oc0) : 8u;
+        kk_pack_rows_bf16_8(t->W, t->K_gemm, oc0, nr, 0u, t->K_gemm,
+                            t->W_bf + (size_t)ob * strip);
+    }
+}
+
+/* Pack 8 contiguous time steps [t_strip..t_strip+tr-1] across taps [k0..k0+kc-1] into BFMMLA X_pairs. */
+static void kk_conv_pack_x_bf16_t8(const float * restrict X, uint32_t T_in,
+                                   uint32_t K, int64_t pad, int64_t dil,
+                                   uint32_t k0, uint32_t kc, uint32_t t_strip, uint32_t tr,
+                                   bfloat16_t * restrict dst) {
+    const uint32_t nk4 = (kc + 3u) / 4u;
+    const int64_t max_shift = (int64_t)(K - 1u) * dil - pad;
+    const bool interior_full = (tr == 8u) && ((int64_t)t_strip >= pad) &&
+                               ((int64_t)(t_strip + 8u) + max_shift <= (int64_t)T_in);
+    uint32_t ic_cur = k0 / K;
+    uint32_t k_cur  = k0 % K;
+    uint32_t rem    = kc;
+
+    for (uint32_t g = 0u; g < nk4; g++) {
+        float32x4_t lo_v[4], hi_v[4];
+        if (interior_full && rem >= 4u) {
+            for (int q = 0; q < 4; q++) {
+                int64_t ti = (int64_t)t_strip + (int64_t)k_cur * dil - pad;
+                const float *xs = X + (size_t)ic_cur * T_in + (size_t)ti;
+                lo_v[q] = vld1q_f32(xs);
+                hi_v[q] = vld1q_f32(xs + 4u);
+                if (++k_cur == K) { k_cur = 0u; ic_cur++; }
+            }
+            rem -= 4u;
+        } else {
+            float tmp_lo[4][4] = {{0}};
+            float tmp_hi[4][4] = {{0}};
+            uint32_t qn = (rem < 4u) ? rem : 4u;
+            for (uint32_t q = 0u; q < qn; q++) {
+                int64_t shift = (int64_t)k_cur * dil - pad;
+                const float *xi = X + (size_t)ic_cur * T_in;
+                for (uint32_t ti_i = 0u; ti_i < tr; ti_i++) {
+                    int64_t ti = (int64_t)(t_strip + ti_i) + shift;
+                    if (ti >= 0 && ti < (int64_t)T_in) {
+                        if (ti_i < 4u) tmp_lo[q][ti_i] = xi[ti];
+                        else           tmp_hi[q][ti_i - 4u] = xi[ti];
+                    }
+                }
+                if (++k_cur == K) { k_cur = 0u; ic_cur++; }
+            }
+            rem -= qn;
+            for (int q = 0; q < 4; q++) {
+                lo_v[q] = vld1q_f32(tmp_lo[q]);
+                hi_v[q] = vld1q_f32(tmp_hi[q]);
+            }
+        }
+        /* Transpose lo_v[4] (4 taps x 4 time steps) -> r0..r3 (each = 4 taps at 1 time step) */
+        float32x4_t a0 = vtrn1q_f32(lo_v[0], lo_v[1]), a1 = vtrn2q_f32(lo_v[0], lo_v[1]);
+        float32x4_t a2 = vtrn1q_f32(lo_v[2], lo_v[3]), a3 = vtrn2q_f32(lo_v[2], lo_v[3]);
+        float32x4_t t0 = vcombine_f32(vget_low_f32(a0),  vget_low_f32(a2));
+        float32x4_t t1 = vcombine_f32(vget_low_f32(a1),  vget_low_f32(a3));
+        float32x4_t t2 = vcombine_f32(vget_high_f32(a0), vget_high_f32(a2));
+        float32x4_t t3 = vcombine_f32(vget_high_f32(a1), vget_high_f32(a3));
+        float32x4_t b0 = vtrn1q_f32(hi_v[0], hi_v[1]), b1 = vtrn2q_f32(hi_v[0], hi_v[1]);
+        float32x4_t b2 = vtrn1q_f32(hi_v[2], hi_v[3]), b3 = vtrn2q_f32(hi_v[2], hi_v[3]);
+        float32x4_t t4 = vcombine_f32(vget_low_f32(b0),  vget_low_f32(b2));
+        float32x4_t t5 = vcombine_f32(vget_low_f32(b1),  vget_low_f32(b3));
+        float32x4_t t6 = vcombine_f32(vget_high_f32(b0), vget_high_f32(b2));
+        float32x4_t t7 = vcombine_f32(vget_high_f32(b1), vget_high_f32(b3));
+        bfloat16_t *dg = dst + (size_t)g * 32u;
+        vst1q_bf16(dg + 0u,  vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(t0), t1));
+        vst1q_bf16(dg + 8u,  vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(t2), t3));
+        vst1q_bf16(dg + 16u, vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(t4), t5));
+        vst1q_bf16(dg + 24u, vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(t6), t7));
+    }
+}
+
+typedef struct {
+    const float      *X;
+    const float      *W_f32;
+    const bfloat16_t *W_bf;
+    const float      *b;
+    float            *Y;
+    uint32_t          C_in, C_out, T_in, T_out, K, pad, dilation;
+    uint32_t          nk4_total, tb_size;
+    KkConvEpi         epi;
+    uint8_t          *worker_buf;
+    int               scratch_slots;
+    size_t            slot_bytes;
+    TriPiExecutor    *ex;
+} KkConvBf16Task;
+
+#define KK_CONV_BF_KC 256u
+
+static void kk_conv1d_bf16_worker(int tid, int nt, void *ctx) {
+    KkConvBf16Task *t = (KkConvBf16Task *)ctx;
+    const uint32_t TB = t->tb_size;
+    const uint32_t n_t_blks = (t->T_out + TB - 1u) / TB;
+    int lo = 0, hi = (int)n_t_blks;
+    if (nt > 1 && t->ex && kk_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)n_t_blks, 1, &lo, &hi);
+    }
+    if (lo >= hi) return;
+
+    uint8_t *slot_mem = NULL;
+    uint8_t *owned_slot = NULL;
+    if (t->worker_buf && tid >= 0 && tid < t->scratch_slots) {
+        slot_mem = t->worker_buf + (size_t)tid * t->slot_bytes;
+    } else {
+        owned_slot = (uint8_t *)kk_aligned_alloc(t->slot_bytes);
+        slot_mem = owned_slot;
+    }
+    if (!slot_mem) {
+        /* Allocation-free safe scalar fallback for tiles [lo, hi) (never leaves Y uninitialized). */
+        for (int tb_i = lo; tb_i < hi; tb_i++) {
+            uint32_t t0 = (uint32_t)tb_i * TB;
+            uint32_t tb = (t->T_out - t0 < TB) ? (t->T_out - t0) : TB;
+            for (uint32_t oc = 0u; oc < t->C_out; oc++) {
+                float *yd = t->Y + (size_t)oc * t->T_out + t0;
+                float bv = t->b ? t->b[oc] : 0.0f;
+                for (uint32_t ti_o = 0u; ti_o < tb; ti_o++) {
+                    double acc = (t->epi == KK_CONV_EPI_ADD) ? ((double)yd[ti_o] + (double)bv) : (double)bv;
+                    for (uint32_t ic = 0u; ic < t->C_in; ic++) {
+                        const float *xi = t->X + (size_t)ic * t->T_in;
+                        const float *wk = t->W_f32 + ((size_t)oc * t->C_in + ic) * t->K;
+                        for (uint32_t k = 0u; k < t->K; k++) {
+                            int64_t ti = (int64_t)(t0 + ti_o) + (int64_t)k * (int64_t)t->dilation - (int64_t)t->pad;
+                            if (ti >= 0 && ti < (int64_t)t->T_in) acc += (double)wk[k] * (double)xi[ti];
+                        }
+                    }
+                    yd[ti_o] = (float)acc;
+                }
+            }
+        }
+        return;
+    }
+
+    const uint32_t K_gemm    = t->C_in * t->K;
+    const uint32_t n_oc_blks = (t->C_out + 7u) / 8u;
+    const size_t   w_strip   = (size_t)t->nk4_total * 32u;
+    const uint32_t tb_pad    = (TB + 7u) & ~7u;
+    const size_t   pack_x_bytes = ((size_t)(tb_pad / 8u) * (KK_CONV_BF_KC / 4u) * 32u * sizeof(bfloat16_t) + 63u) & ~(size_t)63u;
+    bfloat16_t *pack_x = (bfloat16_t *)slot_mem;
+    float      *y_tile = (float *)(slot_mem + pack_x_bytes);
+
+    for (int tb_i = lo; tb_i < hi; tb_i++) {
+        uint32_t t0 = (uint32_t)tb_i * TB;
+        uint32_t tb = (t->T_out - t0 < TB) ? (t->T_out - t0) : TB;
+        uint32_t n_t8 = (tb + 7u) / 8u;
+
+        for (uint32_t k0 = 0u; k0 < K_gemm; k0 += KK_CONV_BF_KC) {
+            uint32_t kc  = (K_gemm - k0 < KK_CONV_BF_KC) ? (K_gemm - k0) : KK_CONV_BF_KC;
+            uint32_t nk4 = (kc + 3u) / 4u;
+            const size_t x_strip = (size_t)nk4 * 32u;
+            const size_t w_koff  = (size_t)(k0 / 4u) * 32u;
+            for (uint32_t ts = 0u; ts < n_t8; ts++) {
+                uint32_t tr = (tb - ts * 8u < 8u) ? (tb - ts * 8u) : 8u;
+                kk_conv_pack_x_bf16_t8(t->X, t->T_in, t->K, (int64_t)t->pad, (int64_t)t->dilation,
+                                       k0, kc, t0 + ts * 8u, tr, pack_x + (size_t)ts * x_strip);
+            }
+            bool first_k = (k0 == 0u);
+            for (uint32_t ob = 0u; ob < n_oc_blks; ob++) {
+                uint32_t oc0 = ob * 8u;
+                uint32_t nr  = (t->C_out - oc0 < 8u) ? (t->C_out - oc0) : 8u;
+                const bfloat16_t *wp = t->W_bf + (size_t)ob * w_strip + w_koff;
+                for (uint32_t ts = 0u; ts < n_t8; ts++) {
+                    kk_ukernel_bf16_8x8_cm(pack_x + (size_t)ts * x_strip, wp, nk4,
+                                           y_tile + (size_t)oc0 * tb_pad + (size_t)ts * 8u,
+                                           tb_pad, nr, first_k);
+                }
+            }
+        }
+
+        /* Apply bias + optional fused residual add and store channel-major to Y[oc, t0..t0+tb-1] */
+        for (uint32_t oc = 0u; oc < t->C_out; oc++) {
+            const float *ys = y_tile + (size_t)oc * tb_pad;
+            float       *yd = t->Y + (size_t)oc * t->T_out + t0;
+            float        bv = t->b ? t->b[oc] : 0.0f;
+            float32x4_t  vb = vdupq_n_f32(bv);
+            uint32_t i = 0u;
+            if (t->epi == KK_CONV_EPI_ADD) {
+                for (; i + 4u <= tb; i += 4u) {
+                    vst1q_f32(yd + i, vaddq_f32(vld1q_f32(yd + i), vaddq_f32(vld1q_f32(ys + i), vb)));
+                }
+                for (; i < tb; i++) yd[i] += ys[i] + bv;
+            } else {
+                for (; i + 4u <= tb; i += 4u) {
+                    vst1q_f32(yd + i, vaddq_f32(vld1q_f32(ys + i), vb));
+                }
+                for (; i < tb; i++) yd[i] = ys[i] + bv;
+            }
+        }
+    }
+    free(owned_slot);
+}
+#endif
 
 static uint32_t kk_conv1d_out_len(uint32_t T_in, uint32_t K, uint32_t stride,
                                   uint32_t pad, uint32_t dilation) {
@@ -261,40 +1378,96 @@ static uint32_t kk_conv1d_out_len(uint32_t T_in, uint32_t K, uint32_t stride,
     return (uint32_t)(num / (int64_t)stride + 1);
 }
 
-static void kk_conv1d(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t T_in,
-                      const float *W, const float *b, uint32_t C_out,
-                      uint32_t K, uint32_t stride, uint32_t pad, uint32_t dilation,
-                      float *Y, uint32_t T_out) {
-    KkConv1dTask task = { X, W, b, Y, C_in, C_out, T_in, T_out, K, stride, pad, dilation, ex };
-    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
-        (uint64_t)C_out * (uint64_t)C_in * (uint64_t)K * (uint64_t)T_out >= 65536ULL) {
+static void kk_conv1d_ex(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t T_in,
+                         const float *W, const float *b, uint32_t C_out,
+                         uint32_t K, uint32_t stride, uint32_t pad, uint32_t dilation,
+                         float *Y, uint32_t T_out, KkConvEpi epi, bool use_bf16) {
+    if (!X || !W || !Y || C_in == 0u || C_out == 0u || T_out == 0u || K == 0u || stride == 0u) return;
+
+    const bool use_par = (ex && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(ex) > 1 &&
+                          (uint64_t)C_out * (uint64_t)C_in * (uint64_t)K * (uint64_t)T_out >= 65536ULL);
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    if (use_bf16 && stride == 1u && C_in >= 64u && C_out >= 64u && T_out >= 32u &&
+        C_in <= UINT32_MAX / K && (uint64_t)C_in * (uint64_t)K <= (1ULL << 22)) {
+        const uint32_t K_gemm    = C_in * K;
+        const uint32_t nk4_total = (K_gemm + 3u) / 4u;
+        const uint32_t n_oc_blks = (C_out + 7u) / 8u;
+        const uint32_t tb_size   = (C_out <= 256u) ? 64u : 32u;
+        const uint32_t tb_pad    = (tb_size + 7u) & ~7u;
+        const size_t   pack_x_b  = ((size_t)(tb_pad / 8u) * (KK_CONV_BF_KC / 4u) * 32u * sizeof(bfloat16_t) + 63u) & ~(size_t)63u;
+        const size_t   y_tile_b  = ((size_t)C_out * tb_pad * sizeof(float) + 63u) & ~(size_t)63u;
+        const size_t   slot_b    = pack_x_b + y_tile_b;
+        const int      n_slots   = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+
+        bfloat16_t *w_bf = (bfloat16_t *)kk_aligned_alloc((size_t)n_oc_blks * nk4_total * 32u * sizeof(bfloat16_t));
+        uint8_t    *wbuf = w_bf ? (uint8_t *)kk_aligned_alloc((size_t)n_slots * slot_b) : NULL;
+        if (w_bf && wbuf) {
+            KkConvPackWBfTask pwt = { W, w_bf, C_out, K_gemm, nk4_total, ex };
+            if (use_par && n_oc_blks >= 4u) {
+                tripi_executor_dispatch(ex, kk_conv_pack_w_bf_worker, &pwt);
+            } else {
+                kk_conv_pack_w_bf_worker(0, 1, &pwt);
+            }
+            KkConvBf16Task bt = { X, W, w_bf, b, Y, C_in, C_out, T_in, T_out, K, pad, dilation,
+                                  nk4_total, tb_size, epi, wbuf, n_slots, slot_b, ex };
+            if (use_par && (T_out + tb_size - 1u) / tb_size > 1u) {
+                tripi_executor_dispatch(ex, kk_conv1d_bf16_worker, &bt);
+            } else {
+                kk_conv1d_bf16_worker(0, 1, &bt);
+            }
+            free(wbuf);
+            free(w_bf);
+            return;
+        }
+        free(wbuf);
+        free(w_bf);
+    }
+#else
+    (void)use_bf16;
+#endif
+
+    int slots = (stride == 1u) ? (use_par ? TRIPI_EXEC_MAX_THREADS : 1) : 0;
+    uint8_t *wbuf = slots > 0 ? (uint8_t *)kk_aligned_alloc((size_t)slots * KK_WORK_SLOT_BYTES) : NULL;
+    KkConv1dTask task = { X, W, b, Y, C_in, C_out, T_in, T_out, K, stride, pad, dilation,
+                          epi, wbuf, wbuf ? slots : 0, ex };
+    if (use_par) {
         tripi_executor_dispatch(ex, kk_conv1d_worker, &task);
     } else {
         kk_conv1d_worker(0, 1, &task);
     }
+    free(wbuf);
 }
 
-/* Channel-major ConvTranspose1d:
- *   X [C_in, T_in], W [C_in, C_out/groups, K], b [C_out], Y [C_out, T_out].
- *   T_out = (T_in - 1) * stride - 2 * pad + K + out_pad. */
+static void kk_conv1d(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t T_in,
+                      const float *W, const float *b, uint32_t C_out,
+                      uint32_t K, uint32_t stride, uint32_t pad, uint32_t dilation,
+                      float *Y, uint32_t T_out) {
+    kk_conv1d_ex(ex, X, C_in, T_in, W, b, C_out, K, stride, pad, dilation,
+                 Y, T_out, KK_CONV_EPI_NONE, false);
+}
+
+/* ============================================================================
+ * Polyphase & Depthwise Vectorized ConvTranspose1d (with Direct Reflected-Pad!)
+ *   X [C_in, T_in], W [C_in, C_out/groups, K], b [C_out],
+ *   Y [C_out, out_stride] writing [out_offset .. out_offset + T_out - 1].
+ * ============================================================================ */
 typedef struct {
-    const float *X;
-    const float *W;
-    const float *b;
-    float       *Y;
-    uint32_t     C_in, C_out, T_in, T_out, K, stride, pad, groups;
+    const float   *X;
+    const float   *W;
+    const float   *b;
+    float         *Y;
+    uint32_t       C_in, C_out, T_in, T_out, K, stride, pad, groups;
+    uint32_t       out_stride, out_offset;
+    bool           reflect_left1;
     TriPiExecutor *ex;
 } KkConvT1dTask;
 
+#define KK_CONVT_QB 64u
+
 static void kk_conv_transpose1d_worker(int tid, int nt, void *ctx) {
     KkConvT1dTask *t = (KkConvT1dTask *)ctx;
-    int lo = 0, hi = 0;
-    if (nt <= 1 || !t->ex || !kk_executor_linked()) {
-        lo = 0;
-        hi = (int)t->C_out;
-    } else {
-        tripi_executor_split_range(t->ex, tid, nt, (int)t->C_out, 1, &lo, &hi);
-    }
     const uint32_t C_in   = t->C_in;
     const uint32_t C_out  = t->C_out;
     const uint32_t T_in   = t->T_in;
@@ -303,50 +1476,252 @@ static void kk_conv_transpose1d_worker(int tid, int nt, void *ctx) {
     const uint32_t st     = t->stride;
     const uint32_t pad    = t->pad;
     const uint32_t groups = t->groups;
-    if (groups == 0u || C_in == 0u || C_out == 0u ||
+    const uint32_t ostr   = t->out_stride;
+    const uint32_t ooff   = t->out_offset;
+    if (groups == 0u || C_in == 0u || C_out == 0u || st == 0u ||
         (C_in % groups) != 0u || (C_out % groups) != 0u) {
         return;
     }
+
+    /* Fast path 1: Depthwise ConvTranspose1d (groups == C_in == C_out, e.g. AdainResBlk1d pool: K=3, st=2, pad=1). */
+    if (groups == C_in && groups == C_out) {
+        int lo = 0, hi = (int)C_out;
+        if (nt > 1 && t->ex && kk_executor_linked()) {
+            tripi_executor_split_range(t->ex, tid, nt, (int)C_out, 1, &lo, &hi);
+        }
+        for (int oc = lo; oc < hi; oc++) {
+            float *yo_full = t->Y + (size_t)oc * ostr;
+            float *yo = yo_full + ooff;
+            const float *xi = t->X + (size_t)oc * T_in;
+            const float *wk = t->W + (size_t)oc * K;
+            const float  bv = t->b ? t->b[oc] : 0.0f;
+
+            if (K == 3u && st == 2u && pad == 1u && T_out == 2u * T_in) {
+                const float w0 = wk[0], w1 = wk[1], w2 = wk[2];
+                uint32_t ti = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                float32x4_t vbv = vdupq_n_f32(bv);
+                float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1), vw2 = vdupq_n_f32(w2);
+                for (; ti + 4u < T_in; ti += 4u) {
+                    float32x4_t xcur  = vld1q_f32(xi + ti);
+                    float32x4_t xnext = vld1q_f32(xi + ti + 1u);
+                    float32x4_t ev = vfmaq_f32(vbv, xcur, vw1);
+                    float32x4_t od = vfmaq_f32(vfmaq_f32(vbv, xcur, vw2), xnext, vw0);
+                    float32x4x2_t pair = { { ev, od } };
+                    vst2q_f32(yo + (size_t)ti * 2u, pair);
+                }
+#endif
+                for (; ti < T_in; ti++) {
+                    yo[2u * ti] = bv + xi[ti] * w1;
+                    float od = bv + xi[ti] * w2;
+                    if (ti + 1u < T_in) od += xi[ti + 1u] * w0;
+                    yo[2u * ti + 1u] = od;
+                }
+            } else {
+                for (uint32_t to = 0u; to < T_out; to++) yo[to] = bv;
+                for (uint32_t ti = 0u; ti < T_in; ti++) {
+                    float xv = xi[ti];
+                    if (xv == 0.0f) continue;
+                    int64_t base = (int64_t)ti * (int64_t)st - (int64_t)pad;
+                    for (uint32_t k = 0u; k < K; k++) {
+                        int64_t to = base + (int64_t)k;
+                        if (to >= 0 && to < (int64_t)T_out) yo[to] += xv * wk[k];
+                    }
+                }
+            }
+            if (t->reflect_left1 && ooff >= 1u) {
+                yo_full[0] = (T_out > 1u) ? yo[1] : yo[0];
+            }
+        }
+        return;
+    }
+
+    /* Fast path 2: Polyphase gather ConvTranspose1d (groups == 1, e.g. generator ups.0/ups.1).
+     * Transforms scatter into contiguous vectorized gather per output phase p in [0..stride-1],
+     * keeping 8 output channels x 8 q-positions in NEON registers! */
+    if (groups == 1u) {
+        const uint32_t n_oc_blks = (C_out + 7u) / 8u;
+        const uint32_t max_q     = (T_out + st - 1u) / st;
+        const uint32_t n_q_blks  = (max_q + KK_CONVT_QB - 1u) / KK_CONVT_QB;
+        const uint32_t total_tasks = n_oc_blks * n_q_blks;
+        int lo = 0, hi = (int)total_tasks;
+        if (nt > 1 && t->ex && kk_executor_linked()) {
+            tripi_executor_split_range(t->ex, tid, nt, (int)total_tasks, 1, &lo, &hi);
+        }
+
+        float phase_buf[8][KK_CONVT_QB];
+        for (int task_i = lo; task_i < hi; task_i++) {
+            uint32_t oc_b = (uint32_t)task_i / n_q_blks;
+            uint32_t q_b  = (uint32_t)task_i % n_q_blks;
+            uint32_t oc0  = oc_b * 8u;
+            uint32_t nr   = (C_out - oc0 < 8u) ? (C_out - oc0) : 8u;
+            uint32_t q0   = q_b * KK_CONVT_QB;
+            uint32_t q1   = q0 + KK_CONVT_QB;
+            if (q1 > max_q) q1 = max_q;
+
+            for (uint32_t p = 0u; p < st; p++) {
+                /* Compute exact q range for phase p such that q * st + p < T_out */
+                uint32_t q_end = q1;
+                if (T_out <= p) continue;
+                uint32_t p_max_q = (T_out - 1u - p) / st + 1u;
+                if (q_end > p_max_q) q_end = p_max_q;
+                if (q0 >= q_end) continue;
+                uint32_t qb = q_end - q0;
+
+                /* Euclidean decomposition: p + pad = d0 * st + k0, 0 <= k0 < st */
+                uint32_t r  = p + pad;
+                int64_t  d0 = (int64_t)(r / st);
+                uint32_t k0 = r % st;
+                uint32_t n_taps = (k0 < K) ? ((K - 1u - k0) / st + 1u) : 0u;
+
+                for (uint32_t o = 0u; o < nr; o++) {
+                    float bv = t->b ? t->b[oc0 + o] : 0.0f;
+                    for (uint32_t qi = 0u; qi < qb; qi++) phase_buf[o][qi] = bv;
+                }
+                for (uint32_t o = nr; o < 8u; o++) {
+                    memset(phase_buf[o], 0, (size_t)qb * sizeof(float));
+                }
+
+                for (uint32_t j = 0u; j < n_taps; j++) {
+                    uint32_t k = k0 + j * st;
+                    int64_t  ti_off = d0 - (int64_t)j; /* ti = q + ti_off */
+                    /* Interior q range within [0..qb-1] where 0 <= q0 + qi + ti_off < T_in */
+                    int64_t qi_lo = -((int64_t)q0 + ti_off);
+                    if (qi_lo < 0) qi_lo = 0;
+                    int64_t qi_hi = (int64_t)T_in - ((int64_t)q0 + ti_off);
+                    if (qi_hi > (int64_t)qb) qi_hi = (int64_t)qb;
+                    if (qi_lo >= qi_hi) continue;
+                    uint32_t u_lo = (uint32_t)qi_lo;
+                    uint32_t u_hi = (uint32_t)qi_hi;
+                    uint32_t u_cnt = u_hi - u_lo;
+
+                    /* Vectorize 8 output channels x 8 q positions simultaneously! */
+                    uint32_t qi = u_lo;
+                    for (; qi + 8u <= u_hi; qi += 8u) {
+                        uint32_t ti_base = (uint32_t)((int64_t)(q0 + qi) + ti_off);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                        float32x4_t c0a = vld1q_f32(&phase_buf[0][qi]), c0b = vld1q_f32(&phase_buf[0][qi + 4u]);
+                        float32x4_t c1a = vld1q_f32(&phase_buf[1][qi]), c1b = vld1q_f32(&phase_buf[1][qi + 4u]);
+                        float32x4_t c2a = vld1q_f32(&phase_buf[2][qi]), c2b = vld1q_f32(&phase_buf[2][qi + 4u]);
+                        float32x4_t c3a = vld1q_f32(&phase_buf[3][qi]), c3b = vld1q_f32(&phase_buf[3][qi + 4u]);
+                        float32x4_t c4a = vld1q_f32(&phase_buf[4][qi]), c4b = vld1q_f32(&phase_buf[4][qi + 4u]);
+                        float32x4_t c5a = vld1q_f32(&phase_buf[5][qi]), c5b = vld1q_f32(&phase_buf[5][qi + 4u]);
+                        float32x4_t c6a = vld1q_f32(&phase_buf[6][qi]), c6b = vld1q_f32(&phase_buf[6][qi + 4u]);
+                        float32x4_t c7a = vld1q_f32(&phase_buf[7][qi]), c7b = vld1q_f32(&phase_buf[7][qi + 4u]);
+                        for (uint32_t ic = 0u; ic < C_in; ic++) {
+                            const float *xs = t->X + (size_t)ic * T_in + ti_base;
+                            float32x4_t x0 = vld1q_f32(xs), x1 = vld1q_f32(xs + 4u);
+                            const float *wic = t->W + ((size_t)ic * C_out + oc0) * K + k;
+                            if (0u < nr) { float w = wic[(size_t)0 * K]; c0a = vfmaq_n_f32(c0a, x0, w); c0b = vfmaq_n_f32(c0b, x1, w); }
+                            if (1u < nr) { float w = wic[(size_t)1 * K]; c1a = vfmaq_n_f32(c1a, x0, w); c1b = vfmaq_n_f32(c1b, x1, w); }
+                            if (2u < nr) { float w = wic[(size_t)2 * K]; c2a = vfmaq_n_f32(c2a, x0, w); c2b = vfmaq_n_f32(c2b, x1, w); }
+                            if (3u < nr) { float w = wic[(size_t)3 * K]; c3a = vfmaq_n_f32(c3a, x0, w); c3b = vfmaq_n_f32(c3b, x1, w); }
+                            if (4u < nr) { float w = wic[(size_t)4 * K]; c4a = vfmaq_n_f32(c4a, x0, w); c4b = vfmaq_n_f32(c4b, x1, w); }
+                            if (5u < nr) { float w = wic[(size_t)5 * K]; c5a = vfmaq_n_f32(c5a, x0, w); c5b = vfmaq_n_f32(c5b, x1, w); }
+                            if (6u < nr) { float w = wic[(size_t)6 * K]; c6a = vfmaq_n_f32(c6a, x0, w); c6b = vfmaq_n_f32(c6b, x1, w); }
+                            if (7u < nr) { float w = wic[(size_t)7 * K]; c7a = vfmaq_n_f32(c7a, x0, w); c7b = vfmaq_n_f32(c7b, x1, w); }
+                        }
+                        vst1q_f32(&phase_buf[0][qi], c0a); vst1q_f32(&phase_buf[0][qi + 4u], c0b);
+                        vst1q_f32(&phase_buf[1][qi], c1a); vst1q_f32(&phase_buf[1][qi + 4u], c1b);
+                        vst1q_f32(&phase_buf[2][qi], c2a); vst1q_f32(&phase_buf[2][qi + 4u], c2b);
+                        vst1q_f32(&phase_buf[3][qi], c3a); vst1q_f32(&phase_buf[3][qi + 4u], c3b);
+                        vst1q_f32(&phase_buf[4][qi], c4a); vst1q_f32(&phase_buf[4][qi + 4u], c4b);
+                        vst1q_f32(&phase_buf[5][qi], c5a); vst1q_f32(&phase_buf[5][qi + 4u], c5b);
+                        vst1q_f32(&phase_buf[6][qi], c6a); vst1q_f32(&phase_buf[6][qi + 4u], c6b);
+                        vst1q_f32(&phase_buf[7][qi], c7a); vst1q_f32(&phase_buf[7][qi + 4u], c7b);
+#else
+                        for (uint32_t ic = 0u; ic < C_in; ic++) {
+                            const float *xs = t->X + (size_t)ic * T_in + ti_base;
+                            const float *wic = t->W + ((size_t)ic * C_out + oc0) * K + k;
+                            for (uint32_t o = 0u; o < nr; o++) {
+                                float w = wic[(size_t)o * K];
+                                for (uint32_t z = 0u; z < 8u; z++) phase_buf[o][qi + z] += w * xs[z];
+                            }
+                        }
+#endif
+                    }
+                    if (qi < u_hi) {
+                        uint32_t rem = u_hi - qi;
+                        uint32_t ti_base = (uint32_t)((int64_t)(q0 + qi) + ti_off);
+                        for (uint32_t ic = 0u; ic < C_in; ic++) {
+                            const float *xs = t->X + (size_t)ic * T_in + ti_base;
+                            const float *wic = t->W + ((size_t)ic * C_out + oc0) * K + k;
+                            for (uint32_t o = 0u; o < nr; o++) {
+                                float w = wic[(size_t)o * K];
+                                for (uint32_t z = 0u; z < rem; z++) phase_buf[o][qi + z] += w * xs[z];
+                            }
+                        }
+                    }
+                    (void)u_cnt;
+                }
+
+                /* Interleave phase p directly into final Y[oc, ooff + (q0 + qi) * st + p] */
+                for (uint32_t o = 0u; o < nr; o++) {
+                    float *yo = t->Y + (size_t)(oc0 + o) * ostr + ooff + (size_t)q0 * st + p;
+                    for (uint32_t qi = 0u; qi < qb; qi++) {
+                        yo[(size_t)qi * st] = phase_buf[o][qi];
+                    }
+                }
+            }
+            /* Direct ReflectionPad1d((1, 0)): only the worker owning q0 == 0 writes index 0! */
+            if (t->reflect_left1 && ooff >= 1u && q0 == 0u) {
+                for (uint32_t o = 0u; o < nr; o++) {
+                    float *yo_full = t->Y + (size_t)(oc0 + o) * ostr;
+                    float *yo = yo_full + ooff;
+                    yo_full[0] = (T_out > 1u) ? yo[1] : yo[0];
+                }
+            }
+        }
+        return;
+    }
+
+    /* General grouped fallback (1 < groups < C_in). */
+    int lo = 0, hi = (int)C_out;
+    if (nt > 1 && t->ex && kk_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)C_out, 1, &lo, &hi);
+    }
     const uint32_t ic_per_g = C_in / groups;
     const uint32_t oc_per_g = C_out / groups;
-
     for (int oc = lo; oc < hi; oc++) {
-        float *yo = t->Y + (size_t)oc * T_out;
+        float *yo_full = t->Y + (size_t)oc * ostr;
+        float *yo = yo_full + ooff;
         float bv = t->b ? t->b[oc] : 0.0f;
-        for (uint32_t to = 0; to < T_out; to++) yo[to] = bv;
-
+        for (uint32_t to = 0u; to < T_out; to++) yo[to] = bv;
         uint32_t g = (uint32_t)oc / oc_per_g;
         uint32_t oc_local = (uint32_t)oc % oc_per_g;
         uint32_t ic_start = g * ic_per_g;
         uint32_t ic_end   = ic_start + ic_per_g;
-
         for (uint32_t ic = ic_start; ic < ic_end; ic++) {
             const float *xi = t->X + (size_t)ic * T_in;
             const float *wk = t->W + ((size_t)ic * oc_per_g + oc_local) * K;
-            for (uint32_t ti = 0; ti < T_in; ti++) {
+            for (uint32_t ti = 0u; ti < T_in; ti++) {
                 float xv = xi[ti];
                 if (xv == 0.0f) continue;
                 int64_t base = (int64_t)ti * (int64_t)st - (int64_t)pad;
-                for (uint32_t k = 0; k < K; k++) {
+                for (uint32_t k = 0u; k < K; k++) {
                     int64_t to = base + (int64_t)k;
-                    if (to >= 0 && to < (int64_t)T_out) {
-                        yo[to] += xv * wk[k];
-                    }
+                    if (to >= 0 && to < (int64_t)T_out) yo[to] += xv * wk[k];
                 }
             }
+        }
+        if (t->reflect_left1 && ooff >= 1u) {
+            yo_full[0] = (T_out > 1u) ? yo[1] : yo[0];
         }
     }
 }
 
-static void kk_conv_transpose1d(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t T_in,
-                                const float *W, const float *b, uint32_t C_out,
-                                uint32_t K, uint32_t stride, uint32_t pad, uint32_t groups,
-                                float *Y, uint32_t T_out) {
-    if (groups == 0u || C_in == 0u || C_out == 0u ||
+static void kk_conv_transpose1d_ex(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t T_in,
+                                   const float *W, const float *b, uint32_t C_out,
+                                   uint32_t K, uint32_t stride, uint32_t pad, uint32_t groups,
+                                   float *Y, uint32_t T_out, uint32_t out_stride,
+                                   uint32_t out_offset, bool reflect_left1) {
+    if (!X || !W || !Y || groups == 0u || C_in == 0u || C_out == 0u ||
+        T_in == 0u || T_out == 0u || K == 0u || stride == 0u ||
         (C_in % groups) != 0u || (C_out % groups) != 0u) {
         return;
     }
-    KkConvT1dTask task = { X, W, b, Y, C_in, C_out, T_in, T_out, K, stride, pad, groups, ex };
+    KkConvT1dTask task = { X, W, b, Y, C_in, C_out, T_in, T_out, K, stride, pad, groups,
+                           out_stride, out_offset, reflect_left1, ex };
     if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
         (uint64_t)C_out * (uint64_t)(C_in / groups) * (uint64_t)K * (uint64_t)T_in >= 65536ULL) {
         tripi_executor_dispatch(ex, kk_conv_transpose1d_worker, &task);
@@ -355,53 +1730,269 @@ static void kk_conv_transpose1d(TriPiExecutor *ex, const float *X, uint32_t C_in
     }
 }
 
-/* LayerNorm over last dim [T, C] -> [T, C] */
-static void kk_layer_norm_rows(const float *x, const float *w, const float *b,
-                               float *y, uint32_t T, uint32_t C, float eps) {
-    for (uint32_t t = 0; t < T; t++) {
-        const float *xr = x + (size_t)t * C;
-        float *yr = y + (size_t)t * C;
+static void kk_conv_transpose1d(TriPiExecutor *ex, const float *X, uint32_t C_in, uint32_t T_in,
+                                const float *W, const float *b, uint32_t C_out,
+                                uint32_t K, uint32_t stride, uint32_t pad, uint32_t groups,
+                                float *Y, uint32_t T_out) {
+    kk_conv_transpose1d_ex(ex, X, C_in, T_in, W, b, C_out, K, stride, pad, groups,
+                           Y, T_out, T_out, 0u, false);
+}
+
+/* Parallel NEON LayerNorm over last dim [T, C] -> [T, C] */
+typedef struct {
+    const float   *x;
+    const float   *w;
+    const float   *b;
+    float         *y;
+    uint32_t       T;
+    uint32_t       C;
+    float          eps;
+    TriPiExecutor *ex;
+} KkLnRowsTask;
+
+static void kk_layer_norm_rows_worker(int tid, int nt, void *ctx) {
+    KkLnRowsTask *lt = (KkLnRowsTask *)ctx;
+    int lo = 0, hi = (int)lt->T;
+    if (nt > 1 && lt->ex && kk_executor_linked()) {
+        tripi_executor_split_range(lt->ex, tid, nt, (int)lt->T, 1, &lo, &hi);
+    }
+    const uint32_t C = lt->C;
+    const double inv_c = 1.0 / (double)C;
+    for (int t = lo; t < hi; t++) {
+        const float *xr = lt->x + (size_t)t * C;
+        float *yr = lt->y + (size_t)t * C;
+        double mean = 0.0, var = 0.0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t sm0 = vdupq_n_f64(0.0), sm1 = vdupq_n_f64(0.0);
+        uint32_t c = 0u;
+        for (; c + 4u <= C; c += 4u) {
+            float32x4_t vx = vld1q_f32(xr + c);
+            sm0 = vaddq_f64(sm0, vcvt_f64_f32(vget_low_f32(vx)));
+            sm1 = vaddq_f64(sm1, vcvt_f64_f32(vget_high_f32(vx)));
+        }
+        mean = vaddvq_f64(vaddq_f64(sm0, sm1));
+        for (; c < C; c++) mean += (double)xr[c];
+        mean *= inv_c;
+
+        float64x2_t vm = vdupq_n_f64(mean);
+        float64x2_t sv0 = vdupq_n_f64(0.0), sv1 = vdupq_n_f64(0.0);
+        c = 0u;
+        for (; c + 4u <= C; c += 4u) {
+            float32x4_t vx = vld1q_f32(xr + c);
+            float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(vx)),  vm);
+            float64x2_t d1 = vsubq_f64(vcvt_f64_f32(vget_high_f32(vx)), vm);
+            sv0 = vfmaq_f64(sv0, d0, d0);
+            sv1 = vfmaq_f64(sv1, d1, d1);
+        }
+        var = vaddvq_f64(vaddq_f64(sv0, sv1));
+        for (; c < C; c++) { double d = (double)xr[c] - mean; var += d * d; }
+        var *= inv_c;
+        float inv = (float)(1.0 / sqrt(var + (double)lt->eps));
+        float mf = (float)mean;
+        float32x4_t vmf = vdupq_n_f32(mf), vinv = vdupq_n_f32(inv);
+        c = 0u;
+        if (lt->w && lt->b) {
+            for (; c + 4u <= C; c += 4u) {
+                float32x4_t n = vmulq_f32(vsubq_f32(vld1q_f32(xr + c), vmf), vinv);
+                vst1q_f32(yr + c, vfmaq_f32(vld1q_f32(lt->b + c), n, vld1q_f32(lt->w + c)));
+            }
+        } else {
+            for (; c + 4u <= C; c += 4u) {
+                float32x4_t n = vmulq_f32(vsubq_f32(vld1q_f32(xr + c), vmf), vinv);
+                if (lt->w) n = vmulq_f32(n, vld1q_f32(lt->w + c));
+                if (lt->b) n = vaddq_f32(n, vld1q_f32(lt->b + c));
+                vst1q_f32(yr + c, n);
+            }
+        }
+        for (; c < C; c++) {
+            float v = (xr[c] - mf) * inv;
+            if (lt->w) v *= lt->w[c];
+            if (lt->b) v += lt->b[c];
+            yr[c] = v;
+        }
+#else
+        for (uint32_t c = 0u; c < C; c++) mean += (double)xr[c];
+        mean *= inv_c;
+        for (uint32_t c = 0u; c < C; c++) { double d = (double)xr[c] - mean; var += d * d; }
+        var *= inv_c;
+        float inv = (float)(1.0 / sqrt(var + (double)lt->eps));
+        float mf = (float)mean;
+        for (uint32_t c = 0u; c < C; c++) {
+            float v = (xr[c] - mf) * inv;
+            if (lt->w) v *= lt->w[c];
+            if (lt->b) v += lt->b[c];
+            yr[c] = v;
+        }
+#endif
+    }
+}
+
+static void kk_layer_norm_rows_par(TriPiExecutor *ex, const float *x, const float *w, const float *b,
+                                   float *y, uint32_t T, uint32_t C, float eps) {
+    if (T == 0u || C == 0u) return;
+    KkLnRowsTask task = { x, w, b, y, T, C, eps, ex };
+    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        T >= 8u && (uint64_t)T * (uint64_t)C >= 8192ULL) {
+        tripi_executor_dispatch(ex, kk_layer_norm_rows_worker, &task);
+    } else {
+        kk_layer_norm_rows_worker(0, 1, &task);
+    }
+}
+
+/* Time-blocked parallel channel-major LayerNorm: X [C, T] normalized over C at each t */
+typedef struct {
+    float         *x;
+    const float   *gamma;
+    const float   *beta;
+    uint32_t       C;
+    uint32_t       T;
+    float          eps;
+    TriPiExecutor *ex;
+} KkLnCmTask;
+
+static void kk_layer_norm_cm_worker(int tid, int nt, void *ctx) {
+    KkLnCmTask *lt = (KkLnCmTask *)ctx;
+    int lo = 0, hi = (int)lt->T;
+    if (nt > 1 && lt->ex && kk_executor_linked()) {
+        tripi_executor_split_range(lt->ex, tid, nt, (int)lt->T, 8, &lo, &hi);
+    }
+    const uint32_t C = lt->C;
+    const uint32_t T = lt->T;
+    const double inv_c = 1.0 / (double)C;
+
+    /* Process 8 contiguous time steps per pass for spatial cacheline locality! */
+    int t = lo;
+    for (; t + 8 <= hi; t += 8) {
+        double mean[8] = {0}, var[8] = {0};
+        for (uint32_t c = 0u; c < C; c++) {
+            const float *xc = lt->x + (size_t)c * T + t;
+            for (int k = 0; k < 8; k++) mean[k] += (double)xc[k];
+        }
+        for (int k = 0; k < 8; k++) mean[k] *= inv_c;
+        for (uint32_t c = 0u; c < C; c++) {
+            const float *xc = lt->x + (size_t)c * T + t;
+            for (int k = 0; k < 8; k++) { double d = (double)xc[k] - mean[k]; var[k] += d * d; }
+        }
+        float inv[8], mf[8];
+        for (int k = 0; k < 8; k++) {
+            inv[k] = (float)(1.0 / sqrt(var[k] * inv_c + (double)lt->eps));
+            mf[k]  = (float)mean[k];
+        }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vmf0 = vld1q_f32(mf),  vmf1 = vld1q_f32(mf + 4);
+        float32x4_t vin0 = vld1q_f32(inv), vin1 = vld1q_f32(inv + 4);
+        for (uint32_t c = 0u; c < C; c++) {
+            float *xc = lt->x + (size_t)c * T + t;
+            float32x4_t n0 = vmulq_f32(vsubq_f32(vld1q_f32(xc),      vmf0), vin0);
+            float32x4_t n1 = vmulq_f32(vsubq_f32(vld1q_f32(xc + 4u), vmf1), vin1);
+            if (lt->gamma) { float32x4_t vg = vdupq_n_f32(lt->gamma[c]); n0 = vmulq_f32(n0, vg); n1 = vmulq_f32(n1, vg); }
+            if (lt->beta)  { float32x4_t vb = vdupq_n_f32(lt->beta[c]);  n0 = vaddq_f32(n0, vb); n1 = vaddq_f32(n1, vb); }
+            vst1q_f32(xc, n0); vst1q_f32(xc + 4u, n1);
+        }
+#else
+        for (uint32_t c = 0u; c < C; c++) {
+            float *xc = lt->x + (size_t)c * T + t;
+            float g = lt->gamma ? lt->gamma[c] : 1.0f;
+            float b = lt->beta  ? lt->beta[c]  : 0.0f;
+            for (int k = 0; k < 8; k++) xc[k] = (xc[k] - mf[k]) * inv[k] * g + b;
+        }
+#endif
+    }
+    for (; t < hi; t++) {
         double mean = 0.0;
-        for (uint32_t c = 0; c < C; c++) mean += (double)xr[c];
-        mean /= (double)C;
+        for (uint32_t c = 0u; c < C; c++) mean += (double)lt->x[(size_t)c * T + t];
+        mean *= inv_c;
         double var = 0.0;
-        for (uint32_t c = 0; c < C; c++) {
-            double d = (double)xr[c] - mean;
+        for (uint32_t c = 0u; c < C; c++) {
+            double d = (double)lt->x[(size_t)c * T + t] - mean;
             var += d * d;
         }
-        var /= (double)C;
-        float inv = (float)(1.0 / sqrt(var + (double)eps));
-        float mf = (float)mean;
-        for (uint32_t c = 0; c < C; c++) {
-            float v = (xr[c] - mf) * inv;
-            if (w) v *= w[c];
-            if (b) v += b[c];
-            yr[c] = v;
+        float inv = (float)(1.0 / sqrt(var * inv_c + (double)lt->eps));
+        float mf  = (float)mean;
+        for (uint32_t c = 0u; c < C; c++) {
+            float v = (lt->x[(size_t)c * T + t] - mf) * inv;
+            if (lt->gamma) v *= lt->gamma[c];
+            if (lt->beta)  v += lt->beta[c];
+            lt->x[(size_t)c * T + t] = v;
         }
     }
 }
 
-/* Channel-major LayerNorm: X [C, T] normalized over C at each t */
-static void kk_layer_norm_cm(float *x, const float *gamma, const float *beta,
-                             uint32_t C, uint32_t T, float eps) {
-    for (uint32_t t = 0; t < T; t++) {
-        double mean = 0.0;
-        for (uint32_t c = 0; c < C; c++) mean += (double)x[(size_t)c * T + t];
-        mean /= (double)C;
-        double var = 0.0;
-        for (uint32_t c = 0; c < C; c++) {
-            double d = (double)x[(size_t)c * T + t] - mean;
-            var += d * d;
+static void kk_layer_norm_cm_par(TriPiExecutor *ex, float *x, const float *gamma, const float *beta,
+                                 uint32_t C, uint32_t T, float eps) {
+    if (C == 0u || T == 0u) return;
+    KkLnCmTask task = { x, gamma, beta, C, T, eps, ex };
+    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        T >= 16u && (uint64_t)C * (uint64_t)T >= 8192ULL) {
+        tripi_executor_dispatch(ex, kk_layer_norm_cm_worker, &task);
+    } else {
+        kk_layer_norm_cm_worker(0, 1, &task);
+    }
+}
+
+/* Parallel vectorized elementwise helpers (LeakyReLU, Add, Scale, Blend). */
+typedef struct {
+    float         *dst;
+    const float   *src;
+    size_t         n;
+    float          param;
+    int            op; /* 0=leaky_relu, 1=add, 2=scale, 3=add_scale (dst=(src+dst)*param) */
+    TriPiExecutor *ex;
+} KkElemTask;
+
+static void kk_elem_worker(int tid, int nt, void *ctx) {
+    KkElemTask *e = (KkElemTask *)ctx;
+    int chunks = (int)((e->n + 255u) / 256u);
+    int lo = 0, hi = chunks;
+    if (nt > 1 && e->ex && kk_executor_linked()) {
+        tripi_executor_split_range(e->ex, tid, nt, chunks, 1, &lo, &hi);
+    }
+    size_t i = (size_t)lo * 256u;
+    size_t end = (size_t)hi * 256u;
+    if (end > e->n) end = e->n;
+    if (e->op == 0) {
+        float ns = e->param;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vz = vdupq_n_f32(0.0f), vns = vdupq_n_f32(ns);
+        for (; i + 4u <= end; i += 4u) {
+            float32x4_t v = vld1q_f32(e->dst + i);
+            vst1q_f32(e->dst + i, vbslq_f32(vcgeq_f32(v, vz), v, vmulq_f32(v, vns)));
         }
-        var /= (double)C;
-        float inv = (float)(1.0 / sqrt(var + (double)eps));
-        float mf  = (float)mean;
-        for (uint32_t c = 0; c < C; c++) {
-            float v = (x[(size_t)c * T + t] - mf) * inv;
-            if (gamma) v *= gamma[c];
-            if (beta)  v += beta[c];
-            x[(size_t)c * T + t] = v;
+#endif
+        for (; i < end; i++) e->dst[i] = kk_leaky_relu(e->dst[i], ns);
+    } else if (e->op == 1) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; i + 4u <= end; i += 4u) {
+            vst1q_f32(e->dst + i, vaddq_f32(vld1q_f32(e->dst + i), vld1q_f32(e->src + i)));
         }
+#endif
+        for (; i < end; i++) e->dst[i] += e->src[i];
+    } else if (e->op == 2) {
+        float sc = e->param;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vsc = vdupq_n_f32(sc);
+        for (; i + 4u <= end; i += 4u) vst1q_f32(e->dst + i, vmulq_f32(vld1q_f32(e->dst + i), vsc));
+#endif
+        for (; i < end; i++) e->dst[i] *= sc;
+    } else {
+        float sc = e->param;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vsc = vdupq_n_f32(sc);
+        for (; i + 4u <= end; i += 4u) {
+            vst1q_f32(e->dst + i, vmulq_f32(vaddq_f32(vld1q_f32(e->src + i), vld1q_f32(e->dst + i)), vsc));
+        }
+#endif
+        for (; i < end; i++) e->dst[i] = (e->src[i] + e->dst[i]) * sc;
+    }
+}
+
+static void kk_elem_par(TriPiExecutor *ex, float *dst, const float *src, size_t n, float param, int op) {
+    if (n == 0u) return;
+    KkElemTask task = { dst, src, n, param, op, ex };
+    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 && n >= 16384u) {
+        tripi_executor_dispatch(ex, kk_elem_worker, &task);
+    } else {
+        kk_elem_worker(0, 1, &task);
     }
 }
 
@@ -555,6 +2146,16 @@ struct TriPiKokoro {
     KkAdaInResBlock1W gen_noise_res[TRIPI_KOKORO_MAX_UPSAMPLES];
     KkAdaInResBlock1W gen_resblocks[TRIPI_KOKORO_MAX_UPSAMPLES * TRIPI_KOKORO_MAX_RESBLOCK_KERNELS];
     KkConvW           gen_conv_post;
+
+    /* 6. Immutable precomputed STFT/iSTFT Hann window & trig tables (populated once at load!) */
+    uint32_t          stft_n_fft;
+    uint32_t          stft_n_bins;
+    float            *stft_win;       /* [n_fft] */
+    float            *stft_win2;      /* [n_fft] win[n]^2 */
+    float            *stft_cos;       /* [n_bins * n_fft] */
+    float            *stft_sin;       /* [n_bins * n_fft] */
+    float            *istft_cos;      /* [n_fft * n_bins] */
+    float            *istft_sin;      /* [n_fft * n_bins] */
 };
 
 /* ============================================================================
@@ -674,6 +2275,12 @@ void tripi_kokoro_free(TriPiKokoro *k) {
         kk_resblock1_free(&k->gen_resblocks[i]);
     }
     kk_conv_free(&k->gen_conv_post);
+    free(k->stft_win);
+    free(k->stft_win2);
+    free(k->stft_cos);
+    free(k->stft_sin);
+    free(k->istft_cos);
+    free(k->istft_sin);
     free(k);
 }
 
@@ -2642,6 +4249,45 @@ TriPiAudioError tripi_kokoro_load(const char *path,
                      c->upsample_initial_channel >> c->n_upsamples, 0u, false, true, 1u,
                      &k->gen_conv_post, err, err_cap) != 0) goto fail;
 
+    /* Precompute immutable STFT/iSTFT Hann window & trig tables once at load time */
+    {
+        uint32_t nf = c->gen_istft_n_fft;
+        uint32_t nb = nf / 2u + 1u;
+        k->stft_n_fft  = nf;
+        k->stft_n_bins = nb;
+        k->stft_win    = (float *)kk_aligned_alloc((size_t)nf * sizeof(float));
+        k->stft_win2   = (float *)kk_aligned_alloc((size_t)nf * sizeof(float));
+        k->stft_cos    = (float *)kk_aligned_alloc((size_t)nb * nf * sizeof(float));
+        k->stft_sin    = (float *)kk_aligned_alloc((size_t)nb * nf * sizeof(float));
+        k->istft_cos   = (float *)kk_aligned_alloc((size_t)nf * nb * sizeof(float));
+        k->istft_sin   = (float *)kk_aligned_alloc((size_t)nf * nb * sizeof(float));
+        if (!k->stft_win || !k->stft_win2 || !k->stft_cos || !k->stft_sin ||
+            !k->istft_cos || !k->istft_sin) {
+            set_err(err, err_cap, "OOM allocating Kokoro STFT/iSTFT tables");
+            goto fail;
+        }
+        for (uint32_t n = 0u; n < nf; n++) {
+            float wv = (float)(0.5 * (1.0 - cos(2.0 * KK_PI * (double)n / (double)nf)));
+            k->stft_win[n]  = wv;
+            k->stft_win2[n] = wv * wv;
+        }
+        for (uint32_t kb_i = 0u; kb_i < nb; kb_i++) {
+            for (uint32_t n = 0u; n < nf; n++) {
+                double ang = 2.0 * KK_PI * (double)kb_i * (double)n / (double)nf;
+                k->stft_cos[(size_t)kb_i * nf + n] = (float)cos(ang);
+                k->stft_sin[(size_t)kb_i * nf + n] = (float)(-sin(ang));
+            }
+        }
+        for (uint32_t n = 0u; n < nf; n++) {
+            for (uint32_t kb_i = 0u; kb_i < nb; kb_i++) {
+                double mult = (kb_i == 0u || ((nf & 1u) == 0u && kb_i == nb - 1u)) ? 1.0 : 2.0;
+                double ang  = 2.0 * KK_PI * (double)kb_i * (double)n / (double)nf;
+                k->istft_cos[(size_t)n * nb + kb_i] = (float)((mult / (double)nf) * cos(ang));
+                k->istft_sin[(size_t)n * nb + kb_i] = (float)((mult / (double)nf) * (-sin(ang)));
+            }
+        }
+    }
+
     tripi_st_close(st);
 
     /* Scan voices directory */
@@ -2672,8 +4318,90 @@ fail:
 }
 
 /* ============================================================================
- * Neural Forward Building Blocks (BiLSTM, AdaIN1d, AdainResBlk1d, AdaINResBlock1)
+ * Neural Forward Building Blocks (Parallel BiLSTM, Fused AdaIN+Snake1D, ResBlocks)
  * ============================================================================ */
+
+static void kk_lstm_dir_pass(const float * restrict w_hh, const float * restrict ih,
+                             uint32_t T, uint32_t H, bool reverse,
+                             float * restrict h, float * restrict c, float * restrict g,
+                             float * restrict Y) {
+    const uint32_t H4 = 4u * H;
+    memset(h, 0, (size_t)H * sizeof(float));
+    memset(c, 0, (size_t)H * sizeof(float));
+
+    for (uint32_t step = 0u; step < T; step++) {
+        uint32_t t = reverse ? (T - 1u - step) : step;
+        const float *x_gates = ih + (size_t)t * H4;
+        /* 4-row-unrolled GEMV for W_hh @ h (4x fewer h loads) */
+        uint32_t k = 0u;
+        for (; k + 4u <= H4; k += 4u) {
+            float o4[4];
+            kk_dot_f32_4rows(w_hh + (size_t)(k + 0u) * H, w_hh + (size_t)(k + 1u) * H,
+                             w_hh + (size_t)(k + 2u) * H, w_hh + (size_t)(k + 3u) * H,
+                             h, H, o4);
+            g[k + 0u] = x_gates[k + 0u] + o4[0];
+            g[k + 1u] = x_gates[k + 1u] + o4[1];
+            g[k + 2u] = x_gates[k + 2u] + o4[2];
+            g[k + 3u] = x_gates[k + 3u] + o4[3];
+        }
+        for (; k < H4; k++) {
+            g[k] = x_gates[k] + kk_dot_f32(w_hh + (size_t)k * H, h, H);
+        }
+
+        float *yt = Y + (size_t)t * (2u * H) + (reverse ? H : 0u);
+        uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; j + 4u <= H; j += 4u) {
+            float32x4_t gi = kk_sigmoid_f32x4(vld1q_f32(g + j));
+            float32x4_t gf = kk_sigmoid_f32x4(vld1q_f32(g + H + j));
+            float32x4_t gg = kk_tanh_f32x4(vld1q_f32(g + 2u * H + j));
+            float32x4_t go = kk_sigmoid_f32x4(vld1q_f32(g + 3u * H + j));
+            float32x4_t cv = vfmaq_f32(vmulq_f32(gf, vld1q_f32(c + j)), gi, gg);
+            float32x4_t hv = vmulq_f32(go, kk_tanh_f32x4(cv));
+            vst1q_f32(c + j, cv);
+            vst1q_f32(h + j, hv);
+            vst1q_f32(yt + j, hv);
+        }
+#endif
+        for (; j < H; j++) {
+            float gi = kk_sigmoid(g[j]);
+            float gf = kk_sigmoid(g[H + j]);
+            float gg = tanhf(g[2u * H + j]);
+            float go = kk_sigmoid(g[3u * H + j]);
+            c[j] = gf * c[j] + gi * gg;
+            h[j] = go * tanhf(c[j]);
+            yt[j] = h[j];
+        }
+    }
+}
+
+typedef struct {
+    const KkBiLstmW *l;
+    const float     *ih_f;
+    const float     *ih_r;
+    float           *h_f, *c_f, *g_f;
+    float           *h_r, *c_r, *g_r;
+    float           *Y;
+    uint32_t         T;
+} KkBiLstmDirTask;
+
+static void kk_bilstm_dir_worker(int tid, int nt, void *ctx) {
+    KkBiLstmDirTask *t = (KkBiLstmDirTask *)ctx;
+    if (nt <= 1) {
+        kk_lstm_dir_pass(t->l->w_hh_f, t->ih_f, t->T, t->l->hidden_size, false,
+                         t->h_f, t->c_f, t->g_f, t->Y);
+        kk_lstm_dir_pass(t->l->w_hh_r, t->ih_r, t->T, t->l->hidden_size, true,
+                         t->h_r, t->c_r, t->g_r, t->Y);
+        return;
+    }
+    if (tid == 0) {
+        kk_lstm_dir_pass(t->l->w_hh_f, t->ih_f, t->T, t->l->hidden_size, false,
+                         t->h_f, t->c_f, t->g_f, t->Y);
+    } else if (tid == 1) {
+        kk_lstm_dir_pass(t->l->w_hh_r, t->ih_r, t->T, t->l->hidden_size, true,
+                         t->h_r, t->c_r, t->g_r, t->Y);
+    }
+}
 
 static int kk_run_bilstm(TriPiExecutor *ex, const KkBiLstmW *l,
                          const float *X, uint32_t T, float *Y) {
@@ -2684,102 +4412,203 @@ static int kk_run_bilstm(TriPiExecutor *ex, const KkBiLstmW *l,
 
     float *ih_f = (float *)kk_aligned_alloc((size_t)T * H4 * sizeof(float));
     float *ih_r = (float *)kk_aligned_alloc((size_t)T * H4 * sizeof(float));
-    float *h    = (float *)kk_aligned_calloc((size_t)H * sizeof(float));
-    float *c    = (float *)kk_aligned_calloc((size_t)H * sizeof(float));
-    float *g    = (float *)kk_aligned_alloc((size_t)H4 * sizeof(float));
-    if (!ih_f || !ih_r || !h || !c || !g) {
-        free(ih_f); free(ih_r); free(h); free(c); free(g);
+    float *h_f  = (float *)kk_aligned_alloc((size_t)H * sizeof(float));
+    float *c_f  = (float *)kk_aligned_alloc((size_t)H * sizeof(float));
+    float *g_f  = (float *)kk_aligned_alloc((size_t)H4 * sizeof(float));
+    float *h_r  = (float *)kk_aligned_alloc((size_t)H * sizeof(float));
+    float *c_r  = (float *)kk_aligned_alloc((size_t)H * sizeof(float));
+    float *g_r  = (float *)kk_aligned_alloc((size_t)H4 * sizeof(float));
+    if (!ih_f || !ih_r || !h_f || !c_f || !g_f || !h_r || !c_r || !g_r) {
+        free(ih_f); free(ih_r); free(h_f); free(c_f); free(g_f);
+        free(h_r); free(c_r); free(g_r);
         return -1;
     }
 
-    /* Batch-project W_ih * X + b_total for all T steps */
-    kk_linear(ex, l->w_ih_f, l->b_f, X, T, I, H4, ih_f);
-    kk_linear(ex, l->w_ih_r, l->b_r, X, T, I, H4, ih_r);
+    /* Batch-project W_ih * X + b_total for all T steps using blocked FP32 GEMM
+     * (BiLSTM only runs in the acoustic/duration/F0 frontend; FP32 locks duration + F0 phase). */
+    kk_linear_ex(ex, l->w_ih_f, l->b_f, X, T, I, H4, ih_f, KK_EPI_NONE, false);
+    kk_linear_ex(ex, l->w_ih_r, l->b_r, X, T, I, H4, ih_r, KK_EPI_NONE, false);
 
-    /* Forward pass */
-    for (uint32_t t = 0; t < T; t++) {
-        const float *x_gates = ih_f + (size_t)t * H4;
-        for (uint32_t k = 0; k < H4; k++) {
-            g[k] = x_gates[k] + kk_dot_f32(l->w_hh_f + (size_t)k * H, h, H);
-        }
-        float *yf = Y + (size_t)t * (2u * H);
-        for (uint32_t j = 0; j < H; j++) {
-            float gi = kk_sigmoid(g[j]);
-            float gf = kk_sigmoid(g[H + j]);
-            float gg = tanhf(g[2u * H + j]);
-            float go = kk_sigmoid(g[3u * H + j]);
-            c[j] = gf * c[j] + gi * gg;
-            h[j] = go * tanhf(c[j]);
-            yf[j] = h[j];
-        }
+    /* Run forward and reverse recurrent passes in parallel across worker pool! */
+    KkBiLstmDirTask dtask = { l, ih_f, ih_r, h_f, c_f, g_f, h_r, c_r, g_r, Y, T };
+    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        (uint64_t)T * (uint64_t)H * (uint64_t)H >= 16384ULL) {
+        tripi_executor_dispatch(ex, kk_bilstm_dir_worker, &dtask);
+    } else {
+        kk_bilstm_dir_worker(0, 1, &dtask);
     }
 
-    /* Reverse pass */
-    memset(h, 0, (size_t)H * sizeof(float));
-    memset(c, 0, (size_t)H * sizeof(float));
-    for (uint32_t ti = 0; ti < T; ti++) {
-        uint32_t t = T - 1u - ti;
-        const float *x_gates = ih_r + (size_t)t * H4;
-        for (uint32_t k = 0; k < H4; k++) {
-            g[k] = x_gates[k] + kk_dot_f32(l->w_hh_r + (size_t)k * H, h, H);
-        }
-        float *yr = Y + (size_t)t * (2u * H) + H;
-        for (uint32_t j = 0; j < H; j++) {
-            float gi = kk_sigmoid(g[j]);
-            float gf = kk_sigmoid(g[H + j]);
-            float gg = tanhf(g[2u * H + j]);
-            float go = kk_sigmoid(g[3u * H + j]);
-            c[j] = gf * c[j] + gi * gg;
-            h[j] = go * tanhf(c[j]);
-            yr[j] = h[j];
-        }
-    }
-
-    free(ih_f); free(ih_r); free(h); free(c); free(g);
+    free(ih_f); free(ih_r); free(h_f); free(c_f); free(g_f);
+    free(h_r); free(c_r); free(g_r);
     return 0;
 }
 
-/* AdaIN1d: channel-major X [C, T] -> Y [C, T] using InstanceNorm1d(over T) + style (1+gamma)*norm + beta */
-static int kk_run_adain1d(const KkAdaIn1dW *a, const float *x, const float *s,
-                          uint32_t T, float *y) {
-    const uint32_t C = a->channels;
-    float *gb = (float *)malloc((size_t)(2u * C) * sizeof(float));
-    if (!gb) return -1;
-    kk_linear(NULL, a->fc.w, a->fc.b, s, 1u, a->fc.in_dim, 2u * C, gb);
-    const float *gamma = gb;
-    const float *beta  = gb + C;
+/* Channel-parallel fused AdaIN1d + Activation (None / LeakyReLU / Snake1D).
+ * Eliminates serial reductions, serial 117.6M scalar sinf(), and extra full-buffer passes! */
+typedef enum {
+    KK_ADAIN_ACT_NONE       = 0,
+    KK_ADAIN_ACT_LEAKY_RELU = 1,
+    KK_ADAIN_ACT_SNAKE1D    = 2
+} KkAdaInAct;
 
-    for (uint32_t c = 0; c < C; c++) {
-        const float *xc = x + (size_t)c * T;
-        float *yc = y + (size_t)c * T;
-        double mean = 0.0;
-        for (uint32_t t = 0; t < T; t++) mean += (double)xc[t];
-        mean /= (double)T;
-        double var = 0.0;
-        for (uint32_t t = 0; t < T; t++) {
-            double d = (double)xc[t] - mean;
-            var += d * d;
+typedef struct {
+    const KkAdaIn1dW *a;
+    const float      *x;
+    const float      *gamma;
+    const float      *beta;
+    float            *y;
+    uint32_t          T;
+    KkAdaInAct        act;
+    float             neg_slope;
+    const float      *alpha;
+    bool              exact_sin;
+    TriPiExecutor    *ex;
+} KkAdaInTask;
+
+static void kk_adain1d_worker(int tid, int nt, void *ctx) {
+    KkAdaInTask *t = (KkAdaInTask *)ctx;
+    const uint32_t C = t->a->channels;
+    int lo = 0, hi = (int)C;
+    if (nt > 1 && t->ex && kk_executor_linked()) {
+        tripi_executor_split_range(t->ex, tid, nt, (int)C, 1, &lo, &hi);
+    }
+    const uint32_t T = t->T;
+    const double inv_t = 1.0 / (double)T;
+
+    for (int c = lo; c < hi; c++) {
+        const float *xc = t->x + (size_t)c * T;
+        float *yc = t->y + (size_t)c * T;
+        double mean = 0.0, var = 0.0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t sm0 = vdupq_n_f64(0.0), sm1 = vdupq_n_f64(0.0);
+        uint32_t i = 0u;
+        for (; i + 4u <= T; i += 4u) {
+            float32x4_t vx = vld1q_f32(xc + i);
+            sm0 = vaddq_f64(sm0, vcvt_f64_f32(vget_low_f32(vx)));
+            sm1 = vaddq_f64(sm1, vcvt_f64_f32(vget_high_f32(vx)));
         }
-        var /= (double)T;
+        mean = vaddvq_f64(vaddq_f64(sm0, sm1));
+        for (; i < T; i++) mean += (double)xc[i];
+        mean *= inv_t;
+
+        float64x2_t vm = vdupq_n_f64(mean);
+        float64x2_t sv0 = vdupq_n_f64(0.0), sv1 = vdupq_n_f64(0.0);
+        i = 0u;
+        for (; i + 4u <= T; i += 4u) {
+            float32x4_t vx = vld1q_f32(xc + i);
+            float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(vx)),  vm);
+            float64x2_t d1 = vsubq_f64(vcvt_f64_f32(vget_high_f32(vx)), vm);
+            sv0 = vfmaq_f64(sv0, d0, d0);
+            sv1 = vfmaq_f64(sv1, d1, d1);
+        }
+        var = vaddvq_f64(vaddq_f64(sv0, sv1));
+        for (; i < T; i++) { double d = (double)xc[i] - mean; var += d * d; }
+        var *= inv_t;
+#else
+        for (uint32_t i = 0u; i < T; i++) mean += (double)xc[i];
+        mean *= inv_t;
+        for (uint32_t i = 0u; i < T; i++) { double d = (double)xc[i] - mean; var += d * d; }
+        var *= inv_t;
+#endif
         float inv = (float)(1.0 / sqrt(var + 1e-5));
         float mf  = (float)mean;
-        float g1  = 1.0f + gamma[c];
-        float b1  = beta[c];
-        float nw  = a->norm_w ? a->norm_w[c] : 1.0f;
-        float nb  = a->norm_b ? a->norm_b[c] : 0.0f;
-        for (uint32_t t = 0; t < T; t++) {
-            float n = (xc[t] - mf) * inv * nw + nb;
-            yc[t] = g1 * n + b1;
+        float g1  = 1.0f + t->gamma[c];
+        float b1  = t->beta[c];
+        float nw  = t->a->norm_w ? t->a->norm_w[c] : 1.0f;
+        float nb  = t->a->norm_b ? t->a->norm_b[c] : 0.0f;
+        /* Fuse InstanceNorm affine + AdaIN affine into single scale * x + shift */
+        float scale = g1 * inv * nw;
+        float shift = g1 * (nb - mf * inv * nw) + b1;
+
+        if (t->act == KK_ADAIN_ACT_NONE) {
+            uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vs = vdupq_n_f32(scale), vb = vdupq_n_f32(shift);
+            for (; j + 8u <= T; j += 8u) {
+                vst1q_f32(yc + j,      vfmaq_f32(vb, vld1q_f32(xc + j),      vs));
+                vst1q_f32(yc + j + 4u, vfmaq_f32(vb, vld1q_f32(xc + j + 4u), vs));
+            }
+            for (; j + 4u <= T; j += 4u) vst1q_f32(yc + j, vfmaq_f32(vb, vld1q_f32(xc + j), vs));
+#endif
+            for (; j < T; j++) yc[j] = xc[j] * scale + shift;
+        } else if (t->act == KK_ADAIN_ACT_LEAKY_RELU) {
+            float ns = t->neg_slope;
+            uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vs = vdupq_n_f32(scale), vb = vdupq_n_f32(shift);
+            float32x4_t vz = vdupq_n_f32(0.0f),  vns = vdupq_n_f32(ns);
+            for (; j + 4u <= T; j += 4u) {
+                float32x4_t v = vfmaq_f32(vb, vld1q_f32(xc + j), vs);
+                vst1q_f32(yc + j, vbslq_f32(vcgeq_f32(v, vz), v, vmulq_f32(v, vns)));
+            }
+#endif
+            for (; j < T; j++) yc[j] = kk_leaky_relu(xc[j] * scale + shift, ns);
+        } else {
+            /* Fused AdaIN + Snake1D: v + (1/a) * sin(a * v)^2 */
+            float a_val = t->alpha[c];
+            float inv_a = (fabsf(a_val) > 1e-12f) ? (1.0f / a_val) : 0.0f;
+            if (t->exact_sin) {
+                for (uint32_t j = 0u; j < T; j++) {
+                    float v = xc[j] * scale + shift;
+                    float sn = sinf(a_val * v);
+                    yc[j] = v + inv_a * sn * sn;
+                }
+            } else {
+                uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                float32x4_t vs = vdupq_n_f32(scale), vb = vdupq_n_f32(shift);
+                float32x4_t va = vdupq_n_f32(a_val), via = vdupq_n_f32(inv_a);
+                for (; j + 4u <= T; j += 4u) {
+                    float32x4_t v  = vfmaq_f32(vb, vld1q_f32(xc + j), vs);
+                    float32x4_t s2 = kk_fast_sin2_f32x4(vmulq_f32(va, v));
+                    vst1q_f32(yc + j, vfmaq_f32(v, via, s2));
+                }
+                for (; j < T; j++) {
+                    float v = xc[j] * scale + shift;
+                    float sn = sinf(a_val * v);
+                    yc[j] = v + inv_a * sn * sn;
+                }
+#else
+                for (; j < T; j++) {
+                    float v = xc[j] * scale + shift;
+                    yc[j] = v + inv_a * kk_fast_sin2_f32(a_val * v);
+                }
+#endif
+            }
         }
     }
-    free(gb);
+}
+
+static int kk_run_adain1d_fused(TriPiExecutor *ex, const KkAdaIn1dW *a,
+                                const float *x, const float *s, uint32_t T, float *y,
+                                KkAdaInAct act, float neg_slope, const float *alpha,
+                                bool exact_sin) {
+    const uint32_t C = a->channels;
+    float gb_stack[4096];
+    float *gb_heap = NULL;
+    float *gb = gb_stack;
+    if ((size_t)2u * C > 4096u) {
+        gb_heap = (float *)malloc((size_t)(2u * C) * sizeof(float));
+        if (!gb_heap) return -1;
+        gb = gb_heap;
+    }
+    kk_linear_ex(NULL, a->fc.w, a->fc.b, s, 1u, a->fc.in_dim, 2u * C, gb, KK_EPI_NONE, false);
+
+    KkAdaInTask task = { a, x, gb, gb + C, y, T, act, neg_slope, alpha, exact_sin, ex };
+    if (ex && kk_executor_linked() && tripi_executor_get_active_threads(ex) > 1 &&
+        C >= 4u && (uint64_t)C * (uint64_t)T >= 8192ULL) {
+        tripi_executor_dispatch(ex, kk_adain1d_worker, &task);
+    } else {
+        kk_adain1d_worker(0, 1, &task);
+    }
+    free(gb_heap);
     return 0;
 }
 
 /* AdainResBlk1d: X [dim_in, T] -> Y [dim_out, T_out] (T_out = upsample ? 2*T : T) */
-static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
-                                 const float *x, const float *s, uint32_t T,
-                                 float **out_y, uint32_t *out_T) {
+static int kk_run_adain_resblk1d_ex(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
+                                    const float *x, const float *s, uint32_t T,
+                                    float **out_y, uint32_t *out_T, bool use_bf16) {
     const uint32_t C_in  = b->dim_in;
     const uint32_t C_out = b->dim_out;
     const uint32_t T_out = b->upsample ? (T * 2u) : T;
@@ -2794,27 +4623,27 @@ static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
         return -1;
     }
 
-    /* Residual branch */
-    if (kk_run_adain1d(&b->norm1, x, s, T, r1) != 0) goto fail;
-    for (size_t i = 0; i < (size_t)C_in * T; i++) r1[i] = kk_leaky_relu(r1[i], 0.2f);
+    /* Residual branch with fused channel-parallel AdaIN + LeakyReLU(0.2) */
+    if (kk_run_adain1d_fused(ex, &b->norm1, x, s, T, r1, KK_ADAIN_ACT_LEAKY_RELU, 0.2f, NULL, false) != 0) goto fail;
     const float *after_pool = r1;
     if (b->upsample) {
         /* Depthwise ConvTranspose1d(C_in, C_in, k=3, stride=2, pad=1, output_padding=1, groups=C_in) */
         kk_conv_transpose1d(ex, r1, C_in, T, b->pool.w, b->pool.b, C_in, 3u, 2u, 1u, C_in, r_up, T_out);
         after_pool = r_up;
     }
-    kk_conv1d(ex, after_pool, C_in, T_out, b->conv1.w, b->conv1.b, C_out, 3u, 1u, 1u, 1u, r2, T_out);
-    if (kk_run_adain1d(&b->norm2, r2, s, T_out, r3) != 0) goto fail;
-    for (size_t i = 0; i < (size_t)C_out * T_out; i++) r3[i] = kk_leaky_relu(r3[i], 0.2f);
-    kk_conv1d(ex, r3, C_out, T_out, b->conv2.w, b->conv2.b, C_out, 3u, 1u, 1u, 1u, r2, T_out);
+    kk_conv1d_ex(ex, after_pool, C_in, T_out, b->conv1.w, b->conv1.b, C_out, 3u, 1u, 1u, 1u, r2, T_out,
+                 KK_CONV_EPI_NONE, use_bf16);
+    if (kk_run_adain1d_fused(ex, &b->norm2, r2, s, T_out, r3, KK_ADAIN_ACT_LEAKY_RELU, 0.2f, NULL, false) != 0) goto fail;
+    kk_conv1d_ex(ex, r3, C_out, T_out, b->conv2.w, b->conv2.b, C_out, 3u, 1u, 1u, 1u, r2, T_out,
+                 KK_CONV_EPI_NONE, use_bf16);
 
     /* Shortcut branch */
     const float *sc_src = x;
     if (b->upsample) {
-        for (uint32_t c = 0; c < C_in; c++) {
+        for (uint32_t c = 0u; c < C_in; c++) {
             const float *xc = x + (size_t)c * T;
             float *uc = r_up + (size_t)c * T_out;
-            for (uint32_t t = 0; t < T; t++) {
+            for (uint32_t t = 0u; t < T; t++) {
                 uc[2u * t]      = xc[t];
                 uc[2u * t + 1u] = xc[t];
             }
@@ -2822,15 +4651,14 @@ static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
         sc_src = r_up;
     }
     if (b->learned_sc) {
-        kk_conv1d(ex, sc_src, C_in, T_out, b->conv1x1.w, b->conv1x1.b, C_out, 1u, 1u, 0u, 1u, sc, T_out);
+        kk_conv1d_ex(ex, sc_src, C_in, T_out, b->conv1x1.w, b->conv1x1.b, C_out, 1u, 1u, 0u, 1u, sc, T_out,
+                     KK_CONV_EPI_NONE, use_bf16);
     } else {
         memcpy(sc, sc_src, (size_t)C_out * T_out * sizeof(float));
     }
 
     const float inv_sqrt2 = 0.70710678118654752440f;
-    for (size_t i = 0; i < (size_t)C_out * T_out; i++) {
-        sc[i] = (r2[i] + sc[i]) * inv_sqrt2;
-    }
+    kk_elem_par(ex, sc, r2, (size_t)C_out * T_out, inv_sqrt2, 3);
 
     free(r1); free(r_up); free(r2); free(r3);
     *out_y = sc;
@@ -2842,51 +4670,53 @@ fail:
     return -1;
 }
 
-/* AdaINResBlock1 (Generator ResBlock with Snake1D activation) */
-static int kk_run_resblock1(TriPiExecutor *ex, const KkAdaInResBlock1W *rb,
-                            const float *x_in, const float *s, uint32_t T, float *y_out) {
+static int kk_run_adain_resblk1d(TriPiExecutor *ex, const KkAdainResBlk1dW *b,
+                                 const float *x, const float *s, uint32_t T,
+                                 float **out_y, uint32_t *out_T) {
+    return kk_run_adain_resblk1d_ex(ex, b, x, s, T, out_y, out_T, false);
+}
+
+/* AdaINResBlock1 (Generator ResBlock with fused parallel AdaIN + Snake1D, reusable scratch,
+ * and fused residual add in convs2!). */
+static int kk_run_resblock1_ws(TriPiExecutor *ex, const KkAdaInResBlock1W *rb,
+                               const float *x_in, const float *s, uint32_t T, float *y_out,
+                               float *xt_scratch, float *x2_scratch,
+                               bool use_bf16, bool exact_sin) {
     const uint32_t C = rb->channels;
     const size_t n   = (size_t)C * T;
-    float *xt = (float *)kk_aligned_alloc(n * sizeof(float));
-    float *x2 = (float *)kk_aligned_alloc(n * sizeof(float));
-    if (!xt || !x2) { free(xt); free(x2); return -1; }
+    float *xt_own = NULL, *x2_own = NULL;
+    float *xt = xt_scratch;
+    float *x2 = x2_scratch;
+    if (!xt) { xt_own = (float *)kk_aligned_alloc(n * sizeof(float)); xt = xt_own; }
+    if (!x2) { x2_own = (float *)kk_aligned_alloc(n * sizeof(float)); x2 = x2_own; }
+    if (!xt || !x2) { free(xt_own); free(x2_own); return -1; }
     memcpy(y_out, x_in, n * sizeof(float));
 
     for (int i = 0; i < 3; i++) {
-        if (kk_run_adain1d(&rb->adain1[i], y_out, s, T, xt) != 0) { free(xt); free(x2); return -1; }
-        /* Snake1D: xt + (1/a) * sin(a * xt)^2 */
-        for (uint32_t c = 0; c < C; c++) {
-            float a = rb->alpha1[i][c];
-            float inv_a = (fabsf(a) > 1e-12f) ? (1.0f / a) : 0.0f;
-            float *xc = xt + (size_t)c * T;
-            for (uint32_t t = 0; t < T; t++) {
-                float sn = sinf(a * xc[t]);
-                xc[t] += inv_a * sn * sn;
-            }
+        if (kk_run_adain1d_fused(ex, &rb->adain1[i], y_out, s, T, xt,
+                                 KK_ADAIN_ACT_SNAKE1D, 0.0f, rb->alpha1[i], exact_sin) != 0) {
+            free(xt_own); free(x2_own);
+            return -1;
         }
         uint32_t k1   = rb->convs1[i].k;
         uint32_t dil1 = rb->dilations[i];
         uint32_t pad1 = (k1 * dil1 - dil1) / 2u;
-        kk_conv1d(ex, xt, C, T, rb->convs1[i].w, rb->convs1[i].b, C, k1, 1u, pad1, dil1, x2, T);
+        kk_conv1d_ex(ex, xt, C, T, rb->convs1[i].w, rb->convs1[i].b, C, k1, 1u, pad1, dil1, x2, T,
+                     KK_CONV_EPI_NONE, use_bf16);
 
-        if (kk_run_adain1d(&rb->adain2[i], x2, s, T, xt) != 0) { free(xt); free(x2); return -1; }
-        for (uint32_t c = 0; c < C; c++) {
-            float a = rb->alpha2[i][c];
-            float inv_a = (fabsf(a) > 1e-12f) ? (1.0f / a) : 0.0f;
-            float *xc = xt + (size_t)c * T;
-            for (uint32_t t = 0; t < T; t++) {
-                float sn = sinf(a * xc[t]);
-                xc[t] += inv_a * sn * sn;
-            }
+        if (kk_run_adain1d_fused(ex, &rb->adain2[i], x2, s, T, xt,
+                                 KK_ADAIN_ACT_SNAKE1D, 0.0f, rb->alpha2[i], exact_sin) != 0) {
+            free(xt_own); free(x2_own);
+            return -1;
         }
         uint32_t k2   = rb->convs2[i].k;
         uint32_t pad2 = (k2 - 1u) / 2u;
-        kk_conv1d(ex, xt, C, T, rb->convs2[i].w, rb->convs2[i].b, C, k2, 1u, pad2, 1u, x2, T);
-
-        for (size_t j = 0; j < n; j++) y_out[j] += x2[j];
+        /* Fuse residual add y_out += convs2(xt) directly into Conv1d output! */
+        kk_conv1d_ex(ex, xt, C, T, rb->convs2[i].w, rb->convs2[i].b, C, k2, 1u, pad2, 1u, y_out, T,
+                     KK_CONV_EPI_ADD, use_bf16);
     }
-    free(xt);
-    free(x2);
+    free(xt_own);
+    free(x2_own);
     return 0;
 }
 
@@ -2945,116 +4775,252 @@ static size_t kk_reflect_idx(int64_t idx, size_t len) {
     return (size_t)idx;
 }
 
-/* Exact center-padded Hann STFT matching torch.stft(return_complex=True) -> [2*(n_fft/2+1), n_frames] */
-static int kk_stft_mag_phase(const float *x, size_t n_samples, uint32_t n_fft, uint32_t hop,
-                             float **out_har, uint32_t *out_frames) {
-    uint32_t n_bins   = n_fft / 2u + 1u;
-    uint32_t pad      = n_fft / 2u;
-    uint32_t n_frames = (uint32_t)(n_samples / hop) + 1u;
+/* Parallel center-padded Hann STFT using precomputed immutable trig tables on TriPiKokoro. */
+typedef struct {
+    const float   *x;
+    size_t         n_samples;
+    uint32_t       n_fft, hop, n_bins, n_frames;
+    const float   *win;
+    const float   *cos_t;
+    const float   *sin_t;
+    float         *har;
+    float         *frame_scratch; /* [scratch_slots * n_fft] when n_fft > 128 */
+    int            scratch_slots;
+    _Atomic int    oom;
+    TriPiExecutor *ex;
+} KkStftTask;
 
-    float *har = (float *)kk_aligned_calloc((size_t)(2u * n_bins) * n_frames * sizeof(float));
-    float *win = (float *)malloc(n_fft * sizeof(float));
-    float *cos_t = (float *)malloc((size_t)n_bins * n_fft * sizeof(float));
-    float *sin_t = (float *)malloc((size_t)n_bins * n_fft * sizeof(float));
-    float *frame = (float *)malloc(n_fft * sizeof(float));
-    if (!har || !win || !cos_t || !sin_t || !frame) {
-        free(har); free(win); free(cos_t); free(sin_t); free(frame);
+static void kk_stft_worker(int tid, int nt, void *ctx) {
+    KkStftTask *st = (KkStftTask *)ctx;
+    int lo = 0, hi = (int)st->n_frames;
+    if (nt > 1 && st->ex && kk_executor_linked()) {
+        tripi_executor_split_range(st->ex, tid, nt, (int)st->n_frames, 1, &lo, &hi);
+    }
+    if (lo >= hi) return;
+    const uint32_t nf = st->n_fft;
+    const uint32_t nb = st->n_bins;
+    const uint32_t pad = nf / 2u;
+    float frame_stack[128];
+    float *frame_heap = NULL;
+    float *frame = frame_stack;
+    if (nf > 128u) {
+        if (st->frame_scratch && tid >= 0 && tid < st->scratch_slots) {
+            frame = st->frame_scratch + (size_t)tid * nf;
+        } else {
+            frame_heap = (float *)malloc((size_t)nf * sizeof(float));
+            if (!frame_heap) {
+                atomic_store_explicit(&st->oom, 1, memory_order_relaxed);
+                return;
+            }
+            frame = frame_heap;
+        }
+    }
+    for (int t = lo; t < hi; t++) {
+        int64_t start = (int64_t)t * (int64_t)st->hop - (int64_t)pad;
+        if (start >= 0 && (size_t)(start + (int64_t)nf) <= st->n_samples) {
+            const float *xs = st->x + (size_t)start;
+            for (uint32_t n = 0u; n < nf; n++) frame[n] = xs[n] * st->win[n];
+        } else {
+            for (uint32_t n = 0u; n < nf; n++) {
+                frame[n] = st->x[kk_reflect_idx(start + (int64_t)n, st->n_samples)] * st->win[n];
+            }
+        }
+        for (uint32_t k = 0u; k < nb; k++) {
+            float re = kk_dot_f32(frame, st->cos_t + (size_t)k * nf, nf);
+            float im = kk_dot_f32(frame, st->sin_t + (size_t)k * nf, nf);
+            st->har[(size_t)k * st->n_frames + (size_t)t]        = sqrtf(re * re + im * im);
+            st->har[(size_t)(nb + k) * st->n_frames + (size_t)t] = atan2f(im, re);
+        }
+    }
+    free(frame_heap);
+}
+
+static int kk_stft_mag_phase_par(const TriPiKokoro *k, const float *x, size_t n_samples,
+                                 uint32_t n_fft, uint32_t hop,
+                                 float **out_har, uint32_t *out_frames) {
+    if (!k || !x || n_samples == 0u || n_fft == 0u || hop == 0u ||
+        k->stft_n_fft != n_fft || !k->stft_win || !k->stft_cos || !k->stft_sin) {
+        return -1;
+    }
+    uint32_t n_bins   = n_fft / 2u + 1u;
+    uint32_t n_frames = (uint32_t)(n_samples / hop) + 1u;
+    const bool use_par = (k->executor && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(k->executor) > 1 &&
+                          n_frames >= 256u);
+    const int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+
+    float *har = (float *)kk_aligned_alloc((size_t)(2u * n_bins) * n_frames * sizeof(float));
+    float *frame_scratch = (n_fft > 128u)
+                               ? (float *)kk_aligned_alloc((size_t)n_slots * n_fft * sizeof(float))
+                               : NULL;
+    if (!har || (n_fft > 128u && !frame_scratch)) {
+        free(har);
+        free(frame_scratch);
         return -1;
     }
 
-    for (uint32_t n = 0; n < n_fft; n++) {
-        win[n] = (float)(0.5 * (1.0 - cos(2.0 * KK_PI * (double)n / (double)n_fft)));
+    KkStftTask task = { x, n_samples, n_fft, hop, n_bins, n_frames,
+                        k->stft_win, k->stft_cos, k->stft_sin, har,
+                        frame_scratch, frame_scratch ? n_slots : 0, 0, k->executor };
+    if (use_par) {
+        tripi_executor_dispatch(k->executor, kk_stft_worker, &task);
+    } else {
+        kk_stft_worker(0, 1, &task);
     }
-    for (uint32_t k = 0; k < n_bins; k++) {
-        for (uint32_t n = 0; n < n_fft; n++) {
-            double ang = 2.0 * KK_PI * (double)k * (double)n / (double)n_fft;
-            cos_t[(size_t)k * n_fft + n] = (float)cos(ang);
-            sin_t[(size_t)k * n_fft + n] = (float)(-sin(ang));
-        }
+    free(frame_scratch);
+    if (atomic_load_explicit(&task.oom, memory_order_relaxed) != 0) {
+        free(har);
+        return -1;
     }
-
-    for (uint32_t t = 0; t < n_frames; t++) {
-        int64_t start = (int64_t)t * (int64_t)hop - (int64_t)pad;
-        for (uint32_t n = 0; n < n_fft; n++) {
-            frame[n] = x[kk_reflect_idx(start + (int64_t)n, n_samples)] * win[n];
-        }
-        for (uint32_t k = 0; k < n_bins; k++) {
-            float re = kk_dot_f32(frame, cos_t + (size_t)k * n_fft, n_fft);
-            float im = kk_dot_f32(frame, sin_t + (size_t)k * n_fft, n_fft);
-            har[(size_t)k * n_frames + t]            = sqrtf(re * re + im * im);
-            har[(size_t)(n_bins + k) * n_frames + t] = atan2f(im, re);
-        }
-    }
-
-    free(win); free(cos_t); free(sin_t); free(frame);
     *out_har    = har;
     *out_frames = n_frames;
     return 0;
 }
 
-/* Exact center-padded Hann iSTFT matching torch.istft(spec * exp(i * phase), center=True) */
-static int kk_istft_reconstruct(const float *spec, const float *phase,
-                                uint32_t n_frames, uint32_t n_fft, uint32_t hop,
-                                float **out_audio, size_t *out_n_samples) {
+/* Race-free parallel center-padded Hann iSTFT using precomputed immutable trig tables.
+ * Each worker processes disjoint output chunks [out_lo, out_hi) into stack L1D accumulators. */
+typedef struct {
+    const float   *spec;
+    const float   *phase;
+    uint32_t       n_frames, n_fft, hop, n_bins;
+    size_t         out_len;
+    const float   *win;
+    const float   *win2;
+    const float   *cos_t;
+    const float   *sin_t;
+    float         *audio;
+    float         *xr_xi_scratch; /* [scratch_slots * 2 * n_bins] when n_bins > 128 */
+    int            scratch_slots;
+    _Atomic int    oom;
+    TriPiExecutor *ex;
+} KkIstftTask;
+
+#define KK_ISTFT_BLK 1024u
+
+static void kk_istft_worker(int tid, int nt, void *ctx) {
+    KkIstftTask *st = (KkIstftTask *)ctx;
+    int n_blks = (int)((st->out_len + KK_ISTFT_BLK - 1u) / KK_ISTFT_BLK);
+    int lo = 0, hi = n_blks;
+    if (nt > 1 && st->ex && kk_executor_linked()) {
+        tripi_executor_split_range(st->ex, tid, nt, n_blks, 1, &lo, &hi);
+    }
+    if (lo >= hi) return;
+    const uint32_t nf  = st->n_fft;
+    const uint32_t hop = st->hop;
+    const uint32_t nb  = st->n_bins;
+    const uint32_t pad = nf / 2u;
+
+    float xr_stack[128], xi_stack[128];
+    float *xr_heap = NULL, *xi_heap = NULL;
+    float *xr = xr_stack, *xi = xi_stack;
+    if (nb > 128u) {
+        if (st->xr_xi_scratch && tid >= 0 && tid < st->scratch_slots) {
+            xr = st->xr_xi_scratch + (size_t)tid * 2u * nb;
+            xi = xr + nb;
+        } else {
+            xr_heap = (float *)malloc((size_t)nb * sizeof(float));
+            xi_heap = (float *)malloc((size_t)nb * sizeof(float));
+            if (!xr_heap || !xi_heap) {
+                free(xr_heap);
+                free(xi_heap);
+                atomic_store_explicit(&st->oom, 1, memory_order_relaxed);
+                return;
+            }
+            xr = xr_heap; xi = xi_heap;
+        }
+    }
+
+    float acc[KK_ISTFT_BLK];
+    float wsum[KK_ISTFT_BLK];
+
+    for (int b = lo; b < hi; b++) {
+        size_t i0 = (size_t)b * KK_ISTFT_BLK;
+        size_t i1 = i0 + KK_ISTFT_BLK;
+        if (i1 > st->out_len) i1 = st->out_len;
+        size_t blen = i1 - i0;
+        memset(acc,  0, blen * sizeof(float));
+        memset(wsum, 0, blen * sizeof(float));
+
+        size_t pos_lo = (size_t)pad + i0;
+        size_t pos_hi = (size_t)pad + i1;
+        uint32_t t_lo = (pos_lo >= nf) ? (uint32_t)((pos_lo - nf) / hop + 1u) : 0u;
+        uint32_t t_hi = (uint32_t)((pos_hi + hop - 1u) / hop);
+        if (t_hi > st->n_frames) t_hi = st->n_frames;
+
+        for (uint32_t t = t_lo; t < t_hi; t++) {
+            for (uint32_t k = 0u; k < nb; k++) {
+                float mag = st->spec[(size_t)k * st->n_frames + t];
+                float ph  = st->phase[(size_t)k * st->n_frames + t];
+                xr[k] = mag * cosf(ph);
+                xi[k] = mag * sinf(ph);
+            }
+            size_t f_off = (size_t)t * hop;
+            uint32_t n0 = (f_off < pos_lo) ? (uint32_t)(pos_lo - f_off) : 0u;
+            uint32_t n1 = (f_off + nf > pos_hi) ? (uint32_t)(pos_hi - f_off) : nf;
+            for (uint32_t n = n0; n < n1; n++) {
+                float v = kk_dot_f32(xr, st->cos_t + (size_t)n * nb, nb) +
+                          kk_dot_f32(xi, st->sin_t + (size_t)n * nb, nb);
+                size_t local = (f_off + n) - pos_lo;
+                acc[local]  += v * st->win[n];
+                wsum[local] += st->win2[n];
+            }
+        }
+
+        for (size_t i = 0u; i < blen; i++) {
+            float ws = wsum[i];
+            float v  = (ws > 1e-11f) ? (acc[i] / ws) : 0.0f;
+            if (!isfinite(v)) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            st->audio[i0 + i] = v;
+        }
+    }
+    free(xr_heap);
+    free(xi_heap);
+}
+
+static int kk_istft_reconstruct_par(const TriPiKokoro *k,
+                                    const float *spec, const float *phase,
+                                    uint32_t n_frames, uint32_t n_fft, uint32_t hop,
+                                    float **out_audio, size_t *out_n_samples) {
+    if (!k || !spec || !phase || n_frames == 0u || n_fft == 0u || hop == 0u ||
+        k->stft_n_fft != n_fft || !k->stft_win || !k->stft_win2 || !k->istft_cos || !k->istft_sin) {
+        return -1;
+    }
     uint32_t n_bins = n_fft / 2u + 1u;
     uint32_t pad    = n_fft / 2u;
     size_t full_len = (size_t)(n_frames - 1u) * hop + n_fft;
     size_t out_len  = (full_len > 2u * pad) ? (full_len - 2u * pad) : 0u;
     if (out_len == 0u) return -1;
 
-    float *acc   = (float *)calloc(full_len, sizeof(float));
-    float *wsum  = (float *)calloc(full_len, sizeof(float));
-    float *win   = (float *)malloc(n_fft * sizeof(float));
-    float *cos_t = (float *)malloc((size_t)n_fft * n_bins * sizeof(float));
-    float *sin_t = (float *)malloc((size_t)n_fft * n_bins * sizeof(float));
-    float *xr    = (float *)malloc(n_bins * sizeof(float));
-    float *xi    = (float *)malloc(n_bins * sizeof(float));
+    const bool use_par = (k->executor && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(k->executor) > 1 &&
+                          out_len >= 4096u);
+    const int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+
     float *audio = (float *)malloc(out_len * sizeof(float));
-    if (!acc || !wsum || !win || !cos_t || !sin_t || !xr || !xi || !audio) {
-        free(acc); free(wsum); free(win); free(cos_t); free(sin_t);
-        free(xr); free(xi); free(audio);
+    float *xr_xi_scratch = (n_bins > 128u)
+                               ? (float *)kk_aligned_alloc((size_t)n_slots * 2u * n_bins * sizeof(float))
+                               : NULL;
+    if (!audio || (n_bins > 128u && !xr_xi_scratch)) {
+        free(audio);
+        free(xr_xi_scratch);
         return -1;
     }
 
-    for (uint32_t n = 0; n < n_fft; n++) {
-        win[n] = (float)(0.5 * (1.0 - cos(2.0 * KK_PI * (double)n / (double)n_fft)));
+    KkIstftTask task = { spec, phase, n_frames, n_fft, hop, n_bins, out_len,
+                         k->stft_win, k->stft_win2, k->istft_cos, k->istft_sin, audio,
+                         xr_xi_scratch, xr_xi_scratch ? n_slots : 0, 0, k->executor };
+    if (use_par) {
+        tripi_executor_dispatch(k->executor, kk_istft_worker, &task);
+    } else {
+        kk_istft_worker(0, 1, &task);
     }
-    /* Real IRFFT weight table: x[n] = (1/N) * sum_{k=0..N/2} mult[k] * (Re*cos - Im*sin) */
-    for (uint32_t n = 0; n < n_fft; n++) {
-        for (uint32_t k = 0; k < n_bins; k++) {
-            double mult = (k == 0u || (n_fft % 2u == 0u && k == n_bins - 1u)) ? 1.0 : 2.0;
-            double ang  = 2.0 * KK_PI * (double)k * (double)n / (double)n_fft;
-            cos_t[(size_t)n * n_bins + k] = (float)((mult / (double)n_fft) * cos(ang));
-            sin_t[(size_t)n * n_bins + k] = (float)((mult / (double)n_fft) * (-sin(ang)));
-        }
+    free(xr_xi_scratch);
+    if (atomic_load_explicit(&task.oom, memory_order_relaxed) != 0) {
+        free(audio);
+        return -1;
     }
-
-    for (uint32_t t = 0; t < n_frames; t++) {
-        for (uint32_t k = 0; k < n_bins; k++) {
-            float mag = spec[(size_t)k * n_frames + t];
-            float ph  = phase[(size_t)k * n_frames + t];
-            xr[k] = mag * cosf(ph);
-            xi[k] = mag * sinf(ph);
-        }
-        size_t off = (size_t)t * hop;
-        for (uint32_t n = 0; n < n_fft; n++) {
-            float v = kk_dot_f32(xr, cos_t + (size_t)n * n_bins, n_bins) +
-                      kk_dot_f32(xi, sin_t + (size_t)n * n_bins, n_bins);
-            acc[off + n]  += v * win[n];
-            wsum[off + n] += win[n] * win[n];
-        }
-    }
-
-    for (size_t i = 0; i < out_len; i++) {
-        float ws = wsum[pad + i];
-        float v  = (ws > 1e-11f) ? (acc[pad + i] / ws) : 0.0f;
-        if (!isfinite(v)) v = 0.0f;
-        if (v > 1.0f) v = 1.0f;
-        if (v < -1.0f) v = -1.0f;
-        audio[i] = v;
-    }
-
-    free(acc); free(wsum); free(win); free(cos_t); free(sin_t); free(xr); free(xi);
     *out_audio     = audio;
     *out_n_samples = out_len;
     return 0;
@@ -3077,6 +5043,83 @@ static void kk_acoustic_out_free(KkAcousticOut *a) {
     memset(a, 0, sizeof(*a));
 }
 
+typedef struct {
+    const float   *Q;
+    const float   *Kp;
+    const float   *Vp;
+    float         *O;
+    float         *scores_all; /* [NH * T] */
+    uint32_t       T, PH, NH;
+    TriPiExecutor *ex;
+} KkPlbertAttnTask;
+
+static void kk_plbert_attn_worker(int tid, int nt, void *ctx) {
+    KkPlbertAttnTask *a = (KkPlbertAttnTask *)ctx;
+    int lo = 0, hi = (int)a->NH;
+    if (nt > 1 && a->ex && kk_executor_linked()) {
+        tripi_executor_split_range(a->ex, tid, nt, (int)a->NH, 1, &lo, &hi);
+    }
+    const uint32_t T  = a->T;
+    const uint32_t PH = a->PH;
+    const uint32_t hd = PH / a->NH;
+    const float scale = 1.0f / sqrtf((float)hd);
+
+    for (int h = lo; h < hi; h++) {
+        uint32_t hoff = (uint32_t)h * hd;
+        const float *Kh = a->Kp + (size_t)h * T * hd;
+        const float *Vh = a->Vp + (size_t)h * T * hd;
+        float *sc = a->scores_all + (size_t)h * T;
+        for (uint32_t qi = 0u; qi < T; qi++) {
+            const float *qh = a->Q + (size_t)qi * PH + hoff;
+            float mx = -1e30f;
+            uint32_t ki = 0u;
+            for (; ki + 4u <= T; ki += 4u) {
+                float s4[4];
+                kk_dot_f32_4rows(Kh + (size_t)(ki + 0u) * hd, Kh + (size_t)(ki + 1u) * hd,
+                                 Kh + (size_t)(ki + 2u) * hd, Kh + (size_t)(ki + 3u) * hd,
+                                 qh, hd, s4);
+                for (int r = 0; r < 4; r++) {
+                    float s = s4[r] * scale;
+                    sc[ki + (uint32_t)r] = s;
+                    if (s > mx) mx = s;
+                }
+            }
+            for (; ki < T; ki++) {
+                float s = kk_dot_f32(qh, Kh + (size_t)ki * hd, hd) * scale;
+                sc[ki] = s;
+                if (s > mx) mx = s;
+            }
+            double se = 0.0;
+            uint32_t j = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            float32x4_t vmx = vdupq_n_f32(mx), vs = vdupq_n_f32(0.0f);
+            for (; j + 4u <= T; j += 4u) {
+                float32x4_t e = kk_fast_exp_f32x4(vsubq_f32(vld1q_f32(sc + j), vmx));
+                vst1q_f32(sc + j, e);
+                vs = vaddq_f32(vs, e);
+            }
+            se = (double)vaddvq_f32(vs);
+            for (; j < T; j++) { float e = expf(sc[j] - mx); sc[j] = e; se += (double)e; }
+#else
+            for (; j < T; j++) { float e = kk_fast_exp_f32(sc[j] - mx); sc[j] = e; se += (double)e; }
+#endif
+            float inv = (se > 0.0) ? (float)(1.0 / se) : 0.0f;
+            float *oh = a->O + (size_t)qi * PH + hoff;
+            memset(oh, 0, (size_t)hd * sizeof(float));
+            for (uint32_t k_i = 0u; k_i < T; k_i++) {
+                float p = sc[k_i] * inv;
+                const float *vh = Vh + (size_t)k_i * hd;
+                uint32_t d = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                float32x4_t vp = vdupq_n_f32(p);
+                for (; d + 4u <= hd; d += 4u) vst1q_f32(oh + d, vfmaq_f32(vld1q_f32(oh + d), vld1q_f32(vh + d), vp));
+#endif
+                for (; d < hd; d++) oh[d] += p * vh[d];
+            }
+        }
+    }
+}
+
 static TriPiAudioError kk_run_plbert(const TriPiKokoro *k, const int32_t *input_ids,
                                      uint32_t T, float **out_bert) {
     const TriPiKokoroConfig *c = &k->cfg;
@@ -3085,78 +5128,75 @@ static TriPiAudioError kk_run_plbert(const TriPiKokoro *k, const int32_t *input_
     const uint32_t PI = c->plbert_intermediate_size;
     const uint32_t NH = c->plbert_num_heads;
     const uint32_t hd = PH / NH;
-    const float scale = 1.0f / sqrtf((float)hd);
+    /* Keep PLBERT exact FP32 (<1% of vocoder compute) so discrete phoneme durations
+     * and F0 pitch alignment stay phase-locked to FP32 baseline even under BF16 vocoder. */
+    const bool use_bf16 = false;
 
     float *emb   = (float *)kk_aligned_alloc((size_t)T * PE * sizeof(float));
     float *x     = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
     float *Q     = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
     float *K     = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
     float *V     = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
+    float *Kp    = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
+    float *Vp    = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
     float *O     = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
-    float *tmp   = (float *)kk_aligned_alloc((size_t)T * PH * sizeof(float));
     float *ffn   = (float *)kk_aligned_alloc((size_t)T * PI * sizeof(float));
-    float *sc    = (float *)malloc((size_t)T * sizeof(float));
-    if (!emb || !x || !Q || !K || !V || !O || !tmp || !ffn || !sc) {
-        free(emb); free(x); free(Q); free(K); free(V); free(O); free(tmp); free(ffn); free(sc);
+    float *sc    = (float *)kk_aligned_alloc((size_t)NH * T * sizeof(float));
+    if (!emb || !x || !Q || !K || !V || !Kp || !Vp || !O || !ffn || !sc) {
+        free(emb); free(x); free(Q); free(K); free(V); free(Kp); free(Vp); free(O); free(ffn); free(sc);
         return TRIPI_AUDIO_ERR_OOM;
     }
 
-    for (uint32_t t = 0; t < T; t++) {
+    for (uint32_t t = 0u; t < T; t++) {
         uint32_t id  = (input_ids[t] >= 0 && (uint32_t)input_ids[t] < c->n_token) ? (uint32_t)input_ids[t] : 0u;
         uint32_t pos = (t < c->plbert_max_pos) ? t : (c->plbert_max_pos - 1u);
         const float *we = k->bert_word_emb + (size_t)id * PE;
         const float *pe = k->bert_pos_emb  + (size_t)pos * PE;
         const float *te = k->bert_type_emb; /* token_type_id == 0 */
         float *dst = emb + (size_t)t * PE;
-        for (uint32_t d = 0; d < PE; d++) dst[d] = we[d] + pe[d] + te[d];
+        for (uint32_t d = 0u; d < PE; d++) dst[d] = we[d] + pe[d] + te[d];
     }
-    kk_layer_norm_rows(emb, k->bert_emb_ln_w, k->bert_emb_ln_b, emb, T, PE, 1e-12f);
-    kk_linear(k->executor, k->bert_map_in.w, k->bert_map_in.b, emb, T, PE, PH, x);
+    kk_layer_norm_rows_par(k->executor, emb, k->bert_emb_ln_w, k->bert_emb_ln_b, emb, T, PE, 1e-12f);
+    kk_linear_ex(k->executor, k->bert_map_in.w, k->bert_map_in.b, emb, T, PE, PH, x, KK_EPI_NONE, use_bf16);
     free(emb);
 
-    /* ALBERT shared layer repeated plbert_num_layers times (post-norm) */
-    for (uint32_t li = 0; li < c->plbert_num_layers; li++) {
-        kk_linear(k->executor, k->bert_q.w, k->bert_q.b, x, T, PH, PH, Q);
-        kk_linear(k->executor, k->bert_k.w, k->bert_k.b, x, T, PH, PH, K);
-        kk_linear(k->executor, k->bert_v.w, k->bert_v.b, x, T, PH, PH, V);
+    const bool use_par = (k->executor && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(k->executor) > 1);
 
-        memset(O, 0, (size_t)T * PH * sizeof(float));
-        for (uint32_t h = 0; h < NH; h++) {
-            uint32_t hoff = h * hd;
-            for (uint32_t qi = 0; qi < T; qi++) {
-                const float *qh = Q + (size_t)qi * PH + hoff;
-                float mx = -1e30f;
-                for (uint32_t ki = 0; ki < T; ki++) {
-                    float s = kk_dot_f32(qh, K + (size_t)ki * PH + hoff, hd) * scale;
-                    sc[ki] = s;
-                    if (s > mx) mx = s;
-                }
-                double se = 0.0;
-                for (uint32_t ki = 0; ki < T; ki++) {
-                    sc[ki] = expf(sc[ki] - mx);
-                    se += (double)sc[ki];
-                }
-                float inv = (se > 0.0) ? (float)(1.0 / se) : 0.0f;
-                float *oh = O + (size_t)qi * PH + hoff;
-                for (uint32_t ki = 0; ki < T; ki++) {
-                    float p = sc[ki] * inv;
-                    const float *vh = V + (size_t)ki * PH + hoff;
-                    for (uint32_t d = 0; d < hd; d++) oh[d] += p * vh[d];
-                }
+    /* ALBERT shared layer repeated plbert_num_layers times (post-norm) */
+    for (uint32_t li = 0u; li < c->plbert_num_layers; li++) {
+        kk_linear_ex(k->executor, k->bert_q.w, k->bert_q.b, x, T, PH, PH, Q, KK_EPI_NONE, use_bf16);
+        kk_linear_ex(k->executor, k->bert_k.w, k->bert_k.b, x, T, PH, PH, K, KK_EPI_NONE, use_bf16);
+        kk_linear_ex(k->executor, k->bert_v.w, k->bert_v.b, x, T, PH, PH, V, KK_EPI_NONE, use_bf16);
+
+        /* Pack K and V head-major [NH, T, hd] for contiguous cacheline dots */
+        for (uint32_t t = 0u; t < T; t++) {
+            const float *kt = K + (size_t)t * PH;
+            const float *vt = V + (size_t)t * PH;
+            for (uint32_t h = 0u; h < NH; h++) {
+                memcpy(Kp + ((size_t)h * T + t) * hd, kt + (size_t)h * hd, (size_t)hd * sizeof(float));
+                memcpy(Vp + ((size_t)h * T + t) * hd, vt + (size_t)h * hd, (size_t)hd * sizeof(float));
             }
         }
-        kk_linear(k->executor, k->bert_dense.w, k->bert_dense.b, O, T, PH, PH, tmp);
-        for (size_t i = 0; i < (size_t)T * PH; i++) x[i] += tmp[i];
-        kk_layer_norm_rows(x, k->bert_attn_ln_w, k->bert_attn_ln_b, x, T, PH, 1e-12f);
 
-        kk_linear(k->executor, k->bert_ffn.w, k->bert_ffn.b, x, T, PH, PI, ffn);
-        for (size_t i = 0; i < (size_t)T * PI; i++) ffn[i] = kk_gelu_new(ffn[i]);
-        kk_linear(k->executor, k->bert_ffn_out.w, k->bert_ffn_out.b, ffn, T, PI, PH, tmp);
-        for (size_t i = 0; i < (size_t)T * PH; i++) x[i] += tmp[i];
-        kk_layer_norm_rows(x, k->bert_full_ln_w, k->bert_full_ln_b, x, T, PH, 1e-12f);
+        KkPlbertAttnTask atask = { Q, Kp, Vp, O, sc, T, PH, NH, k->executor };
+        if (use_par && NH > 1u && (uint64_t)T * (uint64_t)T * (uint64_t)PH >= 65536ULL) {
+            tripi_executor_dispatch(k->executor, kk_plbert_attn_worker, &atask);
+        } else {
+            kk_plbert_attn_worker(0, 1, &atask);
+        }
+
+        /* Fused residual add in attention dense projection + parallel LayerNorm */
+        kk_linear_ex(k->executor, k->bert_dense.w, k->bert_dense.b, O, T, PH, PH, x, KK_EPI_ADD, use_bf16);
+        kk_layer_norm_rows_par(k->executor, x, k->bert_attn_ln_w, k->bert_attn_ln_b, x, T, PH, 1e-12f);
+
+        /* Fused GELU_new in FFN + fused residual add in FFN output + parallel LayerNorm */
+        kk_linear_ex(k->executor, k->bert_ffn.w, k->bert_ffn.b, x, T, PH, PI, ffn, KK_EPI_GELU_NEW, use_bf16);
+        kk_linear_ex(k->executor, k->bert_ffn_out.w, k->bert_ffn_out.b, ffn, T, PI, PH, x, KK_EPI_ADD, use_bf16);
+        kk_layer_norm_rows_par(k->executor, x, k->bert_full_ln_w, k->bert_full_ln_b, x, T, PH, 1e-12f);
     }
 
-    free(Q); free(K); free(V); free(O); free(tmp); free(ffn); free(sc);
+    free(Q); free(K); free(V); free(Kp); free(Vp); free(O); free(ffn); free(sc);
     *out_bert = x;
     return TRIPI_AUDIO_OK;
 }
@@ -3214,7 +5254,7 @@ static TriPiAudioError kk_run_acoustic_stage(const TriPiKokoro *k,
             free(ids); free(d); free(h_t); free(gb); return TRIPI_AUDIO_ERR_OOM;
         }
         /* AdaLayerNorm: LayerNorm over H, then (1 + gamma)*x + beta */
-        kk_layer_norm_rows(h_t, NULL, NULL, h_t, T, H, 1e-5f);
+        kk_layer_norm_rows_par(k->executor, h_t, NULL, NULL, h_t, T, H, 1e-5f);
         kk_linear(NULL, k->dur_adaln_fc[i].w, k->dur_adaln_fc[i].b, s_pros, 1u, S, 2u * H, gb);
         for (uint32_t t = 0; t < T; t++) {
             float *ht = h_t + (size_t)t * H;
@@ -3342,8 +5382,9 @@ static TriPiAudioError kk_run_acoustic_stage(const TriPiKokoro *k,
         uint32_t ks = k->te_cnn[i].k;
         uint32_t pd = (ks - 1u) / 2u;
         kk_conv1d(k->executor, te_a, H, T, k->te_cnn[i].w, k->te_cnn[i].b, H, ks, 1u, pd, 1u, te_b, T);
-        kk_layer_norm_cm(te_b, k->te_ln_gamma[i], k->te_ln_beta[i], H, T, 1e-5f);
-        for (size_t j = 0; j < (size_t)H * T; j++) te_a[j] = kk_leaky_relu(te_b[j], 0.2f);
+        kk_layer_norm_cm_par(k->executor, te_b, k->te_ln_gamma[i], k->te_ln_beta[i], H, T, 1e-5f);
+        memcpy(te_a, te_b, (size_t)H * T * sizeof(float));
+        kk_elem_par(k->executor, te_a, NULL, (size_t)H * T, 0.2f, 0);
     }
     free(te_b);
 
@@ -3415,10 +5456,11 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
     memcpy(enc_in + (size_t)H * L,          f0_ds, (size_t)L * sizeof(float));
     memcpy(enc_in + (size_t)(H + 1u) * L,   n_ds,  (size_t)L * sizeof(float));
 
-    /* 2. Decoder encode + 4 decode AdainResBlk1d blocks */
+    /* 2. Decoder encode + 4 decode AdainResBlk1d blocks (heavy vocoder -> BF16 when enabled) */
+    const bool use_bf16  = kk_env_bf16_enabled();
     float *x = NULL;
     uint32_t cur_T = 0u;
-    if (kk_run_adain_resblk1d(k->executor, &k->dec_encode, enc_in, s_ac, L, &x, &cur_T) != 0) {
+    if (kk_run_adain_resblk1d_ex(k->executor, &k->dec_encode, enc_in, s_ac, L, &x, &cur_T, use_bf16) != 0) {
         free(f0_ds); free(n_ds); free(asr_res); free(enc_in); return TRIPI_AUDIO_ERR_OOM;
     }
     free(enc_in);
@@ -3439,7 +5481,7 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
         memcpy(cat_buf + (size_t)(EC + AC + 1u) * L,    n_ds,    (size_t)L * sizeof(float));
         free(x);
         x = NULL;
-        if (kk_run_adain_resblk1d(k->executor, &k->dec_decode[bi], cat_buf, s_ac, L, &x, &cur_T) != 0) {
+        if (kk_run_adain_resblk1d_ex(k->executor, &k->dec_decode[bi], cat_buf, s_ac, L, &x, &cur_T, use_bf16) != 0) {
             free(cat_buf); free(f0_ds); free(n_ds); free(asr_res);
             return TRIPI_AUDIO_ERR_OOM;
         }
@@ -3447,77 +5489,88 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
     free(cat_buf); free(f0_ds); free(n_ds); free(asr_res);
 
     /* 3. Generator: SourceModuleHnNSF -> STFT -> upsamples + noise + resblocks -> conv_post -> iSTFT */
+    const bool exact_sin = kk_env_exact_sin();
+
     uint32_t up_prod = 1u;
-    for (uint32_t i = 0; i < c->n_upsamples; i++) up_prod *= c->upsample_rates[i];
+    for (uint32_t i = 0u; i < c->n_upsamples; i++) up_prod *= c->upsample_rates[i];
     uint32_t upsample_scale = up_prod * c->gen_istft_hop_size;
     size_t n_src_samples = (size_t)L2 * upsample_scale;
     uint32_t n_harm = c->harmonic_num + 1u;
 
     uint64_t rng = seed ? seed : 1337ULL;
-    float *har_source = (float *)kk_aligned_calloc(n_src_samples * sizeof(float));
+    float *har_source = (float *)kk_aligned_alloc(n_src_samples * sizeof(float));
     float *rad_low    = (float *)malloc((size_t)L2 * sizeof(float));
     float *phase_hi   = (float *)malloc(n_src_samples * sizeof(float));
-    float *rad_hi     = (float *)malloc(n_src_samples * sizeof(float));
-    if (!har_source || !rad_low || !phase_hi || !rad_hi) {
-        free(har_source); free(rad_low); free(phase_hi); free(rad_hi); free(x);
+    if (!har_source || !rad_low || !phase_hi) {
+        free(har_source); free(rad_low); free(phase_hi); free(x);
         return TRIPI_AUDIO_ERR_OOM;
     }
 
     const float lin_b = k->gen_source_linear.b ? k->gen_source_linear.b[0] : 0.0f;
-    for (size_t t = 0; t < n_src_samples; t++) har_source[t] = lin_b;
+    for (size_t t = 0u; t < n_src_samples; t++) har_source[t] = lin_b;
 
-    /* Accumulate l_linear(sine_waves) one harmonic at a time to keep RAM tiny! */
-    for (uint32_t h = 0; h < n_harm; h++) {
+    /* Accumulate l_linear(sine_waves) one harmonic at a time with direct rad_low construction
+     * (eliminates 0.73 MiB rad_hi expand + immediate downsample while preserving exact RNG!). */
+    for (uint32_t h = 0u; h < n_harm; h++) {
         float w_h = k->gen_source_linear.w[h];
         float mult = (float)(h + 1u) / (float)c->sample_rate;
-        for (uint32_t t = 0; t < L2; t++) {
-            float f0_v = f0_pred[t];
-            float rv = fmodf(f0_v * mult, 1.0f);
+        for (uint32_t t = 0u; t < L2; t++) {
+            float rv = fmodf(f0_pred[t] * mult, 1.0f);
             if (rv < 0.0f) rv += 1.0f;
-            float *dst_blk = rad_hi + (size_t)t * upsample_scale;
-            for (uint32_t s_i = 0; s_i < upsample_scale; s_i++) dst_blk[s_i] = rv;
+            rad_low[t] = rv;
         }
         if (h > 0u) {
-            rad_hi[0] += kk_rand_uniform(&rng);
+            float r0 = kk_rand_uniform(&rng);
+            /* Exact match to linear interp sampling center of block 0:
+             * p = 0.5*(S-1): S>=3 samples indices >=1 (untouched); S==2 blends 0.5*r0; S==1 adds r0. */
+            if (upsample_scale == 1u)      rad_low[0] += r0;
+            else if (upsample_scale == 2u) rad_low[0] += 0.5f * r0;
         }
-        /* Downsample rad_hi -> rad_low (len L2), cumsum * 2*pi * upsample_scale, upsample -> phase_hi */
-        kk_linear_interp_1d(rad_hi, n_src_samples, rad_low, L2);
         double csum = 0.0;
-        for (uint32_t t = 0; t < L2; t++) {
+        for (uint32_t t = 0u; t < L2; t++) {
             csum += (double)rad_low[t];
             rad_low[t] = (float)(csum * 2.0 * KK_PI * (double)upsample_scale);
         }
         kk_linear_interp_1d(rad_low, L2, phase_hi, n_src_samples);
 
-        for (uint32_t t = 0; t < L2; t++) {
+        for (uint32_t t = 0u; t < L2; t++) {
             float uv = (f0_pred[t] > 10.0f) ? 1.0f : 0.0f;
             float noise_amp = uv * 0.003f + (1.0f - uv) * (0.1f / 3.0f);
+            float sw_scale = 0.1f * uv;
             size_t base = (size_t)t * upsample_scale;
-            for (uint32_t s_i = 0; s_i < upsample_scale; s_i++) {
-                float sw = sinf(phase_hi[base + s_i]) * 0.1f * uv +
+            for (uint32_t s_i = 0u; s_i < upsample_scale; s_i++) {
+                float sw = sinf(phase_hi[base + s_i]) * sw_scale +
                            noise_amp * kk_rand_normal(&rng);
                 har_source[base + s_i] += w_h * sw;
             }
         }
     }
-    free(rad_low); free(phase_hi); free(rad_hi);
-    for (size_t t = 0; t < n_src_samples; t++) har_source[t] = tanhf(har_source[t]);
+    free(rad_low); free(phase_hi);
+    {
+        size_t t = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        for (; t + 4u <= n_src_samples; t += 4u) {
+            vst1q_f32(har_source + t, kk_tanh_f32x4(vld1q_f32(har_source + t)));
+        }
+#endif
+        for (; t < n_src_samples; t++) har_source[t] = tanhf(har_source[t]);
+    }
 
     float *har = NULL;
     uint32_t har_frames = 0u;
-    if (kk_stft_mag_phase(har_source, n_src_samples, c->gen_istft_n_fft, c->gen_istft_hop_size,
-                          &har, &har_frames) != 0) {
+    if (kk_stft_mag_phase_par(k, har_source, n_src_samples, c->gen_istft_n_fft, c->gen_istft_hop_size,
+                              &har, &har_frames) != 0) {
         free(har_source); free(x);
         return TRIPI_AUDIO_ERR_OOM;
     }
     free(har_source);
 
     uint32_t cur_ch = c->upsample_initial_channel;
-    for (uint32_t i = 0; i < c->n_upsamples; i++) {
+    for (uint32_t i = 0u; i < c->n_upsamples; i++) {
         if (tripi_audio_cancel_is_set(cancel)) {
             free(har); free(x); return TRIPI_AUDIO_ERR_CANCELLED;
         }
-        for (size_t j = 0; j < (size_t)cur_ch * cur_T; j++) x[j] = kk_leaky_relu(x[j], 0.1f);
+        kk_elem_par(k->executor, x, NULL, (size_t)cur_ch * cur_T, 0.1f, 0);
 
         uint32_t u = c->upsample_rates[i];
         uint32_t ks = c->upsample_kernels[i];
@@ -3536,70 +5589,80 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
             nc_pad = (nc_stride + 1u) / 2u;
         }
         uint32_t nc_T = kk_conv1d_out_len(har_frames, k->gen_noise_convs[i].k, nc_stride, nc_pad, 1u);
-        float *x_src_0 = (float *)kk_aligned_alloc((size_t)next_ch * nc_T * sizeof(float));
+        uint32_t max_stage_T = stage_T > nc_T ? stage_T : nc_T;
+
+        /* Pre-allocate ONE reusable (xt, x2) scratch pair for BOTH noise_res AND all resblocks! */
+        float *rb_xt   = (float *)kk_aligned_alloc((size_t)next_ch * max_stage_T * sizeof(float));
+        float *rb_x2   = (float *)kk_aligned_alloc((size_t)next_ch * max_stage_T * sizeof(float));
         float *x_src   = (float *)kk_aligned_alloc((size_t)next_ch * nc_T * sizeof(float));
         float *x_up    = (float *)kk_aligned_alloc((size_t)next_ch * stage_T * sizeof(float));
-        if (!x_src_0 || !x_src || !x_up) {
-            free(x_src_0); free(x_src); free(x_up); free(har); free(x);
+        if (!rb_xt || !rb_x2 || !x_src || !x_up) {
+            free(rb_xt); free(rb_x2); free(x_src); free(x_up); free(har); free(x);
             return TRIPI_AUDIO_ERR_OOM;
         }
-        kk_conv1d(k->executor, har, c->gen_istft_n_fft + 2u, har_frames,
-                  k->gen_noise_convs[i].w, k->gen_noise_convs[i].b, next_ch,
-                  k->gen_noise_convs[i].k, nc_stride, nc_pad, 1u, x_src_0, nc_T);
-        if (kk_run_resblock1(k->executor, &k->gen_noise_res[i], x_src_0, s_ac, nc_T, x_src) != 0) {
-            free(x_src_0); free(x_src); free(x_up); free(har); free(x);
-            return TRIPI_AUDIO_ERR_OOM;
-        }
-        free(x_src_0);
 
-        /* ConvTranspose1d upsample */
-        if (is_last) {
-            float *tmp_up = (float *)kk_aligned_alloc((size_t)next_ch * up_T * sizeof(float));
-            if (!tmp_up) { free(x_src); free(x_up); free(har); free(x); return TRIPI_AUDIO_ERR_OOM; }
-            kk_conv_transpose1d(k->executor, x, cur_ch, cur_T, k->gen_ups[i].w, k->gen_ups[i].b,
-                                next_ch, ks, u, pad, 1u, tmp_up, up_T);
-            /* ReflectionPad1d((1, 0)): prepend index 1 before index 0..up_T-1 */
-            for (uint32_t ch = 0; ch < next_ch; ch++) {
-                const float *src_c = tmp_up + (size_t)ch * up_T;
-                float *dst_c = x_up + (size_t)ch * stage_T;
-                dst_c[0] = (up_T > 1u) ? src_c[1] : src_c[0];
-                memcpy(dst_c + 1u, src_c, up_T * sizeof(float));
-            }
-            free(tmp_up);
-        } else {
-            kk_conv_transpose1d(k->executor, x, cur_ch, cur_T, k->gen_ups[i].w, k->gen_ups[i].b,
-                                next_ch, ks, u, pad, 1u, x_up, stage_T);
+        /* Reuse rb_x2 transiently as x_src_0 (size <= max_stage_T), then run noise_res into x_src! */
+        kk_conv1d_ex(k->executor, har, c->gen_istft_n_fft + 2u, har_frames,
+                     k->gen_noise_convs[i].w, k->gen_noise_convs[i].b, next_ch,
+                     k->gen_noise_convs[i].k, nc_stride, nc_pad, 1u, rb_x2, nc_T,
+                     KK_CONV_EPI_NONE, false);
+        /* Note: noise_res reads x_in (rb_x2) into y_out (x_src) once at start, then overwrites rb_x2 safely! */
+        if (kk_run_resblock1_ws(k->executor, &k->gen_noise_res[i], rb_x2, s_ac, nc_T, x_src,
+                                rb_xt, rb_x2, use_bf16, exact_sin) != 0) {
+            free(rb_xt); free(rb_x2); free(x_src); free(x_up); free(har); free(x);
+            return TRIPI_AUDIO_ERR_OOM;
         }
+
+        /* Polyphase vectorized ConvTranspose1d writing DIRECTLY into final reflected-pad layout
+         * (eliminates 18.7 MiB tmp_up allocation + 18.7 MiB reflect copy on last stage!). */
+        kk_conv_transpose1d_ex(k->executor, x, cur_ch, cur_T, k->gen_ups[i].w, k->gen_ups[i].b,
+                               next_ch, ks, u, pad, 1u, x_up, up_T, stage_T,
+                               is_last ? 1u : 0u, is_last);
         free(x);
 
         /* Add x_source (clamped safely to min(stage_T, nc_T)) */
         uint32_t add_T = stage_T < nc_T ? stage_T : nc_T;
-        for (uint32_t ch = 0; ch < next_ch; ch++) {
-            float *dst_c = x_up + (size_t)ch * stage_T;
-            const float *src_c = x_src + (size_t)ch * nc_T;
-            for (uint32_t t = 0; t < add_T; t++) dst_c[t] += src_c[t];
+        if (add_T == stage_T && add_T == nc_T) {
+            kk_elem_par(k->executor, x_up, x_src, (size_t)next_ch * stage_T, 0.0f, 1);
+        } else {
+            for (uint32_t ch = 0u; ch < next_ch; ch++) {
+                float *dst_c = x_up + (size_t)ch * stage_T;
+                const float *src_c = x_src + (size_t)ch * nc_T;
+                for (uint32_t t = 0u; t < add_T; t++) dst_c[t] += src_c[t];
+            }
         }
         free(x_src);
 
-        /* Average across num_kernels AdaINResBlock1 branches */
-        float *xs_sum = (float *)kk_aligned_calloc((size_t)next_ch * stage_T * sizeof(float));
-        float *rb_out = (float *)kk_aligned_alloc((size_t)next_ch * stage_T * sizeof(float));
-        if (!xs_sum || !rb_out) {
-            free(xs_sum); free(rb_out); free(x_up); free(har);
+        /* Average across num_kernels AdaINResBlock1 branches using reusable (rb_xt, rb_x2).
+         * Branch j==0 writes directly into xs_sum; branches j>=1 write into rb_out and accumulate! */
+        const size_t stage_n = (size_t)next_ch * stage_T;
+        float *xs_sum = (float *)kk_aligned_alloc(stage_n * sizeof(float));
+        float *rb_out = (c->n_resblock_kernels > 1u)
+                            ? (float *)kk_aligned_alloc(stage_n * sizeof(float))
+                            : NULL;
+        if (!xs_sum || (c->n_resblock_kernels > 1u && !rb_out)) {
+            free(xs_sum); free(rb_out); free(rb_xt); free(rb_x2); free(x_up); free(har);
             return TRIPI_AUDIO_ERR_OOM;
         }
-        for (uint32_t j = 0; j < c->n_resblock_kernels; j++) {
+        for (uint32_t j = 0u; j < c->n_resblock_kernels; j++) {
             uint32_t ridx = i * c->n_resblock_kernels + j;
-            if (kk_run_resblock1(k->executor, &k->gen_resblocks[ridx], x_up, s_ac, stage_T, rb_out) != 0) {
-                free(xs_sum); free(rb_out); free(x_up); free(har);
+            float *dst_buf = (j == 0u) ? xs_sum : rb_out;
+            if (kk_run_resblock1_ws(k->executor, &k->gen_resblocks[ridx], x_up, s_ac, stage_T,
+                                    dst_buf, rb_xt, rb_x2, use_bf16, exact_sin) != 0) {
+                free(xs_sum); free(rb_out); free(rb_xt); free(rb_x2); free(x_up); free(har);
                 return TRIPI_AUDIO_ERR_OOM;
             }
-            for (size_t z = 0; z < (size_t)next_ch * stage_T; z++) xs_sum[z] += rb_out[z];
+            if (j > 0u) {
+                kk_elem_par(k->executor, xs_sum, rb_out, stage_n, 0.0f, 1);
+            }
         }
         free(rb_out);
+        free(rb_xt);
+        free(rb_x2);
         free(x_up);
-        float inv_k = 1.0f / (float)c->n_resblock_kernels;
-        for (size_t z = 0; z < (size_t)next_ch * stage_T; z++) xs_sum[z] *= inv_k;
+        if (c->n_resblock_kernels > 1u) {
+            kk_elem_par(k->executor, xs_sum, NULL, stage_n, 1.0f / (float)c->n_resblock_kernels, 2);
+        }
 
         x      = xs_sum;
         cur_ch = next_ch;
@@ -3607,30 +5670,49 @@ static TriPiAudioError kk_run_decoder_vocoder(const TriPiKokoro *k,
     }
     free(har);
 
-    /* Final LeakyReLU(0.01) -> conv_post -> exp(spec), sin(phase) -> iSTFT */
-    for (size_t z = 0; z < (size_t)cur_ch * cur_T; z++) x[z] = kk_leaky_relu(x[z], 0.01f);
+    /* Final LeakyReLU(0.01) -> conv_post (exact FP32) -> exp(spec), sin(phase) -> parallel iSTFT */
+    kk_elem_par(k->executor, x, NULL, (size_t)cur_ch * cur_T, 0.01f, 0);
     uint32_t post_ch = c->gen_istft_n_fft + 2u;
     uint32_t n_bins  = c->gen_istft_n_fft / 2u + 1u;
     float *post = (float *)kk_aligned_alloc((size_t)post_ch * cur_T * sizeof(float));
     if (!post) { free(x); return TRIPI_AUDIO_ERR_OOM; }
     uint32_t post_pad = (k->gen_conv_post.k - 1u) / 2u;
-    kk_conv1d(k->executor, x, cur_ch, cur_T, k->gen_conv_post.w, k->gen_conv_post.b,
-              post_ch, k->gen_conv_post.k, 1u, post_pad, 1u, post, cur_T);
+    kk_conv1d_ex(k->executor, x, cur_ch, cur_T, k->gen_conv_post.w, k->gen_conv_post.b,
+                 post_ch, k->gen_conv_post.k, 1u, post_pad, 1u, post, cur_T,
+                 KK_CONV_EPI_NONE, false);
     free(x);
 
-    for (size_t z = 0; z < (size_t)n_bins * cur_T; z++) {
-        float v = post[z];
-        if (v > 20.0f) v = 20.0f;
-        if (v < -20.0f) v = -20.0f;
-        post[z] = expf(v);
-    }
-    for (size_t z = (size_t)n_bins * cur_T; z < (size_t)(2u * n_bins) * cur_T; z++) {
-        post[z] = sinf(post[z]);
+    const size_t spec_n = (size_t)n_bins * cur_T;
+    {
+        size_t z = 0u;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t vhi = vdupq_n_f32(20.0f), vlo = vdupq_n_f32(-20.0f);
+        for (; z + 4u <= spec_n; z += 4u) {
+            float32x4_t v = vmaxq_f32(vlo, vminq_f32(vhi, vld1q_f32(post + z)));
+            vst1q_f32(post + z, kk_fast_exp_f32x4(v));
+        }
+#endif
+        for (; z < spec_n; z++) {
+            float v = post[z];
+            if (v > 20.0f) v = 20.0f;
+            if (v < -20.0f) v = -20.0f;
+            post[z] = expf(v);
+        }
+        size_t ph_end = spec_n * 2u;
+        z = spec_n;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (!exact_sin) {
+            for (; z + 4u <= ph_end; z += 4u) {
+                vst1q_f32(post + z, kk_fast_sin_f32x4(vld1q_f32(post + z)));
+            }
+        }
+#endif
+        for (; z < ph_end; z++) post[z] = sinf(post[z]);
     }
 
-    int irc = kk_istft_reconstruct(post, post + (size_t)n_bins * cur_T,
-                                   cur_T, c->gen_istft_n_fft, c->gen_istft_hop_size,
-                                   out_pcm, out_n_samples);
+    int irc = kk_istft_reconstruct_par(k, post, post + spec_n,
+                                       cur_T, c->gen_istft_n_fft, c->gen_istft_hop_size,
+                                       out_pcm, out_n_samples);
     free(post);
     if (irc != 0) {
         set_err(err, err_cap, "kokoro iSTFT reconstruction failed");
