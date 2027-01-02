@@ -1005,7 +1005,8 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
     const TriPiV4MoeLayer *L = c->L;
     const int n = c->n, NK = c->NK, NV = c->NV, DK = c->DK, DV = c->DV, C = c->C;
     const float scale = 1.0f / sqrtf((float)DK);
-    const int rtile = (c->row_tile > 0 && n > 1 && (DV & 1) == 0) ? c->row_tile : 0;
+    const int rtile = (c->row_tile >= 2 && (c->row_tile & 1) == 0 && n > 1 && (DV & 1) == 0)
+                      ? c->row_tile : 0;
     const int try_wy = (c->use_wy && n >= 16 && DK >= 4 && DV >= 4 && (DK & 3) == 0 && (DV & 3) == 0);
     float *wy_scratch = try_wy
         ? (float *)v4_aligned_alloc(v4_gdn_wy_scratch_floats(DK, DV) * sizeof(float))
@@ -1171,6 +1172,27 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
                                 sw0[i] = sr0[i] * decay + d0 * k[i];
                                 sw1[i] = sr1[i] * decay + d1 * k[i];
                             }
+                        }
+                        for (; j < j1; j++) {
+                            const float *sr = S_rd  + (size_t)j * (size_t)DK;
+                            float       *sw = S_out + (size_t)j * (size_t)DK;
+                            float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
+                            int i = 0;
+                            for (; i + 4 <= DK; i += 4) {
+                                float32x4_t s0 = vld1q_f32(sr + i);
+                                sk0 = vfmaq_f32(sk0, s0, vld1q_f32(k + i));
+                                sq0 = vfmaq_f32(sq0, s0, vld1q_f32(q + i));
+                            }
+                            float fsk = vaddvq_f32(sk0), fsq = vaddvq_f32(sq0);
+                            for (; i < DK; i++) { fsk += sr[i] * k[i]; fsq += sr[i] * q[i]; }
+                            const float dj = (v[j] - decay * fsk) * beta_v;
+                            out_h[j] = (decay * fsq + dj * kq) * scale;
+                            const float32x4_t vdj = vdupq_n_f32(dj);
+                            i = 0;
+                            for (; i + 4 <= DK; i += 4) {
+                                vst1q_f32(sw + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr + i), vdec), vdj, vld1q_f32(k + i)));
+                            }
+                            for (; i < DK; i++) sw[i] = sr[i] * decay + dj * k[i];
                         }
 #else
                         for (int j = j0; j < j1; j++) {

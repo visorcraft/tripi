@@ -1279,7 +1279,7 @@ static inline void q4_gdn_head_run_tiled(
     const float scale = 1.0f / sqrtf((float)DK);
     const float a_val = L->ssm_a[hv];
     const float dt_b  = L->ssm_dt_bias[hv];
-    const int rtile = (row_tile > 0 && n > 1 && (DV & 1) == 0) ? row_tile : 0;
+    const int rtile = (row_tile >= 2 && (row_tile & 1) == 0 && n > 1 && (DV & 1) == 0) ? row_tile : 0;
 
     if (rtile > 0) {
         float decay_t[64], beta_t[64], kq_t[64];
@@ -1416,6 +1416,27 @@ static inline void q4_gdn_head_run_tiled(
                             sw0[i] = sr0[i] * decay + d0 * k[i];
                             sw1[i] = sr1[i] * decay + d1 * k[i];
                         }
+                    }
+                    for (; j < j1; j++) {
+                        const float *sr = S_rd  + (size_t)j * (size_t)DK;
+                        float       *sw = S_out + (size_t)j * (size_t)DK;
+                        float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
+                        int i = 0;
+                        for (; i + 4 <= DK; i += 4) {
+                            float32x4_t s0 = vld1q_f32(sr + i);
+                            sk0 = vfmaq_f32(sk0, s0, vld1q_f32(k + i));
+                            sq0 = vfmaq_f32(sq0, s0, vld1q_f32(q + i));
+                        }
+                        float sk_s = vaddvq_f32(sk0), sq_s = vaddvq_f32(sq0);
+                        for (; i < DK; i++) { sk_s += sr[i] * k[i]; sq_s += sr[i] * q[i]; }
+                        const float dj = (v[j] - decay * sk_s) * beta_v;
+                        out_h[j] = (decay * sq_s + dj * kq) * scale;
+                        const float32x4_t vdj = vdupq_n_f32(dj);
+                        i = 0;
+                        for (; i + 4 <= DK; i += 4) {
+                            vst1q_f32(sw + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr + i), vdec), vdj, vld1q_f32(k + i)));
+                        }
+                        for (; i < DK; i++) sw[i] = sr[i] * decay + dj * k[i];
                     }
 #else
                     for (int j = j0; j < j1; j += 2) {

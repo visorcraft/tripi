@@ -2925,6 +2925,46 @@ static void test_suite_15a_gdn_wy_and_qwen35_pipeline(void) {
               "15a WY snapshot S_in!=S_out verify diff=%g tok=(%d,%d)", diff, st_tok, ver_ids[0]);
     }
 
+    /* 3b. TRIPI_GDN_TILE=1 regression guard: n=7 (WY=1, below n>=16 threshold) and n=33 (WY=0),
+     *     including S_in != S_out snapshot verify at n=7 (must match m_ref on both x86_64 and AArch64). */
+    {
+        setenv("TRIPI_GDN_TILE", "1", 1);
+        setenv("TRIPI_GDN_WY",   "1", 1);
+        TriPiV4Moe *mt1_wy = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &spec, TRIPI_KV_F16, 0, 0, &mt1_wy) == 0 && mt1_wy != NULL, "15a tile1 wy");
+        setenv("TRIPI_GDN_WY",   "0", 1);
+        TriPiV4Moe *mt1_seq = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &spec, TRIPI_KV_F16, 0, 0, &mt1_seq) == 0 && mt1_seq != NULL, "15a tile1 seq");
+        unsetenv("TRIPI_GDN_TILE");
+        unsetenv("TRIPI_GDN_WY");
+
+        int32_t t_a7 = tripi_v4_moe_prefill(mt1_wy, prompt, 7, 0, h_wy, 1);
+        tripi_v4_moe_logits(mt1_wy, h_wy, lg_wy);
+        tripi_v4_moe_reset_kv(m_ref);
+        int32_t t_b7 = tripi_v4_moe_prefill(m_ref, prompt, 7, 0, h_ref, 1);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        CHECK(t_a7 == t_b7 && max_abs_diff(lg_wy, lg_ref, 32u) < 1e-4f, "15a TRIPI_GDN_TILE=1 n=7 parity");
+
+        /* Snapshot verify at n=7 (S_in != S_out) under TRIPI_GDN_TILE=1 */
+        tripi_v4_moe_snapshot_state(mt1_wy);
+        int32_t v7_ids[7];
+        float   v7_h[7 * 128];
+        tripi_v4_moe_verify_batch(mt1_wy, prompt + 7, 7, 7, v7_ids, v7_h);
+        tripi_v4_moe_restore_state(mt1_wy);
+        int32_t st7 = tripi_v4_moe_step(mt1_wy, prompt[7], 7, h_wy, 0, 32, NULL);
+        CHECK(st7 == v7_ids[0], "15a TRIPI_GDN_TILE=1 snapshot verify n=7 parity");
+
+        int32_t t_a33 = tripi_v4_moe_prefill(mt1_seq, prompt, 33, 0, h_wy, 1);
+        tripi_v4_moe_logits(mt1_seq, h_wy, lg_wy);
+        tripi_v4_moe_reset_kv(m_ref);
+        int32_t t_b33 = tripi_v4_moe_prefill(m_ref, prompt, 33, 0, h_ref, 1);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        CHECK(t_a33 == t_b33 && max_abs_diff(lg_wy, lg_ref, 32u) < 1e-4f, "15a TRIPI_GDN_TILE=1 n=33 parity");
+
+        tripi_v4_moe_destroy(mt1_wy);
+        tripi_v4_moe_destroy(mt1_seq);
+    }
+
     /* 4. Canvas M-RoPE 3D position_ids parity (WY+GQA vs seq, and vs step) */
     {
         const int n_mr = 65;
