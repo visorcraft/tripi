@@ -257,10 +257,41 @@ int  tripi_mm_splice_prompt_ex(
     size_t err_cap
 );
 
+/* Composite an RGBA8 buffer in-place onto a white (255, 255, 255) background and
+ * compact to tightly packed RGB8 (safe in-place because 3*i <= 4*i for all i >= 0). */
+static inline void tripi_mm_composite_rgba_white_inplace(uint8_t *rgba, size_t n_pixels) {
+    if (!rgba) return;
+    for (size_t i = 0u; i < n_pixels; i++) {
+        const uint8_t *src = rgba + i * 4u;
+        uint8_t       *dst = rgba + i * 3u;
+        uint32_t a = src[3];
+        if (a == 255u) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else if (a == 0u) {
+            dst[0] = 255u;
+            dst[1] = 255u;
+            dst[2] = 255u;
+        } else {
+            uint32_t inv = 255u - a;
+            dst[0] = (uint8_t)(((uint32_t)src[0] * a + 255u * inv + 127u) / 255u);
+            dst[1] = (uint8_t)(((uint32_t)src[1] * a + 255u * inv + 127u) / 255u);
+            dst[2] = (uint8_t)(((uint32_t)src[2] * a + 255u * inv + 127u) / 255u);
+        }
+    }
+}
+
 /* Thin TriPi-namespaced stb_image wrappers (hides raw stbi_* symbols from DSOs). */
 unsigned char *tripi_stbi_load_from_memory(const unsigned char *buffer, int len,
                                            int *x, int *y, int *channels_in_file,
                                            int desired_channels);
+/* Decode encoded image bytes (PNG/JPEG/BMP/PNM/GIF/TGA) into tightly packed RGB8,
+ * alpha-compositing transparent/translucent inputs (RGBA/LA/tRNS/GIF) onto white (255,255,255).
+ * Caller must free returned buffer via tripi_stbi_image_free(). */
+unsigned char *tripi_mm_decode_rgb8_memory(const unsigned char *raw, size_t raw_len,
+                                           int *out_w, int *out_h,
+                                           char *err_buf, size_t err_cap);
 void           tripi_stbi_image_free(void *retval_from_stbi_load);
 const char    *tripi_stbi_failure_reason(void);
 

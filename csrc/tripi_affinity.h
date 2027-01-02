@@ -99,4 +99,38 @@ static inline void tripi_pin_recall_a520(void) {
 #endif
 }
 
+/* Decide whether a vision encoder caller thread should temporarily re-pin to cpu_ids[0].
+ * Returns target CPU (>= 0) to pin to, or -1 if caller affinity is already safe.
+ * Prevents:
+ *   1. A720 worker collision (e.g. TRIPI_SCHED_PIN_CPU=caller on workers[0]):
+ *      caller is pinned to or restricted onto a spinning worker core cpu_ids[1..nt-1].
+ *   2. A520 little-core strand (e.g. HTTP worker pinned via tripi_pin_recall_a520):
+ *      when big_little_valid != 0, caller is not exclusively on performance core cpu_ids[0]. */
+static inline int tripi_vision_select_caller_pin_cpu(const int *cpu_ids, int nt,
+                                                     const TriPiAffinityMask *caller_mask,
+                                                     int big_little_valid) {
+    if (!cpu_ids || nt <= 1 || !caller_mask || caller_mask->count <= 0) return -1;
+    int slot0 = cpu_ids[0];
+    if (slot0 < 0 || slot0 >= TRIPI_AFFINITY_MAX_CPUS) return -1;
+    if (caller_mask->count == 1 && tripi_affinity_mask_has(caller_mask, slot0)) {
+        return -1;
+    }
+    int hits_worker = 0;
+    for (int i = 1; i < nt; i++) {
+        int wc = cpu_ids[i];
+        if (wc >= 0 && wc < TRIPI_AFFINITY_MAX_CPUS &&
+            tripi_affinity_mask_has(caller_mask, wc)) {
+            hits_worker = 1;
+            break;
+        }
+    }
+    if (hits_worker && (caller_mask->count == 1 || !tripi_affinity_mask_has(caller_mask, slot0))) {
+        return slot0;
+    }
+    if (big_little_valid) {
+        return slot0;
+    }
+    return -1;
+}
+
 #endif /* TRIPI_AFFINITY_H */

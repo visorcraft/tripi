@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_server_routes_ckpt.h"
+#include "tripi_mkkv.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -320,7 +321,7 @@ void tripi_server_ckpt_routes_config_default(TriPiCkptRoutesConfig *cfg) {
     cfg->require_tenant_match = true;
     cfg->max_age_ms           = TRIPI_CKPT_ROUTES_DEFAULT_MAX_AGE_MS;
     cfg->max_future_skew_ms   = TRIPI_CKPT_ROUTES_DEFAULT_MAX_SKEW_MS;
-    cfg->max_body_bytes       = TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
+    cfg->max_body_bytes       = 0u; /* 0 = default 64 MiB, scaling with MKKV blob cap env */
     cfg->replay_cache_cap     = TRIPI_CKPT_XFER_GUARD_DEFAULT_CAP;
     cfg->route_flags          = TRIPI_HTTP_ROUTE_CONTROL;
 }
@@ -403,10 +404,27 @@ int tripi_server_ckpt_routes_init(
     st->require_tenant_match = cfg->require_tenant_match;
     st->max_age_ms           = cfg->max_age_ms;
     st->max_future_skew_ms   = cfg->max_future_skew_ms;
-    st->max_body_bytes       = (cfg->max_body_bytes > 0u) ? cfg->max_body_bytes
-                                                          : TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
-    if (st->max_body_bytes > TRIPI_CKPT_ROUTES_MAX_BODY_CAP) {
-        st->max_body_bytes = TRIPI_CKPT_ROUTES_MAX_BODY_CAP;
+    size_t max_body_cap = TRIPI_CKPT_ROUTES_MAX_BODY_CAP;
+    size_t default_body = TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
+    if (getenv("TRIPI_MKKV_MAX_BLOB_BYTES") != NULL || getenv("MONGRELKV_MAX_BLOB_BYTES") != NULL) {
+        size_t env_blob_cap = 0u;
+        if (tripi_mkkv_resolve_max_blob_bytes(&env_blob_cap, err_buf, err_cap) != 0) {
+            tripi_server_ckpt_routes_destroy(st);
+            return -1;
+        }
+        /* Include base64 + JSON envelope headroom for payload_b64 checkpoint imports. */
+        size_t env_b64_cap = env_blob_cap;
+        if (env_blob_cap <= (SIZE_MAX - 65536u) / 4u * 3u) {
+            env_b64_cap = ((env_blob_cap + 2u) / 3u) * 4u + 65536u;
+        } else {
+            env_b64_cap = SIZE_MAX;
+        }
+        if (env_b64_cap > max_body_cap) max_body_cap = env_b64_cap;
+        if (env_b64_cap > default_body) default_body = env_b64_cap;
+    }
+    st->max_body_bytes       = (cfg->max_body_bytes > 0u) ? cfg->max_body_bytes : default_body;
+    if (st->max_body_bytes > max_body_cap) {
+        st->max_body_bytes = max_body_cap;
     }
     st->route_flags       = (cfg->route_flags != 0u) ? cfg->route_flags
                                                      : (TRIPI_HTTP_ROUTE_ADMIN | TRIPI_HTTP_ROUTE_CONTROL);

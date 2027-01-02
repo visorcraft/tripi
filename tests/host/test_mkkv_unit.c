@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -3301,10 +3302,23 @@ static void test_v120_fwht_swar_mla_and_conformance(void) {
         assert(tripi_mkkv_dequant_layer_to_f32(&mp, 0u, fk, NULL, 4u * 512u, err, sizeof(err)) == 0);
         assert(tripi_mkkv_dequant_layer_to_f32(&mp, 1u, fk, NULL, 4u * 576u, err, sizeof(err)) == 0);
 
-        uint16_t hk[4u * 576u], hv_dummy[4u * 576u];
+        uint16_t hk[4u * 576u], hk_rot[4u * 576u], hv_dummy[4u * 576u];
         assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk, hv_dummy, (int32_t)n_tok, 0, 0, 0, 1e6, err, sizeof(err)) != 0);
         assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk, NULL, (int32_t)n_tok, 0, 0, 0, 1e6, err, sizeof(err)) == 0);
-        assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk, NULL, (int32_t)n_tok, 0, 16, 64, 1e6, err, sizeof(err)) != 0);
+        /* v1.2.0 MLA k_pe-only RoPE rebasing: rope_dim=128 rejected on b512 (must be 64);
+         * rope_dim=64 succeeds, preserves c_kv [0..512) bit-for-bit, and rotates k_pe [512..576). */
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk_rot, NULL, (int32_t)n_tok, 0, 16, 128, 1e6, err, sizeof(err)) != 0);
+        assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[1], n_tok, 1u, hk_rot, NULL, (int32_t)n_tok, 0, 16, 64, 1e6, err, sizeof(err)) == 0);
+        int kpe_changed = 0;
+        for (uint32_t ti = 0u; ti < n_tok; ti++) {
+            for (size_t d = 0u; d < 512u; d++) {
+                assert(hk_rot[ti * 576u + d] == hk[ti * 576u + d]);
+            }
+            for (size_t d = 512u; d < 576u; d++) {
+                if (hk_rot[ti * 576u + d] != hk[ti * 576u + d]) kpe_changed = 1;
+            }
+        }
+        assert(kpe_changed == 1);
 
         /* Hydrated cache 1-plane MLA support. */
         TriPiMkkvCache *mc = tripi_mkkv_cache_create(4u * 1024u * 1024u, 8u);
@@ -3704,6 +3718,606 @@ static void test_v120_fwht_swar_mla_and_conformance(void) {
     printf("ok MongrelKV v1.2.0 FWHT (layer_quant_id 4..=7), generic_mla (scope_id=9), and zero-borrow SWAR int4_g32\n");
 }
 
+static void write_file_exact_test(const char *path, const void *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    if (len > 0u) {
+        assert(fwrite(data, 1u, len, f) == len);
+    }
+    assert(fclose(f) == 0);
+}
+
+static void test_cross_engine_parity_fixes(void) {
+    char err[256] = {0};
+
+    /* 1b. Encode blob-before-decoded priority + parse decoded-before-trailing-bytes ordering. */
+    {
+        unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+        unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+        unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES");
+        unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+
+        uint16_t k_f16[4u * 2u * 512u];
+        uint16_t v_f16[4u * 2u * 512u];
+        for (size_t i = 0u; i < sizeof(k_f16) / sizeof(k_f16[0]); i++) {
+            k_f16[i] = tripi_mkkv_f32_to_f16_bits(0.25f);
+            v_f16[i] = tripi_mkkv_f32_to_f16_bits(-0.125f);
+        }
+        const uint16_t *sk1[1] = { k_f16 };
+        const uint16_t *sv1[1] = { v_f16 };
+        const uint8_t  lq1[1]  = { 3u }; /* int4_g32 */
+        const uint16_t lid1[1] = { 0u };
+        const uint16_t hd1[1]  = { 512u };
+
+        /* Baseline valid encodes to learn exact blob lengths */
+        uint8_t *b_sc = NULL, *b_gg = NULL;
+        size_t len_sc = 0u, len_gg = 0u;
+        assert(tripi_mkkv_encode_v2_from_f16_layers(
+                   TRIPI_MKKV_SCOPE_DONOR_23_ONLY, lq1, 2u, 4u, sk1, sv1,
+                   &b_sc, &len_sc, err, sizeof(err)) == 0 && b_sc != NULL);
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lid1, hd1, 1u, lq1, 2u, 4u, sk1, sv1,
+                   &b_gg, &len_gg, err, sizeof(err)) == 0 && b_gg != NULL);
+
+        /* Both blob & decoded caps exceeded -> blob cap MUST fire FIRST on BOTH encoders with exact min! */
+        char small_sc[32], min_sc[64], small_gg[32], min_gg[64];
+        snprintf(small_sc, sizeof(small_sc), "%zu", len_sc - 1u);
+        snprintf(min_sc, sizeof(min_sc), "at least %zu", len_sc);
+        snprintf(small_gg, sizeof(small_gg), "%zu", len_gg - 1u);
+        snprintf(min_gg, sizeof(min_gg), "at least %zu", len_gg);
+
+        setenv("MONGRELKV_MAX_BLOB_BYTES", small_sc, 1);
+        setenv("MONGRELKV_MAX_DECODED_BYTES", "16", 1);
+        uint8_t *tmp = NULL;
+        size_t tlen = 0u;
+        err[0] = '\0';
+        assert(tripi_mkkv_encode_v2_from_f16_layers(
+                   TRIPI_MKKV_SCOPE_DONOR_23_ONLY, lq1, 2u, 4u, sk1, sv1,
+                   &tmp, &tlen, err, sizeof(err)) != 0 && tmp == NULL);
+        assert(strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL && strstr(err, min_sc) != NULL);
+
+        setenv("MONGRELKV_MAX_BLOB_BYTES", small_gg, 1);
+        err[0] = '\0';
+        assert(tripi_mkkv_encode_v2_generic_global_from_f16_layers(
+                   lid1, hd1, 1u, lq1, 2u, 4u, sk1, sv1,
+                   &tmp, &tlen, err, sizeof(err)) != 0 && tmp == NULL);
+        assert(strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL && strstr(err, min_gg) != NULL);
+
+        /* Parse decoded-cap MUST fire BEFORE trailing-bytes check when blob has trailing garbage! */
+        uint8_t *with_trail = (uint8_t *)malloc(len_sc + 8u);
+        assert(with_trail != NULL);
+        memcpy(with_trail, b_sc, len_sc);
+        memset(with_trail + len_sc, 0xAA, 8u);
+        unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+        setenv("MONGRELKV_MAX_DECODED_BYTES", "16", 1);
+        TriPiMkkvParsed mp;
+        err[0] = '\0';
+        assert(tripi_mkkv_parse(with_trail, len_sc + 8u, &mp, err, sizeof(err)) != 0);
+        assert(strstr(err, "MONGRELKV_MAX_DECODED_BYTES") != NULL && strstr(err, "at least ") != NULL);
+
+        unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+        free(with_trail);
+        free(b_sc);
+        free(b_gg);
+    }
+
+    /* 1e. Default cache byte budget raised to 512 MiB + tripi_mkkv_cache_max_bytes() accessor. */
+    {
+        assert(TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES == (512u * 1024u * 1024u));
+        assert(tripi_mkkv_cache_max_bytes(NULL) == 0u);
+        TriPiMkkvCache *c_def = tripi_mkkv_cache_create(0u, 4u);
+        assert(c_def != NULL && tripi_mkkv_cache_max_bytes(c_def) == TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES);
+        tripi_mkkv_cache_destroy(c_def);
+        TriPiMkkvCache *c_exp = tripi_mkkv_cache_create(123456u, 4u);
+        assert(c_exp != NULL && tripi_mkkv_cache_max_bytes(c_exp) == 123456u);
+        tripi_mkkv_cache_destroy(c_exp);
+    }
+
+    /* 2b & 2c. Fail-closed strict_disk_reverify, ancestor-symlink base_dir canonicalization,
+     *          and .manifest.json + .raw sidecar bundle confinement + coarse-tick overwrite defense. */
+    {
+        unsetenv("TRIPI_MKKV_STRICT_DISK_REVERIFY");
+        unsetenv("MONGRELKV_STRICT_DISK_REVERIFY");
+
+        char root_tmpl[] = "/tmp/tripi_parity_2bc_XXXXXX";
+        char *root = mkdtemp(root_tmpl);
+        assert(root != NULL);
+        char real_parent[512], sub_base[600], link_parent[512], via_link_base[600], direct_link[512];
+        snprintf(real_parent, sizeof(real_parent), "%s/real_parent", root);
+        snprintf(sub_base, sizeof(sub_base), "%s/sub_base", real_parent);
+        snprintf(link_parent, sizeof(link_parent), "%s/link_parent", root);
+        snprintf(via_link_base, sizeof(via_link_base), "%s/sub_base", link_parent);
+        snprintf(direct_link, sizeof(direct_link), "%s/direct_link", root);
+        assert(mkdir(real_parent, 0700) == 0);
+        assert(mkdir(sub_base, 0700) == 0);
+        assert(symlink(real_parent, link_parent) == 0);
+        assert(symlink(sub_base, direct_link) == 0);
+
+        size_t blen = 0u;
+        uint8_t *blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_DONOR_23_ONLY, 2,
+                                             TRIPI_MKKV_QUANT_INT8_G32, 42, &blen);
+        assert(blob != NULL && blen > 0u);
+        char page_sha[65];
+        tripi_sha256_bytes_hex(blob, blen, page_sha);
+        uint32_t page_crc = tripi_mkkv_crc32(blob, blen);
+
+        const char raw_txt[] = "sidecar-raw-token-stream-payload-v1";
+        size_t raw_len = sizeof(raw_txt) - 1u;
+        char raw_sha[65];
+        tripi_sha256_bytes_hex(raw_txt, raw_len, raw_sha);
+
+        TriPiSha256 csh;
+        tripi_sha256_init(&csh);
+        tripi_sha256_update(&csh, raw_txt, raw_len);
+        tripi_sha256_update(&csh, blob, blen);
+        uint8_t cdig[TRIPI_SHA256_BYTES];
+        char comb_sha[65];
+        tripi_sha256_final(&csh, cdig);
+        tripi_sha256_hex(cdig, comb_sha);
+
+        char f_page[700], f_raw[700], f_man[700];
+        snprintf(f_page, sizeof(f_page), "%s/bundle.mkkv", sub_base);
+        snprintf(f_raw,  sizeof(f_raw),  "%s/bundle.raw", sub_base);
+        snprintf(f_man,  sizeof(f_man),  "%s/bundle.manifest.json", sub_base);
+        write_file_exact_test(f_page, blob, blen);
+        write_file_exact_test(f_raw, raw_txt, raw_len);
+
+        char man_json[1024];
+        snprintf(man_json, sizeof(man_json),
+                 "{\"page_sha256\":\"%s\",\"page_crc32\":\"%08x\","
+                 "\"raw_sha256\":\"%s\",\"combined_sha256\":\"%s\",\"page_bytes\":%zu}",
+                 page_sha, (unsigned)page_crc, raw_sha, comb_sha, blen);
+        write_file_exact_test(f_man, man_json, strlen(man_json));
+
+        TriPiMkkvCache *cache = tripi_mkkv_cache_create(8u * 1024u * 1024u, 8u);
+        assert(cache != NULL);
+        TriPiMkkvHydratedPage *hp1 = NULL, *hp2 = NULL, *hp_bad = NULL;
+        bool was_hit = false;
+        TriPiMkkvPathLoadStats pst;
+
+        /* 2b: Final-component symlinked base_dir (including trailing slashes and "/.") MUST fail closed */
+        char direct_link_slash[540], direct_link_slashes[540], sub_dot[620], via_link_slash[620];
+        snprintf(direct_link_slash,   sizeof(direct_link_slash),   "%s/",   direct_link);
+        snprintf(direct_link_slashes, sizeof(direct_link_slashes), "%s///", direct_link);
+        snprintf(sub_dot,             sizeof(sub_dot),             "%s/.",  sub_base);
+        snprintf(via_link_slash,      sizeof(via_link_slash),      "%s/",   via_link_base);
+
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", direct_link, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", direct_link_slash, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", direct_link_slashes, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_dot, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+
+        /* 2b: Ancestor-symlinked base_dir (with or without trailing slash) canonicalizes via realpath()
+         *     and shares exact warm cache entry with sub_base (0 blob reads)! */
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", via_link_base, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp1, &was_hit, &pst, err, sizeof(err)) == 0 && hp1 != NULL && !was_hit);
+        assert(pst.file_read_count == 1u);
+
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", via_link_slash, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp2, &was_hit, &pst, err, sizeof(err)) == 0 &&
+               hp2 == hp1 && was_hit && pst.hydrated_fast_path_hit &&
+               pst.file_read_count == 0u && pst.hash_count == 0u);
+        tripi_mkkv_cache_hydrated_release(cache, hp2);
+
+        /* Warm hit via canonical real path shares exact same path_meta entry & does 0 blob reads! */
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_base, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp2, &was_hit, &pst, err, sizeof(err)) == 0 &&
+               hp2 == hp1 && was_hit && pst.hydrated_fast_path_hit &&
+               pst.file_read_count == 0u && pst.hash_count == 0u);
+        tripi_mkkv_cache_hydrated_release(cache, hp2);
+
+        /* Execute-only (0111, traverse-only) ancestor directory MUST still traverse cleanly via O_PATH */
+        if (geteuid() != 0) {
+            assert(chmod(real_parent, 0111) == 0);
+            int trc = tripi_mkkv_cache_get_or_hydrate_path(
+                cache, "t-2bc", sub_base, "bundle.mkkv",
+                0, 0, 128, 1e6, NULL, NULL,
+                &hp2, &was_hit, &pst, err, sizeof(err));
+            assert(chmod(real_parent, 0700) == 0);
+            assert(trc == 0 && hp2 == hp1 && was_hit && pst.hydrated_fast_path_hit);
+            tripi_mkkv_cache_hydrated_release(cache, hp2);
+        }
+
+        /* 2b: Fail-closed strict_disk_reverify env parsing (invalid/empty/conflict rejected; 1/true forces reread) */
+        const char *bad_strict[] = { "", "maybe", "2", "yes_please" };
+        for (size_t i = 0u; i < sizeof(bad_strict) / sizeof(bad_strict[0]); i++) {
+            setenv("MONGRELKV_STRICT_DISK_REVERIFY", bad_strict[i], 1);
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+            unsetenv("MONGRELKV_STRICT_DISK_REVERIFY");
+        }
+        setenv("TRIPI_MKKV_STRICT_DISK_REVERIFY", "1", 1);
+        setenv("MONGRELKV_STRICT_DISK_REVERIFY", "0", 1);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_base, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+
+        setenv("MONGRELKV_STRICT_DISK_REVERIFY", "true", 1);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_base, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp2, &was_hit, &pst, err, sizeof(err)) == 0 &&
+               hp2 == hp1 && pst.file_read_count == 1u && !pst.hydrated_fast_path_hit);
+        tripi_mkkv_cache_hydrated_release(cache, hp2);
+        unsetenv("TRIPI_MKKV_STRICT_DISK_REVERIFY");
+        unsetenv("MONGRELKV_STRICT_DISK_REVERIFY");
+
+        /* 2c (P2-05 non-vacuous): TRUE identical-stat (dev, ino, size, mtime_ns, ctime_ns ALL identical!)
+         * in-place overwrite via pre-faulted MAP_SHARED PTE proves verify_sidecar_digests_on_stat_hit()
+         * itself catches tampering on BOTH .raw AND .manifest.json when sidecar_bundle_stat_eq() matches! */
+        {
+            int rw_raw_fd = open(f_raw, O_RDWR);
+            assert(rw_raw_fd >= 0);
+            uint8_t *raw_map = (uint8_t *)mmap(NULL, raw_len, PROT_READ | PROT_WRITE, MAP_SHARED, rw_raw_fd, 0);
+            assert(raw_map != MAP_FAILED);
+            /* Fault page writable BEFORE re-warming path_meta so subsequent store does not touch ctime/mtime. */
+            raw_map[0] = (uint8_t)raw_txt[0];
+
+            (void)tripi_mkkv_cache_path_meta_clear(cache);
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp2, &was_hit, &pst, err, sizeof(err)) == 0 && hp2 != NULL);
+            tripi_mkkv_cache_hydrated_release(cache, hp2);
+
+            struct stat st_r1, st_r2;
+            assert(stat(f_raw, &st_r1) == 0);
+            raw_map[0] ^= 0x01u;
+            assert(stat(f_raw, &st_r2) == 0);
+            assert(st_r1.st_dev == st_r2.st_dev && st_r1.st_ino == st_r2.st_ino && st_r1.st_size == st_r2.st_size);
+#if defined(__APPLE__)
+            assert(st_r1.st_mtimespec.tv_sec == st_r2.st_mtimespec.tv_sec &&
+                   st_r1.st_mtimespec.tv_nsec == st_r2.st_mtimespec.tv_nsec &&
+                   st_r1.st_ctimespec.tv_sec == st_r2.st_ctimespec.tv_sec &&
+                   st_r1.st_ctimespec.tv_nsec == st_r2.st_ctimespec.tv_nsec);
+#else
+            assert(st_r1.st_mtim.tv_sec == st_r2.st_mtim.tv_sec &&
+                   st_r1.st_mtim.tv_nsec == st_r2.st_mtim.tv_nsec &&
+                   st_r1.st_ctim.tv_sec == st_r2.st_ctim.tv_sec &&
+                   st_r1.st_ctim.tv_nsec == st_r2.st_ctim.tv_nsec);
+#endif
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 &&
+                   hp_bad == NULL && pst.stale_eviction && pst.file_read_count == 1u);
+
+            raw_map[0] = (uint8_t)raw_txt[0];
+            assert(munmap(raw_map, raw_len) == 0);
+            close(rw_raw_fd);
+        }
+
+        /* Repeat identical-stat MAP_SHARED tamper directly on .manifest.json! */
+        {
+            const size_t mlen = strlen(man_json);
+            int rw_man_fd = open(f_man, O_RDWR);
+            assert(rw_man_fd >= 0);
+            char *man_map = (char *)mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, rw_man_fd, 0);
+            assert(man_map != MAP_FAILED);
+            man_map[0] = '{'; /* fault page writable before caching path_meta */
+
+            (void)tripi_mkkv_cache_path_meta_clear(cache);
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp2, &was_hit, &pst, err, sizeof(err)) == 0 && hp2 != NULL);
+            tripi_mkkv_cache_hydrated_release(cache, hp2);
+
+            char bad_sha[65];
+            memcpy(bad_sha, page_sha, sizeof(bad_sha));
+            bad_sha[0] = (bad_sha[0] == 'a') ? 'b' : 'a';
+            char bad_man[1024];
+            snprintf(bad_man, sizeof(bad_man),
+                     "{\"page_sha256\":\"%s\",\"page_crc32\":\"%08x\","
+                     "\"raw_sha256\":\"%s\",\"combined_sha256\":\"%s\",\"page_bytes\":%zu}",
+                     bad_sha, (unsigned)page_crc, raw_sha, comb_sha, blen);
+            assert(strlen(bad_man) == mlen);
+
+            struct stat st_m1, st_m2;
+            assert(stat(f_man, &st_m1) == 0);
+            memcpy(man_map, bad_man, mlen);
+            assert(stat(f_man, &st_m2) == 0);
+            assert(st_m1.st_dev == st_m2.st_dev && st_m1.st_ino == st_m2.st_ino && st_m1.st_size == st_m2.st_size);
+#if defined(__APPLE__)
+            assert(st_m1.st_mtimespec.tv_sec == st_m2.st_mtimespec.tv_sec &&
+                   st_m1.st_mtimespec.tv_nsec == st_m2.st_mtimespec.tv_nsec &&
+                   st_m1.st_ctimespec.tv_sec == st_m2.st_ctimespec.tv_sec &&
+                   st_m1.st_ctimespec.tv_nsec == st_m2.st_ctimespec.tv_nsec);
+#else
+            assert(st_m1.st_mtim.tv_sec == st_m2.st_mtim.tv_sec &&
+                   st_m1.st_mtim.tv_nsec == st_m2.st_mtim.tv_nsec &&
+                   st_m1.st_ctim.tv_sec == st_m2.st_ctim.tv_sec &&
+                   st_m1.st_ctim.tv_nsec == st_m2.st_ctim.tv_nsec);
+#endif
+            assert(tripi_mkkv_cache_get_or_hydrate_path(
+                       cache, "t-2bc", sub_base, "bundle.mkkv",
+                       0, 0, 128, 1e6, NULL, NULL,
+                       &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 &&
+                   hp_bad == NULL && pst.stale_eviction && pst.file_read_count == 1u);
+
+            memcpy(man_map, man_json, mlen);
+            assert(munmap(man_map, mlen) == 0);
+            close(rw_man_fd);
+        }
+
+        /* 2c (P1-03): Reject {}, null digest fields, duplicate keys, and missing raw binding when .raw present */
+        {
+            char dup_man[512], alias_dup_man[512], no_raw_bind[512];
+            snprintf(dup_man, sizeof(dup_man),
+                     "{\"page_sha256\":\"%s\",\"page_sha256\":\"%s\",\"raw_sha256\":\"%s\"}",
+                     page_sha, page_sha, raw_sha);
+            snprintf(alias_dup_man, sizeof(alias_dup_man),
+                     "{\"page_sha256\":\"%s\",\"sha256\":\"%s\",\"raw_sha256\":\"%s\"}",
+                     page_sha, page_sha, raw_sha);
+            snprintf(no_raw_bind, sizeof(no_raw_bind),
+                     "{\"page_sha256\":\"%s\"}", page_sha);
+            const char *bad_manifests[] = {
+                "{}",
+                "{\"page_sha256\":null,\"raw_sha256\":null}",
+                "{\"page_bytes\":123}",
+                dup_man,
+                alias_dup_man,
+                no_raw_bind,
+            };
+            for (size_t bi = 0u; bi < sizeof(bad_manifests) / sizeof(bad_manifests[0]); bi++) {
+                write_file_exact_test(f_man, bad_manifests[bi], strlen(bad_manifests[bi]));
+                assert(tripi_mkkv_cache_get_or_hydrate_path(
+                           cache, "t-2bc", sub_base, "bundle.mkkv",
+                           0, 0, 128, 1e6, NULL, NULL,
+                           &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+            }
+            write_file_exact_test(f_man, man_json, strlen(man_json));
+        }
+
+        /* 2c (P1-04): Orphan .raw sidecar without .manifest.json MUST fail closed! */
+        assert(unlink(f_man) == 0);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_base, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+        write_file_exact_test(f_man, man_json, strlen(man_json));
+
+        /* 2c: Symlinked sidecar manifest MUST fail closed */
+        char f_ext[700];
+        snprintf(f_ext, sizeof(f_ext), "%s/ext.manifest.json", root);
+        write_file_exact_test(f_ext, man_json, strlen(man_json));
+        assert(unlink(f_man) == 0);
+        assert(symlink(f_ext, f_man) == 0);
+        assert(tripi_mkkv_cache_get_or_hydrate_path(
+                   cache, "t-2bc", sub_base, "bundle.mkkv",
+                   0, 0, 128, 1e6, NULL, NULL,
+                   &hp_bad, &was_hit, &pst, err, sizeof(err)) != 0 && hp_bad == NULL);
+
+        tripi_mkkv_cache_hydrated_release(cache, hp1);
+        tripi_mkkv_cache_destroy(cache);
+        free(blob);
+        (void)unlink(f_man);
+        (void)unlink(f_raw);
+        (void)unlink(f_page);
+        (void)unlink(f_ext);
+        (void)unlink(direct_link);
+        (void)unlink(link_parent);
+        (void)rmdir(sub_base);
+        (void)rmdir(real_parent);
+        (void)rmdir(root);
+    }
+
+    /* 3c. MLA k_pe-only RoPE rebasing (NORM + NeoX, bit-exact c_kv invariance, round-trip, atomic on NaN)
+     *     + scope_id=9 nonzero delta_pos validation, dequant, and hydrated cache. */
+    {
+        const int hd = 576, rd = 64, c_dim = 512;
+        const size_t n_vecs = 3u;
+        float orig[3 * 576], work[3 * 576], ref[3 * 576];
+        for (size_t i = 0u; i < n_vecs * (size_t)hd; i++) {
+            orig[i] = sinf((float)i * 0.03125f) * 1.5f;
+        }
+
+        for (int neox = 0; neox <= 1; neox++) {
+            memcpy(work, orig, sizeof(orig));
+            memcpy(ref, orig, sizeof(orig));
+            const double base = 10000.0;
+            const int64_t delta = 37;
+            assert(tripi_mkkv_rebase_mla_kpe_rope_f32(work, n_vecs, hd, rd, base, delta, neox != 0) == 0);
+
+            /* Reference FP64 k_pe rotation (c_kv untouched) */
+            const int half = rd / 2;
+            for (size_t v = 0u; v < n_vecs; v++) {
+                float *row = ref + v * (size_t)hd + (size_t)c_dim;
+                for (int j = 0; j < half; j++) {
+                    double freq = pow(base, -2.0 * (double)j / (double)rd);
+                    double ang = (double)delta * freq;
+                    double c = cos(ang), s = sin(ang);
+                    int i0 = neox ? j : (2 * j);
+                    int i1 = neox ? (j + half) : (2 * j + 1);
+                    double x0 = (double)row[i0], x1 = (double)row[i1];
+                    row[i0] = (float)(x0 * c - x1 * s);
+                    row[i1] = (float)(x0 * s + x1 * c);
+                }
+                /* c_kv [0..512) MUST be bit-for-bit identical! */
+                assert(memcmp(work + v * (size_t)hd, orig + v * (size_t)hd,
+                              (size_t)c_dim * sizeof(float)) == 0);
+                /* k_pe [512..576) MUST match FP64 reference */
+                for (int k = c_dim; k < hd; k++) {
+                    assert(fabsf(work[v * (size_t)hd + (size_t)k] - ref[v * (size_t)hd + (size_t)k]) < 1e-5f);
+                }
+            }
+            /* Round-trip -delta restores original k_pe */
+            assert(tripi_mkkv_rebase_mla_kpe_rope_f32(work, n_vecs, hd, rd, base, -delta, neox != 0) == 0);
+            for (size_t i = 0u; i < n_vecs * (size_t)hd; i++) {
+                assert(fabsf(work[i] - orig[i]) < 1e-5f);
+            }
+        }
+
+        /* Atomicity on NaN in k_pe: returns -1 and leaves entire buffer untouched */
+        memcpy(work, orig, sizeof(orig));
+        work[2 * hd + c_dim + 10] = NAN;
+        memcpy(ref, work, sizeof(work));
+        assert(tripi_mkkv_rebase_mla_kpe_rope_f32(work, n_vecs, hd, rd, 10000.0, 12, false) != 0);
+        assert(memcmp(work, ref, sizeof(work)) == 0);
+
+        /* End-to-end scope_id=9 nonzero delta_pos through parse, validate, dequant, and hydrated cache
+         * across BF16 (hd=576), quant=6 (hd=512), and quant=7 b512 (hd=576). */
+        static const struct {
+            uint16_t hd;
+            uint8_t  q;
+        } mla_cases[] = {
+            { 576u, 1u }, /* bf16 */
+            { 512u, 6u }, /* mla_int4_g32_fwht */
+            { 576u, 7u }, /* mla_int4_g32_fwht_b512 */
+        };
+        TriPiMkkvCache *mc = tripi_mkkv_cache_create(8u * 1024u * 1024u, 8u);
+        assert(mc != NULL);
+        for (size_t ci = 0u; ci < sizeof(mla_cases) / sizeof(mla_cases[0]); ci++) {
+            const uint16_t lhd = mla_cases[ci].hd;
+            const uint16_t lid[1] = { 0u };
+            const uint16_t hds[1] = { lhd };
+            const uint8_t  qs[1]  = { mla_cases[ci].q };
+            const size_t n_el = 2u * (size_t)lhd;
+            uint16_t *src_k = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+            assert(src_k != NULL);
+            for (size_t i = 0u; i < n_el; i++) {
+                src_k[i] = tripi_mkkv_f32_to_f16_bits(((float)((int)(i % 19u) - 9)) * 0.125f);
+            }
+            const uint16_t *sk[1] = { src_k };
+            uint8_t *mblob = NULL;
+            size_t mlen = 0u;
+            assert(tripi_mkkv_encode_v2_generic_mla_from_f16_layers(
+                       lid, hds, 1u, qs, 1u, 2u, sk, &mblob, &mlen, err, sizeof(err)) == 0);
+
+            TriPiMkkvParsed mp;
+            assert(tripi_mkkv_parse(mblob, mlen, &mp, err, sizeof(err)) == 0);
+            assert(tripi_mkkv_validate_numeric_at_delta(&mp, 32, 0, 64, 10000.0, err, sizeof(err)) == 0);
+
+            uint16_t *dk0 = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+            uint16_t *dk32 = (uint16_t *)calloc(n_el, sizeof(uint16_t));
+            assert(dk0 != NULL && dk32 != NULL);
+            assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[0], 2u, 1u, dk0, NULL, 2, 0, 0, 64, 10000.0, err, sizeof(err)) == 0);
+            assert(tripi_mkkv_dequant_layer_to_f16(&mp.layers[0], 2u, 1u, dk32, NULL, 2, 0, 32, 64, 10000.0, err, sizeof(err)) == 0);
+            /* c_kv [0..lhd-64) bit-identical across delta=0 and delta=32; k_pe [lhd-64..lhd) rotated! */
+            const size_t c_n = (size_t)(lhd - 64u);
+            for (size_t t = 0u; t < 2u; t++) {
+                assert(memcmp(dk0 + t * (size_t)lhd, dk32 + t * (size_t)lhd, c_n * sizeof(uint16_t)) == 0);
+                assert(memcmp(dk0 + t * (size_t)lhd + c_n, dk32 + t * (size_t)lhd + c_n, 64u * sizeof(uint16_t)) != 0);
+            }
+
+            TriPiMkkvHydratedPage *hp_cold = NULL, *hp_warm = NULL, *hp_bad = NULL;
+            bool hit = false;
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       mc, "t-mla", mblob, mlen, 32, 0, 64, 10000.0, NULL,
+                       &hp_cold, &hit, err, sizeof(err)) == 0 && hp_cold != NULL && !hit);
+            assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                       mc, "t-mla", mblob, mlen, 32, 0, 64, 10000.0, NULL,
+                       &hp_warm, &hit, err, sizeof(err)) == 0 && hp_warm == hp_cold && hit);
+            if (mla_cases[ci].q == 7u) {
+                /* b512 requires rope_dim == 64; rope_dim == 128 MUST fail closed! */
+                assert(tripi_mkkv_cache_get_or_hydrate_blob(
+                           mc, "t-mla", mblob, mlen, 32, 0, 128, 10000.0, NULL,
+                           &hp_bad, &hit, err, sizeof(err)) != 0 && hp_bad == NULL);
+            }
+            tripi_mkkv_cache_hydrated_release(mc, hp_warm);
+            tripi_mkkv_cache_hydrated_release(mc, hp_cold);
+            free(dk0); free(dk32); free(mblob); free(src_k);
+        }
+        tripi_mkkv_cache_destroy(mc);
+    }
+
+    /* 3e. captured_token_origin in put_meta JSON/TriPiJson parsing, ctx_compat_sha256, & server_verified. */
+    {
+        TriPiMkkvPutMeta meta;
+        const char *orig_256 = "{\"doc_id\":\"d/1\",\"captured_token_origin\":256}";
+        assert(tripi_mkkv_cache_parse_put_meta_json(
+                   orig_256, strlen(orig_256), &meta, err, sizeof(err)) == 0);
+        assert(meta.captured_token_origin == 256);
+
+        const char *orig_null = "{\"doc_id\":\"d/1\",\"captured_token_origin\":null}";
+        assert(tripi_mkkv_cache_parse_put_meta_json(
+                   orig_null, strlen(orig_null), &meta, err, sizeof(err)) == 0);
+        assert(meta.captured_token_origin == 0);
+
+        const char *bad_origins[] = {
+            "{\"captured_token_origin\":-1}",
+            "{\"captured_token_origin\":1.5}",
+            "{\"captured_token_origin\":\"128\"}",
+            "{\"captured_token_origin\":9007199254740992}",
+            "{\"captured_token_origin\":1,\"captured_token_origin\":2}",
+        };
+        for (size_t i = 0u; i < sizeof(bad_origins) / sizeof(bad_origins[0]); i++) {
+            assert(tripi_mkkv_cache_parse_put_meta_json(
+                       bad_origins[i], strlen(bad_origins[i]), &meta, err, sizeof(err)) != 0);
+        }
+
+        const int32_t toks[3] = { 11, 22, 33 };
+        char pre[65];
+        assert(tripi_mkkv_compute_token_prefix_sha256(toks, 3, pre) == 0);
+        /* ZERO_OFFSET_EXACT MUST reject nonzero captured_token_origin fail-closed! */
+        TriPiMkkvCtxCompatInput in_z = make_base_ctx_input("t-orig", "d/1", "r1", pre);
+        in_z.captured_token_origin = 64;
+        char hz[65];
+        assert(tripi_mkkv_compute_ctx_compat_sha256(&in_z, hz) != 0);
+
+        /* GLOBAL_ROPE_REBASED accepts nonzero captured_token_origin and partitions ctx_compat_sha256 */
+        TriPiMkkvCtxCompatInput in0 = make_base_ctx_input("t-orig", "d/1", "r1", pre);
+        in0.pos_policy = TRIPI_MKKV_POS_GLOBAL_ROPE_REBASED;
+        in0.scope_id = TRIPI_MKKV_SCOPE_FA_5_11_17_23;
+        in0.captured_token_origin = 0;
+        TriPiMkkvCtxCompatInput in64 = in0;
+        in64.captured_token_origin = 64;
+        TriPiMkkvCtxCompatInput in128 = in0;
+        in128.captured_token_origin = 128;
+
+        char h0[65], h64[65], h128[65];
+        assert(tripi_mkkv_compute_ctx_compat_sha256(&in0, h0) == 0);
+        /* P1-01 golden pre-commit (4450ec2) backward-compatibility digest for captured_token_origin == 0 */
+        assert(strcmp(h0, "759f31ea9094e3bcd6855b88b292c298d7ee7334081e4f6de95a2052ba07cb38") == 0);
+        assert(tripi_mkkv_compute_ctx_compat_sha256(&in64, h64) == 0);
+        assert(tripi_mkkv_compute_ctx_compat_sha256(&in128, h128) == 0);
+        assert(strcmp(h0, h64) != 0 && strcmp(h64, h128) != 0 && strcmp(h0, h128) != 0);
+
+        TriPiMkkvPutMeta sv;
+        assert(tripi_mkkv_put_meta_set_server_verified(&sv, &in64) == 0);
+        assert(sv.captured_token_origin == 64 && strcmp(sv.ctx_compat_sha256, h64) == 0);
+
+        /* P2-01: normalize_and_validate_meta MUST reject ZERO_OFFSET_EXACT with nonzero origin */
+        size_t p2_blen = 0u;
+        uint8_t *p2_blob = build_scoped_v2_blob(TRIPI_MKKV_SCOPE_FA_5_11_17_23, 2,
+                                                TRIPI_MKKV_QUANT_INT4_G32, 7, &p2_blen);
+        assert(p2_blob != NULL);
+        TriPiMkkvCache *p2_c = tripi_mkkv_cache_create(p2_blen * 4u, 4u);
+        assert(p2_c != NULL);
+        TriPiMkkvPutMeta bad_m;
+        tripi_mkkv_put_meta_init(&bad_m);
+        bad_m.pos_policy = TRIPI_MKKV_POS_ZERO_OFFSET_EXACT;
+        bad_m.captured_token_origin = 64;
+        assert(tripi_mkkv_cache_put_ex(p2_c, "t-orig", "bad_zero_origin", p2_blob, p2_blen, &bad_m) ==
+               TRIPI_MKKV_CACHE_ERR_INVALID);
+        tripi_mkkv_cache_destroy(p2_c);
+        free(p2_blob);
+    }
+
+    printf("ok cross-engine parity fixes (1b/1e/2b/2c/3c/3e)\n");
+}
+
 int main(void) {
     test_sha256_hw_vs_scalar_bit_exact();
     test_crc32_unaligned_and_multi_kib_parity();
@@ -3727,6 +4341,7 @@ int main(void) {
     test_mkkv_json_meta_helpers();
     test_mkkv_cache_concurrency_tsan();
     test_mkkv_attn_sculpt_and_cite_lock();
+    test_cross_engine_parity_fixes();
     printf("test_mkkv_unit: ALL PASS\n");
     return 0;
 }

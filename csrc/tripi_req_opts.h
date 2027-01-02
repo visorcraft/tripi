@@ -213,7 +213,8 @@ typedef struct {
     const char *media_digest;
     const char *tenant_id;
     const char *conversation_id;
-    const char *recall_digest; /* "" at split-prefix checkpoint boundary */
+    const char *recall_digest;         /* "" at split-prefix checkpoint boundary */
+    int64_t     captured_token_origin; /* 0 for standard prompts; isolates MKKV prompt-cache salt */
 } TriPiKeyIdentity;
 
 /* ---- Lifecycle, validation & lowering helpers ---- */

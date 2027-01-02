@@ -167,8 +167,11 @@ TriPiHybridStatus tripi_hybrid_envelope_parse(const uint8_t *body,
         hs_set_err(err, err_cap, "page shorter than the 152-byte common envelope");
         return TRIPI_HYBRID_ERR_INVALID;
     }
-    if (body_len > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        hs_set_err(err, err_cap, "page exceeds the 256 MiB transport ceiling");
+    size_t max_blob = 0u;
+    if (tripi_hybrid_resolve_max_blob_bytes(&max_blob, err, err_cap) != 0) {
+        return TRIPI_HYBRID_ERR_INVALID;
+    }
+    if (tripi_hybrid_check_blob_cap((uint64_t)body_len, max_blob, "hybrid envelope", err, err_cap) != 0) {
         return TRIPI_HYBRID_ERR_INVALID;
     }
 
@@ -211,8 +214,7 @@ TriPiHybridStatus tripi_hybrid_envelope_parse(const uint8_t *body,
         hs_set_err(err, err_cap, "header_bytes + payload_bytes does not equal the page length");
         return TRIPI_HYBRID_ERR_INVALID;
     }
-    if (declared > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        hs_set_err(err, err_cap, "declared page length exceeds the 256 MiB transport ceiling");
+    if (tripi_hybrid_check_blob_cap(declared, max_blob, "hybrid envelope", err, err_cap) != 0) {
         return TRIPI_HYBRID_ERR_INVALID;
     }
     if (env.n_pos == 0u || env.tmax == 0u) {
@@ -1330,8 +1332,10 @@ bool tripi_hybrid_cache_tenant_stats(TriPiHybridCache *cache,
 }
 
 size_t tripi_hybrid_route_max_body(size_t cache_max_bytes) {
+    size_t max_blob = (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES;
+    (void)tripi_hybrid_resolve_max_blob_bytes(&max_blob, NULL, 0u);
     size_t cap = (cache_max_bytes > 0u) ? cache_max_bytes : (size_t)TRIPI_HYBRID_CACHE_DEFAULT_MAX_BYTES;
-    if (cap > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) cap = (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES;
+    if (cap > max_blob) cap = max_blob;
     return cap;
 }
 

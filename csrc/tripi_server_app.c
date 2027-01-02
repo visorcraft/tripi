@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #include "tripi_affinity.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_anima.h"
 #include "tripi_anima_dit.h"
 #include "tripi_anima_vae.h"
@@ -1426,7 +1427,69 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                     tripi_jb_raw(&tx, env_hdr.buf, env_hdr.len);
                     tripi_jb_puts(&tx, ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":");
                     tripi_jb_cstr(&tx, fin_reason);
-                    tripi_jb_puts(&tx, "}]}\n\ndata: [DONE]\n\n");
+                    tripi_jb_puts(&tx, "}]");
+                    if (include_usage) {
+                        tripi_jb_puts(&tx, ",\"usage\":null");
+                    }
+                    bool pfx_hit  = sse_src_was_prefix_hit(sreq);
+                    int  cached   = sse_src_cached_tokens(sreq);
+                    bool mkkv_inj = sse_src_was_mkkv_injected(sreq);
+                    bool hyb_rest = sse_src_was_hybrid_restored(sreq);
+                    if (include_stats) {
+                        tripi_jb_printf(&tx,
+                            ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
+                            ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
+                            st_out->pp_tps, st_out->decode_tps, st_out->ttft_ms,
+                            st_out->toks_per_pass, pfx_hit ? "true" : "false");
+                        tripi_jb_puts(&tx, ",\"renderer_digest\":");
+                        tripi_jb_cstr(&tx, prep->renderer_digest);
+                        tripi_jb_puts(&tx, ",\"prompt_sha256\":");
+                        tripi_jb_cstr(&tx, prep->prompt_sha256);
+                        if (mkkv_inj) {
+                            tripi_jb_printf(&tx,
+                                ",\"mongrel_kv_injected\":true,\"mkkv_tokens\":%d"
+                                ",\"mkkv_dequant_ms\":%.2f,\"mkkv_inject_ms\":%.2f",
+                                sse_src_mkkv_tokens(sreq),
+                                sse_src_mkkv_dequant_ms(sreq),
+                                sse_src_mkkv_inject_ms(sreq));
+                            if (sse_src_mkkv_attn_sculpt_active(sreq)) {
+                                bool cl_trig = sse_src_mkkv_cite_lock_triggered(sreq);
+                                const char *cl_id = sse_src_mkkv_cited_chunk_id(sreq);
+                                tripi_jb_printf(&tx,
+                                    ",\"mkkv_attn_sculpt\":true,\"mkkv_decode_pos_shift\":%d"
+                                    ",\"mkkv_cite_lock_triggered\":%s",
+                                    (int)sse_src_mkkv_decode_pos_shift(sreq),
+                                    cl_trig ? "true" : "false");
+                                if (cl_trig && cl_id && cl_id[0]) {
+                                    tripi_jb_puts(&tx, ",\"mkkv_cited_chunk_id\":");
+                                    tripi_jb_cstr(&tx, cl_id);
+                                }
+                            }
+                        }
+                        if (hyb_rest) {
+                            tripi_jb_puts(&tx, ",\"hybrid_state_restored\":true");
+                        }
+                        if (st_out->pld_l2_accepted > 0) {
+                            tripi_jb_printf(&tx, ",\"pld_l2_accepted\":%d", st_out->pld_l2_accepted);
+                        }
+                        jb_append_recall_stats(&tx, rres);
+                        tripi_jb_putc(&tx, '}');
+                    }
+                    if (mkkv_inj) {
+                        tripi_jb_puts(&tx, ",\"mongrel_kv_injected\":true");
+                    }
+                    if (include_usage) {
+                        tripi_jb_puts(&tx, "}\n\ndata: {\"id\":");
+                        tripi_jb_cstr(&tx, req_id ? req_id : "cmpl-0");
+                        tripi_jb_printf(&tx, ",\"object\":\"text_completion\",\"created\":%ld,\"model\":",
+                                        created);
+                        tripi_jb_cstr(&tx, model_name ? model_name : "tripi");
+                        tripi_jb_puts(&tx, ",\"choices\":[],");
+                        tripi_format_usage(&tx, st_out->prompt_tokens, st_out->generated_tokens, cached);
+                        tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
+                    } else {
+                        tripi_jb_puts(&tx, "}\n\ndata: [DONE]\n\n");
+                    }
                 }
                 sent_final = true;
                 continue;
@@ -5258,7 +5321,7 @@ static void server_handle_completions_fanout(
         if (src == 0) {
             TriPiJsonBuf tail;
             tripi_jb_init(&tail, 256u);
-            if (is_chat && include_usage) {
+            if (include_usage) {
                 tripi_jb_raw(&tail, env_hdr.buf, env_hdr.len);
                 tripi_jb_puts(&tail, ",\"choices\":[],");
                 tripi_format_usage(&tail, fusage.prompt_tokens, fusage.completion_tokens, fusage.cached_tokens);
@@ -6341,9 +6404,37 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                  (!mm_conc_env || !mm_conc_env[0] || atoi(mm_conc_env) != 0);
             int mrc;
             if (allow_mm_conc) {
+                /* HTTP worker threads are pinned to A520 efficiency cores via tripi_pin_recall_a520.
+                 * Temporarily migrate onto performance cores (A720) for image decode, resize, and
+                 * ViT execution so ViT never stalls on A520, then restore exact caller affinity. */
+#ifdef __linux__
+                cpu_set_t saved_mm_aff;
+                bool repinned_mm = false;
+                const TriPiCpuTopo *topo = tripi_cpu_topo();
+                if (topo->valid &&
+                    pthread_getaffinity_np(pthread_self(), sizeof(saved_mm_aff), &saved_mm_aff) == 0) {
+                    cpu_set_t big_aff;
+                    CPU_ZERO(&big_aff);
+                    if (topo->host >= 0 && topo->host < CPU_SETSIZE) CPU_SET(topo->host, &big_aff);
+                    for (int bi = 0; bi < 7; bi++) {
+                        if (topo->workers[bi] >= 0 && topo->workers[bi] < CPU_SETSIZE) {
+                            CPU_SET(topo->workers[bi], &big_aff);
+                        }
+                    }
+                    if (CPU_COUNT(&big_aff) > 0 &&
+                        pthread_setaffinity_np(pthread_self(), sizeof(big_aff), &big_aff) == 0) {
+                        repinned_mm = true;
+                    }
+                }
+#endif
                 pthread_mutex_lock(&rt->mm_mu);
                 mrc = mm_prepare_excl_fn(&mctx_mm);
                 pthread_mutex_unlock(&rt->mm_mu);
+#ifdef __linux__
+                if (repinned_mm) {
+                    (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mm_aff), &saved_mm_aff);
+                }
+#endif
             } else {
                 mrc = tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx_mm);
             }
@@ -7102,9 +7193,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             (void)tripi_server_models_release_lease(srv->models, &mlease);
             return;
         }
-        bool was_canc = tripi_sched_req_was_cancelled(sreq);
-        bool was_to   = tripi_sched_req_was_timed_out(sreq);
-        int cached_s  = tripi_sched_req_cached_tokens(sreq);
+        bool was_canc   = tripi_sched_req_was_cancelled(sreq);
+        bool was_to     = tripi_sched_req_was_timed_out(sreq);
+        int  cached_s   = tripi_sched_req_cached_tokens(sreq);
+        bool mkkv_inj_s = tripi_sched_req_was_mkkv_injected(sreq);
         if (was_to) {
             tripi_metrics_inc_queue_timeout(srv->metrics);
         }
@@ -7121,7 +7213,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         server_record_infer_complete_sync(mguard, t_enq_ns, prc == 0, was_canc, was_to, cached_s, &st);
         if (prc == 0 && st.prefill_s > 0.0) {
-            int32_t uncached = (st.prompt_tokens > cached_s) ? (st.prompt_tokens - cached_s) : st.prompt_tokens;
+            int32_t uncached = (!mkkv_inj_s && st.prompt_tokens > cached_s)
+                             ? (st.prompt_tokens - cached_s) : st.prompt_tokens;
             if (uncached > 0) {
                 tripi_recall_arbiter_observe_prefill(srv->arbiter, rt->model_id, uncached, st.prefill_s * 1e3);
             }
@@ -7218,7 +7311,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     }
 
     if (st.prefill_s > 0.0) {
-        int32_t uncached = (st.prompt_tokens > cached) ? (st.prompt_tokens - cached) : st.prompt_tokens;
+        int32_t uncached = (!mkkv_injected && st.prompt_tokens > cached)
+                         ? (st.prompt_tokens - cached) : st.prompt_tokens;
         if (uncached > 0) {
             tripi_recall_arbiter_observe_prefill(srv->arbiter, rt->model_id, uncached, st.prefill_s * 1e3);
         }
@@ -9082,9 +9176,14 @@ static void handle_mkkv_page_put(ServerState *srv, TriPiHttpConn *conn, const Tr
         return;
     }
     if (prc == TRIPI_MKKV_CACHE_ERR_FULL) {
+        size_t cap_b = tripi_mkkv_cache_max_bytes(rt->mkkv_cache);
+        char ferr[256];
+        snprintf(ferr, sizeof(ferr),
+                 "MKKV page cache full or page (%zu bytes) exceeds cache cap (%zu bytes)",
+                 blen, cap_b);
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         tripi_json_free(j);
-        (void)send_http_error(conn, 507, "Insufficient Storage", "MKKV page cache full or page exceeds cache cap");
+        (void)send_http_error(conn, 507, "Insufficient Storage", ferr);
         return;
     }
     if (prc == TRIPI_MKKV_CACHE_ERR_OOM) {
@@ -13458,6 +13557,7 @@ static int server_init_router(ServerState *srv) {
      * and expire abandoned explicit leases after TRIPI_HYBRID_LEASE_TTL_MS (default 300000 ms; 0 disables)). */
     if (!srv->hybrid_cache) {
         size_t hc_max = (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES;
+        (void)tripi_hybrid_resolve_max_blob_bytes(&hc_max, NULL, 0u);
         srv->hybrid_cache = tripi_hybrid_cache_create(hc_max, 0u);
         if (!srv->hybrid_cache) return -1;
         if (tripi_auth_mode(&srv->auth) != TRIPI_AUTH_MODE_NONE) {
@@ -13494,7 +13594,18 @@ static int server_init_router(ServerState *srv) {
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/compress",    false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_compress,        srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/range",       false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_recall_range,           srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/recall/reindex",     false, TRIPI_HTTP_ROUTE_ADMIN,                              route_recall_reindex,         srv) != 0) return -1;
-    if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/mongrelkv/pages",         false, TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_put,          srv) != 0) return -1;
+    /* MKKV page upload route accepts raw binary pages up to resolved max_blob (default 512 MiB,
+     * env-overridable up to hard cap) plus base64 JSON wrapper overhead. */
+    size_t mkkv_blob_cap = TRIPI_MKKV_MAX_BLOB_BYTES;
+    (void)tripi_mkkv_resolve_max_blob_bytes(&mkkv_blob_cap, NULL, 0u);
+    size_t mkkv_b64_cap = mkkv_blob_cap;
+    if (mkkv_blob_cap <= (SIZE_MAX - 65536u) / 4u * 3u) {
+        mkkv_b64_cap = ((mkkv_blob_cap + 2u) / 3u) * 4u + 65536u;
+    } else {
+        mkkv_b64_cap = SIZE_MAX;
+    }
+    if (mkkv_b64_cap < srv->max_body_bytes) mkkv_b64_cap = srv->max_body_bytes;
+    if (tripi_http_router_add_conn_body(&srv->router, "POST", "/v1/mongrelkv/pages", false, TRIPI_HTTP_ROUTE_INFERENCE, mkkv_b64_cap, route_mkkv_page_put, srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "DELETE", "/v1/mongrelkv/pages/",      true,  TRIPI_HTTP_ROUTE_INFERENCE,                          route_mkkv_page_delete,       srv) != 0) return -1;
     if (tripi_http_router_add_conn(&srv->router, "POST",   "/v1/hybridstate/cascade/capture", false, TRIPI_HTTP_ROUTE_INFERENCE,                   route_hybrid_cascade_capture, srv) != 0) return -1;
     /* Hybrid-state page loads carry pages far larger than an ordinary JSON body, so they get
@@ -13751,8 +13862,7 @@ static uint32_t server_factory_resolve_domains(const TriPiCatalogModelSpec *spec
         if ((spec->mmproj_path && spec->mmproj_path[0]) || spec->role == TRIPI_MODEL_ROLE_VISION) {
             if (fcfg->use_vpu) d |= TRIPI_LEASE_DEV_VPU;
             if (fcfg->vis_gfrac > 0.0f &&
-                spec->device_policy != TRIPI_DEV_POLICY_NPU &&
-                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+                spec->device_policy != TRIPI_DEV_POLICY_NPU) {
                 d |= TRIPI_LEASE_DEV_GPU_VISION;
             }
         }

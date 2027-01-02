@@ -545,7 +545,7 @@ static void test_digests_e2_keys_batching_mkkv(void) {
     snprintf(info.tok_fp, sizeof(info.tok_fp), "tok_fp_xyz");
     info.tmax = 4096;
 
-    TriPiKeyIdentity kid = { "qwen35", false, "", "tenant-a", "conv-1", "" };
+    TriPiKeyIdentity kid = { "qwen35", false, "", "tenant-a", "conv-1", "", 0 };
     char legacy_ctx[TRIPI_SHA256_HEX], legacy_pfx[TRIPI_SHA256_HEX];
     int32_t toks[4] = { 10, 20, 30, 40 };
     CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &kid, NULL, legacy_ctx) == 0, "legacy ctx");

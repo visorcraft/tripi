@@ -1145,6 +1145,33 @@ static void test_v2_keys_and_disk_invalidation(void) {
         CHECK(strcmp(ck, c_null) != 0 && strcmp(pk, p_null) != 0, "renderer_digest partitions keys");
         tripi_req_opts_destroy(&o);
     }
+    /* Cross-engine parity fix 3e: nonzero captured_token_origin MUST partition both ctx_key
+     * and prefix_key, while captured_token_origin == 0 MUST preserve exact legacy v2 hashes. */
+    {
+        TriPiKeyIdentity id_o0 = id;
+        id_o0.captured_token_origin = 0;
+        TriPiKeyIdentity id_o64 = id;
+        id_o64.captured_token_origin = 64;
+        TriPiKeyIdentity id_o128 = id;
+        id_o128.captured_token_origin = 128;
+
+        char c_o0[TRIPI_SHA256_HEX], p_o0[TRIPI_SHA256_HEX];
+        char c_o64[TRIPI_SHA256_HEX], p_o64[TRIPI_SHA256_HEX];
+        char c_o128[TRIPI_SHA256_HEX], p_o128[TRIPI_SHA256_HEX];
+        CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &id_o0, NULL, c_o0) == 0, "ctx origin=0");
+        CHECK(tripi_req_opts_hash_prefix_key_v2(&info, &id_o0, NULL, toks, 20, p_o0) == 0, "pf origin=0");
+        CHECK(strcmp(c_o0, c_null) == 0 && strcmp(p_o0, p_null) == 0,
+              "captured_token_origin=0 preserves exact legacy v2 hashes");
+
+        CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &id_o64, NULL, c_o64) == 0, "ctx origin=64");
+        CHECK(tripi_req_opts_hash_prefix_key_v2(&info, &id_o64, NULL, toks, 20, p_o64) == 0, "pf origin=64");
+        CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &id_o128, NULL, c_o128) == 0, "ctx origin=128");
+        CHECK(tripi_req_opts_hash_prefix_key_v2(&info, &id_o128, NULL, toks, 20, p_o128) == 0, "pf origin=128");
+        CHECK(strcmp(c_o64, c_null) != 0 && strcmp(p_o64, p_null) != 0,
+              "captured_token_origin=64 partitions ctx and prefix keys");
+        CHECK(strcmp(c_o64, c_o128) != 0 && strcmp(p_o64, p_o128) != 0,
+              "distinct captured_token_origin values produce distinct keys");
+    }
     {
         TriPiReqOptions o;
         tripi_req_opts_init_default(&o);
@@ -1247,6 +1274,77 @@ static void test_v2_keys_and_disk_invalidation(void) {
     free(ids2);
     tripi_sched_req_release(r2);
     tripi_scheduler_destroy(s2);
+
+    /* P1-05: Scheduler turn-boundary save/load MUST isolate checkpoints by captured_token_origin! */
+    {
+        TriPiSchedulerConfig ocfg;
+        tripi_scheduler_config_default(&ocfg);
+        ocfg.max_batch        = 2;
+        ocfg.max_prefix_slots = 4;
+        ocfg.force_batch_path = true;
+        TriPiScheduler *so = tripi_scheduler_create(eng, &ocfg);
+        CHECK(so != NULL, "create origin sched");
+
+        TriPiSchedSubmit sub_o64 = sub;
+        sub_o64.save_turn_checkpoint       = true;
+        sub_o64.mkkv_captured_token_origin = 64;
+        TriPiSchedReq *ro1 = tripi_scheduler_submit(so, &sub_o64);
+        CHECK(ro1 != NULL, "submit ro1 origin=64");
+        int32_t *oid1 = NULL;
+        int on1 = 0;
+        CHECK(tripi_sched_req_wait_done(ro1, &oid1, &on1, NULL) == 0 && on1 == 8, "ro1 done");
+        CHECK(!tripi_sched_req_was_prefix_hit(ro1), "ro1 cold miss");
+
+        /* Build turn-2 prompt containing ALL 24 prompt tokens + ALL 8 generated tokens (= 32-tok turn
+         * checkpoint) plus 4 new user tokens (n_prompt = 36, prefix_len = 32). */
+        int32_t turn2[36];
+        memcpy(turn2, sub_o64.prompt_ids, (size_t)sub_o64.n_prompt * sizeof(int32_t));
+        memcpy(turn2 + sub_o64.n_prompt, oid1, (size_t)on1 * sizeof(int32_t));
+        const int32_t turn2_pos = sub_o64.n_prompt + on1; /* 32 */
+        for (int k = 0; k < 4; k++) turn2[turn2_pos + k] = 501 + k;
+
+        /* Follow-up with identical 36-tok turn-2 prompt & tenant but origin=0 MUST NOT hit either
+         * the 18-tok prefix checkpoint OR the 32-tok turn checkpoint! */
+        TriPiSchedSubmit sub_o0 = sub_o64;
+        sub_o0.prompt_ids                 = turn2;
+        sub_o0.n_prompt                   = turn2_pos + 4;
+        sub_o0.prefix_len                 = turn2_pos;
+        sub_o0.save_turn_checkpoint       = false;
+        sub_o0.mkkv_captured_token_origin = 0;
+        TriPiSchedReq *ro_zero = tripi_scheduler_submit(so, &sub_o0);
+        CHECK(ro_zero != NULL, "submit ro_zero origin=0");
+        int32_t *oid_z = NULL;
+        int on_z = 0;
+        CHECK(tripi_sched_req_wait_done(ro_zero, &oid_z, &on_z, NULL) == 0 && on_z == 8, "ro_zero done");
+        CHECK(!tripi_sched_req_was_prefix_hit(ro_zero),
+              "origin=0 request MUST NOT hit origin=64 saved turn checkpoint");
+        CHECK(strcmp(tripi_sched_req_ctx_key(ro1), tripi_sched_req_ctx_key(ro_zero)) != 0,
+              "origin=64 vs origin=0 ctx_keys differ");
+
+        /* Follow-up with matching origin=64 and full 36-tok turn-2 prompt MUST hit the 31-tok turn
+         * checkpoint saved at csrc/tripi_scheduler.c (n_prompt + n_gen - 1 = 31; last generated token
+         * is not fed back into KV cache, strictly > n_prompt=24 and initial prefix_len=18)! */
+        const int32_t exp_turn_pos = sub_o64.n_prompt + on1 - 1; /* 31 */
+        TriPiSchedSubmit sub_o64_t2 = sub_o64;
+        sub_o64_t2.prompt_ids           = turn2;
+        sub_o64_t2.n_prompt             = turn2_pos + 4;
+        sub_o64_t2.prefix_len           = turn2_pos;
+        sub_o64_t2.save_turn_checkpoint = false;
+        TriPiSchedReq *ro2 = tripi_scheduler_submit(so, &sub_o64_t2);
+        CHECK(ro2 != NULL, "submit ro2 origin=64");
+        int32_t *oid2 = NULL;
+        int on2 = 0;
+        CHECK(tripi_sched_req_wait_done(ro2, &oid2, &on2, NULL) == 0 && on2 == 8, "ro2 done");
+        CHECK(tripi_sched_req_was_prefix_hit(ro2) && tripi_sched_req_cached_tokens(ro2) == exp_turn_pos,
+              "matching origin=64 follow-up hits exact 31-tok saved turn checkpoint (got %d exp %d)",
+              tripi_sched_req_cached_tokens(ro2), (int)exp_turn_pos);
+
+        free(oid1); free(oid_z); free(oid2);
+        tripi_sched_req_release(ro1);
+        tripi_sched_req_release(ro_zero);
+        tripi_sched_req_release(ro2);
+        tripi_scheduler_destroy(so);
+    }
 
     /* Corrupt saved .tckp header version from 2 -> 1 (recomputing valid v1 header SHA-256!)
      * and verify cold scheduler s3 cleanly REJECTS legacy v1 format and still matches parity. */
