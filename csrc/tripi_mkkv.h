@@ -50,6 +50,9 @@ extern "C" {
 #define TRIPI_MKKV_STACK_HEAD_DIM          1024u
 #define TRIPI_MKKV_MLA_B512_ROT_DIM        512u
 #define TRIPI_MKKV_MLA_B512_HEAD_DIM       576u
+#ifndef TRIPI_MKKV_MAX_ROPE_DELTA_POS
+#define TRIPI_MKKV_MAX_ROPE_DELTA_POS      9007199254740991LL /* 2^53 - 1 exact IEEE-754 FP64 bound */
+#endif
 
 static inline int tripi_mkkv_parse_strict_positive_size_env(const char *env_name,
                                                             const char *raw,
@@ -428,6 +431,15 @@ int tripi_mkkv_dequant_layers_to_f16_atomic(const TriPiMkkvParsed *p,
  * Returns 0 on success, -1 on invalid arguments. */
 int tripi_mkkv_rebase_proportional_rope_f32(float *keys, size_t n_vecs, int head_dim,
                                             int rope_dim, double rope_base, int64_t delta_pos);
+
+/* In-place MLA k_pe-only RoPE rebase on [n_vecs, head_dim] FP32 latent rows [c_kv | k_pe].
+ * Leaves the NoPE c_kv prefix [0 .. head_dim - rope_dim) bit-for-bit untouched and rotates
+ * strictly the trailing k_pe slice [head_dim - rope_dim .. head_dim) with denominator rope_dim
+ * (neox_style=false: DeepSeek NORM pairs (2j, 2j+1); neox_style=true: NeoX split-half pairs).
+ * Atomic on error. Returns 0 on success, -1 on invalid/non-finite/overflow. */
+int tripi_mkkv_rebase_mla_kpe_rope_f32(float *keys, size_t n_vecs, int head_dim,
+                                       int rope_dim, double rope_base, int64_t delta_pos,
+                                       bool neox_style);
 
 /* Canonical orthonormal self-inverse FP64 Sylvester FWHT helpers (MKKV-v2.md §5.4).
  * Buffers must be identical (in_f32 == out_f32, atomic on error) or non-overlapping.

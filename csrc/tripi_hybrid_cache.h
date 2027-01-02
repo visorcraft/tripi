@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "tripi_hash.h"
@@ -37,6 +38,13 @@ extern "C" {
 #define TRIPI_HYBRID_FLAG_RECURRENT_BF16   0x0004u
 #define TRIPI_HYBRID_GROUP_SIZE            32u
 #define TRIPI_HYBRID_MAX_PAGE_BYTES        (256u * 1024u * 1024u)
+#if SIZE_MAX > 0xFFFFFFFFu
+#define TRIPI_HYBRID_HARD_MAX_BLOB_BYTES    ((size_t)(2ULL * 1024ULL * 1024ULL * 1024ULL))
+#define TRIPI_HYBRID_HARD_MAX_DECODED_BYTES ((size_t)(8ULL * 1024ULL * 1024ULL * 1024ULL))
+#else
+#define TRIPI_HYBRID_HARD_MAX_BLOB_BYTES    TRIPI_HYBRID_MAX_PAGE_BYTES
+#define TRIPI_HYBRID_HARD_MAX_DECODED_BYTES ((size_t)(512u * 1024u * 1024u))
+#endif
 #define TRIPI_HYBRID_HANDLE_MAX_LEN        64u
 #define TRIPI_HYBRID_TENANT_MAX_LEN        63u
 #define TRIPI_HYBRID_CACHE_DEFAULT_MAX_BYTES   (128u * 1024u * 1024u)
@@ -156,6 +164,151 @@ typedef struct TriPiHybridEntry TriPiHybridPageRef;
 /* ---- Shared pure-C11 header-inline v1/v2 codec & security helpers ----
  * Header-inline so libtripi_runtime_int (CHSP), libtripi_v4 (MHSP), and server
  * modules share identical normative math with zero extra DSO exports and zero -lm dependency. */
+
+static inline int tripi_hybrid_parse_strict_positive_size_env(const char *env_name,
+                                                              const char *raw,
+                                                              size_t hard_max,
+                                                              size_t *out,
+                                                              char *err,
+                                                              size_t err_cap) {
+    if (!raw || !out) return -1;
+    if (raw[0] == '\0') {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "invalid %s='': expected positive integer byte count", env_name);
+        }
+        return -1;
+    }
+    uint64_t acc = 0u;
+    for (const unsigned char *p = (const unsigned char *)raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            if (err && err_cap > 0u) {
+                snprintf(err, err_cap, "invalid %s='%s': expected positive decimal integer", env_name, raw);
+            }
+            return -1;
+        }
+        uint64_t d = (uint64_t)(*p - '0');
+        if (acc > ((uint64_t)hard_max - d) / 10u) {
+            if (err && err_cap > 0u) {
+                snprintf(err, err_cap, "invalid %s='%s': exceeds hard limit %zu bytes",
+                         env_name, raw, hard_max);
+            }
+            return -1;
+        }
+        acc = acc * 10u + d;
+    }
+    if (acc == 0u || acc > (uint64_t)hard_max) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "invalid %s='%s': must be in 1..=%zu bytes",
+                     env_name, raw, hard_max);
+        }
+        return -1;
+    }
+    *out = (size_t)acc;
+    return 0;
+}
+
+static inline int tripi_hybrid_resolve_byte_limit_envs(const char *primary_env,
+                                                       const char *compat_env,
+                                                       size_t default_val,
+                                                       size_t hard_max,
+                                                       size_t *out,
+                                                       char *err,
+                                                       size_t err_cap) {
+    if (!out) return -1;
+    const char *v1 = primary_env ? getenv(primary_env) : NULL;
+    const char *v2 = compat_env ? getenv(compat_env) : NULL;
+    size_t p1 = 0u, p2 = 0u;
+    bool has1 = false, has2 = false;
+    if (v1 != NULL) {
+        if (tripi_hybrid_parse_strict_positive_size_env(primary_env, v1, hard_max, &p1, err, err_cap) != 0) {
+            return -1;
+        }
+        has1 = true;
+    }
+    if (v2 != NULL) {
+        if (tripi_hybrid_parse_strict_positive_size_env(compat_env, v2, hard_max, &p2, err, err_cap) != 0) {
+            return -1;
+        }
+        has2 = true;
+    }
+    if (has1 && has2 && p1 != p2) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap, "conflicting byte limit env vars %s=%zu and %s=%zu",
+                     primary_env, p1, compat_env, p2);
+        }
+        return -1;
+    }
+    *out = has1 ? p1 : (has2 ? p2 : default_val);
+    return 0;
+}
+
+static inline int tripi_hybrid_resolve_max_blob_bytes(size_t *out, char *err, size_t err_cap) {
+    return tripi_hybrid_resolve_byte_limit_envs(
+        "TRIPI_MKKV_MAX_BLOB_BYTES",
+        "MONGRELKV_MAX_BLOB_BYTES",
+        (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES,
+        TRIPI_HYBRID_HARD_MAX_BLOB_BYTES,
+        out,
+        err,
+        err_cap);
+}
+
+static inline int tripi_hybrid_resolve_max_decoded_bytes(size_t *out, char *err, size_t err_cap) {
+    return tripi_hybrid_resolve_byte_limit_envs(
+        "TRIPI_MKKV_MAX_DECODED_BYTES",
+        "MONGRELKV_MAX_DECODED_BYTES",
+        (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES,
+        TRIPI_HYBRID_HARD_MAX_DECODED_BYTES,
+        out,
+        err,
+        err_cap);
+}
+
+static inline int tripi_hybrid_check_blob_cap(uint64_t blob_bytes,
+                                              size_t max_blob,
+                                              const char *ctx,
+                                              char *err,
+                                              size_t err_cap) {
+    if (blob_bytes <= (uint64_t)max_blob) return 0;
+    const char *lbl = (ctx && ctx[0]) ? ctx : "hybrid page";
+    if (err && err_cap > 0u) {
+        if (blob_bytes > (uint64_t)TRIPI_HYBRID_HARD_MAX_BLOB_BYTES) {
+            snprintf(err, err_cap,
+                     "%s: blob size %llu exceeds max blob bytes %zu (exceeds hard maximum %zu bytes)",
+                     lbl, (unsigned long long)blob_bytes, max_blob,
+                     (size_t)TRIPI_HYBRID_HARD_MAX_BLOB_BYTES);
+        } else {
+            snprintf(err, err_cap,
+                     "%s: blob size %llu exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %llu to override)",
+                     lbl, (unsigned long long)blob_bytes, max_blob,
+                     (unsigned long long)blob_bytes);
+        }
+    }
+    return -1;
+}
+
+static inline int tripi_hybrid_check_decoded_cap(uint64_t decoded_bytes,
+                                                 size_t max_decoded,
+                                                 const char *ctx,
+                                                 char *err,
+                                                 size_t err_cap) {
+    if (decoded_bytes <= (uint64_t)max_decoded) return 0;
+    const char *lbl = (ctx && ctx[0]) ? ctx : "hybrid page";
+    if (err && err_cap > 0u) {
+        if (decoded_bytes > (uint64_t)TRIPI_HYBRID_HARD_MAX_DECODED_BYTES) {
+            snprintf(err, err_cap,
+                     "%s: expanded FP32 size %llu exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                     lbl, (unsigned long long)decoded_bytes, max_decoded,
+                     (size_t)TRIPI_HYBRID_HARD_MAX_DECODED_BYTES);
+        } else {
+            snprintf(err, err_cap,
+                     "%s: expanded FP32 size %llu exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %llu to override)",
+                     lbl, (unsigned long long)decoded_bytes, max_decoded,
+                     (unsigned long long)decoded_bytes);
+        }
+    }
+    return -1;
+}
 
 static inline bool tripi_hybrid_ct_eq32(const uint8_t a[32], const uint8_t b[32]) {
     volatile uint8_t diff = 0u;

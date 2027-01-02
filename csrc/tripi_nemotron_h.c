@@ -3434,6 +3434,11 @@ static int nh_chsp_layout(const NhChspGeom *g, size_t n_pos, size_t pc_len, size
 
 static int nh_chsp_total_bytes(const NhChspLayout *lay, size_t *out_total,
                                char *err, size_t err_cap) {
+    size_t max_blob = 0u, max_decoded = 0u;
+    if (tripi_hybrid_resolve_max_blob_bytes(&max_blob, err, err_cap) != 0 ||
+        tripi_hybrid_resolve_max_decoded_bytes(&max_decoded, err, err_cap) != 0) {
+        return -1;
+    }
     size_t header = 0u, total = 0u, expanded_total = 0u;
     if (nh_chsp_add_size((size_t)TRIPI_HYBRID_ENVELOPE_BYTES, lay->family_header_bytes, &header) != 0 ||
         nh_chsp_add_size(header, lay->payload_bytes, &total) != 0 ||
@@ -3441,9 +3446,10 @@ static int nh_chsp_total_bytes(const NhChspLayout *lay, size_t *out_total,
         nh_set_err(err, err_cap, "CHSP: page length overflow");
         return -1;
     }
-    if (total > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES ||
-        expanded_total > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        nh_set_err(err, err_cap, "CHSP: page exceeds the 256 MiB transport ceiling");
+    if (tripi_hybrid_check_blob_cap((uint64_t)total, max_blob, "CHSP", err, err_cap) != 0) {
+        return -1;
+    }
+    if (tripi_hybrid_check_decoded_cap((uint64_t)expanded_total, max_decoded, "CHSP", err, err_cap) != 0) {
         return -1;
     }
     *out_total = total;
@@ -3726,8 +3732,11 @@ static int nh_chsp_parse_and_check(const TriPiNemotronH *m,
         nh_set_err(err, err_cap, "CHSP: page shorter than the 152-byte common envelope");
         return -1;
     }
-    if (len > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        nh_set_err(err, err_cap, "CHSP: page exceeds the 256 MiB transport ceiling");
+    size_t max_blob = 0u;
+    if (tripi_hybrid_resolve_max_blob_bytes(&max_blob, err, err_cap) != 0) {
+        return -1;
+    }
+    if (tripi_hybrid_check_blob_cap((uint64_t)len, max_blob, "CHSP", err, err_cap) != 0) {
         return -1;
     }
     if (memcmp(buf, "CHSP", 4u) != 0) {
@@ -3748,8 +3757,7 @@ static int nh_chsp_parse_and_check(const TriPiNemotronH *m,
         nh_set_err(err, err_cap, "CHSP: header_bytes + payload_bytes does not equal the page length");
         return -1;
     }
-    if (declared > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        nh_set_err(err, err_cap, "CHSP: declared page length exceeds the 256 MiB transport ceiling");
+    if (tripi_hybrid_check_blob_cap(declared, max_blob, "CHSP", err, err_cap) != 0) {
         return -1;
     }
 

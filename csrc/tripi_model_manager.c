@@ -170,9 +170,8 @@ uint32_t tripi_model_spec_default_domains(const TriPiCatalogModelSpec *spec) {
                 spec->gpu_head_frac > 0.0f) {
                 d |= TRIPI_LEASE_DEV_GPU_HEAD;
             }
-            if ((spec->role == TRIPI_MODEL_ROLE_VISION ||
-                 (spec->mmproj_path && spec->mmproj_path[0])) &&
-                spec->gpu_head_policy != TRIPI_POLICY_OFF) {
+            if (spec->role == TRIPI_MODEL_ROLE_VISION ||
+                (spec->mmproj_path && spec->mmproj_path[0])) {
                 d |= TRIPI_LEASE_DEV_GPU_VISION;
             }
             if (spec->role == TRIPI_MODEL_ROLE_IMAGE &&

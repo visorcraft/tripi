@@ -1062,6 +1062,65 @@ static void test_v2_and_kv_finiteness_conformance(void) {
                   "CHSP validate rejects layer_pattern count mismatch");
             free(mut);
         }
+
+        /* 5. Cross-engine parity fix 1c: CHSP env-backed byte caps, blob-before-decoded priority,
+         *    exact minimum override hints, and fail-closed invalid env rejection. */
+        {
+            unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+            unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+            unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES");
+            unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+
+            char err[256] = {0};
+            char small_s[32], min_blob_s[64], exact_s[32];
+            snprintf(small_s, sizeof(small_s), "%zu", v1_len - 1u);
+            snprintf(min_blob_s, sizeof(min_blob_s), "at least %zu", v1_len);
+            snprintf(exact_s, sizeof(exact_s), "%zu", v1_len);
+
+            /* Blob cap tighter than v1_len + decoded cap=16 -> blob cap MUST fire FIRST */
+            setenv("MONGRELKV_MAX_BLOB_BYTES", small_s, 1);
+            setenv("MONGRELKV_MAX_DECODED_BYTES", "16", 1);
+
+            uint8_t *out_buf = (uint8_t *)malloc(v1_len);
+            size_t out_len = 0u;
+            CHECK(tripi_nh_chsp_serialize_ex(m, TRIPI_HYBRID_RECURRENT_FP32, mfp, tfp, afp, psha,
+                                             k_contract, k_pattern,
+                                             out_buf, v1_len, &out_len, err, sizeof(err)) < 0 &&
+                  strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL &&
+                  strstr(err, min_blob_s) != NULL,
+                  "CHSP serialize blob-before-decoded priority & exact min hint");
+
+            err[0] = '\0';
+            CHECK(tripi_nh_chsp_validate(m, v1_page, v1_len, mfp, tfp, afp, err, sizeof(err)) != 0 &&
+                  strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL &&
+                  strstr(err, min_blob_s) != NULL,
+                  "CHSP validate blob-before-decoded priority & exact min hint");
+
+            /* Relax blob cap to exact v1_len while decoded cap stays 16 -> decoded cap fires with exact hint */
+            setenv("MONGRELKV_MAX_BLOB_BYTES", exact_s, 1);
+            err[0] = '\0';
+            CHECK(tripi_nh_chsp_validate(m, v1_page, v1_len, mfp, tfp, afp, err, sizeof(err)) != 0 &&
+                  strstr(err, "MONGRELKV_MAX_DECODED_BYTES") != NULL &&
+                  strstr(err, "at least ") != NULL,
+                  "CHSP validate decoded cap emits exact min hint");
+
+            /* Invalid env rejected fail-closed */
+            setenv("MONGRELKV_MAX_BLOB_BYTES", "not_a_number", 1);
+            CHECK(tripi_nh_chsp_validate(m, v1_page, v1_len, mfp, tfp, afp, err, sizeof(err)) != 0,
+                  "CHSP validate fails closed on invalid MONGRELKV_MAX_BLOB_BYTES");
+
+            /* Adequate caps succeed */
+            setenv("MONGRELKV_MAX_BLOB_BYTES", exact_s, 1);
+            setenv("MONGRELKV_MAX_DECODED_BYTES", "1048576", 1);
+            CHECK(tripi_nh_chsp_validate(m, v1_page, v1_len, mfp, tfp, afp, err, sizeof(err)) == 0,
+                  "CHSP validate succeeds when env caps cover blob and decoded bytes");
+
+            free(out_buf);
+            unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+            unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+            unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES");
+            unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+        }
         free(v1_page);
         if (m) tripi_nh_close(m);
     }

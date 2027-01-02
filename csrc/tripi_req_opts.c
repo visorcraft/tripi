@@ -946,6 +946,12 @@ static void hash_ctx_core_v2(TriPiSha256 *h,
 
     hash_u64_le(h, opts ? opts->state_option_flags : 0ULL);
     hash_str_lp(h, (opts && opts->state_options_digest) ? opts->state_options_digest : "");
+
+    /* Prompt-cache salt isolation for nonzero captured_token_origin (zero preserves exact v2 hashes). */
+    if (id && id->captured_token_origin != 0) {
+        hash_u8(h, 0x4Fu);
+        hash_u64_le(h, (uint64_t)id->captured_token_origin);
+    }
 }
 
 int tripi_req_opts_hash_ctx_key_v2(const TriPiEngineInfo *info,

@@ -18,12 +18,13 @@
 extern "C" {
 #endif
 
-#define TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES   (128u * 1024u * 1024u)
+#define TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES   (512u * 1024u * 1024u)
 #define TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES 64u
 #define TRIPI_MKKV_HYDRATED_DEFAULT_MAX_BYTES   (512u * 1024u * 1024u)
 #define TRIPI_MKKV_HYDRATED_DEFAULT_MAX_ENTRIES 16u
 #define TRIPI_MKKV_PATH_META_DEFAULT_MAX_ENTRIES 1024u
 #define TRIPI_MKKV_PATH_MAX_LEN                 4096u
+#define TRIPI_MKKV_MAX_MANIFEST_BYTES           (1024u * 1024u)
 #define TRIPI_MKKV_CACHE_HANDLE_MAX_LEN      64u
 #define TRIPI_MKKV_CACHE_TENANT_MAX_LEN      63u
 #define TRIPI_MKKV_CACHE_DOC_ID_MAX_LEN      128u
@@ -73,6 +74,7 @@ typedef struct TriPiMkkvCtxCompatInput {
     int32_t            global_kv_ring;           /* global KV ring capacity (0 if unspecified) */
     int32_t            rope_dim;                 /* proportional RoPE dim (even, >= 0) */
     double             rope_base;                /* proportional RoPE base (0.0 or finite > 1.0) */
+    int64_t            captured_token_origin;    /* >= 0; MUST be 0 for ZERO_OFFSET_EXACT */
 } TriPiMkkvCtxCompatInput;
 
 /* Optional immutable provenance metadata attached to a resident MKKV cache entry.
@@ -129,12 +131,13 @@ typedef struct TriPiMkkvCacheEntry {
 
 /* Immutable hydrated FP16 layer slice inside a TriPiMkkvHydratedPage. */
 typedef struct TriPiMkkvHydratedLayer {
-    uint16_t  layer_id;
-    uint16_t  head_dim;
-    bool      is_global;
-    uint16_t *k_f16;       /* [n_tokens * n_kv_heads * head_dim] contiguous FP16 */
-    uint16_t *v_f16;       /* [n_tokens * n_kv_heads * head_dim] contiguous FP16 */
-    size_t    layer_bytes; /* bytes per K (== bytes per V) */
+    uint16_t        layer_id;
+    uint16_t        head_dim;
+    bool            is_global;
+    TriPiMkkvQuant  quant;
+    uint16_t       *k_f16;       /* [n_tokens * n_kv_heads * head_dim] contiguous FP16 */
+    uint16_t       *v_f16;       /* [n_tokens * n_kv_heads * head_dim] contiguous FP16 */
+    size_t          layer_bytes; /* bytes per K (== bytes per V) */
 } TriPiMkkvHydratedLayer;
 
 /* Tenant-isolated, refcounted, immutable hydrated FP16 page (validated + dequantized +
@@ -497,6 +500,9 @@ typedef struct {
 } TriPiMkkvCacheStats;
 
 void tripi_mkkv_cache_stats(TriPiMkkvCache *cache, TriPiMkkvCacheStats *out);
+
+/* Return configured maximum compressed cache byte capacity (0 if cache is NULL). */
+size_t tripi_mkkv_cache_max_bytes(TriPiMkkvCache *cache);
 
 #ifdef __cplusplus
 }

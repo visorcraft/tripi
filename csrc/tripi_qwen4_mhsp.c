@@ -505,13 +505,19 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
         return -1;
     }
 
+    size_t max_blob = 0u, max_decoded = 0u;
+    if (tripi_hybrid_resolve_max_blob_bytes(&max_blob, err, cap) != 0 ||
+        tripi_hybrid_resolve_max_decoded_bytes(&max_decoded, err, cap) != 0) {
+        return -1;
+    }
     uint64_t total = (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
     uint64_t expanded_total = (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
     if (mhsp_add(total, payload, &total) != 0 ||
         mhsp_add(expanded_total, expanded_payload, &expanded_total) != 0) goto overflow;
-    if (total > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES ||
-        expanded_total > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        mhsp_err(err, cap, "page exceeds the 256 MiB ceiling");
+    if (tripi_hybrid_check_blob_cap(total, max_blob, "MHSP", err, cap) != 0) {
+        return -1;
+    }
+    if (tripi_hybrid_check_decoded_cap(expanded_total, max_decoded, "MHSP", err, cap) != 0) {
         return -1;
     }
     if (gdn_wire_out) *gdn_wire_out = gdn_wire;
@@ -715,8 +721,12 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         mhsp_err(err, cap, "null page or expectation");
         return -1;
     }
-    if (len > (size_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        mhsp_err(err, cap, "page exceeds the 256 MiB ceiling");
+    size_t max_blob = 0u, max_decoded = 0u;
+    if (tripi_hybrid_resolve_max_blob_bytes(&max_blob, err, cap) != 0 ||
+        tripi_hybrid_resolve_max_decoded_bytes(&max_decoded, err, cap) != 0) {
+        return -1;
+    }
+    if (tripi_hybrid_check_blob_cap((uint64_t)len, max_blob, "MHSP", err, cap) != 0) {
         return -1;
     }
 
@@ -886,8 +896,12 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         mhsp_err(err, cap, "MHSP aggregate payload size overflow");
         goto fail;
     }
-    if ((uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES + exp_v1 > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-        mhsp_err(err, cap, "expanded MHSP FP32 size exceeds the 256 MiB ceiling");
+    uint64_t exp_total_v1 = 0u;
+    if (mhsp_add((uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES, exp_v1, &exp_total_v1) != 0) {
+        mhsp_err(err, cap, "MHSP expanded size overflow");
+        goto fail;
+    }
+    if (tripi_hybrid_check_decoded_cap(exp_total_v1, max_decoded, "MHSP", err, cap) != 0) {
         goto fail;
     }
     if (exp_wire != (uint64_t)pg->env.payload_bytes) {

@@ -52,6 +52,42 @@ unsigned char *tripi_stbi_load_from_memory(const unsigned char *buffer, int len,
     return stbi_load_from_memory(buffer, len, x, y, channels_in_file, desired_channels);
 }
 
+#define MM_MAX_IMG_DIM 16384
+
+unsigned char *tripi_mm_decode_rgb8_memory(const unsigned char *raw, size_t raw_len,
+                                           int *out_w, int *out_h,
+                                           char *err_buf, size_t err_cap) {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (!raw || raw_len == 0u || raw_len > (size_t)INT_MAX) {
+        if (err_buf && err_cap > 0u) snprintf(err_buf, err_cap, "empty or oversized image payload");
+        return NULL;
+    }
+    int info_w = 0, info_h = 0, info_c = 0;
+    int has_info = stbi_info_from_memory(raw, (int)raw_len, &info_w, &info_h, &info_c);
+    int want_ch = (!has_info || info_c == 2 || info_c == 4) ? 4 : 3;
+
+    int iw = 0, ih = 0, ic = 0;
+    stbi_uc *rgb = tripi_stbi_load_from_memory(raw, (int)raw_len, &iw, &ih, &ic, want_ch);
+    if (!rgb || iw <= 0 || ih <= 0 || iw > MM_MAX_IMG_DIM || ih > MM_MAX_IMG_DIM) {
+        if (rgb) tripi_stbi_image_free(rgb);
+        if (err_buf && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "failed to decode image (%s)",
+                     tripi_stbi_failure_reason() ? tripi_stbi_failure_reason() : "corrupt");
+        }
+        return NULL;
+    }
+    if (want_ch == 4) {
+        /* Composite transparent/translucent inputs (RGBA, LA, PNG tRNS, GIF) onto white
+         * (255,255,255) so transparent backgrounds never turn solid black on Gemma-4/ViTs.
+         * Opaque pixels (a == 255) copy RGB verbatim in-place. */
+        tripi_mm_composite_rgba_white_inplace(rgb, (size_t)iw * (size_t)ih);
+    }
+    if (out_w) *out_w = iw;
+    if (out_h) *out_h = ih;
+    return rgb;
+}
+
 void tripi_stbi_image_free(void *retval_from_stbi_load) {
     stbi_image_free(retval_from_stbi_load);
 }
@@ -62,7 +98,6 @@ const char *tripi_stbi_failure_reason(void) {
 
 #define MM_CACHE_SLOTS 16
 #define MM_PIPE_SLOTS  3
-#define MM_MAX_IMG_DIM 16384
 
 static void set_err(char *buf, size_t cap, const char *fmt, ...) {
     if (!buf || cap == 0) return;
@@ -1850,14 +1885,9 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
 
     if (mm_cache_lookup(mm, key_hex, out)) return 0;
 
-    int iw = 0, ih = 0, ic = 0;
-    stbi_uc *rgb = tripi_stbi_load_from_memory(raw, (int)raw_len, &iw, &ih, &ic, 3);
-    if (!rgb || iw <= 0 || ih <= 0 || iw > MM_MAX_IMG_DIM || ih > MM_MAX_IMG_DIM) {
-        if (rgb) tripi_stbi_image_free(rgb);
-        set_err(err_buf, err_cap, "failed to decode image (%s)",
-                tripi_stbi_failure_reason() ? tripi_stbi_failure_reason() : "corrupt");
-        return -EINVAL;
-    }
+    int iw = 0, ih = 0;
+    stbi_uc *rgb = tripi_mm_decode_rgb8_memory(raw, raw_len, &iw, &ih, err_buf, err_cap);
+    if (!rgb) return -EINVAL;
 
     int rc = tripi_mm_encode_rgb8(mm, rgb, iw, ih, iw * 3, auto_aspect ? 0 : tw, auto_aspect ? 0 : th,
                                   out, err_buf, err_cap);

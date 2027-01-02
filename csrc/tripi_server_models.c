@@ -769,6 +769,12 @@ static void *sm_mm_load_with_domains(const TriPiCatalogModelSpec *spec,
     }
     if (rt->supports_mkkv && !rt->mkkv_cache) {
         size_t mb = sm->cfg.mkkv_max_bytes ? sm->cfg.mkkv_max_bytes : TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES;
+        if (mb == TRIPI_MKKV_CACHE_DEFAULT_MAX_BYTES) {
+            size_t env_blob_cap = 0u;
+            if (tripi_mkkv_resolve_max_blob_bytes(&env_blob_cap, NULL, 0u) == 0 && env_blob_cap > mb) {
+                mb = env_blob_cap;
+            }
+        }
         size_t me = sm->cfg.mkkv_max_entries ? sm->cfg.mkkv_max_entries : TRIPI_MKKV_CACHE_DEFAULT_MAX_ENTRIES;
         rt->mkkv_cache = tripi_mkkv_cache_create(mb, me);
         if (!rt->mkkv_cache) {

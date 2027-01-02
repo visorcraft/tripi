@@ -3009,8 +3009,43 @@ static void run_p10b_mkkv_attn_sculpt_e2e_suite(const char *gguf_path) {
               "E3 baseline omits sculpt fields from tripi_stats");
         CHECK(atomic_load(&g4->set_sculpt_calls) == 0 && atomic_load(&g4->update_bias_calls) == 0,
               "E3 baseline makes zero sculpt calls");
+        if (r.body) {
+            TriPiJson *je3 = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+            const TriPiJson *usg = je3 ? tripi_json_get(je3, "usage") : NULL;
+            const TriPiJson *ptd = usg ? tripi_json_get(usg, "prompt_tokens_details") : NULL;
+            CHECK(ptd != NULL && tripi_json_get_i64(ptd, "cached_tokens", 0) == 200,
+                  "E3 non-stream MKKV reports usage.prompt_tokens_details.cached_tokens == 200 (body=%s)",
+                  r.body);
+            tripi_json_free(je3);
+        }
         http_resp_free(&r);
     }
+
+    /* E3b. Cross-engine parity fix 4b: streaming include_usage on BOTH /v1/chat/completions
+     * AND /v1/completions emits usage.prompt_tokens_details.cached_tokens == 200 + tripi_stats + mongrel_kv_injected. */
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
+                           "{\"model\":\"g4-p10b\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}],"
+                           "\"max_tokens\":16,\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+                           "\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\"}",
+                           &r) == 0 && r.status == 200 && r.body != NULL &&
+          strstr(r.body, "\"mongrel_kv_injected\":true") != NULL &&
+          strstr(r.body, "\"cached_tokens\":200") != NULL,
+          "E3b SSE /v1/chat/completions MKKV include_usage reports cached_tokens=200 (status=%d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
+
+    CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/completions", NULL,
+                           "{\"model\":\"g4-p10b\",\"prompt\":\"q\","
+                           "\"max_tokens\":16,\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+                           "\"include_tripi_stats\":true,\"mongrel_kv_page_handle\":\"page_p10b\"}",
+                           &r) == 0 && r.status == 200 && r.body != NULL &&
+          strstr(r.body, "\"object\":\"text_completion\"") != NULL &&
+          strstr(r.body, "\"mongrel_kv_injected\":true") != NULL &&
+          strstr(r.body, "\"tripi_stats\":{") != NULL &&
+          strstr(r.body, "\"cached_tokens\":200") != NULL,
+          "E3b SSE /v1/completions MKKV include_usage emits text_completion usage cached_tokens=200 + tripi_stats (status=%d body=%s)",
+          r.status, r.body ? r.body : "");
+    http_resp_free(&r);
 
     /* E4. Full p10b non-streaming + SSE streaming + nonzero pos_offset + zero cross-request bleed */
     const char *p10b_sculpt_json =
@@ -6090,24 +6125,32 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
             if (r.body) {
                 TriPiJson *jc = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
                 const TriPiJson *ts = jc ? tripi_json_get(jc, "tripi_stats") : NULL;
+                const TriPiJson *usg = jc ? tripi_json_get(jc, "usage") : NULL;
+                const TriPiJson *ptd = usg ? tripi_json_get(usg, "prompt_tokens_details") : NULL;
                 CHECK(ts != NULL && tripi_json_get_bool(ts, "hybrid_state_restored", false) == true,
                       "Q %s non-stream tripi_stats.hybrid_state_restored == true", fams[fi][0]);
+                CHECK(ptd != NULL && tripi_json_get_i64(ptd, "cached_tokens", 0) > 0,
+                      "Q %s non-stream usage.prompt_tokens_details.cached_tokens > 0 (body=%s)",
+                      fams[fi][0], r.body);
                 tripi_json_free(jc);
             }
             http_resp_free(&r);
 
-            /* 4. Streaming SSE chat continuation -> emits tripi_stats.hybrid_state_restored=true */
+            /* 4. Streaming SSE chat continuation -> emits tripi_stats.hybrid_state_restored=true + cached_tokens > 0 */
             snprintf(chat_req, sizeof(chat_req),
                      "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
                      "\"hybrid_state_page_handle\":\"%s\","
                      "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
-                     "\"max_tokens\":4,\"stream\":true,\"include_tripi_stats\":true}",
+                     "\"max_tokens\":4,\"stream\":true,\"stream_options\":{\"include_usage\":true},"
+                     "\"include_tripi_stats\":true}",
                      fams[fi][4], fams[fi][5]);
             CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, chat_req, &r) == 0 &&
                   r.status == 200 && r.body &&
-                  strstr(r.body, "\"hybrid_state_restored\":true") != NULL,
-                  "Q %s SSE stream emits tripi_stats.hybrid_state_restored=true (status=%d)",
-                  fams[fi][0], r.status);
+                  strstr(r.body, "\"hybrid_state_restored\":true") != NULL &&
+                  strstr(r.body, "\"cached_tokens\":") != NULL &&
+                  strstr(r.body, "\"cached_tokens\":0") == NULL,
+                  "Q %s SSE stream emits tripi_stats.hybrid_state_restored=true & cached_tokens > 0 (status=%d body=%s)",
+                  fams[fi][0], r.status, r.body ? r.body : "");
             http_resp_free(&r);
 
             /* 4b. Fail-closed security invariants: thinking/reasoning, FIM, MKKV mutual exclusion,

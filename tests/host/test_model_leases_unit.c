@@ -1946,6 +1946,51 @@ static void test_p3a_per_domain_eviction_auto_fallback_and_destroy_leak(void) {
     printf("ok (10) Phase 3A-3 per-domain resolution, disjoint coexistence, per-domain LRU, AUTO->CPU fallback, CPU metric hygiene & zero-leak destroy\n");
 }
 
+static void test_vision_gpu_default_domains(void) {
+    /* Cross-engine parity fix 4f: mmproj_path must reserve TRIPI_LEASE_DEV_GPU_VISION
+     * on AUTO/GPU policies even when gpu_head_policy == TRIPI_POLICY_OFF, while still
+     * respecting CPU-only and NPU-only device policies. */
+    TriPiCatalogModelSpec s;
+
+    /* AUTO + mmproj + gpu_head=OFF -> GPU_VISION included, GPU_HEAD excluded */
+    memset(&s, 0, sizeof(s));
+    s.device_policy   = TRIPI_DEV_POLICY_AUTO;
+    s.gpu_head_policy = TRIPI_POLICY_OFF;
+    s.mmproj_path     = (char *)"/tmp/fake_mmproj.gguf";
+    uint32_t d_auto = tripi_model_spec_default_domains(&s);
+    CHECK((d_auto & TRIPI_LEASE_DEV_GPU_VISION) != 0u,
+          "AUTO + mmproj + gpu_head=OFF must include GPU_VISION (dom=0x%x)", d_auto);
+    CHECK((d_auto & TRIPI_LEASE_DEV_GPU_HEAD) == 0u,
+          "AUTO + mmproj + gpu_head=OFF must not include GPU_HEAD (dom=0x%x)", d_auto);
+
+    /* GPU + mmproj -> GPU_HEAD | GPU_VISION included */
+    s.device_policy = TRIPI_DEV_POLICY_GPU;
+    uint32_t d_gpu = tripi_model_spec_default_domains(&s);
+    CHECK((d_gpu & TRIPI_LEASE_DEV_GPU_VISION) != 0u && (d_gpu & TRIPI_LEASE_DEV_GPU_HEAD) != 0u,
+          "GPU + mmproj must include GPU_HEAD and GPU_VISION (dom=0x%x)", d_gpu);
+
+    /* CPU + mmproj -> strictly CPU */
+    s.device_policy = TRIPI_DEV_POLICY_CPU;
+    uint32_t d_cpu = tripi_model_spec_default_domains(&s);
+    CHECK(d_cpu == TRIPI_LEASE_DEV_CPU,
+          "CPU + mmproj must remain strictly CPU (dom=0x%x)", d_cpu);
+
+    /* NPU + mmproj -> strictly CPU|NPU (no GPU_VISION) */
+    s.device_policy = TRIPI_DEV_POLICY_NPU;
+    uint32_t d_npu = tripi_model_spec_default_domains(&s);
+    CHECK(d_npu == (TRIPI_LEASE_DEV_CPU | TRIPI_LEASE_DEV_NPU),
+          "NPU + mmproj must remain strictly CPU|NPU without GPU_VISION (dom=0x%x)", d_npu);
+
+    /* AUTO without mmproj + gpu_head=OFF -> no GPU_VISION */
+    s.device_policy = TRIPI_DEV_POLICY_AUTO;
+    s.mmproj_path   = NULL;
+    uint32_t d_nomm = tripi_model_spec_default_domains(&s);
+    CHECK((d_nomm & TRIPI_LEASE_DEV_GPU_VISION) == 0u,
+          "AUTO without mmproj must not include GPU_VISION (dom=0x%x)", d_nomm);
+
+    printf("ok (11) Vision GPU default domain decoupled from gpu_head_policy (4f)\n");
+}
+
 int main(void) {
     test_preload_and_unwind();
     test_coalesced_thundering_herd();
@@ -1957,6 +2002,7 @@ int main(void) {
     test_eight_thread_thousand_cycle_stress();
     test_edge_cases_and_overflow_checks();
     test_p3a_per_domain_eviction_auto_fallback_and_destroy_leak();
+    test_vision_gpu_default_domains();
 
     int fails = atomic_load(&g_failures);
     if (fails != 0) {

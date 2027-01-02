@@ -8,6 +8,7 @@
 
 #include "tripi_ckpt_transfer.h"
 #include "tripi_hybrid_cache.h"
+#include "tripi_mkkv.h"
 
 #include <limits.h>
 #include <math.h>
@@ -888,8 +889,21 @@ int tripi_ckpt_mkkv_v2_inspect(
         set_err(err_buf, err_cap, "MKKV v2 inspect: buffer NULL or shorter than 20-byte header");
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
-    if (len > (256u * 1024u * 1024u)) {
-        set_err(err_buf, err_cap, "MKKV v2 inspect: blob exceeds 256 MiB ceiling");
+    size_t max_blob = 0u, max_decoded = 0u;
+    if (tripi_mkkv_resolve_max_blob_bytes(&max_blob, err_buf, err_cap) != 0 ||
+        tripi_mkkv_resolve_max_decoded_bytes(&max_decoded, err_buf, err_cap) != 0) {
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (len > max_blob) {
+        if (len > TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
+            set_err(err_buf, err_cap,
+                    "MKKV v2 inspect: blob size %zu exceeds max blob bytes %zu (exceeds hard maximum %zu bytes)",
+                    len, max_blob, (size_t)TRIPI_MKKV_HARD_MAX_BLOB_BYTES);
+        } else {
+            set_err(err_buf, err_cap,
+                    "MKKV v2 inspect: blob size %zu exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %zu to override)",
+                    len, max_blob, len);
+        }
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
     if (memcmp(blob, "MKKV", 4u) != 0) {
@@ -913,7 +927,9 @@ int tripi_ckpt_mkkv_v2_inspect(
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
     const bool is_generic_global = (scope_id == 8u);
-    if (n_tokens == 0u || (is_generic_global ? (n_kv_heads == 0u) : (n_kv_heads != 2u))) {
+    const bool is_generic_mla    = (scope_id == 9u);
+    const bool is_generic        = (is_generic_global || is_generic_mla);
+    if (n_tokens == 0u || (is_generic ? (n_kv_heads == 0u) : (n_kv_heads != 2u))) {
         set_err(err_buf, err_cap, "MKKV v2 inspect: invalid n_tokens=%u or n_kv_heads=%u",
                 n_tokens, (unsigned)n_kv_heads);
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
@@ -921,10 +937,10 @@ int tripi_ckpt_mkkv_v2_inspect(
 
     const uint16_t *exp_ids = NULL;
     size_t exp_n_layers = 0u;
-    if (is_generic_global) {
+    if (is_generic) {
         if (n_layers == 0u || n_layers > 64u) {
-            set_err(err_buf, err_cap, "MKKV v2 inspect: generic_global n_layers %u must be in 1..=64",
-                    (unsigned)n_layers);
+            set_err(err_buf, err_cap, "MKKV v2 inspect: generic scope %u n_layers %u must be in 1..=64",
+                    (unsigned)scope_id, (unsigned)n_layers);
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
         exp_n_layers = (size_t)n_layers;
@@ -950,24 +966,19 @@ int tripi_ckpt_mkkv_v2_inspect(
         const uint8_t *d = blob + pos;
         uint16_t layer_id = rd_u16_le(d + 0u);
         uint16_t head_dim = rd_u16_le(d + 2u);
-        uint8_t  q_id     = d[4u]; /* 1=bf16, 2=int8_g32, 3=int4_g32 */
+        uint8_t  q_id     = d[4u]; /* 1=bf16, 2=int8_g32, 3=int4_g32, 4..7=FWHT v1.2.0 */
         uint8_t  l_gs     = d[5u];
         bool is_global = true;
-        if (is_generic_global) {
+        if (is_generic) {
             if (i > 0u && layer_id <= prev_layer_id) {
-                set_err(err_buf, err_cap, "MKKV v2 inspect: generic_global layer[%zu] id %u not strictly ascending",
+                set_err(err_buf, err_cap, "MKKV v2 inspect: generic layer[%zu] id %u not strictly ascending",
                         i, (unsigned)layer_id);
                 return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
             }
             prev_layer_id = layer_id;
             if (head_dim == 0u || d[6u] != 0u || d[7u] != 0u) {
-                set_err(err_buf, err_cap, "MKKV v2 inspect: generic_global layer %u invalid head_dim or reserved bytes",
+                set_err(err_buf, err_cap, "MKKV v2 inspect: generic layer %u invalid head_dim or reserved bytes",
                         (unsigned)layer_id);
-                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
-            }
-            if ((q_id == 2u || q_id == 3u) && (head_dim % 32u) != 0u) {
-                set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u head_dim %u not multiple of 32",
-                        (unsigned)layer_id, (unsigned)head_dim);
                 return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
             }
             is_global = true;
@@ -988,36 +999,86 @@ int tripi_ckpt_mkkv_v2_inspect(
         if (!is_global) has_local = true;
         if (layer_id < 64u) lmask |= (1ULL << layer_id);
 
-        uint8_t exp_gs = 0u;
+        const bool hd_pow2 = (head_dim >= 32u && head_dim <= (uint16_t)TRIPI_MKKV_FWHT_MAX_HEAD_DIM &&
+                              ((head_dim & (uint16_t)(head_dim - 1u)) == 0u));
         size_t elems = 0u, t = 0u;
         if (!checked_mul_sz((size_t)n_tokens, (size_t)n_kv_heads, &t) ||
             !checked_mul_sz(t, (size_t)head_dim, &elems)) {
             set_err(err_buf, err_cap, "MKKV v2 inspect: element count overflow");
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
-        uint64_t layer_fp32_kv = 0u;
-        if (!checked_mul_u64((uint64_t)elems, 8u, &layer_fp32_kv) ||
-            !checked_add_u64(expanded_fp32, layer_fp32_kv, &expanded_fp32) ||
-            expanded_fp32 > (256u * 1024u * 1024u)) {
-            set_err(err_buf, err_cap, "MKKV v2 inspect: expanded FP32 K+V exceeds 256 MiB ceiling");
+        uint64_t bytes_per_elem_fp32 = is_generic_mla ? 4u : 8u;
+        uint64_t layer_fp32 = 0u;
+        if (!checked_mul_u64((uint64_t)elems, bytes_per_elem_fp32, &layer_fp32) ||
+            !checked_add_u64(expanded_fp32, layer_fp32, &expanded_fp32)) {
+            set_err(err_buf, err_cap,
+                    "MKKV v2 inspect: expanded FP32 size overflow (exceeds hard maximum %zu bytes)",
+                    (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
-        size_t exp_data_len = 0u, exp_scale_len = 0u;
+
+        uint8_t exp_gs = 0u;
+        size_t exp_k_len = 0u, exp_v_len = 0u, exp_ks_len = 0u, exp_vs_len = 0u;
         if (q_id == 1u) {
             exp_gs = 0u;
-            qmask |= (1u << 0);
-            if (!checked_mul_sz(elems, 2u, &exp_data_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
-            exp_scale_len = 0u;
+            qmask |= TRIPI_MKKV_QUANT_MASK_BF16;
+            if (!checked_mul_sz(elems, 2u, &exp_k_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            exp_v_len  = is_generic_mla ? 0u : exp_k_len;
+            exp_ks_len = 0u;
+            exp_vs_len = 0u;
         } else if (q_id == 2u) {
+            if ((head_dim % 32u) != 0u) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u head_dim %u not multiple of 32",
+                        (unsigned)layer_id, (unsigned)head_dim);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
             exp_gs = 32u;
-            qmask |= (1u << 1);
-            exp_data_len = elems;
-            if (!checked_mul_sz(elems / 32u, 2u, &exp_scale_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            qmask |= TRIPI_MKKV_QUANT_MASK_INT8_G32;
+            exp_k_len = elems;
+            if (!checked_mul_sz(elems / 32u, 2u, &exp_ks_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            exp_v_len  = is_generic_mla ? 0u : exp_k_len;
+            exp_vs_len = is_generic_mla ? 0u : exp_ks_len;
         } else if (q_id == 3u) {
+            if ((head_dim % 32u) != 0u) {
+                set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u head_dim %u not multiple of 32",
+                        (unsigned)layer_id, (unsigned)head_dim);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
             exp_gs = 32u;
-            qmask |= (1u << 2);
-            exp_data_len = elems / 2u;
-            if (!checked_mul_sz(elems / 32u, 2u, &exp_scale_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            qmask |= TRIPI_MKKV_QUANT_MASK_INT4_G32;
+            exp_k_len = elems / 2u;
+            if (!checked_mul_sz(elems / 32u, 2u, &exp_ks_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            exp_v_len  = is_generic_mla ? 0u : exp_k_len;
+            exp_vs_len = is_generic_mla ? 0u : exp_ks_len;
+        } else if (q_id == 4u || q_id == 5u) {
+            if (is_generic_mla || !hd_pow2) {
+                set_err(err_buf, err_cap,
+                        "MKKV v2 inspect: layer %u quant_id %u invalid for scope %u / head_dim %u",
+                        (unsigned)layer_id, (unsigned)q_id, (unsigned)scope_id, (unsigned)head_dim);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            exp_gs = 32u;
+            qmask |= (q_id == 4u) ? TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT
+                                  : TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT;
+            exp_k_len = (q_id == 4u) ? elems : (elems / 2u);
+            exp_v_len = elems / 2u;
+            if (!checked_mul_sz(elems / 32u, 2u, &exp_ks_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            exp_vs_len = exp_ks_len;
+        } else if (q_id == 6u || q_id == 7u) {
+            bool ok_hd = (q_id == 6u) ? hd_pow2 : (head_dim == (uint16_t)TRIPI_MKKV_MLA_B512_HEAD_DIM);
+            if (!is_generic_mla || !ok_hd) {
+                set_err(err_buf, err_cap,
+                        "MKKV v2 inspect: layer %u quant_id %u invalid for scope %u / head_dim %u",
+                        (unsigned)layer_id, (unsigned)q_id, (unsigned)scope_id, (unsigned)head_dim);
+                return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            }
+            exp_gs = 32u;
+            qmask |= (q_id == 6u) ? TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT
+                                  : TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT_B512;
+            exp_k_len  = elems / 2u;
+            exp_v_len  = 0u;
+            if (!checked_mul_sz(elems / 32u, 2u, &exp_ks_len)) return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+            exp_vs_len = 0u;
         } else {
             set_err(err_buf, err_cap, "MKKV v2 inspect: invalid layer quant_id %u", (unsigned)q_id);
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
@@ -1032,8 +1093,8 @@ int tripi_ckpt_mkkv_v2_inspect(
         size_t v_len  = (size_t)rd_u32_le(d + 12u);
         size_t ks_len = (size_t)rd_u32_le(d + 16u);
         size_t vs_len = (size_t)rd_u32_le(d + 20u);
-        if (k_len != exp_data_len || v_len != exp_data_len ||
-            ks_len != exp_scale_len || vs_len != exp_scale_len) {
+        if (k_len != exp_k_len || v_len != exp_v_len ||
+            ks_len != exp_ks_len || vs_len != exp_vs_len) {
             set_err(err_buf, err_cap, "MKKV v2 inspect: layer %u payload/scale byte length mismatch",
                     (unsigned)layer_id);
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
@@ -1051,6 +1112,21 @@ int tripi_ckpt_mkkv_v2_inspect(
             return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
         }
         pos = next_pos;
+    }
+
+    if (expanded_fp32 > (uint64_t)max_decoded) {
+        if (expanded_fp32 > (uint64_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            set_err(err_buf, err_cap,
+                    "MKKV v2 inspect: expanded FP32 (%llu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                    (unsigned long long)expanded_fp32, max_decoded,
+                    (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            set_err(err_buf, err_cap,
+                    "MKKV v2 inspect: expanded FP32 (%llu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %llu to override)",
+                    (unsigned long long)expanded_fp32, max_decoded,
+                    (unsigned long long)expanded_fp32);
+        }
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
 
     if (pos != len) {
@@ -1086,8 +1162,12 @@ int tripi_ckpt_hybrid_page_inspect(
         set_err(err_buf, err_cap, "hybrid page inspect: buffer NULL or shorter than 152-byte envelope");
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
-    if (len > (256u * 1024u * 1024u)) {
-        set_err(err_buf, err_cap, "hybrid page inspect: page exceeds 256 MiB transport ceiling");
+    size_t max_blob = 0u, max_decoded = 0u;
+    if (tripi_hybrid_resolve_max_blob_bytes(&max_blob, err_buf, err_cap) != 0 ||
+        tripi_hybrid_resolve_max_decoded_bytes(&max_decoded, err_buf, err_cap) != 0) {
+        return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
+    }
+    if (tripi_hybrid_check_blob_cap((uint64_t)len, max_blob, "hybrid page inspect", err_buf, err_cap) != 0) {
         return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
     }
 
@@ -1255,8 +1335,7 @@ int tripi_ckpt_hybrid_page_inspect(
                 set_err(err_buf, err_cap, "CHSP inspect: derived payload size overflow");
                 return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
             }
-            if (exp_total_fp32 > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-                set_err(err_buf, err_cap, "CHSP inspect: expanded FP32 size exceeds 256 MiB ceiling");
+            if (tripi_hybrid_check_decoded_cap(exp_total_fp32, max_decoded, "CHSP inspect", err_buf, err_cap) != 0) {
                 return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
             }
             if (exp_wire != (uint64_t)payload_bytes) {
@@ -1468,8 +1547,7 @@ int tripi_ckpt_hybrid_page_inspect(
                 set_err(err_buf, err_cap, "MHSP inspect: aggregate payload size overflow");
                 return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
             }
-            if (exp_total_fp32 > (uint64_t)TRIPI_HYBRID_MAX_PAGE_BYTES) {
-                set_err(err_buf, err_cap, "MHSP inspect: expanded FP32 size exceeds 256 MiB ceiling");
+            if (tripi_hybrid_check_decoded_cap(exp_total_fp32, max_decoded, "MHSP inspect", err_buf, err_cap) != 0) {
                 return TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID;
             }
             if (exp_wire != (uint64_t)payload_bytes) {

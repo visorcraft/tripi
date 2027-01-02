@@ -1145,6 +1145,33 @@ static void test_v2_keys_and_disk_invalidation(void) {
         CHECK(strcmp(ck, c_null) != 0 && strcmp(pk, p_null) != 0, "renderer_digest partitions keys");
         tripi_req_opts_destroy(&o);
     }
+    /* Cross-engine parity fix 3e: nonzero captured_token_origin MUST partition both ctx_key
+     * and prefix_key, while captured_token_origin == 0 MUST preserve exact legacy v2 hashes. */
+    {
+        TriPiKeyIdentity id_o0 = id;
+        id_o0.captured_token_origin = 0;
+        TriPiKeyIdentity id_o64 = id;
+        id_o64.captured_token_origin = 64;
+        TriPiKeyIdentity id_o128 = id;
+        id_o128.captured_token_origin = 128;
+
+        char c_o0[TRIPI_SHA256_HEX], p_o0[TRIPI_SHA256_HEX];
+        char c_o64[TRIPI_SHA256_HEX], p_o64[TRIPI_SHA256_HEX];
+        char c_o128[TRIPI_SHA256_HEX], p_o128[TRIPI_SHA256_HEX];
+        CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &id_o0, NULL, c_o0) == 0, "ctx origin=0");
+        CHECK(tripi_req_opts_hash_prefix_key_v2(&info, &id_o0, NULL, toks, 20, p_o0) == 0, "pf origin=0");
+        CHECK(strcmp(c_o0, c_null) == 0 && strcmp(p_o0, p_null) == 0,
+              "captured_token_origin=0 preserves exact legacy v2 hashes");
+
+        CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &id_o64, NULL, c_o64) == 0, "ctx origin=64");
+        CHECK(tripi_req_opts_hash_prefix_key_v2(&info, &id_o64, NULL, toks, 20, p_o64) == 0, "pf origin=64");
+        CHECK(tripi_req_opts_hash_ctx_key_v2(&info, &id_o128, NULL, c_o128) == 0, "ctx origin=128");
+        CHECK(tripi_req_opts_hash_prefix_key_v2(&info, &id_o128, NULL, toks, 20, p_o128) == 0, "pf origin=128");
+        CHECK(strcmp(c_o64, c_null) != 0 && strcmp(p_o64, p_null) != 0,
+              "captured_token_origin=64 partitions ctx and prefix keys");
+        CHECK(strcmp(c_o64, c_o128) != 0 && strcmp(p_o64, p_o128) != 0,
+              "distinct captured_token_origin values produce distinct keys");
+    }
     {
         TriPiReqOptions o;
         tripi_req_opts_init_default(&o);

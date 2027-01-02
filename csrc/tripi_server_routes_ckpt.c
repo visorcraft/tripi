@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_server_routes_ckpt.h"
+#include "tripi_mkkv.h"
 
 #include <limits.h>
 #include <stdarg.h>
@@ -403,10 +404,17 @@ int tripi_server_ckpt_routes_init(
     st->require_tenant_match = cfg->require_tenant_match;
     st->max_age_ms           = cfg->max_age_ms;
     st->max_future_skew_ms   = cfg->max_future_skew_ms;
+    size_t max_body_cap = TRIPI_CKPT_ROUTES_MAX_BODY_CAP;
+    {
+        size_t env_blob_cap = 0u;
+        if (tripi_mkkv_resolve_max_blob_bytes(&env_blob_cap, NULL, 0u) == 0 && env_blob_cap > max_body_cap) {
+            max_body_cap = env_blob_cap;
+        }
+    }
     st->max_body_bytes       = (cfg->max_body_bytes > 0u) ? cfg->max_body_bytes
                                                           : TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
-    if (st->max_body_bytes > TRIPI_CKPT_ROUTES_MAX_BODY_CAP) {
-        st->max_body_bytes = TRIPI_CKPT_ROUTES_MAX_BODY_CAP;
+    if (st->max_body_bytes > max_body_cap) {
+        st->max_body_bytes = max_body_cap;
     }
     st->route_flags       = (cfg->route_flags != 0u) ? cfg->route_flags
                                                      : (TRIPI_HTTP_ROUTE_ADMIN | TRIPI_HTTP_ROUTE_CONTROL);

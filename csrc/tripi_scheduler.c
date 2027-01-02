@@ -932,30 +932,49 @@ static int sched_compute_effective_B_locked(TriPiScheduler *s) {
     return eff;
 }
 
-static void sched_make_key_identity(const TriPiPrefixIdentity *id, TriPiKeyIdentity *out) {
+static void sched_make_key_identity(const TriPiPrefixIdentity *id,
+                                    int64_t captured_token_origin,
+                                    TriPiKeyIdentity *out) {
     memset(out, 0, sizeof(*out));
-    if (!id) return;
-    out->template_id     = id->template_id;
-    out->enable_thinking = id->enable_thinking;
-    out->media_digest    = id->media_digest;
-    out->tenant_id       = id->tenant_id;
-    out->conversation_id = id->conversation_id;
-    out->recall_digest   = id->recall_digest;
+    if (!id) {
+        out->captured_token_origin = captured_token_origin;
+        return;
+    }
+    out->template_id           = id->template_id;
+    out->enable_thinking       = id->enable_thinking;
+    out->media_digest          = id->media_digest;
+    out->tenant_id             = id->tenant_id;
+    out->conversation_id       = id->conversation_id;
+    out->recall_digest         = id->recall_digest;
+    out->captured_token_origin = captured_token_origin;
 }
 
-static void compute_ctx_key(const TriPiEngineInfo *info, const TriPiPrefixIdentity *id,
-                            const TriPiReqOptions *opts, char out_hex[TRIPI_SHA256_HEX]) {
+static void compute_ctx_key_origin(const TriPiEngineInfo *info, const TriPiPrefixIdentity *id,
+                                   const TriPiReqOptions *opts, int64_t captured_token_origin,
+                                   char out_hex[TRIPI_SHA256_HEX]) {
     TriPiKeyIdentity kid;
-    sched_make_key_identity(id, &kid);
+    sched_make_key_identity(id, captured_token_origin, &kid);
     (void)tripi_req_opts_hash_ctx_key_v2(info, &kid, opts, out_hex);
 }
 
-static void compute_prefix_key(const TriPiEngineInfo *info, const TriPiPrefixIdentity *id,
+static void __attribute__((unused)) compute_ctx_key(const TriPiEngineInfo *info, const TriPiPrefixIdentity *id,
+                            const TriPiReqOptions *opts, char out_hex[TRIPI_SHA256_HEX]) {
+    compute_ctx_key_origin(info, id, opts, 0, out_hex);
+}
+
+static void compute_prefix_key_origin(const TriPiEngineInfo *info, const TriPiPrefixIdentity *id,
+                                      const TriPiReqOptions *opts, int64_t captured_token_origin,
+                                      const int32_t *toks, int32_t n_toks,
+                                      char out_hex[TRIPI_SHA256_HEX]) {
+    TriPiKeyIdentity kid;
+    sched_make_key_identity(id, captured_token_origin, &kid);
+    (void)tripi_req_opts_hash_prefix_key_v2(info, &kid, opts, toks, n_toks, out_hex);
+}
+
+static void __attribute__((unused)) compute_prefix_key(const TriPiEngineInfo *info, const TriPiPrefixIdentity *id,
                                const TriPiReqOptions *opts, const int32_t *toks, int32_t n_toks,
                                char out_hex[TRIPI_SHA256_HEX]) {
-    TriPiKeyIdentity kid;
-    sched_make_key_identity(id, &kid);
-    (void)tripi_req_opts_hash_prefix_key_v2(info, &kid, opts, toks, n_toks, out_hex);
+    compute_prefix_key_origin(info, id, opts, 0, toks, n_toks, out_hex);
 }
 
 /* ============================================================================
@@ -1370,7 +1389,7 @@ static int sched_prefix_index_publish_slot(TriPiScheduler *s,
         return -1;
     }
     TriPiKeyIdentity kid;
-    sched_make_key_identity(pid, &kid);
+    sched_make_key_identity(pid, 0, &kid);
     TriPiPrefixPublishResult pres;
     memset(&pres, 0, sizeof(pres));
     int rc = tripi_prefix_index_publish(s->prefix_idx, &s->info, &kid, opts,
@@ -4224,7 +4243,7 @@ static void sched_prepare_newly_admitted(TriPiScheduler *s) {
                 (r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) == 0ULL &&
                 r->ctx_key[0] != '\0' && r->n_prompt > 16) {
                 TriPiKeyIdentity kid;
-                sched_make_key_identity(&r->prefix_id, &kid);
+                sched_make_key_identity(&r->prefix_id, r->mkkv_captured_token_origin, &kid);
                 TriPiPrefixLease lease;
                 memset(&lease, 0, sizeof(lease));
                 int frc = tripi_prefix_index_find_longest(s->prefix_idx, &s->info, &kid, &r->opts,
@@ -6224,10 +6243,11 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
     if (!no_prefix_reuse && !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob && !borrow_mkkv_hyd &&
         (r->prefix_len >= 16 || has_conv ||
          (s->info.family == TRIPI_FAMILY_GEMMA4 && r->n_prompt >= 32))) {
-        compute_ctx_key(&s->info, &r->prefix_id, &r->opts, r->ctx_key);
+        compute_ctx_key_origin(&s->info, &r->prefix_id, &r->opts, r->mkkv_captured_token_origin, r->ctx_key);
     }
     if (!no_prefix_reuse && r->prefix_len >= 16) {
-        compute_prefix_key(&s->info, &r->prefix_id, &r->opts, r->prompt_ids, r->prefix_len, r->prefix_key);
+        compute_prefix_key_origin(&s->info, &r->prefix_id, &r->opts, r->mkkv_captured_token_origin,
+                                  r->prompt_ids, r->prefix_len, r->prefix_key);
     }
 
     pthread_mutex_lock(&s->mu);
@@ -6313,8 +6333,11 @@ uint64_t tripi_sched_req_gen(const TriPiSchedReq *r) { return r ? r->req_gen : 0
 int      tripi_sched_req_wake_fd(const TriPiSchedReq *r) { return r ? r->wake_efd : -1; }
 bool     tripi_sched_req_was_prefix_hit(const TriPiSchedReq *r) { return r ? r->prefix_hit : false; }
 int      tripi_sched_req_cached_tokens(const TriPiSchedReq *r) {
-    if (!r || !r->prefix_hit || r->restored_prefix_len <= 0) return 0;
-    return r->restored_prefix_len;
+    if (!r) return 0;
+    if (r->prefix_hit && r->restored_prefix_len > 0) return r->restored_prefix_len;
+    if (r->mkkv_injected && r->mkkv_tokens > 0) return r->mkkv_tokens;
+    if (r->hybrid_restored && r->hybrid_state_n_pos > 0) return r->hybrid_state_n_pos;
+    return 0;
 }
 const char *tripi_sched_req_prefix_key(const TriPiSchedReq *r) { return r ? r->prefix_key : ""; }
 const char *tripi_sched_req_ctx_key(const TriPiSchedReq *r) { return r ? r->ctx_key : ""; }

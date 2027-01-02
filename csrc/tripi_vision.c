@@ -7,6 +7,7 @@
 
 #include "tripi_vision.h"
 #include "tripi_arm_bfmmla.h"
+#include "tripi_affinity.h"
 #include "tripi_cpu_topo.h"
 #include "tripi_executor.h"
 #include "tripi_vk_common.h"
@@ -632,6 +633,50 @@ static void vis_ctx_ensure_executor(TriPiVisionCtx *vctx, int nt) {
     } else {
         vctx->nt = 1;
     }
+}
+
+typedef struct {
+#ifdef __linux__
+    cpu_set_t mask;
+#endif
+    int       active;
+} VisSavedAff;
+
+static void vis_caller_pin_begin(const TriPiVisionCtx *vctx,
+                                 VisSavedAff *saved_aff) {
+    saved_aff->active = 0;
+#ifdef __linux__
+    if (!vctx || !vctx->inited || vctx->nt <= 1) return;
+    CPU_ZERO(&saved_aff->mask);
+    if (pthread_getaffinity_np(pthread_self(), sizeof(saved_aff->mask), &saved_aff->mask) != 0) return;
+    TriPiAffinityMask mask;
+    memset(&mask, 0, sizeof(mask));
+    int limit = (CPU_SETSIZE < TRIPI_AFFINITY_MAX_CPUS) ? CPU_SETSIZE : TRIPI_AFFINITY_MAX_CPUS;
+    for (int c = 0; c < limit; c++) {
+        if (CPU_ISSET(c, &saved_aff->mask)) tripi_affinity_mask_set(&mask, c);
+    }
+    int target = tripi_vision_select_caller_pin_cpu(vctx->cpu_ids, vctx->nt, &mask,
+                                                    tripi_cpu_topo()->valid);
+    if (target < 0 || target >= CPU_SETSIZE) return;
+    cpu_set_t want;
+    CPU_ZERO(&want);
+    CPU_SET(target, &want);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(want), &want) == 0) {
+        saved_aff->active = 1;
+    }
+#else
+    (void)vctx;
+#endif
+}
+
+static void vis_caller_pin_end(const VisSavedAff *saved_aff) {
+#ifdef __linux__
+    if (saved_aff && saved_aff->active) {
+        (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_aff->mask), &saved_aff->mask);
+    }
+#else
+    (void)saved_aff;
+#endif
 }
 
 static void vis_parallel(TriPiVisionCtx *vctx, VisTaskFn fn, void *ctx) {
@@ -2614,8 +2659,11 @@ int tripi_vision_encode_ctx(
 
     pthread_mutex_lock(&vctx->mu);
     vis_ctx_ensure_executor(vctx, spec->n_threads > 0 ? spec->n_threads : 8);
+    VisSavedAff saved_caller_aff;
+    vis_caller_pin_begin(vctx, &saved_caller_aff);
     VisScratch *vsc = &vctx->scratch;
     if (vis_scratch_ensure(vsc, n_pos, H, patch_dim, max_dim, dh) != 0) {
+        vis_caller_pin_end(&saved_caller_aff);
         pthread_mutex_unlock(&vctx->mu);
         return -ENOMEM;
     }
@@ -2791,6 +2839,7 @@ int tripi_vision_encode_ctx(
             if (need_w9 > vsc->cap_w9) {
                 float *nw = (float *)realloc(vsc->w9_buf, need_w9 * sizeof(float));
                 if (!nw) {
+                    vis_caller_pin_end(&saved_caller_aff);
                     pthread_mutex_unlock(&vctx->mu);
                     return -ENOMEM;
                 }
@@ -3064,6 +3113,7 @@ int tripi_vision_encode_ctx(
         }
     }
 
+    vis_caller_pin_end(&saved_caller_aff);
     pthread_mutex_unlock(&vctx->mu);
     return n_out;
 }

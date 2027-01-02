@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tripi_ckpt_transfer.h"
+#include "tripi_mkkv.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -1680,6 +1681,188 @@ static void test_handle_page_id_peer_scoped_and_two_phase_guard(void) {
     tripi_ckpt_gen_guard_destroy(g);
 }
 
+/* ---- 14. Cross-engine parity fixes 1d & 3d: v1.2.0 MLA/FWHT inspect + full-page decoded byte scan & env caps ---- */
+
+static uint8_t *build_v120_mkkv_v2_blob(uint8_t scope_id,
+                                        uint16_t n_layers,
+                                        const uint16_t *layer_ids,
+                                        const uint16_t *head_dims,
+                                        const uint8_t *quant_ids,
+                                        uint16_t n_kv_heads,
+                                        uint32_t n_tokens,
+                                        size_t *out_len) {
+    const bool is_mla = (scope_id == 9u);
+    size_t total = 20u + (size_t)n_layers * 24u;
+    size_t k_lens[4] = {0}, v_lens[4] = {0}, ks_lens[4] = {0}, vs_lens[4] = {0};
+    for (uint16_t i = 0u; i < n_layers; i++) {
+        size_t elems = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)head_dims[i];
+        uint8_t q = quant_ids[i];
+        if (q == 1u) {
+            k_lens[i] = elems * 2u;
+            v_lens[i] = is_mla ? 0u : elems * 2u;
+        } else if (q == 2u) {
+            k_lens[i] = elems;
+            v_lens[i] = is_mla ? 0u : elems;
+            ks_lens[i] = (elems / 32u) * 2u;
+            vs_lens[i] = is_mla ? 0u : (elems / 32u) * 2u;
+        } else if (q == 3u || q == 5u || q == 6u || q == 7u) {
+            k_lens[i] = elems / 2u;
+            v_lens[i] = is_mla ? 0u : (elems / 2u);
+            ks_lens[i] = (elems / 32u) * 2u;
+            vs_lens[i] = is_mla ? 0u : (elems / 32u) * 2u;
+        } else if (q == 4u) {
+            k_lens[i] = elems;
+            v_lens[i] = elems / 2u;
+            ks_lens[i] = (elems / 32u) * 2u;
+            vs_lens[i] = (elems / 32u) * 2u;
+        }
+        total += k_lens[i] + v_lens[i] + ks_lens[i] + vs_lens[i];
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(1u, total);
+    if (!buf) return NULL;
+    memcpy(buf, "MKKV", 4u);
+    wr_u16_le_t(buf + 4u, 2u);
+    buf[6u] = scope_id;
+    buf[7u] = 0xFFu;
+    wr_u16_le_t(buf + 8u, 0u);
+    wr_u16_le_t(buf + 10u, n_kv_heads);
+    wr_u32_le_t(buf + 12u, n_tokens);
+    wr_u16_le_t(buf + 16u, n_layers);
+    wr_u16_le_t(buf + 18u, 0u);
+
+    size_t pos = 20u;
+    for (uint16_t i = 0u; i < n_layers; i++) {
+        uint8_t *d = buf + pos;
+        wr_u16_le_t(d + 0u, layer_ids[i]);
+        wr_u16_le_t(d + 2u, head_dims[i]);
+        d[4u] = quant_ids[i];
+        d[5u] = (quant_ids[i] == 1u) ? 0u : 32u;
+        d[6u] = 0u;
+        d[7u] = 0u;
+        wr_u32_le_t(d + 8u,  (uint32_t)k_lens[i]);
+        wr_u32_le_t(d + 12u, (uint32_t)v_lens[i]);
+        wr_u32_le_t(d + 16u, (uint32_t)ks_lens[i]);
+        wr_u32_le_t(d + 20u, (uint32_t)vs_lens[i]);
+        pos += 24u + k_lens[i] + v_lens[i] + ks_lens[i] + vs_lens[i];
+    }
+    *out_len = total;
+    return buf;
+}
+
+static void test_ckpt_v120_and_full_page_byte_caps(void) {
+    unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+    unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+    unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES");
+    unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+
+    char err[256];
+    TriPiCkptMkkvV2Info info;
+
+    /* 1. v1.2.0 generic_global (scope_id=8) with FWHT layer_quant_id 4 & 5 */
+    {
+        const uint16_t lids[2] = { 0u, 1u };
+        const uint16_t hds[2]  = { 128u, 128u };
+        const uint8_t  qs[2]   = { 4u, 5u };
+        size_t blen = 0u;
+        uint8_t *blob = build_v120_mkkv_v2_blob(8u, 2u, lids, hds, qs, 2u, 4u, &blen);
+        CHECK(blob != NULL);
+        CHECK(tripi_ckpt_mkkv_v2_inspect(blob, blen, &info, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+        CHECK(info.scope_id == 8u && info.n_layers == 2u && !info.has_local);
+        CHECK((info.quant_mask & TRIPI_MKKV_QUANT_MASK_K_INT8_V_INT4_G32_FWHT) != 0u);
+        CHECK((info.quant_mask & TRIPI_MKKV_QUANT_MASK_K_INT4_V_INT4_G32_FWHT) != 0u);
+
+        /* Full-page decoded byte scan: 2 layers x (4 * 2 * 128) elems x 2 (K+V) x 4B FP32 = 16384 bytes total!
+         * Setting decoded cap to 4096 (smaller than layer 0 alone = 8192) MUST still report exact FULL-PAGE
+         * minimum "at least 16384", not partial layer-0 8192! */
+        setenv("MONGRELKV_MAX_DECODED_BYTES", "4096", 1);
+        err[0] = '\0';
+        CHECK(tripi_ckpt_mkkv_v2_inspect(blob, blen, &info, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+        CHECK(strstr(err, "MONGRELKV_MAX_DECODED_BYTES") != NULL &&
+              strstr(err, "at least 16384") != NULL);
+
+        /* Blob cap tighter than blen + tight decoded cap -> blob cap MUST fire FIRST with exact min hint! */
+        char small_b[32], want_min[64];
+        snprintf(small_b, sizeof(small_b), "%zu", blen - 1u);
+        snprintf(want_min, sizeof(want_min), "at least %zu", blen);
+        setenv("MONGRELKV_MAX_BLOB_BYTES", small_b, 1);
+        err[0] = '\0';
+        CHECK(tripi_ckpt_mkkv_v2_inspect(blob, blen, &info, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+        CHECK(strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL &&
+              strstr(err, want_min) != NULL);
+
+        unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+        unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+        free(blob);
+    }
+
+    /* 2. v1.2.0 generic_mla (scope_id=9) with quant_id=6 (hd=512) & quant_id=7 (hd=576 b512) */
+    {
+        const uint16_t lids[1] = { 0u };
+        const uint16_t hd512[1] = { 512u };
+        const uint16_t hd576[1] = { 576u };
+        const uint8_t q6[1] = { 6u };
+        const uint8_t q7[1] = { 7u };
+        const uint8_t q4[1] = { 4u };
+        size_t blen = 0u;
+
+        uint8_t *b6 = build_v120_mkkv_v2_blob(9u, 1u, lids, hd512, q6, 1u, 4u, &blen);
+        CHECK(b6 != NULL);
+        CHECK(tripi_ckpt_mkkv_v2_inspect(b6, blen, &info, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+        CHECK(info.scope_id == 9u && (info.quant_mask & TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT) != 0u);
+        free(b6);
+
+        uint8_t *b7 = build_v120_mkkv_v2_blob(9u, 1u, lids, hd576, q7, 1u, 4u, &blen);
+        CHECK(b7 != NULL);
+        CHECK(tripi_ckpt_mkkv_v2_inspect(b7, blen, &info, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+        CHECK(info.scope_id == 9u && (info.quant_mask & TRIPI_MKKV_QUANT_MASK_MLA_INT4_G32_FWHT_B512) != 0u);
+        free(b7);
+
+        /* Reject quant=7 on wrong head_dim (512 != 576) and non-MLA quant=4 on scope=9 */
+        uint8_t *bad7 = build_v120_mkkv_v2_blob(9u, 1u, lids, hd512, q7, 1u, 4u, &blen);
+        CHECK(bad7 != NULL);
+        CHECK(tripi_ckpt_mkkv_v2_inspect(bad7, blen, &info, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+        free(bad7);
+
+        uint8_t *bad4 = build_v120_mkkv_v2_blob(9u, 1u, lids, hd512, q4, 1u, 4u, &blen);
+        CHECK(bad4 != NULL);
+        CHECK(tripi_ckpt_mkkv_v2_inspect(bad4, blen, &info, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+        free(bad4);
+    }
+
+    /* 3. Hybrid page inspect env caps & exact min hints */
+    {
+        uint8_t fp[32];
+        memset(fp, 0x33, sizeof(fp));
+        size_t plen = 0u;
+        uint8_t *hp = build_valid_hybrid_page(true, 8u, 1024u, fp, fp, fp, fp, 1024u, &plen);
+        CHECK(hp != NULL);
+
+        TriPiCkptHybridPageInfo hinfo;
+        char small_b[32], want_min[64];
+        snprintf(small_b, sizeof(small_b), "%zu", plen - 1u);
+        snprintf(want_min, sizeof(want_min), "at least %zu", plen);
+        setenv("MONGRELKV_MAX_BLOB_BYTES", small_b, 1);
+        err[0] = '\0';
+        CHECK(tripi_ckpt_hybrid_page_inspect(hp, plen, &hinfo, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+        CHECK(strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL && strstr(err, want_min) != NULL);
+
+        setenv("MONGRELKV_MAX_BLOB_BYTES", "invalid_cap", 1);
+        CHECK(tripi_ckpt_hybrid_page_inspect(hp, plen, &hinfo, err, sizeof(err)) ==
+              TRIPI_CKPT_XFER_ERR_PAYLOAD_INVALID);
+
+        unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+        unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+        CHECK(tripi_ckpt_hybrid_page_inspect(hp, plen, &hinfo, err, sizeof(err)) == TRIPI_CKPT_XFER_OK);
+        free(hp);
+    }
+}
+
 int main(void) {
     printf("=== TriPi X5 Distributed Checkpoint Transfer Unit Suite ===\n");
     RUN_TEST(test_hmac_sha256_rfc4231);
@@ -1696,6 +1879,7 @@ int main(void) {
     RUN_TEST(test_hybrid_chsp_and_mhsp_v1_roundtrip_and_cross_family_rejection);
     RUN_TEST(test_hybrid_v2_verify_last_hidden_and_reused_manifest_adapter);
     RUN_TEST(test_handle_page_id_peer_scoped_and_two_phase_guard);
+    RUN_TEST(test_ckpt_v120_and_full_page_byte_caps);
 
     printf("Result: %d/%d tests passed (%d failed)\n",
            g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

@@ -13,6 +13,7 @@
 TRIPI_RUNTIME_INT_1.0 {
     global:
         /* Image decoder helper used by multimodal & test harnesses */
+        tripi_mm_decode_rgb8_memory;
         tripi_stbi_failure_reason;
         tripi_stbi_image_free;
         tripi_stbi_load_from_memory;
@@ -528,6 +529,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_mkkv_encode_v2_generic_mla_from_f16_layers;
         tripi_mkkv_fwht_block512_f32_rows;
         tripi_mkkv_fwht_f32_rows;
+        tripi_mkkv_rebase_mla_kpe_rope_f32;
         tripi_mkkv_parse;
         tripi_mkkv_parse_crc32_hex;
         tripi_mkkv_parse_sha256_hex;

@@ -1225,6 +1225,111 @@ static void test_v2_and_kv_finiteness_conformance(void) {
     }
 }
 
+static void clear_mkkv_limit_envs_q4(void) {
+    unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
+    unsetenv("MONGRELKV_MAX_BLOB_BYTES");
+    unsetenv("TRIPI_MKKV_MAX_DECODED_BYTES");
+    unsetenv("MONGRELKV_MAX_DECODED_BYTES");
+}
+
+static void test_hybrid_env_caps_and_hints(void) {
+    /* Cross-engine parity fix 1c: env-backed byte caps, blob-before-decoded priority,
+     * fail-closed invalid/conflicting env vars, and exact-minimum override hints on MHSP. */
+    clear_mkkv_limit_envs_q4();
+    char err[256];
+    size_t cap = 0u;
+
+    /* 1. Default resolver values & fail-closed env validation */
+    CHECK(tripi_hybrid_resolve_max_blob_bytes(&cap, err, sizeof(err)) == 0 &&
+          cap == TRIPI_HYBRID_MAX_PAGE_BYTES, "default max_blob == 256 MiB");
+    CHECK(tripi_hybrid_resolve_max_decoded_bytes(&cap, err, sizeof(err)) == 0 &&
+          cap == TRIPI_HYBRID_MAX_PAGE_BYTES, "default max_decoded == 256 MiB");
+
+    setenv("MONGRELKV_MAX_BLOB_BYTES", "123456", 1);
+    CHECK(tripi_hybrid_resolve_max_blob_bytes(&cap, err, sizeof(err)) == 0 && cap == 123456u,
+          "MONGRELKV_MAX_BLOB_BYTES accepted");
+    setenv("TRIPI_MKKV_MAX_BLOB_BYTES", "123456", 1);
+    CHECK(tripi_hybrid_resolve_max_blob_bytes(&cap, err, sizeof(err)) == 0 && cap == 123456u,
+          "matching TRIPI_MKKV_MAX_BLOB_BYTES + MONGRELKV_MAX_BLOB_BYTES accepted");
+    setenv("TRIPI_MKKV_MAX_BLOB_BYTES", "654321", 1);
+    CHECK(tripi_hybrid_resolve_max_blob_bytes(&cap, err, sizeof(err)) != 0,
+          "conflicting TRIPI_MKKV_MAX_BLOB_BYTES vs MONGRELKV_MAX_BLOB_BYTES rejected fail-closed");
+    clear_mkkv_limit_envs_q4();
+
+    const char *bad_vals[] = { "", "0", "-10", "abc", "123abc", "99999999999999999999" };
+    for (size_t i = 0u; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++) {
+        setenv("MONGRELKV_MAX_BLOB_BYTES", bad_vals[i], 1);
+        CHECK(tripi_hybrid_resolve_max_blob_bytes(&cap, err, sizeof(err)) != 0,
+              "invalid MONGRELKV_MAX_BLOB_BYTES rejected");
+        clear_mkkv_limit_envs_q4();
+        setenv("MONGRELKV_MAX_DECODED_BYTES", bad_vals[i], 1);
+        CHECK(tripi_hybrid_resolve_max_decoded_bytes(&cap, err, sizeof(err)) != 0,
+              "invalid MONGRELKV_MAX_DECODED_BYTES rejected");
+        clear_mkkv_limit_envs_q4();
+    }
+
+    /* 2. Build a valid MHSP v2 Int8Group32 page so decoded_bytes > blob_bytes */
+    Fixture src, dst;
+    fixture_init(&src, 8u, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
+    fixture_init(&dst, 8u, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
+    fixture_fill(&src, 505u);
+    fixture_fill(&dst, 606u);
+
+    size_t need = tripi_q4_mhsp_size_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32, err, sizeof(err));
+    CHECK(need > 0u, "mhsp env cap size_ex");
+    uint8_t *page = (uint8_t *)xalloc(need);
+    size_t len = 0u;
+    CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32,
+                                     page, need, &len, err, sizeof(err)) == 0 && len == need,
+          "mhsp env cap baseline serialize");
+
+    TriPiQ4MhspExpect exp;
+    fixture_expect(&src, &exp);
+
+    /* Blob cap tighter than page size + decoded cap also tight -> blob cap MUST fire FIRST with exact min hint! */
+    char small_s[32], min_blob_s[64];
+    snprintf(small_s, sizeof(small_s), "%zu", len - 1u);
+    snprintf(min_blob_s, sizeof(min_blob_s), "at least %zu", len);
+    setenv("MONGRELKV_MAX_BLOB_BYTES", small_s, 1);
+    setenv("MONGRELKV_MAX_DECODED_BYTES", "16", 1);
+
+    err[0] = '\0';
+    size_t out_n = 0u;
+    CHECK(tripi_q4_mhsp_serialize_ex(&src.v, TRIPI_HYBRID_RECURRENT_INT8_G32,
+                                     page, need, &out_n, err, sizeof(err)) != 0,
+          "mhsp serialize rejects when blob exceeds MONGRELKV_MAX_BLOB_BYTES");
+    CHECK(strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL && strstr(err, min_blob_s) != NULL,
+          "mhsp serialize blob-before-decoded priority & exact min hint");
+
+    err[0] = '\0';
+    CHECK(tripi_q4_mhsp_validate(page, len, &exp, err, sizeof(err)) != 0,
+          "mhsp validate rejects when blob exceeds MONGRELKV_MAX_BLOB_BYTES");
+    CHECK(strstr(err, "MONGRELKV_MAX_BLOB_BYTES") != NULL && strstr(err, min_blob_s) != NULL,
+          "mhsp validate blob-before-decoded priority & exact min hint");
+
+    /* Relax blob cap to exact len while keeping decoded cap at 16 -> decoded cap fires with exact hint */
+    char exact_s[32];
+    snprintf(exact_s, sizeof(exact_s), "%zu", len);
+    setenv("MONGRELKV_MAX_BLOB_BYTES", exact_s, 1);
+    err[0] = '\0';
+    CHECK(tripi_q4_mhsp_validate(page, len, &exp, err, sizeof(err)) != 0,
+          "mhsp validate rejects when decoded exceeds MONGRELKV_MAX_DECODED_BYTES");
+    CHECK(strstr(err, "MONGRELKV_MAX_DECODED_BYTES") != NULL && strstr(err, "at least ") != NULL,
+          "mhsp validate decoded cap emits exact min hint");
+
+    /* Relax decoded cap sufficiently -> validate + restore succeed */
+    setenv("MONGRELKV_MAX_DECODED_BYTES", "1048576", 1);
+    CHECK(tripi_q4_mhsp_validate(page, len, &exp, err, sizeof(err)) == 0,
+          "mhsp validate succeeds when env caps cover page & decoded");
+    CHECK(tripi_q4_mhsp_restore(page, len, &exp, &dst.v, err, sizeof(err)) == 0,
+          "mhsp restore succeeds when env caps cover page & decoded");
+
+    clear_mkkv_limit_envs_q4();
+    free(page);
+    fixture_free(&src);
+    fixture_free(&dst);
+}
+
 int main(void) {
     test_derive();
     test_roundtrip(8u, 1, TRIPI_Q4_MHSP_KV_TYPE_F16);
@@ -1237,6 +1342,7 @@ int main(void) {
     test_qsa_only();
     test_admission_never_caches();
     test_v2_and_kv_finiteness_conformance();
+    test_hybrid_env_caps_and_hints();
 
     if (g_failures != 0) {
         fprintf(stderr, "qwen4 hybrid unit: %d failure(s)\n", g_failures);

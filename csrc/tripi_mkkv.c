@@ -820,10 +820,6 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
         lv->v_scales_len = vs_len;
     }
 
-    if (pos != len) {
-        mkkv_set_err(err, err_cap, "MKKV trailing bytes: %zu unexpected byte(s)", len - pos);
-        return -1;
-    }
     if (expanded_fp32 > max_decoded) {
         if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
             mkkv_set_err(err, err_cap,
@@ -834,6 +830,10 @@ int tripi_mkkv_parse(const uint8_t *buf, size_t len, TriPiMkkvParsed *out,
                          "MKKV expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
                          expanded_fp32, max_decoded, expanded_fp32);
         }
+        return -1;
+    }
+    if (pos != len) {
+        mkkv_set_err(err, err_cap, "MKKV trailing bytes: %zu unexpected byte(s)", len - pos);
         return -1;
     }
 
@@ -924,6 +924,124 @@ static int validate_proportional_rope_params(int head_dim,
         mkkv_set_err(err, err_cap, "MKKV proportional RoPE requires even head_dim (got %d)", head_dim);
         return -1;
     }
+    return 0;
+}
+
+static int validate_mla_kpe_rope_params(int head_dim,
+                                        int max_head_dim,
+                                        TriPiMkkvQuant quant,
+                                        int rope_dim,
+                                        double rope_base,
+                                        int64_t delta_pos,
+                                        char *err,
+                                        size_t err_cap) {
+    if (head_dim <= 0 || head_dim > max_head_dim) {
+        mkkv_set_err(err, err_cap, "MKKV MLA invalid head_dim %d for RoPE", head_dim);
+        return -1;
+    }
+    if (rope_dim < 0 || (rope_dim % 2) != 0 || rope_dim > head_dim) {
+        mkkv_set_err(err, err_cap, "MKKV MLA invalid k_pe rope_dim %d for head_dim %d", rope_dim, head_dim);
+        return -1;
+    }
+    if (!isfinite(rope_base) || rope_base <= 1.0) {
+        mkkv_set_err(err, err_cap, "MKKV MLA invalid RoPE base (must be finite and > 1.0)");
+        return -1;
+    }
+    if (delta_pos > TRIPI_MKKV_MAX_ROPE_DELTA_POS || delta_pos < -TRIPI_MKKV_MAX_ROPE_DELTA_POS) {
+        mkkv_set_err(err, err_cap, "MKKV MLA RoPE delta_pos exceeds exact FP64 bound (+/-2^53-1)");
+        return -1;
+    }
+    if (quant == TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512 && delta_pos != 0 && rope_dim > 0) {
+        const int exp_kpe = (int)(TRIPI_MKKV_MLA_B512_HEAD_DIM - TRIPI_MKKV_MLA_B512_ROT_DIM);
+        if (head_dim != (int)TRIPI_MKKV_MLA_B512_HEAD_DIM || rope_dim != exp_kpe) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV mla_int4_g32_fwht_b512 requires head_dim=576 and k_pe rope_dim=%d (got hd=%d, rope_dim=%d)",
+                         exp_kpe, head_dim, rope_dim);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int tripi_mkkv_rebase_mla_kpe_rope_f32(float *keys, size_t n_vecs, int head_dim,
+                                       int rope_dim, double rope_base, int64_t delta_pos,
+                                       bool neox_style) {
+    if (!keys) return -1;
+    if (validate_mla_kpe_rope_params(head_dim, (int)TRIPI_MKKV_ROPE_MAX_HEAD_DIM,
+                                     TRIPI_MKKV_QUANT_BF16, rope_dim, rope_base, delta_pos,
+                                     NULL, 0u) != 0) {
+        return -1;
+    }
+    size_t n_el = 0u, n_bytes = 0u;
+    if (mul_overflow_size(n_vecs, (size_t)head_dim, &n_el) ||
+        mul_overflow_size(n_el, sizeof(float), &n_bytes)) {
+        return -1;
+    }
+    (void)n_bytes;
+    if (n_vecs == 0u) return 0;
+
+    for (size_t v = 0u; v < n_vecs; v++) {
+        const float *k = keys + v * (size_t)head_dim;
+        for (int i = 0; i < head_dim; i++) {
+            if (!isfinite(k[i])) return -1;
+        }
+    }
+    if (delta_pos == 0 || rope_dim == 0) return 0;
+
+    const int c_kv_dim = head_dim - rope_dim;
+    const int pairs    = rope_dim / 2;
+    double stack_cos[TRIPI_MKKV_STACK_HEAD_DIM / 2];
+    double stack_sin[TRIPI_MKKV_STACK_HEAD_DIM / 2];
+    double *heap_trig = NULL;
+    double *cos_t = stack_cos;
+    double *sin_t = stack_sin;
+    if (pairs > (int)(TRIPI_MKKV_STACK_HEAD_DIM / 2)) {
+        heap_trig = (double *)malloc((size_t)pairs * 2u * sizeof(double));
+        if (!heap_trig) return -1;
+        cos_t = heap_trig;
+        sin_t = heap_trig + pairs;
+    }
+    double dp = (double)delta_pos;
+    for (int j = 0; j < pairs; j++) {
+        double exponent = -(2.0 * (double)j) / (double)rope_dim;
+        double theta = dp * pow(rope_base, exponent);
+        if (!isfinite(theta)) { free(heap_trig); return -1; }
+        cos_t[j] = cos(theta);
+        sin_t[j] = sin(theta);
+        if (!isfinite(cos_t[j]) || !isfinite(sin_t[j])) { free(heap_trig); return -1; }
+    }
+
+    const double f32_max = (double)FLT_MAX;
+    for (size_t v = 0u; v < n_vecs; v++) {
+        const float *kpe = keys + v * (size_t)head_dim + (size_t)c_kv_dim;
+        for (int j = 0; j < pairs; j++) {
+            int i0 = neox_style ? j : (2 * j);
+            int i1 = neox_style ? (j + pairs) : (2 * j + 1);
+            double x0 = (double)kpe[i0];
+            double x1 = (double)kpe[i1];
+            double r0 = x0 * cos_t[j] - x1 * sin_t[j];
+            double r1 = x0 * sin_t[j] + x1 * cos_t[j];
+            if (!isfinite(r0) || fabs(r0) > f32_max || !isfinite(r1) || fabs(r1) > f32_max) {
+                free(heap_trig);
+                return -1;
+            }
+        }
+    }
+
+    for (size_t v = 0u; v < n_vecs; v++) {
+        float *kpe = keys + v * (size_t)head_dim + (size_t)c_kv_dim;
+        for (int j = 0; j < pairs; j++) {
+            int i0 = neox_style ? j : (2 * j);
+            int i1 = neox_style ? (j + pairs) : (2 * j + 1);
+            double x0 = (double)kpe[i0];
+            double x1 = (double)kpe[i1];
+            double c  = cos_t[j];
+            double s  = sin_t[j];
+            kpe[i0] = (float)(x0 * c - x1 * s);
+            kpe[i1] = (float)(x0 * s + x1 * c);
+        }
+    }
+    free(heap_trig);
     return 0;
 }
 
@@ -1522,20 +1640,25 @@ int tripi_mkkv_validate_numeric_at_delta(const TriPiMkkvParsed *p,
         mkkv_set_err(err, err_cap, "MKKV invalid RoPE params (rope_dim=%d)", rope_dim);
         return -1;
     }
+    const bool is_mla_page = (p->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA);
     for (uint16_t li = 0u; li < p->n_layers; li++) {
         const TriPiMkkvLayerView *lv = &p->layers[li];
-        int l_rope_dim = lv->is_global ? rope_dim : (int)lv->head_dim;
-        if (validate_proportional_rope_params((int)lv->head_dim, (int)TRIPI_MKKV_MAX_HEAD_DIM,
-                                              l_rope_dim, rope_base, delta_pos, false,
-                                              err, err_cap) != 0) {
-            return -1;
+        if (is_mla_page) {
+            if (validate_mla_kpe_rope_params((int)lv->head_dim, (int)TRIPI_MKKV_MAX_HEAD_DIM,
+                                             lv->quant, rope_dim, rope_base, delta_pos,
+                                             err, err_cap) != 0) {
+                return -1;
+            }
+        } else {
+            int l_rope_dim = lv->is_global ? rope_dim : (int)lv->head_dim;
+            if (validate_proportional_rope_params((int)lv->head_dim, (int)TRIPI_MKKV_MAX_HEAD_DIM,
+                                                  l_rope_dim, rope_base, delta_pos, false,
+                                                  err, err_cap) != 0) {
+                return -1;
+            }
         }
     }
     if (delta_pos == 0 || rope_dim == 0) return 0;
-    if (p->scope_id == TRIPI_MKKV_SCOPE_GENERIC_MLA) {
-        mkkv_set_err(err, err_cap, "MKKV proportional RoPE rebase unsupported on scope_id=9 (generic_mla)");
-        return -1;
-    }
 
     for (uint16_t li = 0; li < p->n_layers; li++) {
         const TriPiMkkvLayerView *lv = &p->layers[li];
@@ -1552,6 +1675,8 @@ int tripi_mkkv_validate_numeric_at_delta(const TriPiMkkvParsed *p,
         int hd = (int)lv->head_dim;
         int half = hd / 2;
         int pairs = rope_dim / 2;
+        int c_kv_dim = is_mla_page ? (hd - rope_dim) : 0;
+        double denom = is_mla_page ? (double)rope_dim : (double)hd;
         double stack_cos[TRIPI_MKKV_STACK_HEAD_DIM / 2];
         double stack_sin[TRIPI_MKKV_STACK_HEAD_DIM / 2];
         float  stack_vec[TRIPI_MKKV_STACK_HEAD_DIM];
@@ -1580,7 +1705,7 @@ int tripi_mkkv_validate_numeric_at_delta(const TriPiMkkvParsed *p,
         }
         double dp = (double)delta_pos;
         for (int j = 0; j < pairs; j++) {
-            double theta = dp * pow(rope_base, -(2.0 * (double)j) / (double)hd);
+            double theta = dp * pow(rope_base, -(2.0 * (double)j) / denom);
             cos_t[j] = cos(theta);
             sin_t[j] = sin(theta);
         }
@@ -1593,9 +1718,26 @@ int tripi_mkkv_validate_numeric_at_delta(const TriPiMkkvParsed *p,
                     free(heap_trig);
                     return -1;
                 }
+                if (lv->quant == TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT) {
+                    if (tripi_mkkv_fwht_f32_rows(vec, 1u, (size_t)hd, vec) != 0) {
+                        free(heap_vec);
+                        free(heap_trig);
+                        mkkv_set_err(err, err_cap, "MKKV layer %u MLA FWHT inverse failed",
+                                     (unsigned)lv->layer_id);
+                        return -1;
+                    }
+                } else if (lv->quant == TRIPI_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) {
+                    if (tripi_mkkv_fwht_block512_f32_rows(vec, 1u, vec) != 0) {
+                        free(heap_vec);
+                        free(heap_trig);
+                        mkkv_set_err(err, err_cap, "MKKV layer %u MLA block512 FWHT inverse failed",
+                                     (unsigned)lv->layer_id);
+                        return -1;
+                    }
+                }
                 for (int j = 0; j < pairs; j++) {
-                    double x0 = (double)vec[j];
-                    double x1 = (double)vec[j + half];
+                    double x0 = is_mla_page ? (double)vec[c_kv_dim + 2 * j]     : (double)vec[j];
+                    double x1 = is_mla_page ? (double)vec[c_kv_dim + 2 * j + 1] : (double)vec[j + half];
                     double r0 = x0 * cos_t[j] - x1 * sin_t[j];
                     double r1 = x0 * sin_t[j] + x1 * cos_t[j];
                     if (!isfinite(r0) || fabs(r0) > (double)FLT_MAX ||
@@ -2209,18 +2351,6 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
             return -1;
         }
     }
-    if (expanded_fp32 > max_decoded) {
-        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
-            mkkv_set_err(err, err_cap,
-                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
-                         expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
-        } else {
-            mkkv_set_err(err, err_cap,
-                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
-                         expanded_fp32, max_decoded, expanded_fp32);
-        }
-        return -1;
-    }
     if (total > max_blob) {
         if (total > TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
             mkkv_set_err(err, err_cap,
@@ -2230,6 +2360,18 @@ int tripi_mkkv_encode_v2_from_f16_layers(uint8_t scope_id,
             mkkv_set_err(err, err_cap,
                          "MKKV encode blob size %zu exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %zu to override)",
                          total, max_blob, total);
+        }
+        return -1;
+    }
+    if (expanded_fp32 > max_decoded) {
+        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                         expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV encode expanded FP32 K+V (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
+                         expanded_fp32, max_decoded, expanded_fp32);
         }
         return -1;
     }
@@ -2380,18 +2522,6 @@ static int encode_v2_generic_impl(uint8_t scope_id,
             return -1;
         }
     }
-    if (expanded_fp32 > max_decoded) {
-        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
-            mkkv_set_err(err, err_cap,
-                         "MKKV %s encode expanded FP32 (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
-                         label, expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
-        } else {
-            mkkv_set_err(err, err_cap,
-                         "MKKV %s encode expanded FP32 (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
-                         label, expanded_fp32, max_decoded, expanded_fp32);
-        }
-        return -1;
-    }
     if (total > max_blob) {
         if (total > TRIPI_MKKV_HARD_MAX_BLOB_BYTES) {
             mkkv_set_err(err, err_cap,
@@ -2401,6 +2531,18 @@ static int encode_v2_generic_impl(uint8_t scope_id,
             mkkv_set_err(err, err_cap,
                          "MKKV %s encode blob size %zu exceeds max blob bytes %zu (set TRIPI_MKKV_MAX_BLOB_BYTES or MONGRELKV_MAX_BLOB_BYTES to at least %zu to override)",
                          label, total, max_blob, total);
+        }
+        return -1;
+    }
+    if (expanded_fp32 > max_decoded) {
+        if (expanded_fp32 > TRIPI_MKKV_HARD_MAX_DECODED_BYTES) {
+            mkkv_set_err(err, err_cap,
+                         "MKKV %s encode expanded FP32 (%zu bytes) exceeds %zu-byte ceiling (exceeds hard maximum %zu bytes)",
+                         label, expanded_fp32, max_decoded, (size_t)TRIPI_MKKV_HARD_MAX_DECODED_BYTES);
+        } else {
+            mkkv_set_err(err, err_cap,
+                         "MKKV %s encode expanded FP32 (%zu bytes) exceeds %zu-byte ceiling (set TRIPI_MKKV_MAX_DECODED_BYTES or MONGRELKV_MAX_DECODED_BYTES to at least %zu to override)",
+                         label, expanded_fp32, max_decoded, expanded_fp32);
         }
         return -1;
     }
@@ -2604,11 +2746,6 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
                          (unsigned)layer->layer_id);
             return -1;
         }
-        if (delta_pos != 0 && rope_dim != 0) {
-            mkkv_set_err(err, err_cap, "MKKV MLA layer %u proportional RoPE rebase unsupported",
-                         (unsigned)layer->layer_id);
-            return -1;
-        }
     } else if (!dst_v_f16) {
         mkkv_set_err(err, err_cap, "MKKV dequant invalid NULL dst_v_f16");
         return -1;
@@ -2634,10 +2771,18 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
         return -1;
     }
     const int hd = (int)layer->head_dim;
-    if (validate_proportional_rope_params(hd, (int)TRIPI_MKKV_MAX_HEAD_DIM,
-                                          rope_dim, rope_base, delta_pos, false,
-                                          err, err_cap) != 0) {
-        return -1;
+    if (is_mla_layer) {
+        if (validate_mla_kpe_rope_params(hd, (int)TRIPI_MKKV_MAX_HEAD_DIM,
+                                         layer->quant, rope_dim, rope_base, delta_pos,
+                                         err, err_cap) != 0) {
+            return -1;
+        }
+    } else {
+        if (validate_proportional_rope_params(hd, (int)TRIPI_MKKV_MAX_HEAD_DIM,
+                                              rope_dim, rope_base, delta_pos, false,
+                                              err, err_cap) != 0) {
+            return -1;
+        }
     }
     size_t row_elems = 0u, end_tokens = 0u, end_elems = 0u, end_bytes = 0u;
     if (mul_overflow_size((size_t)n_kv_heads, (size_t)hd, &row_elems) ||
@@ -2680,6 +2825,7 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
     float  *vec   = stack_vec;
     int pairs = 0;
     int half = hd / 2;
+    int c_kv_dim = is_mla_layer ? (hd - rope_dim) : 0;
     if (delta_pos != 0 && rope_dim > 0) {
         pairs = rope_dim / 2;
         if (pairs > (int)(TRIPI_MKKV_STACK_HEAD_DIM / 2)) {
@@ -2692,8 +2838,9 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
             sin_t = heap_trig + pairs;
         }
         double dp = (double)delta_pos;
+        double denom = is_mla_layer ? (double)rope_dim : (double)hd;
         for (int j = 0; j < pairs; j++) {
-            double theta = dp * pow(rope_base, -(2.0 * (double)j) / (double)hd);
+            double theta = dp * pow(rope_base, -(2.0 * (double)j) / denom);
             if (!isfinite(theta)) {
                 free(heap_trig);
                 mkkv_set_err(err, err_cap, "MKKV non-finite RoPE angle");
@@ -2744,22 +2891,45 @@ int tripi_mkkv_dequant_layer_to_f16(const TriPiMkkvLayerView *layer,
             }
             if (delta_pos != 0 && pairs > 0) {
                 const double f32_max = (double)FLT_MAX;
-                for (int j = 0; j < pairs; j++) {
-                    double x0 = (double)vec[j];
-                    double x1 = (double)vec[j + half];
-                    double c  = cos_t[j];
-                    double s  = sin_t[j];
-                    double r0 = x0 * c - x1 * s;
-                    double r1 = x0 * s + x1 * c;
-                    if (!isfinite(r0) || fabs(r0) > f32_max || !isfinite(r1) || fabs(r1) > f32_max) {
-                        free(heap_vec);
-                        free(heap_trig);
-                        mkkv_set_err(err, err_cap, "MKKV layer %u non-finite/overflow K after RoPE",
-                                     (unsigned)layer->layer_id);
-                        return -1;
+                if (is_mla_layer) {
+                    /* MLA k_pe-only RoPE rebase: leave c_kv [0..c_kv_dim) bit-invariant,
+                     * rotate strictly k_pe [c_kv_dim..hd) using DeepSeek NORM pairs (2j, 2j+1). */
+                    float *kpe = vec + c_kv_dim;
+                    for (int j = 0; j < pairs; j++) {
+                        double x0 = (double)kpe[2 * j];
+                        double x1 = (double)kpe[2 * j + 1];
+                        double c  = cos_t[j];
+                        double s  = sin_t[j];
+                        double r0 = x0 * c - x1 * s;
+                        double r1 = x0 * s + x1 * c;
+                        if (!isfinite(r0) || fabs(r0) > f32_max || !isfinite(r1) || fabs(r1) > f32_max) {
+                            free(heap_vec);
+                            free(heap_trig);
+                            mkkv_set_err(err, err_cap, "MKKV MLA layer %u non-finite/overflow k_pe after RoPE",
+                                         (unsigned)layer->layer_id);
+                            return -1;
+                        }
+                        kpe[2 * j]     = (float)r0;
+                        kpe[2 * j + 1] = (float)r1;
                     }
-                    vec[j]        = (float)r0;
-                    vec[j + half] = (float)r1;
+                } else {
+                    for (int j = 0; j < pairs; j++) {
+                        double x0 = (double)vec[j];
+                        double x1 = (double)vec[j + half];
+                        double c  = cos_t[j];
+                        double s  = sin_t[j];
+                        double r0 = x0 * c - x1 * s;
+                        double r1 = x0 * s + x1 * c;
+                        if (!isfinite(r0) || fabs(r0) > f32_max || !isfinite(r1) || fabs(r1) > f32_max) {
+                            free(heap_vec);
+                            free(heap_trig);
+                            mkkv_set_err(err, err_cap, "MKKV layer %u non-finite/overflow K after RoPE",
+                                         (unsigned)layer->layer_id);
+                            return -1;
+                        }
+                        vec[j]        = (float)r0;
+                        vec[j + half] = (float)r1;
+                    }
                 }
             }
             for (int i = 0; i < hd; i++) {
