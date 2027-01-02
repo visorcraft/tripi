@@ -3882,9 +3882,10 @@ int tripi_mm_splice_prompt_ex(
     const int32_t tok_vocab = tripi_tok_vocab_size(tok);
     for (int32_t i = 0; i < n_ids; i++) {
         if (ids[i] < 0 || (uint64_t)ids[i] >= emb_rows || (tok_vocab > 0 && ids[i] >= tok_vocab)) {
+            const int32_t bad_id = ids[i];
             free(vis_slots); free(ids);
             set_err(err_buf, err_cap, "spliced token id %d out of embedding/vocab bounds (emb_rows=%llu vocab=%d)",
-                    ids[i], (unsigned long long)emb_rows, tok_vocab);
+                    bad_id, (unsigned long long)emb_rows, tok_vocab);
             return -EINVAL;
         }
     }
