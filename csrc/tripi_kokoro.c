@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1250,6 +1251,7 @@ static void kk_conv_pack_x_bf16_t8(const float * restrict X, uint32_t T_in,
 
 typedef struct {
     const float      *X;
+    const float      *W_f32;
     const bfloat16_t *W_bf;
     const float      *b;
     float            *Y;
@@ -1282,7 +1284,30 @@ static void kk_conv1d_bf16_worker(int tid, int nt, void *ctx) {
         owned_slot = (uint8_t *)kk_aligned_alloc(t->slot_bytes);
         slot_mem = owned_slot;
     }
-    if (!slot_mem) return;
+    if (!slot_mem) {
+        /* Allocation-free safe scalar fallback for tiles [lo, hi) (never leaves Y uninitialized). */
+        for (int tb_i = lo; tb_i < hi; tb_i++) {
+            uint32_t t0 = (uint32_t)tb_i * TB;
+            uint32_t tb = (t->T_out - t0 < TB) ? (t->T_out - t0) : TB;
+            for (uint32_t oc = 0u; oc < t->C_out; oc++) {
+                float *yd = t->Y + (size_t)oc * t->T_out + t0;
+                float bv = t->b ? t->b[oc] : 0.0f;
+                for (uint32_t ti_o = 0u; ti_o < tb; ti_o++) {
+                    double acc = (t->epi == KK_CONV_EPI_ADD) ? ((double)yd[ti_o] + (double)bv) : (double)bv;
+                    for (uint32_t ic = 0u; ic < t->C_in; ic++) {
+                        const float *xi = t->X + (size_t)ic * t->T_in;
+                        const float *wk = t->W_f32 + ((size_t)oc * t->C_in + ic) * t->K;
+                        for (uint32_t k = 0u; k < t->K; k++) {
+                            int64_t ti = (int64_t)(t0 + ti_o) + (int64_t)k * (int64_t)t->dilation - (int64_t)t->pad;
+                            if (ti >= 0 && ti < (int64_t)t->T_in) acc += (double)wk[k] * (double)xi[ti];
+                        }
+                    }
+                    yd[ti_o] = (float)acc;
+                }
+            }
+        }
+        return;
+    }
 
     const uint32_t K_gemm    = t->C_in * t->K;
     const uint32_t n_oc_blks = (t->C_out + 7u) / 8u;
@@ -1383,7 +1408,7 @@ static void kk_conv1d_ex(TriPiExecutor *ex, const float *X, uint32_t C_in, uint3
             } else {
                 kk_conv_pack_w_bf_worker(0, 1, &pwt);
             }
-            KkConvBf16Task bt = { X, w_bf, b, Y, C_in, C_out, T_in, T_out, K, pad, dilation,
+            KkConvBf16Task bt = { X, W, w_bf, b, Y, C_in, C_out, T_in, T_out, K, pad, dilation,
                                   nk4_total, tb_size, epi, wbuf, n_slots, slot_b, ex };
             if (use_par && (T_out + tb_size - 1u) / tb_size > 1u) {
                 tripi_executor_dispatch(ex, kk_conv1d_bf16_worker, &bt);
@@ -1550,6 +1575,9 @@ static void kk_conv_transpose1d_worker(int tid, int nt, void *ctx) {
                 for (uint32_t o = 0u; o < nr; o++) {
                     float bv = t->b ? t->b[oc0 + o] : 0.0f;
                     for (uint32_t qi = 0u; qi < qb; qi++) phase_buf[o][qi] = bv;
+                }
+                for (uint32_t o = nr; o < 8u; o++) {
+                    memset(phase_buf[o], 0, (size_t)qb * sizeof(float));
                 }
 
                 for (uint32_t j = 0u; j < n_taps; j++) {
@@ -4749,6 +4777,9 @@ typedef struct {
     const float   *cos_t;
     const float   *sin_t;
     float         *har;
+    float         *frame_scratch; /* [scratch_slots * n_fft] when n_fft > 128 */
+    int            scratch_slots;
+    _Atomic int    oom;
     TriPiExecutor *ex;
 } KkStftTask;
 
@@ -4758,6 +4789,7 @@ static void kk_stft_worker(int tid, int nt, void *ctx) {
     if (nt > 1 && st->ex && kk_executor_linked()) {
         tripi_executor_split_range(st->ex, tid, nt, (int)st->n_frames, 1, &lo, &hi);
     }
+    if (lo >= hi) return;
     const uint32_t nf = st->n_fft;
     const uint32_t nb = st->n_bins;
     const uint32_t pad = nf / 2u;
@@ -4765,9 +4797,16 @@ static void kk_stft_worker(int tid, int nt, void *ctx) {
     float *frame_heap = NULL;
     float *frame = frame_stack;
     if (nf > 128u) {
-        frame_heap = (float *)malloc((size_t)nf * sizeof(float));
-        if (!frame_heap) return;
-        frame = frame_heap;
+        if (st->frame_scratch && tid >= 0 && tid < st->scratch_slots) {
+            frame = st->frame_scratch + (size_t)tid * nf;
+        } else {
+            frame_heap = (float *)malloc((size_t)nf * sizeof(float));
+            if (!frame_heap) {
+                atomic_store_explicit(&st->oom, 1, memory_order_relaxed);
+                return;
+            }
+            frame = frame_heap;
+        }
     }
     for (int t = lo; t < hi; t++) {
         int64_t start = (int64_t)t * (int64_t)st->hop - (int64_t)pad;
@@ -4798,16 +4837,33 @@ static int kk_stft_mag_phase_par(const TriPiKokoro *k, const float *x, size_t n_
     }
     uint32_t n_bins   = n_fft / 2u + 1u;
     uint32_t n_frames = (uint32_t)(n_samples / hop) + 1u;
+    const bool use_par = (k->executor && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(k->executor) > 1 &&
+                          n_frames >= 256u);
+    const int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+
     float *har = (float *)kk_aligned_alloc((size_t)(2u * n_bins) * n_frames * sizeof(float));
-    if (!har) return -1;
+    float *frame_scratch = (n_fft > 128u)
+                               ? (float *)kk_aligned_alloc((size_t)n_slots * n_fft * sizeof(float))
+                               : NULL;
+    if (!har || (n_fft > 128u && !frame_scratch)) {
+        free(har);
+        free(frame_scratch);
+        return -1;
+    }
 
     KkStftTask task = { x, n_samples, n_fft, hop, n_bins, n_frames,
-                        k->stft_win, k->stft_cos, k->stft_sin, har, k->executor };
-    if (k->executor && kk_executor_linked() && tripi_executor_get_active_threads(k->executor) > 1 &&
-        n_frames >= 256u) {
+                        k->stft_win, k->stft_cos, k->stft_sin, har,
+                        frame_scratch, frame_scratch ? n_slots : 0, 0, k->executor };
+    if (use_par) {
         tripi_executor_dispatch(k->executor, kk_stft_worker, &task);
     } else {
         kk_stft_worker(0, 1, &task);
+    }
+    free(frame_scratch);
+    if (atomic_load_explicit(&task.oom, memory_order_relaxed) != 0) {
+        free(har);
+        return -1;
     }
     *out_har    = har;
     *out_frames = n_frames;
@@ -4826,6 +4882,9 @@ typedef struct {
     const float   *cos_t;
     const float   *sin_t;
     float         *audio;
+    float         *xr_xi_scratch; /* [scratch_slots * 2 * n_bins] when n_bins > 128 */
+    int            scratch_slots;
+    _Atomic int    oom;
     TriPiExecutor *ex;
 } KkIstftTask;
 
@@ -4838,6 +4897,7 @@ static void kk_istft_worker(int tid, int nt, void *ctx) {
     if (nt > 1 && st->ex && kk_executor_linked()) {
         tripi_executor_split_range(st->ex, tid, nt, n_blks, 1, &lo, &hi);
     }
+    if (lo >= hi) return;
     const uint32_t nf  = st->n_fft;
     const uint32_t hop = st->hop;
     const uint32_t nb  = st->n_bins;
@@ -4847,10 +4907,20 @@ static void kk_istft_worker(int tid, int nt, void *ctx) {
     float *xr_heap = NULL, *xi_heap = NULL;
     float *xr = xr_stack, *xi = xi_stack;
     if (nb > 128u) {
-        xr_heap = (float *)malloc((size_t)nb * sizeof(float));
-        xi_heap = (float *)malloc((size_t)nb * sizeof(float));
-        if (!xr_heap || !xi_heap) { free(xr_heap); free(xi_heap); return; }
-        xr = xr_heap; xi = xi_heap;
+        if (st->xr_xi_scratch && tid >= 0 && tid < st->scratch_slots) {
+            xr = st->xr_xi_scratch + (size_t)tid * 2u * nb;
+            xi = xr + nb;
+        } else {
+            xr_heap = (float *)malloc((size_t)nb * sizeof(float));
+            xi_heap = (float *)malloc((size_t)nb * sizeof(float));
+            if (!xr_heap || !xi_heap) {
+                free(xr_heap);
+                free(xi_heap);
+                atomic_store_explicit(&st->oom, 1, memory_order_relaxed);
+                return;
+            }
+            xr = xr_heap; xi = xi_heap;
+        }
     }
 
     float acc[KK_ISTFT_BLK];
@@ -4916,16 +4986,33 @@ static int kk_istft_reconstruct_par(const TriPiKokoro *k,
     size_t out_len  = (full_len > 2u * pad) ? (full_len - 2u * pad) : 0u;
     if (out_len == 0u) return -1;
 
+    const bool use_par = (k->executor && kk_executor_linked() &&
+                          tripi_executor_get_active_threads(k->executor) > 1 &&
+                          out_len >= 4096u);
+    const int n_slots = use_par ? TRIPI_EXEC_MAX_THREADS : 1;
+
     float *audio = (float *)malloc(out_len * sizeof(float));
-    if (!audio) return -1;
+    float *xr_xi_scratch = (n_bins > 128u)
+                               ? (float *)kk_aligned_alloc((size_t)n_slots * 2u * n_bins * sizeof(float))
+                               : NULL;
+    if (!audio || (n_bins > 128u && !xr_xi_scratch)) {
+        free(audio);
+        free(xr_xi_scratch);
+        return -1;
+    }
 
     KkIstftTask task = { spec, phase, n_frames, n_fft, hop, n_bins, out_len,
-                         k->stft_win, k->stft_win2, k->istft_cos, k->istft_sin, audio, k->executor };
-    if (k->executor && kk_executor_linked() && tripi_executor_get_active_threads(k->executor) > 1 &&
-        out_len >= 4096u) {
+                         k->stft_win, k->stft_win2, k->istft_cos, k->istft_sin, audio,
+                         xr_xi_scratch, xr_xi_scratch ? n_slots : 0, 0, k->executor };
+    if (use_par) {
         tripi_executor_dispatch(k->executor, kk_istft_worker, &task);
     } else {
         kk_istft_worker(0, 1, &task);
+    }
+    free(xr_xi_scratch);
+    if (atomic_load_explicit(&task.oom, memory_order_relaxed) != 0) {
+        free(audio);
+        return -1;
     }
     *out_audio     = audio;
     *out_n_samples = out_len;

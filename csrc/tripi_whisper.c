@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3731,6 +3732,7 @@ typedef struct {
     uint32_t       T;
     uint32_t       D;
     uint32_t       n_heads;
+    _Atomic int    oom;
     TriPiExecutor *ex;
 } WhEncAttnTask;
 
@@ -3931,7 +3933,10 @@ static void wh_enc_attn_worker(int tid, int nt, void *ctx) {
             o_base = a->o_scratch + (size_t)tid * 4u * hd;
         } else {
             o_heap = (float *)wh_aligned_alloc((size_t)4u * hd * sizeof(float));
-            if (!o_heap) return;
+            if (!o_heap) {
+                atomic_store_explicit(&a->oom, 1, memory_order_relaxed);
+                return;
+            }
             o_base = o_heap;
         }
     }
@@ -4164,11 +4169,16 @@ TriPiAudioError tripi_whisper_encode_mel(const TriPiWhisper *w,
             wh_pack_kv_worker(0, 1, &pkv);
         }
 
-        WhEncAttnTask atask = { Q, Kp, Vp, O, attn_oscr, T_enc, D, w->cfg.n_enc_heads, w->executor };
+        WhEncAttnTask atask = { Q, Kp, Vp, O, attn_oscr, T_enc, D, w->cfg.n_enc_heads, 0, w->executor };
         if (use_par && (w->cfg.n_enc_heads * ((T_enc + WH_ATTN_BQ - 1u) / WH_ATTN_BQ)) > 1u) {
             tripi_executor_dispatch(w->executor, wh_enc_attn_worker, &atask);
         } else {
             wh_enc_attn_worker(0, 1, &atask);
+        }
+        if (atomic_load_explicit(&atask.oom, memory_order_relaxed) != 0) {
+            rc = TRIPI_AUDIO_ERR_OOM;
+            set_err(err, err_cap, "OOM in Whisper encoder attention scratch");
+            break;
         }
 
         /* O-proj with fused residual add directly into x! */
@@ -5166,6 +5176,11 @@ static TriPiAudioError wh_extract_whisper_log_mel_fast(const float *samples,
                                                        TriPiLogMelSpec *out_spec,
                                                        char *err,
                                                        size_t err_cap) {
+    if (!out_spec) {
+        set_err(err, err_cap, "out_spec is NULL");
+        return TRIPI_AUDIO_ERR_INVALID_ARG;
+    }
+    memset(out_spec, 0, sizeof(*out_spec));
     const size_t hop = TRIPI_AUDIO_ASR_DEFAULT_HOP; /* 160 */
     const size_t pad = TRIPI_AUDIO_ASR_DEFAULT_N_FFT / 2u; /* 200 */
     /* Frame t has window [t*160 - 200, t*160 + 199]. Requiring extract_frames*160 >= n_samples + 360

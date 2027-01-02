@@ -304,6 +304,20 @@ static void test_math_primitives(void) {
     }
     CHECK(max_exp_rel < 2e-6, "wh_fast_exp relative error < 2e-6 on [-20, 20]");
     CHECK(max_gelu_abs < 3e-6, "wh_gelu_fast absolute error < 3e-6 on [-20, 20]");
+
+    /* Clamp & underflow extremes for wh_fast_exp */
+    {
+        const float extremes[4] = { -100.0f, -88.0f, 89.0f, 100.0f };
+        float out[4];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        vst1q_f32(out, wh_fast_exp_f32x4(vld1q_f32(extremes)));
+#else
+        for (int i = 0; i < 4; i++) out[i] = wh_fast_exp_f32(extremes[i]);
+#endif
+        CHECK(out[0] == 0.0f && out[1] == 0.0f, "wh_fast_exp underflows cleanly to 0.0f for x < -87.34");
+        CHECK(isfinite(out[2]) && out[2] > 1e37f && isfinite(out[3]) && out[3] == out[2],
+              "wh_fast_exp clamps overflow cleanly to finite max");
+    }
 }
 
 /* ============================================================================
@@ -621,7 +635,7 @@ static void test_ln_and_flash_attn_parity(TriPiExecutor *ex) {
         { 128u, 64u, 2u },
         { 131u, 128u, 2u }, /* T > BK=128 -> multi-tile online softmax rescaling! */
         { 260u, 256u, 4u }, /* 3 K-tiles + 17 Q-blocks across 4 heads! */
-        { 19u,  320u, 2u }  /* hd=160 > WH_ATTN_STACK_HD (128) -> exercises o_scratch! */
+        { 19u,  576u, 2u }  /* hd=288 > WH_ATTN_STACK_HD (256) -> exercises o_scratch! */
     };
     for (size_t i = 0; i < sizeof(attn_shapes) / sizeof(attn_shapes[0]); i++) {
         uint32_t T = attn_shapes[i][0], D = attn_shapes[i][1], nh = attn_shapes[i][2];
@@ -637,6 +651,9 @@ static void test_ln_and_flash_attn_parity(TriPiExecutor *ex) {
         float *oscr = (hd > WH_ATTN_STACK_HD)
                           ? (float *)wh_aligned_alloc((size_t)TRIPI_EXEC_MAX_THREADS * 4u * hd * sizeof(float))
                           : NULL;
+        if (hd > WH_ATTN_STACK_HD) {
+            CHECK(oscr != NULL, "wh_enc_attn o_scratch allocated for hd > WH_ATTN_STACK_HD");
+        }
         fill_rand(Q, (size_t)T * D, 1.5f, &rng);
         fill_rand(K, (size_t)T * D, 1.5f, &rng);
         fill_rand(V, (size_t)T * D, 1.0f, &rng);
@@ -646,10 +663,13 @@ static void test_ln_and_flash_attn_parity(TriPiExecutor *ex) {
         WhPackKvTask pkv = { K, V, Kp, Vp, T, D, nh, ex };
         tripi_executor_dispatch(ex, wh_pack_kv_worker, &pkv);
 
-        WhEncAttnTask t1 = { Q, Kp, Vp, O1, oscr, T, D, nh, NULL };
+        WhEncAttnTask t1 = { Q, Kp, Vp, O1, oscr, T, D, nh, 0, NULL };
         wh_enc_attn_worker(0, 1, &t1);
-        WhEncAttnTask t4 = { Q, Kp, Vp, O4, oscr, T, D, nh, ex };
+        WhEncAttnTask t4 = { Q, Kp, Vp, O4, oscr, T, D, nh, 0, ex };
         tripi_executor_dispatch(ex, wh_enc_attn_worker, &t4);
+        CHECK(atomic_load_explicit(&t1.oom, memory_order_relaxed) == 0 &&
+              atomic_load_explicit(&t4.oom, memory_order_relaxed) == 0,
+              "wh_enc_attn oom flag stays clear");
 
         ParityMetrics m1 = compare_vec(O1, Or, (size_t)T * D);
         ParityMetrics m4 = compare_vec(O4, Or, (size_t)T * D);
@@ -681,6 +701,8 @@ static void test_zero_window_mel_parity(void) {
                 fill_rand(pcm, ns, 0.8f, &rng);
             }
             TriPiLogMelSpec ref_mel, fast_mel;
+            memset(&ref_mel, 0, sizeof(ref_mel));
+            memset(&fast_mel, 0, sizeof(fast_mel));
             char err[128] = {0};
             TriPiAudioError r1 = tripi_audio_extract_whisper_log_mel(pcm, ns, n_mels, 3000u, NULL, &ref_mel, err, sizeof(err));
             TriPiAudioError r2 = wh_extract_whisper_log_mel_fast(pcm, ns, n_mels, 3000u, NULL, &fast_mel, err, sizeof(err));
@@ -695,6 +717,17 @@ static void test_zero_window_mel_parity(void) {
             tripi_audio_log_mel_free(&fast_mel);
             free(pcm);
         }
+    }
+    /* Error-path zero-init check on wh_extract_whisper_log_mel_fast */
+    {
+        TriPiLogMelSpec bad_mel;
+        memset(&bad_mel, 0xA5, sizeof(bad_mel));
+        float dummy_pcm[4] = { 0.1f, -0.1f, 0.2f, -0.2f };
+        char err[128] = {0};
+        TriPiAudioError rbad = wh_extract_whisper_log_mel_fast(dummy_pcm, 4u, 77u, 3000u, NULL, &bad_mel, err, sizeof(err));
+        CHECK(rbad == TRIPI_AUDIO_ERR_INVALID_ARG && bad_mel.data == NULL && bad_mel.n_frames == 0u,
+              "wh_extract_whisper_log_mel_fast zeroes out_spec cleanly on error");
+        tripi_audio_log_mel_free(&bad_mel);
     }
 }
 

@@ -614,68 +614,72 @@ static void test_adain_bilstm_ln_stft_parity(TriPiExecutor *ex) {
         free(x); free(y4); free(yr); free(g); free(b);
     }
 
-    /* Parallel cached-table STFT -> iSTFT round-trip & 1T vs 4T bit-identical parity */
+    /* Parallel cached-table STFT -> iSTFT round-trip & 1T vs 4T bit-identical parity
+     * across BOTH stack path (n_fft=20, nb=11 <= 128) AND heap scratch path (n_fft=256, nb=129 > 128)! */
     {
-        TriPiKokoro dummy;
-        memset(&dummy, 0, sizeof(dummy));
-        const uint32_t nf = 20u, hop = 5u, nb = nf / 2u + 1u;
-        dummy.stft_n_fft  = nf;
-        dummy.stft_n_bins = nb;
-        dummy.stft_win  = (float *)kk_aligned_alloc((size_t)nf * sizeof(float));
-        dummy.stft_win2 = (float *)kk_aligned_alloc((size_t)nf * sizeof(float));
-        dummy.stft_cos  = (float *)kk_aligned_alloc((size_t)nb * nf * sizeof(float));
-        dummy.stft_sin  = (float *)kk_aligned_alloc((size_t)nb * nf * sizeof(float));
-        dummy.istft_cos = (float *)kk_aligned_alloc((size_t)nf * nb * sizeof(float));
-        dummy.istft_sin = (float *)kk_aligned_alloc((size_t)nf * nb * sizeof(float));
-        for (uint32_t n = 0u; n < nf; n++) {
-            float wv = (float)(0.5 * (1.0 - cos(2.0 * KK_PI * (double)n / (double)nf)));
-            dummy.stft_win[n] = wv; dummy.stft_win2[n] = wv * wv;
-        }
-        for (uint32_t kb = 0u; kb < nb; kb++) {
+        const uint32_t stft_cfgs[2][2] = { { 20u, 5u }, { 256u, 64u } };
+        for (int ci = 0; ci < 2; ci++) {
+            TriPiKokoro dummy;
+            memset(&dummy, 0, sizeof(dummy));
+            const uint32_t nf = stft_cfgs[ci][0], hop = stft_cfgs[ci][1], nb = nf / 2u + 1u;
+            dummy.stft_n_fft  = nf;
+            dummy.stft_n_bins = nb;
+            dummy.stft_win  = (float *)kk_aligned_alloc((size_t)nf * sizeof(float));
+            dummy.stft_win2 = (float *)kk_aligned_alloc((size_t)nf * sizeof(float));
+            dummy.stft_cos  = (float *)kk_aligned_alloc((size_t)nb * nf * sizeof(float));
+            dummy.stft_sin  = (float *)kk_aligned_alloc((size_t)nb * nf * sizeof(float));
+            dummy.istft_cos = (float *)kk_aligned_alloc((size_t)nf * nb * sizeof(float));
+            dummy.istft_sin = (float *)kk_aligned_alloc((size_t)nf * nb * sizeof(float));
             for (uint32_t n = 0u; n < nf; n++) {
-                double ang = 2.0 * KK_PI * (double)kb * (double)n / (double)nf;
-                dummy.stft_cos[(size_t)kb * nf + n] = (float)cos(ang);
-                dummy.stft_sin[(size_t)kb * nf + n] = (float)(-sin(ang));
+                float wv = (float)(0.5 * (1.0 - cos(2.0 * KK_PI * (double)n / (double)nf)));
+                dummy.stft_win[n] = wv; dummy.stft_win2[n] = wv * wv;
             }
-        }
-        for (uint32_t n = 0u; n < nf; n++) {
             for (uint32_t kb = 0u; kb < nb; kb++) {
-                double mult = (kb == 0u || ((nf & 1u) == 0u && kb == nb - 1u)) ? 1.0 : 2.0;
-                double ang  = 2.0 * KK_PI * (double)kb * (double)n / (double)nf;
-                dummy.istft_cos[(size_t)n * nb + kb] = (float)((mult / (double)nf) * cos(ang));
-                dummy.istft_sin[(size_t)n * nb + kb] = (float)((mult / (double)nf) * (-sin(ang)));
+                for (uint32_t n = 0u; n < nf; n++) {
+                    double ang = 2.0 * KK_PI * (double)kb * (double)n / (double)nf;
+                    dummy.stft_cos[(size_t)kb * nf + n] = (float)cos(ang);
+                    dummy.stft_sin[(size_t)kb * nf + n] = (float)(-sin(ang));
+                }
             }
+            for (uint32_t n = 0u; n < nf; n++) {
+                for (uint32_t kb = 0u; kb < nb; kb++) {
+                    double mult = (kb == 0u || ((nf & 1u) == 0u && kb == nb - 1u)) ? 1.0 : 2.0;
+                    double ang  = 2.0 * KK_PI * (double)kb * (double)n / (double)nf;
+                    dummy.istft_cos[(size_t)n * nb + kb] = (float)((mult / (double)nf) * cos(ang));
+                    dummy.istft_sin[(size_t)n * nb + kb] = (float)((mult / (double)nf) * (-sin(ang)));
+                }
+            }
+
+            const size_t n_samp = (ci == 0) ? 12345u : 20480u; /* ci==1 -> 321 frames >= 256 -> exercises parallel STFT+iSTFT! */
+            float *sig = (float *)malloc(n_samp * sizeof(float));
+            for (size_t i = 0; i < n_samp; i++) {
+                sig[i] = 0.4f * sinf(2.0f * (float)KK_PI * 440.0f * (float)i / 24000.0f) +
+                         0.2f * cosf(2.0f * (float)KK_PI * 1200.0f * (float)i / 24000.0f);
+            }
+
+            float *har1 = NULL, *har4 = NULL, *rec1 = NULL, *rec4 = NULL;
+            uint32_t nf1 = 0u, nf4 = 0u;
+            size_t rn1 = 0u, rn4 = 0u;
+            dummy.executor = NULL;
+            CHECK(kk_stft_mag_phase_par(&dummy, sig, n_samp, nf, hop, &har1, &nf1) == 0, "STFT 1T succeeds");
+            CHECK(kk_istft_reconstruct_par(&dummy, har1, har1 + (size_t)nb * nf1, nf1, nf, hop, &rec1, &rn1) == 0, "iSTFT 1T succeeds");
+            dummy.executor = ex;
+            CHECK(kk_stft_mag_phase_par(&dummy, sig, n_samp, nf, hop, &har4, &nf4) == 0, "STFT 4T succeeds");
+            CHECK(kk_istft_reconstruct_par(&dummy, har4, har4 + (size_t)nb * nf4, nf4, nf, hop, &rec4, &rn4) == 0, "iSTFT 4T succeeds");
+            CHECK(nf1 == nf4 && rn1 == rn4 && rn1 == n_samp, "STFT/iSTFT frame & sample counts match");
+            ParityMetrics mh = compare_vec(har4, har1, (size_t)(2u * nb) * nf1);
+            ParityMetrics mr = compare_vec(rec4, rec1, rn1);
+            /* Interior samples [nf .. n_samp - nf) reconstruct exact input signal */
+            ParityMetrics mrt = compare_vec(rec4 + nf, sig + nf, n_samp - 2u * nf);
+            CHECK(mh.max_abs == 0.0, "STFT 1T vs 4T bit-exact");
+            CHECK(mr.max_abs == 0.0, "iSTFT 1T vs 4T bit-exact");
+            CHECK(mrt.cos_sim >= 0.999999 && mrt.max_abs < 2e-5, "STFT->iSTFT round-trip parity");
+
+            free(sig); free(har1); free(har4); free(rec1); free(rec4);
+            free(dummy.stft_win); free(dummy.stft_win2);
+            free(dummy.stft_cos); free(dummy.stft_sin);
+            free(dummy.istft_cos); free(dummy.istft_sin);
         }
-
-        const size_t n_samp = 12345u;
-        float *sig = (float *)malloc(n_samp * sizeof(float));
-        for (size_t i = 0; i < n_samp; i++) {
-            sig[i] = 0.4f * sinf(2.0f * (float)KK_PI * 440.0f * (float)i / 24000.0f) +
-                     0.2f * cosf(2.0f * (float)KK_PI * 1200.0f * (float)i / 24000.0f);
-        }
-
-        float *har1 = NULL, *har4 = NULL, *rec1 = NULL, *rec4 = NULL;
-        uint32_t nf1 = 0u, nf4 = 0u;
-        size_t rn1 = 0u, rn4 = 0u;
-        dummy.executor = NULL;
-        CHECK(kk_stft_mag_phase_par(&dummy, sig, n_samp, nf, hop, &har1, &nf1) == 0, "STFT 1T succeeds");
-        CHECK(kk_istft_reconstruct_par(&dummy, har1, har1 + (size_t)nb * nf1, nf1, nf, hop, &rec1, &rn1) == 0, "iSTFT 1T succeeds");
-        dummy.executor = ex;
-        CHECK(kk_stft_mag_phase_par(&dummy, sig, n_samp, nf, hop, &har4, &nf4) == 0, "STFT 4T succeeds");
-        CHECK(kk_istft_reconstruct_par(&dummy, har4, har4 + (size_t)nb * nf4, nf4, nf, hop, &rec4, &rn4) == 0, "iSTFT 4T succeeds");
-        CHECK(nf1 == nf4 && rn1 == rn4 && rn1 == n_samp, "STFT/iSTFT frame & sample counts match");
-        ParityMetrics mh = compare_vec(har4, har1, (size_t)(2u * nb) * nf1);
-        ParityMetrics mr = compare_vec(rec4, rec1, rn1);
-        /* Interior samples [nf .. n_samp - nf) reconstruct exact input signal */
-        ParityMetrics mrt = compare_vec(rec4 + nf, sig + nf, n_samp - 2u * nf);
-        CHECK(mh.max_abs == 0.0, "STFT 1T vs 4T bit-exact");
-        CHECK(mr.max_abs == 0.0, "iSTFT 1T vs 4T bit-exact");
-        CHECK(mrt.cos_sim >= 0.999999 && mrt.max_abs < 2e-5, "STFT->iSTFT round-trip parity");
-
-        free(sig); free(har1); free(har4); free(rec1); free(rec4);
-        free(dummy.stft_win); free(dummy.stft_win2);
-        free(dummy.stft_cos); free(dummy.stft_sin);
-        free(dummy.istft_cos); free(dummy.istft_sin);
     }
 
     /* Direct SourceModuleHnNSF rad_low formula exact parity vs expand + downsample */
