@@ -527,6 +527,21 @@ static void run_case(const char *name, int n_layers, int H, int FF, int nh,
         free(out_lru);
     }
 
+    /* 4b. Garbage TRIPI_VIS_WEIGHT_CACHE_MB keeps default budget (matches cached output bit-identically) */
+    if (fmt == TEST_GGML_F16 && (H / nh) == 64) {
+        float *out_bad = (float *)calloc((size_t)n_tot, sizeof(float));
+        TEST_CHECK(out_bad != NULL);
+        setenv("TRIPI_VIS_WEIGHT_CACHE_MB", "not_a_number", 1);
+        TriPiVisionCtx *ctx_bad = tripi_vision_ctx_create(4);
+        TEST_CHECK(ctx_bad != NULL);
+        rc = tripi_vision_encode_ctx(ctx_bad, &fx.spec, img, img_w, img_h, out_bad, n_out);
+        TEST_CHECK(rc == n_out);
+        unsetenv("TRIPI_VIS_WEIGHT_CACHE_MB");
+        TEST_CHECK(memcmp(out_c4, out_bad, (size_t)n_tot * sizeof(float)) == 0);
+        tripi_vision_ctx_destroy(ctx_bad);
+        free(out_bad);
+    }
+
     /* 5. Content-fingerprint invalidation test: mutate mm0 weight IN PLACE at the exact same pointer! */
     if (fmt == TEST_GGML_F16 || fmt == TEST_GGML_BF16) {
         uint16_t *mw = (uint16_t *)(uintptr_t)fx.spec.mm0.w;
@@ -577,7 +592,11 @@ int main(void) {
     run_case("Gemma4V BF16 large K=4096 multi-mb+LRU", 1, 64, 4096, 4, 4, 2, 24, 24, 64,
              TEST_GGML_BF16, true, true);
 
-    /* 5. F32 reference path check (exercises fused vis_norm_add_rows & 4-query attention with F32 weights) */
+    /* 5. F16 dh=64 (exact Gemma4V head_dim=64 -> 4x d+16 unrolled 4-query P@V + invalid env fallback) */
+    run_case("Gemma4V F16 dh=64 (4x d+16 P@V)", 2, 128, 256, 2, 4, 2, 24, 24, 64,
+             TEST_GGML_F16, true, true);
+
+    /* 6. F32 reference path check (exercises fused vis_norm_add_rows & 4-query attention with F32 weights) */
     run_case("Gemma4V F32 4-query attn + norm_add", 2, 128, 256, 4, 4, 2, 24, 24, 64,
              TEST_GGML_F32, false, true);
 

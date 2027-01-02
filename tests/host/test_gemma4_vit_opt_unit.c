@@ -831,38 +831,13 @@ static void write_mock_gemma4_gguf(const char *path, int nl, int H, int PLE, int
 }
 
 /* ============================================================================
- * Suite 1: Exhaustive Ring/Sink Dirty-Span Verification
+ * Suite 1: Exhaustive Ring/Sink Dirty-Span Verification (Real Production Helper!)
  * ============================================================================ */
-static int ref_dirty_spans(int32_t pos_start, int32_t pos_end, int32_t ring, int32_t sink,
-                           int32_t out_lo[2], int32_t out_hi[2]) {
-    if (ring <= 0 || pos_end <= pos_start) return 0;
-    int64_t cnt64 = (int64_t)pos_end - (int64_t)pos_start;
-    if (sink <= 0 || sink >= ring) {
-        if (cnt64 >= (int64_t)ring) { out_lo[0] = 0; out_hi[0] = ring; return 1; }
-        int32_t cnt = (int32_t)cnt64, r0 = pos_start % ring;
-        if (r0 + cnt <= ring) { out_lo[0] = r0; out_hi[0] = r0 + cnt; return 1; }
-        out_lo[0] = 0; out_hi[0] = (r0 + cnt) - ring;
-        out_lo[1] = r0; out_hi[1] = ring;
-        return 2;
-    }
-    int32_t rrec = ring - sink;
-    if (pos_end <= sink) { out_lo[0] = pos_start; out_hi[0] = pos_end; return 1; }
-    if (pos_start < sink) {
-        int64_t rcnt64 = (int64_t)pos_end - (int64_t)sink;
-        out_lo[0] = pos_start;
-        out_hi[0] = (rcnt64 >= (int64_t)rrec) ? ring : pos_end;
-        return 1;
-    }
-    if (cnt64 >= (int64_t)rrec) { out_lo[0] = sink; out_hi[0] = ring; return 1; }
-    int32_t cnt = (int32_t)cnt64, off = (pos_start - sink) % rrec;
-    if (off + cnt <= rrec) { out_lo[0] = sink + off; out_hi[0] = sink + off + cnt; return 1; }
-    out_lo[0] = sink; out_hi[0] = sink + (off + cnt) - rrec;
-    out_lo[1] = sink + off; out_hi[1] = ring;
-    return 2;
-}
+extern int tripi_g4_test_kv_dirty_spans(int32_t pos_start, int32_t pos_end, int32_t ring, int32_t sink,
+                                        int32_t out_lo[2], int32_t out_hi[2]);
 
 static void test_suite1_dirty_spans(void) {
-    printf("[Suite 1] Exhaustive KV ring/sink dirty-span mapping...\n");
+    printf("[Suite 1] Exhaustive KV ring/sink dirty-span mapping (production g4_kv_dirty_spans)...\n");
     const struct { int ring; int sink; int max_p; } cases[] = {
         { 16, 0, 50 },
         { 24, 4, 70 },
@@ -877,7 +852,7 @@ static void test_suite1_dirty_spans(void) {
                 memset(actual,   0, (size_t)ring);
                 for (int p = p0; p < p1; p++) expected[mock_kv_row(p, ring, sink)] = 1;
                 int lo[2], hi[2];
-                int ns = ref_dirty_spans(p0, p1, ring, sink, lo, hi);
+                int ns = tripi_g4_test_kv_dirty_spans(p0, p1, ring, sink, lo, hi);
                 assert(ns >= 0 && ns <= 2);
                 for (int s = 0; s < ns; s++) {
                     assert(lo[s] >= 0 && hi[s] > lo[s] && hi[s] <= ring);
@@ -888,6 +863,9 @@ static void test_suite1_dirty_spans(void) {
             }
         }
     }
+    /* Negative pos_start must conservatively cover full ring [0, ring). */
+    int lo[2], hi[2];
+    assert(tripi_g4_test_kv_dirty_spans(-3, 5, 16, 4, lo, hi) == 1 && lo[0] == 0 && hi[0] == 16);
     printf("  PASS: exhaustive SWA & Global ring/sink dirty spans\n");
 }
 
@@ -924,15 +902,20 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
         char err[256] = {0};
         TriPiGemma4Runner *ref = tripi_gemma4_open(cache_dir, gguf, NULL, false, err, sizeof(err));
         assert(ref != NULL);
+        int sid0 = 0, p0 = 0, pl = plen[s];
         int32_t t0 = -1;
-        assert(tripi_gemma4_prefill(ref, prompts[s], plen[s], true, false, 0, NULL, NULL, NULL, &t0) == 0);
+        assert(tripi_gemma4_batch_forward(ref, 1, &sid0, &p0, &pl, prompts[s], 0, &t0,
+                                          ref_h + ((size_t)s * 21u + 0u) * (size_t)H) == 0);
         ref_toks[s][0] = t0;
+        p0 = pl;
+        int one = 1;
         for (int st = 0; st < n_steps; st++) {
             int32_t nt = -1;
             int32_t cur = ref_toks[s][st];
-            assert(tripi_gemma4_step(ref, cur, false, NULL, NULL, &nt) == 0);
+            assert(tripi_gemma4_batch_forward(ref, 1, &sid0, &p0, &one, &cur, 0, &nt,
+                                              ref_h + ((size_t)s * 21u + (size_t)(st + 1)) * (size_t)H) == 0);
             ref_toks[s][st + 1] = nt;
-            /* Also capture h_final via batch_forward(B=1) parity check on reference */
+            p0 += 1;
         }
         tripi_gemma4_close(ref);
     }
@@ -955,6 +938,9 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
         assert(tripi_gemma4_batch_forward(bat, 4, sids, pos0, plen, flat_p, 0, cur_toks, h_out) == 0);
         for (int s = 0; s < 4; s++) {
             assert(cur_toks[s] == ref_toks[s][0]);
+            assert(memcmp(h_out + (size_t)s * (size_t)H,
+                          ref_h + ((size_t)s * 21u + 0u) * (size_t)H,
+                          (size_t)H * sizeof(float)) == 0);
             pos0[s] = plen[s];
         }
 
@@ -970,6 +956,9 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
                             st, s, next_toks[s], ref_toks[s][st + 1]);
                     abort();
                 }
+                assert(memcmp(h_out + (size_t)s * (size_t)H,
+                              ref_h + ((size_t)s * 21u + (size_t)(st + 1)) * (size_t)H,
+                              (size_t)H * sizeof(float)) == 0);
                 cur_toks[s] = next_toks[s];
                 pos0[s] += 1;
             }
@@ -994,7 +983,7 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
          * 1 row across own_lim layers = (3*16 + 1*32) * 2 planes * 2B = 320 B per save.
          * 3 switches/iter * 20 iters = 60 saves * 320 B = 19200 B (vs ~450000 B full-KV save = >95% reduction!).
          * Note step 0 has 1 initial full save of slot 3 (active after prefill with padded chunk) + 59 incremental saves. */
-        assert(kv_inval_b < 40000ULL);
+        assert(kv_inval_b > 0ULL && kv_inval_b < 40000ULL);
 
         /* Also verify bit-exact parity when BATCH_PLE=0 / BATCH_HEAD=0 */
         setenv("TRIPI_G4_BATCH_PLE", "0", 1);
@@ -1039,6 +1028,16 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
         assert(tripi_gemma4_batch_forward(bat, 2, mix_sids, mix_pos, mix_len, mix_in, 0, mix_out, NULL) == 0);
         assert(mix_out[0] == ref_toks[0][0]); /* slot 2 re-prefilled prompt 0 -> exact match! */
 
+        /* Duplicate slot_ids with bad second pos0 MUST fail closed BEFORE mutating slot 2! */
+        int bad_dup_sids[2] = { 2, 2 };
+        int bad_dup_pos[2]  = { 3, 5 };
+        int bad_dup_len[2]  = { 1, 1 };
+        int32_t bad_dup_in[2]  = { ref_toks[0][0], ref_toks[0][1] };
+        int32_t bad_dup_out[2] = { -1, -1 };
+        assert(tripi_gemma4_batch_forward(bat, 2, bad_dup_sids, bad_dup_pos, bad_dup_len, bad_dup_in, 0, bad_dup_out, NULL) == -1);
+        assert(tripi_gemma4_slot_load_live(bat, 2) == 0);
+        assert(tripi_gemma4_phys_pos(bat) == 3);
+
         /* Duplicate slot_ids in one batch (same slot 2 advancing pos 3 -> 4 -> 5) */
         int dup_sids[2] = { 2, 2 };
         int dup_pos[2]  = { 3, 4 };
@@ -1056,7 +1055,7 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
     {
         const int32_t shared_p[12] = { 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120 };
         const int32_t diverge[4]   = { 1, 2, 3, 4 };
-        int32_t ref_fork[4][10];
+        int32_t ref_fork[4][11];
         for (int s = 0; s < 4; s++) {
             char err[256] = {0};
             TriPiGemma4Runner *ref = tripi_gemma4_open(cache_dir, gguf, NULL, false, err, sizeof(err));
@@ -1064,7 +1063,7 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
             int32_t t0 = -1;
             assert(tripi_gemma4_prefill(ref, shared_p, 12, true, false, 0, NULL, NULL, NULL, &t0) == 0);
             int32_t cur = diverge[s];
-            for (int st = 0; st < 10; st++) {
+            for (int st = 0; st < 11; st++) {
                 int32_t nt = -1;
                 assert(tripi_gemma4_step(ref, cur, false, NULL, NULL, &nt) == 0);
                 ref_fork[s][st] = nt;
@@ -1116,7 +1115,10 @@ static void test_suite2_gemma4_batch_and_kv(const char *gguf_path, const char *c
         int32_t out8[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
         mock_reset_counters();
         assert(tripi_gemma4_batch_forward(fk, 8, s8, p8, l8, in8, 0, out8, NULL) == 0);
-        for (int s = 0; s < 4; s++) assert(out8[s] == out8[s + 4]);
+        for (int s = 0; s < 4; s++) {
+            assert(out8[s] == ref_fork[s][10]);
+            assert(out8[s + 4] == ref_fork[s][10]);
+        }
         assert(atomic_load(&g_cnt_ple_calls)  == 2ULL && atomic_load(&g_cnt_ple_m4) == 2ULL);
         assert(atomic_load(&g_cnt_head_calls) == 1ULL); /* {1,4,12} mock dispatches 1x HEAD(M=12) for B=8! */
         printf("  B=8 batched decode (2x PLE M=4 + 1x HEAD M=12) parity PASS\n");
@@ -1332,7 +1334,7 @@ static void test_suite3_g4_kernels(void) {
         free(desc);
     }
 
-    /* 3b: gattn_kvd_f16 mode==2 multi-seq + overlapped drain */
+    /* 3b: gattn_kvd_f16 mode==2 multi-seq (m<=12 guarded) + disabled on m>12 + overlapped drain */
     for (int is_glob = 0; is_glob < 2; is_glob++) {
         int hd   = is_glob ? 512 : 256;
         int ring = is_glob ? 4096 : 576;
@@ -1343,8 +1345,17 @@ static void test_suite3_g4_kernels(void) {
         assert(tripi_g4_emit_gattn_kvd_f16_cl(1, hd, 1e-6f, 4, hd * 2, is_glob != 0, ring, sink,
                                               &img, &desc, &dlen, err, sizeof(err)) == 0);
         assert(strstr(g_captured_cl, "(mode == 2) ? idx[2 + t]") != NULL);
+        assert(strstr(g_captured_cl, "if (mode == 2 && kv_pos < 0) continue;") != NULL);
         assert(strstr(g_captured_cl, "idx[50 + t] * slot_stride") != NULL);
         assert(strstr(g_captured_cl, "if (has_drain) DMA_WAIT(1);") != NULL);
+        tripi_v3_image_free(&img);
+        free(desc);
+
+        /* For m > 12 (e.g., m=24), mode==2 MUST NOT index idx[14] or idx[50+t] (no POSB collision/OOB)! */
+        assert(tripi_g4_emit_gattn_kvd_f16_cl(1, hd, 1e-6f, 24, hd * 2, is_glob != 0, ring, sink,
+                                              &img, &desc, &dlen, err, sizeof(err)) == 0);
+        assert(strstr(g_captured_cl, "idx[50") == NULL);
+        assert(strstr(g_captured_cl, "idx[14]") == NULL);
         tripi_v3_image_free(&img);
         free(desc);
     }
@@ -1376,11 +1387,18 @@ static void test_suite3_g4_kernels(void) {
                                                attn_cases[i].nh * attn_cases[i].hd,
                                                attn_cases[i].win, attn_cases[i].ring, attn_cases[i].sink,
                                                &img, &desc, &dlen, err, sizeof(err)) == 0);
-        /* Verify bt+4 descriptors (including compact ml-only drain) + n_blks alignment + early exit + mode==2 */
+        /* Verify bt+4 descriptors (including compact ml-only drain) + n_blks alignment + early exit + safe mode==2 gating */
         assert(g_last_ndesc == cfg.bt + 4);
         assert(g_last_descs[cfg.bt + 3].size == (uint32_t)(cfg.mr * cfg.hg * 8));
         assert(strstr(g_captured_cl, "int n_blks =") != NULL);
-        assert(strstr(g_captured_cl, "int bseq = (mode == 2);") != NULL);
+        if (attn_cases[i].m <= 12 && cfg.mr == 1) {
+            assert(strstr(g_captured_cl, "int bseq = (mode == 2);") != NULL);
+            assert(strstr(g_captured_cl, "if (bseq && pos_u < 0)") != NULL);
+        } else {
+            assert(strstr(g_captured_cl, "int bseq = 0;") != NULL);
+            assert(strstr(g_captured_cl, "idx[50") == NULL);
+            assert(strstr(g_captured_cl, "idx[14]") == NULL);
+        }
         /* Empty-partition early exit MUST precede qnw DMA load */
         const char *p_exit = strstr(g_captured_cl, "continue;");
         const char *p_qnw  = strstr(g_captured_cl, "(int)qnw");

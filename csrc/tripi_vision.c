@@ -1463,10 +1463,14 @@ static void vis_wcache_init_budget(VisWeightCache *wc) {
     size_t mb = 384u;
     const char *env = getenv("TRIPI_VIS_WEIGHT_CACHE_MB");
     if (env && env[0]) {
-        long v = strtol(env, NULL, 10);
-        if (v <= 0) mb = 0u;
-        else if (v > 4096) mb = 4096u;
-        else mb = (size_t)v;
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(env, &end, 10);
+        if (errno == 0 && end != env && *end == '\0') {
+            if (v <= 0) mb = 0u;
+            else if (v > 4096) mb = 4096u;
+            else mb = (size_t)v;
+        }
     }
     wc->max_bytes = mb * 1024u * 1024u;
 }
@@ -2328,7 +2332,7 @@ typedef struct {
     const float *Q, *K, *V;
     float       *O;
     float       *kh_all, *vh_all;  // [n_kv_heads * n_pos * dh] pre-packed contiguous per KV head
-    float       *scores_all;       // [VIS_MAX_THREADS * (n_pos + 8)]
+    float       *scores_all;       // [VIS_MAX_THREADS * 4 * (n_pos + 8)]
     int          n_pos, n_heads, n_kv_heads, d_head, H, kv_dim, q_blk, n_qblks;
     float        kq_scale;
     const int   *win_lo;           // Optional per-query inclusive window start (NULL = global [0..n_pos))

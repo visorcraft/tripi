@@ -1163,37 +1163,67 @@ int tripi_g4_emit_gattn_kvd_f16_cl(int nkv, int hd, float eps, int m, int kr,
         snprintf(row_expr, sizeof(row_expr), "(kv_pos)");
     }
 
+    const bool allow_bseq = (m <= 12);
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
     sb_append_g4_prelude(&sb);
     sb_append_norm_rope(&sb, hd, eps);
-    tripi_v3_sb_printf(&sb,
-        "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
-        "  int pos0 = idx[0]; int mode = idx[1]; int rope_shift = idx[48];\n"
-        "  if (rope_shift < 0) rope_shift = 0;\n"
-        "  int slot_stride = (mode == 2) ? idx[14] : 0;\n"
-        "  int has_drain = 0;\n"
-        "  for (int u = core_id; u < %d; u += 12) {\n"
-        "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
-        "    int kv_pos = (mode == 2) ? idx[2 + t] : (pos0 + t);\n"
-        "    int rope_pos = (mode == 2) ? (kv_pos + rope_shift) : (pos0 + rope_shift + (mode == 1 ? (idx[2 + t] >> 16) : t));\n"
-        "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
-        "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
-        "    __global float* dst = LSF(%d);\n"
-        "    if (isv) norm_rope(dst, src, (__global float*)0, (__global float*)0);\n"
-        "    else     norm_rope(dst, src, knw, cs + rope_pos * %d);\n"
-        "    if (has_drain) DMA_WAIT(1);\n"
-        "    __global half* dsth = LSH(%d);\n"
-        "    for (int i = 0; i < %d; i += 16) *(__global half16*)(dsth + i) = CVT16(*(__global float8*)(dst + i), *(__global float8*)(dst + i + 8));\n"
-        "    int slot_base = (mode == 2) ? (idx[50 + t] * slot_stride) : 0;\n"
-        "    int slot = slot_base + %s;\n"
-        "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)((isv ? Vc : Kc) + (slot * %d + h) * %d));\n"
-        "    has_drain = 1;\n"
-        "  }\n"
-        "  DMA_WAIT_ALL();\n"
-        "}\n",
-        m * nkv * 2, nkv * 2, nkv, kr, vsame ? 0 : (nkv * hd), hd, out1, hd, out2, hd,
-        row_expr, out2, nkv, hd);
+    if (allow_bseq) {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
+            "  int pos0 = idx[0]; int mode = idx[1]; int rope_shift = idx[48];\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "  int slot_stride = (mode == 2) ? idx[14] : 0;\n"
+            "  int has_drain = 0;\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
+            "    int kv_pos = (mode == 2) ? idx[2 + t] : (pos0 + t);\n"
+            "    if (mode == 2 && kv_pos < 0) continue;\n"
+            "    int rope_pos = (mode == 2) ? (kv_pos + rope_shift) : (pos0 + rope_shift + (mode == 1 ? (idx[2 + t] >> 16) : t));\n"
+            "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
+            "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
+            "    __global float* dst = LSF(%d);\n"
+            "    if (isv) norm_rope(dst, src, (__global float*)0, (__global float*)0);\n"
+            "    else     norm_rope(dst, src, knw, cs + rope_pos * %d);\n"
+            "    if (has_drain) DMA_WAIT(1);\n"
+            "    __global half* dsth = LSH(%d);\n"
+            "    for (int i = 0; i < %d; i += 16) *(__global half16*)(dsth + i) = CVT16(*(__global float8*)(dst + i), *(__global float8*)(dst + i + 8));\n"
+            "    int slot_base = (mode == 2) ? (idx[50 + t] * slot_stride) : 0;\n"
+            "    int slot = slot_base + %s;\n"
+            "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)((isv ? Vc : Kc) + (slot * %d + h) * %d));\n"
+            "    has_drain = 1;\n"
+            "  }\n"
+            "  DMA_WAIT_ALL();\n"
+            "}\n",
+            m * nkv * 2, nkv * 2, nkv, kr, vsame ? 0 : (nkv * hd), hd, out1, hd, out2, hd,
+            row_expr, out2, nkv, hd);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
+            "  int pos0 = idx[0]; int mode = idx[1]; int rope_shift = idx[48];\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "  int has_drain = 0;\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
+            "    int kv_pos = pos0 + t;\n"
+            "    int rope_pos = pos0 + rope_shift + (mode == 1 ? (idx[2 + t] >> 16) : t);\n"
+            "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
+            "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
+            "    __global float* dst = LSF(%d);\n"
+            "    if (isv) norm_rope(dst, src, (__global float*)0, (__global float*)0);\n"
+            "    else     norm_rope(dst, src, knw, cs + rope_pos * %d);\n"
+            "    if (has_drain) DMA_WAIT(1);\n"
+            "    __global half* dsth = LSH(%d);\n"
+            "    for (int i = 0; i < %d; i += 16) *(__global half16*)(dsth + i) = CVT16(*(__global float8*)(dst + i), *(__global float8*)(dst + i + 8));\n"
+            "    int slot = %s;\n"
+            "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)((isv ? Vc : Kc) + (slot * %d + h) * %d));\n"
+            "    has_drain = 1;\n"
+            "  }\n"
+            "  DMA_WAIT_ALL();\n"
+            "}\n",
+            m * nkv * 2, nkv * 2, nkv, kr, vsame ? 0 : (nkv * hd), hd, out1, hd, out2, hd,
+            row_expr, out2, nkv, hd);
+    }
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
     return rc;
@@ -1293,25 +1323,54 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         sl_bias_load = "            int has_bj = (bias_len > 0 && tt < bias_len); float bj = has_bj ? doc_bias[tt] : 0.0f;\n";
     }
 
-    tripi_v3_sb_printf(&sb,
-        "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
-        "  int pos = idx[0]; int mode = idx[1]; int tree = (mode == 1); int bseq = (mode == 2); int min_pos = idx[16 + kv_src];\n"
-        "  int rope_shift = idx[48];\n"
-        "  int slot_stride = bseq ? idx[14] : 0;\n"
-        "  if (min_pos < 0) min_pos = 0;\n"
-        "  if (rope_shift < 0) rope_shift = 0;\n"
-        "%s"
-        "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
-        "  for (int u = core_id; u < %d; u += 12) {\n"
-        "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
-        "    int h0 = kh * %d + hg * %d, r0 = rg * %d;\n"
-        "    int pos_u = bseq ? idx[2 + r0] : pos;\n"
-        "    int r0_u  = bseq ? 0 : r0;\n"
-        "    int slot_off = bseq ? (idx[50 + r0] * slot_stride * %d) : 0;\n"
-        "    __global half* Kc_u = Kc + slot_off;\n"
-        "    __global half* Vc_u = Vc + slot_off;\n",
-        bias_decl,
-        qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr, nkv * hd);
+    const bool allow_bseq = (m <= 12 && mr == 1);
+    if (allow_bseq) {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
+            "  int pos = idx[0]; int mode = idx[1]; int tree = (mode == 1); int bseq = (mode == 2); int min_pos = idx[16 + kv_src];\n"
+            "  int rope_shift = idx[48];\n"
+            "  int slot_stride = bseq ? idx[14] : 0;\n"
+            "  if (min_pos < 0) min_pos = 0;\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "%s"
+            "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
+            "    int h0 = kh * %d + hg * %d, r0 = rg * %d;\n"
+            "    int pos_u = bseq ? idx[2 + r0] : pos;\n"
+            "    int r0_u  = bseq ? 0 : r0;\n"
+            "    if (bseq && pos_u < 0) {\n"
+            "      for (int i = 0; i < %d; i++) { ml[2 * i] = -3.0e38f; ml[2 * i + 1] = 0.0f; }\n"
+            "      DMA_DRAIN(2, DESC(desc, %d), %d, (int)(part + (u / %d + c * %d) * %d + %d));\n"
+            "      if (u + 12 < %d) DMA_WAIT(2);\n"
+            "      continue;\n"
+            "    }\n"
+            "    int slot_off = bseq ? (idx[50 + r0] * slot_stride * %d) : 0;\n"
+            "    __global half* Kc_u = Kc + slot_off;\n"
+            "    __global half* Vc_u = Vc + slot_off;\n",
+            bias_decl,
+            qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr,
+            mr * hg, bt + 3, ml, p, nkv * nhg * nrg, blk, mr * hg * hd, nu,
+            nkv * hd);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
+            "  int pos = idx[0]; int mode = idx[1]; int tree = (mode == 1); int bseq = 0; int min_pos = idx[16 + kv_src];\n"
+            "  int rope_shift = idx[48];\n"
+            "  if (min_pos < 0) min_pos = 0;\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "%s"
+            "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
+            "    int h0 = kh * %d + hg * %d, r0 = rg * %d;\n"
+            "    int pos_u = pos;\n"
+            "    int r0_u  = r0;\n"
+            "    __global half* Kc_u = Kc;\n"
+            "    __global half* Vc_u = Vc;\n",
+            bias_decl,
+            qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr);
+    }
 
     if (sink > 0) {
         tripi_v3_sb_printf(&sb,

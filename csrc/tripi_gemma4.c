@@ -1498,12 +1498,12 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
     /* softcap * tanh(raw / softcap) is strictly monotone in raw; compare raw logits directly. */
     bool gpu_failed = false;
     for (int m = 0; m < n_real; m++) {
-        float best_raw = -3.4e38f;
+        float best_raw = -INFINITY;
         int32_t best_id = 0;
         for (int t = 0; t < 12; t++) {
             const float *p = ho + ((size_t)t * (size_t)m_geom + (size_t)m) * 4u;
             float raw = p[0];
-            if (raw > best_raw) {
+            if (t == 0 || raw > best_raw) {
                 best_raw = raw; best_id = (int32_t)p[1];
             }
         }
@@ -1603,6 +1603,13 @@ static int g4_kv_dirty_spans(int32_t pos_start, int32_t pos_end, int32_t ring, i
     out_hi[1] = ring;
     return 2;
 }
+
+#ifdef TRIPI_G4_UNIT_TEST
+int tripi_g4_test_kv_dirty_spans(int32_t pos_start, int32_t pos_end, int32_t ring, int32_t sink,
+                                 int32_t out_lo[2], int32_t out_hi[2]) {
+    return g4_kv_dirty_spans(pos_start, pos_end, ring, sink, out_lo, out_hi);
+}
+#endif
 
 static void g4_subtract_interval(int32_t *lo, int32_t *hi, int32_t wlo, int32_t whi) {
     if (*lo >= *hi || wlo >= whi) return;
@@ -4324,32 +4331,42 @@ int tripi_gemma4_batch_forward(
         total_toks += n;
     }
 
-    /* Fail closed before mutating any state when all slots are distinct and any pos0 mismatches. */
-    if (all_distinct) {
-        for (int b = 0; b < B; b++) {
-            if (pos0s[b] == 0) continue;
-            int sid = slot_ids[b];
-            int32_t cur_pos = 0;
+    /* Fail closed before mutating any state for all batches (including duplicate slot_ids). */
+    int64_t sim_pos[TRIPI_G4_MAX_SLOTS];
+    uint8_t sim_init[TRIPI_G4_MAX_SLOTS];
+    memset(sim_init, 0, sizeof(sim_init));
+    for (int b = 0; b < B; b++) {
+        int sid = slot_ids[b];
+        if (!sim_init[sid]) {
             if (sid == r->active_slot) {
-                cur_pos = r->phys_offset + r->phys_pos;
+                sim_pos[sid] = (int64_t)r->phys_offset + (int64_t)r->phys_pos;
             } else if (r->slots[sid].allocated) {
-                cur_pos = r->slots[sid].phys_offset + r->slots[sid].phys_pos;
+                sim_pos[sid] = (int64_t)r->slots[sid].phys_offset + (int64_t)r->slots[sid].phys_pos;
+            } else {
+                sim_pos[sid] = 0;
             }
-            if (pos0s[b] != cur_pos) {
+            sim_init[sid] = 1u;
+        }
+        if (pos0s[b] == 0) {
+            sim_pos[sid] = (int64_t)lens[b];
+        } else {
+            if ((int64_t)pos0s[b] != sim_pos[sid]) {
                 if (tok_offs != stack_offs) free(tok_offs);
                 if (order    != stack_ord)  free(order);
                 return -1;
             }
+            sim_pos[sid] += (int64_t)lens[b];
         }
-        /* Resident-first slot ordering: run the already-loaded active slot first to eliminate 1 KV switch/iter. */
-        if (B >= 2 && r->active_slot >= 0) {
-            for (int k = 1; k < B; k++) {
-                if (slot_ids[k] == r->active_slot && pos0s[k] > 0) {
-                    int tmp  = order[0];
-                    order[0] = order[k];
-                    order[k] = tmp;
-                    break;
-                }
+    }
+
+    /* Resident-first slot ordering (only when all slots are distinct so intra-slot order is preserved). */
+    if (all_distinct && B >= 2 && r->active_slot >= 0) {
+        for (int k = 1; k < B; k++) {
+            if (slot_ids[k] == r->active_slot && pos0s[k] > 0) {
+                int tmp  = order[0];
+                order[0] = order[k];
+                order[k] = tmp;
+                break;
             }
         }
     }
