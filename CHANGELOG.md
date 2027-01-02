@@ -2,6 +2,14 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [Unreleased]
+
+### Performance
+- **`tripi-server --max-batch 1` Single-Stream Text Routing (`csrc/tripi_scheduler.c`, `tests/host/test_sched_unit.c`):**
+  - Plain text requests on a batch-capable backend at an effective batch cap of 1 (`--max-batch 1` or a backend cap of 1) now run unchunked single-stream `tripi_generate` like `tripi-cli` and multimodal requests, instead of the chunked `B=1` batch path (Caelum Suite 1: `665.32` vs `723.79-749.02 tok/s` `PP512`). Requests that can hit or seed the split-prefix, conversation, disk checkpoint, or cross-process prefix index caches stay on the batch path, `--force-batch` still wins, and `--max-batch > 1` routing is unchanged.
+- **Auto Mali ViT Fraction for `BF16` mmproj (`csrc/tripi_mm.{h,c}`, `csrc/tripi_server_app.c`, `csrc/tripi_cli.c`, `tests/host/test_bonsai2_vision.c`):**
+  - `--vision-gpu-frac` now defaults to `auto`: `BF16` ViT weights on CPUs with `BFMMLA` run CPU-only (Caelum Suite 2 CIX P1: `0.24` Mali split regressed `BF16` ViT `+8.8%`, `2,504.5 -> 2,724.6 ms`), and every other mmproj format keeps the `0.24` Mali-G720 split. Explicit `--vision-gpu-frac <f>` values are never rewritten. `TriPiMmInfo` reports the resolved `vis_gpu_frac`, `vis_gpu_frac_auto`, and `vit_weight_type`.
+
 ## [3.2.1] - 2027-01-02
 
 ### Performance

@@ -21,6 +21,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 #include "tripi_hash.h"
 #include "tripi_v4.h"
@@ -53,6 +56,64 @@ unsigned char *tripi_stbi_load_from_memory(const unsigned char *buffer, int len,
 }
 
 #define MM_MAX_IMG_DIM 16384
+
+#define MM_GGML_TYPE_BF16 30
+
+bool tripi_mm_cpu_has_bfmmla(void) {
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && defined(__aarch64__) && defined(__linux__)
+#ifndef HWCAP2_BF16
+#define HWCAP2_BF16 (1UL << 14)
+#endif
+    return (getauxval(AT_HWCAP2) & HWCAP2_BF16) != 0UL;
+#else
+    return false;
+#endif
+}
+
+int tripi_mm_dominant_ggml_type(const int *types, size_t n) {
+    if (!types || n == 0u) return -1;
+    int    best   = types[0];
+    size_t best_n = 0u;
+    for (size_t i = 0; i < n; i++) {
+        bool seen = false;
+        for (size_t j = 0; j < i; j++) {
+            if (types[j] == types[i]) { seen = true; break; }
+        }
+        if (seen) continue;
+        size_t cnt = 0u;
+        for (size_t j = i; j < n; j++) cnt += (types[j] == types[i]) ? 1u : 0u;
+        if (cnt > best_n) { best = types[i]; best_n = cnt; }
+    }
+    return best;
+}
+
+float tripi_mm_resolve_vis_gpu_frac(float requested, int vit_weight_ggml_type, bool cpu_bfmmla) {
+    if (requested >= 0.0f) return requested;
+    if (vit_weight_ggml_type == MM_GGML_TYPE_BF16 && cpu_bfmmla) return 0.0f;
+    return TRIPI_MM_VIS_GPU_FRAC_DEFAULT;
+}
+
+/* Dominant GGML type of the ViT block linears (attention, FFN, and LFM3 Conv2d projections). */
+static int mm_vit_weight_type(const TriPiVisLayer *layers, int n_layers) {
+    if (!layers || n_layers <= 0) return -1;
+    size_t cap = (size_t)n_layers * 12u;
+    int *types = (int *)malloc(cap * sizeof(int));
+    if (!types) return -1;
+    size_t n = 0u;
+    for (int l = 0; l < n_layers; l++) {
+        const TriPiVisLayer *ly = &layers[l];
+        const TriPiVisLinear *lin[] = {
+            &ly->qkv, &ly->q, &ly->k, &ly->v, &ly->o, &ly->ff_gate, &ly->ff_up, &ly->ff_down,
+            &ly->conv2d_in_proj, &ly->conv2d_out_proj,
+        };
+        for (size_t i = 0; i < sizeof(lin) / sizeof(lin[0]) && n < cap; i++) {
+            if (lin[i]->w) types[n++] = lin[i]->fmt;
+        }
+    }
+    int t = tripi_mm_dominant_ggml_type(types, n);
+    free(types);
+    return t;
+}
 
 unsigned char *tripi_mm_decode_rgb8_memory(const unsigned char *raw, size_t raw_len,
                                            int *out_w, int *out_h,
@@ -1889,7 +1950,11 @@ TriPiMmContext *tripi_mm_open(
         return NULL;
     }
 
-    /* Optional Mali-G720 GPU vision shader attach */
+    /* Optional Mali-G720 GPU vision shader attach (auto fraction resolved from ViT weights) */
+    mm->info.vit_weight_type   = mm_vit_weight_type(sp->layers, sp->n_layers);
+    mm->info.vis_gpu_frac_auto = (gpu_frac < 0.0f);
+    gpu_frac = tripi_mm_resolve_vis_gpu_frac(gpu_frac, mm->info.vit_weight_type, tripi_mm_cpu_has_bfmmla());
+    mm->info.vis_gpu_frac = gpu_frac;
     if (gpu_frac > 0.01f && mm->fn_vis_gpu_attach_ex) {
         int mid = (gpu_mode == 2) ? 2 : 1;
         char sd_buf[1024];

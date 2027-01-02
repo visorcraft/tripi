@@ -13876,7 +13876,8 @@ static uint32_t server_factory_resolve_domains(const TriPiCatalogModelSpec *spec
         }
         if ((spec->mmproj_path && spec->mmproj_path[0]) || spec->role == TRIPI_MODEL_ROLE_VISION) {
             if (fcfg->use_vpu) d |= TRIPI_LEASE_DEV_VPU;
-            if (fcfg->vis_gfrac > 0.0f &&
+            /* Auto (< 0) may still resolve to a Mali split for non-BF16 mmproj. */
+            if ((fcfg->vis_gfrac > 0.0f || fcfg->vis_gfrac < 0.0f) &&
                 spec->device_policy != TRIPI_DEV_POLICY_NPU) {
                 d |= TRIPI_LEASE_DEV_GPU_VISION;
             }
@@ -15101,7 +15102,8 @@ static void print_usage(const char *prog) {
         "  --vpu / --no-vpu           Enable/disable Linlon VPU hardware video decoder\n"
         "  --vpu-dev <path>           Linlon VPU device path (default: /dev/video0)\n"
         "  --vision-size <n>          Default aligned vision resolution (default: projector native)\n"
-        "  --vision-gpu-frac <f>      Mali-G720 GPU vision fraction (default: 0.24, 0=CPU)\n"
+        "  --vision-gpu-frac <f|auto> Mali-G720 GPU vision fraction (default: auto = CPU-only for BF16\n"
+        "                             mmproj on BFMMLA CPUs, else 0.24; 0=CPU)\n"
         "  --vision-gpu-mode <bf16|i8> Mali-G720 vision shader mode (default: bf16)\n"
         "  --anima-quant <q8|q4|bf16> Anima DiT weight quantization (default: q8)\n"
         "  --dit <path>               Optional Anima DiT .safetensors override\n"
@@ -15197,7 +15199,7 @@ int tripi_server_app_main(int argc, char **argv) {
     int         use_vpu     = -1;
     const char *vpu_dev     = "/dev/video0";
     int         vis_size    = 0;
-    float       vis_gfrac   = 0.24f;
+    float       vis_gfrac   = TRIPI_MM_VIS_GPU_FRAC_AUTO;
     int         vis_gmode   = 1;
     size_t      max_body          = 32u * 1024u * 1024u;
     uint32_t    shutdown_grace_ms = TRIPI_LIFECYCLE_DEFAULT_GRACE_MS;
@@ -15438,7 +15440,10 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--no-vpu") == 0) use_vpu = 0;
         else if (strcmp(a, "--vpu-dev") == 0 && i + 1 < argc) vpu_dev = argv[++i];
         else if (strcmp(a, "--vision-size") == 0 && i + 1 < argc) vis_size = atoi(argv[++i]);
-        else if (strcmp(a, "--vision-gpu-frac") == 0 && i + 1 < argc) vis_gfrac = strtof(argv[++i], NULL);
+        else if (strcmp(a, "--vision-gpu-frac") == 0 && i + 1 < argc) {
+            const char *vf = argv[++i];
+            vis_gfrac = (strcmp(vf, "auto") == 0) ? TRIPI_MM_VIS_GPU_FRAC_AUTO : strtof(vf, NULL);
+        }
         else if (strcmp(a, "--vision-gpu-mode") == 0 && i + 1 < argc) {
             const char *vm = argv[++i];
             vis_gmode = (strcmp(vm, "i8") == 0 || strcmp(vm, "int8") == 0) ? 2 : 1;

@@ -40,7 +40,28 @@ typedef struct {
     char  proj_type[64];
     char  mmproj_fp[32];
     int   max_slice_nums;
+    float vis_gpu_frac;      /* Resolved Mali ViT fraction passed to GPU attach (0 = CPU-only) */
+    bool  vis_gpu_frac_auto; /* true when gpu_frac was TRIPI_MM_VIS_GPU_FRAC_AUTO (or negative) */
+    int   vit_weight_type;   /* Dominant GGML type of the ViT block linears (-1 if none) */
 } TriPiMmInfo;
+
+/* tripi_mm_open gpu_frac sentinel: any negative value resolves the Mali-G720 ViT fraction from
+ * the mmproj ViT weight format via tripi_mm_resolve_vis_gpu_frac(). */
+#define TRIPI_MM_VIS_GPU_FRAC_AUTO    (-1.0f)
+/* Historical Mali-G720 hybrid split, still the auto choice for non-BF16 (e.g. Q8_0) mmproj. */
+#define TRIPI_MM_VIS_GPU_FRAC_DEFAULT 0.24f
+
+/* Auto Mali ViT fraction policy. Explicit fractions (requested >= 0) pass through unchanged.
+ * For auto, BF16 ViT weights on a CPU with BFMMLA run CPU-only: on v3.2.1 CIX P1 the CPU BFMMLA
+ * ViT (2,504.5 ms) beats the 0.24 Mali hybrid split (2,724.6 ms). Every other weight format keeps
+ * TRIPI_MM_VIS_GPU_FRAC_DEFAULT. */
+float tripi_mm_resolve_vis_gpu_frac(float requested, int vit_weight_ggml_type, bool cpu_bfmmla);
+
+/* Most frequent GGML type among n weight types (ties keep the first seen); -1 when n == 0. */
+int tripi_mm_dominant_ggml_type(const int *types, size_t n);
+
+/* True when the vision kernels were built with BFMMLA and the running CPU reports BF16. */
+bool tripi_mm_cpu_has_bfmmla(void);
 
 typedef struct {
     uint32_t codec_fourcc;
@@ -130,7 +151,7 @@ TriPiMmContext *tripi_mm_open(
     int use_vpu,               /* -1=auto (/dev/video0), 0=off, 1=on */
     const char *vpu_device,    /* NULL -> "/dev/video0" */
     int n_threads,             /* 0 -> 8 */
-    float gpu_frac,            /* e.g. 0.24f, 0.0f = CPU-only */
+    float gpu_frac,            /* e.g. 0.24f, 0.0f = CPU-only, < 0 = TRIPI_MM_VIS_GPU_FRAC_AUTO */
     int gpu_mode,              /* 1=bf16 (default), 2=i8 */
     int default_vision_size,   /* 0 -> projector default (240/256) */
     char *err_buf,

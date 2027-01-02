@@ -328,6 +328,45 @@ static void test_qwen3vl_spatial_merge_and_projector_shapes(void) {
     printf("  [PASS] test_qwen3vl_spatial_merge_and_projector_shapes (2B/4B/9B)\n");
 }
 
+/* NDEBUG-proof check for the policy test below (zig cc -O2 defines NDEBUG). */
+#define VG_CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+
+/* Auto Mali ViT fraction policy: BF16 ViT weights on BFMMLA CPUs run CPU-only; explicit
+ * fractions (including 0.24 and 0) always pass through unchanged. */
+static void test_vis_gpu_frac_auto_policy(void) {
+    const int BF16 = 30, Q8_0 = 8, F16 = 1, F32 = 0;
+    /* auto */
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(TRIPI_MM_VIS_GPU_FRAC_AUTO, BF16, true) == 0.0f);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(-0.5f, BF16, true) == 0.0f);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(TRIPI_MM_VIS_GPU_FRAC_AUTO, BF16, false) == TRIPI_MM_VIS_GPU_FRAC_DEFAULT);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(TRIPI_MM_VIS_GPU_FRAC_AUTO, Q8_0, true) == TRIPI_MM_VIS_GPU_FRAC_DEFAULT);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(TRIPI_MM_VIS_GPU_FRAC_AUTO, F16, true) == TRIPI_MM_VIS_GPU_FRAC_DEFAULT);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(TRIPI_MM_VIS_GPU_FRAC_AUTO, -1, true) == TRIPI_MM_VIS_GPU_FRAC_DEFAULT);
+    VG_CHECK(TRIPI_MM_VIS_GPU_FRAC_DEFAULT == 0.24f);
+    /* explicit override is never rewritten */
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(0.24f, BF16, true) == 0.24f);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(0.5f, BF16, true) == 0.5f);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(0.0f, Q8_0, false) == 0.0f);
+
+    /* dominant ViT weight type */
+    const int all_bf16[] = { BF16, BF16, BF16, BF16 };
+    const int mixed[]    = { F32, BF16, Q8_0, BF16, BF16, Q8_0 };
+    const int q8_major[] = { Q8_0, BF16, Q8_0 };
+    const int tie[]      = { Q8_0, BF16 };
+    VG_CHECK(tripi_mm_dominant_ggml_type(NULL, 0) == -1);
+    VG_CHECK(tripi_mm_dominant_ggml_type(all_bf16, 0) == -1);
+    VG_CHECK(tripi_mm_dominant_ggml_type(all_bf16, 4) == BF16);
+    VG_CHECK(tripi_mm_dominant_ggml_type(mixed, 6) == BF16);
+    VG_CHECK(tripi_mm_dominant_ggml_type(q8_major, 3) == Q8_0);
+    VG_CHECK(tripi_mm_dominant_ggml_type(tie, 2) == Q8_0);
+
+    /* the host probe is consistent with the build: no BFMMLA kernels means never CPU-only auto */
+#ifndef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+    VG_CHECK(!tripi_mm_cpu_has_bfmmla());
+#endif
+    printf("  [OK] auto Mali ViT fraction: BF16+BFMMLA -> CPU-only, else 0.24; explicit override kept\n");
+}
+
 int main(void) {
     printf("=== Bonsai 2 (2B/4B/9B) Vision Host Unit Tests ===\n");
     test_qwen3vl_grid_sizing();
@@ -336,6 +375,7 @@ int main(void) {
     test_bonsai2_hadamard_and_splice(4096, 4096, "Bonsai-2-9B");
     test_bonsai2_hadamard_and_splice(5120, 1024, "Bonsai-2.5-27B");
     test_qwen3vl_spatial_merge_and_projector_shapes();
+    test_vis_gpu_frac_auto_policy();
     printf("ALL BONSAI-2 VISION TESTS PASSED\n");
     return 0;
 }

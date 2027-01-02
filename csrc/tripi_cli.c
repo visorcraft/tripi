@@ -2068,7 +2068,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         char merr[256] = {0};
-        float vis_gpu_frac = (cfg.gpu_head_policy == TRIPI_POLICY_OFF) ? 0.0f : 0.24f;
+        float vis_gpu_frac = (cfg.gpu_head_policy == TRIPI_POLICY_OFF) ? 0.0f : TRIPI_MM_VIS_GPU_FRAC_AUTO;
         mm = tripi_mm_open(mmproj_path, NULL, cfg.spv_dir,
                            use_vpu, "/dev/video0", cfg.n_threads > 0 ? cfg.n_threads : 8,
                            vis_gpu_frac, 1, vis_size, merr, sizeof(merr));

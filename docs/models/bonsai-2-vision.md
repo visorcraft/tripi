@@ -62,6 +62,7 @@ All three variants ship under **Apache 2.0** (Qwen3.5 base) with dedicated visio
 ## Model-Specific Notes & Gotchas
 
 - **Prefer `mmproj-Q8_0.gguf` on CIX P1:** Cuts ViT memory footprint ~2x vs `BF16` (`~340 MiB` on 2B/4B, `~465 MiB` on 9B) and uses TriPi's native ARMv9.2 `Q8_0 x Q8_0` NEON kernels (`vis_linear`) with optional Mali-G720 GPU row-split offload (`--vision-gpu-frac 0.24`).
+- **`BF16` mmproj defaults to CPU-only ViT:** With the default `--vision-gpu-frac auto`, `BF16` projectors on `BFMMLA` CPUs skip the Mali split because the `v3.2.1` CPU `BFMMLA` ViT is faster (`2,504.5` vs `2,724.6 ms` at `0.24` on CIX P1); pass `--vision-gpu-frac 0.24` to force the hybrid split.
 - **Built-in MTP on 4B & 9B:** Use `Ternary-Bonsai-2-{4B,9B}-PQ2_0-MTP-Q8_0.gguf` for zero-extra-RAM greedy speculative decoding alongside vision prefill.
 - **Verified CIX P1 Board Measurements (`32 GB CIX P1`, `8x Cortex-A720`, `./scripts/perf_mode.sh on`, `warmup_runs=1`, `runs=3`, `384x384` geometric-shapes image -> `144` visual tokens / `190` total prompt tokens, `mmproj-Q8_0`):**
   - **`tripi-bench --runs 3 --filter bonsai-2-` ([`bench/scoreboard.json`](../../bench/scoreboard.json), `LTO=1`, `gen=128`):**

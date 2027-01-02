@@ -3960,12 +3960,32 @@ static inline bool sched_req_is_sampled(const TriPiScheduler *s, const TriPiSche
     return (route != TRIPI_HEAD_ROUTE_ARGMAX);
 }
 
+/* Batching cannot help when the configured (or backend) batch cap is 1: the batch path at B=1
+ * only adds chunked batch-prefill overhead over unchunked single-stream tripi_generate. */
+static bool sched_batch_cap_is_one(const TriPiScheduler *s) {
+    return min_i(s->cfg.max_batch, sched_backend_max_batch(&s->info)) <= 1;
+}
+
+/* The batch path owns the RAM split-prefix / conversation checkpoint cache, the disk checkpoint
+ * store, and the cross-process prefix index. A request that can hit or seed any of them stays on
+ * the batch path even at B=1 so prefix reuse semantics are unchanged. */
+static bool req_can_use_batch_prefix_cache(const TriPiScheduler *s, const TriPiSchedReq *r) {
+    if (s->cfg.max_prefix_slots <= 0 && s->checkpoint_dir[0] == '\0' && s->prefix_idx == NULL) {
+        return false;
+    }
+    return (r->ctx_key[0] != '\0' && r->n_prompt > 16) ||
+           (r->prefix_len >= 16 && r->prefix_len < r->n_prompt && r->prefix_key[0] != '\0');
+}
+
 static bool req_wants_single_stream(const TriPiScheduler *s, const TriPiSchedReq *r, int n_waiting) {
     if (r->mkkv_v2_blob != NULL || r->mkkv_v2_ref_blob != NULL ||
         r->has_mkkv_attn_sculpt || r->literal_hint_ids != NULL) return true;
     if (r->hybrid_state_blob != NULL || r->hybrid_state_ref_blob != NULL) return true;
     if (!s->info.can_batch || s->info.has_stream || r->prompt_embeds != NULL) return true;
     if (s->cfg.force_batch_path) return false;
+    /* --max-batch 1: no peer can ever join, so plain requests without a batch-path prefix cache
+     * opportunity take the same single-stream path as tripi-cli and multimodal requests. */
+    if (sched_batch_cap_is_one(s) && !req_can_use_batch_prefix_cache(s, r)) return true;
     /* Preserve Gemma-4 single-stream NPU + Mali GPU head + DFlash path even when prefix_len >= 16
      * (system + user chat prompts); single-stream handles longest-prefix resume directly. */
     if (s->n_active == 0 && n_waiting == 0 && s->info.family == TRIPI_FAMILY_GEMMA4 &&

@@ -1737,6 +1737,99 @@ static void test_submit_pending_vs_stop_destroy_and_monotonic(void) {
     printf("ok (13) Phase 1.3a submit_ex(n_pending) vs stop()+destroy() race barrier & CLOCK_MONOTONIC wake_cv/drain_cv\n");
 }
 
+/* ================================================================= (14) --max-batch 1 single-stream routing */
+static void test_max_batch_one_single_stream_routing(void) {
+    TriPiScheduler s;
+    sched_fake(&s, 1);
+    s.info.max_batch_cap   = 4;
+    s.cfg.max_prefix_slots = 0;
+
+    TriPiSchedReq plain;
+    memset(&plain, 0, sizeof(plain));
+    plain.n_prompt = 512;
+
+    /* B=1, cold (no prefix store): plain CPU text goes single-stream, idle or not. */
+    CHECK(req_wants_single_stream(&s, &plain, 0), "B=1 cold plain text must route single-stream");
+    CHECK(req_wants_single_stream(&s, &plain, 3), "B=1 with waiters must still route single-stream");
+
+    /* Keyed requests with no prefix store cannot use the batch-path cache either. */
+    TriPiSchedReq keyed = plain;
+    memset(keyed.ctx_key, 'a', 64);
+    keyed.prefix_len = 32;
+    memset(keyed.prefix_key, 'b', 64);
+    CHECK(req_wants_single_stream(&s, &keyed, 0), "B=1 keyed request without prefix store goes single");
+
+    /* With RAM prefix slots, keyed requests stay on the batch path (prefix reuse unchanged)... */
+    s.cfg.max_prefix_slots = 8;
+    CHECK(!req_wants_single_stream(&s, &keyed, 0), "B=1 keyed request with prefix slots stays batch");
+    TriPiSchedReq conv_only = plain;
+    memset(conv_only.ctx_key, 'a', 64);
+    /* n_waiting=1 skips the idle accelerator probe (engine MTP query is not stubbed). */
+    CHECK(!req_wants_single_stream(&s, &conv_only, 1), "B=1 conversation request with slots stays batch");
+    TriPiSchedReq split_only = plain;
+    split_only.prefix_len = 32;
+    memset(split_only.prefix_key, 'b', 64);
+    CHECK(!req_wants_single_stream(&s, &split_only, 0), "B=1 split-prefix request with slots stays batch");
+    /* ...while unkeyed or too-short keyed requests still go single-stream. */
+    CHECK(req_wants_single_stream(&s, &plain, 0), "B=1 unkeyed request goes single with slots");
+    TriPiSchedReq short_keyed = plain;
+    short_keyed.n_prompt = 16;
+    memset(short_keyed.ctx_key, 'a', 64);
+    CHECK(req_wants_single_stream(&s, &short_keyed, 0), "B=1 n_prompt<=16 ctx key cannot hit: single");
+
+    /* A disk checkpoint store alone also keeps keyed requests on the batch path. */
+    s.cfg.max_prefix_slots = 0;
+    snprintf(s.checkpoint_dir, sizeof(s.checkpoint_dir), "/nonexistent-ckpt");
+    CHECK(!req_wants_single_stream(&s, &keyed, 0), "B=1 keyed request with disk store stays batch");
+    CHECK(req_wants_single_stream(&s, &plain, 0), "B=1 unkeyed request with disk store goes single");
+    s.checkpoint_dir[0] = '\0';
+
+    /* A backend cap of 1 is the same as --max-batch 1. */
+    s.cfg.max_batch = 4;
+    s.info.max_batch_cap = 1;
+    CHECK(req_wants_single_stream(&s, &plain, 0), "backend cap 1 routes single-stream");
+
+    /* B>1 is unchanged: plain CPU text (no accelerators) keeps the batch path. The idle unkeyed
+     * case consults the engine MTP probe (not stubbed here), so it is covered with waiters and
+     * with a keyed idle request, where that probe is never reached. */
+    s.info.max_batch_cap = 4;
+    CHECK(!req_wants_single_stream(&s, &plain, 2), "B=4 plain CPU text with waiters stays batch");
+    CHECK(!req_wants_single_stream(&s, &split_only, 0), "B=4 idle split-prefix request stays batch");
+    s.cfg.max_prefix_slots = 0;
+    CHECK(!req_wants_single_stream(&s, &split_only, 0), "B=4 idle keyed request stays batch w/o slots");
+
+    /* force_batch_path still wins at B=1. */
+    s.cfg.max_batch = 1;
+    s.cfg.force_batch_path = true;
+    CHECK(!req_wants_single_stream(&s, &plain, 0), "force_batch_path overrides B=1 single routing");
+    s.cfg.force_batch_path = false;
+
+    /* End to end through admission: at B=1 the batch admitter leaves a plain request queued for the
+     * main loop's single-stream branch instead of admitting it into a batch slot. */
+    TriPiSchedSubmit sub;
+    int32_t ids[24];
+    for (int i = 0; i < 24; i++) ids[i] = i + 1;
+    memset(&sub, 0, sizeof(sub));
+    sub.prompt_ids = ids;
+    sub.n_prompt   = 24;
+    TriPiSchedReq *r = tripi_scheduler_submit(&s, &sub);
+    CHECK(r != NULL, "submit plain");
+    pthread_mutex_lock(&s.mu);
+    sched_admit_batch_locked(&s);
+    bool queued = (s.n_active == 0 && s.wait_head == r);
+    TriPiSchedReq *peek = sched_q_peek_winner_locked(&s, NULL);
+    bool single = peek == r && req_wants_single_stream(&s, peek, s.n_waiting - 1);
+    pthread_mutex_unlock(&s.mu);
+    CHECK(queued, "B=1 admission must not put a plain request into a batch slot");
+    CHECK(single, "B=1 main loop must pick the single-stream branch for the queued request");
+    fake_dequeue(&s, r);
+    tripi_sched_req_release(r);
+    tripi_sched_req_release(r);
+
+    owner_destroy(&s);
+    printf("ok (14) --max-batch 1 routes plain text single-stream, keeps prefix-cache and B>1 routing\n");
+}
+
 typedef struct {
     const char *name;
     void      (*fn)(void);
@@ -1763,6 +1856,7 @@ static const TestGroup k_groups[] = {
     { "11", test_s1_pending_bounds_and_dequeue_expiry },
     { "12", test_lora_scale_batch_isolation_and_sync },
     { "13", test_submit_pending_vs_stop_destroy_and_monotonic },
+    { "14", test_max_batch_one_single_stream_routing },
 };
 
 int main(int argc, char **argv) {
