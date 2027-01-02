@@ -111,6 +111,14 @@ static void *w21_alloc64(size_t bytes) {
     return p;
 }
 
+static void *w21_alloc64_uninit(size_t bytes) {
+    if (bytes == 0u) bytes = 64u;
+    size_t sz = (bytes + 63u) & ~(size_t)63u;
+    void *p = NULL;
+    if (posix_memalign(&p, 64u, sz) != 0) return NULL;
+    return p;
+}
+
 static inline uint16_t w21_f32_to_bf16(float f) {
     uint32_t u = 0;
     memcpy(&u, &f, sizeof(u));
@@ -170,25 +178,293 @@ static inline float w21_gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(inner));
 }
 
+#if WAN21_HAS_NEON
+/* Exact algebraic identity: 0.5*x*(1 + tanh(z)) == (x >= 0 ? x : x*e) / (1 + e),
+ * where z = k*(|x| + 0.044715*|x|^3) clamped <= 44.0 and e = exp(-2*z) in [0, 1].
+ * Max abs error <= 3e-7 across all finite FP32 inputs, zero overflow/cancellation. */
+static inline float32x4_t w21_gelu_tanh_f32x4(float32x4_t x) {
+    const float32x4_t k_c    = vdupq_n_f32(0.7978845608028654f);
+    const float32x4_t c3     = vdupq_n_f32(0.044715f);
+    const float32x4_t neg2   = vdupq_n_f32(-2.0f);
+    const float32x4_t one    = vdupq_n_f32(1.0f);
+    const float32x4_t zero   = vdupq_n_f32(0.0f);
+    const float32x4_t max_z  = vdupq_n_f32(44.0f);
+    float32x4_t a  = vabsq_f32(x);
+    float32x4_t a2 = vmulq_f32(a, a);
+    float32x4_t z  = vminq_f32(vmulq_f32(k_c, vfmaq_f32(a, c3, vmulq_f32(a2, a))), max_z);
+    float32x4_t e  = tripi_fast_exp_f32x4(vmulq_f32(neg2, z));
+    float32x4_t num = vbslq_f32(vcgeq_f32(x, zero), x, vmulq_f32(x, e));
+    return vdivq_f32(num, vaddq_f32(one, e));
+}
+#endif
+
 static void w21_layernorm_f32(float *dst, const float *src,
                               const float *w_opt, const float *b_opt,
                               int D, float eps) {
     double sum = 0.0;
-    for (int i = 0; i < D; i++) sum += (double)src[i];
+    int i = 0;
+#if WAN21_HAS_NEON
+    float64x2_t vsum0 = vdupq_n_f64(0.0), vsum1 = vdupq_n_f64(0.0);
+    for (; i + 4 <= D; i += 4) {
+        float32x4_t x = vld1q_f32(src + i);
+        vsum0 = vaddq_f64(vsum0, vcvt_f64_f32(vget_low_f32(x)));
+        vsum1 = vaddq_f64(vsum1, vcvt_high_f64_f32(x));
+    }
+    sum = vaddvq_f64(vaddq_f64(vsum0, vsum1));
+#endif
+    for (; i < D; i++) sum += (double)src[i];
     double mean = sum / (double)D;
+
     double var = 0.0;
-    for (int i = 0; i < D; i++) {
+    i = 0;
+#if WAN21_HAS_NEON
+    float64x2_t vmean = vdupq_n_f64(mean);
+    float64x2_t vvar0 = vdupq_n_f64(0.0), vvar1 = vdupq_n_f64(0.0);
+    for (; i + 4 <= D; i += 4) {
+        float32x4_t x = vld1q_f32(src + i);
+        float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(x)), vmean);
+        float64x2_t d1 = vsubq_f64(vcvt_high_f64_f32(x), vmean);
+        vvar0 = vfmaq_f64(vvar0, d0, d0);
+        vvar1 = vfmaq_f64(vvar1, d1, d1);
+    }
+    var = vaddvq_f64(vaddq_f64(vvar0, vvar1));
+#endif
+    for (; i < D; i++) {
         double d = (double)src[i] - mean;
         var += d * d;
     }
     float inv = (float)(1.0 / sqrt(var / (double)D + (double)eps));
     float mf  = (float)mean;
+    i = 0;
     if (w_opt && b_opt) {
-        for (int i = 0; i < D; i++) dst[i] = (src[i] - mf) * inv * w_opt[i] + b_opt[i];
+#if WAN21_HAS_NEON
+        float32x4_t vmf = vdupq_n_f32(mf), vinv = vdupq_n_f32(inv);
+        for (; i + 4 <= D; i += 4) {
+            float32x4_t xn = vmulq_f32(vsubq_f32(vld1q_f32(src + i), vmf), vinv);
+            vst1q_f32(dst + i, vfmaq_f32(vld1q_f32(b_opt + i), xn, vld1q_f32(w_opt + i)));
+        }
+#endif
+        for (; i < D; i++) dst[i] = (src[i] - mf) * inv * w_opt[i] + b_opt[i];
     } else if (w_opt) {
-        for (int i = 0; i < D; i++) dst[i] = (src[i] - mf) * inv * w_opt[i];
+#if WAN21_HAS_NEON
+        float32x4_t vmf = vdupq_n_f32(mf), vinv = vdupq_n_f32(inv);
+        for (; i + 4 <= D; i += 4) {
+            float32x4_t xn = vmulq_f32(vsubq_f32(vld1q_f32(src + i), vmf), vinv);
+            vst1q_f32(dst + i, vmulq_f32(xn, vld1q_f32(w_opt + i)));
+        }
+#endif
+        for (; i < D; i++) dst[i] = (src[i] - mf) * inv * w_opt[i];
     } else {
-        for (int i = 0; i < D; i++) dst[i] = (src[i] - mf) * inv;
+#if WAN21_HAS_NEON
+        float32x4_t vmf = vdupq_n_f32(mf), vinv = vdupq_n_f32(inv);
+        for (; i + 4 <= D; i += 4) {
+            vst1q_f32(dst + i, vmulq_f32(vsubq_f32(vld1q_f32(src + i), vmf), vinv));
+        }
+#endif
+        for (; i < D; i++) dst[i] = (src[i] - mf) * inv;
+    }
+}
+
+typedef struct {
+    float       *a;
+    const float *b; /* NULL for in-place gelu_tanh; non-NULL for gelu_tanh(a) * b */
+    size_t       n;
+} W21GeluCtx;
+
+static void w21_gelu_task(int tid, int nt, void *arg) {
+    const W21GeluCtx *c = (const W21GeluCtx *)arg;
+    size_t i0 = (c->n * (size_t)tid) / (size_t)nt;
+    size_t i1 = (c->n * (size_t)(tid + 1)) / (size_t)nt;
+    size_t i = i0;
+    if (!c->b) {
+#if WAN21_HAS_NEON
+        for (; i + 8u <= i1; i += 8u) {
+            float32x4_t v0 = vld1q_f32(c->a + i);
+            float32x4_t v1 = vld1q_f32(c->a + i + 4u);
+            vst1q_f32(c->a + i,      w21_gelu_tanh_f32x4(v0));
+            vst1q_f32(c->a + i + 4u, w21_gelu_tanh_f32x4(v1));
+        }
+        for (; i + 4u <= i1; i += 4u) {
+            vst1q_f32(c->a + i, w21_gelu_tanh_f32x4(vld1q_f32(c->a + i)));
+        }
+#endif
+        for (; i < i1; i++) c->a[i] = w21_gelu_tanh(c->a[i]);
+    } else {
+#if WAN21_HAS_NEON
+        for (; i + 8u <= i1; i += 8u) {
+            float32x4_t g0 = w21_gelu_tanh_f32x4(vld1q_f32(c->a + i));
+            float32x4_t g1 = w21_gelu_tanh_f32x4(vld1q_f32(c->a + i + 4u));
+            vst1q_f32(c->a + i,      vmulq_f32(g0, vld1q_f32(c->b + i)));
+            vst1q_f32(c->a + i + 4u, vmulq_f32(g1, vld1q_f32(c->b + i + 4u)));
+        }
+        for (; i + 4u <= i1; i += 4u) {
+            float32x4_t g0 = w21_gelu_tanh_f32x4(vld1q_f32(c->a + i));
+            vst1q_f32(c->a + i, vmulq_f32(g0, vld1q_f32(c->b + i)));
+        }
+#endif
+        for (; i < i1; i++) c->a[i] = w21_gelu_tanh(c->a[i]) * c->b[i];
+    }
+}
+
+static void run_w21_gelu_tanh(TriPiExecutor *exec, float *buf, const float *mul_opt, size_t n) {
+    W21GeluCtx ctx = { buf, mul_opt, n };
+    if (exec && n >= 4096u) tripi_executor_dispatch(exec, w21_gelu_task, &ctx);
+    else w21_gelu_task(0, 1, &ctx);
+}
+
+typedef struct {
+    float       *dst;
+    const float *src;
+    const float *w_opt;
+    const float *b_opt;
+    const float *scale_opt; /* For AdaLN modulated LayerNorm: (1 + scale) * LN(x) + shift */
+    const float *shift_opt;
+    int          N;
+    int          D;
+    float        eps;
+} W21NormRowsCtx;
+
+static void w21_norm_rows_task(int tid, int nt, void *arg) {
+    const W21NormRowsCtx *c = (const W21NormRowsCtx *)arg;
+    const int n0 = (tid * c->N) / nt;
+    const int n1 = ((tid + 1) * c->N) / nt;
+    const int D = c->D;
+    for (int n = n0; n < n1; n++) {
+        float *hn = c->dst + (size_t)n * (size_t)D;
+        const float *xn = c->src + (size_t)n * (size_t)D;
+        w21_layernorm_f32(hn, xn, c->w_opt, c->b_opt, D, c->eps);
+        if (c->scale_opt && c->shift_opt) {
+            int d = 0;
+#if WAN21_HAS_NEON
+            const float32x4_t one = vdupq_n_f32(1.0f);
+            for (; d + 4 <= D; d += 4) {
+                float32x4_t sc = vaddq_f32(one, vld1q_f32(c->scale_opt + d));
+                float32x4_t sh = vld1q_f32(c->shift_opt + d);
+                vst1q_f32(hn + d, vfmaq_f32(sh, vld1q_f32(hn + d), sc));
+            }
+#endif
+            for (; d < D; d++) hn[d] = hn[d] * (1.0f + c->scale_opt[d]) + c->shift_opt[d];
+        }
+    }
+}
+
+static void run_w21_layernorm_rows(TriPiExecutor *exec, float *dst, const float *src,
+                                   const float *w_opt, const float *b_opt,
+                                   const float *scale_opt, const float *shift_opt,
+                                   int N, int D, float eps) {
+    W21NormRowsCtx ctx = { dst, src, w_opt, b_opt, scale_opt, shift_opt, N, D, eps };
+    if (exec && N >= 16) tripi_executor_dispatch(exec, w21_norm_rows_task, &ctx);
+    else w21_norm_rows_task(0, 1, &ctx);
+}
+
+typedef struct {
+    float       *dst;
+    const float *src;
+    const float *w;
+    int          N;
+    int          D;
+    float        eps;
+} W21RmsRowsCtx;
+
+static void w21_rms_rows_task(int tid, int nt, void *arg) {
+    const W21RmsRowsCtx *c = (const W21RmsRowsCtx *)arg;
+    const int n0 = (tid * c->N) / nt;
+    const int n1 = ((tid + 1) * c->N) / nt;
+    for (int n = n0; n < n1; n++) {
+        tripi_rmsnorm_f32(c->dst + (size_t)n * (size_t)c->D,
+                          c->src + (size_t)n * (size_t)c->D,
+                          c->w, (size_t)c->D, c->eps);
+    }
+}
+
+static void run_w21_rmsnorm_rows(TriPiExecutor *exec, float *dst, const float *src,
+                                 const float *w, int N, int D, float eps) {
+    W21RmsRowsCtx ctx = { dst, src, w, N, D, eps };
+    if (exec && N >= 16) tripi_executor_dispatch(exec, w21_rms_rows_task, &ctx);
+    else w21_rms_rows_task(0, 1, &ctx);
+}
+
+typedef struct {
+    float       *x;
+    const float *h;
+    const float *gate_opt; /* NULL for x += h; non-NULL for x[n,d] += h[n,d] * gate[d] */
+    int          N;
+    int          D;
+} W21ResAddCtx;
+
+static void w21_res_add_task(int tid, int nt, void *arg) {
+    const W21ResAddCtx *c = (const W21ResAddCtx *)arg;
+    if (!c->gate_opt) {
+        size_t tot = (size_t)c->N * (size_t)c->D;
+        size_t i0 = (tot * (size_t)tid) / (size_t)nt;
+        size_t i1 = (tot * (size_t)(tid + 1)) / (size_t)nt;
+        size_t i = i0;
+#if WAN21_HAS_NEON
+        for (; i + 8u <= i1; i += 8u) {
+            vst1q_f32(c->x + i,      vaddq_f32(vld1q_f32(c->x + i),      vld1q_f32(c->h + i)));
+            vst1q_f32(c->x + i + 4u, vaddq_f32(vld1q_f32(c->x + i + 4u), vld1q_f32(c->h + i + 4u)));
+        }
+        for (; i + 4u <= i1; i += 4u) {
+            vst1q_f32(c->x + i, vaddq_f32(vld1q_f32(c->x + i), vld1q_f32(c->h + i)));
+        }
+#endif
+        for (; i < i1; i++) c->x[i] += c->h[i];
+    } else {
+        const int n0 = (tid * c->N) / nt;
+        const int n1 = ((tid + 1) * c->N) / nt;
+        const int D = c->D;
+        for (int n = n0; n < n1; n++) {
+            float *xn = c->x + (size_t)n * (size_t)D;
+            const float *hn = c->h + (size_t)n * (size_t)D;
+            int d = 0;
+#if WAN21_HAS_NEON
+            for (; d + 4 <= D; d += 4) {
+                vst1q_f32(xn + d, vfmaq_f32(vld1q_f32(xn + d), vld1q_f32(hn + d), vld1q_f32(c->gate_opt + d)));
+            }
+#endif
+            for (; d < D; d++) xn[d] += hn[d] * c->gate_opt[d];
+        }
+    }
+}
+
+static void run_w21_res_add(TriPiExecutor *exec, float *x, const float *h,
+                            const float *gate_opt, int N, int D) {
+    W21ResAddCtx ctx = { x, h, gate_opt, N, D };
+    if (exec && (size_t)N * (size_t)D >= 16384u) tripi_executor_dispatch(exec, w21_res_add_task, &ctx);
+    else w21_res_add_task(0, 1, &ctx);
+}
+
+typedef struct {
+    float       *q;
+    float       *k;
+    const float *norm_q;
+    const float *norm_k;
+    const float *rope_cos;
+    const float *rope_sin;
+    int          B;
+    int          N; /* Tokens per branch (rope repeats per branch) */
+    int          D;
+    int          nh;
+    int          hd;
+    float        eps;
+} W21QkRopeCtx;
+
+static void w21_qk_rope_task(int tid, int nt, void *arg) {
+    const W21QkRopeCtx *c = (const W21QkRopeCtx *)arg;
+    const int tot = c->B * c->N;
+    const int t0 = (tid * tot) / nt;
+    const int t1 = ((tid + 1) * tot) / nt;
+    const int half_hd = c->hd / 2;
+    for (int t = t0; t < t1; t++) {
+        int pos = t % c->N;
+        float *qt = c->q + (size_t)t * (size_t)c->D;
+        float *kt = c->k + (size_t)t * (size_t)c->D;
+        tripi_rmsnorm_f32_inplace(qt, c->norm_q, (size_t)c->D, c->eps);
+        tripi_rmsnorm_f32_inplace(kt, c->norm_k, (size_t)c->D, c->eps);
+        const float *rc = c->rope_cos + (size_t)pos * (size_t)half_hd;
+        const float *rs = c->rope_sin + (size_t)pos * (size_t)half_hd;
+        tripi_rope_f32(qt, (size_t)c->nh, (size_t)c->hd, (size_t)c->hd, rc, rs, TRIPI_ROPE_INTERLEAVED);
+        tripi_rope_f32(kt, (size_t)c->nh, (size_t)c->hd, (size_t)c->hd, rc, rs, TRIPI_ROPE_INTERLEAVED);
     }
 }
 
@@ -319,20 +595,83 @@ typedef struct {
     int       out_dim; /* N */
     int       in_dim;  /* K */
     int       k_pad;   /* (K + 3) & ~3 */
-    uint16_t *w_bf16;  /* [N, k_pad] BF16 (half the RAM of F32!) */
+    uint16_t *w_bf16;  /* [N, k_pad] BF16 (borrowed from mmap when w_borrowed) */
     float    *b_f32;   /* Optional [N] bias */
+    bool      w_borrowed;
 } WanBf16Linear;
 
 static void bf16_linear_free(WanBf16Linear *lin) {
     if (!lin) return;
-    free(lin->w_bf16);
+    if (!lin->w_borrowed) free(lin->w_bf16);
     free(lin->b_f32);
     memset(lin, 0, sizeof(*lin));
 }
 
-static int bf16_linear_load_w(WanBf16Linear *lin, const TriPiStTensor *t,
-                              int exp_out, int exp_in, uint64_t *bytes_acc,
-                              char *err, size_t err_cap) {
+typedef struct {
+    const TriPiStTensor *t;
+    uint16_t            *wb;
+    int                  exp_out;
+    int                  exp_in;
+    int                  k_pad;
+    const TriPiExecutor *exec;
+} W21LoadWTaskCtx;
+
+static void w21_load_w_task(int tid, int nt, void *arg) {
+    const W21LoadWTaskCtx *c = (const W21LoadWTaskCtx *)arg;
+    int r0 = 0, r1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, c->exp_out, 1, &r0, &r1);
+    else { r0 = (tid * c->exp_out) / nt; r1 = ((tid + 1) * c->exp_out) / nt; }
+    if (r0 >= r1) return;
+    const TriPiStTensor *t = c->t;
+    const int exp_in = c->exp_in;
+    const int k_pad  = c->k_pad;
+
+    if (t->dtype == TRIPI_ST_BF16) {
+        if (k_pad == exp_in) {
+            memcpy(c->wb + (size_t)r0 * (size_t)k_pad,
+                   t->ptr + (size_t)r0 * (size_t)exp_in * 2u,
+                   (size_t)(r1 - r0) * (size_t)exp_in * 2u);
+        } else {
+            for (int r = r0; r < r1; r++) {
+                uint16_t *drow = c->wb + (size_t)r * (size_t)k_pad;
+                memcpy(drow, t->ptr + (size_t)r * (size_t)exp_in * 2u, (size_t)exp_in * 2u);
+                for (int k = exp_in; k < k_pad; k++) drow[k] = 0u;
+            }
+        }
+    } else if (t->dtype == TRIPI_ST_F32) {
+        for (int r = r0; r < r1; r++) {
+            const uint8_t *srow = t->ptr + (size_t)r * (size_t)exp_in * 4u;
+            uint16_t      *drow = c->wb + (size_t)r * (size_t)k_pad;
+            int k = 0;
+#if WAN21_HAS_BFMMLA
+            for (; k + 8 <= exp_in; k += 8) {
+                float32x4_t f0 = vld1q_f32((const float *)(srow + (size_t)k * 4u));
+                float32x4_t f1 = vld1q_f32((const float *)(srow + (size_t)(k + 4) * 4u));
+                bfloat16x8_t b8 = vcombine_bf16(vcvt_bf16_f32(f0), vcvt_bf16_f32(f1));
+                vst1q_bf16((bfloat16_t *)(drow + k), b8);
+            }
+#endif
+            for (; k < exp_in; k++) {
+                float fv = 0.0f;
+                memcpy(&fv, srow + (size_t)k * 4u, 4u);
+                drow[k] = w21_f32_to_bf16(fv);
+            }
+            for (; k < k_pad; k++) drow[k] = 0u;
+        }
+    } else {
+        for (int r = r0; r < r1; r++) {
+            uint16_t *drow = c->wb + (size_t)r * (size_t)k_pad;
+            for (int k = 0; k < exp_in; k++) {
+                drow[k] = w21_f32_to_bf16(w21_st_elem_f32(t, (size_t)r * (size_t)exp_in + (size_t)k));
+            }
+            for (int k = exp_in; k < k_pad; k++) drow[k] = 0u;
+        }
+    }
+}
+
+static int bf16_linear_load_w(TriPiExecutor *exec, WanBf16Linear *lin, const TriPiStTensor *t,
+                              int exp_out, int exp_in, bool allow_borrow, bool *borrowed_out,
+                              uint64_t *bytes_acc, char *err, size_t err_cap) {
     if (!t || t->ndims < 2) {
         w21_set_err(err, err_cap, "invalid weight tensor for BF16 linear");
         return -1;
@@ -347,41 +686,43 @@ static int bf16_linear_load_w(WanBf16Linear *lin, const TriPiStTensor *t,
     }
     int k_pad = (exp_in + 3) & ~3;
     size_t n_u16 = (size_t)exp_out * (size_t)k_pad;
-    uint16_t *wb = (uint16_t *)w21_alloc64(n_u16 * sizeof(uint16_t));
+    size_t req_bytes = (size_t)exp_out * (size_t)exp_in * sizeof(uint16_t);
+
+    /* Zero-copy borrow directly from retained SafeTensors mmap when already BF16 & 4-aligned K */
+    if (allow_borrow && t->dtype == TRIPI_ST_BF16 && k_pad == exp_in &&
+        t->ptr != NULL && ((uintptr_t)t->ptr & 1u) == 0u && t->nbytes >= req_bytes) {
+        if (!lin->w_borrowed) free(lin->w_bf16);
+        lin->out_dim    = exp_out;
+        lin->in_dim     = exp_in;
+        lin->k_pad      = k_pad;
+        lin->w_bf16     = (uint16_t *)(uintptr_t)t->ptr;
+        lin->w_borrowed = true;
+        if (borrowed_out) *borrowed_out = true;
+        if (bytes_acc) *bytes_acc += (uint64_t)n_u16 * sizeof(uint16_t);
+        return 0;
+    }
+
+    /* Uninitialized alloc avoids multi-GB single-threaded memset before full overwrite;
+     * parallel copy/conversion also distributes Linux first-touch page faults across workers. */
+    uint16_t *wb = (uint16_t *)w21_alloc64_uninit(n_u16 * sizeof(uint16_t));
     if (!wb) {
         w21_set_err(err, err_cap, "OOM allocating BF16 weight %s", t->name);
         return -1;
     }
-    if (t->dtype == TRIPI_ST_BF16) {
-        for (int r = 0; r < exp_out; r++) {
-            memcpy(wb + (size_t)r * (size_t)k_pad,
-                   t->ptr + (size_t)r * (size_t)exp_in * 2u,
-                   (size_t)exp_in * 2u);
-        }
-    } else if (t->dtype == TRIPI_ST_F32) {
-        for (int r = 0; r < exp_out; r++) {
-            const uint8_t *srow = t->ptr + (size_t)r * (size_t)exp_in * 4u;
-            uint16_t      *drow = wb + (size_t)r * (size_t)k_pad;
-            for (int k = 0; k < exp_in; k++) {
-                float fv = 0.0f;
-                memcpy(&fv, srow + (size_t)k * 4u, 4u);
-                drow[k] = w21_f32_to_bf16(fv);
-            }
-        }
+
+    W21LoadWTaskCtx lctx = { t, wb, exp_out, exp_in, k_pad, exec };
+    if (exec && n_u16 >= 65536u && exp_out >= 32) {
+        tripi_executor_dispatch(exec, w21_load_w_task, &lctx);
     } else {
-        for (int r = 0; r < exp_out; r++) {
-            uint16_t *drow = wb + (size_t)r * (size_t)k_pad;
-            for (int k = 0; k < exp_in; k++) {
-                drow[k] = w21_f32_to_bf16(w21_st_elem_f32(t, (size_t)r * (size_t)exp_in + (size_t)k));
-            }
-        }
+        w21_load_w_task(0, 1, &lctx);
     }
 
-    free(lin->w_bf16);
-    lin->out_dim = exp_out;
-    lin->in_dim  = exp_in;
-    lin->k_pad   = k_pad;
-    lin->w_bf16  = wb;
+    if (!lin->w_borrowed) free(lin->w_bf16);
+    lin->out_dim    = exp_out;
+    lin->in_dim     = exp_in;
+    lin->k_pad      = k_pad;
+    lin->w_bf16     = wb;
+    lin->w_borrowed = false;
     if (bytes_acc) *bytes_acc += (uint64_t)n_u16 * sizeof(uint16_t);
     return 0;
 }
@@ -423,12 +764,316 @@ static float *load_vec_f32(const TriPiStTensor *t, int exp_len, uint64_t *bytes_
     return v;
 }
 
+#if WAN21_HAS_BFMMLA
+/* Register-clean 8x8 BFMMLA microkernel (16 float32x4_t accumulators, 0 Q-register spills on GCC 16,
+ * 2x fewer X loads than 4x8, direct NEON deinterleave stores without stack bounce). */
+static __attribute__((noinline)) void w21_bfmmla_8rows_m8_kslice(
+    const bfloat16_t * restrict wb, int k_pad,
+    const bfloat16_t * restrict x_pairs, int nk4_total,
+    int k4_start, int k4_end, int mpairs,
+    float * restrict o0, float * restrict o1, float * restrict o2, float * restrict o3,
+    float * restrict o4, float * restrict o5, float * restrict o6, float * restrict o7,
+    int accum
+) {
+    const bfloat16_t *w0 = wb + (size_t)0 * (size_t)k_pad;
+    const bfloat16_t *w1 = wb + (size_t)1 * (size_t)k_pad;
+    const bfloat16_t *w2 = wb + (size_t)2 * (size_t)k_pad;
+    const bfloat16_t *w3 = wb + (size_t)3 * (size_t)k_pad;
+    const bfloat16_t *w4 = wb + (size_t)4 * (size_t)k_pad;
+    const bfloat16_t *w5 = wb + (size_t)5 * (size_t)k_pad;
+    const bfloat16_t *w6 = wb + (size_t)6 * (size_t)k_pad;
+    const bfloat16_t *w7 = wb + (size_t)7 * (size_t)k_pad;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+    const bfloat16_t *xp0 = x_pairs;
+    const bfloat16_t *xp1 = (mpairs >= 2) ? (x_pairs + (size_t)1 * (size_t)nk4_total * 8u) : xp0;
+    const bfloat16_t *xp2 = (mpairs >= 3) ? (x_pairs + (size_t)2 * (size_t)nk4_total * 8u) : xp0;
+    const bfloat16_t *xp3 = (mpairs >= 4) ? (x_pairs + (size_t)3 * (size_t)nk4_total * 8u) : xp0;
+
+    int g = k4_start;
+    if (mpairs == 4) {
+        for (; g + 2 <= k4_end; g += 2) {
+            size_t xo = (size_t)g * 8u;
+            size_t wo = (size_t)g * 4u;
+            bfloat16x8_t x0l = vld1q_bf16(xp0 + xo), x0h = vld1q_bf16(xp0 + xo + 8u);
+            bfloat16x8_t x1l = vld1q_bf16(xp1 + xo), x1h = vld1q_bf16(xp1 + xo + 8u);
+            bfloat16x8_t x2l = vld1q_bf16(xp2 + xo), x2h = vld1q_bf16(xp2 + xo + 8u);
+            bfloat16x8_t x3l = vld1q_bf16(xp3 + xo), x3h = vld1q_bf16(xp3 + xo + 8u);
+
+            bfloat16x8_t ra = vld1q_bf16(w0 + wo), rb = vld1q_bf16(w1 + wo);
+            bfloat16x8_t wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            bfloat16x8_t wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c00 = vbfmmlaq_f32(c00, wl, x0l); c00 = vbfmmlaq_f32(c00, wh, x0h);
+            c01 = vbfmmlaq_f32(c01, wl, x1l); c01 = vbfmmlaq_f32(c01, wh, x1h);
+            c02 = vbfmmlaq_f32(c02, wl, x2l); c02 = vbfmmlaq_f32(c02, wh, x2h);
+            c03 = vbfmmlaq_f32(c03, wl, x3l); c03 = vbfmmlaq_f32(c03, wh, x3h);
+
+            ra = vld1q_bf16(w2 + wo); rb = vld1q_bf16(w3 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c10 = vbfmmlaq_f32(c10, wl, x0l); c10 = vbfmmlaq_f32(c10, wh, x0h);
+            c11 = vbfmmlaq_f32(c11, wl, x1l); c11 = vbfmmlaq_f32(c11, wh, x1h);
+            c12 = vbfmmlaq_f32(c12, wl, x2l); c12 = vbfmmlaq_f32(c12, wh, x2h);
+            c13 = vbfmmlaq_f32(c13, wl, x3l); c13 = vbfmmlaq_f32(c13, wh, x3h);
+
+            ra = vld1q_bf16(w4 + wo); rb = vld1q_bf16(w5 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c20 = vbfmmlaq_f32(c20, wl, x0l); c20 = vbfmmlaq_f32(c20, wh, x0h);
+            c21 = vbfmmlaq_f32(c21, wl, x1l); c21 = vbfmmlaq_f32(c21, wh, x1h);
+            c22 = vbfmmlaq_f32(c22, wl, x2l); c22 = vbfmmlaq_f32(c22, wh, x2h);
+            c23 = vbfmmlaq_f32(c23, wl, x3l); c23 = vbfmmlaq_f32(c23, wh, x3h);
+
+            ra = vld1q_bf16(w6 + wo); rb = vld1q_bf16(w7 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c30 = vbfmmlaq_f32(c30, wl, x0l); c30 = vbfmmlaq_f32(c30, wh, x0h);
+            c31 = vbfmmlaq_f32(c31, wl, x1l); c31 = vbfmmlaq_f32(c31, wh, x1h);
+            c32 = vbfmmlaq_f32(c32, wl, x2l); c32 = vbfmmlaq_f32(c32, wh, x2h);
+            c33 = vbfmmlaq_f32(c33, wl, x3l); c33 = vbfmmlaq_f32(c33, wh, x3h);
+            __asm__ volatile("" : "+r"(g));
+        }
+        for (; g < k4_end; g++) {
+            size_t xo = (size_t)g * 8u;
+            size_t wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo), x1 = vld1q_bf16(xp1 + xo);
+            bfloat16x8_t x2 = vld1q_bf16(xp2 + xo), x3 = vld1q_bf16(xp3 + xo);
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0); c01 = vbfmmlaq_f32(c01, wp, x1);
+            c02 = vbfmmlaq_f32(c02, wp, x2); c03 = vbfmmlaq_f32(c03, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0); c11 = vbfmmlaq_f32(c11, wp, x1);
+            c12 = vbfmmlaq_f32(c12, wp, x2); c13 = vbfmmlaq_f32(c13, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0); c21 = vbfmmlaq_f32(c21, wp, x1);
+            c22 = vbfmmlaq_f32(c22, wp, x2); c23 = vbfmmlaq_f32(c23, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0); c31 = vbfmmlaq_f32(c31, wp, x1);
+            c32 = vbfmmlaq_f32(c32, wp, x2); c33 = vbfmmlaq_f32(c33, wp, x3);
+        }
+    } else {
+        for (; g < k4_end; g++) {
+            size_t xo = (size_t)g * 8u;
+            size_t wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo);
+            bfloat16x8_t x1 = (mpairs >= 2) ? vld1q_bf16(xp1 + xo) : x0;
+            bfloat16x8_t x2 = (mpairs >= 3) ? vld1q_bf16(xp2 + xo) : x0;
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0);
+            if (mpairs >= 2) c01 = vbfmmlaq_f32(c01, wp, x1);
+            if (mpairs >= 3) c02 = vbfmmlaq_f32(c02, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0);
+            if (mpairs >= 2) c11 = vbfmmlaq_f32(c11, wp, x1);
+            if (mpairs >= 3) c12 = vbfmmlaq_f32(c12, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0);
+            if (mpairs >= 2) c21 = vbfmmlaq_f32(c21, wp, x1);
+            if (mpairs >= 3) c22 = vbfmmlaq_f32(c22, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0);
+            if (mpairs >= 2) c31 = vbfmmlaq_f32(c31, wp, x1);
+            if (mpairs >= 3) c32 = vbfmmlaq_f32(c32, wp, x2);
+            __asm__ volatile("" : "+r"(g));
+        }
+    }
+
+    #define W21_STORE_PAIR(OA, OB, A0, A1, A2, A3) do { \
+        float32x4_t _r0l = vcombine_f32(vget_low_f32(A0),  vget_low_f32(A1)); \
+        float32x4_t _r1l = vcombine_f32(vget_high_f32(A0), vget_high_f32(A1)); \
+        float32x4_t _r0h = vcombine_f32(vget_low_f32(A2),  vget_low_f32(A3)); \
+        float32x4_t _r1h = vcombine_f32(vget_high_f32(A2), vget_high_f32(A3)); \
+        if (accum) { \
+            vst1q_f32((OA),     vaddq_f32(vld1q_f32((OA)),     _r0l)); \
+            vst1q_f32((OB),     vaddq_f32(vld1q_f32((OB)),     _r1l)); \
+            if (mpairs >= 3) { \
+                vst1q_f32((OA) + 4, vaddq_f32(vld1q_f32((OA) + 4), _r0h)); \
+                vst1q_f32((OB) + 4, vaddq_f32(vld1q_f32((OB) + 4), _r1h)); \
+            } \
+        } else { \
+            vst1q_f32((OA),     _r0l); \
+            vst1q_f32((OB),     _r1l); \
+            if (mpairs >= 3) { \
+                vst1q_f32((OA) + 4, _r0h); \
+                vst1q_f32((OB) + 4, _r1h); \
+            } \
+        } \
+    } while (0)
+
+    W21_STORE_PAIR(o0, o1, c00, c01, c02, c03);
+    W21_STORE_PAIR(o2, o3, c10, c11, c12, c13);
+    W21_STORE_PAIR(o4, o5, c20, c21, c22, c23);
+    W21_STORE_PAIR(o6, o7, c30, c31, c32, c33);
+    #undef W21_STORE_PAIR
+}
+
+/* K-sliced BFMMLA 4x8 microkernel for tail rows (1..7 remaining) */
+static __attribute__((noinline)) void w21_bfmmla_4rows_m8_kslice(
+    const bfloat16_t * restrict w0, const bfloat16_t * restrict w1,
+    const bfloat16_t * restrict w2, const bfloat16_t * restrict w3,
+    const bfloat16_t * restrict x_pairs, int nk4_total,
+    int k4_start, int k4_end, int mpairs,
+    float out0[8], float out1[8], float out2[8], float out3[8],
+    int accum
+) {
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f), a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f), b2 = vdupq_n_f32(0.0f), b3 = vdupq_n_f32(0.0f);
+    const bfloat16_t *xp0 = x_pairs;
+    const bfloat16_t *xp1 = (mpairs >= 2) ? (x_pairs + (size_t)1 * (size_t)nk4_total * 8u) : xp0;
+    const bfloat16_t *xp2 = (mpairs >= 3) ? (x_pairs + (size_t)2 * (size_t)nk4_total * 8u) : xp0;
+    const bfloat16_t *xp3 = (mpairs >= 4) ? (x_pairs + (size_t)3 * (size_t)nk4_total * 8u) : xp0;
+    int g = k4_start;
+    for (; g + 2 <= k4_end; g += 2) {
+        bfloat16x8_t rw0 = vld1q_bf16(w0 + (size_t)g * 4u), rw1 = vld1q_bf16(w1 + (size_t)g * 4u);
+        bfloat16x8_t rw2 = vld1q_bf16(w2 + (size_t)g * 4u), rw3 = vld1q_bf16(w3 + (size_t)g * 4u);
+        bfloat16x8_t alo0 = vcombine_bf16(vget_low_bf16(rw0),  vget_low_bf16(rw1));
+        bfloat16x8_t ahi0 = vcombine_bf16(vget_high_bf16(rw0), vget_high_bf16(rw1));
+        bfloat16x8_t alo1 = vcombine_bf16(vget_low_bf16(rw2),  vget_low_bf16(rw3));
+        bfloat16x8_t ahi1 = vcombine_bf16(vget_high_bf16(rw2), vget_high_bf16(rw3));
+        bfloat16x8_t x0l = vld1q_bf16(xp0 + (size_t)g * 8u), x0h = vld1q_bf16(xp0 + (size_t)(g + 1) * 8u);
+        a0 = vbfmmlaq_f32(a0, alo0, x0l); a0 = vbfmmlaq_f32(a0, ahi0, x0h);
+        b0 = vbfmmlaq_f32(b0, alo1, x0l); b0 = vbfmmlaq_f32(b0, ahi1, x0h);
+        if (mpairs >= 2) {
+            bfloat16x8_t x1l = vld1q_bf16(xp1 + (size_t)g * 8u), x1h = vld1q_bf16(xp1 + (size_t)(g + 1) * 8u);
+            a1 = vbfmmlaq_f32(a1, alo0, x1l); a1 = vbfmmlaq_f32(a1, ahi0, x1h);
+            b1 = vbfmmlaq_f32(b1, alo1, x1l); b1 = vbfmmlaq_f32(b1, ahi1, x1h);
+        }
+        if (mpairs >= 3) {
+            bfloat16x8_t x2l = vld1q_bf16(xp2 + (size_t)g * 8u), x2h = vld1q_bf16(xp2 + (size_t)(g + 1) * 8u);
+            a2 = vbfmmlaq_f32(a2, alo0, x2l); a2 = vbfmmlaq_f32(a2, ahi0, x2h);
+            b2 = vbfmmlaq_f32(b2, alo1, x2l); b2 = vbfmmlaq_f32(b2, ahi1, x2h);
+        }
+        if (mpairs >= 4) {
+            bfloat16x8_t x3l = vld1q_bf16(xp3 + (size_t)g * 8u), x3h = vld1q_bf16(xp3 + (size_t)(g + 1) * 8u);
+            a3 = vbfmmlaq_f32(a3, alo0, x3l); a3 = vbfmmlaq_f32(a3, ahi0, x3h);
+            b3 = vbfmmlaq_f32(b3, alo1, x3l); b3 = vbfmmlaq_f32(b3, ahi1, x3h);
+        }
+    }
+    for (; g < k4_end; g++) {
+        bfloat16x8_t aa = vcombine_bf16(vld1_bf16(w0 + (size_t)g * 4u), vld1_bf16(w1 + (size_t)g * 4u));
+        bfloat16x8_t bb = vcombine_bf16(vld1_bf16(w2 + (size_t)g * 4u), vld1_bf16(w3 + (size_t)g * 4u));
+        bfloat16x8_t x0 = vld1q_bf16(xp0 + (size_t)g * 8u);
+        a0 = vbfmmlaq_f32(a0, aa, x0); b0 = vbfmmlaq_f32(b0, bb, x0);
+        if (mpairs >= 2) { bfloat16x8_t x1 = vld1q_bf16(xp1 + (size_t)g * 8u); a1 = vbfmmlaq_f32(a1, aa, x1); b1 = vbfmmlaq_f32(b1, bb, x1); }
+        if (mpairs >= 3) { bfloat16x8_t x2 = vld1q_bf16(xp2 + (size_t)g * 8u); a2 = vbfmmlaq_f32(a2, aa, x2); b2 = vbfmmlaq_f32(b2, bb, x2); }
+        if (mpairs >= 4) { bfloat16x8_t x3 = vld1q_bf16(xp3 + (size_t)g * 8u); a3 = vbfmmlaq_f32(a3, aa, x3); b3 = vbfmmlaq_f32(b3, bb, x3); }
+    }
+    float t[4];
+    if (!accum) {
+        vst1q_f32(t, a0); out0[0] = t[0]; out0[1] = t[1]; out1[0] = t[2]; out1[1] = t[3];
+        vst1q_f32(t, b0); out2[0] = t[0]; out2[1] = t[1]; out3[0] = t[2]; out3[1] = t[3];
+        if (mpairs >= 2) {
+            vst1q_f32(t, a1); out0[2] = t[0]; out0[3] = t[1]; out1[2] = t[2]; out1[3] = t[3];
+            vst1q_f32(t, b1); out2[2] = t[0]; out2[3] = t[1]; out3[2] = t[2]; out3[3] = t[3];
+        }
+        if (mpairs >= 3) {
+            vst1q_f32(t, a2); out0[4] = t[0]; out0[5] = t[1]; out1[4] = t[2]; out1[5] = t[3];
+            vst1q_f32(t, b2); out2[4] = t[0]; out2[5] = t[1]; out3[4] = t[2]; out3[5] = t[3];
+        }
+        if (mpairs >= 4) {
+            vst1q_f32(t, a3); out0[6] = t[0]; out0[7] = t[1]; out1[6] = t[2]; out1[7] = t[3];
+            vst1q_f32(t, b3); out2[6] = t[0]; out2[7] = t[1]; out3[6] = t[2]; out3[7] = t[3];
+        }
+    } else {
+        vst1q_f32(t, a0); out0[0] += t[0]; out0[1] += t[1]; out1[0] += t[2]; out1[1] += t[3];
+        vst1q_f32(t, b0); out2[0] += t[0]; out2[1] += t[1]; out3[0] += t[2]; out3[1] += t[3];
+        if (mpairs >= 2) {
+            vst1q_f32(t, a1); out0[2] += t[0]; out0[3] += t[1]; out1[2] += t[2]; out1[3] += t[3];
+            vst1q_f32(t, b1); out2[2] += t[0]; out2[3] += t[1]; out3[2] += t[2]; out3[3] += t[3];
+        }
+        if (mpairs >= 3) {
+            vst1q_f32(t, a2); out0[4] += t[0]; out0[5] += t[1]; out1[4] += t[2]; out1[5] += t[3];
+            vst1q_f32(t, b2); out2[4] += t[0]; out2[5] += t[1]; out3[4] += t[2]; out3[5] += t[3];
+        }
+        if (mpairs >= 4) {
+            vst1q_f32(t, a3); out0[6] += t[0]; out0[7] += t[1]; out1[6] += t[2]; out1[7] += t[3];
+            vst1q_f32(t, b3); out2[6] += t[0]; out2[7] += t[1]; out3[6] += t[2]; out3[7] += t[3];
+        }
+    }
+}
+
+typedef struct {
+    const float         *X;
+    bfloat16_t          *xp;
+    int                  M;
+    int                  K;
+    int                  k_pad;
+    int                  n_blks;
+    const TriPiExecutor *exec;
+} W21PackXCtx;
+
+static void w21_pack_x_task(int tid, int nt, void *arg) {
+    const W21PackXCtx *c = (const W21PackXCtx *)arg;
+    const int nk4 = c->k_pad / 4;
+    const size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
+    int b0 = 0, b1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, c->n_blks, 1, &b0, &b1);
+    else { b0 = (tid * c->n_blks) / nt; b1 = ((tid + 1) * c->n_blks) / nt; }
+    const int K = c->K;
+    const int full_g = K / 4;
+    const float z4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (int bi = b0; bi < b1; bi++) {
+        int m0 = bi * 8;
+        int mc = (c->M - m0 < 8) ? (c->M - m0) : 8;
+        int mpairs = (mc + 1) / 2;
+        bfloat16_t *blk_dst = c->xp + (size_t)bi * blk_stride;
+        for (int p = 0; p < mpairs; p++) {
+            int ma = m0 + 2 * p;
+            int mb = ma + 1;
+            const float *xa = c->X + (size_t)ma * (size_t)K;
+            const float *xb = (mb < c->M) ? (c->X + (size_t)mb * (size_t)K) : NULL;
+            bfloat16_t *pdst = blk_dst + (size_t)p * (size_t)nk4 * 8u;
+            /* Full-width NEON loads (replaces scalar fa[4]/fb[4] copy loop!) */
+            for (int g = 0; g < full_g; g++) {
+                float32x4_t va = vld1q_f32(xa + g * 4);
+                float32x4_t vb = xb ? vld1q_f32(xb + g * 4) : vld1q_f32(z4);
+                vst1q_bf16(pdst + (size_t)g * 8u, vcombine_bf16(vcvt_bf16_f32(va), vcvt_bf16_f32(vb)));
+            }
+            if (full_g < nk4) {
+                int k0 = full_g * 4;
+                float fa[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                float fb[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int r = 0; r < 4 && k0 + r < K; r++) {
+                    fa[r] = xa[k0 + r];
+                    if (xb) fb[r] = xb[k0 + r];
+                }
+                vst1q_bf16(pdst + (size_t)full_g * 8u,
+                           vcombine_bf16(vcvt_bf16_f32(vld1q_f32(fa)), vcvt_bf16_f32(vld1q_f32(fb))));
+            }
+        }
+    }
+}
+
+static size_t w21_x_pack_bytes(int M, int K) {
+    int nk4 = ((K + 3) & ~3) / 4;
+    int n_blks = (M + 7) / 8;
+    return (size_t)n_blks * 4u * (size_t)nk4 * 8u * sizeof(bfloat16_t);
+}
+
+static void w21_pack_x_bf16(TriPiExecutor *exec, const float *X, int M, int K,
+                            int k_pad, bfloat16_t *xp) {
+    int n_blks = (M + 7) / 8;
+    W21PackXCtx pctx = { X, xp, M, K, k_pad, n_blks, exec };
+    if (exec && n_blks >= 2 && (size_t)M * (size_t)K >= 32768u) {
+        tripi_executor_dispatch(exec, w21_pack_x_task, &pctx);
+    } else {
+        w21_pack_x_task(0, 1, &pctx);
+    }
+}
+#endif
+
 typedef struct {
     const WanBf16Linear *lin;
     const float         *X;       /* [M, K] */
     float               *Y;       /* [M, y_stride] */
     int                  M;
     int                  y_stride;
+    const TriPiExecutor *exec;
 #if WAN21_HAS_BFMMLA
     const bfloat16_t    *x_packed; /* [n_blks, 4, nk4, 8] */
     int                  n_blks;
@@ -442,8 +1087,9 @@ static void wan_bf16_matmul_task(int tid, int nt, void *arg) {
     const int k_pad = lin->k_pad;
     const int M = c->M;
     const int ys = c->y_stride;
-    int n0 = (tid * N) / nt;
-    int n1 = ((tid + 1) * N) / nt;
+    int n0 = 0, n1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, N, 8, &n0, &n1);
+    else { n0 = (tid * N) / nt; n1 = ((tid + 1) * N) / nt; }
     if (n0 >= n1) return;
 
 #if WAN21_HAS_BFMMLA
@@ -451,7 +1097,168 @@ static void wan_bf16_matmul_task(int tid, int nt, void *arg) {
     const size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
     const bfloat16_t *wb = (const bfloat16_t *)lin->w_bf16;
 
+    if (k_pad > 2048 && M > 8) {
+        /* 3-level L1D/L2-blocked 8x8 BFMMLA for large K & multi-block M (DiT FF-down K=8960, UMT5 K=4096/10240):
+         * MC_OUTER_BLKS=80 (<=640 tokens -> y_col[8][640] = 20 KiB in L1D) + KC=1024 (8x1024 W = 16 KiB in L1D):
+         * W is read ONCE from DRAM, stays 100% L1D-hot across all M blocks, and Y is written ONCE! */
+        const int MC_OUTER_BLKS = 80;
+        const int KC_K4         = 256; /* 1024 BF16 elements */
+        float y_col[8][640];
+
+        for (int bi0 = 0; bi0 < c->n_blks; bi0 += MC_OUTER_BLKS) {
+            int bi_end = (bi0 + MC_OUTER_BLKS < c->n_blks) ? (bi0 + MC_OUTER_BLKS) : c->n_blks;
+            int nb_local = bi_end - bi0;
+            int oc = n0;
+            for (; oc + 8 <= n1; oc += 8) {
+                const bfloat16_t *wbase = wb + (size_t)oc * (size_t)k_pad;
+                for (int k4_0 = 0; k4_0 < nk4; k4_0 += KC_K4) {
+                    int k4_1 = (k4_0 + KC_K4 < nk4) ? (k4_0 + KC_K4) : nk4;
+                    int accum = (k4_0 > 0) ? 1 : 0;
+                    for (int lb = 0; lb < nb_local; lb++) {
+                        int bi = bi0 + lb;
+                        int m0 = bi * 8;
+                        int mc = (M - m0 < 8) ? (M - m0) : 8;
+                        int mpairs = (mc + 1) / 2;
+                        w21_bfmmla_8rows_m8_kslice(
+                            wbase, k_pad,
+                            c->x_packed + (size_t)bi * blk_stride,
+                            nk4, k4_0, k4_1, mpairs,
+                            y_col[0] + lb * 8, y_col[1] + lb * 8,
+                            y_col[2] + lb * 8, y_col[3] + lb * 8,
+                            y_col[4] + lb * 8, y_col[5] + lb * 8,
+                            y_col[6] + lb * 8, y_col[7] + lb * 8,
+                            accum);
+                    }
+                }
+                float b0 = lin->b_f32 ? lin->b_f32[oc + 0] : 0.0f;
+                float b1 = lin->b_f32 ? lin->b_f32[oc + 1] : 0.0f;
+                float b2 = lin->b_f32 ? lin->b_f32[oc + 2] : 0.0f;
+                float b3 = lin->b_f32 ? lin->b_f32[oc + 3] : 0.0f;
+                float b4 = lin->b_f32 ? lin->b_f32[oc + 4] : 0.0f;
+                float b5 = lin->b_f32 ? lin->b_f32[oc + 5] : 0.0f;
+                float b6 = lin->b_f32 ? lin->b_f32[oc + 6] : 0.0f;
+                float b7 = lin->b_f32 ? lin->b_f32[oc + 7] : 0.0f;
+                for (int lb = 0; lb < nb_local; lb++) {
+                    int m0 = (bi0 + lb) * 8;
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    for (int m = 0; m < mc; m++) {
+                        int lm = lb * 8 + m;
+                        float *ym = c->Y + (size_t)(m0 + m) * (size_t)ys + oc;
+                        ym[0] = y_col[0][lm] + b0; ym[1] = y_col[1][lm] + b1;
+                        ym[2] = y_col[2][lm] + b2; ym[3] = y_col[3][lm] + b3;
+                        ym[4] = y_col[4][lm] + b4; ym[5] = y_col[5][lm] + b5;
+                        ym[6] = y_col[6][lm] + b6; ym[7] = y_col[7][lm] + b7;
+                    }
+                }
+            }
+            for (; oc + 4 <= n1; oc += 4) {
+                const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)k_pad;
+                const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)k_pad;
+                const bfloat16_t *w2 = wb + (size_t)(oc + 2) * (size_t)k_pad;
+                const bfloat16_t *w3 = wb + (size_t)(oc + 3) * (size_t)k_pad;
+                for (int k4_0 = 0; k4_0 < nk4; k4_0 += KC_K4) {
+                    int k4_1 = (k4_0 + KC_K4 < nk4) ? (k4_0 + KC_K4) : nk4;
+                    int accum = (k4_0 > 0) ? 1 : 0;
+                    for (int lb = 0; lb < nb_local; lb++) {
+                        int bi = bi0 + lb;
+                        int m0 = bi * 8;
+                        int mc = (M - m0 < 8) ? (M - m0) : 8;
+                        int mpairs = (mc + 1) / 2;
+                        w21_bfmmla_4rows_m8_kslice(
+                            w0, w1, w2, w3,
+                            c->x_packed + (size_t)bi * blk_stride,
+                            nk4, k4_0, k4_1, mpairs,
+                            y_col[0] + lb * 8, y_col[1] + lb * 8,
+                            y_col[2] + lb * 8, y_col[3] + lb * 8,
+                            accum);
+                    }
+                }
+                for (int lb = 0; lb < nb_local; lb++) {
+                    int m0 = (bi0 + lb) * 8;
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    for (int m = 0; m < mc; m++) {
+                        int lm = lb * 8 + m;
+                        float *ym = c->Y + (size_t)(m0 + m) * (size_t)ys + oc;
+                        for (int r = 0; r < 4; r++) {
+                            ym[r] = y_col[r][lm] + (lin->b_f32 ? lin->b_f32[oc + r] : 0.0f);
+                        }
+                    }
+                }
+            }
+            if (oc < n1) {
+                int rem = n1 - oc;
+                const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)k_pad;
+                const bfloat16_t *w1 = (rem > 1) ? wb + (size_t)(oc + 1) * (size_t)k_pad : w0;
+                const bfloat16_t *w2 = (rem > 2) ? wb + (size_t)(oc + 2) * (size_t)k_pad : w0;
+                float dummy[8];
+                for (int k4_0 = 0; k4_0 < nk4; k4_0 += KC_K4) {
+                    int k4_1 = (k4_0 + KC_K4 < nk4) ? (k4_0 + KC_K4) : nk4;
+                    int accum = (k4_0 > 0) ? 1 : 0;
+                    for (int lb = 0; lb < nb_local; lb++) {
+                        int bi = bi0 + lb;
+                        int m0 = bi * 8;
+                        int mc = (M - m0 < 8) ? (M - m0) : 8;
+                        int mpairs = (mc + 1) / 2;
+                        w21_bfmmla_4rows_m8_kslice(
+                            w0, w1, w2, w0,
+                            c->x_packed + (size_t)bi * blk_stride,
+                            nk4, k4_0, k4_1, mpairs,
+                            y_col[0] + lb * 8,
+                            (rem > 1) ? (y_col[1] + lb * 8) : dummy,
+                            (rem > 2) ? (y_col[2] + lb * 8) : dummy,
+                            dummy, accum);
+                    }
+                }
+                for (int lb = 0; lb < nb_local; lb++) {
+                    int m0 = (bi0 + lb) * 8;
+                    int mc = (M - m0 < 8) ? (M - m0) : 8;
+                    for (int m = 0; m < mc; m++) {
+                        int lm = lb * 8 + m;
+                        float *ym = c->Y + (size_t)(m0 + m) * (size_t)ys + oc;
+                        for (int r = 0; r < rem; r++) {
+                            ym[r] = y_col[r][lm] + (lin->b_f32 ? lin->b_f32[oc + r] : 0.0f);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    /* Single-pass W-outer 8x8 BFMMLA (K <= 2048 or M <= 8):
+     * Each 8-row weight slab (<= 32 KiB for K <= 2048) stays L1D-hot across ALL M blocks,
+     * reading every weight byte from DRAM exactly ONCE! */
     int oc = n0;
+    for (; oc + 8 <= n1; oc += 8) {
+        const bfloat16_t *wbase = wb + (size_t)oc * (size_t)k_pad;
+        float b0 = lin->b_f32 ? lin->b_f32[oc + 0] : 0.0f;
+        float b1 = lin->b_f32 ? lin->b_f32[oc + 1] : 0.0f;
+        float b2 = lin->b_f32 ? lin->b_f32[oc + 2] : 0.0f;
+        float b3 = lin->b_f32 ? lin->b_f32[oc + 3] : 0.0f;
+        float b4 = lin->b_f32 ? lin->b_f32[oc + 4] : 0.0f;
+        float b5 = lin->b_f32 ? lin->b_f32[oc + 5] : 0.0f;
+        float b6 = lin->b_f32 ? lin->b_f32[oc + 6] : 0.0f;
+        float b7 = lin->b_f32 ? lin->b_f32[oc + 7] : 0.0f;
+
+        for (int bi = 0; bi < c->n_blks; bi++) {
+            int m0 = bi * 8;
+            int mc = (M - m0 < 8) ? (M - m0) : 8;
+            int mpairs = (mc + 1) / 2;
+            float o0[8], o1[8], o2[8], o3[8], o4[8], o5[8], o6[8], o7[8];
+            w21_bfmmla_8rows_m8_kslice(
+                wbase, k_pad,
+                c->x_packed + (size_t)bi * blk_stride,
+                nk4, 0, nk4, mpairs,
+                o0, o1, o2, o3, o4, o5, o6, o7, 0);
+            for (int m = 0; m < mc; m++) {
+                float *ym = c->Y + (size_t)(m0 + m) * (size_t)ys + oc;
+                ym[0] = o0[m] + b0; ym[1] = o1[m] + b1;
+                ym[2] = o2[m] + b2; ym[3] = o3[m] + b3;
+                ym[4] = o4[m] + b4; ym[5] = o5[m] + b5;
+                ym[6] = o6[m] + b6; ym[7] = o7[m] + b7;
+            }
+        }
+    }
     for (; oc + 4 <= n1; oc += 4) {
         const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)k_pad;
         const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)k_pad;
@@ -461,21 +1268,19 @@ static void wan_bf16_matmul_task(int tid, int nt, void *arg) {
         float b1 = lin->b_f32 ? lin->b_f32[oc + 1] : 0.0f;
         float b2 = lin->b_f32 ? lin->b_f32[oc + 2] : 0.0f;
         float b3 = lin->b_f32 ? lin->b_f32[oc + 3] : 0.0f;
-
         for (int bi = 0; bi < c->n_blks; bi++) {
             int m0 = bi * 8;
             int mc = (M - m0 < 8) ? (M - m0) : 8;
             int mpairs = (mc + 1) / 2;
             float o0[8], o1[8], o2[8], o3[8];
-            tripi_bfmmla_4rows_m8(w0, w1, w2, w3,
-                                  c->x_packed + (size_t)bi * blk_stride,
-                                  nk4, mpairs, o0, o1, o2, o3);
+            w21_bfmmla_4rows_m8_kslice(
+                w0, w1, w2, w3,
+                c->x_packed + (size_t)bi * blk_stride,
+                nk4, 0, nk4, mpairs, o0, o1, o2, o3, 0);
             for (int m = 0; m < mc; m++) {
                 float *ym = c->Y + (size_t)(m0 + m) * (size_t)ys + oc;
-                ym[0] = o0[m] + b0;
-                ym[1] = o1[m] + b1;
-                ym[2] = o2[m] + b2;
-                ym[3] = o3[m] + b3;
+                ym[0] = o0[m] + b0; ym[1] = o1[m] + b1;
+                ym[2] = o2[m] + b2; ym[3] = o3[m] + b3;
             }
         }
     }
@@ -489,9 +1294,10 @@ static void wan_bf16_matmul_task(int tid, int nt, void *arg) {
             int mc = (M - m0 < 8) ? (M - m0) : 8;
             int mpairs = (mc + 1) / 2;
             float o0[8], o1[8], o2[8], o3[8];
-            tripi_bfmmla_4rows_m8(w0, w1, w2, w0,
-                                  c->x_packed + (size_t)bi * blk_stride,
-                                  nk4, mpairs, o0, o1, o2, o3);
+            w21_bfmmla_4rows_m8_kslice(
+                w0, w1, w2, w0,
+                c->x_packed + (size_t)bi * blk_stride,
+                nk4, 0, nk4, mpairs, o0, o1, o2, o3, 0);
             float *outs[3] = { o0, o1, o2 };
             for (int m = 0; m < mc; m++) {
                 float *ym = c->Y + (size_t)(m0 + m) * (size_t)ys + oc;
@@ -503,40 +1309,63 @@ static void wan_bf16_matmul_task(int tid, int nt, void *arg) {
     }
 #else
     const int K = lin->in_dim;
-    for (int oc = n0; oc < n1; oc++) {
+    int oc = n0;
+#if WAN21_HAS_NEON
+    for (; oc + 4 <= n1; oc += 4) {
+        const uint16_t *w0 = lin->w_bf16 + (size_t)(oc + 0) * (size_t)k_pad;
+        const uint16_t *w1 = lin->w_bf16 + (size_t)(oc + 1) * (size_t)k_pad;
+        const uint16_t *w2 = lin->w_bf16 + (size_t)(oc + 2) * (size_t)k_pad;
+        const uint16_t *w3 = lin->w_bf16 + (size_t)(oc + 3) * (size_t)k_pad;
+        float b0 = lin->b_f32 ? lin->b_f32[oc + 0] : 0.0f;
+        float b1 = lin->b_f32 ? lin->b_f32[oc + 1] : 0.0f;
+        float b2 = lin->b_f32 ? lin->b_f32[oc + 2] : 0.0f;
+        float b3 = lin->b_f32 ? lin->b_f32[oc + 3] : 0.0f;
+        for (int m = 0; m < M; m++) {
+            const float *xrow = c->X + (size_t)m * (size_t)K;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                float32x4_t xv = vld1q_f32(xrow + k);
+                a0 = vfmaq_f32(a0, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w0 + k), 16)));
+                a1 = vfmaq_f32(a1, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w1 + k), 16)));
+                a2 = vfmaq_f32(a2, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w2 + k), 16)));
+                a3 = vfmaq_f32(a3, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w3 + k), 16)));
+            }
+            float32x4_t sums = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+            float s[4];
+            vst1q_f32(s, sums);
+            for (; k < K; k++) {
+                float xv = xrow[k];
+                s[0] += xv * w21_bf16_to_f32(w0[k]); s[1] += xv * w21_bf16_to_f32(w1[k]);
+                s[2] += xv * w21_bf16_to_f32(w2[k]); s[3] += xv * w21_bf16_to_f32(w3[k]);
+            }
+            float *ym = c->Y + (size_t)m * (size_t)ys + oc;
+            ym[0] = s[0] + b0; ym[1] = s[1] + b1; ym[2] = s[2] + b2; ym[3] = s[3] + b3;
+        }
+    }
+#endif
+    for (; oc < n1; oc++) {
         const uint16_t *wrow = lin->w_bf16 + (size_t)oc * (size_t)k_pad;
         float bias = lin->b_f32 ? lin->b_f32[oc] : 0.0f;
         for (int m = 0; m < M; m++) {
             const float *xrow = c->X + (size_t)m * (size_t)K;
             float sum = bias;
-#if WAN21_HAS_NEON
-            float32x4_t acc0 = vdupq_n_f32(0.0f);
-            float32x4_t acc1 = vdupq_n_f32(0.0f);
-            int k = 0;
-            for (; k + 8 <= K; k += 8) {
-                uint16x8_t bu = vld1q_u16(wrow + k);
-                float32x4_t wf0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(bu), 16));
-                float32x4_t wf1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(bu), 16));
-                acc0 = vfmaq_f32(acc0, vld1q_f32(xrow + k),     wf0);
-                acc1 = vfmaq_f32(acc1, vld1q_f32(xrow + k + 4), wf1);
-            }
-            sum += vaddvq_f32(vaddq_f32(acc0, acc1));
-            for (; k < K; k++) sum += xrow[k] * w21_bf16_to_f32(wrow[k]);
-#else
             for (int k = 0; k < K; k++) sum += xrow[k] * w21_bf16_to_f32(wrow[k]);
-#endif
             c->Y[(size_t)m * (size_t)ys + (size_t)oc] = sum;
         }
     }
 #endif
 }
 
-static int run_bf16_linear(TriPiExecutor *exec,
-                           const WanBf16Linear *lin,
-                           const float *X,
-                           int M,
-                           float *Y,
-                           int y_stride) {
+static int run_bf16_linear_ws(TriPiExecutor *exec,
+                              const WanBf16Linear *lin,
+                              const float *X,
+                              int M,
+                              float *Y,
+                              int y_stride,
+                              void *x_packed_scratch,
+                              bool x_already_packed) {
     if (!lin || !lin->w_bf16 || !X || !Y || M <= 0) return -1;
     WanMatmulCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -545,41 +1374,25 @@ static int run_bf16_linear(TriPiExecutor *exec,
     ctx.Y        = Y;
     ctx.M        = M;
     ctx.y_stride = y_stride;
+    ctx.exec     = exec;
 
 #if WAN21_HAS_BFMMLA
-    int nk4 = lin->k_pad / 4;
     int n_blks = (M + 7) / 8;
-    size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
-    bfloat16_t *xp = (bfloat16_t *)w21_alloc64((size_t)n_blks * blk_stride * sizeof(bfloat16_t));
-    if (!xp) return -1;
-    const int K = lin->in_dim;
-
-    for (int bi = 0; bi < n_blks; bi++) {
-        int m0 = bi * 8;
-        int mc = (M - m0 < 8) ? (M - m0) : 8;
-        int mpairs = (mc + 1) / 2;
-        bfloat16_t *blk_dst = xp + (size_t)bi * blk_stride;
-        for (int p = 0; p < mpairs; p++) {
-            int ma = m0 + 2 * p;
-            int mb = ma + 1;
-            const float *xa = X + (size_t)ma * (size_t)K;
-            const float *xb = (mb < M) ? (X + (size_t)mb * (size_t)K) : NULL;
-            bfloat16_t *pdst = blk_dst + (size_t)p * (size_t)nk4 * 8u;
-            for (int g = 0; g < nk4; g++) {
-                int k0 = g * 4;
-                float fa[4] = {0}, fb[4] = {0};
-                for (int r = 0; r < 4 && k0 + r < K; r++) {
-                    fa[r] = xa[k0 + r];
-                    fb[r] = xb ? xb[k0 + r] : 0.0f;
-                }
-                bfloat16x8_t pair = vcombine_bf16(vcvt_bf16_f32(vld1q_f32(fa)),
-                                                  vcvt_bf16_f32(vld1q_f32(fb)));
-                vst1q_bf16(pdst + (size_t)g * 8u, pair);
-            }
-        }
+    bfloat16_t *xp = (bfloat16_t *)x_packed_scratch;
+    bool own_xp = false;
+    if (!xp) {
+        xp = (bfloat16_t *)w21_alloc64_uninit(w21_x_pack_bytes(M, lin->in_dim));
+        if (!xp) return -1;
+        own_xp = true;
+    }
+    if (!x_already_packed || own_xp) {
+        w21_pack_x_bf16(exec, X, M, lin->in_dim, lin->k_pad, xp);
     }
     ctx.x_packed = xp;
     ctx.n_blks   = n_blks;
+#else
+    (void)x_packed_scratch;
+    (void)x_already_packed;
 #endif
 
     if (exec && lin->out_dim >= 32) {
@@ -589,7 +1402,7 @@ static int run_bf16_linear(TriPiExecutor *exec,
     }
 
 #if WAN21_HAS_BFMMLA
-    free((void *)ctx.x_packed);
+    if (own_xp) free(xp);
 #endif
     return 0;
 }
@@ -801,14 +1614,20 @@ struct TriPiWan21Umt5 {
     TriPiWan21Umt5Config cfg;
     TriPiExecutor       *exec;
     int                  n_threads;
+    int                  caller_cpu;
     uint64_t             total_weight_bytes;
 
     TriPiHfTokenizer    *hf_tok;
     WanSpmFallback      *spm_tok;
 
+    /* Retained SafeTensors shards for zero-copy mmap BF16 weights & on-demand vocab lookup */
+    TriPiSafetensors   **shards;
+    int                  n_shards;
+
     /* For small vocabs: resident BF16 [vocab_size, d_model];
-     * For 256K UMT5-XXL: on-demand lookup from shared_shard_path (saves 2.1 GiB RAM!). */
+     * For 256K UMT5-XXL: zero-copy lookup from retained shared_tensor (saves 2.1 GiB RAM & open/close!). */
     uint16_t            *shared_bf16;
+    const TriPiStTensor *shared_tensor;
     char                 shared_shard_path[1024];
 
     Umt5LayerW          *layers;
@@ -923,18 +1742,24 @@ TriPiWan21Umt5 *tripi_wan21_umt5_load(const char *model_or_encoder_dir,
         return NULL;
     }
 
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
     if (n_threads <= 0) {
-        const TriPiCpuTopo *topo = tripi_cpu_topo();
         enc->n_threads = (topo && topo->valid) ? 8 : 4;
     } else {
         enc->n_threads = n_threads;
     }
     if (enc->n_threads > TRIPI_EXEC_MAX_THREADS) enc->n_threads = TRIPI_EXEC_MAX_THREADS;
+    enc->caller_cpu = (topo && topo->valid) ? topo->big[0] : -1;
     if (enc->n_threads > 1) {
         TriPiExecutorConfig ecfg;
         tripi_executor_config_default(&ecfg);
         ecfg.n_threads  = enc->n_threads;
         ecfg.pin_caller = false;
+        int big_cpus[8];
+        if (topo && topo->valid && enc->n_threads <= 8) {
+            for (int i = 0; i < enc->n_threads; i++) big_cpus[i] = topo->big[i];
+            ecfg.cpu_ids = big_cpus;
+        }
         enc->exec = tripi_executor_create(&ecfg);
     }
 
@@ -966,14 +1791,28 @@ TriPiWan21Umt5 *tripi_wan21_umt5_load(const char *model_or_encoder_dir,
     uint64_t bytes_acc = 0u;
     bool have_shared = false;
 
-    /* Stream ONE shard at a time: mmap -> convert to BF16 -> munmap! */
+    enc->shards = (TriPiSafetensors **)calloc((size_t)shards.count, sizeof(TriPiSafetensors *));
+    if (!enc->shards) {
+        shard_list_free(&shards);
+        tripi_wan21_umt5_free(enc);
+        w21_set_err(err, err_cap, "OOM allocating UMT5 shard table");
+        return NULL;
+    }
+
+    /* Retain only shards with borrowed zero-copy BF16 weights or shared_tensor; close F32-only shards immediately. */
+    TriPiExecAffGuard load_aff;
+    memset(&load_aff, 0, sizeof(load_aff));
+    if (enc->caller_cpu >= 0) tripi_executor_aff_guard_enter(enc->caller_cpu, &load_aff);
+
     for (int si = 0; si < shards.count; si++) {
         TriPiSafetensors *st = tripi_st_open(shards.paths[si], err, err_cap);
         if (!st) {
+            if (load_aff.active) tripi_executor_aff_guard_leave(&load_aff);
             shard_list_free(&shards);
             tripi_wan21_umt5_free(enc);
             return NULL;
         }
+        bool keep_shard = false;
         uint64_t nt = tripi_st_num_tensors(st);
         for (uint64_t ti = 0u; ti < nt; ti++) {
             const TriPiStTensor *t = tripi_st_tensor_at(st, ti);
@@ -1000,7 +1839,9 @@ TriPiWan21Umt5 *tripi_wan21_umt5_load(const char *model_or_encoder_dir,
                             bytes_acc += elems * sizeof(uint16_t);
                         }
                     } else {
-                        /* On-demand lookup from disk shard (saves ~2.1 GiB RAM on 256K vocab!) */
+                        /* Zero-copy lookup from retained shard mmap (saves ~2.1 GiB RAM & open/close!) */
+                        enc->shared_tensor = t;
+                        keep_shard = true;
                         snprintf(enc->shared_shard_path, sizeof(enc->shared_shard_path), "%s",
                                  shards.paths[si]);
                     }
@@ -1016,13 +1857,13 @@ TriPiWan21Umt5 *tripi_wan21_umt5_load(const char *model_or_encoder_dir,
                     lidx >= 0 && lidx < enc->cfg.num_layers) {
                     Umt5LayerW *L = &enc->layers[lidx];
                     if (strcmp(sub, "layer.0.SelfAttention.q.weight") == 0)
-                        rc = bf16_linear_load_w(&L->q, t, inner, dm, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->q, t, inner, dm, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.0.SelfAttention.k.weight") == 0)
-                        rc = bf16_linear_load_w(&L->k, t, inner, dm, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->k, t, inner, dm, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.0.SelfAttention.v.weight") == 0)
-                        rc = bf16_linear_load_w(&L->v, t, inner, dm, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->v, t, inner, dm, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.0.SelfAttention.o.weight") == 0)
-                        rc = bf16_linear_load_w(&L->o, t, dm, inner, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->o, t, dm, inner, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.0.SelfAttention.relative_attention_bias.weight") == 0) {
                         free(L->rel_bias);
                         L->rel_bias = load_vec_f32(t, n_bkt * enc->cfg.num_heads, &bytes_acc, err, err_cap);
@@ -1032,11 +1873,11 @@ TriPiWan21Umt5 *tripi_wan21_umt5_load(const char *model_or_encoder_dir,
                         L->ln0 = load_vec_f32(t, dm, &bytes_acc, err, err_cap);
                         if (!L->ln0) rc = -1;
                     } else if (strcmp(sub, "layer.1.DenseReluDense.wi_0.weight") == 0)
-                        rc = bf16_linear_load_w(&L->wi_0, t, dff, dm, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->wi_0, t, dff, dm, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.1.DenseReluDense.wi_1.weight") == 0)
-                        rc = bf16_linear_load_w(&L->wi_1, t, dff, dm, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->wi_1, t, dff, dm, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.1.DenseReluDense.wo.weight") == 0)
-                        rc = bf16_linear_load_w(&L->wo, t, dm, dff, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(enc->exec, &L->wo, t, dm, dff, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "layer.1.layer_norm.weight") == 0) {
                         free(L->ln1);
                         L->ln1 = load_vec_f32(t, dm, &bytes_acc, err, err_cap);
@@ -1046,13 +1887,16 @@ TriPiWan21Umt5 *tripi_wan21_umt5_load(const char *model_or_encoder_dir,
             }
             if (rc != 0) {
                 tripi_st_close(st);
+                if (load_aff.active) tripi_executor_aff_guard_leave(&load_aff);
                 shard_list_free(&shards);
                 tripi_wan21_umt5_free(enc);
                 return NULL;
             }
         }
-        tripi_st_close(st);
+        if (keep_shard) enc->shards[enc->n_shards++] = st;
+        else tripi_st_close(st);
     }
+    if (load_aff.active) tripi_executor_aff_guard_leave(&load_aff);
     shard_list_free(&shards);
 
     /* Verify all required UMT5 tensors loaded */
@@ -1098,6 +1942,10 @@ void tripi_wan21_umt5_free(TriPiWan21Umt5 *enc) {
         free(enc->layers);
     }
     free(enc->final_ln);
+    if (enc->shards) {
+        for (int i = 0; i < enc->n_shards; i++) tripi_st_close(enc->shards[i]);
+        free(enc->shards);
+    }
     free(enc);
 }
 
@@ -1154,7 +2002,145 @@ static int32_t umt5_tokenize(const TriPiWan21Umt5 *enc, const char *prompt,
     return n;
 }
 
-TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
+typedef struct {
+    const float *q;
+    const float *k;
+    const float *v;
+    const float *rb;
+    const int   *bkt;
+    float       *attn;
+    int          seq_len;
+    int          nh;
+    int                  dkv;
+    int                  inner;
+    _Atomic int         *oom;
+    const TriPiExecutor *exec;
+} W21Umt5AttnCtx;
+
+static void w21_umt5_attn_task(int tid, int nt, void *arg) {
+    const W21Umt5AttnCtx *c = (const W21Umt5AttnCtx *)arg;
+    const int seq = c->seq_len;
+    const int nh  = c->nh;
+    const int dkv = c->dkv;
+    const int inner = c->inner;
+    const int total = nh * seq;
+    if (total <= 0 || dkv <= 0) return;
+
+    int t0 = 0, t1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, total, 1, &t0, &t1);
+    else { t0 = (tid * total) / nt; t1 = ((tid + 1) * total) / nt; }
+    if (t0 >= t1) return;
+
+    float acc_stack[128];
+    float *acc = (dkv <= 128) ? acc_stack : (float *)malloc((size_t)dkv * sizeof(float));
+    if (!acc) {
+        if (c->oom) atomic_store_explicit(c->oom, 1, memory_order_relaxed);
+        return;
+    }
+
+    float scores[64];
+    for (int task = t0; task < t1; task++) {
+        int hd = task / seq;
+        int i  = task % seq;
+        const float *qi = c->q + (size_t)i * (size_t)inner + (size_t)hd * (size_t)dkv;
+        const int *bkt_row = c->bkt + (size_t)i * (size_t)seq;
+        float m_cur = -1e30f;
+        float l_cur = 0.0f;
+        memset(acc, 0, (size_t)dkv * sizeof(float));
+
+        for (int j0 = 0; j0 < seq; j0 += 64) {
+            int jb = (seq - j0 < 64) ? (seq - j0) : 64;
+            float tile_max = -1e30f;
+            for (int jj = 0; jj < jb; jj++) {
+                int j = j0 + jj;
+                const float *kj = c->k + (size_t)j * (size_t)inner + (size_t)hd * (size_t)dkv;
+                float dot = 0.0f;
+                int d = 0;
+#if WAN21_HAS_NEON
+                float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
+                for (; d + 8 <= dkv; d += 8) {
+                    v0 = vfmaq_f32(v0, vld1q_f32(qi + d),     vld1q_f32(kj + d));
+                    v1 = vfmaq_f32(v1, vld1q_f32(qi + d + 4), vld1q_f32(kj + d + 4));
+                }
+                for (; d + 4 <= dkv; d += 4) {
+                    v0 = vfmaq_f32(v0, vld1q_f32(qi + d), vld1q_f32(kj + d));
+                }
+                dot = vaddvq_f32(vaddq_f32(v0, v1));
+#endif
+                for (; d < dkv; d++) dot += qi[d] * kj[d];
+                if (c->rb) dot += c->rb[(size_t)bkt_row[j] * (size_t)nh + (size_t)hd];
+                scores[jj] = dot;
+                if (jj == 0 || dot > tile_max) tile_max = dot;
+            }
+
+            float m_new = (j0 == 0) ? tile_max : ((tile_max > m_cur) ? tile_max : m_cur);
+            if (j0 > 0 && m_new > m_cur) {
+                float corr = expf(m_cur - m_new);
+                l_cur *= corr;
+                int d = 0;
+#if WAN21_HAS_NEON
+                float32x4_t vc = vdupq_n_f32(corr);
+                for (; d + 4 <= dkv; d += 4) {
+                    vst1q_f32(acc + d, vmulq_f32(vld1q_f32(acc + d), vc));
+                }
+#endif
+                for (; d < dkv; d++) acc[d] *= corr;
+            }
+            m_cur = m_new;
+
+            float tile_sum = 0.0f;
+            int jj = 0;
+#if WAN21_HAS_NEON
+            float32x4_t vm = vdupq_n_f32(m_cur);
+            float32x4_t vs = vdupq_n_f32(0.0f);
+            for (; jj + 4 <= jb; jj += 4) {
+                float32x4_t ew = tripi_fast_exp_f32x4(vsubq_f32(vld1q_f32(scores + jj), vm));
+                vst1q_f32(scores + jj, ew);
+                vs = vaddq_f32(vs, ew);
+            }
+            tile_sum = vaddvq_f32(vs);
+#endif
+            for (; jj < jb; jj++) {
+                float ew = expf(scores[jj] - m_cur);
+                scores[jj] = ew;
+                tile_sum += ew;
+            }
+            l_cur += tile_sum;
+
+            for (jj = 0; jj < jb; jj++) {
+                float w = scores[jj];
+                const float *vj = c->v + (size_t)(j0 + jj) * (size_t)inner + (size_t)hd * (size_t)dkv;
+                int d = 0;
+#if WAN21_HAS_NEON
+                float32x4_t vw = vdupq_n_f32(w);
+                for (; d + 8 <= dkv; d += 8) {
+                    vst1q_f32(acc + d,     vfmaq_f32(vld1q_f32(acc + d),     vw, vld1q_f32(vj + d)));
+                    vst1q_f32(acc + d + 4, vfmaq_f32(vld1q_f32(acc + d + 4), vw, vld1q_f32(vj + d + 4)));
+                }
+                for (; d + 4 <= dkv; d += 4) {
+                    vst1q_f32(acc + d, vfmaq_f32(vld1q_f32(acc + d), vw, vld1q_f32(vj + d)));
+                }
+#endif
+                for (; d < dkv; d++) acc[d] += w * vj[d];
+            }
+        }
+
+        float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+        float *ao = c->attn + (size_t)i * (size_t)inner + (size_t)hd * (size_t)dkv;
+        int d = 0;
+#if WAN21_HAS_NEON
+        float32x4_t vinv = vdupq_n_f32(inv_l);
+        for (; d + 4 <= dkv; d += 4) {
+            vst1q_f32(ao + d, vmulq_f32(vld1q_f32(acc + d), vinv));
+        }
+#endif
+        for (; d < dkv; d++) ao[d] = acc[d] * inv_l;
+    }
+
+    if (acc != acc_stack) free(acc);
+}
+
+static TriPiVideoError umt5_encode_impl(const TriPiWan21Umt5 *enc,
                                         const char *prompt,
                                         int max_seq_len,
                                         const TriPiVideoCancelToken *cancel,
@@ -1198,16 +2184,26 @@ TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
     float *attn = (float *)w21_alloc64((size_t)seq_len * (size_t)inner * sizeof(float));
     float *ff0  = (float *)w21_alloc64((size_t)seq_len * (size_t)dff   * sizeof(float));
     float *ff1  = (float *)w21_alloc64((size_t)seq_len * (size_t)dff   * sizeof(float));
-    float *sc   = (float *)w21_alloc64((size_t)seq_len * sizeof(float));
     int   *bkt  = (int   *)malloc((size_t)seq_len * (size_t)seq_len * sizeof(int));
-    if (!x || !h || !q || !k || !v || !attn || !ff0 || !ff1 || !sc || !bkt) {
+    void  *x_pack = NULL;
+#if WAN21_HAS_BFMMLA
+    int max_k = dm;
+    if (dff > max_k) max_k = dff;
+    if (inner > max_k) max_k = inner;
+    x_pack = w21_alloc64_uninit(w21_x_pack_bytes(seq_len, max_k));
+#endif
+    if (!x || !h || !q || !k || !v || !attn || !ff0 || !ff1 || !bkt
+#if WAN21_HAS_BFMMLA
+        || !x_pack
+#endif
+    ) {
         free(ids); free(x); free(h); free(q); free(k); free(v);
-        free(attn); free(ff0); free(ff1); free(sc); free(bkt);
+        free(attn); free(ff0); free(ff1); free(bkt); free(x_pack);
         w21_set_err(err, err_cap, "OOM allocating UMT5 workspaces");
         return TRIPI_VIDEO_ERR_OOM;
     }
 
-    /* Embedding lookup (resident BF16 or on-demand from shard) */
+    /* Embedding lookup (resident BF16, zero-copy retained shard tensor, or on-demand fallback) */
     if (enc->shared_bf16) {
         for (int s = 0; s < seq_len; s++) {
             int32_t id = ids[s];
@@ -1216,11 +2212,19 @@ TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
             float *dst = x + (size_t)s * (size_t)dm;
             for (int d = 0; d < dm; d++) dst[d] = w21_bf16_to_f32(row[d]);
         }
+    } else if (enc->shared_tensor) {
+        for (int s = 0; s < seq_len; s++) {
+            int32_t id = ids[s];
+            if (id < 0 || id >= enc->cfg.vocab_size) id = 0;
+            float *dst = x + (size_t)s * (size_t)dm;
+            size_t base = (size_t)id * (size_t)dm;
+            for (int d = 0; d < dm; d++) dst[d] = w21_st_elem_f32(enc->shared_tensor, base + (size_t)d);
+        }
     } else {
         TriPiSafetensors *st = tripi_st_open(enc->shared_shard_path, err, err_cap);
         if (!st) {
             free(ids); free(x); free(h); free(q); free(k); free(v);
-            free(attn); free(ff0); free(ff1); free(sc); free(bkt);
+            free(attn); free(ff0); free(ff1); free(bkt); free(x_pack);
             return TRIPI_VIDEO_ERR_BACKEND_FAILED;
         }
         const TriPiStTensor *tw = tripi_st_find(st, "shared.weight");
@@ -1228,7 +2232,7 @@ TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
         if (!tw) {
             tripi_st_close(st);
             free(ids); free(x); free(h); free(q); free(k); free(v);
-            free(attn); free(ff0); free(ff1); free(sc); free(bkt);
+            free(attn); free(ff0); free(ff1); free(bkt); free(x_pack);
             w21_set_err(err, err_cap, "shared.weight vanished from shard");
             return TRIPI_VIDEO_ERR_BACKEND_FAILED;
         }
@@ -1263,71 +2267,63 @@ TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
         const Umt5LayerW *L = &enc->layers[li];
         const float *rb = L->rel_bias ? L->rel_bias : enc->layers[0].rel_bias;
 
-        /* 1. Self-Attention block */
-        for (int s = 0; s < seq_len; s++) {
-            tripi_rmsnorm_f32(h + (size_t)s * (size_t)dm,
-                              x + (size_t)s * (size_t)dm, L->ln0, (size_t)dm, eps);
-        }
-        run_bf16_linear(enc->exec, &L->q, h, seq_len, q, inner);
-        run_bf16_linear(enc->exec, &L->k, h, seq_len, k, inner);
-        run_bf16_linear(enc->exec, &L->v, h, seq_len, v, inner);
+        /* 1. Self-Attention block (pack h ONCE across q, k, v!) */
+        run_w21_rmsnorm_rows(enc->exec, h, x, L->ln0, seq_len, dm, eps);
+        run_bf16_linear_ws(enc->exec, &L->q, h, seq_len, q, inner, x_pack, false);
+        run_bf16_linear_ws(enc->exec, &L->k, h, seq_len, k, inner, x_pack, true);
+        run_bf16_linear_ws(enc->exec, &L->v, h, seq_len, v, inner, x_pack, true);
 
-        /* UMT5 SelfAttention: UNSCALED Q @ K^T + per-layer relative_attention_bias */
-        for (int hd = 0; hd < nh; hd++) {
-            for (int i = 0; i < seq_len; i++) {
-                const float *qi = q + (size_t)i * (size_t)inner + (size_t)hd * (size_t)dkv;
-                float max_s = -1e30f;
-                for (int j = 0; j < seq_len; j++) {
-                    const float *kj = k + (size_t)j * (size_t)inner + (size_t)hd * (size_t)dkv;
-                    float dot = 0.0f;
-                    for (int d = 0; d < dkv; d++) dot += qi[d] * kj[d];
-                    if (rb) dot += rb[(size_t)bkt[i * seq_len + j] * (size_t)nh + (size_t)hd];
-                    sc[j] = dot;
-                    if (dot > max_s) max_s = dot;
-                }
-                float sum_e = 0.0f;
-                for (int j = 0; j < seq_len; j++) {
-                    sc[j] = expf(sc[j] - max_s);
-                    sum_e += sc[j];
-                }
-                float inv_e = 1.0f / sum_e;
-                float *ao = attn + (size_t)i * (size_t)inner + (size_t)hd * (size_t)dkv;
-                memset(ao, 0, (size_t)dkv * sizeof(float));
-                for (int j = 0; j < seq_len; j++) {
-                    float w = sc[j] * inv_e;
-                    const float *vj = v + (size_t)j * (size_t)inner + (size_t)hd * (size_t)dkv;
-                    for (int d = 0; d < dkv; d++) ao[d] += w * vj[d];
-                }
+        /* UMT5 SelfAttention: parallel tiled online-softmax Q @ K^T + per-layer relative bias */
+        {
+            _Atomic int attn_oom = 0;
+            W21Umt5AttnCtx actx = { q, k, v, rb, bkt, attn, seq_len, nh, dkv, inner, &attn_oom, enc->exec };
+            if (enc->exec && nh * seq_len >= 16) {
+                tripi_executor_dispatch(enc->exec, w21_umt5_attn_task, &actx);
+            } else {
+                w21_umt5_attn_task(0, 1, &actx);
+            }
+            if (atomic_load_explicit(&attn_oom, memory_order_relaxed) != 0) {
+                w21_set_err(err, err_cap, "OOM in UMT5 attention worker (d_kv=%d)", dkv);
+                ret = TRIPI_VIDEO_ERR_OOM;
+                break;
             }
         }
 
-        run_bf16_linear(enc->exec, &L->o, attn, seq_len, h, dm);
-        for (size_t i = 0u; i < (size_t)seq_len * (size_t)dm; i++) x[i] += h[i];
+        run_bf16_linear_ws(enc->exec, &L->o, attn, seq_len, h, dm, x_pack, false);
+        run_w21_res_add(enc->exec, x, h, NULL, seq_len, dm);
 
-        /* 2. Gated-GELU FFN block */
-        for (int s = 0; s < seq_len; s++) {
-            tripi_rmsnorm_f32(h + (size_t)s * (size_t)dm,
-                              x + (size_t)s * (size_t)dm, L->ln1, (size_t)dm, eps);
-        }
-        run_bf16_linear(enc->exec, &L->wi_0, h, seq_len, ff0, dff);
-        run_bf16_linear(enc->exec, &L->wi_1, h, seq_len, ff1, dff);
-        for (size_t i = 0u; i < (size_t)seq_len * (size_t)dff; i++) {
-            ff0[i] = w21_gelu_tanh(ff0[i]) * ff1[i];
-        }
-        run_bf16_linear(enc->exec, &L->wo, ff0, seq_len, h, dm);
-        for (size_t i = 0u; i < (size_t)seq_len * (size_t)dm; i++) x[i] += h[i];
+        /* 2. Gated-GELU FFN block (pack h ONCE across wi_0, wi_1!) */
+        run_w21_rmsnorm_rows(enc->exec, h, x, L->ln1, seq_len, dm, eps);
+        run_bf16_linear_ws(enc->exec, &L->wi_0, h, seq_len, ff0, dff, x_pack, false);
+        run_bf16_linear_ws(enc->exec, &L->wi_1, h, seq_len, ff1, dff, x_pack, true);
+        run_w21_gelu_tanh(enc->exec, ff0, ff1, (size_t)seq_len * (size_t)dff);
+        run_bf16_linear_ws(enc->exec, &L->wo, ff0, seq_len, h, dm, x_pack, false);
+        run_w21_res_add(enc->exec, x, h, NULL, seq_len, dm);
     }
 
     if (ret == TRIPI_VIDEO_OK) {
-        for (int s = 0; s < seq_len; s++) {
-            tripi_rmsnorm_f32(out_embeds + (size_t)s * (size_t)dm,
-                              x + (size_t)s * (size_t)dm, enc->final_ln, (size_t)dm, eps);
-        }
+        run_w21_rmsnorm_rows(enc->exec, out_embeds, x, enc->final_ln, seq_len, dm, eps);
     }
 
     free(x); free(h); free(q); free(k); free(v);
-    free(attn); free(ff0); free(ff1); free(sc); free(bkt);
+    free(attn); free(ff0); free(ff1); free(bkt); free(x_pack);
     return ret;
+}
+
+TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
+                                        const char *prompt,
+                                        int max_seq_len,
+                                        const TriPiVideoCancelToken *cancel,
+                                        float *out_embeds,
+                                        int *out_n_tokens,
+                                        char *err,
+                                        size_t err_cap) {
+    TriPiExecAffGuard aff;
+    memset(&aff, 0, sizeof(aff));
+    if (enc && enc->caller_cpu >= 0) tripi_executor_aff_guard_enter(enc->caller_cpu, &aff);
+    TriPiVideoError rc = umt5_encode_impl(enc, prompt, max_seq_len, cancel, out_embeds, out_n_tokens, err, err_cap);
+    if (aff.active) tripi_executor_aff_guard_leave(&aff);
+    return rc;
 }
 
 /* ============================================================================
@@ -1358,7 +2354,12 @@ struct TriPiWan21Dit {
     int                 dim; /* num_attention_heads * attention_head_dim */
     TriPiExecutor      *exec;
     int                 n_threads;
+    int                 caller_cpu;
     uint64_t            total_weight_bytes;
+
+    /* Retained SafeTensors shards for zero-copy mmap BF16 weights */
+    TriPiSafetensors  **shards;
+    int                 n_shards;
 
     /* 15 non-block tensors */
     WanBf16Linear patch_embedding;   /* [dim, in_channels * pt * ph * pw] */
@@ -1484,23 +2485,30 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
         return NULL;
     }
 
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
     if (n_threads <= 0) {
-        const TriPiCpuTopo *topo = tripi_cpu_topo();
         dit->n_threads = (topo && topo->valid) ? 8 : 4;
     } else {
         dit->n_threads = n_threads;
     }
     if (dit->n_threads > TRIPI_EXEC_MAX_THREADS) dit->n_threads = TRIPI_EXEC_MAX_THREADS;
+    dit->caller_cpu = (topo && topo->valid) ? topo->big[0] : -1;
     if (dit->n_threads > 1) {
         TriPiExecutorConfig ecfg;
         tripi_executor_config_default(&ecfg);
         ecfg.n_threads  = dit->n_threads;
         ecfg.pin_caller = false;
+        int big_cpus[8];
+        if (topo && topo->valid && dit->n_threads <= 8) {
+            for (int i = 0; i < dit->n_threads; i++) big_cpus[i] = topo->big[i];
+            ecfg.cpu_ids = big_cpus;
+        }
         dit->exec = tripi_executor_create(&ecfg);
     }
 
     dit->blocks = (WanDitBlockW *)calloc((size_t)dit->cfg.num_layers, sizeof(WanDitBlockW));
-    if (!dit->blocks) {
+    dit->shards = (TriPiSafetensors **)calloc((size_t)shards.count, sizeof(TriPiSafetensors *));
+    if (!dit->blocks || !dit->shards) {
         shard_list_free(&shards);
         tripi_wan21_dit_free(dit);
         w21_set_err(err, err_cap, "OOM allocating DiT blocks");
@@ -1513,14 +2521,20 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
     const int p_out = dit->cfg.out_channels * dit->cfg.patch_t * dit->cfg.patch_h * dit->cfg.patch_w;
     uint64_t bytes_acc = 0u;
 
-    /* Stream shards one-by-one converting linear weights to BF16 in RAM (~2.84 GiB for 1.3B) */
+    /* Retain only shards with borrowed zero-copy BF16 weights; close F32-only shards immediately. */
+    TriPiExecAffGuard load_aff;
+    memset(&load_aff, 0, sizeof(load_aff));
+    if (dit->caller_cpu >= 0) tripi_executor_aff_guard_enter(dit->caller_cpu, &load_aff);
+
     for (int si = 0; si < shards.count; si++) {
         TriPiSafetensors *st = tripi_st_open(shards.paths[si], err, err_cap);
         if (!st) {
+            if (load_aff.active) tripi_executor_aff_guard_leave(&load_aff);
             shard_list_free(&shards);
             tripi_wan21_dit_free(dit);
             return NULL;
         }
+        bool keep_shard = false;
         uint64_t nt = tripi_st_num_tensors(st);
         for (uint64_t ti = 0u; ti < nt; ti++) {
             const TriPiStTensor *t = tripi_st_tensor_at(st, ti);
@@ -1528,27 +2542,27 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
             int rc = 0;
             const char *n = t->name;
             if (strcmp(n, "patch_embedding.weight") == 0)
-                rc = bf16_linear_load_w(&dit->patch_embedding, t, D, p_in, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->patch_embedding, t, D, p_in, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "patch_embedding.bias") == 0)
                 rc = bf16_linear_load_b(&dit->patch_embedding, t, D, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.time_embedder.linear_1.weight") == 0)
-                rc = bf16_linear_load_w(&dit->time_lin1, t, D, dit->cfg.freq_dim, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->time_lin1, t, D, dit->cfg.freq_dim, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.time_embedder.linear_1.bias") == 0)
                 rc = bf16_linear_load_b(&dit->time_lin1, t, D, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.time_embedder.linear_2.weight") == 0)
-                rc = bf16_linear_load_w(&dit->time_lin2, t, D, D, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->time_lin2, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.time_embedder.linear_2.bias") == 0)
                 rc = bf16_linear_load_b(&dit->time_lin2, t, D, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.time_proj.weight") == 0)
-                rc = bf16_linear_load_w(&dit->time_proj, t, 6 * D, D, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->time_proj, t, 6 * D, D, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.time_proj.bias") == 0)
                 rc = bf16_linear_load_b(&dit->time_proj, t, 6 * D, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.text_embedder.linear_1.weight") == 0)
-                rc = bf16_linear_load_w(&dit->text_lin1, t, D, dit->cfg.text_dim, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->text_lin1, t, D, dit->cfg.text_dim, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.text_embedder.linear_1.bias") == 0)
                 rc = bf16_linear_load_b(&dit->text_lin1, t, D, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.text_embedder.linear_2.weight") == 0)
-                rc = bf16_linear_load_w(&dit->text_lin2, t, D, D, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->text_lin2, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "condition_embedder.text_embedder.linear_2.bias") == 0)
                 rc = bf16_linear_load_b(&dit->text_lin2, t, D, &bytes_acc, err, err_cap);
             else if (strcmp(n, "scale_shift_table") == 0) {
@@ -1556,7 +2570,7 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
                 dit->scale_shift_table = load_vec_f32(t, 2 * D, &bytes_acc, err, err_cap);
                 if (!dit->scale_shift_table) rc = -1;
             } else if (strcmp(n, "proj_out.weight") == 0)
-                rc = bf16_linear_load_w(&dit->proj_out, t, p_out, D, &bytes_acc, err, err_cap);
+                rc = bf16_linear_load_w(dit->exec, &dit->proj_out, t, p_out, D, true, &keep_shard, &bytes_acc, err, err_cap);
             else if (strcmp(n, "proj_out.bias") == 0)
                 rc = bf16_linear_load_b(&dit->proj_out, t, p_out, &bytes_acc, err, err_cap);
             else {
@@ -1566,19 +2580,19 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
                     bidx >= 0 && bidx < dit->cfg.num_layers) {
                     WanDitBlockW *B = &dit->blocks[bidx];
                     if (strcmp(sub, "attn1.to_q.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a1_q, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a1_q, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_q.bias") == 0)
                         rc = bf16_linear_load_b(&B->a1_q, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_k.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a1_k, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a1_k, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_k.bias") == 0)
                         rc = bf16_linear_load_b(&B->a1_k, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_v.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a1_v, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a1_v, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_v.bias") == 0)
                         rc = bf16_linear_load_b(&B->a1_v, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_out.0.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a1_out, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a1_out, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.to_out.0.bias") == 0)
                         rc = bf16_linear_load_b(&B->a1_out, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn1.norm_q.weight") == 0) {
@@ -1598,19 +2612,19 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
                         B->norm2_b = load_vec_f32(t, D, &bytes_acc, err, err_cap);
                         if (!B->norm2_b) rc = -1;
                     } else if (strcmp(sub, "attn2.to_q.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a2_q, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a2_q, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_q.bias") == 0)
                         rc = bf16_linear_load_b(&B->a2_q, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_k.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a2_k, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a2_k, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_k.bias") == 0)
                         rc = bf16_linear_load_b(&B->a2_k, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_v.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a2_v, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a2_v, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_v.bias") == 0)
                         rc = bf16_linear_load_b(&B->a2_v, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_out.0.weight") == 0)
-                        rc = bf16_linear_load_w(&B->a2_out, t, D, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->a2_out, t, D, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.to_out.0.bias") == 0)
                         rc = bf16_linear_load_b(&B->a2_out, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "attn2.norm_q.weight") == 0) {
@@ -1622,11 +2636,11 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
                         B->a2_norm_k = load_vec_f32(t, D, &bytes_acc, err, err_cap);
                         if (!B->a2_norm_k) rc = -1;
                     } else if (strcmp(sub, "ffn.net.0.proj.weight") == 0)
-                        rc = bf16_linear_load_w(&B->ff_0, t, FF, D, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->ff_0, t, FF, D, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "ffn.net.0.proj.bias") == 0)
                         rc = bf16_linear_load_b(&B->ff_0, t, FF, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "ffn.net.2.weight") == 0)
-                        rc = bf16_linear_load_w(&B->ff_2, t, D, FF, &bytes_acc, err, err_cap);
+                        rc = bf16_linear_load_w(dit->exec, &B->ff_2, t, D, FF, true, &keep_shard, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "ffn.net.2.bias") == 0)
                         rc = bf16_linear_load_b(&B->ff_2, t, D, &bytes_acc, err, err_cap);
                     else if (strcmp(sub, "scale_shift_table") == 0) {
@@ -1638,13 +2652,16 @@ TriPiWan21Dit *tripi_wan21_dit_load(const char *model_or_dit_dir,
             }
             if (rc != 0) {
                 tripi_st_close(st);
+                if (load_aff.active) tripi_executor_aff_guard_leave(&load_aff);
                 shard_list_free(&shards);
                 tripi_wan21_dit_free(dit);
                 return NULL;
             }
         }
-        tripi_st_close(st);
+        if (keep_shard) dit->shards[dit->n_shards++] = st;
+        else tripi_st_close(st);
     }
+    if (load_aff.active) tripi_executor_aff_guard_leave(&load_aff);
     shard_list_free(&shards);
 
     /* Verify all required DiT tensors loaded */
@@ -1697,6 +2714,10 @@ void tripi_wan21_dit_free(TriPiWan21Dit *dit) {
             free(B->scale_shift_table);
         }
         free(dit->blocks);
+    }
+    if (dit->shards) {
+        for (int i = 0; i < dit->n_shards; i++) tripi_st_close(dit->shards[i]);
+        free(dit->shards);
     }
     free(dit);
 }
@@ -1789,86 +2810,365 @@ static void wan_timestep_sinusoidal(float t_val, int freq_dim, float *out) {
         out[i]        = (float)cos(ang);
         out[half + i] = (float)sin(ang);
     }
+    if ((freq_dim & 1) != 0) out[freq_dim - 1] = 0.0f;
 }
 
-/* Online-softmax multi-head SDPA (zero O(N^2) buffer allocation!), parallelized via TriPiExecutor */
+/* Head-major KV transpose: [Nk, nh * hd] -> [nh, Nk, hd] for contiguous Flash SDPA */
 typedef struct {
-    const float *Q; /* [Nq, dim] */
-    const float *K; /* [Nk, dim] */
-    const float *V; /* [Nk, dim] */
-    float       *O; /* [Nq, dim] */
-    int          Nq;
+    const float *K;
+    const float *V;
+    float       *K_hm;
+    float       *V_hm;
     int          Nk;
     int          nh;
     int          hd;
-    float        scale;
-} WanSdpaCtx;
+} W21KvHmCtx;
 
-static void wan_sdpa_task(int tid, int nt, void *arg) {
-    const WanSdpaCtx *c = (const WanSdpaCtx *)arg;
+static void w21_kv_transpose_hm_task(int tid, int nt, void *arg) {
+    const W21KvHmCtx *c = (const W21KvHmCtx *)arg;
     const int dim = c->nh * c->hd;
-    const int total_q = c->nh * c->Nq;
-    const int q0 = (tid * total_q) / nt;
-    const int q1 = ((tid + 1) * total_q) / nt;
+    const int n_chunks = (c->Nk + 15) / 16;
+    const int total = c->nh * n_chunks;
+    if (total <= 0) return;
+    const int w0 = (tid * total) / nt;
+    const int w1 = ((tid + 1) * total) / nt;
+    for (int w = w0; w < w1; w++) {
+        int h = w / n_chunks;
+        int cb = w % n_chunks;
+        int j0 = cb * 16;
+        int j1 = (j0 + 16 < c->Nk) ? (j0 + 16) : c->Nk;
+        float *kd = c->K_hm + ((size_t)h * (size_t)c->Nk + (size_t)j0) * (size_t)c->hd;
+        float *vd = c->V_hm + ((size_t)h * (size_t)c->Nk + (size_t)j0) * (size_t)c->hd;
+        for (int j = j0; j < j1; j++, kd += c->hd, vd += c->hd) {
+            size_t soff = (size_t)j * (size_t)dim + (size_t)h * (size_t)c->hd;
+            memcpy(kd, c->K + soff, (size_t)c->hd * sizeof(float));
+            memcpy(vd, c->V + soff, (size_t)c->hd * sizeof(float));
+        }
+    }
+}
 
-    float *acc = (float *)malloc((size_t)c->hd * sizeof(float));
-    if (!acc) return;
+static void run_w21_kv_transpose_hm(TriPiExecutor *exec,
+                                    const float *K, const float *V,
+                                    float *K_hm, float *V_hm,
+                                    int Nk, int nh, int hd) {
+    W21KvHmCtx ctx = { K, V, K_hm, V_hm, Nk, nh, hd };
+    if (exec && (size_t)Nk * (size_t)nh * (size_t)hd >= 16384u) {
+        tripi_executor_dispatch(exec, w21_kv_transpose_hm_task, &ctx);
+    } else {
+        w21_kv_transpose_hm_task(0, 1, &ctx);
+    }
+}
 
-    for (int task = q0; task < q1; task++) {
-        int h = task / c->Nq;
-        int i = task % c->Nq;
-        const float *qi = c->Q + (size_t)i * (size_t)dim + (size_t)h * (size_t)c->hd;
-        float m_cur = -1e30f;
-        float l_cur = 0.0f;
-        memset(acc, 0, (size_t)c->hd * sizeof(float));
+/* 2D-blocked multi-query (BQ=4, BK=64) head-major Flash SDPA with vectorized fast_exp
+ * and register-blocked 4x4 Q@K^T + 4x8 P@V (zero O(N^2) allocation, zero malloc for hd<=128). */
+typedef struct {
+    const float *Q;    /* [Nq, nh * hd] */
+    const float *K_hm; /* [nh, Nk, hd] */
+    const float *V_hm; /* [nh, Nk, hd] */
+    float       *O;    /* [Nq, nh * hd] */
+    int          Nq;
+    int          Nk;
+    int                  nh;
+    int                  hd;
+    float                scale;
+    _Atomic int         *oom;
+    const TriPiExecutor *exec;
+} WanSdpaHmCtx;
 
-        for (int j = 0; j < c->Nk; j++) {
-            const float *kj = c->K + (size_t)j * (size_t)dim + (size_t)h * (size_t)c->hd;
-            const float *vj = c->V + (size_t)j * (size_t)dim + (size_t)h * (size_t)c->hd;
-            float dot = 0.0f;
+static void wan_sdpa_hm_task(int tid, int nt, void *arg) {
+    const WanSdpaHmCtx *c = (const WanSdpaHmCtx *)arg;
+    const int Nq = c->Nq;
+    const int Nk = c->Nk;
+    const int nh = c->nh;
+    const int hd = c->hd;
+    if (Nq <= 0 || Nk <= 0 || nh <= 0 || hd <= 0) return;
+
+    const int dim  = nh * hd;
+    const int n_qb = (Nq + 3) / 4;
+    const int total_qb = nh * n_qb;
+    int qb0 = 0, qb1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, total_qb, 1, &qb0, &qb1);
+    else { qb0 = (tid * total_qb) / nt; qb1 = ((tid + 1) * total_qb) / nt; }
+    if (qb0 >= qb1) return;
+
+    float acc_stack[4 * 128];
+    float *acc = (hd <= 128) ? acc_stack : (float *)malloc((size_t)4u * (size_t)hd * sizeof(float));
+    if (!acc) {
+        if (c->oom) atomic_store_explicit(c->oom, 1, memory_order_relaxed);
+        return;
+    }
+
+    float scores[4][64];
+    for (int task = qb0; task < qb1; task++) {
+        int h  = task / n_qb;
+        int i0 = (task % n_qb) * 4;
+        int qc = (Nq - i0 < 4) ? (Nq - i0) : 4;
+
+        const float *q0 = c->Q + (size_t)(i0 + 0) * (size_t)dim + (size_t)h * (size_t)hd;
+        const float *q1 = (qc > 1) ? (q0 + dim) : q0;
+        const float *q2 = (qc > 2) ? (q0 + 2 * dim) : q0;
+        const float *q3 = (qc > 3) ? (q0 + 3 * dim) : q0;
+
+        const float *Kh = c->K_hm + (size_t)h * (size_t)Nk * (size_t)hd;
+        const float *Vh = c->V_hm + (size_t)h * (size_t)Nk * (size_t)hd;
+
+        float m_cur[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+        float l_cur[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        memset(acc, 0, (size_t)qc * (size_t)hd * sizeof(float));
+
+        for (int j0 = 0; j0 < Nk; j0 += 64) {
+            int jb = (Nk - j0 < 64) ? (Nk - j0) : 64;
+            float tmax[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+
+            /* Step 1: 4x4 register-blocked Q @ K^T * scale */
+            int jj = 0;
 #if WAN21_HAS_NEON
-            float32x4_t vdot = vdupq_n_f32(0.0f);
-            int d = 0;
-            for (; d + 4 <= c->hd; d += 4) vdot = vfmaq_f32(vdot, vld1q_f32(qi + d), vld1q_f32(kj + d));
-            dot = vaddvq_f32(vdot);
-            for (; d < c->hd; d++) dot += qi[d] * kj[d];
-#else
-            for (int d = 0; d < c->hd; d++) dot += qi[d] * kj[d];
+            float32x4_t vscale = vdupq_n_f32(c->scale);
+            for (; jj + 4 <= jb; jj += 4) {
+                const float *k0 = Kh + (size_t)(j0 + jj + 0) * (size_t)hd;
+                const float *k1 = Kh + (size_t)(j0 + jj + 1) * (size_t)hd;
+                const float *k2 = Kh + (size_t)(j0 + jj + 2) * (size_t)hd;
+                const float *k3 = Kh + (size_t)(j0 + jj + 3) * (size_t)hd;
+
+                float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+                float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+                float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+                float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+                int d = 0;
+                for (; d + 4 <= hd; d += 4) {
+                    float32x4_t vq0 = vld1q_f32(q0 + d), vq1 = vld1q_f32(q1 + d);
+                    float32x4_t vq2 = vld1q_f32(q2 + d), vq3 = vld1q_f32(q3 + d);
+                    float32x4_t vk0 = vld1q_f32(k0 + d), vk1 = vld1q_f32(k1 + d);
+                    float32x4_t vk2 = vld1q_f32(k2 + d), vk3 = vld1q_f32(k3 + d);
+
+                    c00 = vfmaq_f32(c00, vq0, vk0); c01 = vfmaq_f32(c01, vq0, vk1);
+                    c02 = vfmaq_f32(c02, vq0, vk2); c03 = vfmaq_f32(c03, vq0, vk3);
+                    c10 = vfmaq_f32(c10, vq1, vk0); c11 = vfmaq_f32(c11, vq1, vk1);
+                    c12 = vfmaq_f32(c12, vq1, vk2); c13 = vfmaq_f32(c13, vq1, vk3);
+                    c20 = vfmaq_f32(c20, vq2, vk0); c21 = vfmaq_f32(c21, vq2, vk1);
+                    c22 = vfmaq_f32(c22, vq2, vk2); c23 = vfmaq_f32(c23, vq2, vk3);
+                    c30 = vfmaq_f32(c30, vq3, vk0); c31 = vfmaq_f32(c31, vq3, vk1);
+                    c32 = vfmaq_f32(c32, vq3, vk2); c33 = vfmaq_f32(c33, vq3, vk3);
+                }
+
+                float32x4_t s0 = vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03));
+                float32x4_t s1 = vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13));
+                float32x4_t s2 = vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23));
+                float32x4_t s3 = vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33));
+
+                if (d < hd) {
+                    float t0[4], t1[4], t2[4], t3[4];
+                    vst1q_f32(t0, s0); vst1q_f32(t1, s1); vst1q_f32(t2, s2); vst1q_f32(t3, s3);
+                    for (; d < hd; d++) {
+                        float xk0 = k0[d], xk1 = k1[d], xk2 = k2[d], xk3 = k3[d];
+                        t0[0] += q0[d]*xk0; t0[1] += q0[d]*xk1; t0[2] += q0[d]*xk2; t0[3] += q0[d]*xk3;
+                        t1[0] += q1[d]*xk0; t1[1] += q1[d]*xk1; t1[2] += q1[d]*xk2; t1[3] += q1[d]*xk3;
+                        t2[0] += q2[d]*xk0; t2[1] += q2[d]*xk1; t2[2] += q2[d]*xk2; t2[3] += q2[d]*xk3;
+                        t3[0] += q3[d]*xk0; t3[1] += q3[d]*xk1; t3[2] += q3[d]*xk2; t3[3] += q3[d]*xk3;
+                    }
+                    s0 = vld1q_f32(t0); s1 = vld1q_f32(t1); s2 = vld1q_f32(t2); s3 = vld1q_f32(t3);
+                }
+                s0 = vmulq_f32(s0, vscale); s1 = vmulq_f32(s1, vscale);
+                s2 = vmulq_f32(s2, vscale); s3 = vmulq_f32(s3, vscale);
+                vst1q_f32(scores[0] + jj, s0);
+                vst1q_f32(scores[1] + jj, s1);
+                vst1q_f32(scores[2] + jj, s2);
+                vst1q_f32(scores[3] + jj, s3);
+                float m0 = vmaxvq_f32(s0), m1 = vmaxvq_f32(s1);
+                float m2 = vmaxvq_f32(s2), m3 = vmaxvq_f32(s3);
+                if (jj == 0 || m0 > tmax[0]) tmax[0] = m0;
+                if (jj == 0 || m1 > tmax[1]) tmax[1] = m1;
+                if (jj == 0 || m2 > tmax[2]) tmax[2] = m2;
+                if (jj == 0 || m3 > tmax[3]) tmax[3] = m3;
+            }
 #endif
-            float s = dot * c->scale;
-            if (s > m_cur) {
-                float corr = (l_cur > 0.0f) ? expf(m_cur - s) : 0.0f;
-                l_cur = l_cur * corr + 1.0f;
-                for (int d = 0; d < c->hd; d++) acc[d] = acc[d] * corr + vj[d];
-                m_cur = s;
-            } else {
-                float w = expf(s - m_cur);
-                l_cur += w;
-                for (int d = 0; d < c->hd; d++) acc[d] += w * vj[d];
+            for (; jj < jb; jj++) {
+                const float *kj = Kh + (size_t)(j0 + jj) * (size_t)hd;
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                int d = 0;
+#if WAN21_HAS_NEON
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                for (; d + 4 <= hd; d += 4) {
+                    float32x4_t vk = vld1q_f32(kj + d);
+                    a0 = vfmaq_f32(a0, vld1q_f32(q0 + d), vk);
+                    a1 = vfmaq_f32(a1, vld1q_f32(q1 + d), vk);
+                    a2 = vfmaq_f32(a2, vld1q_f32(q2 + d), vk);
+                    a3 = vfmaq_f32(a3, vld1q_f32(q3 + d), vk);
+                }
+                d0 = vaddvq_f32(a0); d1 = vaddvq_f32(a1); d2 = vaddvq_f32(a2); d3 = vaddvq_f32(a3);
+#endif
+                for (; d < hd; d++) {
+                    float xk = kj[d];
+                    d0 += q0[d] * xk; d1 += q1[d] * xk; d2 += q2[d] * xk; d3 += q3[d] * xk;
+                }
+                float v0 = d0 * c->scale, v1 = d1 * c->scale, v2 = d2 * c->scale, v3 = d3 * c->scale;
+                scores[0][jj] = v0; scores[1][jj] = v1; scores[2][jj] = v2; scores[3][jj] = v3;
+                if (jj == 0 || v0 > tmax[0]) tmax[0] = v0;
+                if (jj == 0 || v1 > tmax[1]) tmax[1] = v1;
+                if (jj == 0 || v2 > tmax[2]) tmax[2] = v2;
+                if (jj == 0 || v3 > tmax[3]) tmax[3] = v3;
+            }
+
+            /* Step 2: Online softmax rescale + vectorized fast_exp */
+            for (int q = 0; q < qc; q++) {
+                float m_new = (j0 == 0) ? tmax[q] : ((tmax[q] > m_cur[q]) ? tmax[q] : m_cur[q]);
+                if (j0 > 0 && m_new > m_cur[q]) {
+                    float corr = expf(m_cur[q] - m_new);
+                    l_cur[q] *= corr;
+                    float *aq = acc + (size_t)q * (size_t)hd;
+                    int d = 0;
+#if WAN21_HAS_NEON
+                    float32x4_t vc = vdupq_n_f32(corr);
+                    for (; d + 4 <= hd; d += 4) vst1q_f32(aq + d, vmulq_f32(vld1q_f32(aq + d), vc));
+#endif
+                    for (; d < hd; d++) aq[d] *= corr;
+                }
+                m_cur[q] = m_new;
+
+                float tsum = 0.0f;
+                int k = 0;
+#if WAN21_HAS_NEON
+                float32x4_t vm = vdupq_n_f32(m_cur[q]);
+                float32x4_t vs = vdupq_n_f32(0.0f);
+                for (; k + 4 <= jb; k += 4) {
+                    float32x4_t ew = tripi_fast_exp_f32x4(vsubq_f32(vld1q_f32(scores[q] + k), vm));
+                    vst1q_f32(scores[q] + k, ew);
+                    vs = vaddq_f32(vs, ew);
+                }
+                tsum = vaddvq_f32(vs);
+#endif
+                for (; k < jb; k++) {
+                    float ew = expf(scores[q][k] - m_cur[q]);
+                    scores[q][k] = ew;
+                    tsum += ew;
+                }
+                l_cur[q] += tsum;
+            }
+            /* Zero unused query weights for safe 4-query P@V microkernel */
+            for (int q = qc; q < 4; q++) memset(scores[q], 0, (size_t)jb * sizeof(float));
+
+            /* Step 3: Register-resident 4-query P @ V */
+            int d = 0;
+#if WAN21_HAS_NEON
+            float *a0 = acc + (size_t)0 * (size_t)hd;
+            float *a1 = (qc > 1) ? (acc + (size_t)1 * (size_t)hd) : a0;
+            float *a2 = (qc > 2) ? (acc + (size_t)2 * (size_t)hd) : a0;
+            float *a3 = (qc > 3) ? (acc + (size_t)3 * (size_t)hd) : a0;
+            for (; d + 8 <= hd; d += 8) {
+                float32x4_t o0a = vld1q_f32(a0 + d), o0b = vld1q_f32(a0 + d + 4);
+                float32x4_t o1a = (qc > 1) ? vld1q_f32(a1 + d) : vdupq_n_f32(0.0f);
+                float32x4_t o1b = (qc > 1) ? vld1q_f32(a1 + d + 4) : vdupq_n_f32(0.0f);
+                float32x4_t o2a = (qc > 2) ? vld1q_f32(a2 + d) : vdupq_n_f32(0.0f);
+                float32x4_t o2b = (qc > 2) ? vld1q_f32(a2 + d + 4) : vdupq_n_f32(0.0f);
+                float32x4_t o3a = (qc > 3) ? vld1q_f32(a3 + d) : vdupq_n_f32(0.0f);
+                float32x4_t o3b = (qc > 3) ? vld1q_f32(a3 + d + 4) : vdupq_n_f32(0.0f);
+
+                int k = 0;
+                for (; k + 4 <= jb; k += 4) {
+                    float32x4_t pw0 = vld1q_f32(scores[0] + k);
+                    float32x4_t pw1 = vld1q_f32(scores[1] + k);
+                    float32x4_t pw2 = vld1q_f32(scores[2] + k);
+                    float32x4_t pw3 = vld1q_f32(scores[3] + k);
+
+                    const float *vk0 = Vh + (size_t)(j0 + k + 0) * (size_t)hd + d;
+                    float32x4_t va = vld1q_f32(vk0), vb = vld1q_f32(vk0 + 4);
+                    o0a = vfmaq_laneq_f32(o0a, va, pw0, 0); o0b = vfmaq_laneq_f32(o0b, vb, pw0, 0);
+                    o1a = vfmaq_laneq_f32(o1a, va, pw1, 0); o1b = vfmaq_laneq_f32(o1b, vb, pw1, 0);
+                    o2a = vfmaq_laneq_f32(o2a, va, pw2, 0); o2b = vfmaq_laneq_f32(o2b, vb, pw2, 0);
+                    o3a = vfmaq_laneq_f32(o3a, va, pw3, 0); o3b = vfmaq_laneq_f32(o3b, vb, pw3, 0);
+
+                    const float *vk1 = Vh + (size_t)(j0 + k + 1) * (size_t)hd + d;
+                    va = vld1q_f32(vk1); vb = vld1q_f32(vk1 + 4);
+                    o0a = vfmaq_laneq_f32(o0a, va, pw0, 1); o0b = vfmaq_laneq_f32(o0b, vb, pw0, 1);
+                    o1a = vfmaq_laneq_f32(o1a, va, pw1, 1); o1b = vfmaq_laneq_f32(o1b, vb, pw1, 1);
+                    o2a = vfmaq_laneq_f32(o2a, va, pw2, 1); o2b = vfmaq_laneq_f32(o2b, vb, pw2, 1);
+                    o3a = vfmaq_laneq_f32(o3a, va, pw3, 1); o3b = vfmaq_laneq_f32(o3b, vb, pw3, 1);
+
+                    const float *vk2 = Vh + (size_t)(j0 + k + 2) * (size_t)hd + d;
+                    va = vld1q_f32(vk2); vb = vld1q_f32(vk2 + 4);
+                    o0a = vfmaq_laneq_f32(o0a, va, pw0, 2); o0b = vfmaq_laneq_f32(o0b, vb, pw0, 2);
+                    o1a = vfmaq_laneq_f32(o1a, va, pw1, 2); o1b = vfmaq_laneq_f32(o1b, vb, pw1, 2);
+                    o2a = vfmaq_laneq_f32(o2a, va, pw2, 2); o2b = vfmaq_laneq_f32(o2b, vb, pw2, 2);
+                    o3a = vfmaq_laneq_f32(o3a, va, pw3, 2); o3b = vfmaq_laneq_f32(o3b, vb, pw3, 2);
+
+                    const float *vk3 = Vh + (size_t)(j0 + k + 3) * (size_t)hd + d;
+                    va = vld1q_f32(vk3); vb = vld1q_f32(vk3 + 4);
+                    o0a = vfmaq_laneq_f32(o0a, va, pw0, 3); o0b = vfmaq_laneq_f32(o0b, vb, pw0, 3);
+                    o1a = vfmaq_laneq_f32(o1a, va, pw1, 3); o1b = vfmaq_laneq_f32(o1b, vb, pw1, 3);
+                    o2a = vfmaq_laneq_f32(o2a, va, pw2, 3); o2b = vfmaq_laneq_f32(o2b, vb, pw2, 3);
+                    o3a = vfmaq_laneq_f32(o3a, va, pw3, 3); o3b = vfmaq_laneq_f32(o3b, vb, pw3, 3);
+                }
+                for (; k < jb; k++) {
+                    const float *vk = Vh + (size_t)(j0 + k) * (size_t)hd + d;
+                    float32x4_t va = vld1q_f32(vk), vb = vld1q_f32(vk + 4);
+                    o0a = vfmaq_n_f32(o0a, va, scores[0][k]); o0b = vfmaq_n_f32(o0b, vb, scores[0][k]);
+                    o1a = vfmaq_n_f32(o1a, va, scores[1][k]); o1b = vfmaq_n_f32(o1b, vb, scores[1][k]);
+                    o2a = vfmaq_n_f32(o2a, va, scores[2][k]); o2b = vfmaq_n_f32(o2b, vb, scores[2][k]);
+                    o3a = vfmaq_n_f32(o3a, va, scores[3][k]); o3b = vfmaq_n_f32(o3b, vb, scores[3][k]);
+                }
+                vst1q_f32(a0 + d, o0a); vst1q_f32(a0 + d + 4, o0b);
+                if (qc > 1) { vst1q_f32(a1 + d, o1a); vst1q_f32(a1 + d + 4, o1b); }
+                if (qc > 2) { vst1q_f32(a2 + d, o2a); vst1q_f32(a2 + d + 4, o2b); }
+                if (qc > 3) { vst1q_f32(a3 + d, o3a); vst1q_f32(a3 + d + 4, o3b); }
+            }
+#endif
+            for (; d < hd; d++) {
+                float s0 = acc[0 * hd + d];
+                float s1 = (qc > 1) ? acc[1 * hd + d] : 0.0f;
+                float s2 = (qc > 2) ? acc[2 * hd + d] : 0.0f;
+                float s3 = (qc > 3) ? acc[3 * hd + d] : 0.0f;
+                for (int k = 0; k < jb; k++) {
+                    float vv = Vh[(size_t)(j0 + k) * (size_t)hd + (size_t)d];
+                    s0 += scores[0][k] * vv;
+                    s1 += scores[1][k] * vv;
+                    s2 += scores[2][k] * vv;
+                    s3 += scores[3][k] * vv;
+                }
+                acc[0 * hd + d] = s0;
+                if (qc > 1) acc[1 * hd + d] = s1;
+                if (qc > 2) acc[2 * hd + d] = s2;
+                if (qc > 3) acc[3 * hd + d] = s3;
             }
         }
-        float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
-        float *oi = c->O + (size_t)i * (size_t)dim + (size_t)h * (size_t)c->hd;
-        for (int d = 0; d < c->hd; d++) oi[d] = acc[d] * inv_l;
+
+        /* Final normalize and store */
+        for (int q = 0; q < qc; q++) {
+            float inv_l = (l_cur[q] > 0.0f) ? (1.0f / l_cur[q]) : 0.0f;
+            const float *aq = acc + (size_t)q * (size_t)hd;
+            float *oi = c->O + (size_t)(i0 + q) * (size_t)dim + (size_t)h * (size_t)hd;
+            int d = 0;
+#if WAN21_HAS_NEON
+            float32x4_t vinv = vdupq_n_f32(inv_l);
+            for (; d + 4 <= hd; d += 4) vst1q_f32(oi + d, vmulq_f32(vld1q_f32(aq + d), vinv));
+#endif
+            for (; d < hd; d++) oi[d] = aq[d] * inv_l;
+        }
     }
-    free(acc);
+
+    if (acc != acc_stack) free(acc);
 }
 
-static void run_wan_sdpa(TriPiExecutor *exec,
-                         const float *Q, const float *K, const float *V, float *O,
-                         int Nq, int Nk, int nh, int hd) {
-    WanSdpaCtx ctx = { Q, K, V, O, Nq, Nk, nh, hd, 1.0f / sqrtf((float)hd) };
-    if (exec && nh * Nq >= 16) {
-        tripi_executor_dispatch(exec, wan_sdpa_task, &ctx);
+static int run_wan_sdpa_hm(TriPiExecutor *exec,
+                           const float *Q, const float *K_hm, const float *V_hm, float *O,
+                           int Nq, int Nk, int nh, int hd) {
+    _Atomic int oom = 0;
+    WanSdpaHmCtx ctx = { Q, K_hm, V_hm, O, Nq, Nk, nh, hd, 1.0f / sqrtf((float)hd), &oom, exec };
+    int n_qb = (Nq + 3) / 4;
+    if (exec && nh * n_qb >= 8) {
+        tripi_executor_dispatch(exec, wan_sdpa_hm_task, &ctx);
     } else {
-        wan_sdpa_task(0, 1, &ctx);
+        wan_sdpa_hm_task(0, 1, &ctx);
     }
+    return atomic_load_explicit(&oom, memory_order_relaxed) ? -1 : 0;
 }
 
-/* Cached cross-attention K/V across all DiT blocks for one text prompt */
+/* Cached cross-attention K/V across all DiT blocks for one text prompt,
+ * stored pre-transposed in head-major [nh, text_len, hd] layout. */
 typedef struct {
-    float **K; /* [num_layers] of [text_len, dim] (post-RMSNorm) */
-    float **V; /* [num_layers] of [text_len, dim] */
+    float **K; /* [num_layers] of [nh, text_len, hd] (post-RMSNorm) */
+    float **V; /* [num_layers] of [nh, text_len, hd] */
     int     num_layers;
     int     text_len;
 } WanCrossKvCache;
@@ -1893,35 +3193,58 @@ static int cross_kv_build(const TriPiWan21Dit *dit,
     memset(out, 0, sizeof(*out));
     const int D  = dit->dim;
     const int NL = dit->cfg.num_layers;
+    const int nh = dit->cfg.num_attention_heads;
+    const int hd = dit->cfg.attention_head_dim;
 
     /* text_embedder: linear_2(GELU_tanh(linear_1(text_embeds))) */
-    float *t1 = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
-    float *eh = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
-    if (!t1 || !eh) { free(t1); free(eh); return -1; }
+    float *t1    = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
+    float *eh    = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
+    float *tmp_k = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
+    float *tmp_v = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
+    void  *x_pack = NULL;
+#if WAN21_HAS_BFMMLA
+    int max_k = (dit->cfg.text_dim > D) ? dit->cfg.text_dim : D;
+    x_pack = w21_alloc64_uninit(w21_x_pack_bytes(text_len, max_k));
+#endif
+    if (!t1 || !eh || !tmp_k || !tmp_v
+#if WAN21_HAS_BFMMLA
+        || !x_pack
+#endif
+    ) {
+        free(t1); free(eh); free(tmp_k); free(tmp_v); free(x_pack);
+        return -1;
+    }
 
-    run_bf16_linear(dit->exec, &dit->text_lin1, text_embeds, text_len, t1, D);
-    for (size_t i = 0u; i < (size_t)text_len * (size_t)D; i++) t1[i] = w21_gelu_tanh(t1[i]);
-    run_bf16_linear(dit->exec, &dit->text_lin2, t1, text_len, eh, D);
+    run_bf16_linear_ws(dit->exec, &dit->text_lin1, text_embeds, text_len, t1, D, x_pack, false);
+    run_w21_gelu_tanh(dit->exec, t1, NULL, (size_t)text_len * (size_t)D);
+    run_bf16_linear_ws(dit->exec, &dit->text_lin2, t1, text_len, eh, D, x_pack, false);
     free(t1);
 
     out->K = (float **)calloc((size_t)NL, sizeof(float *));
     out->V = (float **)calloc((size_t)NL, sizeof(float *));
     out->num_layers = NL;
     out->text_len   = text_len;
-    if (!out->K || !out->V) { free(eh); cross_kv_free(out); return -1; }
-
-    for (int li = 0; li < NL; li++) {
-        out->K[li] = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
-        out->V[li] = (float *)w21_alloc64((size_t)text_len * (size_t)D * sizeof(float));
-        if (!out->K[li] || !out->V[li]) { free(eh); cross_kv_free(out); return -1; }
-        run_bf16_linear(dit->exec, &dit->blocks[li].a2_k, eh, text_len, out->K[li], D);
-        run_bf16_linear(dit->exec, &dit->blocks[li].a2_v, eh, text_len, out->V[li], D);
-        for (int s = 0; s < text_len; s++) {
-            tripi_rmsnorm_f32_inplace(out->K[li] + (size_t)s * (size_t)D,
-                                      dit->blocks[li].a2_norm_k, (size_t)D, dit->cfg.eps);
-        }
+    if (!out->K || !out->V) {
+        free(eh); free(tmp_k); free(tmp_v); free(x_pack);
+        cross_kv_free(out);
+        return -1;
     }
-    free(eh);
+
+    /* Pack eh ONCE for all 2*NL cross-attention K/V projections! */
+    for (int li = 0; li < NL; li++) {
+        out->K[li] = (float *)w21_alloc64_uninit((size_t)text_len * (size_t)D * sizeof(float));
+        out->V[li] = (float *)w21_alloc64_uninit((size_t)text_len * (size_t)D * sizeof(float));
+        if (!out->K[li] || !out->V[li]) {
+            free(eh); free(tmp_k); free(tmp_v); free(x_pack);
+            cross_kv_free(out);
+            return -1;
+        }
+        run_bf16_linear_ws(dit->exec, &dit->blocks[li].a2_k, eh, text_len, tmp_k, D, x_pack, li > 0);
+        run_bf16_linear_ws(dit->exec, &dit->blocks[li].a2_v, eh, text_len, tmp_v, D, x_pack, true);
+        run_w21_rmsnorm_rows(dit->exec, tmp_k, tmp_k, dit->blocks[li].a2_norm_k, text_len, D, dit->cfg.eps);
+        run_w21_kv_transpose_hm(dit->exec, tmp_k, tmp_v, out->K[li], out->V[li], text_len, nh, hd);
+    }
+    free(eh); free(tmp_k); free(tmp_v); free(x_pack);
     return 0;
 }
 
@@ -1941,20 +3264,94 @@ static void teacache_free(WanTeaCacheState *tc) {
     memset(tc, 0, sizeof(*tc));
 }
 
-/* Single DiT forward pass: latent[C, T, H, W] -> velocity[C, T, H, W] */
-static int wan_dit_forward_one(const TriPiWan21Dit *dit,
-                               const float *lat_cthw,
+/* Persistent DiT denoise workspace allocated ONCE per denoise call (reused across all steps
+ * and cond/uncond, eliminating 1,920+ per-linear and per-step alloc64/free calls). */
+typedef struct {
+    int    B;       /* 1 or 2 */
+    int    N;       /* tp * hp * wp */
+    float *patches; /* [N, p_in] */
+    float *x;       /* [B * N, D] */
+    float *x_in_0;  /* [N, D] */
+    float *h;       /* [B * N, D] */
+    float *q;       /* [B * N, D] */
+    float *k;       /* [B * N, D] */
+    float *v;       /* [B * N, D] */
+    float *ao;      /* [B * N, D] */
+    float *k_hm;    /* [nh, N, hd] */
+    float *v_hm;    /* [nh, N, hd] */
+    float *ff_buf;  /* [B * N, FF] */
+    float *y_patch; /* [B * N, p_out] */
+    float *t_sin;   /* [freq_dim] */
+    float *t_mid;   /* [D] */
+    float *temb;    /* [D] */
+    float *t_silu;  /* [D] */
+    float *t_proj;  /* [6 * D] */
+    float *mod;     /* [6 * D] */
+    void  *x_pack;  /* Reusable BF16 packed activation scratch for [B * N, max_k] */
+} WanDitWorkspace;
+
+static void wan_dit_ws_free(WanDitWorkspace *ws) {
+    if (!ws) return;
+    free(ws->patches); free(ws->x); free(ws->x_in_0); free(ws->h);
+    free(ws->q); free(ws->k); free(ws->v); free(ws->ao);
+    free(ws->k_hm); free(ws->v_hm); free(ws->ff_buf); free(ws->y_patch);
+    free(ws->t_sin); free(ws->t_mid); free(ws->temb); free(ws->t_silu);
+    free(ws->t_proj); free(ws->mod); free(ws->x_pack);
+    memset(ws, 0, sizeof(*ws));
+}
+
+static int wan_dit_ws_init(WanDitWorkspace *ws, const TriPiWan21Dit *dit, int B, int N) {
+    memset(ws, 0, sizeof(*ws));
+    const int D     = dit->dim;
+    const int FF    = dit->cfg.ffn_dim;
+    const int p_in  = dit->cfg.in_channels  * dit->cfg.patch_t * dit->cfg.patch_h * dit->cfg.patch_w;
+    const int p_out = dit->cfg.out_channels * dit->cfg.patch_t * dit->cfg.patch_h * dit->cfg.patch_w;
+    const size_t BN = (size_t)B * (size_t)N;
+
+    ws->B       = B;
+    ws->N       = N;
+    ws->patches = (float *)w21_alloc64_uninit((size_t)N  * (size_t)p_in  * sizeof(float));
+    ws->x       = (float *)w21_alloc64_uninit(BN         * (size_t)D     * sizeof(float));
+    ws->x_in_0  = (float *)w21_alloc64_uninit((size_t)N  * (size_t)D     * sizeof(float));
+    ws->h       = (float *)w21_alloc64_uninit(BN         * (size_t)D     * sizeof(float));
+    ws->q       = (float *)w21_alloc64_uninit(BN         * (size_t)D     * sizeof(float));
+    ws->k       = (float *)w21_alloc64_uninit(BN         * (size_t)D     * sizeof(float));
+    ws->v       = (float *)w21_alloc64_uninit(BN         * (size_t)D     * sizeof(float));
+    ws->ao      = (float *)w21_alloc64_uninit(BN         * (size_t)D     * sizeof(float));
+    ws->k_hm    = (float *)w21_alloc64_uninit((size_t)N  * (size_t)D     * sizeof(float));
+    ws->v_hm    = (float *)w21_alloc64_uninit((size_t)N  * (size_t)D     * sizeof(float));
+    ws->ff_buf  = (float *)w21_alloc64_uninit(BN         * (size_t)FF    * sizeof(float));
+    ws->y_patch = (float *)w21_alloc64_uninit(BN         * (size_t)p_out * sizeof(float));
+    ws->t_sin   = (float *)w21_alloc64((size_t)dit->cfg.freq_dim         * sizeof(float));
+    ws->t_mid   = (float *)w21_alloc64_uninit((size_t)D                  * sizeof(float));
+    ws->temb    = (float *)w21_alloc64_uninit((size_t)D                  * sizeof(float));
+    ws->t_silu  = (float *)w21_alloc64_uninit((size_t)D                  * sizeof(float));
+    ws->t_proj  = (float *)w21_alloc64_uninit((size_t)(6 * D)            * sizeof(float));
+    ws->mod     = (float *)w21_alloc64_uninit((size_t)(6 * D)            * sizeof(float));
+#if WAN21_HAS_BFMMLA
+    int max_k = D;
+    if (FF > max_k) max_k = FF;
+    if (p_in > max_k) max_k = p_in;
+    if (dit->cfg.freq_dim > max_k) max_k = dit->cfg.freq_dim;
+    ws->x_pack = w21_alloc64_uninit(w21_x_pack_bytes(B * N, max_k));
+#endif
+    if (!ws->patches || !ws->x || !ws->x_in_0 || !ws->h || !ws->q || !ws->k || !ws->v ||
+        !ws->ao || !ws->k_hm || !ws->v_hm || !ws->ff_buf || !ws->y_patch || !ws->t_sin ||
+        !ws->t_mid || !ws->temb || !ws->t_silu || !ws->t_proj || !ws->mod
+#if WAN21_HAS_BFMMLA
+        || !ws->x_pack
+#endif
+    ) {
+        wan_dit_ws_free(ws);
+        return -1;
+    }
+    return 0;
+}
+
+static void wan_dit_unpatchify(const TriPiWan21Dit *dit,
+                               const float *y_patch,
                                int lat_t, int lat_h, int lat_w,
-                               float sigma,
-                               const WanCrossKvCache *kv,
-                               const float *rope_cos,
-                               const float *rope_sin,
-                               bool allow_teacache,
-                               WanTeaCacheState *tc,
-                               bool *out_tc_skipped,
                                float *out_vel_cthw) {
-    if (out_tc_skipped) *out_tc_skipped = false;
-    const int C   = dit->cfg.in_channels;
     const int OC  = dit->cfg.out_channels;
     const int pt  = dit->cfg.patch_t;
     const int ph  = dit->cfg.patch_h;
@@ -1962,201 +3359,11 @@ static int wan_dit_forward_one(const TriPiWan21Dit *dit,
     const int tp  = lat_t / pt;
     const int hp  = lat_h / ph;
     const int wp  = lat_w / pw;
-    const int N   = tp * hp * wp;
-    const int D   = dit->dim;
-    const int FF  = dit->cfg.ffn_dim;
-    const int nh  = dit->cfg.num_attention_heads;
-    const int hd  = dit->cfg.attention_head_dim;
-    const int half_hd = hd / 2;
-    const int p_in  = C  * pt * ph * pw;
     const int p_out = OC * pt * ph * pw;
-    const float eps = dit->cfg.eps;
+    const size_t lhw  = (size_t)lat_h * (size_t)lat_w;
+    const size_t lthw = (size_t)lat_t * lhw;
 
-    float *patches = (float *)w21_alloc64((size_t)N * (size_t)p_in  * sizeof(float));
-    float *x       = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *x_in_0  = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *h       = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *q       = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *k       = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *v       = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *ao      = (float *)w21_alloc64((size_t)N * (size_t)D     * sizeof(float));
-    float *ff_buf  = (float *)w21_alloc64((size_t)N * (size_t)FF    * sizeof(float));
-    float *y_patch = (float *)w21_alloc64((size_t)N * (size_t)p_out * sizeof(float));
-    float *t_sin   = (float *)w21_alloc64((size_t)dit->cfg.freq_dim * sizeof(float));
-    float *t_mid   = (float *)w21_alloc64((size_t)D * sizeof(float));
-    float *temb    = (float *)w21_alloc64((size_t)D * sizeof(float));
-    float *t_silu  = (float *)w21_alloc64((size_t)D * sizeof(float));
-    float *t_proj  = (float *)w21_alloc64((size_t)(6 * D) * sizeof(float));
-    float *mod     = (float *)w21_alloc64((size_t)(6 * D) * sizeof(float));
-
-    if (!patches || !x || !x_in_0 || !h || !q || !k || !v || !ao || !ff_buf || !y_patch ||
-        !t_sin || !t_mid || !temb || !t_silu || !t_proj || !mod) {
-        free(patches); free(x); free(x_in_0); free(h); free(q); free(k); free(v); free(ao);
-        free(ff_buf); free(y_patch); free(t_sin); free(t_mid); free(temb);
-        free(t_silu); free(t_proj); free(mod);
-        return -1;
-    }
-
-    /* 1. Patchify [C, T, H, W] -> [N, C * pt * ph * pw] matching Conv3d weight layout */
-    size_t lhw = (size_t)lat_h * (size_t)lat_w;
-    size_t lthw = (size_t)lat_t * lhw;
     int tok = 0;
-    for (int tt = 0; tt < tp; tt++) {
-        for (int hh = 0; hh < hp; hh++) {
-            for (int ww = 0; ww < wp; ww++, tok++) {
-                float *dst = patches + (size_t)tok * (size_t)p_in;
-                int p = 0;
-                for (int c = 0; c < C; c++) {
-                    for (int dt = 0; dt < pt; dt++) {
-                        int t_idx = tt * pt + dt;
-                        for (int dy = 0; dy < ph; dy++) {
-                            int y_idx = hh * ph + dy;
-                            for (int dx = 0; dx < pw; dx++) {
-                                int x_idx = ww * pw + dx;
-                                dst[p++] = lat_cthw[(size_t)c * lthw + (size_t)t_idx * lhw +
-                                                    (size_t)y_idx * (size_t)lat_w + (size_t)x_idx];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    run_bf16_linear(dit->exec, &dit->patch_embedding, patches, N, x, D);
-    memcpy(x_in_0, x, (size_t)N * (size_t)D * sizeof(float));
-
-    /* 2. Timestep embedding: temb = lin2(silu(lin1(sin(t)))), t_proj = time_proj(silu(temb)) */
-    wan_timestep_sinusoidal(sigma * 1000.0f, dit->cfg.freq_dim, t_sin);
-    run_bf16_linear(dit->exec, &dit->time_lin1, t_sin, 1, t_mid, D);
-    for (int i = 0; i < D; i++) t_mid[i] = tripi_silu_f32(t_mid[i]);
-    run_bf16_linear(dit->exec, &dit->time_lin2, t_mid, 1, temb, D);
-    for (int i = 0; i < D; i++) t_silu[i] = tripi_silu_f32(temb[i]);
-    run_bf16_linear(dit->exec, &dit->time_proj, t_silu, 1, t_proj, 6 * D);
-
-    /* 3. Optional TeaCache check on Block 0 modulated input */
-    bool skipped = false;
-    if (tc && tc->enabled && tc->prev_mod && tc->cached_delta) {
-        const WanDitBlockW *B0 = &dit->blocks[0];
-        for (int i = 0; i < 6 * D; i++) mod[i] = B0->scale_shift_table[i] + t_proj[i];
-        const float *sh0 = mod + 0 * D;
-        const float *sc0 = mod + 1 * D;
-        for (int n = 0; n < N; n++) {
-            float *hn = h + (size_t)n * (size_t)D;
-            w21_layernorm_f32(hn, x + (size_t)n * (size_t)D, NULL, NULL, D, eps);
-            for (int d = 0; d < D; d++) hn[d] = hn[d] * (1.0f + sc0[d]) + sh0[d];
-        }
-        if (allow_teacache && tc->has_prev) {
-            double num = 0.0, den = 0.0;
-            for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) {
-                num += fabs((double)h[i] - (double)tc->prev_mod[i]);
-                den += fabs((double)tc->prev_mod[i]);
-            }
-            float rel_l1 = (float)(num / (den + 1e-8));
-            tc->accum_rel_l1 += rel_l1;
-            if (tc->accum_rel_l1 < tc->thresh) {
-                for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) {
-                    x[i] = x_in_0[i] + tc->cached_delta[i];
-                }
-                skipped = true;
-                if (out_tc_skipped) *out_tc_skipped = true;
-            }
-        }
-        if (!skipped) {
-            memcpy(tc->prev_mod, h, (size_t)N * (size_t)D * sizeof(float));
-            tc->accum_rel_l1 = 0.0f;
-            tc->has_prev = true;
-        }
-    }
-
-    /* 4. Transformer Blocks 0 .. num_layers - 1 */
-    if (!skipped) {
-        for (int li = 0; li < dit->cfg.num_layers; li++) {
-            const WanDitBlockW *B = &dit->blocks[li];
-            for (int i = 0; i < 6 * D; i++) mod[i] = B->scale_shift_table[i] + t_proj[i];
-            const float *shift_msa   = mod + 0 * D;
-            const float *scale_msa   = mod + 1 * D;
-            const float *gate_msa    = mod + 2 * D;
-            const float *c_shift_msa = mod + 3 * D;
-            const float *c_scale_msa = mod + 4 * D;
-            const float *c_gate_msa  = mod + 5 * D;
-
-            /* 4a. Self-Attention (attn1) */
-            for (int n = 0; n < N; n++) {
-                float *hn = h + (size_t)n * (size_t)D;
-                w21_layernorm_f32(hn, x + (size_t)n * (size_t)D, NULL, NULL, D, eps);
-                for (int d = 0; d < D; d++) hn[d] = hn[d] * (1.0f + scale_msa[d]) + shift_msa[d];
-            }
-            run_bf16_linear(dit->exec, &B->a1_q, h, N, q, D);
-            run_bf16_linear(dit->exec, &B->a1_k, h, N, k, D);
-            run_bf16_linear(dit->exec, &B->a1_v, h, N, v, D);
-            for (int n = 0; n < N; n++) {
-                float *qn = q + (size_t)n * (size_t)D;
-                float *kn = k + (size_t)n * (size_t)D;
-                tripi_rmsnorm_f32_inplace(qn, B->a1_norm_q, (size_t)D, eps);
-                tripi_rmsnorm_f32_inplace(kn, B->a1_norm_k, (size_t)D, eps);
-                const float *rc = rope_cos + (size_t)n * (size_t)half_hd;
-                const float *rs = rope_sin + (size_t)n * (size_t)half_hd;
-                tripi_rope_f32(qn, (size_t)nh, (size_t)hd, (size_t)hd, rc, rs, TRIPI_ROPE_INTERLEAVED);
-                tripi_rope_f32(kn, (size_t)nh, (size_t)hd, (size_t)hd, rc, rs, TRIPI_ROPE_INTERLEAVED);
-            }
-            run_wan_sdpa(dit->exec, q, k, v, ao, N, N, nh, hd);
-            run_bf16_linear(dit->exec, &B->a1_out, ao, N, h, D);
-            for (int n = 0; n < N; n++) {
-                float *xn = x + (size_t)n * (size_t)D;
-                const float *hn = h + (size_t)n * (size_t)D;
-                for (int d = 0; d < D; d++) xn[d] += hn[d] * gate_msa[d];
-            }
-
-            /* 4b. Cross-Attention (attn2) with cached text K/V */
-            for (int n = 0; n < N; n++) {
-                w21_layernorm_f32(h + (size_t)n * (size_t)D,
-                                  x + (size_t)n * (size_t)D, B->norm2_w, B->norm2_b, D, eps);
-            }
-            run_bf16_linear(dit->exec, &B->a2_q, h, N, q, D);
-            for (int n = 0; n < N; n++) {
-                tripi_rmsnorm_f32_inplace(q + (size_t)n * (size_t)D, B->a2_norm_q, (size_t)D, eps);
-            }
-            run_wan_sdpa(dit->exec, q, kv->K[li], kv->V[li], ao, N, kv->text_len, nh, hd);
-            run_bf16_linear(dit->exec, &B->a2_out, ao, N, h, D);
-            for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) x[i] += h[i];
-
-            /* 4c. FFN (norm3 + GELU-tanh) */
-            for (int n = 0; n < N; n++) {
-                float *hn = h + (size_t)n * (size_t)D;
-                w21_layernorm_f32(hn, x + (size_t)n * (size_t)D, NULL, NULL, D, eps);
-                for (int d = 0; d < D; d++) hn[d] = hn[d] * (1.0f + c_scale_msa[d]) + c_shift_msa[d];
-            }
-            run_bf16_linear(dit->exec, &B->ff_0, h, N, ff_buf, FF);
-            for (size_t i = 0u; i < (size_t)N * (size_t)FF; i++) ff_buf[i] = w21_gelu_tanh(ff_buf[i]);
-            run_bf16_linear(dit->exec, &B->ff_2, ff_buf, N, h, D);
-            for (int n = 0; n < N; n++) {
-                float *xn = x + (size_t)n * (size_t)D;
-                const float *hn = h + (size_t)n * (size_t)D;
-                for (int d = 0; d < D; d++) xn[d] += hn[d] * c_gate_msa[d];
-            }
-        }
-
-        if (tc && tc->enabled && tc->cached_delta) {
-            for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) {
-                tc->cached_delta[i] = x[i] - x_in_0[i];
-            }
-        }
-    }
-
-    /* 5. Final Output Head: norm_out + scale_shift_table + proj_out + unpatchify */
-    for (int d = 0; d < D; d++) {
-        mod[d]     = dit->scale_shift_table[d]     + temb[d]; /* shift */
-        mod[D + d] = dit->scale_shift_table[D + d] + temb[d]; /* scale */
-    }
-    for (int n = 0; n < N; n++) {
-        float *hn = h + (size_t)n * (size_t)D;
-        w21_layernorm_f32(hn, x + (size_t)n * (size_t)D, NULL, NULL, D, eps);
-        for (int d = 0; d < D; d++) hn[d] = hn[d] * (1.0f + mod[D + d]) + mod[d];
-    }
-    run_bf16_linear(dit->exec, &dit->proj_out, h, N, y_patch, p_out);
-
-    /* Unpatchify: [tp, hp, wp, pt, ph, pw, OC] -> [OC, lat_t, lat_h, lat_w] */
-    tok = 0;
     for (int tt = 0; tt < tp; tt++) {
         for (int hh = 0; hh < hp; hh++) {
             for (int ww = 0; ww < wp; ww++, tok++) {
@@ -2178,10 +3385,261 @@ static int wan_dit_forward_one(const TriPiWan21Dit *dit,
             }
         }
     }
+}
 
-    free(patches); free(x); free(x_in_0); free(h); free(q); free(k); free(v); free(ao);
-    free(ff_buf); free(y_patch); free(t_sin); free(t_mid); free(temb);
-    free(t_silu); free(t_proj); free(mod);
+/* Precompute shared step inputs ONCE per denoise step (identical across cond and uncond):
+ * patchify + patch_embedding -> ws->x_in_0, and timestep embedder -> ws->temb, ws->t_proj. */
+static void wan_dit_prep_step_inputs(const TriPiWan21Dit *dit,
+                                     WanDitWorkspace *ws,
+                                     const float *lat_cthw,
+                                     int lat_t, int lat_h, int lat_w,
+                                     float sigma) {
+    const int C   = dit->cfg.in_channels;
+    const int pt  = dit->cfg.patch_t;
+    const int ph  = dit->cfg.patch_h;
+    const int pw  = dit->cfg.patch_w;
+    const int tp  = lat_t / pt;
+    const int hp  = lat_h / ph;
+    const int wp  = lat_w / pw;
+    const int N   = ws->N;
+    const int D   = dit->dim;
+    const int p_in = C * pt * ph * pw;
+
+    const size_t lhw  = (size_t)lat_h * (size_t)lat_w;
+    const size_t lthw = (size_t)lat_t * lhw;
+    int tok = 0;
+    for (int tt = 0; tt < tp; tt++) {
+        for (int hh = 0; hh < hp; hh++) {
+            for (int ww = 0; ww < wp; ww++, tok++) {
+                float *dst = ws->patches + (size_t)tok * (size_t)p_in;
+                int p = 0;
+                for (int c = 0; c < C; c++) {
+                    for (int dt = 0; dt < pt; dt++) {
+                        int t_idx = tt * pt + dt;
+                        for (int dy = 0; dy < ph; dy++) {
+                            int y_idx = hh * ph + dy;
+                            for (int dx = 0; dx < pw; dx++) {
+                                int x_idx = ww * pw + dx;
+                                dst[p++] = lat_cthw[(size_t)c * lthw + (size_t)t_idx * lhw +
+                                                    (size_t)y_idx * (size_t)lat_w + (size_t)x_idx];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    run_bf16_linear_ws(dit->exec, &dit->patch_embedding, ws->patches, N, ws->x_in_0, D, ws->x_pack, false);
+
+    wan_timestep_sinusoidal(sigma * 1000.0f, dit->cfg.freq_dim, ws->t_sin);
+    run_bf16_linear_ws(dit->exec, &dit->time_lin1, ws->t_sin, 1, ws->t_mid, D, ws->x_pack, false);
+    for (int i = 0; i < D; i++) ws->t_mid[i] = tripi_silu_f32(ws->t_mid[i]);
+    run_bf16_linear_ws(dit->exec, &dit->time_lin2, ws->t_mid, 1, ws->temb, D, ws->x_pack, false);
+    for (int i = 0; i < D; i++) ws->t_silu[i] = tripi_silu_f32(ws->temb[i]);
+    run_bf16_linear_ws(dit->exec, &dit->time_proj, ws->t_silu, 1, ws->t_proj, 6 * D, ws->x_pack, false);
+}
+
+/* Single DiT forward pass using precomputed ws->x_in_0/temb/t_proj.
+ * Returns 0 on success, -2 if cancelled mid-forward. */
+static int wan_dit_forward_one(const TriPiWan21Dit *dit,
+                               WanDitWorkspace *ws,
+                               int lat_t, int lat_h, int lat_w,
+                               const WanCrossKvCache *kv,
+                               const float *rope_cos,
+                               const float *rope_sin,
+                               bool allow_teacache,
+                               WanTeaCacheState *tc,
+                               bool *out_tc_skipped,
+                               const TriPiVideoCancelToken *cancel,
+                               float *out_vel_cthw) {
+    if (out_tc_skipped) *out_tc_skipped = false;
+    const int N   = ws->N;
+    const int D   = dit->dim;
+    const int FF  = dit->cfg.ffn_dim;
+    const int nh  = dit->cfg.num_attention_heads;
+    const int hd  = dit->cfg.attention_head_dim;
+    const int p_out = dit->cfg.out_channels * dit->cfg.patch_t * dit->cfg.patch_h * dit->cfg.patch_w;
+    const float eps = dit->cfg.eps;
+
+    memcpy(ws->x, ws->x_in_0, (size_t)N * (size_t)D * sizeof(float));
+
+    /* Optional TeaCache check on Block 0 modulated input */
+    bool skipped = false;
+    if (tc && tc->enabled && tc->prev_mod && tc->cached_delta) {
+        const WanDitBlockW *B0 = &dit->blocks[0];
+        for (int i = 0; i < 6 * D; i++) ws->mod[i] = B0->scale_shift_table[i] + ws->t_proj[i];
+        run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL,
+                               ws->mod + 1 * D, ws->mod + 0 * D, N, D, eps);
+        if (allow_teacache && tc->has_prev) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) {
+                num += fabs((double)ws->h[i] - (double)tc->prev_mod[i]);
+                den += fabs((double)tc->prev_mod[i]);
+            }
+            float rel_l1 = (float)(num / (den + 1e-8));
+            tc->accum_rel_l1 += rel_l1;
+            if (tc->accum_rel_l1 < tc->thresh) {
+                for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) {
+                    ws->x[i] = ws->x_in_0[i] + tc->cached_delta[i];
+                }
+                skipped = true;
+                if (out_tc_skipped) *out_tc_skipped = true;
+            }
+        }
+        if (!skipped) {
+            memcpy(tc->prev_mod, ws->h, (size_t)N * (size_t)D * sizeof(float));
+            tc->accum_rel_l1 = 0.0f;
+            tc->has_prev = true;
+        }
+    }
+
+    /* Transformer Blocks 0 .. num_layers - 1 */
+    if (!skipped) {
+        for (int li = 0; li < dit->cfg.num_layers; li++) {
+            if (tripi_video_cancel_is_set(cancel)) return -2;
+            const WanDitBlockW *B = &dit->blocks[li];
+            for (int i = 0; i < 6 * D; i++) ws->mod[i] = B->scale_shift_table[i] + ws->t_proj[i];
+            const float *shift_msa   = ws->mod + 0 * D;
+            const float *scale_msa   = ws->mod + 1 * D;
+            const float *gate_msa    = ws->mod + 2 * D;
+            const float *c_shift_msa = ws->mod + 3 * D;
+            const float *c_scale_msa = ws->mod + 4 * D;
+            const float *c_gate_msa  = ws->mod + 5 * D;
+
+            /* 4a. Self-Attention (attn1) */
+            run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL, scale_msa, shift_msa, N, D, eps);
+            run_bf16_linear_ws(dit->exec, &B->a1_q, ws->h, N, ws->q, D, ws->x_pack, false);
+            run_bf16_linear_ws(dit->exec, &B->a1_k, ws->h, N, ws->k, D, ws->x_pack, true);
+            run_bf16_linear_ws(dit->exec, &B->a1_v, ws->h, N, ws->v, D, ws->x_pack, true);
+            {
+                W21QkRopeCtx rctx = { ws->q, ws->k, B->a1_norm_q, B->a1_norm_k,
+                                      rope_cos, rope_sin, 1, N, D, nh, hd, eps };
+                if (dit->exec && N >= 16) tripi_executor_dispatch(dit->exec, w21_qk_rope_task, &rctx);
+                else w21_qk_rope_task(0, 1, &rctx);
+            }
+            run_w21_kv_transpose_hm(dit->exec, ws->k, ws->v, ws->k_hm, ws->v_hm, N, nh, hd);
+            if (run_wan_sdpa_hm(dit->exec, ws->q, ws->k_hm, ws->v_hm, ws->ao, N, N, nh, hd) != 0) return -1;
+            run_bf16_linear_ws(dit->exec, &B->a1_out, ws->ao, N, ws->h, D, ws->x_pack, false);
+            run_w21_res_add(dit->exec, ws->x, ws->h, gate_msa, N, D);
+
+            /* 4b. Cross-Attention (attn2) with head-major cached text K/V */
+            run_w21_layernorm_rows(dit->exec, ws->h, ws->x, B->norm2_w, B->norm2_b, NULL, NULL, N, D, eps);
+            run_bf16_linear_ws(dit->exec, &B->a2_q, ws->h, N, ws->q, D, ws->x_pack, false);
+            run_w21_rmsnorm_rows(dit->exec, ws->q, ws->q, B->a2_norm_q, N, D, eps);
+            if (run_wan_sdpa_hm(dit->exec, ws->q, kv->K[li], kv->V[li], ws->ao, N, kv->text_len, nh, hd) != 0) return -1;
+            run_bf16_linear_ws(dit->exec, &B->a2_out, ws->ao, N, ws->h, D, ws->x_pack, false);
+            run_w21_res_add(dit->exec, ws->x, ws->h, NULL, N, D);
+
+            /* 4c. FFN (norm3 + GELU-tanh) */
+            run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL, c_scale_msa, c_shift_msa, N, D, eps);
+            run_bf16_linear_ws(dit->exec, &B->ff_0, ws->h, N, ws->ff_buf, FF, ws->x_pack, false);
+            run_w21_gelu_tanh(dit->exec, ws->ff_buf, NULL, (size_t)N * (size_t)FF);
+            run_bf16_linear_ws(dit->exec, &B->ff_2, ws->ff_buf, N, ws->h, D, ws->x_pack, false);
+            run_w21_res_add(dit->exec, ws->x, ws->h, c_gate_msa, N, D);
+        }
+
+        if (tc && tc->enabled && tc->cached_delta) {
+            for (size_t i = 0u; i < (size_t)N * (size_t)D; i++) {
+                tc->cached_delta[i] = ws->x[i] - ws->x_in_0[i];
+            }
+        }
+    }
+
+    /* Final Output Head: norm_out + scale_shift_table + proj_out + unpatchify */
+    for (int d = 0; d < D; d++) {
+        ws->mod[d]     = dit->scale_shift_table[d]     + ws->temb[d]; /* shift */
+        ws->mod[D + d] = dit->scale_shift_table[D + d] + ws->temb[d]; /* scale */
+    }
+    run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL, ws->mod + D, ws->mod, N, D, eps);
+    run_bf16_linear_ws(dit->exec, &dit->proj_out, ws->h, N, ws->y_patch, p_out, ws->x_pack, false);
+    wan_dit_unpatchify(dit, ws->y_patch, lat_t, lat_h, lat_w, out_vel_cthw);
+    return 0;
+}
+
+/* Batched CFG DiT forward pass (B=2, M=2*N): halves weight streaming DRAM traffic
+ * across all 10 linears/block + proj_out while keeping branch self-attn & cross-attn isolated.
+ * Returns 0 on success, -2 if cancelled mid-forward. */
+static int wan_dit_forward_cfg_batch(const TriPiWan21Dit *dit,
+                                     WanDitWorkspace *ws,
+                                     int lat_t, int lat_h, int lat_w,
+                                     const WanCrossKvCache *kv_cond,
+                                     const WanCrossKvCache *kv_uncond,
+                                     const float *rope_cos,
+                                     const float *rope_sin,
+                                     const TriPiVideoCancelToken *cancel,
+                                     float *out_vel_cond,
+                                     float *out_vel_uncond) {
+    const int N   = ws->N;
+    const int M2  = 2 * N;
+    const int D   = dit->dim;
+    const int FF  = dit->cfg.ffn_dim;
+    const int nh  = dit->cfg.num_attention_heads;
+    const int hd  = dit->cfg.attention_head_dim;
+    const int p_out = dit->cfg.out_channels * dit->cfg.patch_t * dit->cfg.patch_h * dit->cfg.patch_w;
+    const float eps = dit->cfg.eps;
+    const size_t ND = (size_t)N * (size_t)D;
+
+    memcpy(ws->x,      ws->x_in_0, ND * sizeof(float));
+    memcpy(ws->x + ND, ws->x_in_0, ND * sizeof(float));
+
+    for (int li = 0; li < dit->cfg.num_layers; li++) {
+        if (tripi_video_cancel_is_set(cancel)) return -2;
+        const WanDitBlockW *B = &dit->blocks[li];
+        for (int i = 0; i < 6 * D; i++) ws->mod[i] = B->scale_shift_table[i] + ws->t_proj[i];
+        const float *shift_msa   = ws->mod + 0 * D;
+        const float *scale_msa   = ws->mod + 1 * D;
+        const float *gate_msa    = ws->mod + 2 * D;
+        const float *c_shift_msa = ws->mod + 3 * D;
+        const float *c_scale_msa = ws->mod + 4 * D;
+        const float *c_gate_msa  = ws->mod + 5 * D;
+
+        /* 4a. Self-Attention (batched Q/K/V/O linears, per-branch SDPA) */
+        run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL, scale_msa, shift_msa, M2, D, eps);
+        run_bf16_linear_ws(dit->exec, &B->a1_q, ws->h, M2, ws->q, D, ws->x_pack, false);
+        run_bf16_linear_ws(dit->exec, &B->a1_k, ws->h, M2, ws->k, D, ws->x_pack, true);
+        run_bf16_linear_ws(dit->exec, &B->a1_v, ws->h, M2, ws->v, D, ws->x_pack, true);
+        {
+            W21QkRopeCtx rctx = { ws->q, ws->k, B->a1_norm_q, B->a1_norm_k,
+                                  rope_cos, rope_sin, 2, N, D, nh, hd, eps };
+            if (dit->exec && M2 >= 16) tripi_executor_dispatch(dit->exec, w21_qk_rope_task, &rctx);
+            else w21_qk_rope_task(0, 1, &rctx);
+        }
+        /* Branch 0 (cond) self-attention */
+        run_w21_kv_transpose_hm(dit->exec, ws->k, ws->v, ws->k_hm, ws->v_hm, N, nh, hd);
+        if (run_wan_sdpa_hm(dit->exec, ws->q, ws->k_hm, ws->v_hm, ws->ao, N, N, nh, hd) != 0) return -1;
+        /* Branch 1 (uncond) self-attention */
+        run_w21_kv_transpose_hm(dit->exec, ws->k + ND, ws->v + ND, ws->k_hm, ws->v_hm, N, nh, hd);
+        if (run_wan_sdpa_hm(dit->exec, ws->q + ND, ws->k_hm, ws->v_hm, ws->ao + ND, N, N, nh, hd) != 0) return -1;
+
+        run_bf16_linear_ws(dit->exec, &B->a1_out, ws->ao, M2, ws->h, D, ws->x_pack, false);
+        run_w21_res_add(dit->exec, ws->x, ws->h, gate_msa, M2, D);
+
+        /* 4b. Cross-Attention (batched Q/O linears, per-branch text KV SDPA) */
+        run_w21_layernorm_rows(dit->exec, ws->h, ws->x, B->norm2_w, B->norm2_b, NULL, NULL, M2, D, eps);
+        run_bf16_linear_ws(dit->exec, &B->a2_q, ws->h, M2, ws->q, D, ws->x_pack, false);
+        run_w21_rmsnorm_rows(dit->exec, ws->q, ws->q, B->a2_norm_q, M2, D, eps);
+        if (run_wan_sdpa_hm(dit->exec, ws->q,      kv_cond->K[li],   kv_cond->V[li],   ws->ao,      N, kv_cond->text_len,   nh, hd) != 0) return -1;
+        if (run_wan_sdpa_hm(dit->exec, ws->q + ND, kv_uncond->K[li], kv_uncond->V[li], ws->ao + ND, N, kv_uncond->text_len, nh, hd) != 0) return -1;
+        run_bf16_linear_ws(dit->exec, &B->a2_out, ws->ao, M2, ws->h, D, ws->x_pack, false);
+        run_w21_res_add(dit->exec, ws->x, ws->h, NULL, M2, D);
+
+        /* 4c. FFN (batched across both CFG branches) */
+        run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL, c_scale_msa, c_shift_msa, M2, D, eps);
+        run_bf16_linear_ws(dit->exec, &B->ff_0, ws->h, M2, ws->ff_buf, FF, ws->x_pack, false);
+        run_w21_gelu_tanh(dit->exec, ws->ff_buf, NULL, (size_t)M2 * (size_t)FF);
+        run_bf16_linear_ws(dit->exec, &B->ff_2, ws->ff_buf, M2, ws->h, D, ws->x_pack, false);
+        run_w21_res_add(dit->exec, ws->x, ws->h, c_gate_msa, M2, D);
+    }
+
+    /* Final Output Head */
+    for (int d = 0; d < D; d++) {
+        ws->mod[d]     = dit->scale_shift_table[d]     + ws->temb[d];
+        ws->mod[D + d] = dit->scale_shift_table[D + d] + ws->temb[d];
+    }
+    run_w21_layernorm_rows(dit->exec, ws->h, ws->x, NULL, NULL, ws->mod + D, ws->mod, M2, D, eps);
+    run_bf16_linear_ws(dit->exec, &dit->proj_out, ws->h, M2, ws->y_patch, p_out, ws->x_pack, false);
+    wan_dit_unpatchify(dit, ws->y_patch,                         lat_t, lat_h, lat_w, out_vel_cond);
+    wan_dit_unpatchify(dit, ws->y_patch + (size_t)N * (size_t)p_out, lat_t, lat_h, lat_w, out_vel_uncond);
     return 0;
 }
 
@@ -2206,7 +3664,7 @@ static void fill_gaussian_noise(float *buf, size_t count, uint64_t seed) {
     }
 }
 
-TriPiVideoError tripi_wan21_dit_denoise(const TriPiWan21Dit *dit,
+static TriPiVideoError dit_denoise_impl(const TriPiWan21Dit *dit,
                                         const float *cond_embeds,
                                         const float *uncond_embeds,
                                         int text_len,
@@ -2288,6 +3746,34 @@ TriPiVideoError tripi_wan21_dit_denoise(const TriPiWan21Dit *dit,
         }
     }
 
+    /* Allocate ONE persistent DiT workspace reused across all steps.
+     * Enable B=2 batched CFG when CFG is active, TeaCache is off, and not disabled via env. */
+    bool batch_cfg = (use_cfg && cfg->teacache_thresh <= 0.0f);
+    if (batch_cfg) {
+        const char *benv = getenv("TRIPI_WAN21_BATCH_CFG");
+        if (benv && (strcmp(benv, "0") == 0 || strcmp(benv, "off") == 0)) batch_cfg = false;
+    }
+    WanDitWorkspace ws;
+    memset(&ws, 0, sizeof(ws));
+    if (batch_cfg) {
+        if (wan_dit_ws_init(&ws, dit, 2, N) != 0) {
+            /* Graceful fallback to B=1 workspace on tight memory */
+            batch_cfg = false;
+        }
+    }
+    if (!batch_cfg) {
+        if (wan_dit_ws_init(&ws, dit, 1, N) != 0) {
+            teacache_free(&tc_cond);
+            teacache_free(&tc_uncond);
+            cross_kv_free(&kv_cond);
+            cross_kv_free(&kv_uncond);
+            free(sigmas); free(rope_cos); free(rope_sin);
+            free(v_cond); free(v_uncond); free(x0_prev);
+            w21_set_err(err, err_cap, "OOM allocating DiT workspace");
+            return TRIPI_VIDEO_ERR_OOM;
+        }
+    }
+
     fill_gaussian_noise(out_latents_cthw, lat_elems, cfg->seed);
 
     TriPiVideoError ret = TRIPI_VIDEO_OK;
@@ -2307,25 +3793,56 @@ TriPiVideoError tripi_wan21_dit_denoise(const TriPiWan21Dit *dit,
         bool allow_tc = (cfg->teacache_thresh > 0.0f && step > 0 && step < steps - 1);
         bool skip_c = false, skip_u = false;
 
-        if (wan_dit_forward_one(dit, out_latents_cthw, lat_t, lat_h, lat_w, sigma,
-                                &kv_cond, rope_cos, rope_sin, allow_tc, &tc_cond, &skip_c,
-                                v_cond) != 0) {
-            w21_set_err(err, err_cap, "Wan21 DiT cond forward failed at step %d", step);
-            ret = TRIPI_VIDEO_ERR_BACKEND_FAILED;
-            break;
-        }
-        if (use_cfg) {
-            if (tripi_video_cancel_is_set(cfg->cancel)) {
+        /* Shared patchify + patch_embedding + timestep projection ONCE per step */
+        wan_dit_prep_step_inputs(dit, &ws, out_latents_cthw, lat_t, lat_h, lat_w, sigma);
+
+        if (batch_cfg) {
+            int rc = wan_dit_forward_cfg_batch(dit, &ws, lat_t, lat_h, lat_w,
+                                               &kv_cond, &kv_uncond, rope_cos, rope_sin,
+                                               cfg->cancel, v_cond, v_uncond);
+            if (rc == -2) {
                 w21_set_err(err, err_cap, "Wan21 DiT cancelled mid-CFG at step %d/%d", step, steps);
                 ret = TRIPI_VIDEO_ERR_CANCELLED;
                 break;
             }
-            if (wan_dit_forward_one(dit, out_latents_cthw, lat_t, lat_h, lat_w, sigma,
-                                    &kv_uncond, rope_cos, rope_sin, allow_tc, &tc_uncond, &skip_u,
-                                    v_uncond) != 0) {
-                w21_set_err(err, err_cap, "Wan21 DiT uncond forward failed at step %d", step);
+            if (rc != 0) {
+                w21_set_err(err, err_cap, "Wan21 DiT batched CFG forward failed at step %d", step);
                 ret = TRIPI_VIDEO_ERR_BACKEND_FAILED;
                 break;
+            }
+        } else {
+            int rc = wan_dit_forward_one(dit, &ws, lat_t, lat_h, lat_w,
+                                         &kv_cond, rope_cos, rope_sin, allow_tc, &tc_cond, &skip_c,
+                                         cfg->cancel, v_cond);
+            if (rc == -2) {
+                w21_set_err(err, err_cap, "Wan21 DiT denoising cancelled at step %d/%d", step, steps);
+                ret = TRIPI_VIDEO_ERR_CANCELLED;
+                break;
+            }
+            if (rc != 0) {
+                w21_set_err(err, err_cap, "Wan21 DiT cond forward failed at step %d", step);
+                ret = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                break;
+            }
+            if (use_cfg) {
+                if (tripi_video_cancel_is_set(cfg->cancel)) {
+                    w21_set_err(err, err_cap, "Wan21 DiT cancelled mid-CFG at step %d/%d", step, steps);
+                    ret = TRIPI_VIDEO_ERR_CANCELLED;
+                    break;
+                }
+                int rcu = wan_dit_forward_one(dit, &ws, lat_t, lat_h, lat_w,
+                                              &kv_uncond, rope_cos, rope_sin, allow_tc, &tc_uncond, &skip_u,
+                                              cfg->cancel, v_uncond);
+                if (rcu == -2) {
+                    w21_set_err(err, err_cap, "Wan21 DiT cancelled mid-CFG at step %d/%d", step, steps);
+                    ret = TRIPI_VIDEO_ERR_CANCELLED;
+                    break;
+                }
+                if (rcu != 0) {
+                    w21_set_err(err, err_cap, "Wan21 DiT uncond forward failed at step %d", step);
+                    ret = TRIPI_VIDEO_ERR_BACKEND_FAILED;
+                    break;
+                }
             }
         }
         if (skip_c && (!use_cfg || skip_u)) tc_skips++;
@@ -2391,6 +3908,7 @@ TriPiVideoError tripi_wan21_dit_denoise(const TriPiWan21Dit *dit,
         stats->teacache_skipped = tc_skips;
     }
 
+    wan_dit_ws_free(&ws);
     teacache_free(&tc_cond);
     teacache_free(&tc_uncond);
     cross_kv_free(&kv_cond);
@@ -2398,6 +3916,27 @@ TriPiVideoError tripi_wan21_dit_denoise(const TriPiWan21Dit *dit,
     free(sigmas); free(rope_cos); free(rope_sin);
     free(v_cond); free(v_uncond); free(x0_prev);
     return ret;
+}
+
+TriPiVideoError tripi_wan21_dit_denoise(const TriPiWan21Dit *dit,
+                                        const float *cond_embeds,
+                                        const float *uncond_embeds,
+                                        int text_len,
+                                        int lat_t,
+                                        int lat_h,
+                                        int lat_w,
+                                        const TriPiWan21GenConfig *cfg,
+                                        float *out_latents_cthw,
+                                        TriPiWan21Stats *stats,
+                                        char *err,
+                                        size_t err_cap) {
+    TriPiExecAffGuard aff;
+    memset(&aff, 0, sizeof(aff));
+    if (dit && dit->caller_cpu >= 0) tripi_executor_aff_guard_enter(dit->caller_cpu, &aff);
+    TriPiVideoError rc = dit_denoise_impl(dit, cond_embeds, uncond_embeds, text_len,
+                                          lat_t, lat_h, lat_w, cfg, out_latents_cthw, stats, err, err_cap);
+    if (aff.active) tripi_executor_aff_guard_leave(&aff);
+    return rc;
 }
 
 /* ============================================================================

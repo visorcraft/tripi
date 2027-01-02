@@ -2143,6 +2143,178 @@ static void test_suite9_v1d_png_sequence_isolation_and_cleanup(const char *model
     }
 }
 
+/* ============================================================================
+ * Suite 10: Optimization Parity (Batched CFG vs Separate CFG & Multi-Thread)
+ * ============================================================================ */
+
+static double w21_vec_cos(const float *a, const float *b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0u; i < n; i++) {
+        dot += (double)a[i] * (double)b[i];
+        na  += (double)a[i] * (double)a[i];
+        nb  += (double)b[i] * (double)b[i];
+    }
+    if (na == 0.0 && nb == 0.0) return 1.0;
+    if (na == 0.0 || nb == 0.0) return 0.0;
+    return dot / (sqrt(na) * sqrt(nb));
+}
+
+static void test_suite10_opt_parity_and_multithread(const char *model_dir) {
+    char err[256] = {0};
+
+    /* 1. UMT5 1-thread vs 4-thread parity (parallel attn + RMSNorm + gated-GELU + BF16 pack) */
+    {
+        TriPiWan21Umt5 *u1 = tripi_wan21_umt5_load(model_dir, NULL, 1, err, sizeof(err));
+        TriPiWan21Umt5 *u4 = tripi_wan21_umt5_load(model_dir, NULL, 4, err, sizeof(err));
+        CHECK(u1 != NULL && u4 != NULL, "S10: UMT5 loads at 1T and 4T");
+        if (u1 && u4) {
+            float e1[16 * 16], e4[16 * 16];
+            int n1 = 0, n4 = 0;
+            bool ok_u = (tripi_wan21_umt5_encode(u1, "a cat dog sunset ocean", 16, NULL, e1, &n1, err, sizeof(err)) == TRIPI_VIDEO_OK &&
+                         tripi_wan21_umt5_encode(u4, "a cat dog sunset ocean", 16, NULL, e4, &n4, err, sizeof(err)) == TRIPI_VIDEO_OK);
+            CHECK(ok_u, "S10: UMT5 encodes cleanly at 1T and 4T");
+            if (ok_u) {
+                double max_d = 0.0;
+                for (int i = 0; i < 16 * 16; i++) {
+                    double d = fabs((double)e1[i] - (double)e4[i]);
+                    if (d > max_d) max_d = d;
+                }
+                CHECK(n1 == n4 && max_d < 1e-5 && w21_vec_cos(e1, e4, 16u * 16u) >= 0.999999,
+                      "S10: UMT5 4T matches 1T within <1e-5 and cos>=0.999999");
+            }
+        }
+        tripi_wan21_umt5_free(u1);
+        tripi_wan21_umt5_free(u4);
+    }
+
+    /* 2. DiT Batched CFG (B=2) vs Separate CFG (B=1) + 1T vs 4T parity across even & odd N */
+    {
+        TriPiWan21Dit *d1 = tripi_wan21_dit_load(model_dir, 1, err, sizeof(err));
+        TriPiWan21Dit *d4 = tripi_wan21_dit_load(model_dir, 4, err, sizeof(err));
+        CHECK(d1 != NULL && d4 != NULL, "S10: DiT loads at 1T and 4T");
+        if (d1 && d4) {
+            float cond[12 * 16], uncond[12 * 16];
+            for (int i = 0; i < 12 * 16; i++) {
+                cond[i]   = det_val(31415, (size_t)i, 0.45f);
+                uncond[i] = det_val(27182, (size_t)i, 0.45f);
+            }
+            const int shapes[2][3] = {
+                { 2, 4, 4 }, /* N = 2*2*2 = 8 (even) */
+                { 1, 6, 6 }, /* N = 1*3*3 = 9 (odd, tests non-multiple-of-4/8 N) */
+            };
+            for (int si = 0; si < 2; si++) {
+                int lt = shapes[si][0], lh = shapes[si][1], lw = shapes[si][2];
+                size_t ne = (size_t)4u * (size_t)lt * (size_t)lh * (size_t)lw;
+                float *lat_b2_4t = (float *)malloc(ne * sizeof(float));
+                float *lat_b1_4t = (float *)malloc(ne * sizeof(float));
+                float *lat_b2_1t = (float *)malloc(ne * sizeof(float));
+                CHECK(lat_b2_4t != NULL && lat_b1_4t != NULL && lat_b2_1t != NULL,
+                      "S10: allocated DiT parity buffers");
+                if (lat_b2_4t && lat_b1_4t && lat_b2_1t) {
+                    TriPiWan21GenConfig cfg;
+                    tripi_wan21_config_default(&cfg);
+                    cfg.steps     = 3u;
+                    cfg.cfg_scale = 3.5f;
+                    cfg.seed      = 98765ULL + (uint64_t)si;
+                    cfg.use_unipc = (si == 0);
+
+                    setenv("TRIPI_WAN21_BATCH_CFG", "1", 1);
+                    bool ok_b2_4t = (tripi_wan21_dit_denoise(d4, cond, uncond, 12, lt, lh, lw, &cfg,
+                                                             lat_b2_4t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                    CHECK(ok_b2_4t, "S10: DiT 4T batched CFG succeeds");
+                    bool ok_b2_1t = (tripi_wan21_dit_denoise(d1, cond, uncond, 12, lt, lh, lw, &cfg,
+                                                             lat_b2_1t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                    CHECK(ok_b2_1t, "S10: DiT 1T batched CFG succeeds");
+
+                    setenv("TRIPI_WAN21_BATCH_CFG", "0", 1);
+                    bool ok_b1_4t = (tripi_wan21_dit_denoise(d4, cond, uncond, 12, lt, lh, lw, &cfg,
+                                                             lat_b1_4t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                    CHECK(ok_b1_4t, "S10: DiT 4T separate CFG succeeds");
+                    unsetenv("TRIPI_WAN21_BATCH_CFG");
+
+                    if (ok_b2_4t && ok_b1_4t) {
+                        double max_cfg = 0.0;
+                        for (size_t i = 0u; i < ne; i++) {
+                            double dc = fabs((double)lat_b2_4t[i] - (double)lat_b1_4t[i]);
+                            if (dc > max_cfg) max_cfg = dc;
+                        }
+                        CHECK(max_cfg < 1e-5 && w21_vec_cos(lat_b2_4t, lat_b1_4t, ne) >= 0.999999,
+                              "S10: DiT batched CFG matches separate CFG (<1e-5, cos>=0.999999)");
+                    }
+                    if (ok_b2_4t && ok_b2_1t) {
+                        double max_mt = 0.0;
+                        for (size_t i = 0u; i < ne; i++) {
+                            double dm = fabs((double)lat_b2_4t[i] - (double)lat_b2_1t[i]);
+                            if (dm > max_mt) max_mt = dm;
+                        }
+                        CHECK(max_mt < 1e-5 && w21_vec_cos(lat_b2_4t, lat_b2_1t, ne) >= 0.999999,
+                              "S10: DiT 4T matches 1T (<1e-5, cos>=0.999999)");
+                    }
+                }
+
+                free(lat_b2_4t); free(lat_b1_4t); free(lat_b2_1t);
+            }
+        }
+        tripi_wan21_dit_free(d1);
+        tripi_wan21_dit_free(d4);
+    }
+
+    /* 3. Causal 3D VAE 1T vs 4T parity across 4 latent frames (tests cache slot reuse + fused 3-slice Conv3d) */
+    {
+        TriPiWan21Vae *v1 = tripi_wan21_vae_load(model_dir, 1, err, sizeof(err));
+        TriPiWan21Vae *v4 = tripi_wan21_vae_load(model_dir, 4, err, sizeof(err));
+        CHECK(v1 != NULL && v4 != NULL, "S10: VAE loads at 1T and 4T");
+        if (v1 && v4) {
+            const int lt = 4, lh = 4, lw = 4; /* 13 output frames of 32x32 */
+            const int ot = 13, oh = 32, ow = 32;
+            size_t ln = (size_t)4u * (size_t)lt * (size_t)lh * (size_t)lw;
+            size_t rn = (size_t)ot * (size_t)oh * (size_t)ow * 3u;
+            float *lat = (float *)malloc(ln * sizeof(float));
+            float *o1  = (float *)malloc(rn * sizeof(float));
+            float *o4  = (float *)malloc(rn * sizeof(float));
+            float *of  = (float *)malloc(rn * sizeof(float));
+            CHECK(lat != NULL && o1 != NULL && o4 != NULL && of != NULL,
+                  "S10: allocated VAE parity buffers");
+            if (lat && o1 && o4 && of) {
+                for (size_t i = 0u; i < ln; i++) lat[i] = det_val(9001, i, 0.6f);
+
+                TriPiWan21VaeDecodeOpts opts;
+                tripi_wan21_vae_decode_opts_default(&opts);
+                opts.use_feat_cache = true;
+                opts.temporal_chunk_lat = 1;
+                bool ok_14 = (tripi_wan21_vae_decode(v1, lat, lt, lh, lw, &opts, o1, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK &&
+                              tripi_wan21_vae_decode(v4, lat, lt, lh, lw, &opts, o4, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                CHECK(ok_14, "S10: VAE 4-latent chunked decode succeeds at 1T and 4T");
+                opts.use_feat_cache = false;
+                bool ok_f = (tripi_wan21_vae_decode(v4, lat, lt, lh, lw, &opts, of, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                CHECK(ok_f, "S10: VAE 4-latent full causal decode succeeds at 4T");
+
+                if (ok_14) {
+                    double max_mt = 0.0;
+                    for (size_t i = 0u; i < rn; i++) {
+                        double d1 = fabs((double)o1[i] - (double)o4[i]);
+                        if (d1 > max_mt) max_mt = d1;
+                    }
+                    CHECK(max_mt < 1e-5 && w21_vec_cos(o1, o4, rn) >= 0.999999,
+                          "S10: VAE 4T matches 1T (<1e-5, cos>=0.999999)");
+                }
+                if (ok_14 && ok_f) {
+                    double max_fc = 0.0;
+                    for (size_t i = 0u; i < rn; i++) {
+                        double d2 = fabs((double)o4[i] - (double)of[i]);
+                        if (d2 > max_fc) max_fc = d2;
+                    }
+                    CHECK(max_fc < 1e-4 && w21_vec_cos(o4, of, rn) >= 0.99999,
+                          "S10: VAE 4-latent cached decode matches full causal decode after slot buffer reuse");
+                }
+            }
+            free(lat); free(o1); free(o4); free(of);
+        }
+        tripi_wan21_vae_free(v1);
+        tripi_wan21_vae_free(v4);
+    }
+}
+
 int main(void) {
     char tmp_tmpl[] = "/tmp/tripi_wan21_test_XXXXXX";
     char *tmp_root = mkdtemp(tmp_tmpl);
@@ -2163,6 +2335,7 @@ int main(void) {
     test_suite7_codex_s5_video_queue_fixes(tmp_root);
     test_suite8_c8f_bounds_memlimits_and_mp4_temp(model_dir, tmp_root);
     test_suite9_v1d_png_sequence_isolation_and_cleanup(model_dir, tmp_root);
+    test_suite10_opt_parity_and_multithread(model_dir);
 
     rm_rf_dir(tmp_root);
 

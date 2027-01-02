@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 
 #include "tripi_anima.h"
+#include "tripi_executor.h"
 #include "tripi_json.h"
 #include "tripi_math_neon.h"
 #include "tripi_safetensors.h"
@@ -24,6 +25,13 @@
 #define ANIMA_HAS_NEON 1
 #else
 #define ANIMA_HAS_NEON 0
+#endif
+
+#ifdef __ARM_FEATURE_BF16_VECTOR_ARITHMETIC
+#include "tripi_arm_bfmmla.h"
+#define ANIMA_TEXT_HAS_BFMMLA 1
+#else
+#define ANIMA_TEXT_HAS_BFMMLA 0
 #endif
 
 static void set_err(char *buf, size_t cap, const char *fmt, ...) {
@@ -1009,8 +1017,55 @@ static inline float silu_f32(float x) {
 }
 
 static inline float gelu_exact_f32(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
+    float a = fabsf(x * 0.7071067811865475244f);
+    if (a > 6.0f) return (x >= 0.0f) ? x : 0.0f;
+    float t = 1.0f / (1.0f + 0.3275911f * a);
+    float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+    float e = poly * tripi_fast_exp_f32(-(a * a));
+    return (x >= 0.0f) ? (0.5f * x * (2.0f - e)) : (0.5f * x * e);
 }
+
+#if ANIMA_HAS_NEON
+static inline float32x4_t atxt_gelu_exact_f32x4(float32x4_t v) {
+    const float32x4_t inv_sqrt2 = vdupq_n_f32(0.7071067811865475244f);
+    const float32x4_t p_c       = vdupq_n_f32(0.3275911f);
+    const float32x4_t a1        = vdupq_n_f32(0.254829592f);
+    const float32x4_t a2        = vdupq_n_f32(-0.284496736f);
+    const float32x4_t a3        = vdupq_n_f32(1.421413741f);
+    const float32x4_t a4        = vdupq_n_f32(-1.453152027f);
+    const float32x4_t a5        = vdupq_n_f32(1.061405429f);
+    const float32x4_t one       = vdupq_n_f32(1.0f);
+    const float32x4_t two       = vdupq_n_f32(2.0f);
+    const float32x4_t half      = vdupq_n_f32(0.5f);
+    const float32x4_t zero      = vdupq_n_f32(0.0f);
+    const float32x4_t max_a     = vdupq_n_f32(6.0f);
+
+    float32x4_t a_raw = vabsq_f32(vmulq_f32(v, inv_sqrt2));
+    float32x4_t a = vminq_f32(a_raw, max_a);
+    float32x4_t t = vdivq_f32(one, vfmaq_f32(one, p_c, a));
+    float32x4_t poly = vfmaq_f32(a4, a5, t);
+    poly = vfmaq_f32(a3, poly, t);
+    poly = vfmaq_f32(a2, poly, t);
+    poly = vfmaq_f32(a1, poly, t);
+    poly = vmulq_f32(poly, t);
+    float32x4_t e = vmulq_f32(poly, tripi_fast_exp_f32x4(vnegq_f32(vmulq_f32(a, a))));
+    uint32x4_t ge_zero = vcgeq_f32(v, zero);
+    float32x4_t fac = vbslq_f32(ge_zero, vsubq_f32(two, e), e);
+    float32x4_t res = vmulq_f32(vmulq_f32(half, v), fac);
+    float32x4_t sat = vbslq_f32(ge_zero, v, zero);
+    return vbslq_f32(vcgtq_f32(a_raw, max_a), sat, res);
+}
+#endif
+
+#if ANIMA_TEXT_HAS_BFMMLA
+static void *atxt_alloc64(size_t bytes) {
+    if (bytes == 0u) bytes = 64u;
+    size_t sz = (bytes + 63u) & ~(size_t)63u;
+    void *p = NULL;
+    if (posix_memalign(&p, 64u, sz) != 0) return NULL;
+    return p;
+}
+#endif
 
 static void rmsnorm_f32_bf16w(
     float *dst,
@@ -1069,21 +1124,336 @@ static inline float dot_f32_bf16(const float *a, const uint16_t *b, int K) {
 #endif
 }
 
+#if ANIMA_TEXT_HAS_BFMMLA
+/* Register-clean 8x8 BFMMLA microkernel (0 Q-register spills on GCC 16, 2x fewer X loads) */
+static __attribute__((noinline)) void atxt_bfmmla_8rows_m8(
+    const bfloat16_t * restrict wb, int K,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float out[8][8]
+) {
+    const bfloat16_t *w0 = wb + (size_t)0 * (size_t)K;
+    const bfloat16_t *w1 = wb + (size_t)1 * (size_t)K;
+    const bfloat16_t *w2 = wb + (size_t)2 * (size_t)K;
+    const bfloat16_t *w3 = wb + (size_t)3 * (size_t)K;
+    const bfloat16_t *w4 = wb + (size_t)4 * (size_t)K;
+    const bfloat16_t *w5 = wb + (size_t)5 * (size_t)K;
+    const bfloat16_t *w6 = wb + (size_t)6 * (size_t)K;
+    const bfloat16_t *w7 = wb + (size_t)7 * (size_t)K;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+    const bfloat16_t *xp0 = x_pairs;
+    const bfloat16_t *xp1 = (mpairs >= 2) ? (x_pairs + (size_t)1 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp2 = (mpairs >= 3) ? (x_pairs + (size_t)2 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp3 = (mpairs >= 4) ? (x_pairs + (size_t)3 * (size_t)nk4 * 8u) : xp0;
+
+    int g = 0;
+    if (mpairs == 4) {
+        for (; g + 2 <= nk4; g += 2) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0l = vld1q_bf16(xp0 + xo), x0h = vld1q_bf16(xp0 + xo + 8u);
+            bfloat16x8_t x1l = vld1q_bf16(xp1 + xo), x1h = vld1q_bf16(xp1 + xo + 8u);
+            bfloat16x8_t x2l = vld1q_bf16(xp2 + xo), x2h = vld1q_bf16(xp2 + xo + 8u);
+            bfloat16x8_t x3l = vld1q_bf16(xp3 + xo), x3h = vld1q_bf16(xp3 + xo + 8u);
+
+            bfloat16x8_t ra = vld1q_bf16(w0 + wo), rb = vld1q_bf16(w1 + wo);
+            bfloat16x8_t wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            bfloat16x8_t wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c00 = vbfmmlaq_f32(c00, wl, x0l); c00 = vbfmmlaq_f32(c00, wh, x0h);
+            c01 = vbfmmlaq_f32(c01, wl, x1l); c01 = vbfmmlaq_f32(c01, wh, x1h);
+            c02 = vbfmmlaq_f32(c02, wl, x2l); c02 = vbfmmlaq_f32(c02, wh, x2h);
+            c03 = vbfmmlaq_f32(c03, wl, x3l); c03 = vbfmmlaq_f32(c03, wh, x3h);
+
+            ra = vld1q_bf16(w2 + wo); rb = vld1q_bf16(w3 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c10 = vbfmmlaq_f32(c10, wl, x0l); c10 = vbfmmlaq_f32(c10, wh, x0h);
+            c11 = vbfmmlaq_f32(c11, wl, x1l); c11 = vbfmmlaq_f32(c11, wh, x1h);
+            c12 = vbfmmlaq_f32(c12, wl, x2l); c12 = vbfmmlaq_f32(c12, wh, x2h);
+            c13 = vbfmmlaq_f32(c13, wl, x3l); c13 = vbfmmlaq_f32(c13, wh, x3h);
+
+            ra = vld1q_bf16(w4 + wo); rb = vld1q_bf16(w5 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c20 = vbfmmlaq_f32(c20, wl, x0l); c20 = vbfmmlaq_f32(c20, wh, x0h);
+            c21 = vbfmmlaq_f32(c21, wl, x1l); c21 = vbfmmlaq_f32(c21, wh, x1h);
+            c22 = vbfmmlaq_f32(c22, wl, x2l); c22 = vbfmmlaq_f32(c22, wh, x2h);
+            c23 = vbfmmlaq_f32(c23, wl, x3l); c23 = vbfmmlaq_f32(c23, wh, x3h);
+
+            ra = vld1q_bf16(w6 + wo); rb = vld1q_bf16(w7 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c30 = vbfmmlaq_f32(c30, wl, x0l); c30 = vbfmmlaq_f32(c30, wh, x0h);
+            c31 = vbfmmlaq_f32(c31, wl, x1l); c31 = vbfmmlaq_f32(c31, wh, x1h);
+            c32 = vbfmmlaq_f32(c32, wl, x2l); c32 = vbfmmlaq_f32(c32, wh, x2h);
+            c33 = vbfmmlaq_f32(c33, wl, x3l); c33 = vbfmmlaq_f32(c33, wh, x3h);
+            __asm__ volatile("" : "+r"(g));
+        }
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo), x1 = vld1q_bf16(xp1 + xo);
+            bfloat16x8_t x2 = vld1q_bf16(xp2 + xo), x3 = vld1q_bf16(xp3 + xo);
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0); c01 = vbfmmlaq_f32(c01, wp, x1);
+            c02 = vbfmmlaq_f32(c02, wp, x2); c03 = vbfmmlaq_f32(c03, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0); c11 = vbfmmlaq_f32(c11, wp, x1);
+            c12 = vbfmmlaq_f32(c12, wp, x2); c13 = vbfmmlaq_f32(c13, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0); c21 = vbfmmlaq_f32(c21, wp, x1);
+            c22 = vbfmmlaq_f32(c22, wp, x2); c23 = vbfmmlaq_f32(c23, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0); c31 = vbfmmlaq_f32(c31, wp, x1);
+            c32 = vbfmmlaq_f32(c32, wp, x2); c33 = vbfmmlaq_f32(c33, wp, x3);
+        }
+    } else {
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo);
+            bfloat16x8_t x1 = (mpairs >= 2) ? vld1q_bf16(xp1 + xo) : x0;
+            bfloat16x8_t x2 = (mpairs >= 3) ? vld1q_bf16(xp2 + xo) : x0;
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0);
+            if (mpairs >= 2) c01 = vbfmmlaq_f32(c01, wp, x1);
+            if (mpairs >= 3) c02 = vbfmmlaq_f32(c02, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0);
+            if (mpairs >= 2) c11 = vbfmmlaq_f32(c11, wp, x1);
+            if (mpairs >= 3) c12 = vbfmmlaq_f32(c12, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0);
+            if (mpairs >= 2) c21 = vbfmmlaq_f32(c21, wp, x1);
+            if (mpairs >= 3) c22 = vbfmmlaq_f32(c22, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0);
+            if (mpairs >= 2) c31 = vbfmmlaq_f32(c31, wp, x1);
+            if (mpairs >= 3) c32 = vbfmmlaq_f32(c32, wp, x2);
+            __asm__ volatile("" : "+r"(g));
+        }
+    }
+
+    vst1q_f32(out[0],     vcombine_f32(vget_low_f32(c00),  vget_low_f32(c01)));
+    vst1q_f32(out[1],     vcombine_f32(vget_high_f32(c00), vget_high_f32(c01)));
+    vst1q_f32(out[2],     vcombine_f32(vget_low_f32(c10),  vget_low_f32(c11)));
+    vst1q_f32(out[3],     vcombine_f32(vget_high_f32(c10), vget_high_f32(c11)));
+    vst1q_f32(out[4],     vcombine_f32(vget_low_f32(c20),  vget_low_f32(c21)));
+    vst1q_f32(out[5],     vcombine_f32(vget_high_f32(c20), vget_high_f32(c21)));
+    vst1q_f32(out[6],     vcombine_f32(vget_low_f32(c30),  vget_low_f32(c31)));
+    vst1q_f32(out[7],     vcombine_f32(vget_high_f32(c30), vget_high_f32(c31)));
+    if (mpairs >= 3) {
+        vst1q_f32(out[0] + 4, vcombine_f32(vget_low_f32(c02),  vget_low_f32(c03)));
+        vst1q_f32(out[1] + 4, vcombine_f32(vget_high_f32(c02), vget_high_f32(c03)));
+        vst1q_f32(out[2] + 4, vcombine_f32(vget_low_f32(c12),  vget_low_f32(c13)));
+        vst1q_f32(out[3] + 4, vcombine_f32(vget_high_f32(c12), vget_high_f32(c13)));
+        vst1q_f32(out[4] + 4, vcombine_f32(vget_low_f32(c22),  vget_low_f32(c23)));
+        vst1q_f32(out[5] + 4, vcombine_f32(vget_high_f32(c22), vget_high_f32(c23)));
+        vst1q_f32(out[6] + 4, vcombine_f32(vget_low_f32(c32),  vget_low_f32(c33)));
+        vst1q_f32(out[7] + 4, vcombine_f32(vget_high_f32(c32), vget_high_f32(c33)));
+    }
+}
+
+static __attribute__((noinline)) void atxt_bfmmla_4rows_m8(
+    const bfloat16_t * restrict w0, const bfloat16_t * restrict w1,
+    const bfloat16_t * restrict w2, const bfloat16_t * restrict w3,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float o0[8], float o1[8], float o2[8], float o3[8]
+) {
+    tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs, nk4, mpairs, o0, o1, o2, o3);
+}
+
+typedef struct {
+    const float *X;
+    bfloat16_t  *x_packed;
+    int          M;
+    int          K;
+    int          n_blks;
+} AtxtPackXCtx;
+
+static void atxt_pack_x_worker(int tid, int nt, void *arg) {
+    const AtxtPackXCtx *c = (const AtxtPackXCtx *)arg;
+    const int nk4 = c->K / 4;
+    const size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
+    const int b0 = (tid * c->n_blks) / nt;
+    const int b1 = ((tid + 1) * c->n_blks) / nt;
+    const float z4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int bi = b0; bi < b1; bi++) {
+        int m0 = bi * 8;
+        int mc = (c->M - m0 < 8) ? (c->M - m0) : 8;
+        int mpairs = (mc + 1) / 2;
+        bfloat16_t *blk_dst = c->x_packed + (size_t)bi * blk_stride;
+        for (int p = 0; p < mpairs; p++) {
+            int ma = m0 + 2 * p;
+            int mb = ma + 1;
+            const float *xa = c->X + (size_t)ma * (size_t)c->K;
+            const float *xb = (mb < c->M) ? (c->X + (size_t)mb * (size_t)c->K) : NULL;
+            bfloat16_t *pd = blk_dst + (size_t)p * (size_t)nk4 * 8u;
+            for (int g = 0; g < nk4; g++) {
+                float32x4_t va = vld1q_f32(xa + g * 4);
+                float32x4_t vb = xb ? vld1q_f32(xb + g * 4) : vld1q_f32(z4);
+                vst1q_bf16(pd + (size_t)g * 8u, vcombine_bf16(vcvt_bf16_f32(va), vcvt_bf16_f32(vb)));
+            }
+        }
+    }
+}
+
+static void atxt_pack_x_bf16(TriPiExecutor *exec, const float *X, int M, int K, bfloat16_t *x_packed) {
+    if (!x_packed || M <= 0 || K <= 0 || (K & 3) != 0) return;
+    int n_blks = (M + 7) / 8;
+    AtxtPackXCtx ctx = { X, x_packed, M, K, n_blks };
+    if (exec && n_blks >= 2 && (size_t)M * (size_t)K >= 32768u) {
+        tripi_executor_dispatch(exec, atxt_pack_x_worker, &ctx);
+    } else {
+        atxt_pack_x_worker(0, 1, &ctx);
+    }
+}
+#endif
+
 typedef struct {
     const float    *X;      /* [M, K] */
     const uint16_t *W_bf16; /* [N, K] */
     const uint16_t *B_bf16; /* [N] or NULL */
     float          *Y;      /* [M, N] */
-    int             M;
-    int             N;
-    int             K;
-    int             n_start;
-    int             n_end;
-} Bf16GemmTask;
+    int                  M;
+    int                  N;
+    int                  K;
+    const TriPiExecutor *exec;
+#if ANIMA_TEXT_HAS_BFMMLA
+    const bfloat16_t    *x_packed;
+    int                  n_blks;
+#endif
+} Bf16GemmCtx;
 
-static void *bf16_gemm_worker(void *arg) {
-    const Bf16GemmTask *t = (const Bf16GemmTask *)arg;
-    for (int n = t->n_start; n < t->n_end; n++) {
+static void bf16_gemm_exec_worker(int tid, int nt, void *arg) {
+    const Bf16GemmCtx *t = (const Bf16GemmCtx *)arg;
+    int n_start = 0, n_end = 0;
+    if (t->exec) tripi_executor_split_range(t->exec, tid, nt, t->N, 8, &n_start, &n_end);
+    else { n_start = (t->N * tid) / nt; n_end = (t->N * (tid + 1)) / nt; }
+    if (n_start >= n_end) return;
+
+#if ANIMA_TEXT_HAS_BFMMLA
+    if (t->x_packed && (t->K & 3) == 0) {
+        const int nk4 = t->K / 4;
+        const size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
+        const bfloat16_t *wb = (const bfloat16_t *)t->W_bf16;
+        /* W-outer 8x8 BFMMLA: reads every weight byte from DRAM ONCE while sweeping all M blocks */
+        int oc = n_start;
+        for (; oc + 8 <= n_end; oc += 8) {
+            const bfloat16_t *wbase = wb + (size_t)oc * (size_t)t->K;
+            float b0 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 0]) : 0.0f;
+            float b1 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 1]) : 0.0f;
+            float b2 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 2]) : 0.0f;
+            float b3 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 3]) : 0.0f;
+            float b4 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 4]) : 0.0f;
+            float b5 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 5]) : 0.0f;
+            float b6 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 6]) : 0.0f;
+            float b7 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 7]) : 0.0f;
+            for (int bi = 0; bi < t->n_blks; bi++) {
+                int m0 = bi * 8;
+                int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
+                int mpairs = (mc + 1) / 2;
+                float out8[8][8];
+                atxt_bfmmla_8rows_m8(wbase, t->K,
+                                     t->x_packed + (size_t)bi * blk_stride,
+                                     nk4, mpairs, out8);
+                for (int m = 0; m < mc; m++) {
+                    float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
+                    ym[0] = out8[0][m] + b0; ym[1] = out8[1][m] + b1;
+                    ym[2] = out8[2][m] + b2; ym[3] = out8[3][m] + b3;
+                    ym[4] = out8[4][m] + b4; ym[5] = out8[5][m] + b5;
+                    ym[6] = out8[6][m] + b6; ym[7] = out8[7][m] + b7;
+                }
+            }
+        }
+        for (; oc + 4 <= n_end; oc += 4) {
+            const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)t->K;
+            const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)t->K;
+            const bfloat16_t *w2 = wb + (size_t)(oc + 2) * (size_t)t->K;
+            const bfloat16_t *w3 = wb + (size_t)(oc + 3) * (size_t)t->K;
+            float b0 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 0]) : 0.0f;
+            float b1 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 1]) : 0.0f;
+            float b2 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 2]) : 0.0f;
+            float b3 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 3]) : 0.0f;
+            for (int bi = 0; bi < t->n_blks; bi++) {
+                int m0 = bi * 8;
+                int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
+                int mpairs = (mc + 1) / 2;
+                float o0[8], o1[8], o2[8], o3[8];
+                atxt_bfmmla_4rows_m8(w0, w1, w2, w3,
+                                     t->x_packed + (size_t)bi * blk_stride,
+                                     nk4, mpairs, o0, o1, o2, o3);
+                for (int m = 0; m < mc; m++) {
+                    float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
+                    ym[0] = o0[m] + b0; ym[1] = o1[m] + b1;
+                    ym[2] = o2[m] + b2; ym[3] = o3[m] + b3;
+                }
+            }
+        }
+        if (oc < n_end) {
+            int rem = n_end - oc;
+            const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)t->K;
+            const bfloat16_t *w1 = (rem > 1) ? wb + (size_t)(oc + 1) * (size_t)t->K : w0;
+            const bfloat16_t *w2 = (rem > 2) ? wb + (size_t)(oc + 2) * (size_t)t->K : w0;
+            for (int bi = 0; bi < t->n_blks; bi++) {
+                int m0 = bi * 8;
+                int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
+                int mpairs = (mc + 1) / 2;
+                float o0[8], o1[8], o2[8], o3[8];
+                atxt_bfmmla_4rows_m8(w0, w1, w2, w0,
+                                     t->x_packed + (size_t)bi * blk_stride,
+                                     nk4, mpairs, o0, o1, o2, o3);
+                float *outs[3] = { o0, o1, o2 };
+                for (int m = 0; m < mc; m++) {
+                    float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
+                    for (int r = 0; r < rem; r++) {
+                        ym[r] = outs[r][m] + (t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + r]) : 0.0f);
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
+
+    int n = n_start;
+#if ANIMA_HAS_NEON
+    for (; n + 4 <= n_end; n += 4) {
+        const uint16_t *w0 = t->W_bf16 + (size_t)(n + 0) * (size_t)t->K;
+        const uint16_t *w1 = t->W_bf16 + (size_t)(n + 1) * (size_t)t->K;
+        const uint16_t *w2 = t->W_bf16 + (size_t)(n + 2) * (size_t)t->K;
+        const uint16_t *w3 = t->W_bf16 + (size_t)(n + 3) * (size_t)t->K;
+        float b0 = t->B_bf16 ? bf16_to_f32(t->B_bf16[n + 0]) : 0.0f;
+        float b1 = t->B_bf16 ? bf16_to_f32(t->B_bf16[n + 1]) : 0.0f;
+        float b2 = t->B_bf16 ? bf16_to_f32(t->B_bf16[n + 2]) : 0.0f;
+        float b3 = t->B_bf16 ? bf16_to_f32(t->B_bf16[n + 3]) : 0.0f;
+        for (int m = 0; m < t->M; m++) {
+            const float *xr = t->X + (size_t)m * (size_t)t->K;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= t->K; k += 4) {
+                float32x4_t xv = vld1q_f32(xr + k);
+                a0 = vfmaq_f32(a0, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w0 + k), 16)));
+                a1 = vfmaq_f32(a1, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w1 + k), 16)));
+                a2 = vfmaq_f32(a2, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w2 + k), 16)));
+                a3 = vfmaq_f32(a3, xv, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(w3 + k), 16)));
+            }
+            float32x4_t sums = vpaddq_f32(vpaddq_f32(a0, a1), vpaddq_f32(a2, a3));
+            float s[4];
+            vst1q_f32(s, sums);
+            for (; k < t->K; k++) {
+                float xv = xr[k];
+                s[0] += xv * bf16_to_f32(w0[k]); s[1] += xv * bf16_to_f32(w1[k]);
+                s[2] += xv * bf16_to_f32(w2[k]); s[3] += xv * bf16_to_f32(w3[k]);
+            }
+            float *ym = t->Y + (size_t)m * (size_t)t->N + n;
+            ym[0] = s[0] + b0; ym[1] = s[1] + b1; ym[2] = s[2] + b2; ym[3] = s[3] + b3;
+        }
+    }
+#endif
+    for (; n < n_end; n++) {
         const uint16_t *wrow = t->W_bf16 + (size_t)n * (size_t)t->K;
         float bias = t->B_bf16 ? bf16_to_f32(t->B_bf16[n]) : 0.0f;
         for (int m = 0; m < t->M; m++) {
@@ -1091,40 +1461,253 @@ static void *bf16_gemm_worker(void *arg) {
             t->Y[(size_t)m * (size_t)t->N + (size_t)n] = dot_f32_bf16(xrow, wrow, t->K) + bias;
         }
     }
-    return NULL;
+}
+
+static void linear_f32_bf16w_prepacked(
+    TriPiExecutor *exec,
+    float *Y,               /* [M, N] */
+    const float *X,         /* [M, K] */
+    const void *x_packed,   /* Optional pre-packed BF16 X (when ANIMA_TEXT_HAS_BFMMLA) */
+    const uint16_t *W_bf16, /* [N, K] */
+    const uint16_t *B_bf16, /* [N] or NULL */
+    int M, int N, int K
+) {
+    Bf16GemmCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.X      = X;
+    ctx.W_bf16 = W_bf16;
+    ctx.B_bf16 = B_bf16;
+    ctx.Y      = Y;
+    ctx.M      = M;
+    ctx.N      = N;
+    ctx.K      = K;
+    ctx.exec   = exec;
+#if ANIMA_TEXT_HAS_BFMMLA
+    ctx.x_packed = (const bfloat16_t *)x_packed;
+    ctx.n_blks   = (M + 7) / 8;
+#else
+    (void)x_packed;
+#endif
+    if (!exec || N < 32 || (size_t)M * (size_t)N * (size_t)K < 65536u) {
+        bf16_gemm_exec_worker(0, 1, &ctx);
+        return;
+    }
+    tripi_executor_dispatch(exec, bf16_gemm_exec_worker, &ctx);
 }
 
 static void linear_f32_bf16w(
-    float *Y,               /* [M, N] */
-    const float *X,         /* [M, K] */
-    const uint16_t *W_bf16, /* [N, K] */
-    const uint16_t *B_bf16, /* [N] or NULL */
-    int M, int N, int K,
-    int n_threads
+    TriPiExecutor *exec,
+    void *x_pack_scratch,
+    float *Y,
+    const float *X,
+    const uint16_t *W_bf16,
+    const uint16_t *B_bf16,
+    int M, int N, int K
 ) {
-    if (n_threads <= 1 || N < 64 || (size_t)M * (size_t)N * (size_t)K < 65536u) {
-        Bf16GemmTask task = { X, W_bf16, B_bf16, Y, M, N, K, 0, N };
-        bf16_gemm_worker(&task);
-        return;
+#if ANIMA_TEXT_HAS_BFMMLA
+    bfloat16_t *xp = (bfloat16_t *)x_pack_scratch;
+    if (xp && (K & 3) == 0) {
+        atxt_pack_x_bf16(exec, X, M, K, xp);
+    } else {
+        xp = NULL;
     }
-    if (n_threads > 8) n_threads = 8;
-    pthread_t th[8];
-    Bf16GemmTask tasks[8];
-    int active = 0;
-    for (int i = 0; i < n_threads; i++) {
-        int s = (N * i) / n_threads;
-        int e = (N * (i + 1)) / n_threads;
-        if (s >= e) continue;
-        tasks[active] = (Bf16GemmTask){ X, W_bf16, B_bf16, Y, M, N, K, s, e };
-        active++;
+    linear_f32_bf16w_prepacked(exec, Y, X, xp, W_bf16, B_bf16, M, N, K);
+#else
+    (void)x_pack_scratch;
+    linear_f32_bf16w_prepacked(exec, Y, X, NULL, W_bf16, B_bf16, M, N, K);
+#endif
+}
+
+typedef struct {
+    float          *dst;
+    const float    *src;
+    const uint16_t *w_bf16;
+    int             S;
+    int             dim;
+    float           eps;
+} AtxtRmsNormCtx;
+
+static void atxt_rmsnorm_worker(int tid, int nt, void *arg) {
+    const AtxtRmsNormCtx *c = (const AtxtRmsNormCtx *)arg;
+    int t0 = (tid * c->S) / nt;
+    int t1 = ((tid + 1) * c->S) / nt;
+    for (int t = t0; t < t1; t++) {
+        rmsnorm_f32_bf16w(c->dst + (size_t)t * (size_t)c->dim,
+                          c->src + (size_t)t * (size_t)c->dim,
+                          c->w_bf16, c->dim, c->eps);
     }
-    for (int i = 1; i < active; i++) {
-        pthread_create(&th[i], NULL, bf16_gemm_worker, &tasks[i]);
+}
+
+static void atxt_rmsnorm_rows(TriPiExecutor *exec, float *dst, const float *src,
+                              const uint16_t *w_bf16, int S, int dim, float eps) {
+    AtxtRmsNormCtx ctx = { dst, src, w_bf16, S, dim, eps };
+    if (exec && S >= 8) tripi_executor_dispatch(exec, atxt_rmsnorm_worker, &ctx);
+    else atxt_rmsnorm_worker(0, 1, &ctx);
+}
+
+typedef struct {
+    float       *gate;
+    const float *up;
+    size_t       n;
+    int          is_gelu; /* 0 = silu(gate)*up, 1 = gelu_exact(gate) */
+} AtxtActCtx;
+
+static void atxt_act_worker(int tid, int nt, void *arg) {
+    const AtxtActCtx *c = (const AtxtActCtx *)arg;
+    size_t i0 = ((size_t)tid * c->n) / (size_t)nt;
+    size_t i1 = ((size_t)(tid + 1) * c->n) / (size_t)nt;
+    size_t i = i0;
+    if (!c->is_gelu) {
+#if ANIMA_HAS_NEON
+        for (; i + 4u <= i1; i += 4u) {
+            float32x4_t g = tripi_silu_f32x4(vld1q_f32(c->gate + i));
+            vst1q_f32(c->gate + i, vmulq_f32(g, vld1q_f32(c->up + i)));
+        }
+#endif
+        for (; i < i1; i++) c->gate[i] = silu_f32(c->gate[i]) * c->up[i];
+    } else {
+#if ANIMA_HAS_NEON
+        for (; i + 4u <= i1; i += 4u) {
+            vst1q_f32(c->gate + i, atxt_gelu_exact_f32x4(vld1q_f32(c->gate + i)));
+        }
+#endif
+        for (; i < i1; i++) c->gate[i] = gelu_exact_f32(c->gate[i]);
     }
-    bf16_gemm_worker(&tasks[0]);
-    for (int i = 1; i < active; i++) {
-        pthread_join(th[i], NULL);
+}
+
+typedef struct {
+    const float *q;
+    const float *k;
+    const float *v;
+    float       *out;
+    int          Tq, Tk;
+    int          nh, nkv, hd;
+    int          causal;
+    float        scale;
+} AtxtAttnCtx;
+
+static void atxt_attn_worker(int tid, int nt, void *arg) {
+    const AtxtAttnCtx *c = (const AtxtAttnCtx *)arg;
+    const int total = c->Tq * c->nh;
+    const int u0 = (tid * total) / nt;
+    const int u1 = ((tid + 1) * total) / nt;
+    const int q_stride  = c->nh * c->hd;
+    const int kv_stride = c->nkv * c->hd;
+    const int kv_rep    = c->nh / c->nkv;
+    const int hd        = c->hd;
+    const float scale   = c->scale;
+
+    float acc[128]; /* Max hd is QWEN3_HD=128 */
+    float sc_blk[64];
+
+    for (int u = u0; u < u1; u++) {
+        int t = u / c->nh;
+        int h = u - t * c->nh;
+        int kvh = h / kv_rep;
+        int k_end = c->causal ? (t + 1) : c->Tk;
+        const float *qh = c->q + (size_t)t * (size_t)q_stride + (size_t)h * (size_t)hd;
+        float *oh = c->out + (size_t)t * (size_t)q_stride + (size_t)h * (size_t)hd;
+
+        memset(acc, 0, (size_t)hd * sizeof(float));
+        float m_run = -1e30f;
+        float l_run = 0.0f;
+
+        for (int kb = 0; kb < k_end; kb += 64) {
+            int cnt = (k_end - kb < 64) ? (k_end - kb) : 64;
+            float tmax = -1e30f;
+            for (int j = 0; j < cnt; j++) {
+                const float *kh = c->k + (size_t)(kb + j) * (size_t)kv_stride + (size_t)kvh * (size_t)hd;
+                float dot = 0.0f;
+#if ANIMA_HAS_NEON
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                int d = 0;
+                for (; d + 8 <= hd; d += 8) {
+                    a0 = vfmaq_f32(a0, vld1q_f32(qh + d),     vld1q_f32(kh + d));
+                    a1 = vfmaq_f32(a1, vld1q_f32(qh + d + 4), vld1q_f32(kh + d + 4));
+                }
+                dot = vaddvq_f32(vaddq_f32(a0, a1));
+                for (; d < hd; d++) dot += qh[d] * kh[d];
+#else
+                for (int d = 0; d < hd; d++) dot += qh[d] * kh[d];
+#endif
+                float sv = dot * scale;
+                sc_blk[j] = sv;
+                if (sv > tmax) tmax = sv;
+            }
+
+            float nm = (tmax > m_run) ? tmax : m_run;
+            float alpha = (l_run > 0.0f) ? expf(m_run - nm) : 0.0f;
+            l_run *= alpha;
+            m_run = nm;
+#if ANIMA_HAS_NEON
+            float32x4_t va = vdupq_n_f32(alpha);
+            int d0 = 0;
+            for (; d0 + 4 <= hd; d0 += 4) vst1q_f32(acc + d0, vmulq_f32(vld1q_f32(acc + d0), va));
+            for (; d0 < hd; d0++) acc[d0] *= alpha;
+
+            float32x4_t vnm = vdupq_n_f32(nm);
+            int j = 0;
+            for (; j + 4 <= cnt; j += 4) {
+                float32x4_t w4 = tripi_fast_exp_f32x4(vsubq_f32(vld1q_f32(sc_blk + j), vnm));
+                vst1q_f32(sc_blk + j, w4);
+                l_run += vaddvq_f32(w4);
+            }
+            for (; j < cnt; j++) {
+                float w = expf(sc_blk[j] - nm);
+                sc_blk[j] = w;
+                l_run += w;
+            }
+            for (int d = 0; d < hd; d += 8) {
+                float32x4_t o0 = vld1q_f32(acc + d);
+                float32x4_t o1 = vld1q_f32(acc + d + 4);
+                for (int jj = 0; jj < cnt; jj++) {
+                    const float *vh = c->v + (size_t)(kb + jj) * (size_t)kv_stride + (size_t)kvh * (size_t)hd + d;
+                    float w = sc_blk[jj];
+                    o0 = vfmaq_n_f32(o0, vld1q_f32(vh),     w);
+                    o1 = vfmaq_n_f32(o1, vld1q_f32(vh + 4), w);
+                }
+                vst1q_f32(acc + d,     o0);
+                vst1q_f32(acc + d + 4, o1);
+            }
+#else
+            for (int d = 0; d < hd; d++) acc[d] *= alpha;
+            for (int j = 0; j < cnt; j++) {
+                float w = expf(sc_blk[j] - nm);
+                sc_blk[j] = w;
+                l_run += w;
+            }
+            for (int j = 0; j < cnt; j++) {
+                float w = sc_blk[j];
+                const float *vh = c->v + (size_t)(kb + j) * (size_t)kv_stride + (size_t)kvh * (size_t)hd;
+                for (int d = 0; d < hd; d++) acc[d] += w * vh[d];
+            }
+#endif
+        }
+
+        float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+#if ANIMA_HAS_NEON
+        float32x4_t vil = vdupq_n_f32(inv_l);
+        int d = 0;
+        for (; d + 4 <= hd; d += 4) vst1q_f32(oh + d, vmulq_f32(vld1q_f32(acc + d), vil));
+        for (; d < hd; d++) oh[d] = acc[d] * inv_l;
+#else
+        for (int d = 0; d < hd; d++) oh[d] = acc[d] * inv_l;
+#endif
     }
+}
+
+static void atxt_add_inplace(float *dst, const float *src, size_t n) {
+    size_t i = 0u;
+#if ANIMA_HAS_NEON
+    for (; i + 8u <= n; i += 8u) {
+        vst1q_f32(dst + i,      vaddq_f32(vld1q_f32(dst + i),      vld1q_f32(src + i)));
+        vst1q_f32(dst + i + 4u, vaddq_f32(vld1q_f32(dst + i + 4u), vld1q_f32(src + i + 4u)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1q_f32(dst + i, vaddq_f32(vld1q_f32(dst + i), vld1q_f32(src + i)));
+    }
+#endif
+    for (; i < n; i++) dst[i] += src[i];
 }
 
 /* =========================================================================
@@ -1176,6 +1759,8 @@ typedef struct {
 
 struct TriPiAnimaTextEncoder {
     int               n_threads;
+    int               caller_cpu;
+    TriPiExecutor    *exec;
     TriPiHfTokenizer *qwen_tok;
     TriPiHfTokenizer *t5_tok;
 
@@ -1231,11 +1816,25 @@ TriPiAnimaTextEncoder *tripi_anima_text_load(
     TriPiAnimaTextEncoder *enc = (TriPiAnimaTextEncoder *)calloc(1, sizeof(*enc));
     if (!enc) return NULL;
 
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
     if (n_threads <= 0) {
-        const TriPiCpuTopo *topo = tripi_cpu_topo();
         enc->n_threads = (topo && topo->valid) ? 8 : 4;
     } else {
         enc->n_threads = n_threads;
+    }
+    if (enc->n_threads > TRIPI_EXEC_MAX_THREADS) enc->n_threads = TRIPI_EXEC_MAX_THREADS;
+    enc->caller_cpu = (topo && topo->valid) ? topo->big[0] : -1;
+    if (enc->n_threads > 1) {
+        TriPiExecutorConfig ecfg;
+        tripi_executor_config_default(&ecfg);
+        ecfg.n_threads  = enc->n_threads;
+        ecfg.pin_caller = false;
+        int big_cpus[8];
+        if (topo && topo->valid && enc->n_threads <= 8) {
+            for (int i = 0; i < enc->n_threads; i++) big_cpus[i] = topo->big[i];
+            ecfg.cpu_ids = big_cpus;
+        }
+        enc->exec = tripi_executor_create(&ecfg);
     }
 
     char p_qtok[1024], p_t5tok[1024], p_qwen[1024], p_adapt[1024];
@@ -1382,6 +1981,7 @@ TriPiAnimaTextEncoder *tripi_anima_text_load(
 
 void tripi_anima_text_free(TriPiAnimaTextEncoder *enc) {
     if (!enc) return;
+    if (enc->exec) tripi_executor_destroy(enc->exec);
     tripi_hf_tok_free(enc->qwen_tok);
     tripi_hf_tok_free(enc->t5_tok);
     tripi_st_close(enc->qwen_st);
@@ -1418,13 +2018,23 @@ int tripi_anima_qwen3_forward(
     float *proj   = (float *)malloc((size_t)S * QWEN3_DIM * sizeof(float));
     float *gate   = (float *)malloc((size_t)S * QWEN3_FF * sizeof(float));
     float *up     = (float *)malloc((size_t)S * QWEN3_FF * sizeof(float));
-    float *scores = (float *)malloc((size_t)S * sizeof(float));
     float *cos_t  = (float *)malloc((size_t)S * (QWEN3_HD / 2) * sizeof(float));
     float *sin_t  = (float *)malloc((size_t)S * (QWEN3_HD / 2) * sizeof(float));
+#if ANIMA_TEXT_HAS_BFMMLA
+    size_t max_k = (size_t)QWEN3_FF;
+    size_t xpack_bytes = (size_t)((S + 7) / 8) * 4u * (max_k / 4u) * 8u * sizeof(bfloat16_t);
+    void *x_pack = atxt_alloc64(xpack_bytes);
+#else
+    void *x_pack = NULL;
+#endif
 
-    if (!x || !xn || !q || !k || !v || !attn_o || !proj || !gate || !up || !scores || !cos_t || !sin_t) {
+    if (!x || !xn || !q || !k || !v || !attn_o || !proj || !gate || !up || !cos_t || !sin_t
+#if ANIMA_TEXT_HAS_BFMMLA
+        || !x_pack
+#endif
+    ) {
         free(x); free(xn); free(q); free(k); free(v); free(attn_o);
-        free(proj); free(gate); free(up); free(scores); free(cos_t); free(sin_t);
+        free(proj); free(gate); free(up); free(cos_t); free(sin_t); free(x_pack);
         return -1;
     }
 
@@ -1440,19 +2050,19 @@ int tripi_anima_qwen3_forward(
     }
 
     const float scale = 1.0f / sqrtf((float)QWEN3_HD);
-    const int kv_rep = QWEN3_NH / QWEN3_NKV; /* 2 */
 
     for (int l = 0; l < QWEN3_LAYERS; l++) {
         const Qwen3LayerW *lw = &enc->qwen_layers[l];
 
-        for (int t = 0; t < S; t++) {
-            rmsnorm_f32_bf16w(xn + (size_t)t * QWEN3_DIM, x + (size_t)t * QWEN3_DIM,
-                              lw->input_ln, QWEN3_DIM, QWEN3_EPS);
-        }
+        atxt_rmsnorm_rows(enc->exec, xn, x, lw->input_ln, S, QWEN3_DIM, QWEN3_EPS);
 
-        linear_f32_bf16w(q, xn, lw->q_proj, NULL, S, QWEN3_NH * QWEN3_HD,  QWEN3_DIM, enc->n_threads);
-        linear_f32_bf16w(k, xn, lw->k_proj, NULL, S, QWEN3_NKV * QWEN3_HD, QWEN3_DIM, enc->n_threads);
-        linear_f32_bf16w(v, xn, lw->v_proj, NULL, S, QWEN3_NKV * QWEN3_HD, QWEN3_DIM, enc->n_threads);
+        /* Pack xn ONCE and reuse across Q, K, and V projections */
+#if ANIMA_TEXT_HAS_BFMMLA
+        atxt_pack_x_bf16(enc->exec, xn, S, QWEN3_DIM, (bfloat16_t *)x_pack);
+#endif
+        linear_f32_bf16w_prepacked(enc->exec, q, xn, x_pack, lw->q_proj, NULL, S, QWEN3_NH * QWEN3_HD,  QWEN3_DIM);
+        linear_f32_bf16w_prepacked(enc->exec, k, xn, x_pack, lw->k_proj, NULL, S, QWEN3_NKV * QWEN3_HD, QWEN3_DIM);
+        linear_f32_bf16w_prepacked(enc->exec, v, xn, x_pack, lw->v_proj, NULL, S, QWEN3_NKV * QWEN3_HD, QWEN3_DIM);
 
         /* Per-head QK-Norm + RoPE */
         for (int t = 0; t < S; t++) {
@@ -1472,61 +2082,37 @@ int tripi_anima_qwen3_forward(
             apply_rope_rotate_half(kt, QWEN3_NKV, QWEN3_HD, cr, sr);
         }
 
-        /* Causal GQA attention */
-        for (int t = 0; t < S; t++) {
-            for (int h = 0; h < QWEN3_NH; h++) {
-                int kvh = h / kv_rep;
-                const float *qh = q + (size_t)t * (QWEN3_NH * QWEN3_HD) + (size_t)h * QWEN3_HD;
-                float max_s = -1e30f;
-                for (int j = 0; j <= t; j++) {
-                    const float *kh = k + (size_t)j * (QWEN3_NKV * QWEN3_HD) + (size_t)kvh * QWEN3_HD;
-                    float dot = 0.0f;
-                    for (int d = 0; d < QWEN3_HD; d++) dot += qh[d] * kh[d];
-                    float sc = dot * scale;
-                    scores[j] = sc;
-                    if (sc > max_s) max_s = sc;
-                }
-                float sum_e = 0.0f;
-                for (int j = 0; j <= t; j++) {
-                    scores[j] = expf(scores[j] - max_s);
-                    sum_e += scores[j];
-                }
-                float inv_e = 1.0f / sum_e;
-                float *oh = attn_o + (size_t)t * (QWEN3_NH * QWEN3_HD) + (size_t)h * QWEN3_HD;
-                memset(oh, 0, QWEN3_HD * sizeof(float));
-                for (int j = 0; j <= t; j++) {
-                    float w = scores[j] * inv_e;
-                    const float *vh = v + (size_t)j * (QWEN3_NKV * QWEN3_HD) + (size_t)kvh * QWEN3_HD;
-                    for (int d = 0; d < QWEN3_HD; d++) oh[d] += w * vh[d];
-                }
-            }
+        /* Parallel + vectorized causal GQA attention */
+        {
+            AtxtAttnCtx actx = { q, k, v, attn_o, S, S, QWEN3_NH, QWEN3_NKV, QWEN3_HD, 1, scale };
+            if (enc->exec && S * QWEN3_NH >= 32) tripi_executor_dispatch(enc->exec, atxt_attn_worker, &actx);
+            else atxt_attn_worker(0, 1, &actx);
         }
 
-        linear_f32_bf16w(proj, attn_o, lw->o_proj, NULL, S, QWEN3_DIM, QWEN3_NH * QWEN3_HD, enc->n_threads);
-        for (size_t i = 0; i < (size_t)S * QWEN3_DIM; i++) x[i] += proj[i];
+        linear_f32_bf16w(enc->exec, x_pack, proj, attn_o, lw->o_proj, NULL, S, QWEN3_DIM, QWEN3_NH * QWEN3_HD);
+        atxt_add_inplace(x, proj, (size_t)S * QWEN3_DIM);
 
-        /* SwiGLU MLP */
-        for (int t = 0; t < S; t++) {
-            rmsnorm_f32_bf16w(xn + (size_t)t * QWEN3_DIM, x + (size_t)t * QWEN3_DIM,
-                              lw->post_ln, QWEN3_DIM, QWEN3_EPS);
+        /* SwiGLU MLP: pack xn ONCE for gate_proj + up_proj */
+        atxt_rmsnorm_rows(enc->exec, xn, x, lw->post_ln, S, QWEN3_DIM, QWEN3_EPS);
+#if ANIMA_TEXT_HAS_BFMMLA
+        atxt_pack_x_bf16(enc->exec, xn, S, QWEN3_DIM, (bfloat16_t *)x_pack);
+#endif
+        linear_f32_bf16w_prepacked(enc->exec, gate, xn, x_pack, lw->gate_proj, NULL, S, QWEN3_FF, QWEN3_DIM);
+        linear_f32_bf16w_prepacked(enc->exec, up,   xn, x_pack, lw->up_proj,   NULL, S, QWEN3_FF, QWEN3_DIM);
+        {
+            AtxtActCtx sw = { gate, up, (size_t)S * QWEN3_FF, 0 };
+            if (enc->exec && sw.n >= 4096u) tripi_executor_dispatch(enc->exec, atxt_act_worker, &sw);
+            else atxt_act_worker(0, 1, &sw);
         }
-        linear_f32_bf16w(gate, xn, lw->gate_proj, NULL, S, QWEN3_FF, QWEN3_DIM, enc->n_threads);
-        linear_f32_bf16w(up,   xn, lw->up_proj,   NULL, S, QWEN3_FF, QWEN3_DIM, enc->n_threads);
-        for (size_t i = 0; i < (size_t)S * QWEN3_FF; i++) {
-            gate[i] = silu_f32(gate[i]) * up[i];
-        }
-        linear_f32_bf16w(proj, gate, lw->down_proj, NULL, S, QWEN3_DIM, QWEN3_FF, enc->n_threads);
-        for (size_t i = 0; i < (size_t)S * QWEN3_DIM; i++) x[i] += proj[i];
+        linear_f32_bf16w(enc->exec, x_pack, proj, gate, lw->down_proj, NULL, S, QWEN3_DIM, QWEN3_FF);
+        atxt_add_inplace(x, proj, (size_t)S * QWEN3_DIM);
     }
 
     /* Final RMSNorm */
-    for (int t = 0; t < S; t++) {
-        rmsnorm_f32_bf16w(out_hidden + (size_t)t * QWEN3_DIM, x + (size_t)t * QWEN3_DIM,
-                          enc->qwen_norm, QWEN3_DIM, QWEN3_EPS);
-    }
+    atxt_rmsnorm_rows(enc->exec, out_hidden, x, enc->qwen_norm, S, QWEN3_DIM, QWEN3_EPS);
 
     free(x); free(xn); free(q); free(k); free(v); free(attn_o);
-    free(proj); free(gate); free(up); free(scores); free(cos_t); free(sin_t);
+    free(proj); free(gate); free(up); free(cos_t); free(sin_t); free(x_pack);
     return 0;
 }
 
@@ -1535,6 +2121,8 @@ int tripi_anima_qwen3_forward(
  * ========================================================================= */
 
 static void adapter_attn(
+    TriPiExecutor *exec,
+    void *x_pack,
     float *out,              /* [Tq, 1024] */
     const float *x,          /* [Tq, 1024] */
     const float *ctx,        /* [Tk, 1024] */
@@ -1542,12 +2130,23 @@ static void adapter_attn(
     const uint16_t *wq, const uint16_t *wk, const uint16_t *wv, const uint16_t *wo,
     const uint16_t *q_norm, const uint16_t *k_norm,
     const float *cos_t, const float *sin_t,
-    float *q, float *k, float *v, float *attn_o, float *scores,
-    int n_threads
+    float *q, float *k, float *v, float *attn_o
 ) {
-    linear_f32_bf16w(q, x,   wq, NULL, Tq, ADAPTER_DIM, ADAPTER_DIM, n_threads);
-    linear_f32_bf16w(k, ctx, wk, NULL, Tk, ADAPTER_DIM, ADAPTER_DIM, n_threads);
-    linear_f32_bf16w(v, ctx, wv, NULL, Tk, ADAPTER_DIM, ADAPTER_DIM, n_threads);
+    if (x == ctx && Tq == Tk) {
+#if ANIMA_TEXT_HAS_BFMMLA
+        atxt_pack_x_bf16(exec, x, Tq, ADAPTER_DIM, (bfloat16_t *)x_pack);
+#endif
+        linear_f32_bf16w_prepacked(exec, q, x, x_pack, wq, NULL, Tq, ADAPTER_DIM, ADAPTER_DIM);
+        linear_f32_bf16w_prepacked(exec, k, x, x_pack, wk, NULL, Tk, ADAPTER_DIM, ADAPTER_DIM);
+        linear_f32_bf16w_prepacked(exec, v, x, x_pack, wv, NULL, Tk, ADAPTER_DIM, ADAPTER_DIM);
+    } else {
+        linear_f32_bf16w(exec, x_pack, q, x, wq, NULL, Tq, ADAPTER_DIM, ADAPTER_DIM);
+#if ANIMA_TEXT_HAS_BFMMLA
+        atxt_pack_x_bf16(exec, ctx, Tk, ADAPTER_DIM, (bfloat16_t *)x_pack);
+#endif
+        linear_f32_bf16w_prepacked(exec, k, ctx, x_pack, wk, NULL, Tk, ADAPTER_DIM, ADAPTER_DIM);
+        linear_f32_bf16w_prepacked(exec, v, ctx, x_pack, wv, NULL, Tk, ADAPTER_DIM, ADAPTER_DIM);
+    }
 
     for (int t = 0; t < Tq; t++) {
         float *qt = q + (size_t)t * ADAPTER_DIM;
@@ -1571,35 +2170,13 @@ static void adapter_attn(
     }
 
     const float scale = 1.0f / sqrtf((float)ADAPTER_HD);
-    for (int t = 0; t < Tq; t++) {
-        for (int h = 0; h < ADAPTER_NH; h++) {
-            const float *qh = q + (size_t)t * ADAPTER_DIM + (size_t)h * ADAPTER_HD;
-            float max_s = -1e30f;
-            for (int j = 0; j < Tk; j++) {
-                const float *kh = k + (size_t)j * ADAPTER_DIM + (size_t)h * ADAPTER_HD;
-                float dot = 0.0f;
-                for (int d = 0; d < ADAPTER_HD; d++) dot += qh[d] * kh[d];
-                float sc = dot * scale;
-                scores[j] = sc;
-                if (sc > max_s) max_s = sc;
-            }
-            float sum_e = 0.0f;
-            for (int j = 0; j < Tk; j++) {
-                scores[j] = expf(scores[j] - max_s);
-                sum_e += scores[j];
-            }
-            float inv_e = 1.0f / sum_e;
-            float *oh = attn_o + (size_t)t * ADAPTER_DIM + (size_t)h * ADAPTER_HD;
-            memset(oh, 0, ADAPTER_HD * sizeof(float));
-            for (int j = 0; j < Tk; j++) {
-                float w = scores[j] * inv_e;
-                const float *vh = v + (size_t)j * ADAPTER_DIM + (size_t)h * ADAPTER_HD;
-                for (int d = 0; d < ADAPTER_HD; d++) oh[d] += w * vh[d];
-            }
-        }
+    {
+        AtxtAttnCtx actx = { q, k, v, attn_o, Tq, Tk, ADAPTER_NH, ADAPTER_NH, ADAPTER_HD, 0, scale };
+        if (exec && Tq * ADAPTER_NH >= 32) tripi_executor_dispatch(exec, atxt_attn_worker, &actx);
+        else atxt_attn_worker(0, 1, &actx);
     }
 
-    linear_f32_bf16w(out, attn_o, wo, NULL, Tq, ADAPTER_DIM, ADAPTER_DIM, n_threads);
+    linear_f32_bf16w(exec, x_pack, out, attn_o, wo, NULL, Tq, ADAPTER_DIM, ADAPTER_DIM);
 }
 
 int tripi_anima_adapter_forward(
@@ -1624,13 +2201,22 @@ int tripi_anima_adapter_forward(
     float *attn_o = (float *)malloc((size_t)T * ADAPTER_DIM * sizeof(float));
     float *proj   = (float *)malloc((size_t)T * ADAPTER_DIM * sizeof(float));
     float *ff     = (float *)malloc((size_t)T * ADAPTER_FF * sizeof(float));
-    float *scores = (float *)malloc((size_t)max_pos * sizeof(float));
     float *cos_t  = (float *)malloc((size_t)max_pos * (ADAPTER_HD / 2) * sizeof(float));
     float *sin_t  = (float *)malloc((size_t)max_pos * (ADAPTER_HD / 2) * sizeof(float));
+#if ANIMA_TEXT_HAS_BFMMLA
+    size_t xpack_bytes = (size_t)((max_pos + 7) / 8) * 4u * ((size_t)ADAPTER_FF / 4u) * 8u * sizeof(bfloat16_t);
+    void *x_pack = atxt_alloc64(xpack_bytes);
+#else
+    void *x_pack = NULL;
+#endif
 
-    if (!x || !xn || !q || !k || !v || !attn_o || !proj || !ff || !scores || !cos_t || !sin_t) {
+    if (!x || !xn || !q || !k || !v || !attn_o || !proj || !ff || !cos_t || !sin_t
+#if ANIMA_TEXT_HAS_BFMMLA
+        || !x_pack
+#endif
+    ) {
         free(x); free(xn); free(q); free(k); free(v); free(attn_o);
-        free(proj); free(ff); free(scores); free(cos_t); free(sin_t);
+        free(proj); free(ff); free(cos_t); free(sin_t); free(x_pack);
         return -1;
     }
 
@@ -1649,43 +2235,35 @@ int tripi_anima_adapter_forward(
         const AdapterBlockW *bw = &enc->adapter_blocks[l];
 
         /* Self-attention */
-        for (int t = 0; t < T; t++) {
-            rmsnorm_f32_bf16w(xn + (size_t)t * ADAPTER_DIM, x + (size_t)t * ADAPTER_DIM,
-                              bw->norm_sa, ADAPTER_DIM, ADAPTER_EPS);
-        }
-        adapter_attn(proj, xn, xn, T, T, bw->sa_q, bw->sa_k, bw->sa_v, bw->sa_o,
-                     bw->sa_q_norm, bw->sa_k_norm, cos_t, sin_t, q, k, v, attn_o, scores, enc->n_threads);
-        for (size_t i = 0; i < (size_t)T * ADAPTER_DIM; i++) x[i] += proj[i];
+        atxt_rmsnorm_rows(enc->exec, xn, x, bw->norm_sa, T, ADAPTER_DIM, ADAPTER_EPS);
+        adapter_attn(enc->exec, x_pack, proj, xn, xn, T, T, bw->sa_q, bw->sa_k, bw->sa_v, bw->sa_o,
+                     bw->sa_q_norm, bw->sa_k_norm, cos_t, sin_t, q, k, v, attn_o);
+        atxt_add_inplace(x, proj, (size_t)T * ADAPTER_DIM);
 
         /* Cross-attention (queries from x, keys/values from qwen_hidden) */
-        for (int t = 0; t < T; t++) {
-            rmsnorm_f32_bf16w(xn + (size_t)t * ADAPTER_DIM, x + (size_t)t * ADAPTER_DIM,
-                              bw->norm_ca, ADAPTER_DIM, ADAPTER_EPS);
-        }
-        adapter_attn(proj, xn, qwen_hidden, T, S, bw->ca_q, bw->ca_k, bw->ca_v, bw->ca_o,
-                     bw->ca_q_norm, bw->ca_k_norm, cos_t, sin_t, q, k, v, attn_o, scores, enc->n_threads);
-        for (size_t i = 0; i < (size_t)T * ADAPTER_DIM; i++) x[i] += proj[i];
+        atxt_rmsnorm_rows(enc->exec, xn, x, bw->norm_ca, T, ADAPTER_DIM, ADAPTER_EPS);
+        adapter_attn(enc->exec, x_pack, proj, xn, qwen_hidden, T, S, bw->ca_q, bw->ca_k, bw->ca_v, bw->ca_o,
+                     bw->ca_q_norm, bw->ca_k_norm, cos_t, sin_t, q, k, v, attn_o);
+        atxt_add_inplace(x, proj, (size_t)T * ADAPTER_DIM);
 
         /* GELU MLP */
-        for (int t = 0; t < T; t++) {
-            rmsnorm_f32_bf16w(xn + (size_t)t * ADAPTER_DIM, x + (size_t)t * ADAPTER_DIM,
-                              bw->norm_mlp, ADAPTER_DIM, ADAPTER_EPS);
+        atxt_rmsnorm_rows(enc->exec, xn, x, bw->norm_mlp, T, ADAPTER_DIM, ADAPTER_EPS);
+        linear_f32_bf16w(enc->exec, x_pack, ff, xn, bw->mlp0_w, bw->mlp0_b, T, ADAPTER_FF, ADAPTER_DIM);
+        {
+            AtxtActCtx ge = { ff, NULL, (size_t)T * ADAPTER_FF, 1 };
+            if (enc->exec && ge.n >= 4096u) tripi_executor_dispatch(enc->exec, atxt_act_worker, &ge);
+            else atxt_act_worker(0, 1, &ge);
         }
-        linear_f32_bf16w(ff, xn, bw->mlp0_w, bw->mlp0_b, T, ADAPTER_FF, ADAPTER_DIM, enc->n_threads);
-        for (size_t i = 0; i < (size_t)T * ADAPTER_FF; i++) ff[i] = gelu_exact_f32(ff[i]);
-        linear_f32_bf16w(proj, ff, bw->mlp2_w, bw->mlp2_b, T, ADAPTER_DIM, ADAPTER_FF, enc->n_threads);
-        for (size_t i = 0; i < (size_t)T * ADAPTER_DIM; i++) x[i] += proj[i];
+        linear_f32_bf16w(enc->exec, x_pack, proj, ff, bw->mlp2_w, bw->mlp2_b, T, ADAPTER_DIM, ADAPTER_FF);
+        atxt_add_inplace(x, proj, (size_t)T * ADAPTER_DIM);
     }
 
     /* Final out_proj + RMSNorm */
-    linear_f32_bf16w(proj, x, enc->adapter_out_w, enc->adapter_out_b, T, ADAPTER_DIM, ADAPTER_DIM, enc->n_threads);
-    for (int t = 0; t < T; t++) {
-        rmsnorm_f32_bf16w(out_adapted + (size_t)t * ADAPTER_DIM, proj + (size_t)t * ADAPTER_DIM,
-                          enc->adapter_norm, ADAPTER_DIM, ADAPTER_EPS);
-    }
+    linear_f32_bf16w(enc->exec, x_pack, proj, x, enc->adapter_out_w, enc->adapter_out_b, T, ADAPTER_DIM, ADAPTER_DIM);
+    atxt_rmsnorm_rows(enc->exec, out_adapted, proj, enc->adapter_norm, T, ADAPTER_DIM, ADAPTER_EPS);
 
     free(x); free(xn); free(q); free(k); free(v); free(attn_o);
-    free(proj); free(ff); free(scores); free(cos_t); free(sin_t);
+    free(proj); free(ff); free(cos_t); free(sin_t); free(x_pack);
     return 0;
 }
 
@@ -1702,7 +2280,7 @@ static bool is_blank_prompt(const char *s) {
     return true;
 }
 
-int tripi_anima_text_encode(
+static int atxt_encode_impl(
     TriPiAnimaTextEncoder *enc,
     const char *prompt,
     float *out_embeds_512x1024,
@@ -1760,4 +2338,20 @@ int tripi_anima_text_encode(
     }
     if (out_n_tokens) *out_n_tokens = nt;
     return 0;
+}
+
+int tripi_anima_text_encode(
+    TriPiAnimaTextEncoder *enc,
+    const char *prompt,
+    float *out_embeds_512x1024,
+    int *out_n_tokens,
+    char *err,
+    size_t err_cap
+) {
+    TriPiExecAffGuard aff;
+    memset(&aff, 0, sizeof(aff));
+    if (enc && enc->caller_cpu >= 0) tripi_executor_aff_guard_enter(enc->caller_cpu, &aff);
+    int rc = atxt_encode_impl(enc, prompt, out_embeds_512x1024, out_n_tokens, err, err_cap);
+    if (aff.active) tripi_executor_aff_guard_leave(&aff);
+    return rc;
 }

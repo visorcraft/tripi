@@ -124,9 +124,14 @@ void           tripi_npu_anima_reset_stats(TriPiNpuAnima *npu);
 int            tripi_npu_anima_is_quarantined(const TriPiNpuAnima *npu);
 int            tripi_npu_anima_last_error(const TriPiNpuAnima *npu);
 
+#define TRIPI_ANIMA_NPU_FLAG_X_CLEANED (1 << 0)
+
 int    tripi_npu_anima_prefetch_async(TriPiNpuAnima *npu, int layer);
 int    tripi_npu_anima_submit_async(TriPiNpuAnima *npu, int layer, int mat_idx, int tile_m);
+int    tripi_npu_anima_submit_async_ex(TriPiNpuAnima *npu, int layer, int mat_idx,
+                                       int tile_m, int valid_m, int flags);
 double tripi_npu_anima_wait(TriPiNpuAnima *npu);
+double tripi_npu_anima_wait_ex(TriPiNpuAnima *npu, int skip_inval);
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC visibility pop
