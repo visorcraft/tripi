@@ -2,6 +2,16 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [3.2.1] - 2027-01-02
+
+### Performance
+- **Anima-Gem-2.9B Tiers 1-3 & Cortex-A720 / Zhouyi V3 NPU Polish (`csrc/tripi_anima_npu.{h,c}`, `csrc/tripi_anima_dit.c`, `csrc/tripi_anima_text.c`, `csrc/tripi_anima_vae.c`, `tests/host/test_anima_wan21_opt_unit.c`):**
+  - Added O(1) NPU `graph_lut` dispatch, `TRIPI_ANIMA_NPU_MODE=auto|on|off` auto-gating (eliminating low-share Q8 sync-tile overhead while preserving full NPU Q4_t and opt-in Q8 acceleration), parallel cache maintenance + whole-M Q4_t prequant, zero-spill `8x8` BFMMLA/Q4_t M-panel microkernels, 2D-blocked Flash attention (`BQ=32, BK=64` BFMMLA + FP32) with pre-transposed V, Cortex-A720 big-core pinning, persistent `TriPiExecutor` for the Qwen3 + Adapter text encoder, and 2D-blocked parallel VAE mid-attention + L1-hot direct BF16 conv packing.
+  - Accelerated CIX P1 `anima-gem-2.9b-cpu-q8` (`512x512`: `18.88 -> 12.39 s/step`, `1.523x`; `896x1152`: `136.15 -> 64.39 s/step`, `2.114x`; text encode `4.751x`), `anima-gem-2.9b-accel-q8` (`1.739x` / `2.274x`), `anima-gem-2.9b-accel-q4` (`512x512`: `19.45 -> 10.58 s/step`, `1.838x`; `896x1152`: `138.78 -> 58.42 s/step`, `2.376x` with `0` fallbacks at `3.62 GiB` HWM), and `anima-edit` (`84.99 -> 54.67 s`, `1.555x`) at `53.37 dB` PSNR (`cos=0.999949`).
+- **Wan 2.1 1.3B Text-to-Video Tiers 1-3 (`csrc/tripi_wan21.c`, `csrc/tripi_wan21_vae.c`, `tests/host/test_wan21_unit.c`, `tests/host/run_anima_wan21_opt_unit.sh`):**
+  - Added 3-level `(MC=32, NC=32, KC=1024)` L2-blocked zero-spill `8x8` BFMMLA, persistent `WanDitWorkspace`, pre-transposed head-major `WanCrossKvCache`, 2D-blocked Flash SDPA, `B=2` batched CFG (`TRIPI_WAN21_BATCH_CFG`), parallel tiled UMT5 attention, single-dispatch fused causal Conv3d with L1-hot 1x1/3x3 packing, and parallel 2D-blocked 3D VAE mid-attention.
+  - Accelerated CIX P1 `wan21-1.3b-t2v` (`256x160x5f`, 4 steps) E2E from `52.03 s` to `22.38 s` (`2.325x`, `-29.65 s`: UMT5 `2.283x`, DiT `2.519x`, Causal 3D VAE `1.476x`) at `48.40 dB` PSNR (`cos=0.999954`).
+
 ## [3.2.0] - 2027-01-02
 
 ### Added
