@@ -4,6 +4,9 @@
  *                      byte-derived geometry, immutable trusted provenance metadata,
  *                      and a synchronized secondary index for automatic document routing (R4).
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "tripi_mkkv_cache.h"
 #include "tripi_hash.h"
 
@@ -2786,8 +2789,16 @@ static int open_confined_parent_dirfd(const char *base_dir,
         size_t rplen = strlen(real_parent);
         while (rplen > 1u && real_parent[rplen - 1u] == '/') rplen--;
         /* Walk canonical real_parent component-by-component from "/" with O_NOFOLLOW
+         * using traverse-only O_PATH/O_SEARCH flags (so execute-only 0711 ancestors work)
          * to close any post-realpath symlink-swap race before opening base_leaf. */
-        int parent_fd = open("/", dflags);
+#if defined(O_PATH)
+        int walk_flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#elif defined(O_SEARCH)
+        int walk_flags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+        int walk_flags = dflags;
+#endif
+        int parent_fd = open("/", walk_flags);
         if (parent_fd < 0) {
             free(real_parent);
             cache_set_err(err, err_cap, "failed to open root directory safely");
@@ -2811,11 +2822,15 @@ static int open_confined_parent_dirfd(const char *base_dir,
             char pcomp[256];
             memcpy(pcomp, rp, rseg);
             pcomp[rseg] = '\0';
-            int next_pfd = openat(parent_fd, pcomp, dflags);
+            int next_pfd = openat(parent_fd, pcomp, walk_flags);
+            int open_err = errno;
             close(parent_fd);
             if (next_pfd < 0) {
                 free(real_parent);
-                cache_set_err(err, err_cap, "base_dir parent component rejected by O_NOFOLLOW");
+                cache_set_err(err, err_cap,
+                              (open_err == ELOOP)
+                                  ? "base_dir parent component rejected by O_NOFOLLOW"
+                                  : "failed to traverse base_dir parent directory");
                 return -1;
             }
             parent_fd = next_pfd;

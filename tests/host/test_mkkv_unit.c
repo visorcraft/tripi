@@ -3924,6 +3924,18 @@ static void test_cross_engine_parity_fixes(void) {
                pst.file_read_count == 0u && pst.hash_count == 0u);
         tripi_mkkv_cache_hydrated_release(cache, hp2);
 
+        /* Execute-only (0111, traverse-only) ancestor directory MUST still traverse cleanly via O_PATH */
+        if (geteuid() != 0) {
+            assert(chmod(real_parent, 0111) == 0);
+            int trc = tripi_mkkv_cache_get_or_hydrate_path(
+                cache, "t-2bc", sub_base, "bundle.mkkv",
+                0, 0, 128, 1e6, NULL, NULL,
+                &hp2, &was_hit, &pst, err, sizeof(err));
+            assert(chmod(real_parent, 0700) == 0);
+            assert(trc == 0 && hp2 == hp1 && was_hit && pst.hydrated_fast_path_hit);
+            tripi_mkkv_cache_hydrated_release(cache, hp2);
+        }
+
         /* 2b: Fail-closed strict_disk_reverify env parsing (invalid/empty/conflict rejected; 1/true forces reread) */
         const char *bad_strict[] = { "", "maybe", "2", "yes_please" };
         for (size_t i = 0u; i < sizeof(bad_strict) / sizeof(bad_strict[0]); i++) {
