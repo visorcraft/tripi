@@ -225,6 +225,20 @@ TriPiHybridStatus tripi_hybrid_envelope_parse(const uint8_t *body,
         hs_set_err(err, err_cap, "n_pos exceeds tmax");
         return TRIPI_HYBRID_ERR_INVALID;
     }
+    if (env.version == (uint16_t)TRIPI_HYBRID_VERSION_V3) {
+        if (env.family != TRIPI_HYBRID_FAMILY_QWEN4) {
+            hs_set_err(err, err_cap, "version 3 is only supported for MHSP pages");
+            return TRIPI_HYBRID_ERR_INVALID;
+        }
+        if (env.header_bytes != TRIPI_HYBRID_MHSP_V3_HEADER_BYTES) {
+            hs_set_err(err, err_cap, "MHSP v3 header_bytes must be 272");
+            return TRIPI_HYBRID_ERR_INVALID;
+        }
+        if (tripi_hybrid_mhsp_v3_parse_mm_ext(body + TRIPI_HYBRID_MHSP_MM_EXT_OFFSET,
+                                              env.n_pos, env.tmax, &env.mm_meta, err, err_cap) != 0) {
+            return TRIPI_HYBRID_ERR_INVALID;
+        }
+    }
 
     *out = env;
     return TRIPI_HYBRID_OK;
@@ -549,6 +563,7 @@ static void hs_fill_info_locked(const TriPiHybridCache *cache,
     out->revocation_gen = cache ? cache->revocation_gen : 0u;
     out->lease_count    = e->lease_count;
     out->active_refs    = (e->refcount > 0) ? (uint32_t)e->refcount : 0u;
+    out->mm_meta        = e->env.mm_meta;
 }
 
 static void hs_count_tenant_locked(const TriPiHybridCache *cache,
@@ -613,19 +628,20 @@ static bool hs_evict_one_lru_locked(TriPiHybridCache *cache,
     return true;
 }
 
-TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
-                                            const char *tenant_id,
-                                            const char *handle,
-                                            const uint8_t *body,
-                                            size_t body_len,
-                                            TriPiHybridFamily route_family,
-                                            const TriPiHybridFingerprintPolicy *policy,
-                                            bool acquire_lease,
-                                            bool allow_lru_evict,
-                                            TriPiHybridPageInfo *out_info,
-                                            bool *out_reused,
-                                            char *err,
-                                            size_t err_cap) {
+static TriPiHybridStatus hs_cache_put_core(TriPiHybridCache *cache,
+                                           const char *tenant_id,
+                                           const char *handle,
+                                           const uint8_t *body,
+                                           size_t body_len,
+                                           TriPiHybridFamily route_family,
+                                           const TriPiHybridFingerprintPolicy *policy,
+                                           bool acquire_lease,
+                                           bool renew_lease,
+                                           bool allow_lru_evict,
+                                           TriPiHybridPageInfo *out_info,
+                                           bool *out_reused,
+                                           char *err,
+                                           size_t err_cap) {
     if (out_reused) *out_reused = false;
     if (!cache) {
         hs_set_err(err, err_cap, "hybrid cache is not initialized");
@@ -661,21 +677,29 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
     if (existing) {
         if (existing->len == body_len && memcmp(existing->blob, body, body_len) == 0) {
             if (acquire_lease) {
-                if (existing->lease_count == UINT32_MAX) {
-                    pthread_mutex_unlock(&cache->mu);
-                    hs_set_err(err, err_cap, "hybrid handle lease count overflow");
-                    return TRIPI_HYBRID_ERR_FULL;
+                if (renew_lease && existing->lease_count >= 1u) {
+                    /* Idempotent lease renew: refresh TTL/LRU without incrementing lease_count. */
+                    existing->lease_touched_ms = hs_now_ms();
+                } else {
+                    if (existing->lease_count == UINT32_MAX) {
+                        pthread_mutex_unlock(&cache->mu);
+                        hs_set_err(err, err_cap, "hybrid handle lease count overflow");
+                        return TRIPI_HYBRID_ERR_FULL;
+                    }
+                    existing->lease_count      += 1u;
+                    existing->lease_touched_ms  = hs_now_ms();
+                    cache->total_leases        += 1u;
                 }
-                existing->lease_count      += 1u;
-                existing->lease_touched_ms  = hs_now_ms();
-                cache->total_leases        += 1u;
+            } else if (renew_lease && existing->lease_count >= 1u) {
+                /* Renew TTL on already-leased resident entry without acquiring a new lease. */
+                existing->lease_touched_ms = hs_now_ms();
             }
             existing->lru_seq = ++cache->lru_clock;
             cache->idempotent_reuses += 1u;
             if (out_reused) *out_reused = true;
             hs_fill_info_locked(cache, existing, out_info);
             pthread_mutex_unlock(&cache->mu);
-            return TRIPI_HYBRID_OK; /* idempotent re-put (with optional lease attach) */
+            return TRIPI_HYBRID_OK; /* idempotent re-put (with optional lease attach/renew) */
         }
         pthread_mutex_unlock(&cache->mu);
         hs_set_err(err, err_cap, "handle already bound to different page bytes");
@@ -754,8 +778,8 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
             te -= 1u;
             tb -= (before_b - cache->bytes);
         }
-        /* 2a. When acquiring a lease, evict requesting tenant's OWN unleased entries first
-         *     before considering cross-tenant unleased eviction. */
+        /* 2a. When acquiring a lease, evict requesting tenant's OWN unleased entries
+         *     first before considering cross-tenant unleased eviction. */
         if (acquire_lease) {
             while (cache->entries >= cache->max_entries ||
                    hs_exceeds_byte_cap2(cache->bytes, cache->retired_bytes, body_len, cache->max_bytes)) {
@@ -811,6 +835,40 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
     return TRIPI_HYBRID_OK;
 }
 
+TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
+                                            const char *tenant_id,
+                                            const char *handle,
+                                            const uint8_t *body,
+                                            size_t body_len,
+                                            TriPiHybridFamily route_family,
+                                            const TriPiHybridFingerprintPolicy *policy,
+                                            bool acquire_lease,
+                                            bool allow_lru_evict,
+                                            TriPiHybridPageInfo *out_info,
+                                            bool *out_reused,
+                                            char *err,
+                                            size_t err_cap) {
+    return hs_cache_put_core(cache, tenant_id, handle, body, body_len, route_family, policy,
+                             acquire_lease, false, allow_lru_evict, out_info, out_reused, err, err_cap);
+}
+
+TriPiHybridStatus tripi_hybrid_cache_put_renew(TriPiHybridCache *cache,
+                                               const char *tenant_id,
+                                               const char *handle,
+                                               const uint8_t *body,
+                                               size_t body_len,
+                                               TriPiHybridFamily route_family,
+                                               const TriPiHybridFingerprintPolicy *policy,
+                                               bool acquire_lease,
+                                               bool allow_lru_evict,
+                                               TriPiHybridPageInfo *out_info,
+                                               bool *out_reused,
+                                               char *err,
+                                               size_t err_cap) {
+    return hs_cache_put_core(cache, tenant_id, handle, body, body_len, route_family, policy,
+                             acquire_lease, true, allow_lru_evict, out_info, out_reused, err, err_cap);
+}
+
 TriPiHybridStatus tripi_hybrid_cache_put(TriPiHybridCache *cache,
                                          const char *tenant_id,
                                          const char *handle,
@@ -826,14 +884,15 @@ TriPiHybridStatus tripi_hybrid_cache_put(TriPiHybridCache *cache,
                                      out_info, NULL, err, err_cap);
 }
 
-TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
-                                                   const char *tenant_id,
-                                                   const char *handle,
-                                                   TriPiHybridFamily route_family,
-                                                   const TriPiHybridFingerprintPolicy *policy,
-                                                   TriPiHybridPageInfo *out_info,
-                                                   char *err,
-                                                   size_t err_cap) {
+static TriPiHybridStatus hs_lease_touch_core(TriPiHybridCache *cache,
+                                             const char *tenant_id,
+                                             const char *handle,
+                                             TriPiHybridFamily route_family,
+                                             const TriPiHybridFingerprintPolicy *policy,
+                                             bool idempotent_renew,
+                                             TriPiHybridPageInfo *out_info,
+                                             char *err,
+                                             size_t err_cap) {
     if (!cache) {
         hs_set_err(err, err_cap, "hybrid cache is not initialized");
         return TRIPI_HYBRID_ERR_INVALID;
@@ -894,20 +953,49 @@ TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
         hs_set_err(err, err_cap, "resident page fingerprint does not match the served model/adapter");
         return TRIPI_HYBRID_ERR_FINGERPRINT;
     }
-    if (e->lease_count == UINT32_MAX) {
-        pthread_mutex_unlock(&cache->mu);
-        hs_set_err(err, err_cap, "hybrid handle lease count overflow");
-        return TRIPI_HYBRID_ERR_FULL;
+    if (idempotent_renew && e->lease_count >= 1u) {
+        /* Idempotent renewal: refresh TTL + LRU without incrementing lease_count. */
+        e->lease_touched_ms = hs_now_ms();
+    } else {
+        if (e->lease_count == UINT32_MAX) {
+            pthread_mutex_unlock(&cache->mu);
+            hs_set_err(err, err_cap, "hybrid handle lease count overflow");
+            return TRIPI_HYBRID_ERR_FULL;
+        }
+        e->lease_count      += 1u;
+        e->lease_touched_ms  = hs_now_ms();
+        cache->total_leases += 1u;
     }
-    e->lease_count          += 1u;
-    e->lease_touched_ms      = hs_now_ms();
     e->lru_seq               = ++cache->lru_clock;
-    cache->total_leases     += 1u;
     cache->hits             += 1u;
     cache->idempotent_reuses += 1u;
     hs_fill_info_locked(cache, e, out_info);
     pthread_mutex_unlock(&cache->mu);
     return TRIPI_HYBRID_OK;
+}
+
+TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
+                                                   const char *tenant_id,
+                                                   const char *handle,
+                                                   TriPiHybridFamily route_family,
+                                                   const TriPiHybridFingerprintPolicy *policy,
+                                                   TriPiHybridPageInfo *out_info,
+                                                   char *err,
+                                                   size_t err_cap) {
+    return hs_lease_touch_core(cache, tenant_id, handle, route_family, policy,
+                               false, out_info, err, err_cap);
+}
+
+TriPiHybridStatus tripi_hybrid_cache_lease_renew(TriPiHybridCache *cache,
+                                                 const char *tenant_id,
+                                                 const char *handle,
+                                                 TriPiHybridFamily route_family,
+                                                 const TriPiHybridFingerprintPolicy *policy,
+                                                 TriPiHybridPageInfo *out_info,
+                                                 char *err,
+                                                 size_t err_cap) {
+    return hs_lease_touch_core(cache, tenant_id, handle, route_family, policy,
+                               true, out_info, err, err_cap);
 }
 
 bool tripi_hybrid_cache_get(TriPiHybridCache *cache,

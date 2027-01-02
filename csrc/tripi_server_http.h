@@ -200,6 +200,10 @@ typedef struct {
     bool     has_hybrid_revoke_hdr;
     bool     hybrid_revoke_hdr_dup;
     bool     hybrid_revoke_hdr_truncated;
+    char     hybrid_renew_hdr[16];
+    bool     has_hybrid_renew_hdr;
+    bool     hybrid_renew_hdr_dup;
+    bool     hybrid_renew_hdr_truncated;
 
     /* Strict Origin & CORS preflight header anomaly flags (cleared in tripi_http_req_free). */
     bool     has_origin;

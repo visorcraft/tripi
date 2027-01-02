@@ -34,6 +34,8 @@ extern __typeof__(tripi_v4_moe_supports_mhsp)         tripi_v4_moe_supports_mhsp
 extern __typeof__(tripi_v4_moe_mhsp_record_tokens)    tripi_v4_moe_mhsp_record_tokens    __attribute__((weak));
 extern __typeof__(tripi_v4_moe_mhsp_size_ex)          tripi_v4_moe_mhsp_size_ex          __attribute__((weak));
 extern __typeof__(tripi_v4_moe_mhsp_serialize_ex)     tripi_v4_moe_mhsp_serialize_ex     __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_size_v3)          tripi_v4_moe_mhsp_size_v3          __attribute__((weak));
+extern __typeof__(tripi_v4_moe_mhsp_serialize_v3)     tripi_v4_moe_mhsp_serialize_v3     __attribute__((weak));
 extern __typeof__(tripi_v4_moe_mhsp_validate)         tripi_v4_moe_mhsp_validate         __attribute__((weak));
 extern __typeof__(tripi_v4_moe_mhsp_restore)          tripi_v4_moe_mhsp_restore          __attribute__((weak));
 extern __typeof__(tripi_v4_moe_mhsp_restore_qsa_only) tripi_v4_moe_mhsp_restore_qsa_only __attribute__((weak));
@@ -1003,6 +1005,50 @@ int tripi_engine_q4_mhsp_serialize(struct TriPiEngine *eng,
     return tripi_engine_q4_mhsp_serialize_ex(eng, n_pos, TRIPI_HYBRID_RECURRENT_FP32,
                                              model_fp, tok_fp, adapter_fp_opt, prefix_sha_opt,
                                              out_buf, out_cap, out_len, NULL, 0u);
+}
+
+size_t tripi_engine_q4_mhsp_size_v3(struct TriPiEngine *eng,
+                                    int n_pos,
+                                    TriPiHybridRecurrentQuant rq,
+                                    const TriPiHybridMmMeta *mm_ext) {
+    if (!eng || n_pos <= 0 || !mm_ext) return 0u;
+    if (eng_moe_supports_mhsp(eng)) {
+        return tripi_v4_moe_mhsp_size_v3 ? tripi_v4_moe_mhsp_size_v3(eng->v4_moe, n_pos, rq, mm_ext) : 0u;
+    }
+    return 0u;
+}
+
+int tripi_engine_q4_mhsp_serialize_v3(struct TriPiEngine *eng,
+                                      int n_pos,
+                                      TriPiHybridRecurrentQuant rq,
+                                      const TriPiHybridMmMeta *mm_ext,
+                                      const uint8_t model_fp[32],
+                                      const uint8_t tok_fp[32],
+                                      const uint8_t adapter_fp_opt[32],
+                                      const uint8_t prefix_sha_opt[32],
+                                      uint8_t *out_buf,
+                                      size_t out_cap,
+                                      size_t *out_len,
+                                      char *err,
+                                      size_t err_cap) {
+    if (out_len) *out_len = 0u;
+    if (err && err_cap > 0u) err[0] = '\0';
+    if (!eng || !out_buf || out_cap == 0u || !model_fp || !tok_fp || !mm_ext || n_pos <= 0) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3: invalid argument");
+        return TRIPI_OPS_ERR_INVAL;
+    }
+    if (eng_moe_supports_mhsp(eng)) {
+        if (!tripi_v4_moe_mhsp_serialize_v3) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3: v4_moe codec unavailable");
+            return TRIPI_OPS_ERR_UNSUPPORTED;
+        }
+        int rc = tripi_v4_moe_mhsp_serialize_v3(eng->v4_moe, n_pos, rq, mm_ext,
+                                                model_fp, tok_fp, adapter_fp_opt, prefix_sha_opt,
+                                                out_buf, out_cap, out_len, err, err_cap);
+        return rc == 0 ? TRIPI_OPS_OK : TRIPI_OPS_ERR_BACKEND;
+    }
+    if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3: model does not support multimodal hybrid pages");
+    return TRIPI_OPS_ERR_UNSUPPORTED;
 }
 
 int tripi_engine_q4_mhsp_validate(struct TriPiEngine *eng,
@@ -3756,7 +3802,7 @@ int tripi_engine_set_mrope(TriPiEngine *eng, const int32_t *pos_3xn, int n_pos,
     if (eng->info.family == TRIPI_FAMILY_MOE && eng->v4_moe && tripi_v4_moe_set_mrope) {
         return tripi_v4_moe_set_mrope(eng->v4_moe, pos_3xn, n_pos, rope_delta, sec);
     }
-    if (!pos_3xn || n_pos <= 0) return 0;
+    if (!pos_3xn && n_pos == 0 && !sec && rope_delta == 0) return 0;
     return -1;
 }
 

@@ -46,6 +46,7 @@ typedef struct {
 typedef struct {
     TriPiHybridEnvelope       env;
     TriPiHybridRecurrentQuant rquant;
+    TriPiHybridMmMeta         mm_ext;
     TriPiQ4MhspGeometry       geom;
     MhspSizes                 sz;
     uint64_t                  gdn_wire_bytes;
@@ -384,6 +385,21 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
         mhsp_err(err, cap, "implausible per-layer row count");
         return -1;
     }
+    const bool is_v3 = src->mm_ext.present;
+    if (is_v3) {
+        if (tripi_hybrid_mhsp_v3_validate_mm_meta(&src->mm_ext, src->n_pos, src->tmax, err, cap) != 0) {
+            return -1;
+        }
+        if ((src->mm_ext.mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE) != 0u) {
+            uint32_t sec_sum = (uint32_t)src->mm_ext.mrope_sec[0] +
+                               (uint32_t)src->mm_ext.mrope_sec[1] +
+                               (uint32_t)src->mm_ext.mrope_sec[2];
+            if (sec_sum > src->geom.head_dim / 2u) {
+                mhsp_err(err, cap, "MHSP v3 mrope_sec sum exceeds head_dim / 2");
+                return -1;
+            }
+        }
+    }
 
     uint64_t gdn_wire = 0u, gdn_v1 = 0u;
     if (tripi_hybrid_recurrent_wire_bytes(sz->gdn_elems, rq, &gdn_wire) != 0 ||
@@ -510,8 +526,10 @@ static int mhsp_view_check(const TriPiQ4MhspView *src, TriPiHybridRecurrentQuant
         tripi_hybrid_resolve_max_decoded_bytes(&max_decoded, err, cap) != 0) {
         return -1;
     }
-    uint64_t total = (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
-    uint64_t expanded_total = (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
+    const uint64_t hdr_bytes = is_v3 ? (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES_V3
+                                     : (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
+    uint64_t total = hdr_bytes;
+    uint64_t expanded_total = hdr_bytes;
     if (mhsp_add(total, payload, &total) != 0 ||
         mhsp_add(expanded_total, expanded_payload, &expanded_total) != 0) goto overflow;
     if (tripi_hybrid_check_blob_cap(total, max_blob, "MHSP", err, cap) != 0) {
@@ -573,14 +591,17 @@ int tripi_q4_mhsp_serialize_ex(const TriPiQ4MhspView *src,
         return -1;
     }
 
-    const uint64_t payload_bytes = total - (uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES;
+    const bool     is_v3 = src->mm_ext.present;
+    const uint32_t hdr_bytes = is_v3 ? TRIPI_Q4_MHSP_HEADER_BYTES_V3 : TRIPI_Q4_MHSP_HEADER_BYTES;
+    const uint16_t version   = is_v3 ? (uint16_t)TRIPI_HYBRID_VERSION_V3 : tripi_hybrid_recurrent_version(rq);
+    const uint64_t payload_bytes = total - (uint64_t)hdr_bytes;
     uint8_t *p = buf;
 
     /* Common envelope: magic, version, flags, sizes, positions, fingerprints. */
     memcpy(p, "MHSP", 4u);
-    mhsp_wr_u16(p + 4, tripi_hybrid_recurrent_version(rq));
+    mhsp_wr_u16(p + 4, version);
     mhsp_wr_u16(p + 6, tripi_hybrid_recurrent_flags(rq));
-    mhsp_wr_u32(p + 8, (uint32_t)TRIPI_Q4_MHSP_HEADER_BYTES);
+    mhsp_wr_u32(p + 8, hdr_bytes);
     mhsp_wr_u32(p + 12, (uint32_t)payload_bytes);
     mhsp_wr_u32(p + 16, src->n_pos);
     mhsp_wr_u32(p + 20, src->tmax);
@@ -605,6 +626,12 @@ int tripi_q4_mhsp_serialize_ex(const TriPiQ4MhspView *src,
     p[2] = 0u; /* enable_thinking */
     p[3] = 0u; /* reserved */
     p += 4;
+
+    /* Additive MHSP v3 multimodal extension block [228..272). */
+    if (is_v3) {
+        tripi_hybrid_mhsp_v3_write_mm_ext(&src->mm_ext, p);
+        p += TRIPI_Q4_MHSP_MM_EXT_BYTES;
+    }
 
     /* 1. per-layer table */
     for (uint32_t i = 0u; i < src->n_rows; i++) {
@@ -739,10 +766,13 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
     if (tripi_hybrid_envelope_recurrent_quant(pg->env.version, pg->env.flags, &pg->rquant, err, cap) != 0) {
         return -1;
     }
-    if (pg->env.header_bytes != TRIPI_Q4_MHSP_HEADER_BYTES) {
-        mhsp_err(err, cap, "header_bytes must be 228");
+    const bool     is_v3 = (pg->env.version == (uint16_t)TRIPI_HYBRID_VERSION_V3);
+    const uint32_t expect_hdr_bytes = is_v3 ? TRIPI_Q4_MHSP_HEADER_BYTES_V3 : TRIPI_Q4_MHSP_HEADER_BYTES;
+    if (pg->env.header_bytes != expect_hdr_bytes) {
+        mhsp_err(err, cap, is_v3 ? "MHSP v3 header_bytes must be 272" : "header_bytes must be 228");
         return -1;
     }
+    pg->mm_ext = pg->env.mm_meta;
     if (pg->env.n_pos == 0u || pg->env.tmax == 0u || pg->env.n_pos > pg->env.tmax) {
         mhsp_err(err, cap, "n_pos must be within [1, tmax]");
         return -1;
@@ -799,6 +829,23 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         mhsp_err(err, cap, "page adapter fingerprint mismatch");
         return -1;
     }
+    if (is_v3 && (pg->mm_ext.mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE) != 0u) {
+        uint32_t sec_sum = (uint32_t)pg->mm_ext.mrope_sec[0] +
+                           (uint32_t)pg->mm_ext.mrope_sec[1] +
+                           (uint32_t)pg->mm_ext.mrope_sec[2];
+        if (sec_sum > g.head_dim / 2u) {
+            mhsp_err(err, cap, "MHSP v3 mrope_sec sum exceeds head_dim / 2");
+            return -1;
+        }
+        if (expect->check_mrope_sec) {
+            if (pg->mm_ext.mrope_sec[0] != expect->expected_mrope_sec[0] ||
+                pg->mm_ext.mrope_sec[1] != expect->expected_mrope_sec[1] ||
+                pg->mm_ext.mrope_sec[2] != expect->expected_mrope_sec[2]) {
+                mhsp_err(err, cap, "MHSP v3 mrope_sec does not match served model rope.dimension_sections");
+                return -1;
+            }
+        }
+    }
 
     const uint64_t n_rows64 = (uint64_t)g.n_layers + (uint64_t)g.has_mtp;
     if (n_rows64 == 0u || n_rows64 > 4096u) {
@@ -807,8 +854,8 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
     }
     pg->n_rows = (uint32_t)n_rows64;
 
-    MhspReader r = { page + TRIPI_Q4_MHSP_HEADER_BYTES,
-                     (size_t)(len - TRIPI_Q4_MHSP_HEADER_BYTES), 0u };
+    MhspReader r = { page + expect_hdr_bytes,
+                     (size_t)(len - expect_hdr_bytes), 0u };
 
     pg->rows = (MhspRow *)calloc((size_t)pg->n_rows, sizeof(MhspRow));
     if (!pg->rows) {
@@ -838,6 +885,10 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
                            row->n_pool, row->reserved, pg->env.n_pos, &g, err, cap) != 0) goto fail;
         if (expect->layer_types && expect->layer_types[i] != row->layer_type) {
             mhsp_err(err, cap, "row layer_type does not match the served model");
+            goto fail;
+        }
+        if (expect->expected_presence && expect->expected_presence[i] != row->presence) {
+            mhsp_err(err, cap, "row presence does not match the served model");
             goto fail;
         }
         if (row->layer_type == TRIPI_Q4_MHSP_LAYER_TYPE_QSA) qsa_rows++;
@@ -897,7 +948,7 @@ static int mhsp_parse(const uint8_t *page, size_t len, const TriPiQ4MhspExpect *
         goto fail;
     }
     uint64_t exp_total_v1 = 0u;
-    if (mhsp_add((uint64_t)TRIPI_Q4_MHSP_HEADER_BYTES, exp_v1, &exp_total_v1) != 0) {
+    if (mhsp_add((uint64_t)expect_hdr_bytes, exp_v1, &exp_total_v1) != 0) {
         mhsp_err(err, cap, "MHSP expanded size overflow");
         goto fail;
     }
@@ -1168,10 +1219,11 @@ int tripi_q4_mhsp_restore(const uint8_t *page, size_t len, const TriPiQ4MhspExpe
     for (uint32_t i = pg.env.n_pos; i < dst->kv_cap; i++) dst->tok_hist[i] = -1;
     mhsp_get_f32_span(dst->last_h_nextn, pg.nextn, pg.sz.nextn_elems);
 
-    dst->geom   = pg.geom;
-    dst->n_pos  = pg.env.n_pos;
-    dst->tmax   = pg.env.tmax;
+    dst->geom    = pg.geom;
+    dst->n_pos   = pg.env.n_pos;
+    dst->tmax    = pg.env.tmax;
     dst->mtp_pos = pg.env.n_pos;
+    dst->mm_ext  = pg.mm_ext;
     memcpy(dst->model_fingerprint, pg.env.model_fingerprint, TRIPI_SHA256_BYTES);
     memcpy(dst->tokenizer_fingerprint, pg.env.tokenizer_fingerprint, TRIPI_SHA256_BYTES);
     memcpy(dst->adapter_fingerprint, pg.env.adapter_fingerprint, TRIPI_SHA256_BYTES);
@@ -1231,11 +1283,79 @@ int tripi_q4_mhsp_restore_qsa_only(const uint8_t *page, size_t len,
     dst->n_pos   = pg.env.n_pos;
     dst->tmax    = pg.env.tmax;
     dst->mtp_pos = pg.env.n_pos;
+    dst->mm_ext  = pg.mm_ext;
     memcpy(dst->model_fingerprint, pg.env.model_fingerprint, TRIPI_SHA256_BYTES);
     memcpy(dst->tokenizer_fingerprint, pg.env.tokenizer_fingerprint, TRIPI_SHA256_BYTES);
     memcpy(dst->adapter_fingerprint, pg.env.adapter_fingerprint, TRIPI_SHA256_BYTES);
     memcpy(dst->prefix_token_sha256, pg.env.prefix_token_sha256, TRIPI_SHA256_BYTES);
 
     mhsp_page_free(&pg);
+    return 0;
+}
+
+int tripi_q4_mhsp_read_tok_hist(const uint8_t *page,
+                                size_t len,
+                                int32_t *out_ids,
+                                uint32_t cap,
+                                uint32_t *out_n_pos,
+                                char *err,
+                                size_t err_cap) {
+    if (out_n_pos) *out_n_pos = 0u;
+    if (!page || !out_ids) {
+        mhsp_err(err, err_cap, "null page or tok_hist output buffer");
+        return -1;
+    }
+    TriPiHybridEnvelope env;
+    if (tripi_hybrid_envelope_parse(page, len, &env, err, err_cap) != TRIPI_HYBRID_OK) return -1;
+    if (env.family != TRIPI_HYBRID_FAMILY_QWEN4) {
+        mhsp_err(err, err_cap, "page magic is not MHSP");
+        return -1;
+    }
+    const bool is_v3 = (env.version == (uint16_t)TRIPI_HYBRID_VERSION_V3);
+    const uint32_t expect_hdr = is_v3 ? TRIPI_Q4_MHSP_HEADER_BYTES_V3 : TRIPI_Q4_MHSP_HEADER_BYTES;
+    if (env.header_bytes != expect_hdr || len < (size_t)expect_hdr) {
+        mhsp_err(err, err_cap, "unexpected MHSP header_bytes");
+        return -1;
+    }
+    if (cap < env.n_pos) {
+        mhsp_err(err, err_cap, "tok_hist output capacity smaller than n_pos");
+        return -1;
+    }
+    const uint8_t *fh = page + TRIPI_HYBRID_ENVELOPE_BYTES;
+    const uint32_t hidden = mhsp_rd_u32(fh + 0);
+    const uint32_t hc     = mhsp_rd_u32(fh + 36);
+    const uint32_t vocab  = mhsp_rd_u32(fh + 68);
+    if (hidden == 0u || hc == 0u || vocab == 0u) {
+        mhsp_err(err, err_cap, "invalid MHSP geometry for tok_hist extraction");
+        return -1;
+    }
+    uint64_t nextn_elems = 0u, nextn_bytes = 0u, tok_bytes = 0u, tail_bytes = 0u;
+    if (mhsp_mul((uint64_t)hc, (uint64_t)hidden, &nextn_elems) != 0 ||
+        mhsp_mul(nextn_elems, 4u, &nextn_bytes) != 0 ||
+        mhsp_mul((uint64_t)env.n_pos, 4u, &tok_bytes) != 0 ||
+        mhsp_add(nextn_bytes, tok_bytes, &tail_bytes) != 0 ||
+        tail_bytes > (uint64_t)env.payload_bytes) {
+        mhsp_err(err, err_cap, "MHSP payload too short for tok_hist and last_h_nextn");
+        return -1;
+    }
+    const uint8_t *tok_p = page + (len - (size_t)tail_bytes);
+    uint8_t got_sha[TRIPI_SHA256_BYTES];
+    TriPiSha256 shac;
+    tripi_sha256_init(&shac);
+    tripi_sha256_update(&shac, tok_p, (size_t)tok_bytes);
+    tripi_sha256_final(&shac, got_sha);
+    if (!tripi_hybrid_ct_eq32(got_sha, env.prefix_token_sha256)) {
+        mhsp_err(err, err_cap, "MHSP tok_hist does not match prefix_token_sha256");
+        return -1;
+    }
+    for (uint32_t i = 0u; i < env.n_pos; i++) {
+        int32_t tid = (int32_t)mhsp_rd_u32(tok_p + (size_t)i * 4u);
+        if (tid < 0 || (uint64_t)tid >= (uint64_t)vocab) {
+            mhsp_err(err, err_cap, "MHSP tok_hist id outside [0, vocab)");
+            return -1;
+        }
+        out_ids[i] = tid;
+    }
+    if (out_n_pos) *out_n_pos = env.n_pos;
     return 0;
 }

@@ -36,6 +36,9 @@ extern __typeof__(tripi_jinja_compute_digest)              tripi_jinja_compute_d
 extern __typeof__(tripi_jinja_status_name)                 tripi_jinja_status_name                 __attribute__((weak));
 extern __typeof__(tripi_mm_count_item_tokens)              tripi_mm_count_item_tokens              __attribute__((weak));
 extern __typeof__(tripi_mm_compute_canvas_mrope)           tripi_mm_compute_canvas_mrope           __attribute__((weak));
+extern __typeof__(tripi_mm_compute_canvas_mrope_ex)        tripi_mm_compute_canvas_mrope_ex        __attribute__((weak));
+extern __typeof__(tripi_mm_is_minicpm_gap_marker)          tripi_mm_is_minicpm_gap_marker          __attribute__((weak));
+extern __typeof__(tripi_mm_prepare_messages_ex)            tripi_mm_prepare_messages_ex            __attribute__((weak));
 extern __typeof__(tripi_mm_splice_prompt_ex)               tripi_mm_splice_prompt_ex               __attribute__((weak));
 #endif
 
@@ -2111,7 +2114,9 @@ static int prompt_prepare_core(
             out->media_placeholder_count = count_media_placeholders_in_jmsgs(working_msgs);
             if (req->precomputed_mm && req->precomputed_mm->has_media) {
                 active_mm = req->precomputed_mm;
-                snprintf(out->media_digest, sizeof(out->media_digest), "%s", active_mm->media_digest);
+                snprintf(out->media_digest, sizeof(out->media_digest), "%s",
+                         active_mm->has_media_digest_v3 ? active_mm->media_digest_v3_hex
+                                                        : active_mm->media_digest);
             } else if (count_only || req->media_placeholder_only) {
                 /* Count-only & placeholder-only never touch media files, GPU, or VPU!
                  * In built-in mode, materialize deterministic media placeholders into our private
@@ -2149,8 +2154,13 @@ static int prompt_prepare_core(
                 }
                 double mt0 = prompt_mono_ms();
                 char mm_err[256] = {0};
-                if (tripi_mm_prepare_messages(model->mm, working_msgs, model->H,
-                                              &out->owned_mm, mm_err, sizeof(mm_err)) != 0) {
+                int mm_rc = tripi_mm_prepare_messages_ex
+                          ? tripi_mm_prepare_messages_ex(model->mm, working_msgs, model->H,
+                                                         req->disable_vision_cache,
+                                                         &out->owned_mm, mm_err, sizeof(mm_err))
+                          : tripi_mm_prepare_messages(model->mm, working_msgs, model->H,
+                                                      &out->owned_mm, mm_err, sizeof(mm_err));
+                if (mm_rc != 0) {
                     tripi_mm_prepared_free(&out->owned_mm);
                     if (jinja_tmpl && tripi_jinja_template_free) tripi_jinja_template_free(jinja_tmpl);
                     tripi_json_free(working_msgs);
@@ -2162,7 +2172,9 @@ static int prompt_prepare_core(
                 out->media_prepare_ms = prompt_mono_ms() - mt0;
                 out->owns_mm = true;
                 active_mm    = &out->owned_mm;
-                snprintf(out->media_digest, sizeof(out->media_digest), "%s", active_mm->media_digest);
+                snprintf(out->media_digest, sizeof(out->media_digest), "%s",
+                         active_mm->has_media_digest_v3 ? active_mm->media_digest_v3_hex
+                                                        : active_mm->media_digest);
             }
         }
     }
@@ -2649,9 +2661,20 @@ static int prompt_prepare_core(
                 }
                 int32_t *mpos = NULL;
                 int32_t mdelta = 0;
-                if (!sec_ok || !tripi_mm_compute_canvas_mrope || !out->prompt_ids || out->n_prompt <= 0 ||
-                    tripi_mm_compute_canvas_mrope(model->tok, active_mm, out->prompt_ids, out->n_prompt,
-                                                  &mpos, &mdelta) != 0 || !mpos) {
+                int32_t last_frame_end = 0;
+                int mrope_rc = -1;
+                if (sec_ok && out->prompt_ids && out->n_prompt > 0) {
+                    if (tripi_mm_compute_canvas_mrope_ex) {
+                        mrope_rc = tripi_mm_compute_canvas_mrope_ex(
+                            model->tok, active_mm, out->prompt_ids, out->n_prompt,
+                            0, 0, &mpos, &mdelta, &last_frame_end);
+                    } else if (tripi_mm_compute_canvas_mrope) {
+                        mrope_rc = tripi_mm_compute_canvas_mrope(
+                            model->tok, active_mm, out->prompt_ids, out->n_prompt,
+                            &mpos, &mdelta);
+                    }
+                }
+                if (mrope_rc != 0 || !mpos) {
                     free(mpos);
                     free(jinja_bos_tok);
                     free(jinja_eos_tok);
@@ -2672,6 +2695,7 @@ static int prompt_prepare_core(
                 out->prompt_mrope_sec[1] = m_sec[1];
                 out->prompt_mrope_sec[2] = m_sec[2];
                 out->has_mrope           = true;
+                out->mm_last_frame_end   = last_frame_end;
             }
         } else {
             n_base = count_spliced_mm_tokens(model->tok, base_rendered, base_len,
@@ -2810,7 +2834,38 @@ static int prompt_prepare_core(
     if (out->raw_mode) {
         out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_RAW;
     } else if (has_media) {
-        out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MEDIA;
+        /* Suite 3 Arm C: genuine warm-RAM multimodal prefix checkpointing for live
+         * MiniCPM-V-4.7 Canvas M-RoPE requests with a verified full 256-bit media_digest.
+         * Boundary is strictly at `mm_last_frame_end` (never includes question tokens),
+         * guarded by non-gap suffix start and exact 1D continuation delta parity. */
+        bool can_mm_prefix = (!count_only && !req->media_placeholder_only && !req->skip_media_splice &&
+                              !req->has_mkkv && !req->has_hybrid_state && !req->disable_prefix_reuse &&
+                              out->has_mrope && out->prompt_mrope_pos && out->prompt_ids &&
+                              active_mm && active_mm->vis_arch == 6 && active_mm->has_media_digest_v3 &&
+                              out->mm_last_frame_end >= TRIPI_PROMPT_MIN_PREFIX_TOKENS &&
+                              out->mm_last_frame_end < out->n_prompt);
+        if (can_mm_prefix) {
+            int32_t fe = out->mm_last_frame_end;
+            int32_t pt = out->prompt_mrope_pos[(size_t)fe];
+            int32_t ph = out->prompt_mrope_pos[(size_t)out->n_prompt + (size_t)fe];
+            int32_t pw = out->prompt_mrope_pos[2u * (size_t)out->n_prompt + (size_t)fe];
+            bool gap_ok = (!tripi_mm_is_minicpm_gap_marker ||
+                           !tripi_mm_is_minicpm_gap_marker(model->tok, out->prompt_ids[fe]));
+            if (gap_ok && pt == ph && pt == pw && (pt - fe) == out->prompt_mrope_delta) {
+                out->prefix_len             = fe;
+                out->raw_prefix_tokens      = fe;
+                out->verified_common_tokens = fe;
+                out->prefix_reason          = TRIPI_PREFIX_REUSE_ENABLED;
+            } else {
+                out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MEDIA;
+            }
+        } else if (req->has_mkkv || req->has_hybrid_state) {
+            out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MKKV;
+        } else if (req->disable_prefix_reuse && !req->media_placeholder_only && !count_only) {
+            out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_BY_OPT;
+        } else {
+            out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MEDIA;
+        }
     } else if (req->has_mkkv || req->has_hybrid_state) {
         out->prefix_reason = TRIPI_PREFIX_REUSE_DISABLED_MKKV;
     } else if (req->disable_prefix_reuse) {

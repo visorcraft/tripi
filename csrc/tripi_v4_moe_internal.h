@@ -39,6 +39,9 @@ typedef struct {
     int        has_spec;
     int        gdn_spec_active;
     int        gdn_spec_written;
+    int        mrope_active;
+    int        mrope_delta;
+    int        mrope_sec[3];
     uint8_t  **k_cache;        /* [nl] (is_conv == 0; FP16 or Q8_0 matching m->kv_type) */
     uint8_t  **v_cache;        /* [nl] */
     size_t    *kv_map_bytes;   /* [nl] page-rounded anon mmap length for k_cache[l]/v_cache[l] */
@@ -314,6 +317,8 @@ struct TriPiV4Moe {
     int                    mrope_n_pos;
     int                    mrope_delta;
     int                    mrope_sec[3];
+    int                    default_mrope_sec[3];
+    int                    has_default_mrope_sec;
     int32_t               *mrope_pos;          /* [3 * mrope_n_pos] (T, H, W) */
     int                    stream_last_err;
     FILE                  *trace_fp;
@@ -349,6 +354,7 @@ struct TriPiV4Moe {
     int32_t               *mhsp_tok_hist;
     int                    mhsp_tok_cap;
     int                    mhsp_n_pos;
+    int                    mhsp_has_embeds;
 };
 
 /* ============================================================================

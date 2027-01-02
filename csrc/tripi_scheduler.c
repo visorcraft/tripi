@@ -32,6 +32,7 @@
 #include "tripi_tools.h"
 #include "tripi_v4.h"
 #include "tripi_v4_families.h"
+#include "tripi_qwen4_mhsp.h"
 
 /* Weak linkage for the T2B-1 engine-side hybrid-state wrappers so partial-linkage
  * host unit harnesses (test-sched-unit, test-sched-fairness-unit, ...) keep linking
@@ -50,8 +51,12 @@ extern int tripi_engine_q4_mhsp_restore(struct TriPiEngine *eng, const uint8_t *
                                      const uint8_t expected_adapter_fp[32],
                                      int *out_n_pos, char *err, size_t err_cap) __attribute__((weak));
 extern void tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *eng) __attribute__((weak));
-extern __typeof__(tripi_engine_set_mrope)   tripi_engine_set_mrope   __attribute__((weak));
-extern __typeof__(tripi_engine_clear_mrope) tripi_engine_clear_mrope __attribute__((weak));
+extern __typeof__(tripi_engine_set_mrope)                   tripi_engine_set_mrope                   __attribute__((weak));
+extern __typeof__(tripi_engine_clear_mrope)                 tripi_engine_clear_mrope                 __attribute__((weak));
+extern __typeof__(tripi_engine_prefill_embeds_ex)           tripi_engine_prefill_embeds_ex           __attribute__((weak));
+extern __typeof__(tripi_engine_generate_embeds_resume_opts) tripi_engine_generate_embeds_resume_opts __attribute__((weak));
+extern __typeof__(tripi_v4_moe_slot_save)                   tripi_v4_moe_slot_save                   __attribute__((weak));
+extern __typeof__(tripi_v4_moe_slot_load)                   tripi_v4_moe_slot_load                   __attribute__((weak));
 #endif
 
 /* Weak linkage for optional R7 prefix index, E5 grammar, and X2 extended sampler symbols
@@ -3428,8 +3433,9 @@ static int single_token_cb(int32_t tok_id, const char *piece, size_t len, void *
  * Both wrappers are family-guarded inside the engine, so calling both is safe. */
 static void sched_hybrid_reset(TriPiScheduler *s) {
     if (!s || !s->eng) return;
-    if (tripi_engine_nh_chsp_reset)     tripi_engine_nh_chsp_reset(s->eng);
+    if (tripi_engine_nh_chsp_reset)      tripi_engine_nh_chsp_reset(s->eng);
     if (tripi_engine_q4_mhsp_reset_slot) tripi_engine_q4_mhsp_reset_slot(s->eng);
+    if (tripi_engine_clear_mrope)        tripi_engine_clear_mrope(s->eng);
 }
 
 static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
@@ -3478,11 +3484,27 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     TriPiGemma4Runner *g4 = (s->info.family == TRIPI_FAMILY_GEMMA4)
                           ? tripi_engine_gemma4_runner(s->eng)
                           : NULL;
+    TriPiV4Moe *moe = (s->info.family == TRIPI_FAMILY_MOE && s->eng != NULL)
+                    ? tripi_engine_v4_moe(s->eng)
+                    : NULL;
     int32_t resume_pos = 0;
     int32_t win_lim = (s->info.global_kv_window > 0) ? s->info.global_kv_window : s->info.tmax;
     bool g4_ckpt_eligible = (!is_mkkv && !is_hybrid && g4 != NULL && r->prompt_embeds == NULL &&
                              (r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) == 0ULL &&
                              s->cfg.max_prefix_slots > 0 && r->ctx_key[0] != '\0');
+    bool moe_mm_ckpt_eligible = (!is_mkkv && !is_hybrid && moe != NULL &&
+                                 r->prompt_embeds != NULL && r->prompt_mrope_pos != NULL &&
+                                 !s->info.has_loopres && s->info.kv_window == 0 &&
+                                 (r->opts.state_option_flags & TRIPI_STATE_OPT_NO_PREFIX_REUSE) == 0ULL &&
+                                 s->cfg.max_prefix_slots > 0 &&
+                                 r->prefix_len >= 16 && r->prefix_len < r->n_prompt &&
+                                 r->ctx_key[0] != '\0' && r->prefix_key[0] != '\0' &&
+                                 r->prefix_id.media_digest[0] != '\0' &&
+                                 tripi_v4_moe_slot_save != NULL &&
+                                 tripi_v4_moe_slot_load != NULL &&
+                                 tripi_engine_prefill_embeds_ex != NULL &&
+                                 tripi_engine_set_mrope != NULL);
+    bool moe_mm_restored = false;
     int32_t mkkv_kv_pos = 0;
     if (is_mkkv) {
         if (!g4) {
@@ -3674,11 +3696,98 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
         }
     }
 
+    /* Suite 3 Arm C: Single-stream warm-RAM multimodal prefix checkpointing for TriPiV4Moe.
+     * Strictly RAM-only (bounded by --max-prefix-slots, LRU-evicted, lost on restart),
+     * keyed by (model_fp, tok_fp, adapter_fp, full_media_digest, prefix_token_sha256) at
+     * the exact visual frame boundary `r->prefix_len` (never includes question tokens). */
+    double pre_pf_s = 0.0;
+    if (moe_mm_ckpt_eligible) {
+        int hit_idx = -1;
+        int src_sid = -1;
+        int32_t np = 0;
+        pthread_mutex_lock(&s->mu);
+        hit_idx = sched_find_prefix_locked(s, r->prefix_key, r->prompt_ids, r->prefix_len);
+        if (hit_idx >= 0) {
+            s->prefixes[hit_idx].pin_count++;
+            src_sid = s->prefixes[hit_idx].slot_id;
+            np = s->prefixes[hit_idx].n_tokens;
+        }
+        pthread_mutex_unlock(&s->mu);
+
+        if (hit_idx >= 0) {
+            int loaded_pos = 0;
+            bool load_ok = (np == r->prefix_len &&
+                            tripi_v4_moe_slot_load(moe, src_sid, &loaded_pos) == 0 &&
+                            loaded_pos == r->prefix_len);
+            pthread_mutex_lock(&s->mu);
+            if (load_ok) {
+                s->stats.prefix_hits++;
+            } else {
+                s->stats.prefix_misses++;
+            }
+            if (s->prefixes[hit_idx].pin_count > 0) s->prefixes[hit_idx].pin_count--;
+            (void)sched_compute_effective_B_locked(s);
+            pthread_mutex_unlock(&s->mu);
+            if (load_ok) {
+                resume_pos = r->prefix_len;
+                r->prefix_hit = true;
+                r->restored_prefix_len = r->prefix_len;
+                moe_mm_restored = true;
+            }
+        } else {
+            pthread_mutex_lock(&s->mu);
+            s->stats.prefix_misses++;
+            int eidx = -1;
+            int dst_sid = sched_reserve_prefix_slot_locked(
+                s, r->ctx_key, r->prefix_key, r->prompt_ids, r->prefix_len, &eidx);
+            pthread_mutex_unlock(&s->mu);
+
+            if (dst_sid >= 0 && eidx >= 0) {
+                tripi_engine_reset(s->eng);
+                bool save_ok = false;
+                double elapsed_pre = 0.0;
+                if (tripi_engine_set_mrope(s->eng, r->prompt_mrope_pos, r->n_prompt,
+                                           r->prompt_mrope_delta, r->prompt_mrope_sec) == 0) {
+                    double t_pre0 = sched_mono_sec();
+                    int prc = tripi_engine_prefill_embeds_ex(
+                        s->eng, r->prompt_ids, r->prompt_embeds,
+                        r->prefix_len, 0, false, NULL, NULL);
+                    elapsed_pre = sched_mono_sec() - t_pre0;
+                    if (prc == 0 && tripi_v4_moe_slot_save(moe, dst_sid, r->prefix_len) == 0) {
+                        save_ok = true;
+                    }
+                }
+                pthread_mutex_lock(&s->mu);
+                if (save_ok) {
+                    s->prefixes[eidx].complete = true;
+                    s->stats.prefix_saves++;
+                    if (s->prefixes[eidx].pin_count > 0) s->prefixes[eidx].pin_count--;
+                } else {
+                    free(s->prefixes[eidx].tokens);
+                    memset(&s->prefixes[eidx], 0, sizeof(PrefixEntry));
+                    s->slot_state[dst_sid]         = 0;
+                    s->slot_needs_release[dst_sid] = true;
+                    s->slot_clean[dst_sid]         = false;
+                }
+                (void)sched_compute_effective_B_locked(s);
+                pthread_mutex_unlock(&s->mu);
+                if (save_ok) {
+                    resume_pos      = r->prefix_len;
+                    pre_pf_s        = elapsed_pre;
+                    moe_mm_restored = true;
+                } else {
+                    tripi_engine_reset(s->eng);
+                    if (tripi_engine_clear_mrope) tripi_engine_clear_mrope(s->eng);
+                    resume_pos = 0;
+                }
+            }
+        }
+    }
+
     /* Tier 2 #9: Save an immutable pre-decode checkpoint at pre_len = n_prompt - 1 on
      * bounded-KV Gemma-4 single-stream misses (and longer extensions of shorter hits)
      * so repeated prompts and same-prefix follow-ups get immediate prefix_hit: true
      * without overwriting the 512-tok SWA ring during decode. */
-    double pre_pf_s = 0.0;
     int pre_pin_eidx = -1;
     int32_t pre_len = r->n_prompt - 1;
     if (g4_ckpt_eligible && r->n_prompt >= 32 && r->n_prompt <= win_lim &&
@@ -3758,7 +3867,7 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
     double t_pf0 = sched_mono_sec();
 
     int mrope_rc = 0;
-    if (r->prompt_mrope_pos && r->n_prompt > 0) {
+    if (!moe_mm_restored && r->prompt_mrope_pos && r->n_prompt > 0) {
         if (!tripi_engine_set_mrope) {
             mrope_rc = -1;
         } else {
@@ -3777,6 +3886,17 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             &r->rng_state,
             &handoff,
             &out_ids, &n_out, &st)
+        : (resume_pos > 0 && !moe_mm_restored && r->prompt_embeds != NULL)
+        ? (tripi_engine_generate_embeds_resume_opts
+           ? tripi_engine_generate_embeds_resume_opts(
+               s->eng, r->prompt_ids, r->prompt_embeds, r->n_prompt, resume_pos, &r->gp, &r->opts,
+               r->stream ? single_token_cb : NULL,
+               r->stream ? &sc : NULL,
+               NULL, NULL,
+               &r->rng_state,
+               &handoff,
+               &out_ids, &n_out, &st)
+           : -1)
         : (resume_pos > 0)
         ? tripi_engine_generate_gemma4_resume_opts(
             s->eng, r->prompt_ids, r->n_prompt, resume_pos, &r->gp, &r->opts,
@@ -3795,7 +3915,9 @@ static bool run_single_stream_request(TriPiScheduler *s, TriPiSchedReq *r) {
             &r->rng_state,
             &handoff,
             &out_ids, &n_out, &st);
-    if (r->prompt_mrope_pos && tripi_engine_clear_mrope) tripi_engine_clear_mrope(s->eng);
+    if ((r->prompt_mrope_pos || is_hybrid || moe_mm_restored) && tripi_engine_clear_mrope) {
+        tripi_engine_clear_mrope(s->eng);
+    }
 
     /* Reset restored hybrid state on EVERY exit path (success, cancel, error). */
     if (is_hybrid) sched_hybrid_reset(s);
@@ -6049,8 +6171,9 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
     if (sub->hybrid_state_blob) {
         if (sub->hybrid_state_n_pos <= 0 || sub->hybrid_state_n_pos >= sub->n_prompt) return NULL;
         if (sub->hybrid_state_family != 1 && sub->hybrid_state_family != 2) return NULL;
-        if (sub->mkkv_v2_blob || sub->mkkv_v2_len > 0u || sub->prompt_embeds ||
+        if (sub->mkkv_v2_blob || sub->mkkv_v2_len > 0u ||
             sub->literal_hint_ids || sub->literal_hint_len > 0) return NULL;
+        if (sub->prompt_embeds && sub->hybrid_state_family != 2) return NULL;
     }
     if (sub->opts) {
         if (tripi_req_opts_validate(sub->opts, s->info.vocab, NULL, 0) != 0) {
@@ -6282,12 +6405,18 @@ TriPiSchedReq *tripi_scheduler_submit_ex(TriPiScheduler *s, const TriPiSchedSubm
     }
     bool has_conv = (r->prefix_id.conversation_id[0] != '\0') ||
                     (r->opts.conversation_id && r->opts.conversation_id[0] != '\0');
-    if (!no_prefix_reuse && !r->prompt_embeds && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob && !borrow_mkkv_hyd &&
-        (r->prefix_len >= 16 || has_conv ||
-         (s->info.family == TRIPI_FAMILY_GEMMA4 && r->n_prompt >= 32))) {
+    bool moe_mm_prefix = (r->prompt_embeds != NULL && r->prompt_mrope_pos != NULL &&
+                          s->info.family == TRIPI_FAMILY_MOE &&
+                          !s->info.has_loopres && s->info.kv_window == 0 &&
+                          r->prefix_len >= 16 && r->prefix_len < r->n_prompt &&
+                          r->prefix_id.media_digest[0] != '\0');
+    if (!no_prefix_reuse && !r->mkkv_v2_blob && !r->mkkv_v2_ref_blob && !borrow_mkkv_hyd &&
+        ((!r->prompt_embeds && (r->prefix_len >= 16 || has_conv ||
+                                (s->info.family == TRIPI_FAMILY_GEMMA4 && r->n_prompt >= 32))) ||
+         moe_mm_prefix)) {
         compute_ctx_key_origin(&s->info, &r->prefix_id, &r->opts, r->mkkv_captured_token_origin, r->ctx_key);
     }
-    if (!no_prefix_reuse && r->prefix_len >= 16) {
+    if (!no_prefix_reuse && r->prefix_len >= 16 && (!r->prompt_embeds || moe_mm_prefix)) {
         compute_prefix_key_origin(&s->info, &r->prefix_id, &r->opts, r->mkkv_captured_token_origin,
                                   r->prompt_ids, r->prefix_len, r->prefix_key);
     }

@@ -6175,6 +6175,8 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
               "Q /health reports_hybrid_state_restored == true");
         CHECK(jh != NULL && tripi_json_get_bool(jh, "supports_hybrid_state_leases", false) == true,
               "Q /health supports_hybrid_state_leases == true");
+        CHECK(jh != NULL && tripi_json_get_bool(jh, "supports_hybrid_state_renew", false) == true,
+              "Q /health supports_hybrid_state_renew == true");
         tripi_json_free(jh);
     }
     http_resp_free(&r);
@@ -6275,6 +6277,54 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
             }
             http_resp_free(&r);
 
+            /* 2d-bis. Suite 3: X-TriPi-Hybrid-Renew: true refreshes TTL/LRU WITHOUT incrementing lease_count! */
+            {
+                char lhdrs_renew[360];
+                snprintf(lhdrs_renew, sizeof(lhdrs_renew),
+                         "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\n"
+                         "X-TriPi-Hybrid-Handle: %s\r\nX-TriPi-Hybrid-Renew: true\r\n",
+                         fams[fi][4], fams[fi][5]);
+                for (int ri = 0; ri < 3; ri++) {
+                    CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                                  lhdrs_renew, NULL, 0u, false, &r) == 0 &&
+                          r.status == 200, "Q %s zero-body renew #%d -> 200 (got %d body=%s)",
+                          fams[fi][0], ri, r.status, r.body ? r.body : "");
+                    if (r.body) {
+                        TriPiJson *jl = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                        CHECK(jl != NULL && tripi_json_get_bool(jl, "reused", false) == true &&
+                              tripi_json_get_i64(jl, "lease_count", 0) == 2 &&
+                              (uint64_t)tripi_json_get_i64(jl, "generation", 0) == loaded_gen,
+                              "Q %s renew #%d keeps lease_count==2 (body=%s)", fams[fi][0], ri, r.body);
+                        tripi_json_free(jl);
+                    }
+                    http_resp_free(&r);
+                }
+                /* Full-body upload with X-TriPi-Hybrid-Renew: true ALSO keeps lease_count==2 */
+                CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                              lhdrs_renew, (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
+                      r.status == 200, "Q %s full-body renew -> 200 (got %d body=%s)",
+                      fams[fi][0], r.status, r.body ? r.body : "");
+                if (r.body) {
+                    TriPiJson *jl = tripi_json_parse_ex(r.body, r.body_len, TRIPI_JSON_PARSE_STRICT, NULL, 0u);
+                    CHECK(jl != NULL && tripi_json_get_bool(jl, "reused", false) == true &&
+                          tripi_json_get_i64(jl, "lease_count", 0) == 2,
+                          "Q %s full-body renew keeps lease_count==2 (body=%s)", fams[fi][0], r.body);
+                    tripi_json_free(jl);
+                }
+                http_resp_free(&r);
+
+                /* Invalid X-TriPi-Hybrid-Renew header -> 400 Bad Request */
+                char lhdrs_bad_renew[360];
+                snprintf(lhdrs_bad_renew, sizeof(lhdrs_bad_renew),
+                         "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\n"
+                         "X-TriPi-Hybrid-Handle: %s\r\nX-TriPi-Hybrid-Renew: bogus\r\n",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                              lhdrs_bad_renew, NULL, 0u, false, &r) == 0 &&
+                      r.status == 400, "Q %s invalid renew header -> 400 (got %d)", fams[fi][0], r.status);
+                http_resp_free(&r);
+            }
+
             /* 2e. Cross-tenant zero-body lease probe MUST fail with 404 (tenant isolation) */
             char lhdrs_other[320];
             snprintf(lhdrs_other, sizeof(lhdrs_other),
@@ -6344,6 +6394,34 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                 tripi_json_free(jc);
             }
             http_resp_free(&r);
+
+            /* 3b. Suite 3: invalid hybrid_state_media_digest pin MUST fail closed with 400 */
+            {
+                char bad_dig_req[1024];
+                snprintf(bad_dig_req, sizeof(bad_dig_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\","
+                         "\"hybrid_state_media_digest\":\"not-a-valid-sha256\","
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
+                         "\"max_tokens\":4,\"stream\":false}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_dig_req, &r) == 0 &&
+                      r.status == 400, "Q %s invalid hybrid_state_media_digest -> 400 (got %d body=%s)",
+                      fams[fi][0], r.status, r.body ? r.body : "");
+                http_resp_free(&r);
+
+                snprintf(bad_dig_req, sizeof(bad_dig_req),
+                         "{\"model\":\"%s\",\"tenant_id\":\"tenant-alpha\","
+                         "\"hybrid_state_page_handle\":\"%s\","
+                         "\"hybrid_state_media_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+                         "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nquestion?\"}],"
+                         "\"max_tokens\":4,\"stream\":false}",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL, bad_dig_req, &r) == 0 &&
+                      r.status == 400, "Q %s media_digest pin on non-v3 page -> 400 (got %d body=%s)",
+                      fams[fi][0], r.status, r.body ? r.body : "");
+                http_resp_free(&r);
+            }
 
             /* 4. Streaming SSE chat continuation -> emits tripi_stats.hybrid_state_restored=true + cached_tokens > 0 */
             snprintf(chat_req, sizeof(chat_req),

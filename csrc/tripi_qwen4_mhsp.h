@@ -36,6 +36,8 @@ extern "C" {
 
 #define TRIPI_Q4_MHSP_FIXED_HEADER_BYTES    76u
 #define TRIPI_Q4_MHSP_HEADER_BYTES          (TRIPI_HYBRID_ENVELOPE_BYTES + TRIPI_Q4_MHSP_FIXED_HEADER_BYTES) /* 228 */
+#define TRIPI_Q4_MHSP_MM_EXT_BYTES          TRIPI_HYBRID_MHSP_MM_EXT_BYTES /* 44 */
+#define TRIPI_Q4_MHSP_HEADER_BYTES_V3       (TRIPI_Q4_MHSP_HEADER_BYTES + TRIPI_Q4_MHSP_MM_EXT_BYTES) /* 272 */
 #define TRIPI_Q4_MHSP_LAYER_ROW_BYTES       16u
 #define TRIPI_Q4_MHSP_INDEXER_RING_ENTRIES  64u
 
@@ -108,6 +110,8 @@ typedef struct TriPiQ4MhspView {
     float              *ple_conv;      /* (ple_conv_k - 1) * ple_ngram * hc * hidden */
     int32_t            *tok_hist;      /* kv_cap entries */
     float              *last_h_nextn;  /* hc * hidden */
+    /* Additive MHSP v3 multimodal extension (zero-init => frozen v1/v2 228B). */
+    TriPiHybridMmMeta   mm_ext;
 } TriPiQ4MhspView;
 
 /* Served-model expectations enforced on restore (fail closed on any mismatch). */
@@ -119,6 +123,10 @@ typedef struct TriPiQ4MhspExpect {
     uint8_t             adapter_fingerprint[TRIPI_SHA256_BYTES];
     int                 check_adapter;   /* non-zero: adapter fingerprint must match too */
     const uint8_t      *layer_types;     /* optional n_rows array of expected layer types */
+    /* Additive expectations (zero-init safe): */
+    const uint8_t      *expected_presence;   /* optional n_rows array of exact required presence masks */
+    int                 check_mrope_sec;     /* non-zero: enforce mrope_sec when HAS_CANVAS_MROPE set */
+    uint16_t            expected_mrope_sec[3];
 } TriPiQ4MhspExpect;
 
 /* Derived element / byte counts. Any field may be zero when the geometry has no
@@ -218,8 +226,20 @@ int tripi_q4_mhsp_restore_qsa_only(const uint8_t *page,
                                    char *err,
                                    size_t err_cap);
 
-/* Opt-in v2 recurrent quantization capture helpers for Qwen4 v4 slots, eligible
- * TriPiV4Moe linear GDN+Full-Attn hybrids (e.g. qwen35 / MiniCPM-V-4.7-1B), and
+/* Extract and cryptographically verify tok_hist[0..n_pos) from an MHSP v1/v2/v3 page
+ * in O(n_pos) time without scanning KV/GDN payload bytes. Verifies every token is in
+ * [0, vocab) and SHA256(le32(tok_hist)) == env.prefix_token_sha256. */
+TRIPI_Q4_MHSP_EXPORT
+int tripi_q4_mhsp_read_tok_hist(const uint8_t *page,
+                                size_t len,
+                                int32_t *out_ids,
+                                uint32_t cap,
+                                uint32_t *out_n_pos,
+                                char *err,
+                                size_t err_cap);
+
+/* Opt-in v2/v3 recurrent quantization & multimodal capture helpers for Qwen4 v4 slots,
+ * eligible TriPiV4Moe linear GDN+Full-Attn hybrids (e.g. qwen35 / MiniCPM-V-4.7-1B), and
  * engine handles (preserving all v1 non-_ex signatures and FP32 defaults unchanged). */
 struct TriPiV4Q4;
 struct TriPiV4Moe;
@@ -227,6 +247,12 @@ struct TriPiEngine;
 
 TRIPI_Q4_MHSP_EXPORT
 int tripi_v4_moe_supports_mhsp(const struct TriPiV4Moe *m);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_set_default_mrope_sec(struct TriPiV4Moe *m, const int32_t sec[3]);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_slot_load(struct TriPiV4Moe *m, int slot_id, int *out_n_pos);
 
 TRIPI_Q4_MHSP_EXPORT
 int tripi_v4_moe_mhsp_record_tokens(struct TriPiV4Moe *m,
@@ -240,9 +266,30 @@ size_t tripi_v4_moe_mhsp_size_ex(const struct TriPiV4Moe *m,
                                  TriPiHybridRecurrentQuant rq);
 
 TRIPI_Q4_MHSP_EXPORT
+size_t tripi_v4_moe_mhsp_size_v3(const struct TriPiV4Moe *m,
+                                 int n_pos,
+                                 TriPiHybridRecurrentQuant rq,
+                                 const TriPiHybridMmMeta *mm_ext);
+
+TRIPI_Q4_MHSP_EXPORT
 int tripi_v4_moe_mhsp_serialize_ex(const struct TriPiV4Moe *m,
                                    int n_pos,
                                    TriPiHybridRecurrentQuant rq,
+                                   const uint8_t *model_fp,
+                                   const uint8_t *tokenizer_fp,
+                                   const uint8_t *adapter_fp_opt,
+                                   const uint8_t *prefix_sha_opt,
+                                   void *buf,
+                                   size_t buf_cap,
+                                   size_t *out_bytes,
+                                   char *err,
+                                   size_t err_cap);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_v4_moe_mhsp_serialize_v3(const struct TriPiV4Moe *m,
+                                   int n_pos,
+                                   TriPiHybridRecurrentQuant rq,
+                                   const TriPiHybridMmMeta *mm_ext,
                                    const uint8_t *model_fp,
                                    const uint8_t *tokenizer_fp,
                                    const uint8_t *adapter_fp_opt,
@@ -315,6 +362,27 @@ TRIPI_Q4_MHSP_EXPORT
 int tripi_engine_q4_mhsp_serialize_ex(struct TriPiEngine *eng,
                                       int n_pos,
                                       TriPiHybridRecurrentQuant rq,
+                                      const uint8_t model_fp[32],
+                                      const uint8_t tok_fp[32],
+                                      const uint8_t adapter_fp_opt[32],
+                                      const uint8_t prefix_sha_opt[32],
+                                      uint8_t *out_buf,
+                                      size_t out_cap,
+                                      size_t *out_len,
+                                      char *err,
+                                      size_t err_cap);
+
+TRIPI_Q4_MHSP_EXPORT
+size_t tripi_engine_q4_mhsp_size_v3(struct TriPiEngine *eng,
+                                    int n_pos,
+                                    TriPiHybridRecurrentQuant rq,
+                                    const TriPiHybridMmMeta *mm_ext);
+
+TRIPI_Q4_MHSP_EXPORT
+int tripi_engine_q4_mhsp_serialize_v3(struct TriPiEngine *eng,
+                                      int n_pos,
+                                      TriPiHybridRecurrentQuant rq,
+                                      const TriPiHybridMmMeta *mm_ext,
                                       const uint8_t model_fp[32],
                                       const uint8_t tok_fp[32],
                                       const uint8_t adapter_fp_opt[32],

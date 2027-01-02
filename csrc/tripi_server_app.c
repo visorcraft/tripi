@@ -121,8 +121,21 @@
 extern const TriPiJson *tripi_ollama_current_request_json(void);
 
 #if defined(__GNUC__) || defined(__clang__)
-extern __typeof__(tripi_gemma4_own_lim)           tripi_gemma4_own_lim           __attribute__((weak));
-extern __typeof__(tripi_gemma4_global_layer_mask) tripi_gemma4_global_layer_mask __attribute__((weak));
+extern __typeof__(tripi_gemma4_own_lim)                   tripi_gemma4_own_lim                   __attribute__((weak));
+extern __typeof__(tripi_gemma4_global_layer_mask)         tripi_gemma4_global_layer_mask         __attribute__((weak));
+extern __typeof__(tripi_mm_set_vision_cache_enabled)      tripi_mm_set_vision_cache_enabled      __attribute__((weak));
+extern __typeof__(tripi_mm_prepare_messages_ex)           tripi_mm_prepare_messages_ex           __attribute__((weak));
+extern __typeof__(tripi_mm_prepare_messages_tail)         tripi_mm_prepare_messages_tail         __attribute__((weak));
+extern __typeof__(tripi_mm_compute_messages_media_digest) tripi_mm_compute_messages_media_digest __attribute__((weak));
+extern __typeof__(tripi_mm_splice_prompt_ex)              tripi_mm_splice_prompt_ex              __attribute__((weak));
+extern __typeof__(tripi_mm_splice_prompt_from_idx)        tripi_mm_splice_prompt_from_idx        __attribute__((weak));
+extern __typeof__(tripi_mm_compute_canvas_mrope_ex)       tripi_mm_compute_canvas_mrope_ex       __attribute__((weak));
+extern __typeof__(tripi_mm_is_minicpm_gap_marker)         tripi_mm_is_minicpm_gap_marker         __attribute__((weak));
+extern __typeof__(tripi_q4_mhsp_read_tok_hist)            tripi_q4_mhsp_read_tok_hist            __attribute__((weak));
+extern __typeof__(tripi_engine_q4_mhsp_size_v3)           tripi_engine_q4_mhsp_size_v3           __attribute__((weak));
+extern __typeof__(tripi_engine_q4_mhsp_serialize_v3)      tripi_engine_q4_mhsp_serialize_v3      __attribute__((weak));
+extern __typeof__(tripi_engine_set_mrope)                 tripi_engine_set_mrope                 __attribute__((weak));
+extern __typeof__(tripi_engine_clear_mrope)               tripi_engine_clear_mrope               __attribute__((weak));
 #endif
 
 static TriPiJson *server_json_parse_strict(const char *src, size_t len) {
@@ -221,6 +234,7 @@ typedef struct {
     int                     vis_size;
     float                   vis_gfrac;
     int                     vis_gmode;
+    bool                    no_vision_cache;
     bool                    is_legacy_single;
 } ServerFactoryCfg;
 
@@ -1376,8 +1390,16 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                         tripi_jb_puts(&tx, ",\"prompt_sha256\":");
                         tripi_jb_cstr(&tx, prep->prompt_sha256);
                         if (mprep && mprep->has_media) {
-                            tripi_jb_printf(&tx, ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d",
-                                            mprep->media_digest, mprep->n_vis_tokens);
+                            tripi_jb_printf(&tx,
+                                ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d"
+                                ",\"vision_cache_hit\":%s,\"vision_cache_hits\":%d,\"vision_cache_misses\":%d",
+                                mprep->media_digest, mprep->n_vis_tokens,
+                                mprep->any_cache_hit ? "true" : "false",
+                                mprep->vision_cache_hits, mprep->vision_cache_misses);
+                            if (mprep->has_media_digest_v3) {
+                                tripi_jb_printf(&tx, ",\"media_digest_sha256\":\"%s\"",
+                                                mprep->media_digest_v3_hex);
+                            }
                         }
                         if (mkkv_inj) {
                             tripi_jb_printf(&tx,
@@ -1943,10 +1965,13 @@ static void handle_health(ServerState *srv, TriPiHttpConn *conn) {
                           hs.primary_info.family == TRIPI_FAMILY_NEMOTRON_H;
         bool qwen4_ok   = fp_ready && hs.has_primary &&
                           tripi_info_supports_q4_mhsp(&hs.primary_info);
+        bool mhsp_v3_ok = qwen4_ok && hs.primary_info.family == TRIPI_FAMILY_MOE;
         tripi_jb_printf(&jb,
                         ",\"supports_cascade_hybrid_state\":%s,\"supports_qwen4_hybrid_state\":%s"
-                        ",\"reports_hybrid_state_restored\":true,\"supports_hybrid_state_leases\":true",
-                        cascade_ok ? "true" : "false", qwen4_ok ? "true" : "false");
+                        ",\"reports_hybrid_state_restored\":true,\"supports_hybrid_state_leases\":true"
+                        ",\"supports_hybrid_state_mhsp_v3\":%s,\"supports_hybrid_state_renew\":true",
+                        cascade_ok ? "true" : "false", qwen4_ok ? "true" : "false",
+                        mhsp_v3_ok ? "true" : "false");
     }
     if (srv->has_model_fingerprint) {
         tripi_jb_puts(&jb, ",\"model_fingerprint\":");
@@ -3224,11 +3249,676 @@ typedef struct {
     TriPiMmPrepared  *mprep;
     char             *err;
     size_t            err_cap;
+    bool              disable_vision_cache;
+    int               skip_media_items;
 } MmPrepExclCtx;
 
 static int mm_prepare_excl_fn(void *p) {
     MmPrepExclCtx *c = (MmPrepExclCtx *)p;
+    if (c->skip_media_items > 0) {
+        if (!tripi_mm_prepare_messages_tail) {
+            if (c->err && c->err_cap > 0u) snprintf(c->err, c->err_cap, "multimodal suffix helper unavailable");
+            return -ENOTSUP;
+        }
+        return tripi_mm_prepare_messages_tail(c->mm, c->jmsgs, c->H,
+                                              c->disable_vision_cache, c->skip_media_items,
+                                              c->mprep, c->err, c->err_cap);
+    }
+    if (tripi_mm_prepare_messages_ex) {
+        return tripi_mm_prepare_messages_ex(c->mm, c->jmsgs, c->H,
+                                            c->disable_vision_cache,
+                                            c->mprep, c->err, c->err_cap);
+    }
     return tripi_mm_prepare_messages(c->mm, c->jmsgs, c->H, c->mprep, c->err, c->err_cap);
+}
+
+static int server_run_mm_prepare(TriPiModelRuntime *rt, const TriPiJson *jmsgs,
+                                 bool disable_vision_cache, int skip_media_items,
+                                 TriPiMmPrepared *mprep, char *mm_err, size_t mm_err_cap) {
+    MmPrepExclCtx mctx_mm;
+    memset(&mctx_mm, 0, sizeof(mctx_mm));
+    mctx_mm.mm                   = rt->mm;
+    mctx_mm.jmsgs                = jmsgs;
+    mctx_mm.H                    = rt->info.H;
+    mctx_mm.mprep                = mprep;
+    mctx_mm.err                  = mm_err;
+    mctx_mm.err_cap              = mm_err_cap;
+    mctx_mm.disable_vision_cache = disable_vision_cache;
+    mctx_mm.skip_media_items     = skip_media_items;
+
+    const char *mm_conc_env = getenv("TRIPI_MM_CONCURRENT");
+    bool allow_mm_conc = (!rt->info.has_gpu_head) &&
+                         (!mm_conc_env || !mm_conc_env[0] || atoi(mm_conc_env) != 0);
+    if (allow_mm_conc) {
+#ifdef __linux__
+        cpu_set_t saved_mm_aff;
+        bool repinned_mm = false;
+        const TriPiCpuTopo *topo = tripi_cpu_topo();
+        if (topo->valid &&
+            pthread_getaffinity_np(pthread_self(), sizeof(saved_mm_aff), &saved_mm_aff) == 0) {
+            cpu_set_t big_aff;
+            CPU_ZERO(&big_aff);
+            if (topo->host >= 0 && topo->host < CPU_SETSIZE) CPU_SET(topo->host, &big_aff);
+            for (int bi = 0; bi < 7; bi++) {
+                if (topo->workers[bi] >= 0 && topo->workers[bi] < CPU_SETSIZE) {
+                    CPU_SET(topo->workers[bi], &big_aff);
+                }
+            }
+            if (CPU_COUNT(&big_aff) > 0 &&
+                pthread_setaffinity_np(pthread_self(), sizeof(big_aff), &big_aff) == 0) {
+                repinned_mm = true;
+            }
+        }
+#endif
+        pthread_mutex_lock(&rt->mm_mu);
+        int mrc = mm_prepare_excl_fn(&mctx_mm);
+        pthread_mutex_unlock(&rt->mm_mu);
+#ifdef __linux__
+        if (repinned_mm) {
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mm_aff), &saved_mm_aff);
+        }
+#endif
+        return mrc;
+    }
+    return tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx_mm);
+}
+
+static bool server_resolve_minicpm_mrope_sec(const TriPiGguf *gguf, int32_t out_sec[3]) {
+    if (!out_sec) return false;
+    out_sec[0] = 11; out_sec[1] = 11; out_sec[2] = 10;
+    if (!gguf) return true;
+    int64_t rot_dim = tripi_gguf_arch_i64(gguf, "rope.dimension_count", 0);
+    if (rot_dim <= 0) rot_dim = tripi_gguf_arch_i64(gguf, "attention.key_length", 0);
+    int64_t half_lim = (rot_dim > 0) ? (rot_dim / 2) : 256;
+    if (half_lim > 256) half_lim = 256;
+    if (half_lim <= 0) return false;
+    const TriPiGgufKv *ks = tripi_gguf_arch_kv(gguf, "rope.dimension_sections");
+    if (ks) {
+        if (ks->vtype != TRIPI_GGUF_TYPE_ARRAY || ks->v.arr.count < 3u) return false;
+        int64_t s0 = tripi_gguf_arr_i64(&ks->v.arr, 0);
+        int64_t s1 = tripi_gguf_arr_i64(&ks->v.arr, 1);
+        int64_t s2 = tripi_gguf_arr_i64(&ks->v.arr, 2);
+        if (s0 <= 0 || s1 <= 0 || s2 <= 0 ||
+            s0 > half_lim || s1 > half_lim || s2 > half_lim ||
+            s0 + s1 + s2 > half_lim) {
+            return false;
+        }
+        out_sec[0] = (int32_t)s0;
+        out_sec[1] = (int32_t)s1;
+        out_sec[2] = (int32_t)s2;
+        return true;
+    }
+    return ((int64_t)out_sec[0] + (int64_t)out_sec[1] + (int64_t)out_sec[2] <= half_lim);
+}
+
+/* Verify that concatenating tok_hist[n_pos - 1] with suffix_text does NOT cause BPE
+ * token merging across the prefix/suffix seam (Suite 3 Audit §1.3 / §2.4 Guard B). */
+static bool server_hybrid_boundary_bpe_clean(
+    const TriPiTokenizer *tok, int32_t last_prefix_tok,
+    const char *suffix_text, size_t suffix_len,
+    const int32_t *suffix_ids, int32_t n_suffix
+) {
+    if (!tok || last_prefix_tok < 0 || !suffix_text || suffix_len == 0u || !suffix_ids || n_suffix <= 0) {
+        return false;
+    }
+    size_t last_len = 0u;
+    char *last_dec = tripi_tok_decode(tok, &last_prefix_tok, 1, false, &last_len);
+    if (!last_dec || last_len == 0u) {
+        free(last_dec);
+        return false;
+    }
+    /* Bound probe to the leading portion (<= 256 bytes) if suffix is very long? No,
+     * encode full last_dec + suffix_text so every seam merge is caught deterministically. */
+    char *comb = (char *)malloc(last_len + suffix_len + 1u);
+    if (!comb) {
+        free(last_dec);
+        return false;
+    }
+    memcpy(comb, last_dec, last_len);
+    memcpy(comb + last_len, suffix_text, suffix_len);
+    comb[last_len + suffix_len] = '\0';
+    free(last_dec);
+
+    int32_t *comb_ids = NULL;
+    int32_t n_comb = tripi_tok_encode(tok, comb, last_len + suffix_len, 0, true, &comb_ids);
+    free(comb);
+    bool ok = (n_comb == 1 + n_suffix && comb_ids != NULL &&
+               comb_ids[0] == last_prefix_tok &&
+               memcmp(comb_ids + 1, suffix_ids, (size_t)n_suffix * sizeof(int32_t)) == 0);
+    free(comb_ids);
+    return ok;
+}
+
+/* Build a pure-string JSON messages array cloning leading system/developer messages and
+ * setting the final user message content to `final_user_content`. */
+static TriPiJson *server_hybrid_build_sentinel_msgs(
+    const TriPiChatMessage *msgs, int n_msgs,
+    const char *final_user_content, size_t final_user_len
+) {
+    if (!msgs || n_msgs <= 0 || !final_user_content) return NULL;
+    TriPiJsonBuf jb;
+    tripi_jb_init(&jb, final_user_len + 256u);
+    tripi_jb_putc(&jb, '[');
+    for (int i = 0; i < n_msgs; i++) {
+        if (i > 0) tripi_jb_putc(&jb, ',');
+        const char *role = (msgs[i].role && msgs[i].role[0]) ? msgs[i].role : "user";
+        tripi_jb_puts(&jb, "{\"role\":");
+        tripi_jb_cstr(&jb, role);
+        tripi_jb_puts(&jb, ",\"content\":");
+        if (i == n_msgs - 1) {
+            tripi_jb_str(&jb, final_user_content, final_user_len);
+        } else {
+            tripi_jb_cstr(&jb, msgs[i].content ? msgs[i].content : "");
+        }
+        tripi_jb_putc(&jb, '}');
+    }
+    tripi_jb_putc(&jb, ']');
+    TriPiJson *out = jb.buf ? tripi_json_parse(jb.buf, jb.len) : NULL;
+    tripi_jb_free(&jb);
+    return out;
+}
+
+/* Extract plain text from a single user message (string or array of text parts joined by '\n'). */
+static char *server_hybrid_extract_user_text(const TriPiJson *msg, size_t *out_len) {
+    if (out_len) *out_len = 0u;
+    if (!msg || msg->type != TRIPI_JSON_OBJECT) return NULL;
+    const TriPiJson *jc = tripi_json_get(msg, "content");
+    if (!jc) return NULL;
+    if (jc->type == TRIPI_JSON_STRING && jc->v.str.s) {
+        char *cp = (char *)malloc(jc->v.str.len + 1u);
+        if (!cp) return NULL;
+        memcpy(cp, jc->v.str.s, jc->v.str.len);
+        cp[jc->v.str.len] = '\0';
+        if (out_len) *out_len = jc->v.str.len;
+        return cp;
+    }
+    if (jc->type == TRIPI_JSON_ARRAY) {
+        TriPiJsonBuf sb;
+        tripi_jb_init(&sb, 128u);
+        int parts = 0;
+        for (size_t k = 0u; k < jc->v.arr.len; k++) {
+            const TriPiJson *it = jc->v.arr.items[k];
+            if (!it || it->type != TRIPI_JSON_OBJECT) continue;
+            const char *ty = tripi_json_get_str(it, "type", "");
+            if (strcmp(ty, "text") != 0 && strcmp(ty, "input_text") != 0) {
+                tripi_jb_free(&sb);
+                return NULL;
+            }
+            const TriPiJson *jt = tripi_json_get(it, "text");
+            if (jt && jt->type == TRIPI_JSON_STRING && jt->v.str.len > 0u) {
+                if (parts > 0) tripi_jb_putc(&sb, '\n');
+                tripi_jb_raw(&sb, jt->v.str.s, jt->v.str.len);
+                parts++;
+            }
+        }
+        if (out_len) *out_len = sb.len;
+        return sb.buf;
+    }
+    return NULL;
+}
+
+/* Prepare multimodal MHSP v3 suffix-only / full-media-match / sequential-extension prompt.
+ * Replaces prep->prompt_ids (and optionally prep->prompt_embeds / prompt_mrope_pos) in-place
+ * so existing cleanup paths free all resources cleanly. Returns 0 on success, -1 on error. */
+static int server_hybrid_prepare_mm_v3_restore(
+    ServerState *srv,
+    TriPiModelRuntime *rt,
+    const TriPiPromptModelCtx *pmctx,
+    const TriPiPromptRequest *base_preq,
+    const char *eff_tenant,
+    const char *hs_hdl,
+    const TriPiHybridPageInfo *hs_page_info,
+    const TriPiHybridEnvelope *hs_env,
+    bool hs_suffix_mode,
+    bool hs_extend_media,
+    bool disable_vision_cache,
+    TriPiMmPrepared *mprep,
+    TriPiPromptPrepared *prep,
+    char *err,
+    size_t err_cap
+) {
+    static const char k_suf_sent[] = "__TRIPI_MM_SUF_SENTINEL_V3__";
+    const size_t k_suf_sent_len = sizeof(k_suf_sent) - 1u;
+
+    if (!srv || !srv->hybrid_cache || !rt || !rt->tok || !rt->eng || !pmctx || !base_preq ||
+        !base_preq->jmsgs || base_preq->jmsgs->type != TRIPI_JSON_ARRAY ||
+        !hs_page_info || !hs_env || !mprep || !prep) {
+        snprintf(err, err_cap, "invalid arguments preparing MHSP v3 multimodal restore");
+        return -1;
+    }
+    if (!tripi_info_supports_q4_mhsp(&rt->info) || rt->info.family != TRIPI_FAMILY_MOE) {
+        snprintf(err, err_cap, "multimodal MHSP v3 restore requires a TriPiV4Moe GDN/Full-Attn model");
+        return -1;
+    }
+    if (!tripi_q4_mhsp_read_tok_hist) {
+        snprintf(err, err_cap, "MHSP v3 tok_hist reader unavailable");
+        return -1;
+    }
+
+    /* 1. Acquire immutable page ref, verify generation, and extract verified tok_hist[0..n_pos). */
+    TriPiHybridPageInfo now_info;
+    TriPiHybridEnvelope now_env;
+    memset(&now_info, 0, sizeof(now_info));
+    memset(&now_env, 0, sizeof(now_env));
+    TriPiHybridPageRef *href = tripi_hybrid_cache_acquire(srv->hybrid_cache, eff_tenant, hs_hdl,
+                                                          &now_info, &now_env);
+    if (!href || tripi_hybrid_ref_len(href) == 0u || now_info.generation != hs_page_info->generation) {
+        if (href) tripi_hybrid_cache_release(srv->hybrid_cache, href);
+        snprintf(err, err_cap, "hybrid-state page handle was revoked or replaced for tenant");
+        return -1;
+    }
+    const uint32_t n_pos = now_env.n_pos;
+    if (n_pos == 0u || n_pos >= (uint32_t)rt->info.tmax) {
+        tripi_hybrid_cache_release(srv->hybrid_cache, href);
+        snprintf(err, err_cap, "MHSP v3 page n_pos out of bounds for served tmax");
+        return -1;
+    }
+    int32_t *tok_hist = (int32_t *)malloc((size_t)n_pos * sizeof(int32_t));
+    if (!tok_hist) {
+        tripi_hybrid_cache_release(srv->hybrid_cache, href);
+        snprintf(err, err_cap, "out of memory reading MHSP v3 prefix token history");
+        return -1;
+    }
+    char th_err[192] = {0};
+    uint32_t got_n_pos = 0u;
+    int th_rc = tripi_q4_mhsp_read_tok_hist(tripi_hybrid_ref_blob(href), tripi_hybrid_ref_len(href),
+                                            tok_hist, n_pos, &got_n_pos, th_err, sizeof(th_err));
+    tripi_hybrid_cache_release(srv->hybrid_cache, href);
+    if (th_rc != 0 || got_n_pos != n_pos) {
+        free(tok_hist);
+        snprintf(err, err_cap, "%s", th_err[0] ? th_err : "failed to extract MHSP v3 tok_hist");
+        return -1;
+    }
+
+    /* 2. Inspect messages: optional leading system/developer + final user message. */
+    const TriPiJson *jmsgs = base_preq->jmsgs;
+    const size_t nm = jmsgs->v.arr.len;
+    if (nm == 0u) {
+        free(tok_hist);
+        snprintf(err, err_cap, "messages array must not be empty");
+        return -1;
+    }
+    for (size_t i = 0u; i + 1u < nm; i++) {
+        const TriPiJson *m = jmsgs->v.arr.items[i];
+        const char *role = (m && m->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(m, "role", "") : "";
+        if (strcmp(role, "system") != 0 && strcmp(role, "developer") != 0) {
+            free(tok_hist);
+            snprintf(err, err_cap, "MHSP v3 multimodal restore only allows leading system/developer messages before final user message");
+            return -1;
+        }
+    }
+    const TriPiJson *last_msg = jmsgs->v.arr.items[nm - 1u];
+    const char *last_role = (last_msg && last_msg->type == TRIPI_JSON_OBJECT)
+                          ? tripi_json_get_str(last_msg, "role", "") : "";
+    if (strcmp(last_role, "user") != 0) {
+        free(tok_hist);
+        snprintf(err, err_cap, "MHSP v3 multimodal restore requires final message role to be 'user'");
+        return -1;
+    }
+
+    const bool req_has_media = tripi_mm_messages_have_media(jmsgs);
+    bool do_extend_media = false;
+    TriPiJson *sent_jmsgs = NULL;
+
+    if (hs_suffix_mode) {
+        if (req_has_media) {
+            free(tok_hist);
+            snprintf(err, err_cap, "hybrid_state_suffix_mode expects text-only messages without media");
+            return -1;
+        }
+        size_t q_len = 0u;
+        char *q_text = server_hybrid_extract_user_text(last_msg, &q_len);
+        if (!q_text || q_len == 0u) {
+            free(q_text);
+            free(tok_hist);
+            snprintf(err, err_cap, "hybrid_state_suffix_mode requires non-empty user question text");
+            return -1;
+        }
+        char *sent_user = (char *)malloc(k_suf_sent_len + q_len + 1u);
+        if (!sent_user) {
+            free(q_text);
+            free(tok_hist);
+            snprintf(err, err_cap, "out of memory building suffix prompt");
+            return -1;
+        }
+        memcpy(sent_user, k_suf_sent, k_suf_sent_len);
+        memcpy(sent_user + k_suf_sent_len, q_text, q_len);
+        sent_user[k_suf_sent_len + q_len] = '\0';
+        free(q_text);
+
+        TriPiChatMessage *cmsgs = (TriPiChatMessage *)calloc(nm, sizeof(TriPiChatMessage));
+        if (!cmsgs) {
+            free(sent_user);
+            free(tok_hist);
+            snprintf(err, err_cap, "out of memory building suffix messages");
+            return -1;
+        }
+        for (size_t i = 0u; i + 1u < nm; i++) {
+            const TriPiJson *m = jmsgs->v.arr.items[i];
+            cmsgs[i].role    = tripi_json_get_str(m, "role", "system");
+            cmsgs[i].content = tripi_json_get_str(m, "content", "");
+        }
+        cmsgs[nm - 1u].role    = "user";
+        cmsgs[nm - 1u].content = sent_user;
+        sent_jmsgs = server_hybrid_build_sentinel_msgs(cmsgs, (int)nm, sent_user, k_suf_sent_len + q_len);
+        free(cmsgs);
+        free(sent_user);
+    } else {
+        if (!req_has_media) {
+            free(tok_hist);
+            snprintf(err, err_cap, "multimodal MHSP v3 page requires hybrid_state_suffix_mode: true or matching media items");
+            return -1;
+        }
+        if (!rt->mm || !tripi_mm_compute_messages_media_digest) {
+            free(tok_hist);
+            snprintf(err, err_cap, "selected model has no --mmproj vision projector for media_digest verification");
+            return -1;
+        }
+        const int prefix_imgs = (int)now_env.mm_meta.next_image_idx;
+        uint8_t req_dig[TRIPI_SHA256_BYTES];
+        int n_checked = 0, total_media = 0;
+        char derr[256] = {0};
+        if (tripi_mm_compute_messages_media_digest(rt->mm, jmsgs, prefix_imgs, req_dig,
+                                                   &n_checked, &total_media, derr, sizeof(derr)) != 0) {
+            free(tok_hist);
+            snprintf(err, err_cap, "%s", derr[0] ? derr : "failed to verify request media_digest");
+            return -1;
+        }
+        if (n_checked != prefix_imgs || !tripi_hybrid_ct_eq32(req_dig, now_env.mm_meta.media_digest)) {
+            free(tok_hist);
+            snprintf(err, err_cap, "request media_digest does not match hybrid-state page envelope");
+            return -1;
+        }
+        if (total_media < prefix_imgs) {
+            free(tok_hist);
+            snprintf(err, err_cap, "request has fewer media items than hybrid-state page prefix");
+            return -1;
+        }
+        if (total_media > prefix_imgs) {
+            if (!hs_extend_media) {
+                free(tok_hist);
+                snprintf(err, err_cap, "request has extra media items beyond hybrid-state page; set hybrid_state_extend_media: true");
+                return -1;
+            }
+            if (total_media > (int)TRIPI_HYBRID_MM_MAX_IMAGES) {
+                free(tok_hist);
+                snprintf(err, err_cap, "total media items exceed maximum (%u)", TRIPI_HYBRID_MM_MAX_IMAGES);
+                return -1;
+            }
+            do_extend_media = true;
+        }
+
+        /* Prepare ONLY the tail after the `prefix_imgs` prefix images (zero ViT on full-media match;
+         * encodes ONLY the new trailing image(s) when `do_extend_media == true`). */
+        char mm_err[256] = {0};
+        if (server_run_mm_prepare(rt, jmsgs, disable_vision_cache, prefix_imgs,
+                                  mprep, mm_err, sizeof(mm_err)) != 0) {
+            tripi_mm_prepared_free(mprep);
+            free(tok_hist);
+            snprintf(err, err_cap, "%s", mm_err[0] ? mm_err : "multimodal tail preparation failed");
+            return -1;
+        }
+        if (mprep->n_messages <= 0) {
+            tripi_mm_prepared_free(mprep);
+            free(tok_hist);
+            snprintf(err, err_cap, "empty prepared tail messages");
+            return -1;
+        }
+        const char *tail_u = mprep->text_msgs[mprep->n_messages - 1].content;
+        size_t tail_u_len = tail_u ? strlen(tail_u) : 0u;
+        if (tail_u_len == 0u) {
+            tripi_mm_prepared_free(mprep);
+            free(tok_hist);
+            snprintf(err, err_cap, "multimodal hybrid restore requires non-empty trailing question or extension media");
+            return -1;
+        }
+        char *sent_user = (char *)malloc(k_suf_sent_len + tail_u_len + 1u);
+        if (!sent_user) {
+            tripi_mm_prepared_free(mprep);
+            free(tok_hist);
+            snprintf(err, err_cap, "out of memory building multimodal suffix");
+            return -1;
+        }
+        memcpy(sent_user, k_suf_sent, k_suf_sent_len);
+        memcpy(sent_user + k_suf_sent_len, tail_u, tail_u_len);
+        sent_user[k_suf_sent_len + tail_u_len] = '\0';
+        sent_jmsgs = server_hybrid_build_sentinel_msgs(mprep->text_msgs, mprep->n_messages,
+                                                       sent_user, k_suf_sent_len + tail_u_len);
+        free(sent_user);
+    }
+
+    if (!sent_jmsgs) {
+        free(tok_hist);
+        snprintf(err, err_cap, "failed to construct sentinel messages for MHSP v3 restore");
+        return -1;
+    }
+
+    /* 3. Render sentinel prompt via the exact model chat template (enable_thinking = false). */
+    TriPiPromptRequest spreq = *base_preq;
+    spreq.jmsgs                    = sent_jmsgs;
+    spreq.precomputed_mm           = NULL;
+    spreq.enable_thinking          = false;
+    spreq.enable_thinking_explicit = true;
+    spreq.has_hybrid_state         = true;
+    spreq.disable_prefix_reuse     = true;
+    spreq.use_recall_explicit      = true;
+    spreq.use_recall               = false;
+    spreq.prefix_cache             = NULL;
+    spreq.enforce_context_limit    = false;
+
+    char perr[256] = {0};
+    int prc = tripi_prompt_prepare(pmctx, &spreq, prep, perr, sizeof(perr));
+    tripi_json_free(sent_jmsgs);
+    if (prc != 0 || !prep->rendered_prompt || prep->rendered_len == 0u) {
+        tripi_prompt_prepared_free(prep);
+        free(tok_hist);
+        snprintf(err, err_cap, "%s", perr[0] ? perr : "failed to render MHSP v3 suffix template");
+        return -1;
+    }
+
+    size_t sent_end = 0u;
+    if (tripi_hybrid_locate_unique(prep->rendered_prompt, prep->rendered_len,
+                                   k_suf_sent, k_suf_sent_len, &sent_end) != 0 ||
+        sent_end < k_suf_sent_len || sent_end >= prep->rendered_len) {
+        tripi_prompt_prepared_free(prep);
+        free(tok_hist);
+        snprintf(err, err_cap, "could not isolate unique user-turn boundary in rendered chat template");
+        return -1;
+    }
+    const size_t sent_pos = sent_end - k_suf_sent_len;
+    const char  *suf_str  = prep->rendered_prompt + sent_end;
+    const size_t suf_len  = prep->rendered_len - sent_end;
+
+    /* 4. System-prompt / chat-template prefix check against tok_hist[0..n_pre). */
+    int eff_add_bos = (base_preq->add_bos >= -1) ? base_preq->add_bos : pmctx->default_add_bos;
+    if (sent_pos > 0u) {
+        int32_t *pre_ids = NULL;
+        int32_t n_pre = tripi_tok_encode(rt->tok, prep->rendered_prompt, sent_pos, eff_add_bos, true, &pre_ids);
+        bool pre_ok = (n_pre > 0 && (uint32_t)n_pre < n_pos && pre_ids != NULL &&
+                       memcmp(pre_ids, tok_hist, (size_t)n_pre * sizeof(int32_t)) == 0);
+        free(pre_ids);
+        if (!pre_ok) {
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "system prompt or chat template prefix does not match captured MHSP v3 page");
+            return -1;
+        }
+    }
+
+    /* 5. Tokenize (or splice + Canvas M-RoPE) suffix, enforce Boundary Guards A & B, assemble full buffers. */
+    int32_t *suf_ids    = NULL;
+    float   *suf_embeds = NULL;
+    int32_t  n_suf      = 0;
+    int32_t *suf_mpos   = NULL;
+    int32_t  final_mdelta = now_env.mm_meta.mrope_delta;
+
+    if (do_extend_media && mprep->has_media) {
+        if (!tripi_mm_splice_prompt_from_idx || !tripi_mm_compute_canvas_mrope_ex) {
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "multimodal extension splice/M-RoPE helpers unavailable");
+            return -1;
+        }
+        char serr[256] = {0};
+        if (tripi_mm_splice_prompt_from_idx(
+                rt->info.arch, tripi_engine_gguf(rt->eng), rt->tok,
+                suf_str, suf_len, mprep, 0 /* add_bos=0 */,
+                (int)now_env.mm_meta.next_image_idx,
+                rt->info.H, rt->info.tmax - (int)n_pos,
+                &suf_ids, &suf_embeds, &n_suf, serr, sizeof(serr)) != 0 ||
+            !suf_ids || !suf_embeds || n_suf <= 0) {
+            free(suf_ids);
+            free(suf_embeds);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "%s", serr[0] ? serr : "failed to splice extended media suffix");
+            return -1;
+        }
+        /* Guard A: first suffix token MUST NOT be a Canvas M-RoPE gap marker. */
+        if (tripi_mm_is_minicpm_gap_marker && tripi_mm_is_minicpm_gap_marker(rt->tok, suf_ids[0])) {
+            free(suf_ids);
+            free(suf_embeds);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "extended media suffix starts with a Canvas M-RoPE gap marker token");
+            return -1;
+        }
+        /* Guard B: if non-marker text precedes the first new media marker, verify zero BPE merge. */
+        const char *first_mk = strstr(suf_str, mprep->markers[0]);
+        if (first_mk && first_mk > suf_str) {
+            size_t lead_len = (size_t)(first_mk - suf_str);
+            int32_t *lead_ids = NULL;
+            int32_t n_lead = tripi_tok_encode(rt->tok, suf_str, lead_len, 0, true, &lead_ids);
+            bool bpe_ok = (n_lead > 0 && lead_ids != NULL &&
+                           server_hybrid_boundary_bpe_clean(rt->tok, tok_hist[n_pos - 1u],
+                                                            suf_str, lead_len, lead_ids, n_lead));
+            free(lead_ids);
+            if (!bpe_ok) {
+                free(suf_ids);
+                free(suf_embeds);
+                tripi_prompt_prepared_free(prep);
+                free(tok_hist);
+                snprintf(err, err_cap, "extended suffix causes BPE merge with captured prefix boundary token");
+                return -1;
+            }
+        }
+        int32_t start_logical = (int32_t)n_pos + now_env.mm_meta.mrope_delta;
+        if (start_logical < 0 ||
+            tripi_mm_compute_canvas_mrope_ex(rt->tok, mprep, suf_ids, n_suf,
+                                             start_logical, (int32_t)n_pos,
+                                             &suf_mpos, &final_mdelta, NULL) != 0 ||
+            !suf_mpos) {
+            free(suf_mpos);
+            free(suf_ids);
+            free(suf_embeds);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "failed to compute extended Canvas M-RoPE positions");
+            return -1;
+        }
+    } else {
+        n_suf = tripi_tok_encode(rt->tok, suf_str, suf_len, 0, true, &suf_ids);
+        if (n_suf <= 0 || !suf_ids) {
+            free(suf_ids);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "failed to tokenize question suffix");
+            return -1;
+        }
+        /* Guard A: first suffix token MUST NOT be a Canvas M-RoPE gap marker. */
+        if (tripi_mm_is_minicpm_gap_marker && tripi_mm_is_minicpm_gap_marker(rt->tok, suf_ids[0])) {
+            free(suf_ids);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "suffix starts with a Canvas M-RoPE gap marker token");
+            return -1;
+        }
+        /* Guard B: no leading-newline BPE merge with tok_hist[n_pos - 1]. */
+        if (!server_hybrid_boundary_bpe_clean(rt->tok, tok_hist[n_pos - 1u],
+                                              suf_str, suf_len, suf_ids, n_suf)) {
+            free(suf_ids);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "suffix boundary causes BPE token merge with captured prefix");
+            return -1;
+        }
+    }
+
+    const int64_t n_total64 = (int64_t)n_pos + (int64_t)n_suf;
+    if (n_total64 <= (int64_t)n_pos || n_total64 >= (int64_t)rt->info.tmax) {
+        free(suf_mpos);
+        free(suf_ids);
+        free(suf_embeds);
+        tripi_prompt_prepared_free(prep);
+        free(tok_hist);
+        snprintf(err, err_cap, "combined prefix + suffix length (%lld) exceeds model tmax (%d)",
+                 (long long)n_total64, rt->info.tmax);
+        return -1;
+    }
+    const int32_t n_total = (int32_t)n_total64;
+
+    int32_t *full_ids = (int32_t *)malloc((size_t)n_total * sizeof(int32_t));
+    float   *full_emb = NULL;
+    int32_t *full_mpos = NULL;
+    if (!full_ids) {
+        free(suf_mpos); free(suf_ids); free(suf_embeds);
+        tripi_prompt_prepared_free(prep);
+        free(tok_hist);
+        snprintf(err, err_cap, "out of memory assembling MHSP v3 prompt_ids");
+        return -1;
+    }
+    memcpy(full_ids, tok_hist, (size_t)n_pos * sizeof(int32_t));
+    memcpy(full_ids + n_pos, suf_ids, (size_t)n_suf * sizeof(int32_t));
+
+    if (suf_embeds && suf_mpos) {
+        full_emb  = (float   *)calloc((size_t)n_total * (size_t)rt->info.H, sizeof(float));
+        full_mpos = (int32_t *)calloc(3u * (size_t)n_total, sizeof(int32_t));
+        if (!full_emb || !full_mpos) {
+            free(full_emb); free(full_mpos); free(full_ids);
+            free(suf_mpos); free(suf_ids); free(suf_embeds);
+            tripi_prompt_prepared_free(prep);
+            free(tok_hist);
+            snprintf(err, err_cap, "out of memory assembling extended multimodal embeddings/M-RoPE");
+            return -1;
+        }
+        memcpy(full_emb + (size_t)n_pos * (size_t)rt->info.H, suf_embeds,
+               (size_t)n_suf * (size_t)rt->info.H * sizeof(float));
+        for (size_t d = 0u; d < 3u; d++) {
+            memcpy(full_mpos + d * (size_t)n_total + (size_t)n_pos,
+                   suf_mpos  + d * (size_t)n_suf,
+                   (size_t)n_suf * sizeof(int32_t));
+        }
+    }
+
+    free(tok_hist);
+    free(suf_ids);
+    free(suf_embeds);
+    free(suf_mpos);
+
+    free(prep->prompt_ids);
+    free(prep->prompt_embeds);
+    free(prep->prompt_mrope_pos);
+    prep->prompt_ids       = full_ids;
+    prep->prompt_embeds    = full_emb;
+    prep->prompt_mrope_pos = full_mpos;
+    prep->n_prompt         = n_total;
+    prep->base_prompt_tokens = n_total;
+    prep->prefix_len       = 0;
+    prep->tail_len         = n_total;
+    if (full_mpos) {
+        prep->has_mrope           = true;
+        prep->prompt_mrope_delta  = final_mdelta;
+        prep->prompt_mrope_sec[0] = (int32_t)now_env.mm_meta.mrope_sec[0];
+        prep->prompt_mrope_sec[1] = (int32_t)now_env.mm_meta.mrope_sec[1];
+        prep->prompt_mrope_sec[2] = (int32_t)now_env.mm_meta.mrope_sec[2];
+    } else {
+        prep->has_mrope = false;
+    }
+    if (rt->info.tmax > 0 && prep->clamped_max_new > 0 && n_total + prep->clamped_max_new > rt->info.tmax) {
+        prep->clamped_max_new = rt->info.tmax - n_total;
+        if (prep->clamped_max_new < 1) prep->clamped_max_new = 1;
+    }
+    return 0;
 }
 
 static void send_quota_denied_openai(TriPiHttpConn *conn, const TriPiAuthQuotaResult *qres) {
@@ -5223,7 +5913,9 @@ static void server_handle_completions_fanout(
     fctx.prefix_len       = prefix_len;
     fctx.eff_tenant       = eff_tenant;
     fctx.has_media        = (mprep && mprep->has_media);
-    fctx.media_digest     = (mprep && mprep->has_media) ? mprep->media_digest : NULL;
+    fctx.media_digest     = (mprep && mprep->has_media)
+                          ? (mprep->has_media_digest_v3 ? mprep->media_digest_v3_hex : mprep->media_digest)
+                          : NULL;
     fctx.prio             = sched_prio;
     fctx.queue_timeout_ms = sched_timeout_ms;
 
@@ -5785,6 +6477,12 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     /* T1 hybrid-state restore request: validate tenant + handle + family + thinking/FIM
      * compatibility fail-closed before any decode work. */
     bool hybrid_state_req = false;
+    bool hs_suffix_mode   = tripi_json_get_bool(j, "hybrid_state_suffix_mode", false);
+    bool hs_extend_media  = tripi_json_get_bool(j, "hybrid_state_extend_media", false);
+    bool disable_vis_cache_req = tripi_json_get_bool(j, "disable_vision_cache", false);
+    bool hs_has_pin_media_digest = false;
+    uint8_t hs_pin_media_digest[TRIPI_SHA256_BYTES];
+    memset(hs_pin_media_digest, 0, sizeof(hs_pin_media_digest));
     char hs_hdl[TRIPI_HYBRID_HANDLE_MAX_LEN + 1u];
     TriPiHybridPageInfo hs_page_info;
     TriPiHybridEnvelope hs_env;
@@ -5792,7 +6490,29 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
     memset(&hs_page_info, 0, sizeof(hs_page_info));
     memset(&hs_env, 0, sizeof(hs_env));
     {
+        const TriPiJson *jhmd = tripi_json_get(j, "hybrid_state_media_digest");
+        if (jhmd && jhmd->type != TRIPI_JSON_NULL) {
+            const char *mds = NULL;
+            size_t mdl = 0u;
+            if (jhmd->type != TRIPI_JSON_STRING || !json_str_clean(jhmd, &mds, &mdl) ||
+                mdl != 64u || !tripi_hybrid_fp_from_hex(mds, hs_pin_media_digest)) {
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_media_digest",
+                                            "hybrid_state_media_digest must be a 64-hex SHA-256 string");
+                return;
+            }
+            hs_has_pin_media_digest = true;
+        }
         const TriPiJson *jhsp = tripi_json_get(j, "hybrid_state_page_handle");
+        if ((!jhsp || jhsp->type == TRIPI_JSON_NULL) &&
+            (hs_suffix_mode || hs_extend_media || hs_has_pin_media_digest)) {
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
+                                        "hybrid_state_suffix_mode/extend_media/media_digest require hybrid_state_page_handle");
+            return;
+        }
         if (jhsp && jhsp->type != TRIPI_JSON_NULL) {
             const char *hs_handle = NULL;
             size_t hs_hlen = 0u;
@@ -5879,6 +6599,17 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             hybrid_state_req = true;
             snprintf(hs_hdl, sizeof(hs_hdl), "%s", hs_handle);
             hs_page_info = hs_info;
+            if (hs_has_pin_media_digest) {
+                if (!hs_env.mm_meta.present ||
+                    (hs_env.mm_meta.mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_MEDIA) == 0u ||
+                    !tripi_hybrid_ct_eq32(hs_pin_media_digest, hs_env.mm_meta.media_digest)) {
+                    tripi_fim_request_free(&fim_req);
+                    tripi_json_free(j);
+                    (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_media_digest",
+                                                "hybrid_state_media_digest does not match page envelope");
+                    return;
+                }
+            }
         }
     }
 
@@ -6377,8 +7108,76 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             echo_prefix_len = preq.raw_prompt_len;
         }
 
+        const bool hs_is_mm_v3 = (hybrid_state_req && is_chat &&
+                                  hs_page_info.family == TRIPI_HYBRID_FAMILY_QWEN4 &&
+                                  hs_env.version == TRIPI_HYBRID_VERSION_V3 &&
+                                  hs_env.mm_meta.present &&
+                                  (hs_env.mm_meta.mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_MEDIA) != 0u);
+        bool hs_handled_mm_v3 = false;
+
+        if (hybrid_state_req && (hs_suffix_mode || hs_extend_media) && !hs_is_mm_v3) {
+            tripi_prompt_req_free_owned(&preq);
+            mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+            tripi_gen_compat_result_free(&compat_res);
+            tripi_lora_registry_release(&lora_lease);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_fim_request_free(&fim_req);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
+                                        "hybrid_state_suffix_mode/extend_media require a multimodal MHSP v3 page");
+            return;
+        }
+
         char mm_err[256] = {0};
-        if (is_chat && preq.jmsgs && tripi_mm_messages_have_media(preq.jmsgs)) {
+        if (hs_is_mm_v3) {
+            if (has_mkkv) {
+                tripi_prompt_req_free_owned(&preq);
+                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
+                                            "hybrid_state_page_handle cannot be combined with mongrel_kv_v2");
+                return;
+            }
+            preq.max_new                  = gp.max_new;
+            preq.has_mkkv                 = false;
+            preq.has_hybrid_state         = true;
+            preq.tenant_id                = eff_tenant;
+            preq.conversation_id          = conv_id;
+            preq.prefix_cache             = NULL;
+            preq.disable_prefix_reuse     = true;
+            preq.enable_thinking          = false;
+            preq.enable_thinking_explicit = true;
+            if (!preq.tool_parser_explicit) preq.tool_parser = rt->tool_parser;
+
+            TriPiPromptModelCtx pmctx;
+            server_fill_prompt_model_ctx(rt, &pmctx);
+            char hme[256] = {0};
+            if (server_hybrid_prepare_mm_v3_restore(
+                    srv, rt, &pmctx, &preq, eff_tenant, hs_hdl, &hs_page_info, &hs_env,
+                    hs_suffix_mode, hs_extend_media, disable_vis_cache_req,
+                    &mprep, &prep, hme, sizeof(hme)) != 0) {
+                tripi_prompt_req_free_owned(&preq);
+                tripi_prompt_prepared_free(&prep);
+                tripi_mm_prepared_free(&mprep);
+                mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
+                tripi_gen_compat_result_free(&compat_res);
+                tripi_lora_registry_release(&lora_lease);
+                (void)tripi_server_models_release_lease(srv->models, &mlease);
+                tripi_fim_request_free(&fim_req);
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "hybrid_state_page_handle",
+                                            hme[0] ? hme : "MHSP v3 multimodal restore rejected");
+                return;
+            }
+            tripi_prompt_req_free_owned(&preq);
+            hs_handled_mm_v3 = true;
+        }
+
+        if (!hs_handled_mm_v3 && is_chat && preq.jmsgs && tripi_mm_messages_have_media(preq.jmsgs)) {
             if (has_mkkv || hybrid_state_req) {
                 tripi_prompt_req_free_owned(&preq);
                 mkkv_free_local_state(rt->mkkv_cache, &mkkv_blob, &mkkv_hydrated);
@@ -6407,46 +7206,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
                                       "multimodal input received, but selected model has no --mmproj vision projector");
                 return;
             }
-            MmPrepExclCtx mctx_mm = { rt->mm, preq.jmsgs, rt->info.H, &mprep, mm_err, sizeof(mm_err) };
-            const char *mm_conc_env = getenv("TRIPI_MM_CONCURRENT");
-            bool allow_mm_conc = (!rt->info.has_gpu_head) &&
-                                 (!mm_conc_env || !mm_conc_env[0] || atoi(mm_conc_env) != 0);
-            int mrc;
-            if (allow_mm_conc) {
-                /* HTTP worker threads are pinned to A520 efficiency cores via tripi_pin_recall_a520.
-                 * Temporarily migrate onto performance cores (A720) for image decode, resize, and
-                 * ViT execution so ViT never stalls on A520, then restore exact caller affinity. */
-#ifdef __linux__
-                cpu_set_t saved_mm_aff;
-                bool repinned_mm = false;
-                const TriPiCpuTopo *topo = tripi_cpu_topo();
-                if (topo->valid &&
-                    pthread_getaffinity_np(pthread_self(), sizeof(saved_mm_aff), &saved_mm_aff) == 0) {
-                    cpu_set_t big_aff;
-                    CPU_ZERO(&big_aff);
-                    if (topo->host >= 0 && topo->host < CPU_SETSIZE) CPU_SET(topo->host, &big_aff);
-                    for (int bi = 0; bi < 7; bi++) {
-                        if (topo->workers[bi] >= 0 && topo->workers[bi] < CPU_SETSIZE) {
-                            CPU_SET(topo->workers[bi], &big_aff);
-                        }
-                    }
-                    if (CPU_COUNT(&big_aff) > 0 &&
-                        pthread_setaffinity_np(pthread_self(), sizeof(big_aff), &big_aff) == 0) {
-                        repinned_mm = true;
-                    }
-                }
-#endif
-                pthread_mutex_lock(&rt->mm_mu);
-                mrc = mm_prepare_excl_fn(&mctx_mm);
-                pthread_mutex_unlock(&rt->mm_mu);
-#ifdef __linux__
-                if (repinned_mm) {
-                    (void)pthread_setaffinity_np(pthread_self(), sizeof(saved_mm_aff), &saved_mm_aff);
-                }
-#endif
-            } else {
-                mrc = tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx_mm);
-            }
+            int mrc = server_run_mm_prepare(rt, preq.jmsgs, disable_vis_cache_req, 0,
+                                            &mprep, mm_err, sizeof(mm_err));
             if (mrc != 0) {
                 tripi_prompt_req_free_owned(&preq);
                 tripi_mm_prepared_free(&mprep);
@@ -6462,6 +7223,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             preq.precomputed_mm = &mprep;
         }
 
+        if (!hs_handled_mm_v3) {
         /* P4: Opt-in context overflow policy (TRUNCATE / SUMMARIZE; default REJECT is a no-op) */
         if (is_chat && preq.jmsgs && !mprep.has_media && !has_mkkv && !hybrid_state_req &&
             srv->ctx_overflow_mode != TRIPI_CTX_OVERFLOW_REJECT) {
@@ -6560,6 +7322,7 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             (void)send_http_error(conn, 400, "Bad Request", perr[0] ? perr : "failed to prepare prompt");
             return;
         }
+        } /* !hs_handled_mm_v3 */
 
         gp.max_new = prep.clamped_max_new;
         tripi_prompt_apply_to_gen_params(&prep, &gp);
@@ -7082,7 +7845,8 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         tripi_prompt_fill_prefix_identity(&prep, &sub.prefix_id);
     }
     if (mprep.has_media) {
-        snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s", mprep.media_digest);
+        snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s",
+                 mprep.has_media_digest_v3 ? mprep.media_digest_v3_hex : mprep.media_digest);
     }
 
     {
@@ -7524,10 +8288,15 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         if (mprep.has_media) {
             tripi_jb_printf(&jb,
                 ",\"media_digest\":\"%s\",\"n_vis_tokens\":%d,\"n_images\":%d,\"n_video_frames\":%d"
-                ",\"vpu_ms\":%.2f,\"vision_prep_ms\":%.2f,\"vision_encode_ms\":%.2f,\"used_vpu\":%s,\"vision_cache_hit\":%s",
+                ",\"vpu_ms\":%.2f,\"vision_prep_ms\":%.2f,\"vision_encode_ms\":%.2f,\"used_vpu\":%s"
+                ",\"vision_cache_hit\":%s,\"vision_cache_hits\":%d,\"vision_cache_misses\":%d",
                 mprep.media_digest, mprep.n_vis_tokens, mprep.n_images, mprep.n_video_frames,
                 mprep.vpu_ms, mprep.prep_ms, mprep.encode_ms,
-                mprep.used_vpu ? "true" : "false", mprep.any_cache_hit ? "true" : "false");
+                mprep.used_vpu ? "true" : "false", mprep.any_cache_hit ? "true" : "false",
+                mprep.vision_cache_hits, mprep.vision_cache_misses);
+            if (mprep.has_media_digest_v3) {
+                tripi_jb_printf(&jb, ",\"media_digest_sha256\":\"%s\"", mprep.media_digest_v3_hex);
+            }
         }
         jb_append_recall_stats(&jb, &rres);
         tripi_jb_putc(&jb, '}');
@@ -8379,7 +9148,7 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
             snprintf(err_msg, err_cap, "vision input received, but selected model has no --mmproj projector");
             return -1;
         }
-        MmPrepExclCtx mctx = { rt->mm, oreq->jmsgs, rt->info.H, &mprep, mm_err, sizeof(mm_err) };
+        MmPrepExclCtx mctx = { rt->mm, oreq->jmsgs, rt->info.H, &mprep, mm_err, sizeof(mm_err), false, 0 };
         if (tripi_scheduler_run_exclusive(rt->sched, mm_prepare_excl_fn, &mctx) != 0) {
             tripi_mm_prepared_free(&mprep);
             tripi_gen_compat_result_free(&compat_res);
@@ -8549,7 +9318,8 @@ static int ollama_be_submit(void *user, const TriPiOllamaGenReq *oreq, TriPiOlla
     sub.tenant_id            = eff_tenant;
     tripi_prompt_fill_prefix_identity(&prep, &sub.prefix_id);
     if (mprep.has_media) {
-        snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s", mprep.media_digest);
+        snprintf(sub.prefix_id.media_digest, sizeof(sub.prefix_id.media_digest), "%s",
+                 mprep.has_media_digest_v3 ? mprep.media_digest_v3_hex : mprep.media_digest);
     }
 
     {
@@ -9494,18 +10264,21 @@ static int server_hybrid_validate_cb(void *vctx) {
                                          v->adapter_fp, v->err, sizeof(v->err));
 }
 
-/* tripi_hybrid_admit_page() validator hook: full family-codec admission of a page body. */
+/* tripi_hybrid_admit_page() validator hook: full family-codec admission of a page body.
+ * P2 off-scheduler validation: runs directly on the HTTP worker under the held TriPiModelLease
+ * because tripi_engine_{nh_chsp,q4_mhsp}_validate() reads ONLY immutable post-load geometry
+ * and never touches live KV/GDN/slot buffers. */
 static int server_hybrid_admit_validator(void *user, const uint8_t *page, size_t len,
                                          char *err, size_t err_cap) {
     ServerHybridValidateCtx *v = (ServerHybridValidateCtx *)user;
-    if (!v || !v->sched || !page || len == 0u) {
+    if (!v || !v->eng || !page || len == 0u) {
         snprintf(err, err_cap, "hybrid-state page validation is unavailable");
         return -1;
     }
     v->page   = page;
     v->len    = len;
     v->err[0] = '\0';
-    if (tripi_scheduler_run_exclusive(v->sched, server_hybrid_validate_cb, v) != 0) {
+    if (server_hybrid_validate_cb(v) != 0) {
         snprintf(err, err_cap, "%s", v->err[0] ? v->err : "page failed family codec validation");
         return -1;
     }
@@ -9543,7 +10316,15 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
                                     err[0] ? err : "invalid X-TriPi-Hybrid-Lease header");
         return;
     }
-    const bool lease_probe = (want_lease && req->body_len == 0u);
+    bool want_renew = false;
+    if (!server_hybrid_parse_bool_hdr(req->has_hybrid_renew_hdr, req->hybrid_renew_hdr_dup,
+                                      req->hybrid_renew_hdr_truncated, req->hybrid_renew_hdr,
+                                      "X-TriPi-Hybrid-Renew", &want_renew, err, sizeof(err))) {
+        (void)send_http_error_param(conn, 400, "Bad Request", "X-TriPi-Hybrid-Renew",
+                                    err[0] ? err : "invalid X-TriPi-Hybrid-Renew header");
+        return;
+    }
+    const bool lease_probe = ((want_lease || want_renew) && req->body_len == 0u);
     if (!lease_probe && (!req->body || req->body_len < (size_t)TRIPI_HYBRID_ENVELOPE_BYTES)) {
         (void)send_http_error_param(conn, 400, "Bad Request", "body",
                                     "page body must carry a complete hybrid-state envelope");
@@ -9589,8 +10370,9 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
     bool reused = false;
 
     if (lease_probe) {
-        TriPiHybridStatus st = tripi_hybrid_cache_lease_acquire(
-            srv->hybrid_cache, tenant, handle, family, &pol, &info, err, sizeof(err));
+        TriPiHybridStatus st = want_renew
+            ? tripi_hybrid_cache_lease_renew(srv->hybrid_cache, tenant, handle, family, &pol, &info, err, sizeof(err))
+            : tripi_hybrid_cache_lease_acquire(srv->hybrid_cache, tenant, handle, family, &pol, &info, err, sizeof(err));
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         if (st == TRIPI_HYBRID_ERR_NOT_FOUND) {
             (void)send_http_error(conn, 404, "Not Found",
@@ -9631,10 +10413,17 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
             return;
         }
 
-        st = tripi_hybrid_cache_put_ex(srv->hybrid_cache, tenant, handle,
-                                       (const uint8_t *)req->body, req->body_len,
-                                       family, &pol, want_lease, want_lease,
-                                       &info, &reused, err, sizeof(err));
+        const bool renew_lease = want_renew && (!req->has_hybrid_lease_hdr || want_lease);
+        st = want_renew
+            ? tripi_hybrid_cache_put_renew(srv->hybrid_cache, tenant, handle,
+                                           (const uint8_t *)req->body, req->body_len,
+                                           family, &pol, renew_lease,
+                                           (want_lease || want_renew),
+                                           &info, &reused, err, sizeof(err))
+            : tripi_hybrid_cache_put_ex(srv->hybrid_cache, tenant, handle,
+                                        (const uint8_t *)req->body, req->body_len,
+                                        family, &pol, want_lease, want_lease,
+                                        &info, &reused, err, sizeof(err));
         (void)tripi_server_models_release_lease(srv->models, &mlease);
         if (st != TRIPI_HYBRID_OK) {
             server_hybrid_send_status(conn, st, err);
@@ -9643,17 +10432,27 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
     }
 
     TriPiJsonBuf jb;
-    tripi_jb_init(&jb, 320u);
+    tripi_jb_init(&jb, 448u);
     tripi_jb_printf(&jb, "{\"stored\":true,\"reused\":%s,\"page_handle\":", reused ? "true" : "false");
     tripi_jb_cstr(&jb, info.handle);
     tripi_jb_puts(&jb, ",\"sha256\":");
     tripi_jb_cstr(&jb, info.sha256_hex);
     tripi_jb_printf(&jb,
-                    ",\"n_pos\":%u,\"generation\":%llu,\"lease_count\":%u,\"revocation_gen\":%llu}",
+                    ",\"n_pos\":%u,\"version\":%u,\"generation\":%llu,\"lease_count\":%u,\"revocation_gen\":%llu",
                     (unsigned)info.n_pos,
+                    (unsigned)info.version,
                     (unsigned long long)info.generation,
                     (unsigned)info.lease_count,
                     (unsigned long long)info.revocation_gen);
+    if (info.mm_meta.present) {
+        char md_hex[TRIPI_SHA256_HEX];
+        tripi_sha256_hex(info.mm_meta.media_digest, md_hex);
+        tripi_jb_printf(&jb, ",\"mrope_delta\":%d,\"next_image_idx\":%u,\"media_digest\":\"%s\"",
+                        (int)info.mm_meta.mrope_delta,
+                        (unsigned)info.mm_meta.next_image_idx,
+                        md_hex);
+    }
+    tripi_jb_putc(&jb, '}');
     (void)send_http_json(conn, 200, "OK", jb.buf, jb.len);
     tripi_jb_free(&jb);
 }
@@ -9693,7 +10492,10 @@ typedef struct {
     TriPiHybridFamily         family;
     TriPiHybridRecurrentQuant rquant;
     const int32_t            *ids;
+    const float              *embeds;
+    const int32_t            *mrope_pos;
     int32_t                   n_pos;
+    TriPiHybridMmMeta         mm_ext;
     uint8_t                   model_fp[TRIPI_SHA256_BYTES];
     uint8_t                   tok_fp[TRIPI_SHA256_BYTES];
     uint8_t                   adapter_fp[TRIPI_SHA256_BYTES]; /* all-zero when no adapter is loaded */
@@ -9760,6 +10562,44 @@ static int server_hybrid_capture_cb(void *vctx) {
                                                        c->buf, need, &c->len, c->err, sizeof(c->err));
         if (ser_rc != 0) {
             if (!c->err[0]) snprintf(c->err, sizeof(c->err), "cascade page serialization failed");
+            goto done;
+        }
+    } else if (c->mm_ext.present) {
+        tripi_engine_q4_mhsp_reset_slot(eng);
+        if (!tripi_engine_set_mrope || !tripi_engine_q4_mhsp_size_v3 || !tripi_engine_q4_mhsp_serialize_v3) {
+            snprintf(c->err, sizeof(c->err), "MHSP v3 multimodal codec unavailable");
+            goto done;
+        }
+        const int32_t m_sec[3] = {
+            (int32_t)c->mm_ext.mrope_sec[0],
+            (int32_t)c->mm_ext.mrope_sec[1],
+            (int32_t)c->mm_ext.mrope_sec[2]
+        };
+        if (tripi_engine_set_mrope(eng, c->mrope_pos, c->n_pos, c->mm_ext.mrope_delta, m_sec) != 0) {
+            snprintf(c->err, sizeof(c->err), "failed to install Canvas M-RoPE for multimodal capture");
+            goto done;
+        }
+        if (tripi_engine_prefill_embeds_ex(eng, c->ids, c->embeds, c->n_pos, 0, false, NULL, NULL) != 0) {
+            snprintf(c->err, sizeof(c->err), "multimodal prefix prefill failed");
+            goto done;
+        }
+        size_t need = tripi_engine_q4_mhsp_size_v3(eng, c->n_pos, c->rquant, &c->mm_ext);
+        if (need == 0u) {
+            snprintf(c->err, sizeof(c->err), "MHSP v3 page size could not be derived");
+            goto done;
+        }
+        c->buf = (uint8_t *)malloc(need);
+        if (!c->buf) {
+            snprintf(c->err, sizeof(c->err), "out of memory allocating MHSP v3 page");
+            goto done;
+        }
+        int ser_rc = tripi_engine_q4_mhsp_serialize_v3(eng, c->n_pos, c->rquant, &c->mm_ext,
+                                                       c->model_fp, c->tok_fp,
+                                                       c->adapter_fp, c->prefix_sha,
+                                                       c->buf, need, &c->len,
+                                                       c->err, sizeof(c->err));
+        if (ser_rc != 0) {
+            if (!c->err[0]) snprintf(c->err, sizeof(c->err), "MHSP v3 page serialization failed");
             goto done;
         }
     } else {
@@ -9934,6 +10774,346 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
     const TriPiJson *jev  = tripi_json_get(j, "packed_evidence");
     const TriPiJson *jsep = tripi_json_get(j, "separator");
     const TriPiJson *jq   = tripi_json_get(j, "question");
+    const TriPiJson *jmsgs = tripi_json_get(j, "messages");
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY) {
+        tripi_json_free(j);
+        (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                    "messages must be a JSON array");
+        return;
+    }
+
+    /* Suite 3 Arm D: optional `"capture_mode": "multimodal_prefix"` (or omitted `packed_evidence`
+     * with media parts in `messages` on the Qwen4/MHSP route). */
+    bool mm_capture_mode = false;
+    const TriPiJson *jcm = tripi_json_get(j, "capture_mode");
+    if (jcm && jcm->type != TRIPI_JSON_NULL) {
+        const char *cms = NULL;
+        size_t cml = 0u;
+        if (!json_str_clean(jcm, &cms, &cml)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "capture_mode",
+                                        "capture_mode must be 'text_prefix' or 'multimodal_prefix'");
+            return;
+        }
+        if (cml == 17u && memcmp(cms, "multimodal_prefix", 17u) == 0) {
+            mm_capture_mode = true;
+        } else if (!(cml == 11u && memcmp(cms, "text_prefix", 11u) == 0)) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "capture_mode",
+                                        "capture_mode must be 'text_prefix' or 'multimodal_prefix'");
+            return;
+        }
+    } else if ((!jev || jev->type == TRIPI_JSON_NULL) &&
+               family == TRIPI_HYBRID_FAMILY_QWEN4 &&
+               tripi_mm_messages_have_media(jmsgs)) {
+        mm_capture_mode = true;
+    }
+
+    if (mm_capture_mode) {
+        if (family != TRIPI_HYBRID_FAMILY_QWEN4) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "capture_mode",
+                                        "multimodal_prefix capture is only supported on /v1/hybridstate/qwen4/capture");
+            return;
+        }
+        const bool disable_vis_cache_cap = tripi_json_get_bool(j, "disable_vision_cache", false);
+        const size_t nm = jmsgs->v.arr.len;
+        if (nm == 0u) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                        "multimodal_prefix capture requires at least one user message");
+            return;
+        }
+        for (size_t mi = 0u; mi + 1u < nm; mi++) {
+            const TriPiJson *m = jmsgs->v.arr.items[mi];
+            const char *role = (m && m->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(m, "role", "") : "";
+            const TriPiJson *mc = (m && m->type == TRIPI_JSON_OBJECT) ? tripi_json_get(m, "content") : NULL;
+            if ((strcmp(role, "system") != 0 && strcmp(role, "developer") != 0) ||
+                (mc && mc->type != TRIPI_JSON_STRING)) {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                            "multimodal_prefix capture allows only string system/developer messages before final user message");
+                return;
+            }
+        }
+        const TriPiJson *umsg = jmsgs->v.arr.items[nm - 1u];
+        const char *urole = (umsg && umsg->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(umsg, "role", "") : "";
+        const TriPiJson *ucnt = (umsg && umsg->type == TRIPI_JSON_OBJECT) ? tripi_json_get(umsg, "content") : NULL;
+        if (strcmp(urole, "user") != 0 || !ucnt || ucnt->type != TRIPI_JSON_ARRAY || ucnt->v.arr.len == 0u) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                        "multimodal_prefix capture requires final user message with image_url array");
+            return;
+        }
+        int n_img_parts = 0;
+        for (size_t k = 0u; k < ucnt->v.arr.len; k++) {
+            const TriPiJson *it = ucnt->v.arr.items[k];
+            const char *ty = (it && it->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(it, "type", "") : "";
+            if (strcmp(ty, "image_url") == 0 || strcmp(ty, "input_image") == 0) {
+                n_img_parts++;
+            } else if (strcmp(ty, "text") == 0 || strcmp(ty, "input_text") == 0) {
+                const TriPiJson *jt = tripi_json_get(it, "text");
+                if (jt && jt->type == TRIPI_JSON_STRING && jt->v.str.len > 0u) {
+                    tripi_json_free(j);
+                    (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                                "multimodal_prefix capture must contain zero question text");
+                    return;
+                }
+            } else {
+                tripi_json_free(j);
+                (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                            "multimodal_prefix capture only supports image_url parts");
+                return;
+            }
+        }
+        if (n_img_parts <= 0 || n_img_parts > (int)TRIPI_HYBRID_MM_MAX_IMAGES) {
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "messages",
+                                        "multimodal_prefix capture requires 1..16 image_url parts");
+            return;
+        }
+
+        const char *req_model = tripi_json_get_str(j, "model", NULL);
+        TriPiModelLease mlease;
+        memset(&mlease, 0, sizeof(mlease));
+        int mhttp = 500;
+        char mres_err[256] = {0};
+        if (tripi_server_models_resolve_and_acquire(
+                srv->models, (req_model && req_model[0]) ? req_model : NULL,
+                TRIPI_SRV_OP_CHAT, false, &mlease, &mhttp, mres_err, sizeof(mres_err)) != TRIPI_SRV_MODELS_OK) {
+            tripi_json_free(j);
+            (void)send_http_error(conn, mhttp >= 400 ? mhttp : 500, server_http_status_text(mhttp),
+                                  mres_err[0] ? mres_err : "model resolution failed");
+            return;
+        }
+        TriPiModelRuntime *rt = tripi_server_models_lease_runtime(&mlease);
+        if (!rt || !rt->eng || !rt->sched || !rt->tok || !rt->mm ||
+            rt->info.family != TRIPI_FAMILY_MOE || !tripi_info_supports_q4_mhsp(&rt->info) ||
+            rt->mm_info.arch != 6 /* TRIPI_VIS_ARCH_MINICPMV47 */) {
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "capture_mode",
+                                        "multimodal_prefix capture requires MiniCPM-V-4.7 / qwen35 with --mmproj loaded");
+            return;
+        }
+
+        TriPiMmPrepared mprep;
+        memset(&mprep, 0, sizeof(mprep));
+        char mm_err[256] = {0};
+        if (server_run_mm_prepare(rt, jmsgs, disable_vis_cache_cap, 0, &mprep, mm_err, sizeof(mm_err)) != 0 ||
+            !mprep.has_media || mprep.n_images <= 0 || mprep.n_images > (int)TRIPI_HYBRID_MM_MAX_IMAGES ||
+            !mprep.has_media_digest_v3 || mprep.n_messages <= 0) {
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  mm_err[0] ? mm_err : "multimodal_prefix media encoding failed");
+            return;
+        }
+
+        static const char k_cap_sent[] = "__TRIPI_MM_CAP_SENTINEL_V3__";
+        const size_t k_cap_sent_len = sizeof(k_cap_sent) - 1u;
+        const char *u_markers = mprep.text_msgs[mprep.n_messages - 1].content;
+        const size_t u_mlen = u_markers ? strlen(u_markers) : 0u;
+        char *u_with_sent = (char *)malloc(u_mlen + 1u + k_cap_sent_len + 1u);
+        if (!u_with_sent) {
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 500, "Internal Server Error", "out of memory building capture sentinel");
+            return;
+        }
+        memcpy(u_with_sent, u_markers, u_mlen);
+        u_with_sent[u_mlen] = '\n'; /* Canonical trailing '\n' separator matching join_newline */
+        memcpy(u_with_sent + u_mlen + 1u, k_cap_sent, k_cap_sent_len);
+        u_with_sent[u_mlen + 1u + k_cap_sent_len] = '\0';
+
+        TriPiJson *cap_jmsgs = server_hybrid_build_sentinel_msgs(
+            mprep.text_msgs, mprep.n_messages, u_with_sent, u_mlen + 1u + k_cap_sent_len);
+        free(u_with_sent);
+        if (!cap_jmsgs) {
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 500, "Internal Server Error", "failed to construct capture messages");
+            return;
+        }
+
+        TriPiPromptRequest preq;
+        tripi_prompt_req_init_default(&preq, TRIPI_PROMPT_CLIENT_OPENAI);
+        preq.is_chat                  = true;
+        preq.jmsgs                    = cap_jmsgs;
+        preq.enable_thinking          = false;
+        preq.enable_thinking_explicit = true;
+        preq.has_hybrid_state         = true;
+        preq.use_recall_explicit      = true;
+        preq.use_recall               = false;
+        preq.disable_prefix_reuse     = true;
+        preq.enforce_context_limit    = false;
+
+        TriPiPromptModelCtx pmctx;
+        server_fill_prompt_model_ctx(rt, &pmctx);
+        TriPiPromptPrepared prep;
+        memset(&prep, 0, sizeof(prep));
+        char perr[256] = {0};
+        if (tripi_prompt_prepare(&pmctx, &preq, &prep, perr, sizeof(perr)) != 0 ||
+            !prep.rendered_prompt || prep.rendered_len == 0u) {
+            tripi_prompt_prepared_free(&prep);
+            tripi_json_free(cap_jmsgs);
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  perr[0] ? perr : "failed to render multimodal_prefix template");
+            return;
+        }
+        tripi_json_free(cap_jmsgs);
+
+        size_t sent_end = 0u;
+        if (tripi_hybrid_locate_unique(prep.rendered_prompt, prep.rendered_len,
+                                       k_cap_sent, k_cap_sent_len, &sent_end) != 0 ||
+            sent_end <= k_cap_sent_len) {
+            tripi_prompt_prepared_free(&prep);
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  "failed to isolate unique multimodal_prefix sentinel boundary");
+            return;
+        }
+        const size_t pfx_str_len = sent_end - k_cap_sent_len;
+        int eff_add_bos = (preq.add_bos >= -1) ? preq.add_bos : pmctx.default_add_bos;
+
+        int32_t *cap_ids    = NULL;
+        float   *cap_embeds = NULL;
+        int32_t  cap_n_pos  = 0;
+        char serr[256] = {0};
+        if (!tripi_mm_splice_prompt_ex || !tripi_mm_compute_canvas_mrope_ex ||
+            tripi_mm_splice_prompt_ex(rt->info.arch, tripi_engine_gguf(rt->eng), rt->tok,
+                                      prep.rendered_prompt, pfx_str_len, &mprep,
+                                      eff_add_bos, rt->info.H, rt->info.tmax,
+                                      &cap_ids, &cap_embeds, &cap_n_pos, serr, sizeof(serr)) != 0 ||
+            !cap_ids || !cap_embeds || cap_n_pos <= 0) {
+            free(cap_ids); free(cap_embeds);
+            tripi_prompt_prepared_free(&prep);
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  serr[0] ? serr : "failed to splice multimodal_prefix embeddings");
+            return;
+        }
+        tripi_prompt_prepared_free(&prep);
+
+        if (has_gen_budget &&
+            tripi_hybrid_budget_fits((int64_t)cap_n_pos, gen_budget, (int64_t)rt->info.tmax) != 0) {
+            free(cap_ids); free(cap_embeds);
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 422, "Unprocessable Entity", "generation_budget",
+                                        "n_pos + generation_budget exceeds the served tmax");
+            return;
+        }
+
+        int32_t m_sec[3] = { 11, 11, 10 };
+        int32_t *cap_mpos = NULL;
+        int32_t cap_mdelta = 0;
+        int32_t cap_frame_end = 0;
+        if (!server_resolve_minicpm_mrope_sec(tripi_engine_gguf(rt->eng), m_sec) ||
+            tripi_mm_compute_canvas_mrope_ex(rt->tok, &mprep, cap_ids, cap_n_pos, 0, 0,
+                                             &cap_mpos, &cap_mdelta, &cap_frame_end) != 0 ||
+            !cap_mpos || cap_frame_end != cap_n_pos) {
+            free(cap_mpos); free(cap_ids); free(cap_embeds);
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error(conn, 400, "Bad Request",
+                                  "multimodal_prefix failed Canvas M-RoPE frame_end == n_pos verification");
+            return;
+        }
+
+        uint8_t prefix_sha[TRIPI_SHA256_BYTES];
+        tripi_hybrid_prefix_token_sha256(cap_ids, (uint32_t)cap_n_pos, prefix_sha);
+
+        ServerHybridCaptureCtx cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.rt        = rt;
+        cctx.family    = family;
+        cctx.rquant    = rquant;
+        cctx.ids       = cap_ids;
+        cctx.embeds    = cap_embeds;
+        cctx.mrope_pos = cap_mpos;
+        cctx.n_pos     = cap_n_pos;
+        cctx.mm_ext.present        = true;
+        cctx.mm_ext.mrope_delta    = cap_mdelta;
+        cctx.mm_ext.mrope_sec[0]   = (uint16_t)m_sec[0];
+        cctx.mm_ext.mrope_sec[1]   = (uint16_t)m_sec[1];
+        cctx.mm_ext.mrope_sec[2]   = (uint16_t)m_sec[2];
+        cctx.mm_ext.mm_flags       = (uint8_t)(TRIPI_HYBRID_MM_FLAG_HAS_MEDIA |
+                                               TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE);
+        cctx.mm_ext.next_image_idx = (uint8_t)mprep.n_images;
+        memcpy(cctx.mm_ext.media_digest, mprep.media_digest_v3, TRIPI_SHA256_BYTES);
+        memcpy(cctx.prefix_sha, prefix_sha, TRIPI_SHA256_BYTES);
+
+        if (!tripi_hybrid_fp_from_hex(srv->model_fingerprint, cctx.model_fp) ||
+            !tripi_hybrid_fp_from_hex(srv->tokenizer_fingerprint, cctx.tok_fp) ||
+            (rt->adapter_digest[0] && !tripi_hybrid_fp_from_hex(rt->adapter_digest, cctx.adapter_fp))) {
+            free(cap_mpos); free(cap_ids); free(cap_embeds);
+            tripi_mm_prepared_free(&mprep);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            tripi_json_free(j);
+            (void)send_http_error_param(conn, 400, "Bad Request", "fingerprint",
+                                        "configured fingerprints must be 64-hex SHA-256 values");
+            return;
+        }
+
+        int crc = tripi_scheduler_run_exclusive(rt->sched, server_hybrid_capture_cb, &cctx);
+        char media_dig_hex[TRIPI_SHA256_HEX];
+        memcpy(media_dig_hex, mprep.media_digest_v3_hex, TRIPI_SHA256_HEX);
+        const uint8_t next_img_idx = cctx.mm_ext.next_image_idx;
+
+        free(cap_mpos);
+        free(cap_ids);
+        free(cap_embeds);
+        tripi_mm_prepared_free(&mprep);
+        tripi_json_free(j);
+
+        if (crc != 0 || !cctx.buf || cctx.len == 0u) {
+            free(cctx.buf);
+            (void)tripi_server_models_release_lease(srv->models, &mlease);
+            (void)send_http_error(conn, 500, "Internal Server Error",
+                                  cctx.err[0] ? cctx.err : "multimodal MHSP v3 capture failed");
+            return;
+        }
+
+        char body_sha_hex[TRIPI_SHA256_HEX];
+        char prefix_hex[TRIPI_SHA256_HEX];
+        tripi_sha256_bytes_hex(cctx.buf, cctx.len, body_sha_hex);
+        tripi_sha256_hex(prefix_sha, prefix_hex);
+
+        char hdrs[1024];
+        snprintf(hdrs, sizeof(hdrs),
+                 "X-TriPi-Hybrid-Family: %s\r\n"
+                 "X-TriPi-Hybrid-Model: %s\r\n"
+                 "X-TriPi-Hybrid-Sha256: %s\r\n"
+                 "X-TriPi-Hybrid-N-Pos: %u\r\n"
+                 "X-TriPi-Hybrid-Prefix-Sha256: %s\r\n"
+                 "X-TriPi-Hybrid-Recurrent-Quant: %s\r\n"
+                 "X-TriPi-Hybrid-Mrope-Delta: %d\r\n"
+                 "X-TriPi-Hybrid-Media-Digest: %s\r\n"
+                 "X-TriPi-Hybrid-Next-Image-Idx: %u\r\n",
+                 tripi_hybrid_family_name(family), rt->model_id, body_sha_hex,
+                 (unsigned)cap_n_pos, prefix_hex, server_hybrid_rquant_name(rquant),
+                 (int)cap_mdelta, media_dig_hex, (unsigned)next_img_idx);
+
+        (void)tripi_http_conn_send_text_ex(conn, 200, "OK", "application/octet-stream",
+                                           hdrs, (const char *)cctx.buf, cctx.len);
+        free(cctx.buf);
+        (void)tripi_server_models_release_lease(srv->models, &mlease);
+        return;
+    }
+
     const char *ev = NULL, *sep = NULL, *qs = NULL;
     size_t ev_len = 0u, sep_len = 0u, q_len = 0u;
     if (!jev || jev->type != TRIPI_JSON_STRING || !json_str_clean(jev, &ev, &ev_len) || ev_len == 0u) {
@@ -9958,13 +11138,6 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
         tripi_json_free(j);
         (void)send_http_error_param(conn, 400, "Bad Request", "question",
                                     "question must be a string");
-        return;
-    }
-    const TriPiJson *jmsgs = tripi_json_get(j, "messages");
-    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY) {
-        tripi_json_free(j);
-        (void)send_http_error_param(conn, 400, "Bad Request", "messages",
-                                    "messages must be a JSON array");
         return;
     }
 
@@ -14101,6 +15274,9 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
             rt->tok = NULL;
             return -1;
         }
+        if (fcfg->no_vision_cache && tripi_mm_set_vision_cache_enabled) {
+            tripi_mm_set_vision_cache_enabled(rt->mm, false);
+        }
         tripi_mm_info(rt->mm, &rt->mm_info);
     }
 
@@ -15098,6 +16274,7 @@ static void print_usage(const char *prog) {
         "  --drafter <path>           Optional DSpark/DFlash/DFlash2 drafter dir or GGUF\n"
         "  --solospec <dir>           Optional SoloSpec LoRA adapter directory\n"
         "  --mmproj <path>            Optional multimodal mmproj GGUF (Gemma4/Qwen3VL/SigLIP/MuseGlimmer)\n"
+        "  --no-vision-cache          Disable in-RAM visual embedding cache (cold ViT per call)\n"
         "  --vpu / --no-vpu           Enable/disable Linlon VPU hardware video decoder\n"
         "  --vpu-dev <path>           Linlon VPU device path (default: /dev/video0)\n"
         "  --vision-size <n>          Default aligned vision resolution (default: projector native)\n"
@@ -15199,6 +16376,7 @@ int tripi_server_app_main(int argc, char **argv) {
     int         vis_size    = 0;
     float       vis_gfrac   = 0.24f;
     int         vis_gmode   = 1;
+    bool        no_vision_cache = false;
     size_t      max_body          = 32u * 1024u * 1024u;
     uint32_t    shutdown_grace_ms = TRIPI_LIFECYCLE_DEFAULT_GRACE_MS;
     bool        grace_cli_set     = false;
@@ -15434,6 +16612,7 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--detect-heads") == 0 && i + 1 < argc) detect_heads = argv[++i];
         else if (strcmp(a, "--detect-meta") == 0 && i + 1 < argc) detect_meta = argv[++i];
         else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) mmproj_path = argv[++i];
+        else if (strcmp(a, "--no-vision-cache") == 0) no_vision_cache = true;
         else if (strcmp(a, "--vpu") == 0) use_vpu = 1;
         else if (strcmp(a, "--no-vpu") == 0) use_vpu = 0;
         else if (strcmp(a, "--vpu-dev") == 0 && i + 1 < argc) vpu_dev = argv[++i];
@@ -16276,6 +17455,7 @@ int tripi_server_app_main(int argc, char **argv) {
     srv.factory_cfg.vis_size         = vis_size;
     srv.factory_cfg.vis_gfrac        = vis_gfrac;
     srv.factory_cfg.vis_gmode        = vis_gmode;
+    srv.factory_cfg.no_vision_cache  = no_vision_cache;
     srv.factory_cfg.is_legacy_single = (models_catalog_path == NULL);
 
     /* H2: Initialize auth/CORS/admin fail-closed BEFORE model load */

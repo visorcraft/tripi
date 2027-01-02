@@ -16,10 +16,10 @@ TriPi is a C11 and Vulkan SPIR-V heterogeneous 5-complex inference engine for CI
 ## Build & Verification Commands
 
 ### Host-Native Verification (ASan + UBSan + LSan + TSan)
-Run the full **99-entry portable host verification manifest** (`85` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), doc-sync hygiene via `make check-docs` (`python3 scripts/ci_check_docs.py`), and CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
+Run the full **100-entry portable host verification manifest** (`86` Make targets + `3` Section-9 programs from `tests/host/run_section9_models.sh` + `1` standalone decode-acceleration sanitizer build + `10` dry runs) via `make ci-host` (`bash scripts/ci_host_suites.sh`), doc-sync hygiene via `make check-docs` (`python3 scripts/ci_check_docs.py`), and CI gate negative/safety self-tests via `make test-ci-gates` (`bash tests/host/test_ci_gates.sh`). Note that `make strict-test` executes **only** the CIX P1 hardware binary (`tripi-test`) and does **not** run host suites.
 
 ```bash
-# Preferred manifest runner (reports all 99 entries separately, sanitizer modes, skips, and live tripi-test inventory):
+# Preferred manifest runner (reports all 100 entries separately, sanitizer modes, skips, and live tripi-test inventory):
 make ci-host
 make check-docs
 make test-ci-gates
@@ -51,7 +51,7 @@ make test-cascade-hybrid-unit test-qwen4-hybrid-unit test-hybridstate-route-unit
      test-image-edits-unit test-pdf-webui-unit test-deploy-validation-unit \
      test-perf-spec-train-unit test-distributed-unit test-audio-video-unit \
      test-whisper-kokoro-unit test-wan21-unit \
-     test-v4-families-unit test-server-e2e-unit
+     test-v4-families-unit test-server-e2e-unit test-mm-mhsp-v3-unit
 bash tests/host/run_section9_models.sh
 bash scripts/run_agent_gauntlet.sh --dry-run
 bash scripts/run_agent_gauntlet.sh --recall-eval --dry-run

@@ -1127,6 +1127,56 @@ static void test_v2_envelope_and_recurrent_codecs(void) {
     /* Constant-time 32-byte compare */
     CHECK(tripi_hybrid_ct_eq32(mfp, mfp));
     CHECK(!tripi_hybrid_ct_eq32(mfp, tfp));
+
+    /* MHSP v3 envelope (272 B) + X-TriPi-Hybrid-Renew idempotent lease & working-set eviction */
+    {
+        uint8_t v3[512];
+        memset(v3, 0, sizeof(v3));
+        memcpy(v3, "MHSP", 4u);
+        wr_u16(v3 + 4u, TRIPI_HYBRID_VERSION_V3);
+        wr_u16(v3 + 6u, TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32);
+        wr_u32(v3 + 8u, TRIPI_HYBRID_MHSP_V3_HEADER_BYTES);
+        wr_u32(v3 + 12u, (uint32_t)(sizeof(v3) - TRIPI_HYBRID_MHSP_V3_HEADER_BYTES));
+        wr_u32(v3 + 16u, 73u);
+        wr_u32(v3 + 20u, 4096u);
+        memcpy(v3 + 24u, mfp, 32u);
+        memcpy(v3 + 56u, tfp, 32u);
+        TriPiHybridMmMeta mm;
+        memset(&mm, 0, sizeof(mm));
+        mm.present = true; mm.mrope_delta = -58;
+        mm.mrope_sec[0] = 11u; mm.mrope_sec[1] = 11u; mm.mrope_sec[2] = 10u;
+        mm.mm_flags = (uint8_t)(TRIPI_HYBRID_MM_FLAG_HAS_MEDIA | TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE);
+        mm.next_image_idx = 1u;
+        memset(mm.media_digest, 0x5Au, 32u);
+        tripi_hybrid_mhsp_v3_write_mm_ext(&mm, v3 + 228u);
+
+        CHECK(tripi_hybrid_envelope_parse(v3, sizeof(v3), &env, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(env.version == 3u && env.header_bytes == 272u && env.mm_meta.present &&
+              env.mm_meta.mrope_delta == -58 && env.mm_meta.next_image_idx == 1u);
+
+        char mhex[65], thex[65];
+        tripi_sha256_hex(mfp, mhex);
+        tripi_sha256_hex(tfp, thex);
+        TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
+        TriPiHybridCache *c = tripi_hybrid_cache_create(sizeof(v3) * 2u, 4u);
+        CHECK(c != NULL);
+        TriPiHybridPageInfo info;
+        bool reused = false;
+        CHECK(tripi_hybrid_cache_put_renew(c, "t1", "v3_h1", v3, sizeof(v3),
+                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                           &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(!reused && info.lease_count == 1u && info.version == 3u && info.mm_meta.present);
+        for (int k = 0; k < 10; k++) {
+            CHECK(tripi_hybrid_cache_lease_renew(c, "t1", "v3_h1", TRIPI_HYBRID_FAMILY_QWEN4,
+                                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+            CHECK(info.lease_count == 1u);
+        }
+        CHECK(tripi_hybrid_cache_put_renew(c, "t1", "v3_h1", v3, sizeof(v3),
+                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                           &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+        CHECK(reused && info.lease_count == 1u);
+        tripi_hybrid_cache_destroy(c);
+    }
 }
 
 int main(void) {

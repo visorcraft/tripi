@@ -37,9 +37,12 @@ typedef struct {
     bool  gpu_active;
     bool  vpu_enabled;
     char  vpu_device[128];
-    char  proj_type[64];
-    char  mmproj_fp[32];
-    int   max_slice_nums;
+    char    proj_type[64];
+    char    mmproj_fp[32];
+    int     max_slice_nums;
+    uint8_t mmproj_sha256[32];     /* full 32-byte SHA-256 of mmproj GGUF */
+    char    mmproj_sha256_hex[65]; /* 64 lowercase hex chars + NUL */
+    bool    vision_cache_enabled;
 } TriPiMmInfo;
 
 typedef struct {
@@ -74,6 +77,9 @@ typedef struct {
     int      tile_tok_counts[TRIPI_MM_MAX_TILES];
     int      tile_grid_h[TRIPI_MM_MAX_TILES];
     int      tile_grid_w[TRIPI_MM_MAX_TILES];
+    int      decoded_w;
+    int      decoded_h;
+    uint8_t  decoded_rgb8_sha256[32];
 } TriPiMmEncodeResult;
 
 typedef struct {
@@ -109,7 +115,31 @@ typedef struct {
     int      item_tile_tok_counts[TRIPI_MM_MAX_ITEMS][TRIPI_MM_MAX_TILES];
     int      item_tile_grid_h[TRIPI_MM_MAX_ITEMS][TRIPI_MM_MAX_TILES];
     int      item_tile_grid_w[TRIPI_MM_MAX_ITEMS][TRIPI_MM_MAX_TILES];
+
+    /* Suite 3 Arm A/B/C/D per-item vision cache counters & full 256-bit canonical media digest */
+    int      vision_cache_hits;
+    int      vision_cache_misses;
+    bool     has_media_digest_v3;
+    uint8_t  media_digest_v3[32];
+    char     media_digest_v3_hex[65];
 } TriPiMmPrepared;
+
+typedef struct {
+    bool     is_video;
+    int      target_w;
+    int      target_h;
+    uint64_t raw_len;
+    uint8_t  raw_sha256[32];
+    int      decoded_w;
+    int      decoded_h;
+    uint8_t  decoded_rgb8_sha256[32];
+    int      slice_rows;
+    int      slice_cols;
+    int      n_tiles;
+    int      tile_tok_counts[TRIPI_MM_MAX_TILES];
+    int      tile_grid_h[TRIPI_MM_MAX_TILES];
+    int      tile_grid_w[TRIPI_MM_MAX_TILES];
+} TriPiMmDigestItem;
 
 typedef struct {
     int overview_w;
@@ -138,6 +168,8 @@ TriPiMmContext *tripi_mm_open(
 );
 void tripi_mm_close(TriPiMmContext *mm);
 void tripi_mm_info(const TriPiMmContext *mm, TriPiMmInfo *out);
+void tripi_mm_set_vision_cache_enabled(TriPiMmContext *mm, bool enabled);
+bool tripi_mm_vision_cache_enabled(const TriPiMmContext *mm);
 
 /* Align requested width/height to positive multiples of (patch_size * n_merge). */
 void tripi_mm_align_resolution(const TriPiMmContext *mm, int req_w, int req_h, int *out_w, int *out_h);
@@ -166,6 +198,36 @@ int tripi_mm_compute_canvas_mrope(
     const int32_t *prompt_ids, int32_t n_prompt,
     int32_t **out_pos_3xn, int32_t *out_rope_delta);
 
+/* Extended Canvas M-RoPE supporting sequential multi-image extension (non-zero starting logical
+ * position + prefix token offset) and reporting the exclusive end index of the final visual frame. */
+int tripi_mm_compute_canvas_mrope_ex(
+    const TriPiTokenizer *tok, const TriPiMmPrepared *prep,
+    const int32_t *prompt_ids, int32_t n_prompt,
+    int32_t start_logical_pos, int32_t prefix_token_offset,
+    int32_t **out_pos_3xn, int32_t *out_rope_delta,
+    int32_t *out_last_frame_end);
+
+/* True iff tok_id is one of MiniCPM-V-4.7's Canvas M-RoPE gap markers
+ * (<slice>, </slice>, <image>, </image>, or '\n') that would merge into an adjacent visual frame. */
+bool tripi_mm_is_minicpm_gap_marker(const TriPiTokenizer *tok, int32_t tok_id);
+
+/* Canonical MHSP v3 full 256-bit media_digest over projector SHA-256, preprocessing params,
+ * raw encoded media SHA-256, decoded RGB8 SHA-256, and tile/slice geometry. */
+int tripi_mm_compute_canonical_media_digest(
+    const uint8_t mmproj_sha256[32],
+    int vis_arch, int default_vision_size, int max_slice_nums,
+    int patch_size, int n_merge,
+    const float mean[3], const float std[3],
+    const TriPiMmDigestItem *items, int n_items,
+    uint8_t out_digest[32]);
+
+/* Zero-ViT canonical media_digest computation for the first `max_media_items` (0 = all)
+ * media items in OpenAI JSON messages. Also reports checked count and total media count. */
+int tripi_mm_compute_messages_media_digest(
+    const TriPiMmContext *mm, const TriPiJson *jmsgs, int max_media_items,
+    uint8_t out_digest[32], int *out_n_checked, int *out_total_media,
+    char *err_buf, size_t err_cap);
+
 /* Apply PrismML inverse Hadamard (+ explicit sign vector) to dequantized token_embd rows.
  * Supports Bonsai-2 2B/4B (block_size=512), 9B (block_size=4096), and 27B (block_size=1024).
  * Returns 1 if transform applied, 0 if not applicable, negative errno on invalid metadata. */
@@ -191,12 +253,19 @@ int  tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int
 int  tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
                                  int target_w, int target_h, TriPiMmEncodeResult *out,
                                  char *err_buf, size_t err_cap);
+int  tripi_mm_encode_image_bytes_ex(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
+                                    int target_w, int target_h, bool disable_vision_cache,
+                                    TriPiMmEncodeResult *out, char *err_buf, size_t err_cap);
 
 /* Pipelined Linlon VPU decode + A520 prep + Mali/CPU ViT encode (PTS-based frame sampling). */
 int  tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
                                  const char *codec_hint, int max_frames,
                                  int target_w, int target_h, TriPiMmEncodeResult *out,
                                  char *err_buf, size_t err_cap);
+int  tripi_mm_encode_video_bytes_ex(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
+                                    const char *codec_hint, int max_frames,
+                                    int target_w, int target_h, bool disable_vision_cache,
+                                    TriPiMmEncodeResult *out, char *err_buf, size_t err_cap);
 
 void tripi_mm_encode_result_free(TriPiMmEncodeResult *res);
 
@@ -217,6 +286,15 @@ void tripi_mm_resolve_vision_tokens(const char *arch, const TriPiTokenizer *tok,
 /* Extract and encode all interleaved media items in OpenAI JSON messages array. */
 int  tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
                                TriPiMmPrepared *out, char *err_buf, size_t err_cap);
+int  tripi_mm_prepare_messages_ex(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
+                                  bool disable_vision_cache, TriPiMmPrepared *out,
+                                  char *err_buf, size_t err_cap);
+/* Skip the first `skip_media_items` prefix media items at the start of the final user message
+ * (without encoding them) and prepare only the trailing media items and/or text for suffix resume
+ * or sequential multi-image extension. Fails closed if prefix text precedes skipped media. */
+int  tripi_mm_prepare_messages_tail(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
+                                    bool disable_vision_cache, int skip_media_items,
+                                    TriPiMmPrepared *out, char *err_buf, size_t err_cap);
 void tripi_mm_prepared_free(TriPiMmPrepared *prep);
 
 /* Splice visual placeholder tokens into rendered chat text, verify combined context bounds (< tmax),
@@ -248,6 +326,26 @@ int  tripi_mm_splice_prompt_ex(
     size_t rendered_len,
     const TriPiMmPrepared *prep,
     int add_bos,
+    int H,
+    int tmax,
+    int32_t **out_ids,
+    float **out_embeds,
+    int32_t *out_n_tokens,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Splice with explicit starting MiniCPM-V-4.7 `<image_id>{idx}</image_id>` counter for
+ * sequential multi-image extension over a restored prefix page. */
+int  tripi_mm_splice_prompt_from_idx(
+    const char *arch,
+    const TriPiGguf *gguf,
+    const TriPiTokenizer *tok,
+    const char *rendered_prompt,
+    size_t rendered_len,
+    const TriPiMmPrepared *prep,
+    int add_bos,
+    int start_image_local_idx,
     int H,
     int tmax,
     int32_t **out_ids,
