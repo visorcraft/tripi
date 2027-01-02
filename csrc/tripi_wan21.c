@@ -1225,7 +1225,7 @@ static void wan_bf16_matmul_task(int tid, int nt, void *arg) {
         return;
     }
 
-    /* Single-pass W-outer 8x8 BFMMLA (K <= 2048 or M <= 64):
+    /* Single-pass W-outer 8x8 BFMMLA (K <= 2048 or M <= 8):
      * Each 8-row weight slab (<= 32 KiB for K <= 2048) stays L1D-hot across ALL M blocks,
      * reading every weight byte from DRAM exactly ONCE! */
     int oc = n0;

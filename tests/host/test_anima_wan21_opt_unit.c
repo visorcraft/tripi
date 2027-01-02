@@ -331,6 +331,7 @@ int main(void) {
             double c1 = opt_cos(out_f32, ref_bf, (size_t)M_q * ANIMA_H);
             OPT_CHECK(c1 >= 0.99999, "AnimaDiT: flash_attn_hm_f32_task BF16 parity");
 
+#if ANIMA_DIT_HAS_BFMMLA
             /* Verify pre-transpose v_transpose_bk64_task layout & zero-padding on odd M_k (73, 37, 71) */
             size_t n_kb = ((size_t)M_k + (size_t)ANIMA_FA_BK - 1u) / (size_t)ANIMA_FA_BK;
             uint16_t *v_t_hm = (uint16_t *)anima_alloc64(n_kb * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
@@ -357,7 +358,6 @@ int main(void) {
             }
             OPT_CHECK(vt_ok, "AnimaDiT: v_transpose_bk64_task transposes V and zeroes cnt..cnt4 tail cleanly");
 
-#if ANIMA_DIT_HAS_BFMMLA
             float *out_bf = (float *)anima_alloc64((size_t)M_q * ANIMA_H * sizeof(float));
             float *out_bf_vt = (float *)anima_alloc64((size_t)M_q * ANIMA_H * sizeof(float));
             FlashAttnHmCtx fab = { q, k_bf16, v_bf16, out_bf, M_q, M_k, 0, ANIMA_NH, 1, scale, NULL, pool->exec };
@@ -373,9 +373,8 @@ int main(void) {
             anima_pool_run(pool, flash_attn_hm_bf16_task, &fab_vt);
             OPT_CHECK(opt_max_abs(out_bf, out_bf_vt, (size_t)M_q * ANIMA_H) == 0.0,
                       "AnimaDiT: flash_attn_hm_bf16_task pre-transposed v_t_hm is bit-identical to fallback");
-            free(out_bf); free(out_bf_vt);
+            free(out_bf); free(out_bf_vt); free(v_t_hm);
 #endif
-            free(v_t_hm);
             free(q); free(k_fp16); free(v_fp16); free(k_bf16); free(v_bf16);
             free(out_f32); free(ref_f16); free(ref_bf);
         }
@@ -1063,25 +1062,56 @@ int main(void) {
         free(x); free(w); free(b); free(sc); free(sh); free(got); free(ref);
     }
 
-    /* 3. BF16 Linear: single-pass W-outer 8x8 (K<=2048 or M<=64) + 3-level L1D/L2 8x8 (K>2048 & M>64)
-     *    + zero-copy w_borrowed non-free safety */
+    /* 3. BF16 Linear: single-pass W-outer 8x8 (K<=2048 or M<=8) + 3-level L1D/L2 8x8 (K>2048 & M>8)
+     *    + bf16_linear_load_w allow_borrow=true zero-copy BF16 shard borrowing */
     {
-        const int cfgs[5][3] = {
-            { 19, 35, 259  }, /* K<=2048, M<=64, odd K padding, N%4!=0, M%8!=0 */
-            { 73, 37, 259  }, /* K<=2048, M>64, W-outer 8x8 BFMMLA */
-            { 19, 37, 4100 }, /* K>2048, M<=64, single-pass W-outer 8x8 BFMMLA */
-            { 35, 37, 4100 }, /* K>2048, M<=64, N%8=5 tail */
-            { 73, 35, 8960 }, /* K>2048 & M>64: real Wan21 FF-down K=8960 3-level L1D/L2 8x8 BFMMLA! */
+        const int cfgs[6][3] = {
+            { 19, 35, 259  }, /* K<=2048, M>8, odd K padding, N%4!=0, M%8!=0 */
+            { 73, 37, 259  }, /* K<=2048, M>64, single-pass W-outer 8x8 BFMMLA */
+            { 7,  37, 4100 }, /* K>2048, M<=8, single-pass W-outer 8x8 BFMMLA */
+            { 19, 37, 4100 }, /* K>2048, M>8 (UMT5-style multi-block), 3-level L1D/L2 8x8 BFMMLA */
+            { 35, 37, 4100 }, /* K>2048, M>8, N%8=5 tail */
+            { 73, 35, 8960 }, /* K>2048 & M>64: real Wan21 FF-down K=8960 3-level L1D/L2 8x8 BFMMLA + zero-copy load! */
         };
-        for (int ci = 0; ci < 5; ci++) {
+        for (int ci = 0; ci < 6; ci++) {
             int M = cfgs[ci][0], N = cfgs[ci][1], K = cfgs[ci][2];
             int k_pad = (K + 3) & ~3;
             WanBf16Linear lin;
             memset(&lin, 0, sizeof(lin));
-            lin.out_dim = N; lin.in_dim = K; lin.k_pad = k_pad;
             uint16_t *w_backing = (uint16_t *)w21_alloc64((size_t)N * (size_t)k_pad * sizeof(uint16_t));
-            lin.w_bf16 = w_backing;
-            lin.w_borrowed = (ci == 4); /* Also exercise borrowed mmap-style non-free path */
+            for (int n = 0; n < N; n++) {
+                for (int k = 0; k < K; k++) {
+                    w_backing[(size_t)n * (size_t)k_pad + (size_t)k] =
+                        opt_f32_to_bf16(opt_det(3300u + (uint64_t)ci, (size_t)n * (size_t)K + (size_t)k, 0.2f));
+                }
+            }
+            uint16_t expected_w0 = w_backing[0];
+            uint16_t expected_wlast = w_backing[(size_t)N * (size_t)k_pad - 1u];
+            if (ci == 5) {
+                /* Exercise real bf16_linear_load_w(..., allow_borrow=true, &keep_shard, ...) on TRIPI_ST_BF16 */
+                TriPiStTensor synth;
+                memset(&synth, 0, sizeof(synth));
+                synth.name    = (char *)"synthetic.ff_2.weight";
+                synth.dtype   = TRIPI_ST_BF16;
+                synth.ndims   = 2;
+                synth.dims[0] = (uint64_t)N;
+                synth.dims[1] = (uint64_t)K;
+                synth.n_elems = (uint64_t)N * (uint64_t)K;
+                synth.nbytes  = (uint64_t)N * (uint64_t)K * sizeof(uint16_t);
+                synth.ptr     = (const uint8_t *)w_backing;
+                bool keep_shard = false;
+                uint64_t bytes_acc = 0u;
+                char lerr[128] = {0};
+                int lrc = bf16_linear_load_w(exec, &lin, &synth, N, K, true, &keep_shard,
+                                             &bytes_acc, lerr, sizeof(lerr));
+                OPT_CHECK(lrc == 0 && lin.w_borrowed && keep_shard && lin.w_bf16 == w_backing &&
+                          bytes_acc == synth.nbytes,
+                          "Wan21: bf16_linear_load_w(allow_borrow=true) borrows aligned TRIPI_ST_BF16 zero-copy");
+            } else {
+                lin.out_dim = N; lin.in_dim = K; lin.k_pad = k_pad;
+                lin.w_bf16 = w_backing;
+                lin.w_borrowed = false;
+            }
             lin.b_f32  = (float *)w21_alloc64((size_t)N * sizeof(float));
             float *X   = (float *)w21_alloc64((size_t)M * (size_t)K * sizeof(float));
             float *Y1  = (float *)w21_alloc64((size_t)M * (size_t)N * sizeof(float));
@@ -1089,10 +1119,6 @@ int main(void) {
             float *Ref = (float *)w21_alloc64((size_t)M * (size_t)N * sizeof(float));
             for (int n = 0; n < N; n++) {
                 lin.b_f32[n] = opt_det(3200u + (uint64_t)ci, (size_t)n, 0.3f);
-                for (int k = 0; k < K; k++) {
-                    w_backing[(size_t)n * (size_t)k_pad + (size_t)k] =
-                        opt_f32_to_bf16(opt_det(3300u + (uint64_t)ci, (size_t)n * (size_t)K + (size_t)k, 0.2f));
-                }
             }
             for (size_t i = 0u; i < (size_t)M * (size_t)K; i++) X[i] = opt_det(3400u + (uint64_t)ci, i, 0.6f);
             for (int m = 0; m < M; m++) {
@@ -1117,10 +1143,12 @@ int main(void) {
                       "Wan21: x_already_packed reuse is bit-identical");
             free(xp);
             bf16_linear_free(&lin);
-            if (ci == 4) {
-                /* Must still be readable after bf16_linear_free when w_borrowed=true! */
-                OPT_CHECK(w_backing[0] == w_backing[0] && lin.w_bf16 == NULL && !lin.w_borrowed,
-                          "Wan21: bf16_linear_free does not free borrowed weight buffer");
+            if (ci == 5) {
+                /* Must still be readable with original values after bf16_linear_free when w_borrowed=true! */
+                OPT_CHECK(w_backing[0] == expected_w0 &&
+                          w_backing[(size_t)N * (size_t)k_pad - 1u] == expected_wlast &&
+                          lin.w_bf16 == NULL && !lin.w_borrowed,
+                          "Wan21: bf16_linear_free preserves borrowed weight buffer intact");
                 free(w_backing);
             }
             free(X); free(Y1); free(Y2); free(Ref);

@@ -1037,7 +1037,6 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
 
     size_t nt = (size_t)n_tokens;
     size_t nt_even = (nt + 1u) & ~1u;
-    size_t n_kb_max = (nt + (size_t)ANIMA_FA_BK - 1u) / (size_t)ANIMA_FA_BK;
     dit->buf_x      = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
     dit->buf_norm   = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
     dit->buf_qkv    = (float *)anima_alloc64(nt * 3u * ANIMA_H * sizeof(float));
@@ -1051,7 +1050,16 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
     dit->buf_xsum   = (int32_t *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(int32_t));
     dit->buf_k_hm   = (uint16_t *)anima_alloc64(nt * ANIMA_H * sizeof(uint16_t));
     dit->buf_v_hm   = (uint16_t *)anima_alloc64(nt * ANIMA_H * sizeof(uint16_t));
-    dit->buf_v_t_hm = (uint16_t *)anima_alloc64(n_kb_max * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
+#if ANIMA_DIT_HAS_BFMMLA
+    if (dit->use_bf16_attn) {
+        size_t n_kb_max = (nt + (size_t)ANIMA_FA_BK - 1u) / (size_t)ANIMA_FA_BK;
+        dit->buf_v_t_hm = (uint16_t *)anima_alloc64(n_kb_max * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
+    } else {
+        dit->buf_v_t_hm = NULL;
+    }
+#else
+    dit->buf_v_t_hm = NULL;
+#endif
     if (!dit->buf_cpu_tmp) {
         size_t mt = (dit->npu && dit->npu_info.max_tile > 256) ? (size_t)dit->npu_info.max_tile : 256u;
         dit->buf_cpu_tmp = (float *)anima_alloc64(mt * ANIMA_FF * sizeof(float));
@@ -1059,7 +1067,8 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
     if (!dit->buf_x || !dit->buf_norm || !dit->buf_qkv || !dit->buf_q ||
         !dit->buf_k || !dit->buf_v || !dit->buf_attn || !dit->buf_ff ||
         !dit->buf_xq || !dit->buf_xs || !dit->buf_xsum || !dit->buf_cpu_tmp ||
-        !dit->buf_k_hm || !dit->buf_v_hm || !dit->buf_v_t_hm) {
+        !dit->buf_k_hm || !dit->buf_v_hm ||
+        (ANIMA_DIT_HAS_BFMMLA && dit->use_bf16_attn && !dit->buf_v_t_hm)) {
         dit->cap_tokens = 0;
         return -1;
     }
@@ -1810,7 +1819,7 @@ typedef struct {
     const TriPiExecutor *exec;
 } FlashAttnHmCtx;
 
-#if ANIMA_DIT_HAS_NEON
+#if ANIMA_DIT_HAS_BFMMLA
 /* 8x8 uint16 transpose helper for fast V[cnt, 128] -> Vt[128, 64] BF16 transpose */
 static inline void anima_transpose_u16_8x8(const uint16_t *src, int src_stride,
                                            uint16_t *dst, int dst_stride) {
@@ -1842,7 +1851,6 @@ static inline void anima_transpose_u16_8x8(const uint16_t *src, int src_stride,
     vst1q_u16(dst + 6 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
     vst1q_u16(dst + 7 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
 }
-#endif
 
 /* Parallel pre-transpose of V_hm[NH, M_k, 128] -> V_t_hm[NH, ceil(M_k/64), 128, 64] ONCE per head,
  * eliminating redundant per-query-panel V transposes inside BFMMLA Flash-Attention. */
@@ -1894,6 +1902,7 @@ static void v_transpose_bk64_task(int tid, int nt, void *arg) {
         }
     }
 }
+#endif /* ANIMA_DIT_HAS_BFMMLA */
 
 static inline void anima_u16_tile_to_f32(const uint16_t *src, int cnt, int is_bf16, float dst[][ANIMA_HD]) {
     for (int j = 0; j < cnt; j++) {
