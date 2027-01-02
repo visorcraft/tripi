@@ -250,6 +250,28 @@ void tripi_gen_params_default(TriPiGenParams *p) {
 }
 
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg) { (void)cfg; return NULL; }
+TriPiEngine *tripi_engine_create_ex(const TriPiEngineConfig *cfg,
+                                    const TriPiEnginePhaseThreads *phase_opt) {
+    (void)cfg;
+    (void)phase_opt;
+    return NULL;
+}
+int tripi_engine_set_phase_threads(TriPiEngine *eng, int prefill_threads, int decode_threads) {
+    if (!eng || prefill_threads < 0 || decode_threads < 0 ||
+        prefill_threads > TRIPI_PHASE_THREADS_MAX || decode_threads > TRIPI_PHASE_THREADS_MAX) {
+        return -1;
+    }
+    eng->override_pf_threads  = prefill_threads;
+    eng->override_dec_threads = decode_threads;
+    eng->resolved_cfg.model.prefill_threads = prefill_threads > 0 ? prefill_threads : eng->cfg.n_threads;
+    eng->resolved_cfg.model.decode_threads  = decode_threads  > 0 ? decode_threads  : eng->cfg.n_threads;
+    return 0;
+}
+void tripi_engine_get_phase_threads(const TriPiEngine *eng, int *out_pf, int *out_dec) {
+    int base = (eng && eng->cfg.n_threads > 0) ? eng->cfg.n_threads : 1;
+    if (out_pf)  *out_pf  = eng ? (eng->override_pf_threads  > 0 ? eng->override_pf_threads  : base) : 0;
+    if (out_dec) *out_dec = eng ? (eng->override_dec_threads > 0 ? eng->override_dec_threads : base) : 0;
+}
 void         tripi_engine_destroy(TriPiEngine *eng) { (void)eng; }
 void         tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) { if (eng && out) *out = eng->info; }
 bool         tripi_engine_has_kv_min_pos(const TriPiEngine *eng) {
@@ -1074,10 +1096,31 @@ static int e2e_load_backend(const TriPiCatalogModelSpec *spec,
     eng->info.kv_bytes                 = 1024u * 1024u;
     eng->info.can_batch                = false;
 
+    eng->cfg.n_threads        = spec->n_threads;
+    eng->override_pf_threads  = spec->prefill_threads;
+    eng->override_dec_threads = spec->decode_threads;
+    {
+        TriPiConfigModelInput minp = {
+            .n_threads       = spec->n_threads,
+            .prefill_threads = spec->prefill_threads,
+            .decode_threads  = spec->decode_threads,
+            .tmax            = spec->tmax > 0 ? spec->tmax : 4096,
+            .kv_type         = spec->kv_type,
+        };
+        tripi_config_resolve_all(NULL, &minp, 0, NULL, &eng->resolved_cfg);
+        if (eng->resolved_cfg.model.prefill_threads <= 0) {
+            eng->resolved_cfg.model.prefill_threads = spec->n_threads > 0 ? spec->n_threads : 1;
+        }
+        if (eng->resolved_cfg.model.decode_threads <= 0) {
+            eng->resolved_cfg.model.decode_threads = spec->n_threads > 0 ? spec->n_threads : 1;
+        }
+    }
+
     rt->eng       = eng;
     rt->owned_tok = tok;
     rt->tok       = tok;
     rt->info      = eng->info;
+    tripi_engine_get_phase_threads(eng, &rt->prefill_threads, &rt->decode_threads);
     if (out_actual_bytes) *out_actual_bytes = spec->resident_bytes;
     return 0;
 }
@@ -1695,6 +1738,9 @@ static int build_e2e_catalog(const char *gguf_path, TriPiModelCatalog *out_cat, 
                      "      \"device_policy\": \"cpu\","
                      "      \"resident_bytes\": 67108864,"
                      "      \"preload\": true,"
+                     "      \"n_threads\": 8,"
+                     "      \"prefill_threads\": 8,"
+                     "      \"decode_threads\": 4,"
                      "      \"tmax\": 4096,"
                      "      \"default_max_tokens\": 32"
                      "    }"
@@ -1707,6 +1753,32 @@ static int build_e2e_catalog(const char *gguf_path, TriPiModelCatalog *out_cat, 
 
 static void run_plaintext_e2e_suite(const char *gguf_path) {
     printf("=== Suite A: Real Loopback Plaintext HTTP E2E ===\n");
+
+    /* 0. CLI fail-closed validation on tripi_server_app_main (strictly single-threaded before server start) */
+    {
+        char *a_zero[] = { "tripi-server", "-m", "/tmp/dummy.gguf", "--decode-threads", "0" };
+        CHECK(tripi_server_app_main(5, a_zero) == 2, "server CLI rejects --decode-threads 0");
+        char *a_neg[]  = { "tripi-server", "-m", "/tmp/dummy.gguf", "--prefill-threads", "-1" };
+        CHECK(tripi_server_app_main(5, a_neg) == 2, "server CLI rejects --prefill-threads -1");
+        char *a_bad[]  = { "tripi-server", "-m", "/tmp/dummy.gguf", "--decode-threads", "abc" };
+        CHECK(tripi_server_app_main(5, a_bad) == 2, "server CLI rejects --decode-threads abc");
+        char *a_miss[] = { "tripi-server", "-m", "/tmp/dummy.gguf", "--decode-threads" };
+        CHECK(tripi_server_app_main(4, a_miss) == 2, "server CLI rejects missing --decode-threads value");
+        char *a_gt[]   = { "tripi-server", "-m", "/tmp/dummy.gguf", "--threads", "4", "--decode-threads", "8" };
+        CHECK(tripi_server_app_main(7, a_gt) == 2, "server CLI rejects --decode-threads > --threads");
+        char *a_pfg[]  = { "tripi-server", "-m", "/tmp/dummy.gguf", "--threads", "4", "--prefill-threads", "6" };
+        CHECK(tripi_server_app_main(7, a_pfg) == 2, "server CLI rejects --prefill-threads > --threads");
+
+        setenv("TRIPI_DECODE_THREADS", "bogus", 1);
+        char *a_env[]  = { "tripi-server", "-m", "/tmp/dummy.gguf", "--threads", "8" };
+        CHECK(tripi_server_app_main(5, a_env) == 2, "server CLI rejects invalid TRIPI_DECODE_THREADS env");
+        unsetenv("TRIPI_DECODE_THREADS");
+
+        setenv("TRIPI_PREFILL_THREADS", "0", 1);
+        CHECK(tripi_server_app_main(5, a_env) == 2, "server CLI rejects TRIPI_PREFILL_THREADS=0 env");
+        unsetenv("TRIPI_PREFILL_THREADS");
+    }
+
     TriPiModelCatalog cat;
     char err[256] = {0};
     REQUIRE(build_e2e_catalog(gguf_path, &cat, err, sizeof(err)) == 0,
@@ -1736,6 +1808,25 @@ static void run_plaintext_e2e_suite(const char *gguf_path) {
             "tripi_server_app_init failed: %s", err);
     tripi_model_catalog_free(&cat);
 
+    /* Mirror production server_factory_load_backend() resolved_config snapshot for /health */
+    {
+        TriPiModelLease l0;
+        memset(&l0, 0, sizeof(l0));
+        int hst = 0;
+        if (tripi_server_models_resolve_and_acquire(tripi_server_app_models(app), "e2e-qwen",
+                                                    TRIPI_SRV_OP_CHAT, false, &l0, &hst, NULL, 0u) == TRIPI_SRV_MODELS_OK) {
+            TriPiModelRuntime *rt0 = tripi_server_models_lease_runtime(&l0);
+            const TriPiResolvedConfig *rc0 = (rt0 && rt0->eng) ? tripi_engine_resolved_config(rt0->eng) : NULL;
+            if (rc0) {
+                char rcj[1024];
+                if (tripi_config_format_json(rc0, rcj, sizeof(rcj)) > 0u) {
+                    tripi_server_models_set_slot_resolved_cfg(tripi_server_app_models(app), 0u, rcj);
+                }
+            }
+            (void)tripi_server_models_release_lease(tripi_server_app_models(app), &l0);
+        }
+    }
+
     REQUIRE(tripi_server_app_register_routes(app) == 0, "tripi_server_app_register_routes failed");
 
     uint16_t port = 0u;
@@ -1763,6 +1854,15 @@ static void run_plaintext_e2e_suite(const char *gguf_path) {
               tripi_json_get(j, "supports_per_request_lora_scale") != NULL,
               "auth=none /health preserves all capability auto-discovery fields");
         CHECK(j != NULL && tripi_json_get_i64(j, "models_loaded", 0) == 1, "/health models_loaded=1");
+        {
+            const TriPiJson *rc_j = tripi_json_get(j, "resolved_config");
+            CHECK(rc_j != NULL &&
+                  tripi_json_get_i64(rc_j, "prefill_threads", 0) == 8 &&
+                  tripi_json_get_i64(rc_j, "decode_threads", 0) == 4 &&
+                  strcmp(tripi_json_get_str(rc_j, "prefill_threads_src", ""), "explicit") == 0 &&
+                  strcmp(tripi_json_get_str(rc_j, "decode_threads_src", ""), "explicit") == 0,
+                  "/health resolved_config surfaces explicit 8/4 prefill_threads and decode_threads");
+        }
         tripi_json_free(j);
     }
     http_resp_free(&r);
@@ -1836,15 +1936,20 @@ static void run_plaintext_e2e_suite(const char *gguf_path) {
     }
     http_resp_free(&r);
 
-    /* 8. POST /v1/chat/completions (non-streaming) */
+    /* 8. POST /v1/chat/completions (non-streaming + include_tripi_stats phase threads) */
     CHECK(e2e_http_request(port, false, NULL, "POST", "/v1/chat/completions", NULL,
-                           "{\"model\":\"e2e-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}],\"max_tokens\":32,\"temperature\":0}",
+                           "{\"model\":\"e2e-qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}],\"max_tokens\":32,\"temperature\":0,\"include_tripi_stats\":true}",
                            &r) == 0 && r.status == 200,
           "POST /v1/chat/completions (non-stream) -> 200");
     if (r.body) {
         TriPiJson *j = tripi_json_parse(r.body, r.body_len);
         CHECK(j != NULL && strcmp(tripi_json_get_str(j, "object", ""), "chat.completion") == 0,
               "chat.completion object");
+        const TriPiJson *ts = j ? tripi_json_get(j, "tripi_stats") : NULL;
+        CHECK(ts != NULL &&
+              tripi_json_get_i64(ts, "prefill_threads", 0) == 8 &&
+              tripi_json_get_i64(ts, "decode_threads", 0) == 4,
+              "non-stream tripi_stats surfaces prefill_threads=8 and decode_threads=4");
         const TriPiJson *ch = j ? tripi_json_get(j, "choices") : NULL;
         const TriPiJson *c0 = (ch && ch->type == TRIPI_JSON_ARRAY && ch->v.arr.len > 0u) ? ch->v.arr.items[0] : NULL;
         const TriPiJson *msg = c0 ? tripi_json_get(c0, "message") : NULL;

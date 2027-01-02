@@ -133,6 +133,8 @@ typedef struct TriPiModelRuntime {
     const TriPiTokenizer    *tok;          /* borrowed from eng or owned_tok */
     TriPiTokenizer          *owned_tok;    /* optional owned tokenizer (e.g. host mock) */
     TriPiEngineInfo          info;
+    int                      prefill_threads; /* effective active prefill threads (0 if non-engine role) */
+    int                      decode_threads;  /* effective active decode threads (0 if non-engine role) */
     TriPiGenParams           default_gp;
     TriPiToolParserMode      tool_parser;
 

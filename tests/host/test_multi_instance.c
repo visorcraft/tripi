@@ -34,6 +34,7 @@
  * ============================================================================ */
 struct TriPiRuntime {
     int id;
+    int spawned_threads;
     _Atomic int active_threads;
     _Atomic int destroyed;
 };
@@ -75,6 +76,13 @@ static _Atomic int g_solospec_detaches   = 0;
 static _Atomic int g_rt_creates          = 0;
 static _Atomic int g_rt_active_threads   = 4;
 static _Atomic int g_mock_moe_bias_next  = 3;
+static _Atomic int g_obs_dense_pf_thr    = 0;
+static _Atomic int g_obs_dense_step_thr  = 0;
+static _Atomic int g_obs_moe_pf_thr      = 0;
+static _Atomic int g_obs_moe_step_thr    = 0;
+static _Atomic int g_obs_moe_bstep_thr   = 0;
+static _Atomic int g_obs_moe_verify_thr  = 0;
+static _Atomic int g_obs_moe_batch_thr   = 0;
 
 static void reset_mock_counters(void) {
     atomic_store(&g_fail_next_load, 0);
@@ -94,6 +102,7 @@ int tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out) {
     if (!rt) return TRIPI_ENOMEM;
     rt->id = atomic_fetch_add(&g_next_mock_ctx_id, 1);
     int nt = (cfg && cfg->worker_count > 0) ? (int)cfg->worker_count : 1;
+    rt->spawned_threads = nt;
     atomic_store(&rt->active_threads, nt);
     atomic_fetch_add(&g_rt_creates, 1);
     atomic_store(&g_rt_active_threads, nt);
@@ -106,12 +115,14 @@ void tripi_runtime_destroy(TriPiRuntime *rt) {
     free(rt);
 }
 int tripi_runtime_set_active_threads(TriPiRuntime *rt, int n_active) {
+    int sp = rt ? rt->spawned_threads : 4;
     int nt = n_active > 0 ? n_active : 1;
+    if (sp > 0 && nt > sp) nt = sp;
     if (rt) atomic_store(&rt->active_threads, nt);
     atomic_store(&g_rt_active_threads, nt);
     return nt;
 }
-int tripi_runtime_get_spawned_threads(const TriPiRuntime *rt) { (void)rt; return 4; }
+int tripi_runtime_get_spawned_threads(const TriPiRuntime *rt) { return rt ? rt->spawned_threads : 4; }
 int tripi_runtime_get_active_threads(const TriPiRuntime *rt) {
     return rt ? atomic_load(&rt->active_threads) : atomic_load(&g_rt_active_threads);
 }
@@ -148,6 +159,7 @@ void tripi_v4_dense_reset_kv(TriPiV4Dense *d) {
 }
 int32_t tripi_v4_dense_prefill(TriPiV4Dense *d, const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
     if (!d || !ids || n <= 0) return -1;
+    atomic_store(&g_obs_dense_pf_thr, atomic_load(&g_rt_active_threads));
     if (pos0 == 0) d->kv_hash = d->bias;
     int32_t h = d->kv_hash;
     for (int i = 0; i < n; i++) h = (h * 11 + ids[i] + (pos0 + i + 1) * 3) & 31;
@@ -159,6 +171,7 @@ int32_t tripi_v4_dense_prefill(TriPiV4Dense *d, const int32_t *ids, int n, int p
 int32_t tripi_v4_dense_step(TriPiV4Dense *d, int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     (void)head_r0; (void)head_r1; (void)out_best_val;
     if (!d) return -1;
+    atomic_store(&g_obs_dense_step_thr, atomic_load(&g_rt_active_threads));
     int32_t h = (d->kv_hash * 5 + tok + (pos + 1) * 7) & 31;
     d->kv_hash = h;
     d->pos     = pos + 1;
@@ -196,6 +209,7 @@ void tripi_v4_moe_slot_free_all(TriPiV4Moe *m) {
 }
 int32_t tripi_v4_moe_prefill(TriPiV4Moe *m, const int32_t *ids, int n, int pos0, float *out_h_opt, int do_head) {
     if (!m || !ids || n <= 0) return -1;
+    atomic_store(&g_obs_moe_pf_thr, atomic_load(&g_rt_active_threads));
     if (pos0 == 0) m->kv_hash = m->bias;
     int32_t h = m->kv_hash;
     for (int i = 0; i < n; i++) h = (h * 13 + ids[i] + (pos0 + i + 1) * 5) & 31;
@@ -207,11 +221,41 @@ int32_t tripi_v4_moe_prefill(TriPiV4Moe *m, const int32_t *ids, int n, int pos0,
 int32_t tripi_v4_moe_step(TriPiV4Moe *m, int32_t tok, int pos, float *out_h_opt, int head_r0, int head_r1, float *out_best_val) {
     (void)head_r0; (void)head_r1; (void)out_best_val;
     if (!m) return -1;
+    atomic_store(&g_obs_moe_step_thr, atomic_load(&g_rt_active_threads));
     int32_t h = (m->kv_hash * 7 + tok + (pos + 1) * 9) & 31;
     m->kv_hash = h;
     m->pos     = pos + 1;
     if (out_h_opt) out_h_opt[0] = (float)h;
     return (h + 1) & 31;
+}
+void tripi_v4_moe_body_step(TriPiV4Moe *m, int32_t tok, int pos, float *out_x_raw, float *out_h_norm) {
+    if (!m) return;
+    atomic_store(&g_obs_moe_bstep_thr, atomic_load(&g_rt_active_threads));
+    int32_t h = (m->kv_hash * 7 + tok + (pos + 1) * 9) & 31;
+    m->kv_hash = h;
+    m->pos     = pos + 1;
+    if (out_x_raw)  out_x_raw[0]  = (float)h;
+    if (out_h_norm) out_h_norm[0] = (float)h;
+}
+void tripi_v4_moe_verify_batch(TriPiV4Moe *m, const int32_t *toks, int m_ver, int pos,
+                               int32_t *out_ids, float *out_h_all) {
+    if (!m || !toks || m_ver <= 0) return;
+    atomic_store(&g_obs_moe_verify_thr, atomic_load(&g_rt_active_threads));
+    for (int i = 0; i < m_ver; i++) {
+        if (out_ids)   out_ids[i] = (toks[i] + pos + i + 1) & 31;
+        if (out_h_all) out_h_all[i] = (float)(i + 1);
+    }
+}
+int tripi_v4_moe_batch_forward(TriPiV4Moe *m, int B, const int *slot_ids, const int *pos0s,
+                               const int *lens, const int32_t *flat_ids, int is_verify,
+                               int32_t *out_argmax_opt, float *out_h_final_opt) {
+    (void)slot_ids; (void)pos0s; (void)flat_ids; (void)is_verify; (void)out_h_final_opt;
+    if (!m || B <= 0 || !lens) return -1;
+    atomic_store(&g_obs_moe_batch_thr, atomic_load(&g_rt_active_threads));
+    if (out_argmax_opt) {
+        for (int b = 0; b < B; b++) out_argmax_opt[b] = (b + 1) & 31;
+    }
+    return 0;
 }
 static _Atomic int g_mock_gpu_head_launches = 0;
 static _Atomic int g_mock_moe_batch_argmax  = 0;
@@ -1770,6 +1814,251 @@ static int test_s2_quarantine_blocks_reacquisition(const char *dense_gguf, const
     return 0;
 }
 
+static int test_phase_thread_overrides(const char *dense_gguf, const char *moe_gguf) {
+    /* 1. Strict parser unit checks */
+    int v = -99;
+    const char *bad_vals[] = {
+        NULL, "", "0", "-1", "-4", "+4", " 4", "4 ", "abc", "4x", "4.0",
+        "0x4", "99999999999999999999999", "257", "1000"
+    };
+    for (size_t i = 0; i < sizeof(bad_vals) / sizeof(bad_vals[0]); i++) {
+        CHECK(tripi_config_parse_thread_count_strict(bad_vals[i], 1, TRIPI_PHASE_THREADS_MAX, &v) != 0,
+              "strict thread parser must reject '%s'", bad_vals[i] ? bad_vals[i] : "<null>");
+    }
+    CHECK(tripi_config_parse_thread_count_strict("1", 1, TRIPI_PHASE_THREADS_MAX, &v) == 0 && v == 1, "parse 1");
+    CHECK(tripi_config_parse_thread_count_strict("4", 1, TRIPI_PHASE_THREADS_MAX, &v) == 0 && v == 4, "parse 4");
+    CHECK(tripi_config_parse_thread_count_strict("8", 1, TRIPI_PHASE_THREADS_MAX, &v) == 0 && v == 8, "parse 8");
+    CHECK(tripi_config_parse_thread_count_strict("256", 1, TRIPI_PHASE_THREADS_MAX, &v) == 0 && v == 256, "parse 256");
+
+    /* 2. Fail-closed TRIPI_PREFILL_THREADS / TRIPI_DECODE_THREADS env parsing in tripi_engine_create */
+    unsetenv("TRIPI_PREFILL_THREADS");
+    unsetenv("TRIPI_DECODE_THREADS");
+    const char *bad_envs[] = { "0", "-1", "+4", " 4", "4 ", "abc", "4t", "2.5", "99999999999999999999", "257" };
+    for (size_t i = 0; i < sizeof(bad_envs) / sizeof(bad_envs[0]); i++) {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = moe_gguf;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.n_threads       = 8;
+
+        setenv("TRIPI_DECODE_THREADS", bad_envs[i], 1);
+        CHECK(tripi_engine_create(&cfg) == NULL,
+              "tripi_engine_create must fail closed on bad TRIPI_DECODE_THREADS='%s'", bad_envs[i]);
+        unsetenv("TRIPI_DECODE_THREADS");
+
+        setenv("TRIPI_PREFILL_THREADS", bad_envs[i], 1);
+        CHECK(tripi_engine_create(&cfg) == NULL,
+              "tripi_engine_create must fail closed on bad TRIPI_PREFILL_THREADS='%s'", bad_envs[i]);
+        unsetenv("TRIPI_PREFILL_THREADS");
+    }
+
+    /* Exceeding explicit cfg.n_threads must fail closed for both env and create_ex */
+    {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = moe_gguf;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.n_threads       = 4;
+
+        setenv("TRIPI_DECODE_THREADS", "8", 1);
+        CHECK(tripi_engine_create(&cfg) == NULL,
+              "tripi_engine_create must reject TRIPI_DECODE_THREADS > explicit n_threads");
+        unsetenv("TRIPI_DECODE_THREADS");
+
+        TriPiEnginePhaseThreads bad_pt = { .prefill_threads = 6, .decode_threads = 2 };
+        CHECK(tripi_engine_create_ex(&cfg, &bad_pt) == NULL,
+              "tripi_engine_create_ex must reject prefill_threads > explicit n_threads");
+
+        TriPiEnginePhaseThreads neg_pt = { .prefill_threads = -1, .decode_threads = 2 };
+        CHECK(tripi_engine_create_ex(&cfg, &neg_pt) == NULL,
+              "tripi_engine_create_ex must reject negative prefill_threads");
+
+        TriPiEnginePhaseThreads big_pt = { .prefill_threads = 2, .decode_threads = 257 };
+        CHECK(tripi_engine_create_ex(&cfg, &big_pt) == NULL,
+              "tripi_engine_create_ex must reject decode_threads > TRIPI_PHASE_THREADS_MAX");
+    }
+
+    /* 3. Valid 8T prefill / 4T decode split on MoE (with dense27b_runner == NULL),
+     *    precedence over env & W2, every v4 path switches and restores cleanly! */
+    {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = moe_gguf;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.n_threads       = 8;
+
+        /* Env sets 2/3, explicit create_ex sets 8/4 -> explicit MUST win */
+        setenv("TRIPI_PREFILL_THREADS", "2", 1);
+        setenv("TRIPI_DECODE_THREADS", "3", 1);
+        TriPiEnginePhaseThreads pt = { .prefill_threads = 8, .decode_threads = 4 };
+        TriPiEngine *eng = tripi_engine_create_ex(&cfg, &pt);
+        unsetenv("TRIPI_PREFILL_THREADS");
+        unsetenv("TRIPI_DECODE_THREADS");
+        CHECK(eng != NULL && eng->v4_rt != NULL, "create moe engine with 8/4 phase threads");
+
+        /* Normalize mock spawned_threads to 8 so test is deterministic on <8-core CI hosts too */
+        eng->v4_rt->spawned_threads = 8;
+        /* Simulate W2 autotuner recommending conflicting 6/7 -> explicit 8/4 MUST win */
+        eng->w2_pf_threads  = 6;
+        eng->w2_dec_threads = 7;
+
+        int got_pf = 0, got_dec = 0;
+        tripi_engine_get_phase_threads(eng, &got_pf, &got_dec);
+        CHECK(got_pf == 8 && got_dec == 4,
+              "explicit 8/4 beats env and W2 (got pf=%d dec=%d)", got_pf, got_dec);
+
+        /* Verify resolved_config JSON reflects explicit provenance */
+        CHECK(tripi_engine_set_phase_threads(eng, 8, 4) == 0, "set_phase_threads(8, 4)");
+        char jbuf[1024];
+        size_t jlen = tripi_config_format_json(tripi_engine_resolved_config(eng), jbuf, sizeof(jbuf));
+        CHECK(jlen > 0 && strstr(jbuf, "\"prefill_threads\":8") != NULL &&
+              strstr(jbuf, "\"prefill_threads_src\":\"explicit\"") != NULL &&
+              strstr(jbuf, "\"decode_threads\":4") != NULL &&
+              strstr(jbuf, "\"decode_threads_src\":\"explicit\"") != NULL,
+              "resolved_config JSON must surface prefill/decode threads & sources: %s", jbuf);
+
+        /* Prefill -> 8T */
+        const int32_t prompt[4] = { 1, 2, 3, 4 };
+        float h_out[64] = {0};
+        int32_t tok = -1;
+        atomic_store(&g_obs_moe_pf_thr, 0);
+        CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_out, &tok) == 0, "moe prefill_ex");
+        CHECK(atomic_load(&g_obs_moe_pf_thr) == 8 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 8,
+              "moe prefill must run with 8 active threads (got obs=%d cur=%d)",
+              atomic_load(&g_obs_moe_pf_thr), tripi_runtime_get_active_threads(eng->v4_rt));
+
+        /* Plain decode step -> 4T */
+        atomic_store(&g_obs_moe_step_thr, 0);
+        CHECK(tripi_engine_step_ex(eng, tok, 4, h_out, &tok) == 0, "moe step_ex");
+        CHECK(atomic_load(&g_obs_moe_step_thr) == 4 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 4,
+              "moe step must run with 4 active threads (got obs=%d cur=%d)",
+              atomic_load(&g_obs_moe_step_thr), tripi_runtime_get_active_threads(eng->v4_rt));
+
+        /* Sampled decode body_step -> 4T (regression guard: must NOT reset to spawned 8T!) */
+        atomic_store(&g_obs_moe_bstep_thr, 0);
+        CHECK(tripi_engine_body_step_ex(eng, tok, 5, h_out) == 0, "moe body_step_ex");
+        CHECK(atomic_load(&g_obs_moe_bstep_thr) == 4 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 4,
+              "moe body_step must run with 4 active threads (got obs=%d cur=%d)",
+              atomic_load(&g_obs_moe_bstep_thr), tripi_runtime_get_active_threads(eng->v4_rt));
+
+        /* Speculative verify_batch with dense27b_runner == NULL -> 4T */
+        CHECK(eng->dense27b_runner == NULL, "dense27b_runner is NULL on CPU MoE");
+        int32_t vtoks[3] = { 1, 2, 3 };
+        int32_t vids[3]  = { -1, -1, -1 };
+        atomic_store(&g_obs_moe_verify_thr, 0);
+        CHECK(tripi_eng_moe_verify_batch(eng, vtoks, 3, 6, vids, NULL) == 0, "moe verify_batch");
+        CHECK(atomic_load(&g_obs_moe_verify_thr) == 4 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 4,
+              "moe verify_batch (CPU) must run with 4 active threads (got obs=%d cur=%d)",
+              atomic_load(&g_obs_moe_verify_thr), tripi_runtime_get_active_threads(eng->v4_rt));
+
+        /* Continuous batch_forward: decode batch -> 4T, verify batch -> 4T, prefill batch -> 8T */
+        if (eng->info.can_batch) {
+            int sids[2] = { 0, 1 }, pos0s[2] = { 0, 0 };
+            int dec_lens[2] = { 1, 1 }, pf_lens[2] = { 4, 1 };
+            int32_t flat[5] = { 1, 2, 3, 4, 5 };
+            int32_t b_out[2] = { -1, -1 };
+            atomic_store(&g_obs_moe_batch_thr, 0);
+            CHECK(tripi_engine_batch_forward(eng, 2, sids, pos0s, dec_lens, flat, 0, b_out, NULL) == 0,
+                  "moe batch_forward decode");
+            CHECK(atomic_load(&g_obs_moe_batch_thr) == 4,
+                  "batch_forward decode must use 4T (got %d)", atomic_load(&g_obs_moe_batch_thr));
+
+            atomic_store(&g_obs_moe_batch_thr, 0);
+            CHECK(tripi_engine_batch_forward(eng, 2, sids, pos0s, pf_lens, flat, 0, b_out, NULL) == 0,
+                  "moe batch_forward prefill");
+            CHECK(atomic_load(&g_obs_moe_batch_thr) == 8,
+                  "batch_forward prefill must use 8T (got %d)", atomic_load(&g_obs_moe_batch_thr));
+
+            atomic_store(&g_obs_moe_batch_thr, 0);
+            CHECK(tripi_engine_batch_forward(eng, 2, sids, pos0s, pf_lens, flat, 1, b_out, NULL) == 0,
+                  "moe batch_forward verify");
+            CHECK(atomic_load(&g_obs_moe_batch_thr) == 4,
+                  "batch_forward verify must use 4T (got %d)", atomic_load(&g_obs_moe_batch_thr));
+        }
+
+        /* Next prefill restores cleanly back to 8T! */
+        atomic_store(&g_obs_moe_pf_thr, 0);
+        CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_out, &tok) == 0, "moe prefill_ex 2");
+        CHECK(atomic_load(&g_obs_moe_pf_thr) == 8 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 8,
+              "subsequent prefill must restore 8T (got %d)", atomic_load(&g_obs_moe_pf_thr));
+
+        /* Reject invalid runtime setter updates */
+        CHECK(tripi_engine_set_phase_threads(eng, -1, 4) != 0, "set_phase_threads negative rejected");
+        CHECK(tripi_engine_set_phase_threads(eng, 8, 9) != 0, "set_phase_threads > req_n_threads rejected");
+        CHECK(tripi_engine_set_phase_threads(eng, 8, 257) != 0, "set_phase_threads > max rejected");
+
+        /* Clearing overrides (0, 0) restores W2 (6/7) or spawned (8/8 when W2=0) cleanly */
+        eng->w2_pf_threads  = 0;
+        eng->w2_dec_threads = 0;
+        CHECK(tripi_engine_set_phase_threads(eng, 0, 0) == 0, "clear phase thread overrides");
+        tripi_engine_get_phase_threads(eng, &got_pf, &got_dec);
+        CHECK(got_pf == 8 && got_dec == 8 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 8,
+              "clearing overrides restores spawned 8/8 (got pf=%d dec=%d act=%d)",
+              got_pf, got_dec, tripi_runtime_get_active_threads(eng->v4_rt));
+        atomic_store(&g_obs_moe_step_thr, 0);
+        CHECK(tripi_engine_step_ex(eng, tok, 4, h_out, &tok) == 0 &&
+              atomic_load(&g_obs_moe_step_thr) == 8,
+              "decode after clearing overrides runs at full spawned 8T");
+
+        tripi_engine_destroy(eng);
+    }
+
+    /* 4. Env-driven split on Dense + clamping when override > spawned (auto n_threads=0) */
+    {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = dense_gguf;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.n_threads       = 0; /* auto */
+
+        setenv("TRIPI_PREFILL_THREADS", "8", 1);
+        setenv("TRIPI_DECODE_THREADS", "2", 1);
+        TriPiEngine *eng = tripi_engine_create(&cfg);
+        unsetenv("TRIPI_PREFILL_THREADS");
+        unsetenv("TRIPI_DECODE_THREADS");
+        CHECK(eng != NULL && eng->v4_rt != NULL, "create dense engine with env 8/2");
+
+        /* Simulate a 4-core host (spawned = 4): prefill=8 clamps cleanly to 4, decode stays 2 */
+        eng->v4_rt->spawned_threads = 4;
+        int got_pf = 0, got_dec = 0;
+        tripi_engine_get_phase_threads(eng, &got_pf, &got_dec);
+        CHECK(got_pf == 4 && got_dec == 2,
+              "clamping > spawned yields pf=4 dec=2 (got pf=%d dec=%d)", got_pf, got_dec);
+
+        const int32_t prompt[3] = { 1, 2, 3 };
+        float h_out[32] = {0};
+        int32_t tok = -1;
+        atomic_store(&g_obs_dense_pf_thr, 0);
+        CHECK(tripi_engine_prefill_ex(eng, prompt, 3, 0, true, h_out, &tok) == 0 &&
+              atomic_load(&g_obs_dense_pf_thr) == 4,
+              "dense prefill clamped to 4T (got %d)", atomic_load(&g_obs_dense_pf_thr));
+
+        atomic_store(&g_obs_dense_step_thr, 0);
+        CHECK(tripi_engine_step_ex(eng, tok, 3, h_out, &tok) == 0 &&
+              atomic_load(&g_obs_dense_step_thr) == 2,
+              "dense step runs at 2T (got %d)", atomic_load(&g_obs_dense_step_thr));
+
+        atomic_store(&g_obs_dense_step_thr, 0);
+        CHECK(tripi_engine_body_step_ex(eng, tok, 4, h_out) == 0 &&
+              atomic_load(&g_obs_dense_step_thr) == 2,
+              "dense body_step runs at 2T (got %d)", atomic_load(&g_obs_dense_step_thr));
+
+        tripi_engine_destroy(eng);
+    }
+
+    return 0;
+}
+
 int main(void) {
     char tmpdir[] = "/tmp/tripi_s2_fix.XXXXXX";
     if (!mkdtemp(tmpdir)) {
@@ -1806,6 +2095,7 @@ int main(void) {
     if (rc == 0) rc = test_s2_unreserved_cpu_suppresses_overrides(moe_p, qwen35_p);
     if (rc == 0) rc = test_p6b_cpu_drafter_no_gpu_aux_lease(moe_p, qwen35_p);
     if (rc == 0) rc = test_s2_ctx_ownership_and_uaf_safety();
+    if (rc == 0) rc = test_phase_thread_overrides(dense_p, moe_p);
     if (rc == 0) rc = test_s2_quarantine_blocks_reacquisition(dense_p, moe_p, gemma4_p);
 
     (void)tripi_registry_unregister("mi-dense");

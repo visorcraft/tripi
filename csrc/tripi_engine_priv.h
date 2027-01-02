@@ -246,6 +246,13 @@ struct TriPiEngine {
     int                        w2_dec_allow_gpu;  /* -1 = default, 0 = force CPU head, 1 = allow GPU head */
     bool                       w2_gpu_user_explicit; /* caller passed explicit gpu_head_frac > 0 */
 
+    /* Explicit per-phase thread overrides (CLI / catalog / API / env); take precedence over W2 */
+    int                        req_n_threads;        /* caller explicit cfg.n_threads (0 = auto) */
+    int                        override_pf_threads;  /* 0 = unset, >0 = explicit/env override */
+    int                        override_dec_threads; /* 0 = unset, >0 = explicit/env override */
+    TriPiCfgSource             src_pf_threads;
+    TriPiCfgSource             src_dec_threads;
+
     /* S2: process-wide device lease, reservation mask, fault isolation & tracked TLS contexts */
     TriPiDeviceLease           dev_lease;
     uint32_t                   reserved_dev_mask;
@@ -398,6 +405,7 @@ int     tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_
                                    int32_t *out_ids, float *out_h_all);
 void    tripi_eng_clear_backend_err(TriPiEngine *eng);
 int     tripi_eng_check_backend_err(TriPiEngine *eng);
+void    tripi_eng_apply_phase_threads(TriPiEngine *eng, TriPiExecPhase phase);
 void    tripi_eng_reset_kv_only(TriPiEngine *eng);
 int     tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                                      int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);

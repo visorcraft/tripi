@@ -1175,6 +1175,7 @@ static void server_sse_append_chunk_cb(int32_t tok_id, const char *piece, size_t
 static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const char *req_id,
                                 const char *model_name, long created, bool is_chat,
                                 bool include_stats, bool include_usage,
+                                int prefill_threads, int decode_threads,
                                 const TriPiPromptPrepared *prep,
                                 const TriPiJson *jresponse_format,
                                 uint64_t req_seq,
@@ -1366,6 +1367,10 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                             ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
                             st_out->pp_tps, st_out->decode_tps, st_out->ttft_ms,
                             st_out->toks_per_pass, pfx_hit ? "true" : "false");
+                        if (prefill_threads > 0 && decode_threads > 0) {
+                            tripi_jb_printf(&tx, ",\"prefill_threads\":%d,\"decode_threads\":%d",
+                                            prefill_threads, decode_threads);
+                        }
                         tripi_jb_puts(&tx, ",\"renderer_digest\":");
                         tripi_jb_cstr(&tx, prep->renderer_digest);
                         tripi_jb_puts(&tx, ",\"prompt_sha256\":");
@@ -1441,6 +1446,10 @@ static int pump_sse_nonblocking(TriPiHttpConn *conn, TriPiSchedReq *sreq, const 
                             ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
                             st_out->pp_tps, st_out->decode_tps, st_out->ttft_ms,
                             st_out->toks_per_pass, pfx_hit ? "true" : "false");
+                        if (prefill_threads > 0 && decode_threads > 0) {
+                            tripi_jb_printf(&tx, ",\"prefill_threads\":%d,\"decode_threads\":%d",
+                                            prefill_threads, decode_threads);
+                        }
                         tripi_jb_puts(&tx, ",\"renderer_digest\":");
                         tripi_jb_cstr(&tx, prep->renderer_digest);
                         tripi_jb_puts(&tx, ",\"prompt_sha256\":");
@@ -7154,7 +7163,9 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
         }
         bool disconnected = false;
         int prc = pump_sse_nonblocking(conn, sreq, req_id, rt->model_id, created, is_chat,
-                                       include_stats, include_usage, &prep, jresponse_format, seq,
+                                       include_stats, include_usage,
+                                       rt->prefill_threads, rt->decode_threads,
+                                       &prep, jresponse_format, seq,
                                        &mprep, &rres,
                                        has_single_lp ? &single_lp : NULL,
                                        (!is_chat && echo_req) ? echo_prefix : NULL,
@@ -7478,6 +7489,10 @@ static void handle_completions(ServerState *srv, TriPiHttpConn *conn, const Http
             ",\"tripi_stats\":{\"pp_tps\":%.2f,\"decode_tps\":%.2f,\"ttft_ms\":%.2f"
             ",\"toks_per_pass\":%.3f,\"prefix_hit\":%s",
             st.pp_tps, st.decode_tps, st.ttft_ms, st.toks_per_pass, prefix_hit ? "true" : "false");
+        if (rt->prefill_threads > 0 && rt->decode_threads > 0) {
+            tripi_jb_printf(&jb, ",\"prefill_threads\":%d,\"decode_threads\":%d",
+                            rt->prefill_threads, rt->decode_threads);
+        }
         tripi_jb_puts(&jb, ",\"renderer_digest\":");
         tripi_jb_cstr(&jb, stats_renderer_digest);
         tripi_jb_puts(&jb, ",\"prompt_sha256\":");
@@ -14048,7 +14063,13 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
         ecfg.gpu_head_policy   = TRIPI_POLICY_ON;
     }
 
-    rt->eng = tripi_engine_create(&ecfg);
+    TriPiEnginePhaseThreads phase_thr = {
+        .prefill_threads = spec->prefill_threads,
+        .decode_threads  = spec->decode_threads,
+    };
+    rt->eng = (phase_thr.prefill_threads > 0 || phase_thr.decode_threads > 0)
+            ? tripi_engine_create_ex(&ecfg, &phase_thr)
+            : tripi_engine_create(&ecfg);
     if (!rt->eng) {
         snprintf(err_buf, err_cap, "failed to initialize engine for model '%s' (%s)",
                  spec->id, spec->model_path);
@@ -14056,6 +14077,7 @@ static int server_factory_load_backend(const TriPiCatalogModelSpec *spec,
     }
     rt->tok = tripi_engine_tokenizer(rt->eng);
     tripi_engine_info(rt->eng, &rt->info);
+    tripi_engine_get_phase_threads(rt->eng, &rt->prefill_threads, &rt->decode_threads);
     server_compute_adapter_digest(&ecfg, rt->adapter_digest);
     rt->supports_mkkv = (rt->info.family == TRIPI_FAMILY_GEMMA4 && rt->info.global_kv_ring > 0);
 
@@ -15058,6 +15080,8 @@ static void print_usage(const char *prog) {
         "  --include-tripi-stats      Include tripi_stats field on responses by default\n"
         "  --force-batch              Route batch-capable text requests via continuous batcher\n"
         "  --threads <n>              A720 worker threads (default: 0 = planner auto)\n"
+        "  --prefill-threads <n>      Active worker threads during prefill (default: TRIPI_PREFILL_THREADS or --threads; clamped to spawned)\n"
+        "  --decode-threads <n>       Active worker threads during decode (default: TRIPI_DECODE_THREADS or --threads; clamped to spawned)\n"
         "  --tmax <n>                 Max context length (default: 4096)\n"
         "  --pixel-quant <auto|bf16|q8> PixelLM-10M weight mode (default: auto/q8)\n"
         "  --pixel-strict             PixelLM-10M strict PyTorch BF16 parity mode\n"
@@ -15118,6 +15142,8 @@ int tripi_server_app_main(int argc, char **argv) {
 
     const char *host        = "127.0.0.1";
     int         port        = 8000;
+    int         cli_prefill_threads = 0;
+    int         cli_decode_threads  = 0;
     const char *model_name  = NULL;
     const char *api_key     = NULL;
     const char *auth_config = NULL;
@@ -15610,6 +15636,24 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--include-tripi-stats") == 0) inc_stats = true;
         else if (strcmp(a, "--force-batch") == 0) scfg.force_batch_path = true;
         else if (strcmp(a, "--threads") == 0 && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
+        else if (strcmp(a, "--prefill-threads") == 0) {
+            if (i + 1 >= argc ||
+                tripi_config_parse_thread_count_strict(argv[++i], 1, TRIPI_PHASE_THREADS_MAX,
+                                                       &cli_prefill_threads) != 0) {
+                fprintf(stderr, "error: --prefill-threads requires an integer in [1, %d]\n",
+                        TRIPI_PHASE_THREADS_MAX);
+                return 2;
+            }
+        }
+        else if (strcmp(a, "--decode-threads") == 0) {
+            if (i + 1 >= argc ||
+                tripi_config_parse_thread_count_strict(argv[++i], 1, TRIPI_PHASE_THREADS_MAX,
+                                                       &cli_decode_threads) != 0) {
+                fprintf(stderr, "error: --decode-threads requires an integer in [1, %d]\n",
+                        TRIPI_PHASE_THREADS_MAX);
+                return 2;
+            }
+        }
         else if (strcmp(a, "--tmax") == 0 && i + 1 < argc) cfg.tmax = atoi(argv[++i]);
         else if (strcmp(a, "--pixel-quant") == 0 && i + 1 < argc) {
             const char *pq = argv[++i];
@@ -15862,6 +15906,30 @@ int tripi_server_app_main(int argc, char **argv) {
             fprintf(stderr, "error: %s\n", flag_err[0] ? flag_err : "specify exactly one of -m/--model or --models");
             print_usage(argv[0]);
             return 2;
+        }
+    }
+    if (!models_catalog_path) {
+        int env_pf = 0, env_dec = 0;
+        char env_err[256] = {0};
+        if (tripi_config_parse_phase_threads_env_ex(cli_prefill_threads > 0, cli_decode_threads > 0,
+                                                    &env_pf, &env_dec, env_err, sizeof(env_err)) != 0) {
+            fprintf(stderr, "error: %s\n",
+                    env_err[0] ? env_err : "invalid TRIPI_PREFILL_THREADS / TRIPI_DECODE_THREADS");
+            return 2;
+        }
+        int eff_pf  = (cli_prefill_threads > 0) ? cli_prefill_threads : env_pf;
+        int eff_dec = (cli_decode_threads  > 0) ? cli_decode_threads  : env_dec;
+        if (cfg.n_threads > 0) {
+            if (eff_pf > cfg.n_threads) {
+                fprintf(stderr, "error: prefill threads (%d) exceeds --threads (%d)\n",
+                        eff_pf, cfg.n_threads);
+                return 2;
+            }
+            if (eff_dec > cfg.n_threads) {
+                fprintf(stderr, "error: decode threads (%d) exceeds --threads (%d)\n",
+                        eff_dec, cfg.n_threads);
+                return 2;
+            }
         }
     }
     if (!max_queued_set) {
@@ -16397,6 +16465,63 @@ int tripi_server_app_main(int argc, char **argv) {
             server_cleanup_resources(&srv, false);
             return 2;
         }
+        bool any_unset_pf = false, any_unset_dec = false;
+        for (size_t mi = 0; mi < catalog.n_models; mi++) {
+            TriPiCatalogModelSpec *sp = &catalog.models[mi];
+            if (sp->prefill_threads == 0 && cli_prefill_threads > 0) {
+                if (sp->n_threads > 0 && cli_prefill_threads > sp->n_threads) {
+                    fprintf(stderr, "error: --prefill-threads (%d) exceeds model '%s' n_threads (%d)\n",
+                            cli_prefill_threads, sp->id ? sp->id : "?", (int)sp->n_threads);
+                    tripi_model_catalog_free(&catalog);
+                    server_cleanup_resources(&srv, false);
+                    return 2;
+                }
+                sp->prefill_threads = cli_prefill_threads;
+            }
+            if (sp->decode_threads == 0 && cli_decode_threads > 0) {
+                if (sp->n_threads > 0 && cli_decode_threads > sp->n_threads) {
+                    fprintf(stderr, "error: --decode-threads (%d) exceeds model '%s' n_threads (%d)\n",
+                            cli_decode_threads, sp->id ? sp->id : "?", (int)sp->n_threads);
+                    tripi_model_catalog_free(&catalog);
+                    server_cleanup_resources(&srv, false);
+                    return 2;
+                }
+                sp->decode_threads = cli_decode_threads;
+            }
+            if (sp->prefill_threads == 0) any_unset_pf  = true;
+            if (sp->decode_threads  == 0) any_unset_dec = true;
+        }
+        if (any_unset_pf || any_unset_dec) {
+            int env_pf = 0, env_dec = 0;
+            char env_err[256] = {0};
+            if (tripi_config_parse_phase_threads_env_ex(!any_unset_pf, !any_unset_dec,
+                                                        &env_pf, &env_dec, env_err, sizeof(env_err)) != 0) {
+                fprintf(stderr, "error: %s\n",
+                        env_err[0] ? env_err : "invalid TRIPI_PREFILL_THREADS / TRIPI_DECODE_THREADS");
+                tripi_model_catalog_free(&catalog);
+                server_cleanup_resources(&srv, false);
+                return 2;
+            }
+            for (size_t mi = 0; mi < catalog.n_models; mi++) {
+                const TriPiCatalogModelSpec *sp = &catalog.models[mi];
+                if (sp->n_threads > 0) {
+                    if (sp->prefill_threads == 0 && env_pf > sp->n_threads) {
+                        fprintf(stderr, "error: TRIPI_PREFILL_THREADS (%d) exceeds model '%s' n_threads (%d)\n",
+                                env_pf, sp->id ? sp->id : "?", (int)sp->n_threads);
+                        tripi_model_catalog_free(&catalog);
+                        server_cleanup_resources(&srv, false);
+                        return 2;
+                    }
+                    if (sp->decode_threads == 0 && env_dec > sp->n_threads) {
+                        fprintf(stderr, "error: TRIPI_DECODE_THREADS (%d) exceeds model '%s' n_threads (%d)\n",
+                                env_dec, sp->id ? sp->id : "?", (int)sp->n_threads);
+                        tripi_model_catalog_free(&catalog);
+                        server_cleanup_resources(&srv, false);
+                        return 2;
+                    }
+                }
+            }
+        }
     } else {
         char abs_model[4096], abs_drafter[4096], abs_lora[4096], abs_stream[4096];
         char abs_ckpt[4096], abs_mmproj[4096], abs_npu[4096], abs_spv[4096];
@@ -16439,6 +16564,8 @@ int tripi_server_app_main(int argc, char **argv) {
         if (cfg.npu_cache_dir) lopts.npu_cache_dir  = server_canonicalize_cli_path(cfg.npu_cache_dir, abs_npu, sizeof(abs_npu));
         if (cfg.spv_dir)       lopts.spv_dir        = server_canonicalize_cli_path(cfg.spv_dir, abs_spv, sizeof(abs_spv));
         lopts.n_threads             = cfg.n_threads;
+        lopts.prefill_threads       = cli_prefill_threads;
+        lopts.decode_threads        = cli_decode_threads;
         lopts.tmax                  = cfg.tmax;
         lopts.kv_type               = cfg.kv_type;
         lopts.kv_window             = cfg.kv_window;

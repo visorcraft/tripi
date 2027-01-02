@@ -380,6 +380,8 @@ static void mm_spec_apply_defaults(TriPiCatalogModelSpec *spec, bool is_legacy) 
     spec->pinned                 = is_legacy ? true : false;
     spec->ttl_seconds            = is_legacy ? -1LL : TRIPI_CATALOG_DEFAULT_TTL_S;
     spec->n_threads              = 0;
+    spec->prefill_threads        = 0;
+    spec->decode_threads         = 0;
     spec->tmax                   = TRIPI_CATALOG_DEFAULT_TMAX;
     spec->kv_type                = -1;
     spec->kv_window              = 0;
@@ -678,6 +680,28 @@ static int mm_validate_and_finalize_spec(TriPiCatalogModelSpec *sp,
         mm_set_err(err_buf, err_cap, "model '%s': n_threads %d out of range [0, %d]",
                    sp->id, (int)sp->n_threads, TRIPI_CATALOG_MAX_THREADS);
         return -1;
+    }
+    if (sp->prefill_threads < 0 || sp->prefill_threads > TRIPI_CATALOG_MAX_THREADS) {
+        mm_set_err(err_buf, err_cap, "model '%s': prefill_threads %d out of range [0, %d]",
+                   sp->id, (int)sp->prefill_threads, TRIPI_CATALOG_MAX_THREADS);
+        return -1;
+    }
+    if (sp->decode_threads < 0 || sp->decode_threads > TRIPI_CATALOG_MAX_THREADS) {
+        mm_set_err(err_buf, err_cap, "model '%s': decode_threads %d out of range [0, %d]",
+                   sp->id, (int)sp->decode_threads, TRIPI_CATALOG_MAX_THREADS);
+        return -1;
+    }
+    if (sp->n_threads > 0) {
+        if (sp->prefill_threads > sp->n_threads) {
+            mm_set_err(err_buf, err_cap, "model '%s': prefill_threads (%d) exceeds n_threads (%d)",
+                       sp->id, (int)sp->prefill_threads, (int)sp->n_threads);
+            return -1;
+        }
+        if (sp->decode_threads > sp->n_threads) {
+            mm_set_err(err_buf, err_cap, "model '%s': decode_threads (%d) exceeds n_threads (%d)",
+                       sp->id, (int)sp->decode_threads, (int)sp->n_threads);
+            return -1;
+        }
     }
     if (sp->tmax < 1 || sp->tmax > TRIPI_CATALOG_MAX_TMAX) {
         mm_set_err(err_buf, err_cap, "model '%s': tmax %d out of range [1, %d]",
@@ -985,6 +1009,8 @@ static int mm_parse_model_elem(size_t idx, const TriPiJson *elem, void *ctx,
     bool     raw_pinned            = false;
     int64_t  raw_ttl               = TRIPI_CATALOG_DEFAULT_TTL_S;
     int64_t  raw_n_threads         = 0;
+    int64_t  raw_prefill_threads   = 0;
+    int64_t  raw_decode_threads    = 0;
     int64_t  raw_tmax              = TRIPI_CATALOG_DEFAULT_TMAX;
     int64_t  raw_kv_window         = 0;
     int64_t  raw_kv_sinks          = 0;
@@ -1002,7 +1028,8 @@ static int mm_parse_model_elem(size_t idx, const TriPiJson *elem, void *ctx,
     bool saw_model_path = false, saw_gguf_path = false;
     bool saw_role = false, saw_dev_policy = false, saw_preload = false;
     bool saw_pinned = false, saw_ttl = false;
-    bool saw_n_threads = false, saw_tmax = false, saw_kv_type = false;
+    bool saw_n_threads = false, saw_prefill_threads = false, saw_decode_threads = false;
+    bool saw_tmax = false, saw_kv_type = false;
     bool saw_kv_window = false, saw_kv_sinks = false, saw_gpu_frac = false;
     bool saw_max_batch = false, saw_max_queued = false, saw_mq_tenant = false;
     bool saw_q_timeout = false, saw_max_tok = false, saw_temp = false;
@@ -1048,6 +1075,8 @@ static int mm_parse_model_elem(size_t idx, const TriPiJson *elem, void *ctx,
                       &raw_dev_policy, &saw_dev_policy, 1u, 16u),
         TRIPI_CFG_I64("ttl_seconds", 0u, &raw_ttl, &saw_ttl, -1LL, TRIPI_CATALOG_MAX_TTL_S),
         TRIPI_CFG_I64("n_threads", 0u, &raw_n_threads, &saw_n_threads, 0LL, TRIPI_CATALOG_MAX_THREADS),
+        TRIPI_CFG_I64("prefill_threads", 0u, &raw_prefill_threads, &saw_prefill_threads, 1LL, TRIPI_CATALOG_MAX_THREADS),
+        TRIPI_CFG_I64("decode_threads", 0u, &raw_decode_threads, &saw_decode_threads, 1LL, TRIPI_CATALOG_MAX_THREADS),
         TRIPI_CFG_I64("tmax", 0u, &raw_tmax, &saw_tmax, 1LL, TRIPI_CATALOG_MAX_TMAX),
         TRIPI_CFG_STR("kv_type", TRIPI_CFG_FLAG_NONEMPTY,
                       &raw_kv_type, &saw_kv_type, 1u, 16u),
@@ -1154,6 +1183,8 @@ static int mm_parse_model_elem(size_t idx, const TriPiJson *elem, void *ctx,
     sp->pinned                 = raw_pinned;
     sp->ttl_seconds            = raw_ttl;
     sp->n_threads              = (int32_t)raw_n_threads;
+    sp->prefill_threads        = saw_prefill_threads ? (int32_t)raw_prefill_threads : 0;
+    sp->decode_threads         = saw_decode_threads  ? (int32_t)raw_decode_threads  : 0;
     sp->tmax                   = (int32_t)raw_tmax;
     sp->kv_window              = (int32_t)raw_kv_window;
     sp->kv_sinks               = (int32_t)raw_kv_sinks;
@@ -1171,8 +1202,10 @@ static int mm_parse_model_elem(size_t idx, const TriPiJson *elem, void *ctx,
     if (saw_preload)   sp->explicit_mask |= TRIPI_SPEC_EXP_PRELOAD;
     if (saw_pinned)    sp->explicit_mask |= TRIPI_SPEC_EXP_PINNED;
     if (saw_ttl)       sp->explicit_mask |= TRIPI_SPEC_EXP_TTL;
-    if (saw_n_threads) sp->explicit_mask |= TRIPI_SPEC_EXP_N_THREADS;
-    if (saw_tmax)      sp->explicit_mask |= TRIPI_SPEC_EXP_TMAX;
+    if (saw_n_threads)       sp->explicit_mask |= TRIPI_SPEC_EXP_N_THREADS;
+    if (saw_prefill_threads) sp->explicit_mask |= TRIPI_SPEC_EXP_PREFILL_THREADS;
+    if (saw_decode_threads)  sp->explicit_mask |= TRIPI_SPEC_EXP_DECODE_THREADS;
+    if (saw_tmax)            sp->explicit_mask |= TRIPI_SPEC_EXP_TMAX;
     if (saw_kv_window) sp->explicit_mask |= TRIPI_SPEC_EXP_KV_WINDOW;
     if (saw_kv_sinks)  sp->explicit_mask |= TRIPI_SPEC_EXP_KV_SINKS;
     if (saw_gpu_frac)  sp->explicit_mask |= TRIPI_SPEC_EXP_GPU_HEAD_FRAC;
@@ -1331,6 +1364,8 @@ void tripi_legacy_model_opts_default(TriPiLegacyModelOpts *opts) {
     opts->role                   = TRIPI_MODEL_ROLE_CHAT;
     opts->device_policy          = TRIPI_DEV_POLICY_AUTO;
     opts->n_threads              = 0;
+    opts->prefill_threads        = 0;
+    opts->decode_threads         = 0;
     opts->tmax                   = TRIPI_CATALOG_DEFAULT_TMAX;
     opts->kv_type                = -1;
     opts->kv_window              = 0;
@@ -1489,6 +1524,10 @@ int tripi_model_catalog_synth_legacy(const TriPiLegacyModelOpts *opts,
 
     /* Populate overrides: substitute legacy defaults ONLY for zero-initialized positive-only fields */
     sp->n_threads             = opts->n_threads;
+    sp->prefill_threads       = opts->prefill_threads;
+    sp->decode_threads        = opts->decode_threads;
+    if (opts->prefill_threads > 0) sp->explicit_mask |= TRIPI_SPEC_EXP_PREFILL_THREADS;
+    if (opts->decode_threads  > 0) sp->explicit_mask |= TRIPI_SPEC_EXP_DECODE_THREADS;
     sp->tmax                  = (opts->tmax == 0) ? TRIPI_CATALOG_DEFAULT_TMAX : opts->tmax;
     sp->kv_type               = opts->kv_type;
     sp->kv_window             = opts->kv_window;

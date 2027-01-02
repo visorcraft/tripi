@@ -2902,6 +2902,106 @@ static void test_suite_15_moe_qwen35_mhsp(void) {
     printf("  [PASS] Suite 15: TriPiV4Moe Linear GDN+Full-Attn MHSP v1/v2 Capture/Restore Parity\n");
 }
 
+/* ============================================================================
+ * Suite 16: Real 8T Prefill / 4T Decode Active-Thread Switching Parity (MoE GDN + Qwen4)
+ * ============================================================================ */
+static void test_suite_16_phase_thread_switching_parity(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(8u);
+    CHECK(tripi_runtime_get_spawned_threads(rt) == 8 &&
+          tripi_runtime_get_active_threads(rt) == 8,
+          "runtime spawns 8 workers");
+
+    /* 16a. Qwen3.5-style GDN+Full-Attn MoE: 8T/8T reference vs 8T prefill / 4T decode / 8T restore */
+    {
+        TriPiV4Moe *m = build_moe_variant(&bag, rt, 0x16160001ULL, MOE_KIND_GDN_HDMD, 1, 0, 0, 3);
+        const int32_t prompt[6] = { 1, 3, 5, 7, 9, 11 };
+        float h_ref[64], lg_ref[32], h_spl[64], lg_spl[32];
+        int32_t ref_toks[5] = {0}, spl_toks[5] = {0};
+
+        /* Baseline: constant 8T prefill + 8T decode */
+        CHECK(tripi_runtime_set_active_threads(rt, 8) == 8, "set 8T baseline");
+        tripi_v4_moe_reset_kv(m);
+        ref_toks[0] = tripi_v4_moe_prefill(m, prompt, 6, 0, h_ref, 1);
+        CHECK(ref_toks[0] >= 0 && ref_toks[0] < 32, "8T ref prefill tok");
+        for (int s = 0; s < 4; s++) {
+            ref_toks[1 + s] = tripi_v4_moe_step(m, ref_toks[s], 6 + s, h_ref, 0, 32, NULL);
+            CHECK(ref_toks[1 + s] >= 0 && ref_toks[1 + s] < 32, "8T ref step %d", s);
+        }
+        tripi_v4_moe_logits(m, h_ref, lg_ref);
+
+        /* Split-phase: 8T prefill -> 4T decode -> 8T restore */
+        CHECK(tripi_runtime_set_active_threads(rt, 8) == 8, "set 8T prefill");
+        CHECK(tripi_runtime_get_active_threads(rt) == 8, "active==8 prefill");
+        tripi_v4_moe_reset_kv(m);
+        spl_toks[0] = tripi_v4_moe_prefill(m, prompt, 6, 0, h_spl, 1);
+        CHECK(spl_toks[0] == ref_toks[0], "split 8T prefill matches ref");
+
+        CHECK(tripi_runtime_set_active_threads(rt, 4) == 4, "switch to 4T decode");
+        CHECK(tripi_runtime_get_active_threads(rt) == 4, "active==4 decode");
+        for (int s = 0; s < 4; s++) {
+            spl_toks[1 + s] = tripi_v4_moe_step(m, spl_toks[s], 6 + s, h_spl, 0, 32, NULL);
+            CHECK(spl_toks[1 + s] == ref_toks[1 + s],
+                  "split 4T decode step %d parity (got %d expected %d)", s, spl_toks[1 + s], ref_toks[1 + s]);
+        }
+        tripi_v4_moe_logits(m, h_spl, lg_spl);
+        for (int v = 0; v < 32; v++) {
+            CHECK(fabsf(lg_spl[v] - lg_ref[v]) < 1e-3f,
+                  "split 4T logits[%d] drift: got=%g ref=%g", v, (double)lg_spl[v], (double)lg_ref[v]);
+        }
+
+        /* Restore cleanly to 8T for subsequent prefill */
+        CHECK(tripi_runtime_set_active_threads(rt, 8) == 8 &&
+              tripi_runtime_get_active_threads(rt) == 8, "restore 8T for turn 2");
+        tripi_v4_moe_reset_kv(m);
+        int32_t t2 = tripi_v4_moe_prefill(m, prompt, 6, 0, h_spl, 1);
+        CHECK(t2 == ref_toks[0], "restored 8T prefill matches ref");
+
+        tripi_v4_moe_destroy(m);
+    }
+
+    /* 16b. Qwen4 HC+PLE+GDN+QSA: 8T prefill / 4T decode parity */
+    {
+        TriPiV4Q4 *q4 = build_qwen4_model(&bag, rt, 0x16160002ULL, 1);
+        const int32_t prompt[5] = { 2, 4, 6, 8, 10 };
+        float h_ref[256], h_spl[256], lg_ref[32], lg_spl[32];
+        int32_t ref_t[4] = {0}, spl_t[4] = {0};
+
+        CHECK(tripi_runtime_set_active_threads(rt, 8) == 8, "q4 8T baseline");
+        tripi_v4_q4_reset_kv(q4);
+        ref_t[0] = tripi_v4_q4_prefill(q4, prompt, 5, 0, h_ref, 1);
+        for (int s = 0; s < 3; s++) {
+            ref_t[1 + s] = tripi_v4_q4_step(q4, ref_t[s], 5 + s, h_ref, 0, 32, NULL);
+        }
+        tripi_v4_q4_logits(q4, h_ref, lg_ref);
+
+        CHECK(tripi_runtime_set_active_threads(rt, 8) == 8, "q4 8T prefill");
+        tripi_v4_q4_reset_kv(q4);
+        spl_t[0] = tripi_v4_q4_prefill(q4, prompt, 5, 0, h_spl, 1);
+        CHECK(spl_t[0] == ref_t[0], "q4 split 8T prefill parity");
+
+        CHECK(tripi_runtime_set_active_threads(rt, 4) == 4 &&
+              tripi_runtime_get_active_threads(rt) == 4, "q4 switch to 4T decode");
+        for (int s = 0; s < 3; s++) {
+            spl_t[1 + s] = tripi_v4_q4_step(q4, spl_t[s], 5 + s, h_spl, 0, 32, NULL);
+            CHECK(spl_t[1 + s] == ref_t[1 + s], "q4 split 4T decode step %d parity", s);
+        }
+        tripi_v4_q4_logits(q4, h_spl, lg_spl);
+        for (int v = 0; v < 32; v++) {
+            CHECK(fabsf(lg_spl[v] - lg_ref[v]) < 1e-3f,
+                  "q4 split 4T logits[%d] drift: got=%g ref=%g", v, (double)lg_spl[v], (double)lg_ref[v]);
+        }
+
+        CHECK(tripi_runtime_set_active_threads(rt, 8) == 8 &&
+              tripi_runtime_get_active_threads(rt) == 8, "q4 restore 8T");
+        tripi_v4_q4_destroy(q4);
+    }
+
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 16: Real 8T Prefill / 4T Decode Active-Thread Switching Parity (MoE GDN + Qwen4)\n");
+}
+
 int main(void) {
     printf("=== TriPi libtripi_v4 Comprehensive Families & Concurrency Suite ===\n");
     test_suite_1_packers_linear_and_verify();
@@ -2919,6 +3019,7 @@ int main(void) {
     test_suite_13_concurrent_dual_runtimes();
     test_suite_14_rc123_guards();
     test_suite_15_moe_qwen35_mhsp();
-    printf("test_v4_families_unit: ALL 15 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
+    test_suite_16_phase_thread_switching_parity();
+    printf("test_v4_families_unit: ALL 16 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
     return 0;
 }

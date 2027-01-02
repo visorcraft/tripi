@@ -125,6 +125,8 @@ enum {
     TRIPI_SPEC_EXP_NPU_POLICY         = 1u << 20,
     TRIPI_SPEC_EXP_GPU_HEAD_POLICY    = 1u << 21,
     TRIPI_SPEC_EXP_BOUNDED_KV_POLICY  = 1u << 22,
+    TRIPI_SPEC_EXP_PREFILL_THREADS    = 1u << 23,
+    TRIPI_SPEC_EXP_DECODE_THREADS     = 1u << 24,
 };
 
 /* ============================================================================
@@ -162,6 +164,8 @@ typedef struct TriPiCatalogModelSpec {
 
     /* Engine / scheduler / queue / generation overrides */
     int32_t            n_threads;             /* 0 = planner auto, 1..256 */
+    int32_t            prefill_threads;       /* 0 = unset/auto, 1..256 (<= n_threads if n_threads > 0) */
+    int32_t            decode_threads;        /* 0 = unset/auto, 1..256 (<= n_threads if n_threads > 0) */
     int32_t            tmax;                  /* default 4096 */
     int32_t            kv_type;               /* -1 = auto, 0 = f16, 1 = q8_0 */
     int32_t            kv_window;             /* 0 = unbounded */
@@ -214,6 +218,8 @@ typedef struct TriPiLegacyModelOpts {
 
     /* Optional engine / scheduler / queue / generation overrides */
     int32_t            n_threads;
+    int32_t            prefill_threads;
+    int32_t            decode_threads;
     int32_t            tmax;
     int32_t            kv_type;               /* -1 = auto, 0 = f16, 1 = q8_0 */
     int32_t            kv_window;

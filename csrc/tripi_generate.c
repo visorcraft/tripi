@@ -5,9 +5,17 @@
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
 #if defined(__GNUC__)
-extern __typeof__(tripi_engine_clear_mrope) tripi_engine_clear_mrope __attribute__((weak));
-extern __typeof__(tripi_eng_reset_kv_only)  tripi_eng_reset_kv_only  __attribute__((weak));
+extern __typeof__(tripi_engine_clear_mrope)      tripi_engine_clear_mrope      __attribute__((weak));
+extern __typeof__(tripi_eng_reset_kv_only)       tripi_eng_reset_kv_only       __attribute__((weak));
+extern __typeof__(tripi_eng_apply_phase_threads) tripi_eng_apply_phase_threads __attribute__((weak));
 #endif
+static inline void gen_apply_phase_threads(TriPiEngine *eng, TriPiExecPhase phase) {
+#if defined(__GNUC__)
+    if (tripi_eng_apply_phase_threads) tripi_eng_apply_phase_threads(eng, phase);
+#else
+    tripi_eng_apply_phase_threads(eng, phase);
+#endif
+}
 #include "tripi_grammar.h"
 #include "tripi_head_select.h"
 #include "tripi_mkkv.h"
@@ -592,7 +600,10 @@ static TriPiSpecEconPriorKey spec_build_prior_key(const TriPiEngine *eng,
     if (det_penalized)                                            bflags |= (1u << 5);
     int dv = (gp && gp->draft_vocab > 0 && gp->draft_vocab < eng->info.vocab)
            ? gp->draft_vocab : eng->info.vocab;
-    int dt = (eng->w2_dec_threads > 0) ? eng->w2_dec_threads : eng->cfg.n_threads;
+    int dt = (eng->resolved_cfg.initialized && eng->resolved_cfg.model.decode_threads > 0)
+           ? eng->resolved_cfg.model.decode_threads
+           : ((eng->override_dec_threads > 0) ? eng->override_dec_threads
+              : ((eng->w2_dec_threads > 0) ? eng->w2_dec_threads : eng->cfg.n_threads));
     TriPiSpecEconPriorKey key = {
         .strategy_kind = strategy_kind,
         .backend_flags = bflags,
@@ -2910,6 +2921,7 @@ static int generate_embeds_handoff_impl(
                     if (spec_prof) p_snap_ms += dt_sn;
                 }
                 tripi_v4_q4_set_next_verify_keep_rows(eng->v4_q4, use_mask ? keep_rows : 0);
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 tripi_v4_q4_verify_batch(eng->v4_q4, toks, m_ver, pos, g_ids, NULL);
                 gen_rc = tripi_eng_check_backend_err(eng);
                 masked_ms = (tripi_eng_now_sec() - t_v0) * 1e3;
@@ -3418,6 +3430,7 @@ static int generate_embeds_handoff_impl(
                 if (max_vd < kd) kd = max_vd;
                 int32_t dt = cur;
                 memcpy(h_in, h_cur, (size_t)D * sizeof(float));
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 for (int j = 0; j < kd; j++) {
                     int32_t pred;
                     mtp_margins[j] = NAN;
@@ -3472,6 +3485,7 @@ static int generate_embeds_handoff_impl(
             double t_vr0 = tripi_eng_now_sec();
             ph_rollback_ms += (t_vr0 - t_sn0) * 1e3;
             tripi_v4_q4_set_next_verify_keep_rows(eng->v4_q4, use_mtp_mask ? mtp_keep_rows : 0);
+            gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
             if (mtp_ver_uses_gpu_head) {
                 float h_all[8 * 4096];
                 tripi_v4_q4_verify_batch(eng->v4_q4, toks, m_ver, pos, NULL, h_all);
@@ -3715,6 +3729,7 @@ static int generate_embeds_handoff_impl(
                 if (max_vd < kd) kd = max_vd;
                 int32_t dt = cur;
                 memcpy(d_h, h_cur, (size_t)H * sizeof(float));
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 for (int j = 0; j < kd; j++) {
                     int32_t pred;
                     if (eng->mtp_has_own_head) {
@@ -3939,6 +3954,7 @@ static int generate_embeds_handoff_impl(
                 if (max_vd < kd) kd = max_vd;
                 int32_t dt = cur;
                 memcpy(g_in, g_cur, (size_t)H * sizeof(float));
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 for (int j = 0; j < kd; j++) {
                     int32_t pred = tripi_v4_eagle3_step(eng->v4_eagle3, dt, pos - 1 + j, g_in, h_next, 0, e3_r1, NULL);
                     d_toks[j] = pred;
@@ -3956,6 +3972,7 @@ static int generate_embeds_handoff_impl(
             st.drafted += kd;
 
             double t_vr0 = tripi_eng_now_sec();
+            gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
             tripi_v4_gptoss_verify_batch(eng->v4_gptoss, toks, m_ver, pos, g_ids, NULL);
             gen_rc = tripi_eng_check_backend_err(eng);
             ph_verify_ms += (tripi_eng_now_sec() - t_vr0) * 1e3;
@@ -4124,6 +4141,7 @@ static int generate_embeds_handoff_impl(
                 t_vr0 = tripi_eng_now_sec();
                 ph_rollback_ms += (t_vr0 - tv0) * 1e3;
                 tripi_v4_q4_set_next_verify_keep_rows(eng->v4_q4, 0);
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 tripi_v4_q4_verify_batch(eng->v4_q4, toks, m_ver, pos, g_ids, NULL);
                 gen_rc = tripi_eng_check_backend_err(eng);
             } else if (eng->info.family == TRIPI_FAMILY_MOE) {
@@ -4133,6 +4151,7 @@ static int generate_embeds_handoff_impl(
                 tripi_v4_moe_set_next_verify_keep_rows(eng->v4_moe, 0);
                 gen_rc = tripi_eng_moe_verify_batch(eng, toks, m_ver, pos, g_ids, NULL);
             } else {
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 tripi_v4_gptoss_verify_batch(eng->v4_gptoss, toks, m_ver, pos, g_ids, NULL);
                 gen_rc = tripi_eng_check_backend_err(eng);
             }
@@ -4318,6 +4337,7 @@ static int generate_embeds_handoff_impl(
             if (npu_sf_ok && !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
                 gen_rc = tripi_eng_prefill_moe_hetero(eng, toks, NULL, M, pos, false, eng->h_buf, NULL);
             } else {
+                gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 (void)tripi_v4_moe_prefill(eng->v4_moe, toks, M, pos, NULL, 0);
                 gen_rc = tripi_eng_check_backend_err(eng);
             }
