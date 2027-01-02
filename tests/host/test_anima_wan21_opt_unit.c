@@ -224,6 +224,24 @@ int main(void) {
         double cs = opt_cos(got, ref, N);
         OPT_CHECK(md < 5e-6 && cs >= 0.9999999, "AnimaDiT: gelu_exact_task matches erff (<5e-6, cos>=0.9999999)");
         free(got); free(ref);
+
+        /* Extreme negative & positive saturation parity (NEON 4-wide + scalar tail) */
+        float ext[9] = { -1e30f, -1e10f, -50.0f, -8.5f, 0.0f, 8.5f, 50.0f, 1e10f, 1e30f };
+        GeluCtx gce = { ext, 9u };
+        gelu_exact_task(0, 1, &gce);
+        OPT_CHECK(ext[0] == 0.0f && ext[1] == 0.0f && ext[2] == 0.0f && ext[3] == 0.0f &&
+                  ext[4] == 0.0f && ext[5] == 8.5f && ext[6] == 50.0f &&
+                  ext[7] == 1e10f && ext[8] == 1e30f,
+                  "AnimaDiT: gelu_exact_task saturates extreme negative/positive inputs cleanly");
+
+        /* IEEE-754 FP16 subnormal round-to-nearest-even parity (portable & NEON) */
+        OPT_CHECK(f32_to_f16_bits(ldexpf(1.0f, -25)) == 0x0000u &&
+                  f32_to_f16_bits(ldexpf(1.0f, -25) + ldexpf(1.0f, -48)) == 0x0001u &&
+                  f32_to_f16_bits(ldexpf(3.0f, -25)) == 0x0002u &&
+                  f32_to_f16_bits(ldexpf(5.0f, -25)) == 0x0002u &&
+                  f32_to_f16_bits(-ldexpf(1.0f, -25)) == 0x8000u &&
+                  f32_to_f16_bits(ldexpf(1.0f, -14) - ldexpf(1.0f, -25)) == 0x0400u,
+                  "AnimaDiT: f32_to_f16_bits uses IEEE-754 round-to-nearest-even for subnormals");
     }
 
     /* 2. Fused qkv_prep_task direct head-major emit (FP16 + BF16) vs GPU FP32 path */
@@ -622,6 +640,14 @@ int main(void) {
         OPT_CHECK(opt_max_abs(g, rg, N) < 5e-6 && opt_cos(g, rg, N) >= 0.9999999,
                   "AnimaText: parallel exact GELU matches erff (<5e-6)");
 
+        float ext[9] = { -1e30f, -1e10f, -50.0f, -8.5f, 0.0f, 8.5f, 50.0f, 1e10f, 1e30f };
+        AtxtActCtx age = { ext, NULL, 9u, 1 };
+        atxt_act_worker(0, 1, &age);
+        OPT_CHECK(ext[0] == 0.0f && ext[1] == 0.0f && ext[2] == 0.0f && ext[3] == 0.0f &&
+                  ext[4] == 0.0f && ext[5] == 8.5f && ext[6] == 50.0f &&
+                  ext[7] == 1e10f && ext[8] == 1e30f,
+                  "AnimaText: exact GELU saturates extreme negative/positive inputs cleanly");
+
         AtxtActCtx asw = { g_sw, u, N, 0 };
         tripi_executor_dispatch(exec, atxt_act_worker, &asw);
         OPT_CHECK(opt_max_abs(g_sw, rs, N) < 5e-5 && opt_cos(g_sw, rs, N) >= 0.999999,
@@ -791,15 +817,18 @@ int main(void) {
     vae.n_threads = 4;
     OPT_CHECK(vae.exec != NULL, "AnimaVAE: create executor");
 
-    /* 1. Conv2d 1x1, 3x3 (fast-interior + border + odd W=19), large k_pad>1536, and stride-2 */
+    /* 1. Conv2d 1x1, 3x3 (fast-interior + border + odd W=19), C_in%4!=0 (k_pad>K), large k_pad>1536, and stride-2 */
     {
-        const int cfgs[4][6] = {
+        const int cfgs[7][6] = {
             { 16, 19, 17, 19, 1, 1 }, /* 1x1 */
             { 16, 19, 17, 19, 3, 1 }, /* 3x3 fast-interior + border + odd W */
             { 192, 7, 9,  11, 3, 1 }, /* k_pad=1728 > 1536 adaptive tile_m=32 */
             { 16, 19, 18, 20, 3, 2 }, /* stride-2 ZeroPad2d((0,1,0,1)) */
+            { 5,  19, 17, 19, 1, 1 }, /* C_in%4!=0 1x1: K=5, k_pad=8 */
+            { 7,  19, 17, 19, 3, 1 }, /* C_in%4!=0 3x3: K=63, k_pad=64 (interior + border) */
+            { 5,  19, 18, 20, 3, 2 }, /* C_in%4!=0 stride-2: K=45, k_pad=48 */
         };
-        for (int ci = 0; ci < 4; ci++) {
+        for (int ci = 0; ci < 7; ci++) {
             int cin = cfgs[ci][0], cout = cfgs[ci][1], H = cfgs[ci][2], W = cfgs[ci][3];
             int ksz = cfgs[ci][4], stride = cfgs[ci][5];
             int oH = (stride == 2) ? H / 2 : H, oW = (stride == 2) ? W / 2 : W;
@@ -809,11 +838,12 @@ int main(void) {
             float *Y   = avae_alloc_f32_aligned((size_t)cout * (size_t)oH * (size_t)oW);
             float *Ref = avae_alloc_f32_aligned((size_t)cout * (size_t)oH * (size_t)oW);
             for (size_t i = 0u; i < (size_t)cin * (size_t)H * (size_t)W; i++) X[i] = opt_det(2100u + (uint64_t)ci, i, 0.8f);
-            if (stride == 2) avae_run_conv2d_downsample2x(&vae, Y, X, &conv, H, W);
-            else avae_run_conv2d(&vae, Y, X, &conv, H, W);
+            int rc = (stride == 2) ? avae_run_conv2d_downsample2x(&vae, Y, X, &conv, H, W)
+                                   : avae_run_conv2d(&vae, Y, X, &conv, H, W);
             ref_conv2d_f32(Ref, X, conv.w, conv.b, cin, cout, H, W, ksz, ksz, stride);
             double cs = opt_cos(Y, Ref, (size_t)cout * (size_t)oH * (size_t)oW);
-            OPT_CHECK(cs >= 0.9999, "AnimaVAE: Conv2d direct-pack / adaptive-tile matches FP32 ref (cos>=0.9999)");
+            OPT_CHECK(rc == 0 && cs >= 0.9999,
+                      "AnimaVAE: Conv2d direct-pack / adaptive-tile / k_pad>K matches FP32 ref (cos>=0.9999)");
             free(X); free(Y); free(Ref);
             free(conv.w); free(conv.b);
 #if AVAE_HAS_BFMMLA
@@ -860,11 +890,14 @@ int main(void) {
                 }
                 free(sc);
             }
+            _Atomic int attn_oom = 0;
             AvaeMidAttnCtx actx;
             memset(&actx, 0, sizeof(actx));
             actx.Q = Q; actx.K = K; actx.V = V; actx.out_chw = O; actx.C = C; actx.N = N; actx.scale = scale;
+            actx.oom = &attn_oom;
             tripi_executor_dispatch(vae.exec, avae_mid_attn_f32_worker, &actx);
-            OPT_CHECK(opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,
+            OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
+                      opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,
                       "AnimaVAE: avae_mid_attn_f32_worker matches scalar FP32 ref");
 #if AVAE_HAS_BFMMLA
             bfloat16_t *Kb = (bfloat16_t *)malloc(N * (size_t)C * sizeof(bfloat16_t));
@@ -872,8 +905,10 @@ int main(void) {
             for (size_t i = 0u; i < N * (size_t)C; i++) { Kb[i] = vcvth_bf16_f32(K[i]); Vb[i] = vcvth_bf16_f32(V[i]); }
             actx.K_bf16 = Kb; actx.V_bf16 = Vb;
             tripi_executor_dispatch(vae.exec, avae_mid_attn_bf16_worker, &actx);
-            OPT_CHECK(opt_cos(O, R, N * (size_t)C) >= 0.9999,
-                      "AnimaVAE: avae_mid_attn_bf16_worker AArch64 BFMMLA matches FP32 ref (cos>=0.9999)");
+            OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
+                      opt_cos(O, R, N * (size_t)C) >= 0.9999 &&
+                      opt_max_abs(O, R, N * (size_t)C) < 5e-2,
+                      "AnimaVAE: avae_mid_attn_bf16_worker AArch64 BFMMLA matches FP32 ref (cos>=0.9999, max<5e-2)");
             free(Kb); free(Vb);
 #endif
             free(Q); free(K); free(V); free(O); free(R);
@@ -1071,7 +1106,8 @@ int main(void) {
                 V[i] = opt_det(3700u + (uint64_t)ci, i, 1.0f);
             }
             run_w21_kv_transpose_hm(exec, K, V, K_hm, V_hm, Nk, nh, hd);
-            run_wan_sdpa_hm(exec, Q, K_hm, V_hm, O, Nq, Nk, nh, hd);
+            OPT_CHECK(run_wan_sdpa_hm(exec, Q, K_hm, V_hm, O, Nq, Nk, nh, hd) == 0,
+                      "Wan21: run_wan_sdpa_hm returns 0");
             for (int h = 0; h < nh; h++) {
                 for (int i = 0; i < Nq; i++) {
                     const float *qi = Q + (size_t)i * (size_t)dim + (size_t)h * (size_t)hd;
@@ -1123,8 +1159,11 @@ int main(void) {
             for (int i = 0; i < seq; i++)
                 for (int j = 0; j < seq; j++)
                     bkt[i * seq + j] = umt5_rel_pos_bucket(j - i, nbkt, 128);
-            W21Umt5AttnCtx ac = { Q, K, V, rb, bkt, O, seq, nh, dkv, inner };
+            _Atomic int attn_oom = 0;
+            W21Umt5AttnCtx ac = { Q, K, V, rb, bkt, O, seq, nh, dkv, inner, &attn_oom };
             tripi_executor_dispatch(exec, w21_umt5_attn_task, &ac);
+            OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0,
+                      "Wan21: w21_umt5_attn_task oom flag stays 0");
             for (int h = 0; h < nh; h++) {
                 for (int i = 0; i < seq; i++) {
                     const float *qi = Q + (size_t)i * (size_t)inner + (size_t)h * (size_t)dkv;
@@ -1154,6 +1193,15 @@ int main(void) {
                       "Wan21: parallel tiled UMT5 attention matches exact FP32 ref");
             free(Q); free(K); free(V); free(rb); free(bkt); free(O); free(Ref);
         }
+    }
+
+    /* 6. Timestep sinusoidal odd freq_dim tail zeroing */
+    {
+        float ts[17];
+        for (int i = 0; i < 17; i++) ts[i] = -777.0f;
+        wan_timestep_sinusoidal(500.0f, 17, ts);
+        OPT_CHECK(ts[16] == 0.0f && isfinite(ts[0]) && isfinite(ts[15]),
+                  "Wan21: wan_timestep_sinusoidal zeroes trailing odd freq_dim element");
     }
 
     tripi_executor_destroy(exec);
@@ -1240,16 +1288,18 @@ int main(void) {
     TriPiExecutor *exec = tripi_executor_create(&ecfg);
     OPT_CHECK(exec != NULL, "Wan21VAE: create 4-thread executor");
 
-    /* 1. Fused Causal Conv3d (1/2/3 slices, 3x3x3 + 3x1x1 + 1x3x3 + large k_pad>1536)
+    /* 1. Fused Causal Conv3d (1/2/3 slices, 3x3x3 + 3x1x1 + 1x3x3 + C_in%4!=0 k_pad>K + large k_pad>1536)
      *    + chunked WanFeatCache slot reuse (T=1,1,1,2,1 testing memmove overlap!) */
     {
-        const int cfgs[4][6] = {
+        const int cfgs[6][6] = {
             { 16, 19, 3, 3, 17, 19 }, /* 3x3x3 odd W=19, Cout%4!=0, 1/2/3 slices */
             { 16, 32, 3, 1, 13, 15 }, /* 3x1x1 time_conv */
             { 16, 19, 1, 3, 17, 19 }, /* 1x3x3 upsample_conv */
             { 192, 7, 3, 3, 7,  9  }, /* k_pad=1728 > 1536 adaptive tile_m=32 */
+            { 7,  19, 3, 3, 17, 19 }, /* C_in%4!=0 3x3x3: K=63, k_pad=64 */
+            { 5,  19, 3, 1, 13, 15 }, /* C_in%4!=0 3x1x1: K=5, k_pad=8 */
         };
-        for (int ci = 0; ci < 4; ci++) {
+        for (int ci = 0; ci < 6; ci++) {
             int cin = cfgs[ci][0], cout = cfgs[ci][1], kt = cfgs[ci][2];
             int ksp = cfgs[ci][3], H = cfgs[ci][4], W = cfgs[ci][5];
             int T = (ci == 3) ? 3 : 6;
@@ -1294,6 +1344,25 @@ int main(void) {
             }
             free(X); free(Y); free(Ychk); free(Ref); conv3d_free(&conv);
         }
+
+        /* Shape-change guard in feat_slot_update: growing H/W on T=1 must reset cache without over-read */
+        {
+            WanFeatCache fc;
+            OPT_CHECK(feat_cache_init(&fc, 1) == 0, "Wan21VAE: init feat_cache for shape-change guard");
+            float *small_x = wvae_alloc_f32(2u * 4u * 4u * 4u);
+            float *large_x = wvae_alloc_f32(1u * 4u * 8u * 8u);
+            for (size_t i = 0u; i < 2u * 4u * 4u * 4u; i++) small_x[i] = opt_det(6050, i, 1.0f);
+            for (size_t i = 0u; i < 1u * 4u * 8u * 8u; i++) large_x[i] = opt_det(6060, i, 1.0f);
+            OPT_CHECK(feat_slot_update(&fc.slots[0], small_x, 2, 4, 4, 4) == 0 &&
+                      fc.slots[0].n_frames == 2,
+                      "Wan21VAE: feat_slot_update caches initial 4x4 frames");
+            OPT_CHECK(feat_slot_update(&fc.slots[0], large_x, 1, 4, 8, 8) == 0 &&
+                      fc.slots[0].n_frames == 1 && fc.slots[0].H == 8 && fc.slots[0].W == 8 &&
+                      memcmp(fc.slots[0].data, large_x, 4u * 8u * 8u * sizeof(float)) == 0,
+                      "Wan21VAE: feat_slot_update safely resets on spatial shape change without over-read");
+            feat_cache_free(&fc);
+            free(small_x); free(large_x);
+        }
     }
 
     /* 2. Parallel 2D-blocked Mid-Attention (FP32 + BFMMLA on AArch64, odd C=37, real C=384, spiky) */
@@ -1335,14 +1404,28 @@ int main(void) {
                 }
                 free(sc);
             }
-            WvaeMidAttnCtx actx = { Q, K, V, O, C, N, scale };
+            _Atomic int attn_oom = 0;
+            WvaeMidAttnCtx actx = { Q, K, V, O, C, N, scale, &attn_oom };
             tripi_executor_dispatch(exec, wvae_mid_attn_f32_task, &actx);
-            OPT_CHECK(opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,
+            OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
+                      opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,
                       "Wan21VAE: wvae_mid_attn_f32_task matches exact FP32 ref");
+            if (ci == 1) {
+                /* Verify exact BQ=16 ranged FP32 fallback (used on BF16 worker OOM) on N=40: [0,16), [16,32), [32,40) */
+                memset(O, 0, N * (size_t)C * sizeof(float));
+                wvae_mid_attn_f32_range(&actx, 0u, 16u);
+                wvae_mid_attn_f32_range(&actx, 16u, 32u);
+                wvae_mid_attn_f32_range(&actx, 32u, N);
+                OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
+                          opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,
+                          "Wan21VAE: wvae_mid_attn_f32_range BQ=16 fallback ranges match exact FP32 ref");
+            }
 #if WAN_VAE_HAS_BFMMLA
             tripi_executor_dispatch(exec, wvae_mid_attn_bf16_task, &actx);
-            OPT_CHECK(opt_cos(O, R, N * (size_t)C) >= 0.9999,
-                      "Wan21VAE: wvae_mid_attn_bf16_task AArch64 BFMMLA matches exact FP32 ref (cos>=0.9999)");
+            OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
+                      opt_cos(O, R, N * (size_t)C) >= 0.9999 &&
+                      opt_max_abs(O, R, N * (size_t)C) < 5e-2,
+                      "Wan21VAE: wvae_mid_attn_bf16_task AArch64 BFMMLA matches exact FP32 ref (cos>=0.9999, max<5e-2)");
 #endif
             free(Q); free(K); free(V); free(O); free(R);
         }

@@ -26,6 +26,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -919,6 +920,7 @@ typedef struct {
     int                 out_H;
     int                 out_W;
     int                 stride; /* 1 (symmetric pad=1 for 3x3) or 2 (ZeroPad2d(0,1,0,1) for 3x3) */
+    _Atomic int        *oom;
 } AnimaConv2dCtx;
 
 #if AVAE_HAS_BFMMLA
@@ -1010,6 +1012,7 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
 
     void *xp_raw = NULL;
     if (posix_memalign(&xp_raw, 64u, max_blks * blk_stride * sizeof(bfloat16_t)) != 0) {
+        if (t->oom) atomic_store_explicit(t->oom, 1, memory_order_relaxed);
         return;
     }
     bfloat16_t *x_pairs_all = (bfloat16_t *)xp_raw;
@@ -1062,7 +1065,7 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
                         avae_pack_4x8_group(tmp4[0], tmp4[1], tmp4[2], tmp4[3], xp_dst, nk4, g, mpairs);
                     }
                 }
-            } else if (t->stride == 1 && mc == 8 &&
+            } else if (t->stride == 1 && c->kh == 3 && c->kw == 3 && mc == 8 &&
                        (int)(p0 / (size_t)W) >= 1 && (int)(p0 / (size_t)W) < H - 1 &&
                        (int)(p0 % (size_t)W) >= 1 && (int)(p0 % (size_t)W) + 8 <= W - 1) {
                 /* Direct L1-hot 3x3 interior pack (4 input channels = 36 taps = 9 exact nk4 groups in 1.1 KiB stack) */
@@ -1128,7 +1131,11 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
             } else {
                 if (!col_f32) {
                     col_f32 = avae_alloc_f32_aligned((size_t)k_pad * 8u);
-                    if (!col_f32) { free(x_pairs_all); return; }
+                    if (!col_f32) {
+                        free(x_pairs_all);
+                        if (t->oom) atomic_store_explicit(t->oom, 1, memory_order_relaxed);
+                        return;
+                    }
                     for (int k = K; k < k_pad; k++) memset(col_f32 + (size_t)k * 8u, 0, 8u * sizeof(float));
                 }
                 if (t->stride == 2) {
@@ -1260,7 +1267,10 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
 
     const int K = c->cin * c->kh * c->kw;
     float *col = avae_alloc_f32_aligned((size_t)K * AVAE_CONV_M_TILE);
-    if (!col) return;
+    if (!col) {
+        if (t->oom) atomic_store_explicit(t->oom, 1, memory_order_relaxed);
+        return;
+    }
 
     for (size_t p0 = p_start; p0 < p_end; p0 += AVAE_CONV_M_TILE) {
         int M = (int)((p_end - p0 < AVAE_CONV_M_TILE) ? (p_end - p0) : AVAE_CONV_M_TILE);
@@ -1322,7 +1332,7 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
 }
 #endif /* AVAE_HAS_BFMMLA */
 
-static void avae_run_conv2d(
+static int avae_run_conv2d(
     const TriPiAnimaVae *vae,
     float *Y,
     const float *X,
@@ -1330,15 +1340,17 @@ static void avae_run_conv2d(
     int H, int W
 ) {
     size_t HW = (size_t)H * (size_t)W;
-    AnimaConv2dCtx ctx = { Y, X, conv, H, W, H, W, 1 };
+    _Atomic int oom = 0;
+    AnimaConv2dCtx ctx = { Y, X, conv, H, W, H, W, 1, &oom };
     if (!vae || !vae->exec || vae->n_threads <= 1 || HW < 256u) {
         avae_conv2d_worker(0, 1, &ctx);
-        return;
+    } else {
+        tripi_executor_dispatch(vae->exec, avae_conv2d_worker, &ctx);
     }
-    tripi_executor_dispatch(vae->exec, avae_conv2d_worker, &ctx);
+    return atomic_load_explicit(&oom, memory_order_relaxed) ? -1 : 0;
 }
 
-static void avae_run_conv2d_downsample2x(
+static int avae_run_conv2d_downsample2x(
     const TriPiAnimaVae *vae,
     float *Y,
     const float *X,
@@ -1348,12 +1360,14 @@ static void avae_run_conv2d_downsample2x(
     int out_H = H / 2;
     int out_W = W / 2;
     size_t out_HW = (size_t)out_H * (size_t)out_W;
-    AnimaConv2dCtx ctx = { Y, X, conv, H, W, out_H, out_W, 2 };
+    _Atomic int oom = 0;
+    AnimaConv2dCtx ctx = { Y, X, conv, H, W, out_H, out_W, 2, &oom };
     if (!vae || !vae->exec || vae->n_threads <= 1 || out_HW < 256u) {
         avae_conv2d_worker(0, 1, &ctx);
-        return;
+    } else {
+        tripi_executor_dispatch(vae->exec, avae_conv2d_worker, &ctx);
     }
-    tripi_executor_dispatch(vae->exec, avae_conv2d_worker, &ctx);
+    return atomic_load_explicit(&oom, memory_order_relaxed) ? -1 : 0;
 }
 
 /* Parallel NEON nearest-exact 2x2 spatial upsampling: [C, H, W] -> [C, 2H, 2W] */
@@ -1450,7 +1464,9 @@ static float *avae_run_resblock(
     if (r->has_shortcut) {
         h = avae_alloc_f32_aligned((size_t)r->out_ch * HW);
         if (!h) { free(x); return NULL; }
-        avae_run_conv2d(vae, h, x, &r->shortcut, H, W);
+        if (avae_run_conv2d(vae, h, x, &r->shortcut, H, W) != 0) {
+            free(h); free(x); return NULL;
+        }
     } else {
         h = x;
     }
@@ -1467,14 +1483,20 @@ static float *avae_run_resblock(
     avae_rms_norm_chw(vae, tmp1, x, r->norm1_g, r->in_ch, H, W, true);
     if (r->has_shortcut) free(x);
 
-    avae_run_conv2d(vae, tmp2, tmp1, &r->conv1, H, W);
+    if (avae_run_conv2d(vae, tmp2, tmp1, &r->conv1, H, W) != 0) {
+        free(tmp1); free(tmp2); free(h);
+        return NULL;
+    }
     free(tmp1);
 
     float *tmp3 = avae_alloc_f32_aligned((size_t)r->out_ch * HW);
     if (!tmp3) { free(tmp2); free(h); return NULL; }
 
     avae_rms_norm_chw(vae, tmp3, tmp2, r->norm2_g, r->out_ch, H, W, true);
-    avae_run_conv2d(vae, tmp2, tmp3, &r->conv2, H, W);
+    if (avae_run_conv2d(vae, tmp2, tmp3, &r->conv2, H, W) != 0) {
+        free(tmp3); free(tmp2); free(h);
+        return NULL;
+    }
     free(tmp3);
 
     avae_add_inplace(vae, tmp2, h, (size_t)r->out_ch * HW);
@@ -1542,6 +1564,7 @@ typedef struct {
     int          C;
     size_t       N;
     float        scale;
+    _Atomic int *oom;
 } AvaeMidAttnCtx;
 
 #if AVAE_HAS_BFMMLA
@@ -1587,11 +1610,15 @@ static void avae_mid_attn_bf16_worker(int tid, int nt, void *arg) {
     const size_t p_blk_elems = (size_t)4u * (AVAE_ATTN_BK / 4u) * 8u;
     float *acc = avae_alloc_f32_aligned((size_t)AVAE_ATTN_BQ * (size_t)C);
     void *qp_raw = NULL, *pp_raw = NULL, *vt_raw = NULL;
-    if (!acc ||
-        posix_memalign(&qp_raw, 64u, 2u * q_blk_elems * sizeof(bfloat16_t)) != 0 ||
-        posix_memalign(&pp_raw, 64u, 2u * p_blk_elems * sizeof(bfloat16_t)) != 0 ||
-        posix_memalign(&vt_raw, 64u, (size_t)C * AVAE_ATTN_BK * sizeof(bfloat16_t)) != 0) {
-        free(acc); free(qp_raw); free(pp_raw); free(vt_raw);
+    int r1 = posix_memalign(&qp_raw, 64u, 2u * q_blk_elems * sizeof(bfloat16_t));
+    int r2 = posix_memalign(&pp_raw, 64u, 2u * p_blk_elems * sizeof(bfloat16_t));
+    int r3 = posix_memalign(&vt_raw, 64u, (size_t)C * AVAE_ATTN_BK * sizeof(bfloat16_t));
+    if (!acc || r1 != 0 || r2 != 0 || r3 != 0) {
+        free(acc);
+        if (r1 == 0) free(qp_raw);
+        if (r2 == 0) free(pp_raw);
+        if (r3 == 0) free(vt_raw);
+        if (a->oom) atomic_store_explicit(a->oom, 1, memory_order_relaxed);
         return;
     }
     bfloat16_t *q_pack = (bfloat16_t *)qp_raw;
@@ -1728,7 +1755,10 @@ static void avae_mid_attn_f32_worker(int tid, int nt, void *arg) {
     if (u0 >= u1) return;
 
     float *acc = avae_alloc_f32_aligned((size_t)AVAE_ATTN_BQ * (size_t)C);
-    if (!acc) return;
+    if (!acc) {
+        if (a->oom) atomic_store_explicit(a->oom, 1, memory_order_relaxed);
+        return;
+    }
     float scores[AVAE_ATTN_BQ][AVAE_ATTN_BK];
     const float scale = a->scale;
 
@@ -1847,7 +1877,10 @@ static float *avae_run_mid_attn(
     if (!xn || !qkv) { free(xn); free(qkv); free(x); return NULL; }
 
     avae_rms_norm_chw(vae, xn, x, a->norm_g, C, H, W, false);
-    avae_run_conv2d(vae, qkv, xn, &a->to_qkv, H, W);
+    if (avae_run_conv2d(vae, qkv, xn, &a->to_qkv, H, W) != 0) {
+        free(xn); free(qkv); free(x);
+        return NULL;
+    }
 
     float *Q = avae_alloc_f32_aligned(N * (size_t)C);
     float *K = NULL;
@@ -1906,6 +1939,7 @@ static float *avae_run_mid_attn(
     }
     free(qkv);
 
+    _Atomic int attn_oom = 0;
     {
         AvaeMidAttnCtx actx;
         memset(&actx, 0, sizeof(actx));
@@ -1915,6 +1949,7 @@ static float *avae_run_mid_attn(
 #endif
         actx.out_chw = xn; actx.C = C; actx.N = N;
         actx.scale = 1.0f / sqrtf((float)C);
+        actx.oom = &attn_oom;
 #if AVAE_HAS_BFMMLA
         if (K_bf16 && V_bf16) {
             if (vae && vae->exec && vae->n_threads > 1 && N >= 32u) {
@@ -1938,9 +1973,17 @@ static float *avae_run_mid_attn(
     free(K_bf16); free(V_bf16);
 #endif
 
+    if (atomic_load_explicit(&attn_oom, memory_order_relaxed) != 0) {
+        free(xn); free(x);
+        return NULL;
+    }
+
     float *proj_out = avae_alloc_f32_aligned((size_t)C * N);
     if (!proj_out) { free(xn); free(x); return NULL; }
-    avae_run_conv2d(vae, proj_out, xn, &a->proj, H, W);
+    if (avae_run_conv2d(vae, proj_out, xn, &a->proj, H, W) != 0) {
+        free(proj_out); free(xn); free(x);
+        return NULL;
+    }
     free(xn);
 
     avae_add_inplace(vae, proj_out, x, (size_t)C * N);
@@ -2009,11 +2052,17 @@ static float *avae_decode_core(
 
     float *x0 = avae_alloc_f32_aligned(16u * HW);
     if (!x0) return NULL;
-    avae_run_conv2d(vae, x0, z_in, &vae->post_quant_conv, H, W);
+    if (avae_run_conv2d(vae, x0, z_in, &vae->post_quant_conv, H, W) != 0) {
+        free(x0);
+        return NULL;
+    }
 
     float *x = avae_alloc_f32_aligned((size_t)d2 * HW);
     if (!x) { free(x0); return NULL; }
-    avae_run_conv2d(vae, x, x0, &vae->conv_in, H, W);
+    if (avae_run_conv2d(vae, x, x0, &vae->conv_in, H, W) != 0) {
+        free(x0); free(x);
+        return NULL;
+    }
     free(x0);
 
     x = avae_run_resblock(vae, x, &vae->mid_res0, H, W);
@@ -2041,7 +2090,10 @@ static float *avae_decode_core(
 
             x = avae_alloc_f32_aligned((size_t)out_c * (size_t)H2 * (size_t)W2);
             if (!x) { free(up_buf); return NULL; }
-            avae_run_conv2d(vae, x, up_buf, &ub->upsample_conv, H2, W2);
+            if (avae_run_conv2d(vae, x, up_buf, &ub->upsample_conv, H2, W2) != 0) {
+                free(up_buf); free(x);
+                return NULL;
+            }
             free(up_buf);
             H = H2;
             W = W2;
@@ -2055,7 +2107,10 @@ static float *avae_decode_core(
 
     avae_rms_norm_chw(vae, xn, x, vae->norm_out_g, d0, H, W, true);
     free(x);
-    avae_run_conv2d(vae, rgb, xn, &vae->conv_out, H, W);
+    if (avae_run_conv2d(vae, rgb, xn, &vae->conv_out, H, W) != 0) {
+        free(xn); free(rgb);
+        return NULL;
+    }
     free(xn);
     return rgb;
 }
@@ -2270,7 +2325,10 @@ static float *avae_encode_core(
 
     float *x = avae_alloc_f32_aligned((size_t)d0 * (size_t)H * (size_t)W);
     if (!x) return NULL;
-    avae_run_conv2d(vae, x, rgb_in, &vae->enc_conv_in, H, W);
+    if (avae_run_conv2d(vae, x, rgb_in, &vae->enc_conv_in, H, W) != 0) {
+        free(x);
+        return NULL;
+    }
 
     /* 4 down stages: stages 0..2 each run 2 resblocks + stride-2 downsample; stage 3 runs 2 resblocks */
     for (int stage = 0; stage < 4; stage++) {
@@ -2284,7 +2342,10 @@ static float *avae_encode_core(
             int ch = vae->enc_down[stage].cout;
             float *down = avae_alloc_f32_aligned((size_t)ch * (size_t)H2 * (size_t)W2);
             if (!down) { free(x); return NULL; }
-            avae_run_conv2d_downsample2x(vae, down, x, &vae->enc_down[stage], H, W);
+            if (avae_run_conv2d_downsample2x(vae, down, x, &vae->enc_down[stage], H, W) != 0) {
+                free(down); free(x);
+                return NULL;
+            }
             free(x);
             x = down;
             H = H2;
@@ -2312,9 +2373,15 @@ static float *avae_encode_core(
 
     avae_rms_norm_chw(vae, xn, x, vae->enc_norm_out_g, d2, H, W, true);
     free(x);
-    avae_run_conv2d(vae, moments, xn, &vae->enc_conv_out, H, W);
+    if (avae_run_conv2d(vae, moments, xn, &vae->enc_conv_out, H, W) != 0) {
+        free(xn); free(moments); free(qout);
+        return NULL;
+    }
     free(xn);
-    avae_run_conv2d(vae, qout, moments, &vae->quant_conv, H, W);
+    if (avae_run_conv2d(vae, qout, moments, &vae->quant_conv, H, W) != 0) {
+        free(moments); free(qout);
+        return NULL;
+    }
     free(moments);
 
     /* Extract posterior mean mu (channels 0..15) into compact [16, H, W] buffer */

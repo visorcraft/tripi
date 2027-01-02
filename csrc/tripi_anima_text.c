@@ -1040,7 +1040,8 @@ static inline float32x4_t atxt_gelu_exact_f32x4(float32x4_t v) {
     const float32x4_t zero      = vdupq_n_f32(0.0f);
     const float32x4_t max_a     = vdupq_n_f32(6.0f);
 
-    float32x4_t a = vminq_f32(vabsq_f32(vmulq_f32(v, inv_sqrt2)), max_a);
+    float32x4_t a_raw = vabsq_f32(vmulq_f32(v, inv_sqrt2));
+    float32x4_t a = vminq_f32(a_raw, max_a);
     float32x4_t t = vdivq_f32(one, vfmaq_f32(one, p_c, a));
     float32x4_t poly = vfmaq_f32(a4, a5, t);
     poly = vfmaq_f32(a3, poly, t);
@@ -1048,8 +1049,11 @@ static inline float32x4_t atxt_gelu_exact_f32x4(float32x4_t v) {
     poly = vfmaq_f32(a1, poly, t);
     poly = vmulq_f32(poly, t);
     float32x4_t e = vmulq_f32(poly, tripi_fast_exp_f32x4(vnegq_f32(vmulq_f32(a, a))));
-    float32x4_t fac = vbslq_f32(vcgeq_f32(v, zero), vsubq_f32(two, e), e);
-    return vmulq_f32(vmulq_f32(half, v), fac);
+    uint32x4_t ge_zero = vcgeq_f32(v, zero);
+    float32x4_t fac = vbslq_f32(ge_zero, vsubq_f32(two, e), e);
+    float32x4_t res = vmulq_f32(vmulq_f32(half, v), fac);
+    float32x4_t sat = vbslq_f32(ge_zero, v, zero);
+    return vbslq_f32(vcgtq_f32(a_raw, max_a), sat, res);
 }
 #endif
 

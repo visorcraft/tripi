@@ -25,6 +25,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -831,6 +832,7 @@ typedef struct {
     const float          *bias;       /* [Cout] */
     int                   H;
     int                   W;
+    _Atomic int          *oom;
 } WanConv3dFusedCtx;
 
 #if WAN_VAE_HAS_BFMMLA
@@ -990,6 +992,7 @@ static void wan_conv3d_fused_task(int tid, int nt, void *arg) {
 
     void *xp_raw = NULL;
     if (posix_memalign(&xp_raw, 64u, (size_t)max_blks * blk_stride * sizeof(bfloat16_t)) != 0) {
+        if (ctx->oom) atomic_store_explicit(ctx->oom, 1, memory_order_relaxed);
         return;
     }
     bfloat16_t *x_pairs_all = (bfloat16_t *)xp_raw;
@@ -997,7 +1000,11 @@ static void wan_conv3d_fused_task(int tid, int nt, void *arg) {
     float *y_tile = NULL;
     if (ctx->n_slices > 1) {
         y_tile = wvae_alloc_f32((size_t)Cout * (size_t)max_tile_m);
-        if (!y_tile) { free(x_pairs_all); return; }
+        if (!y_tile) {
+            free(x_pairs_all);
+            if (ctx->oom) atomic_store_explicit(ctx->oom, 1, memory_order_relaxed);
+            return;
+        }
     }
 
     for (size_t p_tile = p_start; p_tile < p_end; p_tile += (size_t)max_tile_m) {
@@ -1141,7 +1148,12 @@ static void wan_conv3d_fused_task(int tid, int nt, void *arg) {
 
     float *col = wvae_alloc_f32((size_t)K * WAN_CONV_M_TILE);
     float *y_tile = (ctx->n_slices > 1) ? wvae_alloc_f32((size_t)Cout * WAN_CONV_M_TILE) : NULL;
-    if (!col || (ctx->n_slices > 1 && !y_tile)) { free(col); free(y_tile); return; }
+    if (!col || (ctx->n_slices > 1 && !y_tile)) {
+        free(col);
+        free(y_tile);
+        if (ctx->oom) atomic_store_explicit(ctx->oom, 1, memory_order_relaxed);
+        return;
+    }
 
     for (size_t p0 = p_start; p0 < p_end; p0 += WAN_CONV_M_TILE) {
         int M = (int)((p_end - p0 < WAN_CONV_M_TILE) ? (p_end - p0) : WAN_CONV_M_TILE);
@@ -1228,13 +1240,14 @@ static void wan_conv3d_fused_task(int tid, int nt, void *arg) {
 }
 #endif
 
-static void run_conv3d_fused_frame(TriPiExecutor *exec,
-                                   float *Y,
-                                   const float * const *Xs,
-                                   const WanConv2dSlice * const *sls,
-                                   int n_slices,
-                                   const float *bias,
-                                   int H, int W) {
+static int run_conv3d_fused_frame(TriPiExecutor *exec,
+                                  float *Y,
+                                  const float * const *Xs,
+                                  const WanConv2dSlice * const *sls,
+                                  int n_slices,
+                                  const float *bias,
+                                  int H, int W) {
+    _Atomic int oom = 0;
     WanConv3dFusedCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.Y        = Y;
@@ -1242,6 +1255,7 @@ static void run_conv3d_fused_frame(TriPiExecutor *exec,
     ctx.bias     = bias;
     ctx.H        = H;
     ctx.W        = W;
+    ctx.oom      = &oom;
     for (int s = 0; s < n_slices; s++) {
         ctx.X[s]  = Xs[s];
         ctx.sl[s] = sls[s];
@@ -1252,17 +1266,18 @@ static void run_conv3d_fused_frame(TriPiExecutor *exec,
     } else {
         wan_conv3d_fused_task(0, 1, &ctx);
     }
+    return atomic_load_explicit(&oom, memory_order_relaxed) ? -1 : 0;
 }
 
-static void run_conv2d_slice(TriPiExecutor *exec,
-                             float *Y,
-                             const float *X,
-                             const WanConv2dSlice *sl,
-                             const float *bias,
-                             int H, int W) {
+static int run_conv2d_slice(TriPiExecutor *exec,
+                            float *Y,
+                            const float *X,
+                            const WanConv2dSlice *sl,
+                            const float *bias,
+                            int H, int W) {
     const float *xs[1] = { X };
     const WanConv2dSlice *sls[1] = { sl };
-    run_conv3d_fused_frame(exec, Y, xs, sls, 1, bias, H, W);
+    return run_conv3d_fused_frame(exec, Y, xs, sls, 1, bias, H, W);
 }
 
 /* Parallel NEON vector residual add */
@@ -1344,7 +1359,9 @@ static void feat_cache_free(WanFeatCache *fc) {
 static int feat_slot_update(WanFeatSlot *slot, const float *x, int T, int C, int H, int W) {
     if (!slot || T <= 0) return 0;
     size_t frame_elems = (size_t)C * (size_t)H * (size_t)W;
-    int new_n = (T >= 2) ? 2 : ((slot->kind == WAN_CACHE_FRAMES && slot->n_frames >= 1) ? 2 : 1);
+    bool same_shape = (slot->kind == WAN_CACHE_FRAMES && slot->n_frames >= 1 &&
+                       slot->data != NULL && slot->C == C && slot->H == H && slot->W == W);
+    int new_n = (T >= 2) ? 2 : (same_shape ? 2 : 1);
     size_t need = (size_t)new_n * frame_elems;
 
     if (slot->data && slot->cap_elems >= need) {
@@ -1399,10 +1416,12 @@ static int run_causal_conv3d(TriPiExecutor *exec,
 
     if (conv->kt == 1) {
         for (int t = 0; t < T; t++) {
-            run_conv2d_slice(exec,
-                             out + (size_t)t * out_frame,
-                             x   + (size_t)t * in_frame,
-                             &conv->t_slice[0], conv->b, H, W);
+            if (run_conv2d_slice(exec,
+                                 out + (size_t)t * out_frame,
+                                 x   + (size_t)t * in_frame,
+                                 &conv->t_slice[0], conv->b, H, W) != 0) {
+                return -1;
+            }
         }
         return 0;
     }
@@ -1414,7 +1433,8 @@ static int run_causal_conv3d(TriPiExecutor *exec,
     if (fc) {
         if (fc->cursor >= fc->n_slots) return -1;
         slot = &fc->slots[fc->cursor++];
-        if (slot->kind == WAN_CACHE_FRAMES && slot->n_frames > 0) {
+        if (slot->kind == WAN_CACHE_FRAMES && slot->n_frames > 0 && slot->data != NULL &&
+            slot->C == conv->cin && slot->H == H && slot->W == W) {
             cache_data = slot->data;
             cache_n    = slot->n_frames; /* 1 or 2 */
         }
@@ -1444,7 +1464,9 @@ static int run_causal_conv3d(TriPiExecutor *exec,
             }
         }
         if (n_active > 0) {
-            run_conv3d_fused_frame(exec, yt, srcs, sls, n_active, conv->b, H, W);
+            if (run_conv3d_fused_frame(exec, yt, srcs, sls, n_active, conv->b, H, W) != 0) {
+                return -1;
+            }
         } else {
             for (int oc = 0; oc < conv->cout; oc++) {
                 float bv = conv->b[oc];
@@ -1553,27 +1575,25 @@ typedef struct {
     int          C;
     size_t       N;
     float        scale;
+    _Atomic int *oom;
 } WvaeMidAttnCtx;
 
-/* Parallel 2D-blocked multi-query (BQ=4, BK=64) FP32 Flash-Attention for mid_attn_3d */
-static void wvae_mid_attn_f32_task(int tid, int nt, void *arg) {
-    const WvaeMidAttnCtx *c = (const WvaeMidAttnCtx *)arg;
+/* Ranged 2D-blocked multi-query (BQ=4, BK=64) FP32 Flash-Attention over [q_start, q_end). */
+static void wvae_mid_attn_f32_range(const WvaeMidAttnCtx *c, size_t q_start, size_t q_end) {
     const int C = c->C;
     const size_t N = c->N;
-    if (C <= 0 || N == 0u) return;
-
-    const size_t n_qb = (N + 3u) / 4u;
-    const size_t qb0 = (n_qb * (size_t)tid) / (size_t)nt;
-    const size_t qb1 = (n_qb * (size_t)(tid + 1)) / (size_t)nt;
-    if (qb0 >= qb1) return;
+    if (C <= 0 || N == 0u || q_start >= q_end) return;
+    if (q_end > N) q_end = N;
 
     float *acc = wvae_alloc_f32((size_t)4u * (size_t)C);
-    if (!acc) return;
+    if (!acc) {
+        if (c->oom) atomic_store_explicit(c->oom, 1, memory_order_relaxed);
+        return;
+    }
     float scores[4][64];
 
-    for (size_t qb = qb0; qb < qb1; qb++) {
-        size_t i0 = qb * 4u;
-        int qc = (int)((N - i0 < 4u) ? (N - i0) : 4u);
+    for (size_t i0 = q_start; i0 < q_end; i0 += 4u) {
+        int qc = (int)((q_end - i0 < 4u) ? (q_end - i0) : 4u);
         const float *q0 = c->Q + (i0 + 0u) * (size_t)C;
         const float *q1 = (qc > 1) ? (q0 + C) : q0;
         const float *q2 = (qc > 2) ? (q0 + 2 * C) : q0;
@@ -1798,6 +1818,23 @@ static void wvae_mid_attn_f32_task(int tid, int nt, void *arg) {
     free(acc);
 }
 
+/* Parallel 2D-blocked multi-query (BQ=4, BK=64) FP32 Flash-Attention for mid_attn_3d */
+static void wvae_mid_attn_f32_task(int tid, int nt, void *arg) {
+    const WvaeMidAttnCtx *c = (const WvaeMidAttnCtx *)arg;
+    const size_t N = c->N;
+    if (c->C <= 0 || N == 0u) return;
+
+    const size_t n_qb = (N + 3u) / 4u;
+    const size_t qb0 = (n_qb * (size_t)tid) / (size_t)nt;
+    const size_t qb1 = (n_qb * (size_t)(tid + 1)) / (size_t)nt;
+    if (qb0 >= qb1) return;
+
+    size_t q_start = qb0 * 4u;
+    size_t q_end   = qb1 * 4u;
+    if (q_end > N) q_end = N;
+    wvae_mid_attn_f32_range(c, q_start, q_end);
+}
+
 #if WAN_VAE_HAS_BFMMLA
 /* Parallel BFMMLA 2D-blocked Flash-Attention (BQ=16, BK=64) for mid_attn_3d */
 static void wvae_mid_attn_bf16_task(int tid, int nt, void *arg) {
@@ -1825,7 +1862,10 @@ static void wvae_mid_attn_bf16_task(int tid, int nt, void *arg) {
         if (r1 == 0) free(qp_raw);
         if (r2 == 0) free(kb_raw);
         if (r3 == 0) free(vt_raw);
-        wvae_mid_attn_f32_task(tid, nt, arg);
+        size_t q_start = qt0 * 16u;
+        size_t q_end   = qt1 * 16u;
+        if (q_end > N) q_end = N;
+        wvae_mid_attn_f32_range(c, q_start, q_end);
         return;
     }
     bfloat16_t *q_pairs  = (bfloat16_t *)qp_raw;
@@ -2108,7 +2148,11 @@ static float *run_mid_attn_3d(TriPiExecutor *exec,
     for (int t = 0; t < T; t++) {
         float *xt = x + (size_t)t * frame_elems;
         run_wan_rms_tchw(exec, xn, xt, a->norm_g, 1, C, H, W, false);
-        run_conv2d_slice(exec, qkv, xn, &a->to_qkv.t_slice[0], a->to_qkv.b, H, W);
+        if (run_conv2d_slice(exec, qkv, xn, &a->to_qkv.t_slice[0], a->to_qkv.b, H, W) != 0) {
+            free(xn); free(qkv); free(Q); free(K); free(V);
+            free(proj_out); free(x);
+            return NULL;
+        }
 
         {
             WvaeQkvSplitCtx sctx = { qkv, Q, K, V, C, N };
@@ -2117,7 +2161,8 @@ static float *run_mid_attn_3d(TriPiExecutor *exec,
         }
 
         {
-            WvaeMidAttnCtx actx = { Q, K, V, xn, C, N, scale };
+            _Atomic int attn_oom = 0;
+            WvaeMidAttnCtx actx = { Q, K, V, xn, C, N, scale, &attn_oom };
 #if WAN_VAE_HAS_BFMMLA
             if (use_bf16_attn) {
                 if (exec && N >= 32u) tripi_executor_dispatch(exec, wvae_mid_attn_bf16_task, &actx);
@@ -2128,9 +2173,18 @@ static float *run_mid_attn_3d(TriPiExecutor *exec,
                 if (exec && N >= 16u) tripi_executor_dispatch(exec, wvae_mid_attn_f32_task, &actx);
                 else wvae_mid_attn_f32_task(0, 1, &actx);
             }
+            if (atomic_load_explicit(&attn_oom, memory_order_relaxed) != 0) {
+                free(xn); free(qkv); free(Q); free(K); free(V);
+                free(proj_out); free(x);
+                return NULL;
+            }
         }
 
-        run_conv2d_slice(exec, proj_out, xn, &a->proj.t_slice[0], a->proj.b, H, W);
+        if (run_conv2d_slice(exec, proj_out, xn, &a->proj.t_slice[0], a->proj.b, H, W) != 0) {
+            free(xn); free(qkv); free(Q); free(K); free(V);
+            free(proj_out); free(x);
+            return NULL;
+        }
         run_wvae_add_inplace(exec, xt, proj_out, frame_elems);
     }
 
@@ -2276,11 +2330,16 @@ static float *run_upsampler_3d(TriPiExecutor *exec,
 
     for (int t = 0; t < T; t++) {
         upsample_nearest_2x_frame(exec, up_frame, x + (size_t)t * frame_in, in_c, H, W);
-        run_conv2d_slice(exec,
-                         out + (size_t)t * (size_t)out_c * HW2,
-                         up_frame,
-                         &ub->upsample_conv.t_slice[0], ub->upsample_conv.b,
-                         H2, W2);
+        if (run_conv2d_slice(exec,
+                             out + (size_t)t * (size_t)out_c * HW2,
+                             up_frame,
+                             &ub->upsample_conv.t_slice[0], ub->upsample_conv.b,
+                             H2, W2) != 0) {
+            free(up_frame);
+            free(out);
+            free(x);
+            return NULL;
+        }
     }
 
     free(up_frame);

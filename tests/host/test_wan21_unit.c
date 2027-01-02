@@ -2170,16 +2170,18 @@ static void test_suite10_opt_parity_and_multithread(const char *model_dir) {
         if (u1 && u4) {
             float e1[16 * 16], e4[16 * 16];
             int n1 = 0, n4 = 0;
-            CHECK(tripi_wan21_umt5_encode(u1, "a cat dog sunset ocean", 16, NULL, e1, &n1, err, sizeof(err)) == TRIPI_VIDEO_OK &&
-                  tripi_wan21_umt5_encode(u4, "a cat dog sunset ocean", 16, NULL, e4, &n4, err, sizeof(err)) == TRIPI_VIDEO_OK,
-                  "S10: UMT5 encodes cleanly at 1T and 4T");
-            double max_d = 0.0;
-            for (int i = 0; i < 16 * 16; i++) {
-                double d = fabs((double)e1[i] - (double)e4[i]);
-                if (d > max_d) max_d = d;
+            bool ok_u = (tripi_wan21_umt5_encode(u1, "a cat dog sunset ocean", 16, NULL, e1, &n1, err, sizeof(err)) == TRIPI_VIDEO_OK &&
+                         tripi_wan21_umt5_encode(u4, "a cat dog sunset ocean", 16, NULL, e4, &n4, err, sizeof(err)) == TRIPI_VIDEO_OK);
+            CHECK(ok_u, "S10: UMT5 encodes cleanly at 1T and 4T");
+            if (ok_u) {
+                double max_d = 0.0;
+                for (int i = 0; i < 16 * 16; i++) {
+                    double d = fabs((double)e1[i] - (double)e4[i]);
+                    if (d > max_d) max_d = d;
+                }
+                CHECK(n1 == n4 && max_d < 1e-5 && w21_vec_cos(e1, e4, 16u * 16u) >= 0.999999,
+                      "S10: UMT5 4T matches 1T within <1e-5 and cos>=0.999999");
             }
-            CHECK(n1 == n4 && max_d < 1e-5 && w21_vec_cos(e1, e4, 16u * 16u) >= 0.999999,
-                  "S10: UMT5 4T matches 1T within <1e-5 and cos>=0.999999");
         }
         tripi_wan21_umt5_free(u1);
         tripi_wan21_umt5_free(u4);
@@ -2206,39 +2208,49 @@ static void test_suite10_opt_parity_and_multithread(const char *model_dir) {
                 float *lat_b2_4t = (float *)malloc(ne * sizeof(float));
                 float *lat_b1_4t = (float *)malloc(ne * sizeof(float));
                 float *lat_b2_1t = (float *)malloc(ne * sizeof(float));
+                CHECK(lat_b2_4t != NULL && lat_b1_4t != NULL && lat_b2_1t != NULL,
+                      "S10: allocated DiT parity buffers");
+                if (lat_b2_4t && lat_b1_4t && lat_b2_1t) {
+                    TriPiWan21GenConfig cfg;
+                    tripi_wan21_config_default(&cfg);
+                    cfg.steps     = 3u;
+                    cfg.cfg_scale = 3.5f;
+                    cfg.seed      = 98765ULL + (uint64_t)si;
+                    cfg.use_unipc = (si == 0);
 
-                TriPiWan21GenConfig cfg;
-                tripi_wan21_config_default(&cfg);
-                cfg.steps     = 3u;
-                cfg.cfg_scale = 3.5f;
-                cfg.seed      = 98765ULL + (uint64_t)si;
-                cfg.use_unipc = (si == 0);
+                    setenv("TRIPI_WAN21_BATCH_CFG", "1", 1);
+                    bool ok_b2_4t = (tripi_wan21_dit_denoise(d4, cond, uncond, 12, lt, lh, lw, &cfg,
+                                                             lat_b2_4t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                    CHECK(ok_b2_4t, "S10: DiT 4T batched CFG succeeds");
+                    bool ok_b2_1t = (tripi_wan21_dit_denoise(d1, cond, uncond, 12, lt, lh, lw, &cfg,
+                                                             lat_b2_1t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                    CHECK(ok_b2_1t, "S10: DiT 1T batched CFG succeeds");
 
-                setenv("TRIPI_WAN21_BATCH_CFG", "1", 1);
-                CHECK(tripi_wan21_dit_denoise(d4, cond, uncond, 12, lt, lh, lw, &cfg,
-                                              lat_b2_4t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK,
-                      "S10: DiT 4T batched CFG succeeds");
-                CHECK(tripi_wan21_dit_denoise(d1, cond, uncond, 12, lt, lh, lw, &cfg,
-                                              lat_b2_1t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK,
-                      "S10: DiT 1T batched CFG succeeds");
+                    setenv("TRIPI_WAN21_BATCH_CFG", "0", 1);
+                    bool ok_b1_4t = (tripi_wan21_dit_denoise(d4, cond, uncond, 12, lt, lh, lw, &cfg,
+                                                             lat_b1_4t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                    CHECK(ok_b1_4t, "S10: DiT 4T separate CFG succeeds");
+                    unsetenv("TRIPI_WAN21_BATCH_CFG");
 
-                setenv("TRIPI_WAN21_BATCH_CFG", "0", 1);
-                CHECK(tripi_wan21_dit_denoise(d4, cond, uncond, 12, lt, lh, lw, &cfg,
-                                              lat_b1_4t, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK,
-                      "S10: DiT 4T separate CFG succeeds");
-                unsetenv("TRIPI_WAN21_BATCH_CFG");
-
-                double max_cfg = 0.0, max_mt = 0.0;
-                for (size_t i = 0u; i < ne; i++) {
-                    double dc = fabs((double)lat_b2_4t[i] - (double)lat_b1_4t[i]);
-                    double dm = fabs((double)lat_b2_4t[i] - (double)lat_b2_1t[i]);
-                    if (dc > max_cfg) max_cfg = dc;
-                    if (dm > max_mt)  max_mt  = dm;
+                    if (ok_b2_4t && ok_b1_4t) {
+                        double max_cfg = 0.0;
+                        for (size_t i = 0u; i < ne; i++) {
+                            double dc = fabs((double)lat_b2_4t[i] - (double)lat_b1_4t[i]);
+                            if (dc > max_cfg) max_cfg = dc;
+                        }
+                        CHECK(max_cfg < 1e-5 && w21_vec_cos(lat_b2_4t, lat_b1_4t, ne) >= 0.999999,
+                              "S10: DiT batched CFG matches separate CFG (<1e-5, cos>=0.999999)");
+                    }
+                    if (ok_b2_4t && ok_b2_1t) {
+                        double max_mt = 0.0;
+                        for (size_t i = 0u; i < ne; i++) {
+                            double dm = fabs((double)lat_b2_4t[i] - (double)lat_b2_1t[i]);
+                            if (dm > max_mt) max_mt = dm;
+                        }
+                        CHECK(max_mt < 1e-5 && w21_vec_cos(lat_b2_4t, lat_b2_1t, ne) >= 0.999999,
+                              "S10: DiT 4T matches 1T (<1e-5, cos>=0.999999)");
+                    }
                 }
-                CHECK(max_cfg < 1e-5 && w21_vec_cos(lat_b2_4t, lat_b1_4t, ne) >= 0.999999,
-                      "S10: DiT batched CFG matches separate CFG (<1e-5, cos>=0.999999)");
-                CHECK(max_mt < 1e-5 && w21_vec_cos(lat_b2_4t, lat_b2_1t, ne) >= 0.999999,
-                      "S10: DiT 4T matches 1T (<1e-5, cos>=0.999999)");
 
                 free(lat_b2_4t); free(lat_b1_4t); free(lat_b2_1t);
             }
@@ -2261,30 +2273,41 @@ static void test_suite10_opt_parity_and_multithread(const char *model_dir) {
             float *o1  = (float *)malloc(rn * sizeof(float));
             float *o4  = (float *)malloc(rn * sizeof(float));
             float *of  = (float *)malloc(rn * sizeof(float));
-            for (size_t i = 0u; i < ln; i++) lat[i] = det_val(9001, i, 0.6f);
+            CHECK(lat != NULL && o1 != NULL && o4 != NULL && of != NULL,
+                  "S10: allocated VAE parity buffers");
+            if (lat && o1 && o4 && of) {
+                for (size_t i = 0u; i < ln; i++) lat[i] = det_val(9001, i, 0.6f);
 
-            TriPiWan21VaeDecodeOpts opts;
-            tripi_wan21_vae_decode_opts_default(&opts);
-            opts.use_feat_cache = true;
-            opts.temporal_chunk_lat = 1;
-            CHECK(tripi_wan21_vae_decode(v1, lat, lt, lh, lw, &opts, o1, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK &&
-                  tripi_wan21_vae_decode(v4, lat, lt, lh, lw, &opts, o4, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK,
-                  "S10: VAE 4-latent chunked decode succeeds at 1T and 4T");
-            opts.use_feat_cache = false;
-            CHECK(tripi_wan21_vae_decode(v4, lat, lt, lh, lw, &opts, of, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK,
-                  "S10: VAE 4-latent full causal decode succeeds at 4T");
+                TriPiWan21VaeDecodeOpts opts;
+                tripi_wan21_vae_decode_opts_default(&opts);
+                opts.use_feat_cache = true;
+                opts.temporal_chunk_lat = 1;
+                bool ok_14 = (tripi_wan21_vae_decode(v1, lat, lt, lh, lw, &opts, o1, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK &&
+                              tripi_wan21_vae_decode(v4, lat, lt, lh, lw, &opts, o4, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                CHECK(ok_14, "S10: VAE 4-latent chunked decode succeeds at 1T and 4T");
+                opts.use_feat_cache = false;
+                bool ok_f = (tripi_wan21_vae_decode(v4, lat, lt, lh, lw, &opts, of, NULL, err, sizeof(err)) == TRIPI_VIDEO_OK);
+                CHECK(ok_f, "S10: VAE 4-latent full causal decode succeeds at 4T");
 
-            double max_mt = 0.0, max_fc = 0.0;
-            for (size_t i = 0u; i < rn; i++) {
-                double d1 = fabs((double)o1[i] - (double)o4[i]);
-                double d2 = fabs((double)o4[i] - (double)of[i]);
-                if (d1 > max_mt) max_mt = d1;
-                if (d2 > max_fc) max_fc = d2;
+                if (ok_14) {
+                    double max_mt = 0.0;
+                    for (size_t i = 0u; i < rn; i++) {
+                        double d1 = fabs((double)o1[i] - (double)o4[i]);
+                        if (d1 > max_mt) max_mt = d1;
+                    }
+                    CHECK(max_mt < 1e-5 && w21_vec_cos(o1, o4, rn) >= 0.999999,
+                          "S10: VAE 4T matches 1T (<1e-5, cos>=0.999999)");
+                }
+                if (ok_14 && ok_f) {
+                    double max_fc = 0.0;
+                    for (size_t i = 0u; i < rn; i++) {
+                        double d2 = fabs((double)o4[i] - (double)of[i]);
+                        if (d2 > max_fc) max_fc = d2;
+                    }
+                    CHECK(max_fc < 1e-4 && w21_vec_cos(o4, of, rn) >= 0.99999,
+                          "S10: VAE 4-latent cached decode matches full causal decode after slot buffer reuse");
+                }
             }
-            CHECK(max_mt < 1e-5 && w21_vec_cos(o1, o4, rn) >= 0.999999,
-                  "S10: VAE 4T matches 1T (<1e-5, cos>=0.999999)");
-            CHECK(max_fc < 1e-4 && w21_vec_cos(o4, of, rn) >= 0.99999,
-                  "S10: VAE 4-latent cached decode matches full causal decode after slot buffer reuse");
             free(lat); free(o1); free(o4); free(of);
         }
         tripi_wan21_vae_free(v1);

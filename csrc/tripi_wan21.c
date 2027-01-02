@@ -1732,6 +1732,7 @@ typedef struct {
     int          nh;
     int          dkv;
     int          inner;
+    _Atomic int *oom;
 } W21Umt5AttnCtx;
 
 static void w21_umt5_attn_task(int tid, int nt, void *arg) {
@@ -1749,7 +1750,10 @@ static void w21_umt5_attn_task(int tid, int nt, void *arg) {
 
     float acc_stack[128];
     float *acc = (dkv <= 128) ? acc_stack : (float *)malloc((size_t)dkv * sizeof(float));
-    if (!acc) return;
+    if (!acc) {
+        if (c->oom) atomic_store_explicit(c->oom, 1, memory_order_relaxed);
+        return;
+    }
 
     float scores[64];
     for (int task = t0; task < t1; task++) {
@@ -1980,11 +1984,17 @@ TriPiVideoError tripi_wan21_umt5_encode(const TriPiWan21Umt5 *enc,
 
         /* UMT5 SelfAttention: parallel tiled online-softmax Q @ K^T + per-layer relative bias */
         {
-            W21Umt5AttnCtx actx = { q, k, v, rb, bkt, attn, seq_len, nh, dkv, inner };
+            _Atomic int attn_oom = 0;
+            W21Umt5AttnCtx actx = { q, k, v, rb, bkt, attn, seq_len, nh, dkv, inner, &attn_oom };
             if (enc->exec && nh * seq_len >= 16) {
                 tripi_executor_dispatch(enc->exec, w21_umt5_attn_task, &actx);
             } else {
                 w21_umt5_attn_task(0, 1, &actx);
+            }
+            if (atomic_load_explicit(&attn_oom, memory_order_relaxed) != 0) {
+                w21_set_err(err, err_cap, "OOM in UMT5 attention worker (d_kv=%d)", dkv);
+                ret = TRIPI_VIDEO_ERR_OOM;
+                break;
             }
         }
 
@@ -2468,6 +2478,7 @@ static void wan_timestep_sinusoidal(float t_val, int freq_dim, float *out) {
         out[i]        = (float)cos(ang);
         out[half + i] = (float)sin(ang);
     }
+    if ((freq_dim & 1) != 0) out[freq_dim - 1] = 0.0f;
 }
 
 /* Head-major KV transpose: [Nk, nh * hd] -> [nh, Nk, hd] for contiguous Flash SDPA */
@@ -2528,6 +2539,7 @@ typedef struct {
     int          nh;
     int          hd;
     float        scale;
+    _Atomic int *oom;
 } WanSdpaHmCtx;
 
 static void wan_sdpa_hm_task(int tid, int nt, void *arg) {
@@ -2547,7 +2559,10 @@ static void wan_sdpa_hm_task(int tid, int nt, void *arg) {
 
     float acc_stack[4 * 128];
     float *acc = (hd <= 128) ? acc_stack : (float *)malloc((size_t)4u * (size_t)hd * sizeof(float));
-    if (!acc) return;
+    if (!acc) {
+        if (c->oom) atomic_store_explicit(c->oom, 1, memory_order_relaxed);
+        return;
+    }
 
     float scores[4][64];
     for (int task = qb0; task < qb1; task++) {
@@ -2801,16 +2816,18 @@ static void wan_sdpa_hm_task(int tid, int nt, void *arg) {
     if (acc != acc_stack) free(acc);
 }
 
-static void run_wan_sdpa_hm(TriPiExecutor *exec,
-                            const float *Q, const float *K_hm, const float *V_hm, float *O,
-                            int Nq, int Nk, int nh, int hd) {
-    WanSdpaHmCtx ctx = { Q, K_hm, V_hm, O, Nq, Nk, nh, hd, 1.0f / sqrtf((float)hd) };
+static int run_wan_sdpa_hm(TriPiExecutor *exec,
+                           const float *Q, const float *K_hm, const float *V_hm, float *O,
+                           int Nq, int Nk, int nh, int hd) {
+    _Atomic int oom = 0;
+    WanSdpaHmCtx ctx = { Q, K_hm, V_hm, O, Nq, Nk, nh, hd, 1.0f / sqrtf((float)hd), &oom };
     int n_qb = (Nq + 3) / 4;
     if (exec && nh * n_qb >= 8) {
         tripi_executor_dispatch(exec, wan_sdpa_hm_task, &ctx);
     } else {
         wan_sdpa_hm_task(0, 1, &ctx);
     }
+    return atomic_load_explicit(&oom, memory_order_relaxed) ? -1 : 0;
 }
 
 /* Cached cross-attention K/V across all DiT blocks for one text prompt,
@@ -2971,7 +2988,7 @@ static int wan_dit_ws_init(WanDitWorkspace *ws, const TriPiWan21Dit *dit, int B,
     ws->v_hm    = (float *)w21_alloc64_uninit((size_t)N  * (size_t)D     * sizeof(float));
     ws->ff_buf  = (float *)w21_alloc64_uninit(BN         * (size_t)FF    * sizeof(float));
     ws->y_patch = (float *)w21_alloc64_uninit(BN         * (size_t)p_out * sizeof(float));
-    ws->t_sin   = (float *)w21_alloc64_uninit((size_t)dit->cfg.freq_dim  * sizeof(float));
+    ws->t_sin   = (float *)w21_alloc64((size_t)dit->cfg.freq_dim         * sizeof(float));
     ws->t_mid   = (float *)w21_alloc64_uninit((size_t)D                  * sizeof(float));
     ws->temb    = (float *)w21_alloc64_uninit((size_t)D                  * sizeof(float));
     ws->t_silu  = (float *)w21_alloc64_uninit((size_t)D                  * sizeof(float));
@@ -3167,7 +3184,7 @@ static int wan_dit_forward_one(const TriPiWan21Dit *dit,
                 else w21_qk_rope_task(0, 1, &rctx);
             }
             run_w21_kv_transpose_hm(dit->exec, ws->k, ws->v, ws->k_hm, ws->v_hm, N, nh, hd);
-            run_wan_sdpa_hm(dit->exec, ws->q, ws->k_hm, ws->v_hm, ws->ao, N, N, nh, hd);
+            if (run_wan_sdpa_hm(dit->exec, ws->q, ws->k_hm, ws->v_hm, ws->ao, N, N, nh, hd) != 0) return -1;
             run_bf16_linear_ws(dit->exec, &B->a1_out, ws->ao, N, ws->h, D, ws->x_pack, false);
             run_w21_res_add(dit->exec, ws->x, ws->h, gate_msa, N, D);
 
@@ -3175,7 +3192,7 @@ static int wan_dit_forward_one(const TriPiWan21Dit *dit,
             run_w21_layernorm_rows(dit->exec, ws->h, ws->x, B->norm2_w, B->norm2_b, NULL, NULL, N, D, eps);
             run_bf16_linear_ws(dit->exec, &B->a2_q, ws->h, N, ws->q, D, ws->x_pack, false);
             run_w21_rmsnorm_rows(dit->exec, ws->q, ws->q, B->a2_norm_q, N, D, eps);
-            run_wan_sdpa_hm(dit->exec, ws->q, kv->K[li], kv->V[li], ws->ao, N, kv->text_len, nh, hd);
+            if (run_wan_sdpa_hm(dit->exec, ws->q, kv->K[li], kv->V[li], ws->ao, N, kv->text_len, nh, hd) != 0) return -1;
             run_bf16_linear_ws(dit->exec, &B->a2_out, ws->ao, N, ws->h, D, ws->x_pack, false);
             run_w21_res_add(dit->exec, ws->x, ws->h, NULL, N, D);
 
@@ -3255,10 +3272,10 @@ static int wan_dit_forward_cfg_batch(const TriPiWan21Dit *dit,
         }
         /* Branch 0 (cond) self-attention */
         run_w21_kv_transpose_hm(dit->exec, ws->k, ws->v, ws->k_hm, ws->v_hm, N, nh, hd);
-        run_wan_sdpa_hm(dit->exec, ws->q, ws->k_hm, ws->v_hm, ws->ao, N, N, nh, hd);
+        if (run_wan_sdpa_hm(dit->exec, ws->q, ws->k_hm, ws->v_hm, ws->ao, N, N, nh, hd) != 0) return -1;
         /* Branch 1 (uncond) self-attention */
         run_w21_kv_transpose_hm(dit->exec, ws->k + ND, ws->v + ND, ws->k_hm, ws->v_hm, N, nh, hd);
-        run_wan_sdpa_hm(dit->exec, ws->q + ND, ws->k_hm, ws->v_hm, ws->ao + ND, N, N, nh, hd);
+        if (run_wan_sdpa_hm(dit->exec, ws->q + ND, ws->k_hm, ws->v_hm, ws->ao + ND, N, N, nh, hd) != 0) return -1;
 
         run_bf16_linear_ws(dit->exec, &B->a1_out, ws->ao, M2, ws->h, D, ws->x_pack, false);
         run_w21_res_add(dit->exec, ws->x, ws->h, gate_msa, M2, D);
@@ -3267,8 +3284,8 @@ static int wan_dit_forward_cfg_batch(const TriPiWan21Dit *dit,
         run_w21_layernorm_rows(dit->exec, ws->h, ws->x, B->norm2_w, B->norm2_b, NULL, NULL, M2, D, eps);
         run_bf16_linear_ws(dit->exec, &B->a2_q, ws->h, M2, ws->q, D, ws->x_pack, false);
         run_w21_rmsnorm_rows(dit->exec, ws->q, ws->q, B->a2_norm_q, M2, D, eps);
-        run_wan_sdpa_hm(dit->exec, ws->q,      kv_cond->K[li],   kv_cond->V[li],   ws->ao,      N, kv_cond->text_len,   nh, hd);
-        run_wan_sdpa_hm(dit->exec, ws->q + ND, kv_uncond->K[li], kv_uncond->V[li], ws->ao + ND, N, kv_uncond->text_len, nh, hd);
+        if (run_wan_sdpa_hm(dit->exec, ws->q,      kv_cond->K[li],   kv_cond->V[li],   ws->ao,      N, kv_cond->text_len,   nh, hd) != 0) return -1;
+        if (run_wan_sdpa_hm(dit->exec, ws->q + ND, kv_uncond->K[li], kv_uncond->V[li], ws->ao + ND, N, kv_uncond->text_len, nh, hd) != 0) return -1;
         run_bf16_linear_ws(dit->exec, &B->a2_out, ws->ao, M2, ws->h, D, ws->x_pack, false);
         run_w21_res_add(dit->exec, ws->x, ws->h, NULL, M2, D);
 
