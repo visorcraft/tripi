@@ -1183,11 +1183,27 @@ static inline void v4_quant_i8mm_rows_buf(
 ) {
     const int nb = K / 32;
     const int mpairs = (M + 1) / 2;
-    for (int mp = tid; mp < mpairs; mp += nt) {
+    const int total_jobs = mpairs * nb;
+    int j0, j1;
+    if (nt <= 1) {
+        j0 = 0;
+        j1 = total_jobs;
+    } else if (total_jobs >= 4 * nt) {
+        /* 4-block alignment keeps each worker on disjoint 64B cache lines in xs_vec/xq_out. */
+        const int ng = total_jobs / 4;
+        j0 = ((ng * tid) / nt) * 4;
+        j1 = (tid + 1 == nt) ? total_jobs : (((ng * (tid + 1)) / nt) * 4);
+    } else {
+        j0 = (total_jobs * tid) / nt;
+        j1 = (total_jobs * (tid + 1)) / nt;
+    }
+    for (int job = j0; job < j1; job++) {
+        const int mp = job / nb;
+        const int b  = job % nb;
         const int m0 = mp * 2, m1 = m0 + 1;
         const float *x0 = x_f32 + (size_t)m0 * (size_t)K;
         const float *x1 = (m1 < M) ? (x_f32 + (size_t)m1 * (size_t)K) : NULL;
-        for (int b = 0; b < nb; b++) {
+        {
             const float *p0 = x0 + (size_t)b * 32u;
             int8_t r0[32] __attribute__((aligned(16)));
             int8_t r1[32] __attribute__((aligned(16)));
@@ -3212,6 +3228,117 @@ static inline void v4_linear_batch(
     v4_linear_batch_s(rt, abuf, w, fmt, N, K, M, x, y, y_stride, 0);
 }
 
+typedef struct {
+    const TriPiRuntime *rt;
+    const float        *wa;
+    const float        *wb;
+    const float        *x;
+    float              *ya;
+    float              *yb;
+    int                 NA, NB, K, M, ysa, ysb;
+} TriPiV4F32DualCtx;
+
+static inline void v4_f32_proj_rows_4tok(
+    const float * restrict w, int N, int K, const float * restrict x_base,
+    int tc, float * restrict y_base, int y_stride
+) {
+    int r = 0;
+#if defined(__aarch64__)
+    if (tc == 4) {
+        const float *x0 = x_base;
+        const float *x1 = x_base + (size_t)K;
+        const float *x2 = x_base + (size_t)2 * (size_t)K;
+        const float *x3 = x_base + (size_t)3 * (size_t)K;
+        for (; r + 4 <= N; r += 4) {
+            const float *w0 = w + (size_t)(r + 0) * (size_t)K;
+            const float *w1 = w + (size_t)(r + 1) * (size_t)K;
+            const float *w2 = w + (size_t)(r + 2) * (size_t)K;
+            const float *w3 = w + (size_t)(r + 3) * (size_t)K;
+            float32x4_t a00 = vdupq_n_f32(0), a01 = vdupq_n_f32(0), a02 = vdupq_n_f32(0), a03 = vdupq_n_f32(0);
+            float32x4_t a10 = vdupq_n_f32(0), a11 = vdupq_n_f32(0), a12 = vdupq_n_f32(0), a13 = vdupq_n_f32(0);
+            float32x4_t a20 = vdupq_n_f32(0), a21 = vdupq_n_f32(0), a22 = vdupq_n_f32(0), a23 = vdupq_n_f32(0);
+            float32x4_t a30 = vdupq_n_f32(0), a31 = vdupq_n_f32(0), a32 = vdupq_n_f32(0), a33 = vdupq_n_f32(0);
+            int i = 0;
+            for (; i + 4 <= K; i += 4) {
+                float32x4_t vw0 = vld1q_f32(w0 + i), vw1 = vld1q_f32(w1 + i);
+                float32x4_t vw2 = vld1q_f32(w2 + i), vw3 = vld1q_f32(w3 + i);
+                float32x4_t vx0 = vld1q_f32(x0 + i);
+                a00 = vfmaq_f32(a00, vw0, vx0); a01 = vfmaq_f32(a01, vw1, vx0);
+                a02 = vfmaq_f32(a02, vw2, vx0); a03 = vfmaq_f32(a03, vw3, vx0);
+                float32x4_t vx1 = vld1q_f32(x1 + i);
+                a10 = vfmaq_f32(a10, vw0, vx1); a11 = vfmaq_f32(a11, vw1, vx1);
+                a12 = vfmaq_f32(a12, vw2, vx1); a13 = vfmaq_f32(a13, vw3, vx1);
+                float32x4_t vx2 = vld1q_f32(x2 + i);
+                a20 = vfmaq_f32(a20, vw0, vx2); a21 = vfmaq_f32(a21, vw1, vx2);
+                a22 = vfmaq_f32(a22, vw2, vx2); a23 = vfmaq_f32(a23, vw3, vx2);
+                float32x4_t vx3 = vld1q_f32(x3 + i);
+                a30 = vfmaq_f32(a30, vw0, vx3); a31 = vfmaq_f32(a31, vw1, vx3);
+                a32 = vfmaq_f32(a32, vw2, vx3); a33 = vfmaq_f32(a33, vw3, vx3);
+            }
+            float s00 = vaddvq_f32(a00), s01 = vaddvq_f32(a01), s02 = vaddvq_f32(a02), s03 = vaddvq_f32(a03);
+            float s10 = vaddvq_f32(a10), s11 = vaddvq_f32(a11), s12 = vaddvq_f32(a12), s13 = vaddvq_f32(a13);
+            float s20 = vaddvq_f32(a20), s21 = vaddvq_f32(a21), s22 = vaddvq_f32(a22), s23 = vaddvq_f32(a23);
+            float s30 = vaddvq_f32(a30), s31 = vaddvq_f32(a31), s32 = vaddvq_f32(a32), s33 = vaddvq_f32(a33);
+            for (; i < K; i++) {
+                float cw0 = w0[i], cw1 = w1[i], cw2 = w2[i], cw3 = w3[i];
+                s00 += cw0 * x0[i]; s01 += cw1 * x0[i]; s02 += cw2 * x0[i]; s03 += cw3 * x0[i];
+                s10 += cw0 * x1[i]; s11 += cw1 * x1[i]; s12 += cw2 * x1[i]; s13 += cw3 * x1[i];
+                s20 += cw0 * x2[i]; s21 += cw1 * x2[i]; s22 += cw2 * x2[i]; s23 += cw3 * x2[i];
+                s30 += cw0 * x3[i]; s31 += cw1 * x3[i]; s32 += cw2 * x3[i]; s33 += cw3 * x3[i];
+            }
+            float *y0 = y_base + r;
+            float *y1 = y_base + (size_t)y_stride + r;
+            float *y2 = y_base + (size_t)2 * (size_t)y_stride + r;
+            float *y3 = y_base + (size_t)3 * (size_t)y_stride + r;
+            y0[0] = s00; y0[1] = s01; y0[2] = s02; y0[3] = s03;
+            y1[0] = s10; y1[1] = s11; y1[2] = s12; y1[3] = s13;
+            y2[0] = s20; y2[1] = s21; y2[2] = s22; y2[3] = s23;
+            y3[0] = s30; y3[1] = s31; y3[2] = s32; y3[3] = s33;
+        }
+    }
+    for (; r < N; r++) {
+        float out8[8];
+        tripi_gemm_f32_m8(w + (size_t)r * (size_t)K, x_base, K, K, tc, out8);
+        for (int t = 0; t < tc; t++) y_base[(size_t)t * (size_t)y_stride + r] = out8[t];
+    }
+#else
+    for (; r < N; r++) {
+        const float *wr = w + (size_t)r * (size_t)K;
+        for (int t = 0; t < tc; t++) {
+            const float *xt = x_base + (size_t)t * (size_t)K;
+            float s = 0.0f;
+            for (int i = 0; i < K; i++) s += wr[i] * xt[i];
+            y_base[(size_t)t * (size_t)y_stride + r] = s;
+        }
+    }
+#endif
+}
+
+static inline void v4_f32_dual_proj_task(int tid, int nt, void *p) {
+    const TriPiV4F32DualCtx *c = (const TriPiV4F32DualCtx *)p;
+    int t0, t1;
+    tripi_v4_split_range_nt(c->rt, tid, nt, c->M, 1, &t0, &t1);
+    for (int t = t0; t < t1; t += 4) {
+        const int tc = (t + 4 <= t1) ? 4 : (t1 - t);
+        const float *xb = c->x + (size_t)t * (size_t)c->K;
+        v4_f32_proj_rows_4tok(c->wa, c->NA, c->K, xb, tc, c->ya + (size_t)t * (size_t)c->ysa, c->ysa);
+        v4_f32_proj_rows_4tok(c->wb, c->NB, c->K, xb, tc, c->yb + (size_t)t * (size_t)c->ysb, c->ysb);
+    }
+}
+
+static inline void v4_f32_dual_proj_batch(
+    TriPiRuntime *rt,
+    const float *wa, const float *wb, int NA, int NB, int K, int M,
+    const float *x, float *ya, int ysa, float *yb, int ysb
+) {
+    TriPiV4F32DualCtx c = { rt, wa, wb, x, ya, yb, NA, NB, K, M, ysa, ysb };
+    if (rt && M >= 4 && tripi_runtime_get_active_threads(rt) > 1) {
+        tripi_v4_parallel(rt, v4_f32_dual_proj_task, &c);
+    } else {
+        v4_f32_dual_proj_task(0, 1, &c);
+    }
+}
+
 static inline void v4_linear_multi_batch(
     TriPiRuntime *rt, TriPiV4ActBuf *abuf,
     int n_mat, const uint8_t *const *w, float *const *y, const int *N, const int *ys,
@@ -4097,8 +4224,9 @@ static inline void v4_gdn_conv_silu_task(int tid, int nt, void *p) {
     float *st0 = c->conv_state;
     float *st1 = c->conv_state + C;
     float *st2 = c->conv_state + 2 * C;
-    for (int t = 0; t < n; t++) {
-        float *xt = c->qkv + (size_t)t * (size_t)C;
+    if (n <= 1) {
+        if (n <= 0) return;
+        float *xt = c->qkv;
 #if defined(__aarch64__)
         for (int d = d0; d < d1; d += 4) {
             float32x4_t u0 = vld1q_f32(st0 + d);
@@ -4121,6 +4249,69 @@ static inline void v4_gdn_conv_silu_task(int tid, int nt, void *p) {
             float y = u0 * w0[d] + u1 * w1[d] + u2 * w2[d] + u3 * w3[d];
             st0[d] = u1; st1[d] = u2; st2[d] = u3;
             xt[d] = tripi_silu_f32(y);
+        }
+#endif
+        return;
+    }
+    /* Register-ring channel-blocked temporal loop: holds conv history u0/u1/u2 and
+     * conv weights w0..w3 in registers across each 64-token block, eliminating ~98%
+     * of conv_state loads/stores while keeping 64B cache lines hot across 16-float strips. */
+    for (int t0 = 0; t0 < n; t0 += 64) {
+        const int t1 = (t0 + 64 < n) ? (t0 + 64) : n;
+#if defined(__aarch64__)
+        int d = d0;
+        for (; d + 8 <= d1; d += 8) {
+            float32x4_t vw0a = vld1q_f32(w0 + d),     vw0b = vld1q_f32(w0 + d + 4);
+            float32x4_t vw1a = vld1q_f32(w1 + d),     vw1b = vld1q_f32(w1 + d + 4);
+            float32x4_t vw2a = vld1q_f32(w2 + d),     vw2b = vld1q_f32(w2 + d + 4);
+            float32x4_t vw3a = vld1q_f32(w3 + d),     vw3b = vld1q_f32(w3 + d + 4);
+            float32x4_t u0a  = vld1q_f32(st0 + d),    u0b  = vld1q_f32(st0 + d + 4);
+            float32x4_t u1a  = vld1q_f32(st1 + d),    u1b  = vld1q_f32(st1 + d + 4);
+            float32x4_t u2a  = vld1q_f32(st2 + d),    u2b  = vld1q_f32(st2 + d + 4);
+            for (int t = t0; t < t1; t++) {
+                float *xd = c->qkv + (size_t)t * (size_t)C + d;
+                float32x4_t u3a = vld1q_f32(xd);
+                float32x4_t u3b = vld1q_f32(xd + 4);
+                float32x4_t ya = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(u0a, vw0a), u1a, vw1a), u2a, vw2a), u3a, vw3a);
+                float32x4_t yb = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(u0b, vw0b), u1b, vw1b), u2b, vw2b), u3b, vw3b);
+                u0a = u1a; u1a = u2a; u2a = u3a;
+                u0b = u1b; u1b = u2b; u2b = u3b;
+                vst1q_f32(xd,     tripi_silu_f32x4(ya));
+                vst1q_f32(xd + 4, tripi_silu_f32x4(yb));
+            }
+            vst1q_f32(st0 + d,     u0a); vst1q_f32(st0 + d + 4, u0b);
+            vst1q_f32(st1 + d,     u1a); vst1q_f32(st1 + d + 4, u1b);
+            vst1q_f32(st2 + d,     u2a); vst1q_f32(st2 + d + 4, u2b);
+        }
+        for (; d < d1; d += 4) {
+            float32x4_t vw0 = vld1q_f32(w0 + d), vw1 = vld1q_f32(w1 + d);
+            float32x4_t vw2 = vld1q_f32(w2 + d), vw3 = vld1q_f32(w3 + d);
+            float32x4_t u0  = vld1q_f32(st0 + d);
+            float32x4_t u1  = vld1q_f32(st1 + d);
+            float32x4_t u2  = vld1q_f32(st2 + d);
+            for (int t = t0; t < t1; t++) {
+                float *xd = c->qkv + (size_t)t * (size_t)C + d;
+                float32x4_t u3 = vld1q_f32(xd);
+                float32x4_t y  = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(u0, vw0), u1, vw1), u2, vw2), u3, vw3);
+                u0 = u1; u1 = u2; u2 = u3;
+                vst1q_f32(xd, tripi_silu_f32x4(y));
+            }
+            vst1q_f32(st0 + d, u0);
+            vst1q_f32(st1 + d, u1);
+            vst1q_f32(st2 + d, u2);
+        }
+#else
+        for (int d = d0; d < d1; d++) {
+            const float cw0 = w0[d], cw1 = w1[d], cw2 = w2[d], cw3 = w3[d];
+            float u0 = st0[d], u1 = st1[d], u2 = st2[d];
+            for (int t = t0; t < t1; t++) {
+                float *xd = c->qkv + (size_t)t * (size_t)C + d;
+                float u3 = *xd;
+                float y  = u0 * cw0 + u1 * cw1 + u2 * cw2 + u3 * cw3;
+                u0 = u1; u1 = u2; u2 = u3;
+                *xd = tripi_silu_f32(y);
+            }
+            st0[d] = u0; st1[d] = u1; st2[d] = u2;
         }
 #endif
     }

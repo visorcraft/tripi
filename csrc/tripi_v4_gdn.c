@@ -352,51 +352,114 @@ void v4_moe_int_gdn_run_conv_silu(TriPiV4Moe *m, const TriPiV4MoeLayer *L, int l
     }
 }
 
+typedef struct {
+    float *qkv;
+    float *kq_out_opt;
+    int    n, NK, DK, gdn_c;
+    float  eps;
+} V4GdnL2NormCtx;
+
+static void v4_gdn_l2norm_qk_task(int tid, int nt, void *p) {
+    const V4GdnL2NormCtx *c = (const V4GdnL2NormCtx *)p;
+    const int n = c->n, NK = c->NK, DK = c->DK, gdn_c = c->gdn_c;
+    const float eps = c->eps;
+    const int total = n * NK;
+    const int lo = (nt <= 1) ? 0 : (total * tid) / nt;
+    const int hi = (nt <= 1) ? total : (total * (tid + 1)) / nt;
+    const size_t k_off = (size_t)NK * (size_t)DK;
+    for (int idx = lo; idx < hi; idx++) {
+        const int t  = idx / NK;
+        const int hk = idx % NK;
+        float *qh = c->qkv + (size_t)t * (size_t)gdn_c + (size_t)hk * (size_t)DK;
+        float *kh = qh + k_off;
+        float sq_f = 0.0f, sk_f = 0.0f, sqk_f = 0.0f;
+        int i = 0;
+#if defined(__aarch64__)
+        float32x4_t sq0 = vdupq_n_f32(0.0f), sq1 = vdupq_n_f32(0.0f);
+        float32x4_t sk0 = vdupq_n_f32(0.0f), sk1 = vdupq_n_f32(0.0f);
+        if (c->kq_out_opt) {
+            float32x4_t sqk0 = vdupq_n_f32(0.0f), sqk1 = vdupq_n_f32(0.0f);
+            for (; i + 8 <= DK; i += 8) {
+                float32x4_t vq0 = vld1q_f32(qh + i),     vq1 = vld1q_f32(qh + i + 4);
+                float32x4_t vk0 = vld1q_f32(kh + i),     vk1 = vld1q_f32(kh + i + 4);
+                sq0  = vfmaq_f32(sq0,  vq0, vq0); sq1  = vfmaq_f32(sq1,  vq1, vq1);
+                sk0  = vfmaq_f32(sk0,  vk0, vk0); sk1  = vfmaq_f32(sk1,  vk1, vk1);
+                sqk0 = vfmaq_f32(sqk0, vq0, vk0); sqk1 = vfmaq_f32(sqk1, vq1, vk1);
+            }
+            for (; i + 4 <= DK; i += 4) {
+                float32x4_t vq0 = vld1q_f32(qh + i);
+                float32x4_t vk0 = vld1q_f32(kh + i);
+                sq0  = vfmaq_f32(sq0,  vq0, vq0);
+                sk0  = vfmaq_f32(sk0,  vk0, vk0);
+                sqk0 = vfmaq_f32(sqk0, vq0, vk0);
+            }
+            sq_f  = vaddvq_f32(vaddq_f32(sq0,  sq1));
+            sk_f  = vaddvq_f32(vaddq_f32(sk0,  sk1));
+            sqk_f = vaddvq_f32(vaddq_f32(sqk0, sqk1));
+        } else {
+            for (; i + 8 <= DK; i += 8) {
+                float32x4_t vq0 = vld1q_f32(qh + i), vq1 = vld1q_f32(qh + i + 4);
+                float32x4_t vk0 = vld1q_f32(kh + i), vk1 = vld1q_f32(kh + i + 4);
+                sq0 = vfmaq_f32(sq0, vq0, vq0); sq1 = vfmaq_f32(sq1, vq1, vq1);
+                sk0 = vfmaq_f32(sk0, vk0, vk0); sk1 = vfmaq_f32(sk1, vk1, vk1);
+            }
+            for (; i + 4 <= DK; i += 4) {
+                float32x4_t vq0 = vld1q_f32(qh + i);
+                float32x4_t vk0 = vld1q_f32(kh + i);
+                sq0 = vfmaq_f32(sq0, vq0, vq0);
+                sk0 = vfmaq_f32(sk0, vk0, vk0);
+            }
+            sq_f = vaddvq_f32(vaddq_f32(sq0, sq1));
+            sk_f = vaddvq_f32(vaddq_f32(sk0, sk1));
+        }
+#endif
+        for (; i < DK; i++) {
+            sq_f += qh[i] * qh[i];
+            sk_f += kh[i] * kh[i];
+            if (c->kq_out_opt) sqk_f += qh[i] * kh[i];
+        }
+        const float iq_s = 1.0f / sqrtf(sq_f + eps);
+        const float ik_s = 1.0f / sqrtf(sk_f + eps);
+        i = 0;
+#if defined(__aarch64__)
+        float32x4_t iq = vdupq_n_f32(iq_s);
+        float32x4_t ik = vdupq_n_f32(ik_s);
+        for (; i + 8 <= DK; i += 8) {
+            vst1q_f32(qh + i,     vmulq_f32(vld1q_f32(qh + i),     iq));
+            vst1q_f32(qh + i + 4, vmulq_f32(vld1q_f32(qh + i + 4), iq));
+            vst1q_f32(kh + i,     vmulq_f32(vld1q_f32(kh + i),     ik));
+            vst1q_f32(kh + i + 4, vmulq_f32(vld1q_f32(kh + i + 4), ik));
+        }
+        for (; i + 4 <= DK; i += 4) {
+            vst1q_f32(qh + i, vmulq_f32(vld1q_f32(qh + i), iq));
+            vst1q_f32(kh + i, vmulq_f32(vld1q_f32(kh + i), ik));
+        }
+#endif
+        for (; i < DK; i++) {
+            qh[i] *= iq_s;
+            kh[i] *= ik_s;
+        }
+        if (c->kq_out_opt) {
+            c->kq_out_opt[(size_t)idx] = sqk_f * (iq_s * ik_s);
+        }
+    }
+}
+
 void v4_moe_int_gdn_l2norm_qk(
     float *qkv, int n, int NK, int DK, int gdn_c, float eps, float *kq_out_opt
 ) {
-    for (int t = 0; t < n; t++) {
-        float *qt = qkv + (size_t)t * (size_t)gdn_c;
-        float *kt = qt + (size_t)NK * (size_t)DK;
-        for (int hk = 0; hk < NK; hk++) {
-            float *qh = qt + (size_t)hk * (size_t)DK;
-            float *kh = kt + (size_t)hk * (size_t)DK;
-            float sq_f = 0.0f, sk_f = 0.0f;
-            int i = 0;
-#if defined(__aarch64__)
-            float32x4_t sq = vdupq_n_f32(0.0f), sk = vdupq_n_f32(0.0f);
-            for (; i + 4 <= DK; i += 4) {
-                float32x4_t vq = vld1q_f32(qh + i);
-                float32x4_t vk = vld1q_f32(kh + i);
-                sq = vfmaq_f32(sq, vq, vq);
-                sk = vfmaq_f32(sk, vk, vk);
-            }
-            sq_f = vaddvq_f32(sq);
-            sk_f = vaddvq_f32(sk);
-#endif
-            for (; i < DK; i++) {
-                sq_f += qh[i] * qh[i];
-                sk_f += kh[i] * kh[i];
-            }
-            const float iq_s = 1.0f / sqrtf(sq_f + eps);
-            const float ik_s = 1.0f / sqrtf(sk_f + eps);
-            i = 0;
-#if defined(__aarch64__)
-            float32x4_t iq = vdupq_n_f32(iq_s);
-            float32x4_t ik = vdupq_n_f32(ik_s);
-            for (; i + 4 <= DK; i += 4) {
-                vst1q_f32(qh + i, vmulq_f32(vld1q_f32(qh + i), iq));
-                vst1q_f32(kh + i, vmulq_f32(vld1q_f32(kh + i), ik));
-            }
-#endif
-            for (; i < DK; i++) {
-                qh[i] *= iq_s;
-                kh[i] *= ik_s;
-            }
-            if (kq_out_opt) {
-                kq_out_opt[(size_t)t * (size_t)NK + (size_t)hk] = v4_gdn_kq(kh, qh, DK);
-            }
-        }
+    V4GdnL2NormCtx ctx = { qkv, kq_out_opt, n, NK, DK, gdn_c, eps };
+    v4_gdn_l2norm_qk_task(0, 1, &ctx);
+}
+
+void v4_moe_int_gdn_l2norm_qk_parallel(
+    TriPiRuntime *rt, float *qkv, int n, int NK, int DK, int gdn_c, float eps, float *kq_out_opt
+) {
+    V4GdnL2NormCtx ctx = { qkv, kq_out_opt, n, NK, DK, gdn_c, eps };
+    if (rt && n * NK >= 64 && tripi_runtime_get_active_threads(rt) > 1) {
+        tripi_v4_parallel(rt, v4_gdn_l2norm_qk_task, &ctx);
+    } else {
+        v4_gdn_l2norm_qk_task(0, 1, &ctx);
     }
 }
 
@@ -444,7 +507,7 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
     const TriPiV4MoeLayer *L = c->L;
     const int n = c->n, NK = c->NK, NV = c->NV, DK = c->DK, DV = c->DV, C = c->C;
     const float scale = 1.0f / sqrtf((float)DK);
-    const int rtile = (c->row_tile > 0 && n > 1 && n <= TRIPI_V4_MOE_SPEC_MAX_M && (DV & 1) == 0) ? c->row_tile : 0;
+    const int rtile = (c->row_tile > 0 && n > 1 && (DV & 1) == 0) ? c->row_tile : 0;
     float o_tmp_stk[256] __attribute__((aligned(64)));
     float *o_tmp = (DV <= 256) ? o_tmp_stk : (float *)v4_aligned_alloc((size_t)DV * sizeof(float));
     if (!o_tmp) return;
@@ -463,96 +526,166 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
             float decay_t[TRIPI_V4_MOE_SPEC_MAX_M];
             float beta_t[TRIPI_V4_MOE_SPEC_MAX_M];
             float kq_t[TRIPI_V4_MOE_SPEC_MAX_M];
-            for (int t = 0; t < n; t++) {
-                const size_t ix = (size_t)t * (size_t)NV + (size_t)hv;
-                const float alp = c->alpha[ix] + dt_b;
-                const float sp  = (alp > 20.0f) ? alp : log1pf(expf(alp));
-                decay_t[t] = expf(a_val * sp);
-                beta_t[t]  = 1.0f / (1.0f + expf(-c->beta[ix]));
-                if (c->kq_all) {
-                    kq_t[t] = c->kq_all[(size_t)t * (size_t)NK + (size_t)hk];
-                } else {
-                    const float *q = c->qkv + (size_t)t * (size_t)C + (size_t)hk * (size_t)DK;
-                    const float *k = c->qkv + (size_t)t * (size_t)C + (size_t)(NK + hk) * (size_t)DK;
-                    kq_t[t] = v4_gdn_kq(k, q, DK);
+            for (int t0 = 0; t0 < n; t0 += TRIPI_V4_MOE_SPEC_MAX_M) {
+                const int tb = (t0 + TRIPI_V4_MOE_SPEC_MAX_M <= n) ? TRIPI_V4_MOE_SPEC_MAX_M : (n - t0);
+                for (int tt = 0; tt < tb; tt++) {
+                    const int gt = t0 + tt;
+                    const size_t ix = (size_t)gt * (size_t)NV + (size_t)hv;
+                    const float alp = c->alpha[ix] + dt_b;
+                    const float sp  = (alp > 20.0f) ? alp : log1pf(expf(alp));
+                    decay_t[tt] = expf(a_val * sp);
+                    beta_t[tt]  = 1.0f / (1.0f + expf(-c->beta[ix]));
+                    if (c->kq_all) {
+                        kq_t[tt] = c->kq_all[(size_t)gt * (size_t)NK + (size_t)hk];
+                    } else {
+                        const float *q = c->qkv + (size_t)gt * (size_t)C + (size_t)hk * (size_t)DK;
+                        const float *k = c->qkv + (size_t)gt * (size_t)C + (size_t)(NK + hk) * (size_t)DK;
+                        kq_t[tt] = v4_gdn_kq(k, q, DK);
+                    }
                 }
-            }
-            for (int j0 = 0; j0 < DV; j0 += rtile) {
-                const int j1 = (j0 + rtile < DV) ? (j0 + rtile) : DV;
-                for (int t = 0; t < n; t++) {
-                    const float *S_rd = (t == 0) ? S_in0 : S_out;
-                    const float decay  = decay_t[t];
-                    const float beta_v = beta_t[t];
-                    const float kq     = kq_t[t];
-                    const float *q = c->qkv + (size_t)t * (size_t)C + (size_t)hk * (size_t)DK;
-                    const float *k = c->qkv + (size_t)t * (size_t)C + (size_t)(NK + hk) * (size_t)DK;
-                    const float *v = c->qkv + (size_t)t * (size_t)C + (size_t)(2 * NK * DK) + (size_t)hv * (size_t)DV;
-                    float *out_h   = c->out_all + (size_t)t * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                for (int j0 = 0; j0 < DV; j0 += rtile) {
+                    const int j1 = (j0 + rtile < DV) ? (j0 + rtile) : DV;
+                    for (int tt = 0; tt < tb; tt++) {
+                        const int gt = t0 + tt;
+                        const float *S_rd  = (t0 == 0 && tt == 0) ? S_in0 : S_out;
+                        const float decay  = decay_t[tt];
+                        const float beta_v = beta_t[tt];
+                        const float kq     = kq_t[tt];
+                        const float *q = c->qkv + (size_t)gt * (size_t)C + (size_t)hk * (size_t)DK;
+                        const float *k = c->qkv + (size_t)gt * (size_t)C + (size_t)(NK + hk) * (size_t)DK;
+                        const float *v = c->qkv + (size_t)gt * (size_t)C + (size_t)(2 * NK * DK) + (size_t)hv * (size_t)DV;
+                        float *out_h   = c->out_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
 #if defined(__aarch64__)
-                    const float32x4_t vdec = vdupq_n_f32(decay);
-                    for (int j = j0; j < j1; j += 2) {
-                        const float *sr0 = S_rd  + (size_t)j * (size_t)DK;
-                        const float *sr1 = sr0   + DK;
-                        float       *sw0 = S_out + (size_t)j * (size_t)DK;
-                        float       *sw1 = sw0   + DK;
-                        float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
-                        float32x4_t sk1 = vdupq_n_f32(0.0f), sq1 = vdupq_n_f32(0.0f);
-                        int i = 0;
-                        for (; i + 4 <= DK; i += 4) {
-                            float32x4_t vk = vld1q_f32(k + i);
-                            float32x4_t vq = vld1q_f32(q + i);
-                            float32x4_t s0 = vld1q_f32(sr0 + i);
-                            float32x4_t s1 = vld1q_f32(sr1 + i);
-                            sk0 = vfmaq_f32(sk0, s0, vk);
-                            sq0 = vfmaq_f32(sq0, s0, vq);
-                            sk1 = vfmaq_f32(sk1, s1, vk);
-                            sq1 = vfmaq_f32(sq1, s1, vq);
+                        const float32x4_t vdec = vdupq_n_f32(decay);
+                        int j = j0;
+                        for (; j + 4 <= j1; j += 4) {
+                            const float *sr0 = S_rd  + (size_t)j * (size_t)DK;
+                            const float *sr1 = sr0   + DK;
+                            const float *sr2 = sr1   + DK;
+                            const float *sr3 = sr2   + DK;
+                            float       *sw0 = S_out + (size_t)j * (size_t)DK;
+                            float       *sw1 = sw0   + DK;
+                            float       *sw2 = sw1   + DK;
+                            float       *sw3 = sw2   + DK;
+                            float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
+                            float32x4_t sk1 = vdupq_n_f32(0.0f), sq1 = vdupq_n_f32(0.0f);
+                            float32x4_t sk2 = vdupq_n_f32(0.0f), sq2 = vdupq_n_f32(0.0f);
+                            float32x4_t sk3 = vdupq_n_f32(0.0f), sq3 = vdupq_n_f32(0.0f);
+                            int i = 0;
+                            for (; i + 4 <= DK; i += 4) {
+                                float32x4_t vk = vld1q_f32(k + i);
+                                float32x4_t vq = vld1q_f32(q + i);
+                                float32x4_t s0 = vld1q_f32(sr0 + i);
+                                float32x4_t s1 = vld1q_f32(sr1 + i);
+                                float32x4_t s2 = vld1q_f32(sr2 + i);
+                                float32x4_t s3 = vld1q_f32(sr3 + i);
+                                sk0 = vfmaq_f32(sk0, s0, vk); sq0 = vfmaq_f32(sq0, s0, vq);
+                                sk1 = vfmaq_f32(sk1, s1, vk); sq1 = vfmaq_f32(sq1, s1, vq);
+                                sk2 = vfmaq_f32(sk2, s2, vk); sq2 = vfmaq_f32(sq2, s2, vq);
+                                sk3 = vfmaq_f32(sk3, s3, vk); sq3 = vfmaq_f32(sq3, s3, vq);
+                            }
+                            float fsk0 = vaddvq_f32(sk0), fsq0 = vaddvq_f32(sq0);
+                            float fsk1 = vaddvq_f32(sk1), fsq1 = vaddvq_f32(sq1);
+                            float fsk2 = vaddvq_f32(sk2), fsq2 = vaddvq_f32(sq2);
+                            float fsk3 = vaddvq_f32(sk3), fsq3 = vaddvq_f32(sq3);
+                            for (; i < DK; i++) {
+                                fsk0 += sr0[i] * k[i]; fsq0 += sr0[i] * q[i];
+                                fsk1 += sr1[i] * k[i]; fsq1 += sr1[i] * q[i];
+                                fsk2 += sr2[i] * k[i]; fsq2 += sr2[i] * q[i];
+                                fsk3 += sr3[i] * k[i]; fsq3 += sr3[i] * q[i];
+                            }
+                            const float d0 = (v[j]     - decay * fsk0) * beta_v;
+                            const float d1 = (v[j + 1] - decay * fsk1) * beta_v;
+                            const float d2 = (v[j + 2] - decay * fsk2) * beta_v;
+                            const float d3 = (v[j + 3] - decay * fsk3) * beta_v;
+                            out_h[j]     = (decay * fsq0 + d0 * kq) * scale;
+                            out_h[j + 1] = (decay * fsq1 + d1 * kq) * scale;
+                            out_h[j + 2] = (decay * fsq2 + d2 * kq) * scale;
+                            out_h[j + 3] = (decay * fsq3 + d3 * kq) * scale;
+                            const float32x4_t vd0 = vdupq_n_f32(d0);
+                            const float32x4_t vd1 = vdupq_n_f32(d1);
+                            const float32x4_t vd2 = vdupq_n_f32(d2);
+                            const float32x4_t vd3 = vdupq_n_f32(d3);
+                            i = 0;
+                            for (; i + 4 <= DK; i += 4) {
+                                float32x4_t vk = vld1q_f32(k + i);
+                                vst1q_f32(sw0 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr0 + i), vdec), vd0, vk));
+                                vst1q_f32(sw1 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr1 + i), vdec), vd1, vk));
+                                vst1q_f32(sw2 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr2 + i), vdec), vd2, vk));
+                                vst1q_f32(sw3 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr3 + i), vdec), vd3, vk));
+                            }
+                            for (; i < DK; i++) {
+                                sw0[i] = sr0[i] * decay + d0 * k[i];
+                                sw1[i] = sr1[i] * decay + d1 * k[i];
+                                sw2[i] = sr2[i] * decay + d2 * k[i];
+                                sw3[i] = sr3[i] * decay + d3 * k[i];
+                            }
                         }
-                        float fsk0 = vaddvq_f32(sk0), fsq0 = vaddvq_f32(sq0);
-                        float fsk1 = vaddvq_f32(sk1), fsq1 = vaddvq_f32(sq1);
-                        for (; i < DK; i++) {
-                            fsk0 += sr0[i] * k[i]; fsq0 += sr0[i] * q[i];
-                            fsk1 += sr1[i] * k[i]; fsq1 += sr1[i] * q[i];
+                        for (; j + 2 <= j1; j += 2) {
+                            const float *sr0 = S_rd  + (size_t)j * (size_t)DK;
+                            const float *sr1 = sr0   + DK;
+                            float       *sw0 = S_out + (size_t)j * (size_t)DK;
+                            float       *sw1 = sw0   + DK;
+                            float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
+                            float32x4_t sk1 = vdupq_n_f32(0.0f), sq1 = vdupq_n_f32(0.0f);
+                            int i = 0;
+                            for (; i + 4 <= DK; i += 4) {
+                                float32x4_t vk = vld1q_f32(k + i);
+                                float32x4_t vq = vld1q_f32(q + i);
+                                float32x4_t s0 = vld1q_f32(sr0 + i);
+                                float32x4_t s1 = vld1q_f32(sr1 + i);
+                                sk0 = vfmaq_f32(sk0, s0, vk);
+                                sq0 = vfmaq_f32(sq0, s0, vq);
+                                sk1 = vfmaq_f32(sk1, s1, vk);
+                                sq1 = vfmaq_f32(sq1, s1, vq);
+                            }
+                            float fsk0 = vaddvq_f32(sk0), fsq0 = vaddvq_f32(sq0);
+                            float fsk1 = vaddvq_f32(sk1), fsq1 = vaddvq_f32(sq1);
+                            for (; i < DK; i++) {
+                                fsk0 += sr0[i] * k[i]; fsq0 += sr0[i] * q[i];
+                                fsk1 += sr1[i] * k[i]; fsq1 += sr1[i] * q[i];
+                            }
+                            const float d0 = (v[j]     - decay * fsk0) * beta_v;
+                            const float d1 = (v[j + 1] - decay * fsk1) * beta_v;
+                            out_h[j]     = (decay * fsq0 + d0 * kq) * scale;
+                            out_h[j + 1] = (decay * fsq1 + d1 * kq) * scale;
+                            const float32x4_t vd0 = vdupq_n_f32(d0);
+                            const float32x4_t vd1 = vdupq_n_f32(d1);
+                            i = 0;
+                            for (; i + 4 <= DK; i += 4) {
+                                float32x4_t vk = vld1q_f32(k + i);
+                                vst1q_f32(sw0 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr0 + i), vdec), vd0, vk));
+                                vst1q_f32(sw1 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr1 + i), vdec), vd1, vk));
+                            }
+                            for (; i < DK; i++) {
+                                sw0[i] = sr0[i] * decay + d0 * k[i];
+                                sw1[i] = sr1[i] * decay + d1 * k[i];
+                            }
                         }
-                        const float d0 = (v[j]     - decay * fsk0) * beta_v;
-                        const float d1 = (v[j + 1] - decay * fsk1) * beta_v;
-                        out_h[j]     = (decay * fsq0 + d0 * kq) * scale;
-                        out_h[j + 1] = (decay * fsq1 + d1 * kq) * scale;
-                        const float32x4_t vd0 = vdupq_n_f32(d0);
-                        const float32x4_t vd1 = vdupq_n_f32(d1);
-                        i = 0;
-                        for (; i + 4 <= DK; i += 4) {
-                            float32x4_t vk = vld1q_f32(k + i);
-                            vst1q_f32(sw0 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr0 + i), vdec), vd0, vk));
-                            vst1q_f32(sw1 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr1 + i), vdec), vd1, vk));
-                        }
-                        for (; i < DK; i++) {
-                            sw0[i] = sr0[i] * decay + d0 * k[i];
-                            sw1[i] = sr1[i] * decay + d1 * k[i];
-                        }
-                    }
 #else
-                    for (int j = j0; j < j1; j++) {
-                        const float *sr = S_rd  + (size_t)j * (size_t)DK;
-                        float       *sw = S_out + (size_t)j * (size_t)DK;
-                        float sk = 0.0f, sq = 0.0f;
-                        for (int i = 0; i < DK; i++) {
-                            sk += sr[i] * k[i];
-                            sq += sr[i] * q[i];
+                        for (int j = j0; j < j1; j++) {
+                            const float *sr = S_rd  + (size_t)j * (size_t)DK;
+                            float       *sw = S_out + (size_t)j * (size_t)DK;
+                            float sk = 0.0f, sq = 0.0f;
+                            for (int i = 0; i < DK; i++) {
+                                sk += sr[i] * k[i];
+                                sq += sr[i] * q[i];
+                            }
+                            const float dj = (v[j] - decay * sk) * beta_v;
+                            out_h[j] = (decay * sq + dj * kq) * scale;
+                            for (int i = 0; i < DK; i++) sw[i] = sr[i] * decay + dj * k[i];
                         }
-                        const float dj = (v[j] - decay * sk) * beta_v;
-                        out_h[j] = (decay * sq + dj * kq) * scale;
-                        for (int i = 0; i < DK; i++) sw[i] = sr[i] * decay + dj * k[i];
-                    }
 #endif
+                    }
                 }
-            }
-            for (int t = 0; t < n; t++) {
-                float *out_h = c->out_all + (size_t)t * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
-                v4_rmsnorm(out_h, L->ssm_norm, DV, c->eps, out_h);
-                if (c->z_all) {
-                    const float *z = c->z_all + (size_t)t * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
-                    v4_gdn_gate_range(out_h, z, DV);
+                for (int tt = 0; tt < tb; tt++) {
+                    const int gt = t0 + tt;
+                    float *out_h = c->out_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                    v4_rmsnorm(out_h, L->ssm_norm, DV, c->eps, out_h);
+                    if (c->z_all) {
+                        const float *z = c->z_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                        v4_gdn_gate_range(out_h, z, DV);
+                    }
                 }
             }
             continue;

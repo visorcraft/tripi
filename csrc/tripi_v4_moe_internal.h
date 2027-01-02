@@ -488,6 +488,9 @@ void v4_moe_int_gdn_run_conv_silu(TriPiV4Moe *m, const TriPiV4MoeLayer *L, int l
 void v4_moe_int_gdn_l2norm_qk(
     float *qkv, int n, int NK, int DK, int gdn_c, float eps, float *kq_out_opt
 );
+void v4_moe_int_gdn_l2norm_qk_parallel(
+    TriPiRuntime *rt, float *qkv, int n, int NK, int DK, int gdn_c, float eps, float *kq_out_opt
+);
 void v4_moe_int_gdn_gate_parallel(TriPiV4Moe *m, float *out, const float *z, int count);
 void v4_moe_int_gdn_run_recurrence_impl(
     TriPiV4Moe *m, const TriPiV4MoeLayer *L, int layer, int n,

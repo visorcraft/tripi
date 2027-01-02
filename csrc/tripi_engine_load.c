@@ -1068,11 +1068,39 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
 
     const TriPiGgufKv *kv_swa_pat = (is_lfm3 || is_muse_glimmer) ? tripi_gguf_arch_kv(g, "attention.sliding_window_pattern") : NULL;
     const char *q35_pa = getenv("TRIPI_QWEN35_PACK_ATTN");
+    const char *q35_pf = getenv("TRIPI_QWEN35_PACK_FFN");
     bool q35_auto_pa = (strcmp(arch, "qwen35") == 0 && eng->plan.mem.file_map_bytes > 0 &&
                         eng->plan.mem.file_map_bytes <= (4ULL << 30));
     bool do_pack_attn = (eng->cfg.pack_attn >= 0) ? (eng->cfg.pack_attn != 0) :
                         (q35_pa && q35_pa[0] ? (atoi(q35_pa) != 0) :
                          ((strcmp(arch, "qwen35") != 0 && !is_quokka && !is_muse_glimmer) || q35_auto_pa));
+    /* Lossless prefill-only Q8_I8MM4 dense FFN packing for qwen35 (raw Q8_0 decode untouched).
+     * Capped at <= 2 GiB packed FFN bytes and <= 25% of MemAvailable so 9B/27B models never blow RAM. */
+    bool q35_pack_ffn_q8_only = false;
+    bool q35_pack_ffn_any     = false;
+    if (strcmp(arch, "qwen35") == 0 && leading_dense > 0) {
+        if (q35_pf && q35_pf[0]) {
+            if (atoi(q35_pf) != 0) {
+                q35_pack_ffn_any = true;
+            }
+        } else if (do_pack_attn) {
+            uint64_t q8_ffn_bytes = 0;
+            for (int l = 0; l < leading_dense && l < nl; l++) {
+                const TriPiGgufTensor *tg = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_gate.weight", l);
+                const TriPiGgufTensor *tu = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_up.weight", l);
+                const TriPiGgufTensor *td = tripi_gguf_find_tensor_fmt(g, "blk.%d.ffn_down.weight", l);
+                int32_t fmt_tmp = 0;
+                if (tg && tg->ggml_type == 8) q8_ffn_bytes += (uint64_t)pack_mat_calc_bytes(8, (int)tg->dims[1], (int)tg->dims[0], &fmt_tmp);
+                if (tu && tu->ggml_type == 8) q8_ffn_bytes += (uint64_t)pack_mat_calc_bytes(8, (int)tu->dims[1], (int)tu->dims[0], &fmt_tmp);
+                if (td && td->ggml_type == 8) q8_ffn_bytes += (uint64_t)pack_mat_calc_bytes(8, (int)td->dims[1], (int)td->dims[0], &fmt_tmp);
+            }
+            uint64_t mem_avail = read_mem_available_bytes();
+            if (q8_ffn_bytes > 0 && q8_ffn_bytes <= (2ULL << 30) &&
+                (mem_avail == 0 || q8_ffn_bytes <= mem_avail / 4ULL)) {
+                q35_pack_ffn_q8_only = true;
+            }
+        }
+    }
     bool do_pack_experts = (eng->cfg.pack_experts >= 0) ? (eng->cfg.pack_experts != 0) : (strcmp(arch, "lfm2moe") == 0);
     eng->leading_dense   = leading_dense;
     bool pack_q3k        = (strcmp(arch, "smallthinker") == 0);
@@ -1293,10 +1321,15 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
             MAYBE_ADD_TQ1(tg, &L->wgate_exps, &L->tgate);
             MAYBE_ADD_TQ1(tu, &L->wup_exps,   &L->tup);
             MAYBE_ADD_TQ1(td, &L->wdown_exps, &L->tdown);
-            if (do_pack_attn && strcmp(arch, "qwen35") != 0 && !is_quokka && !is_muse_glimmer) {
+            if ((do_pack_attn && strcmp(arch, "qwen35") != 0 && !is_quokka && !is_muse_glimmer) ||
+                q35_pack_ffn_any) {
                 if (tg->ggml_type != 29) pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], 1, 0, &L->wgate_pf_exps, &L->tgate_pf, NULL);
                 if (tu->ggml_type != 29) pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], 1, 0, &L->wup_pf_exps,   &L->tup_pf,   NULL);
                 if (td->ggml_type != 29) pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], 1, 0, &L->wdown_pf_exps, &L->tdown_pf, NULL);
+            } else if (q35_pack_ffn_q8_only) {
+                if (tg->ggml_type == 8) pack_batch_add(&pbatch, tg->ggml_type, tg->ptr, (int)tg->dims[1], (int)tg->dims[0], 1, 0, &L->wgate_pf_exps, &L->tgate_pf, NULL);
+                if (tu->ggml_type == 8) pack_batch_add(&pbatch, tu->ggml_type, tu->ptr, (int)tu->dims[1], (int)tu->dims[0], 1, 0, &L->wup_pf_exps,   &L->tup_pf,   NULL);
+                if (td->ggml_type == 8) pack_batch_add(&pbatch, td->ggml_type, td->ptr, (int)td->dims[1], (int)td->dims[0], 1, 0, &L->wdown_pf_exps, &L->tdown_pf, NULL);
             }
             L->ff_exp = dense_ff;
         } else {

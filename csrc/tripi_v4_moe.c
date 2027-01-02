@@ -3017,6 +3017,126 @@ void tripi_v4_moe_run_experts_batch(
  * 6. Attention / Mixer Execution, Single-Layer Runner & NVMe Streaming
  * ============================================================================ */
 
+static inline int v4_kv_chunk_is_disjoint(int pos0, int n, int rcap, int rsinks) {
+    if (n <= 1 || rcap <= 0) return 1;
+    const int ring_len = rcap - rsinks;
+    if (ring_len <= 0) return 1;
+    const int first_ring = (pos0 < rsinks) ? rsinks : pos0;
+    const int n_ring = (pos0 + n > first_ring) ? (pos0 + n - first_ring) : 0;
+    return (n_ring <= ring_len);
+}
+
+typedef struct {
+    const float *qg_buf;
+    float       *q_buf;
+    float       *gdn_z;
+    int          n, NH, HD, q_dim;
+} V4AttnQgSplitCtx;
+
+static void v4_attn_qg_split_task(int tid, int nt, void *p) {
+    const V4AttnQgSplitCtx *c = (const V4AttnQgSplitCtx *)p;
+    const int t0 = (nt <= 1) ? 0 : (c->n * tid) / nt;
+    const int t1 = (nt <= 1) ? c->n : (c->n * (tid + 1)) / nt;
+    const int NH = c->NH, HD = c->HD, q_dim = c->q_dim;
+    for (int t = t0; t < t1; t++) {
+        const float *qg = c->qg_buf + (size_t)t * (size_t)(2 * q_dim);
+        float *qt = c->q_buf + (size_t)t * (size_t)q_dim;
+        float *gt = c->gdn_z + (size_t)t * (size_t)q_dim;
+        for (int h = 0; h < NH; h++) {
+            memcpy(qt + (size_t)h * (size_t)HD, qg + (size_t)h * (size_t)(2 * HD),      (size_t)HD * sizeof(float));
+            memcpy(gt + (size_t)h * (size_t)HD, qg + (size_t)h * (size_t)(2 * HD) + HD, (size_t)HD * sizeof(float));
+        }
+    }
+}
+
+typedef struct {
+    const TriPiV4Moe      *m;
+    const TriPiV4MoeLayer *L;
+    const float           *rc;
+    const float           *rs;
+    uint8_t               *k_cache;
+    uint8_t               *v_cache;
+    int                    n, pos0, NH, NKV, HD, q_dim, kv_dim, rcap, rsinks, kv_type;
+    int                    fuse_qg_split;
+} V4AttnQkRopeKvCtx;
+
+static void v4_attn_qk_rope_kv_task(int tid, int nt, void *p) {
+    const V4AttnQkRopeKvCtx *c = (const V4AttnQkRopeKvCtx *)p;
+    const TriPiV4Moe *m = c->m;
+    const TriPiV4MoeSpec *s = &m->spec;
+    const TriPiV4MoeLayer *L = c->L;
+    const int t0 = (nt <= 1) ? 0 : (c->n * tid) / nt;
+    const int t1 = (nt <= 1) ? c->n : (c->n * (tid + 1)) / nt;
+    const int NH = c->NH, NKV = c->NKV, HD = c->HD;
+    const int q_dim = c->q_dim, kv_dim = c->kv_dim;
+    for (int t = t0; t < t1; t++) {
+        float *qt = m->q_buf + (size_t)t * (size_t)q_dim;
+        float *kt = m->k_buf + (size_t)t * (size_t)kv_dim;
+        float *vt = m->v_buf + (size_t)t * (size_t)kv_dim;
+        if (c->fuse_qg_split) {
+            const float *qg = m->qg_buf + (size_t)t * (size_t)(2 * q_dim);
+            float *gt = m->gdn_z + (size_t)t * (size_t)q_dim;
+            for (int h = 0; h < NH; h++) {
+                memcpy(qt + (size_t)h * (size_t)HD, qg + (size_t)h * (size_t)(2 * HD),      (size_t)HD * sizeof(float));
+                memcpy(gt + (size_t)h * (size_t)HD, qg + (size_t)h * (size_t)(2 * HD) + HD, (size_t)HD * sizeof(float));
+            }
+        }
+        if (L->q_norm) {
+            for (int h = 0; h < NH; h++) {
+                v4_rmsnorm(qt + (size_t)h * (size_t)HD, L->q_norm, HD, s->eps, qt + (size_t)h * (size_t)HD);
+            }
+        }
+        if (L->k_norm) {
+            for (int h = 0; h < NKV; h++) {
+                v4_rmsnorm(kt + (size_t)h * (size_t)HD, L->k_norm, HD, s->eps, kt + (size_t)h * (size_t)HD);
+            }
+        }
+        if (L->use_rope) {
+            const int rpos = v4_moe_ss_rope_pos(m, c->pos0, t);
+            v4_moe_apply_rope_token(m, qt, NH,  HD, s->rope_dim, rpos, s->rope_type, c->rc, c->rs);
+            v4_moe_apply_rope_token(m, kt, NKV, HD, s->rope_dim, rpos, s->rope_type, c->rc, c->rs);
+        }
+        const int pk = v4_kv_phys_pos(c->pos0 + t, c->rcap, c->rsinks);
+        v4_kv_store_row(c->k_cache, c->v_cache, pk, kt, vt, NKV, HD, c->kv_type);
+    }
+}
+
+typedef struct {
+    const TriPiRuntime *rt;
+    float              *attn_buf;
+    const float        *gate_buf;
+    int                 total;
+    int                 mode; /* 0 = elemwise sigmoid, 1 = per-head scalar sigmoid */
+    int                 n, NH, HD, q_dim;
+} V4AttnGateCtx;
+
+static void v4_attn_gate_task(int tid, int nt, void *p) {
+    const V4AttnGateCtx *c = (const V4AttnGateCtx *)p;
+    if (c->mode == 1) {
+        const int t0 = (nt <= 1) ? 0 : (c->n * tid) / nt;
+        const int t1 = (nt <= 1) ? c->n : (c->n * (tid + 1)) / nt;
+        for (int t = t0; t < t1; t++) {
+            const float *gt = c->gate_buf + (size_t)t * (size_t)c->NH;
+            float *at = c->attn_buf + (size_t)t * (size_t)c->q_dim;
+            for (int h = 0; h < c->NH; h++) {
+                float sig = 1.0f / (1.0f + expf(-gt[h]));
+                v4_scale_f32_vec(at + (size_t)h * (size_t)c->HD, sig, c->HD);
+            }
+        }
+        return;
+    }
+    int lo, hi;
+    tripi_v4_split_range_nt(c->rt, tid, nt, c->total, 4, &lo, &hi);
+    int i = lo;
+#if defined(__aarch64__)
+    for (; i + 4 <= hi; i += 4) {
+        float32x4_t sig = tripi_sigmoid_f32x4(vld1q_f32(c->gate_buf + i));
+        vst1q_f32(c->attn_buf + i, vmulq_f32(vld1q_f32(c->attn_buf + i), sig));
+    }
+#endif
+    for (; i < hi; i++) c->attn_buf[i] *= tripi_sigmoid_f32(c->gate_buf[i]);
+}
+
 static void v4_moe_run_layer_attn_ex(
     TriPiV4Moe *m, int l, int n, int pos0, const int32_t *early_top_ids
 ) {
@@ -3079,12 +3199,17 @@ static void v4_moe_run_layer_attn_ex(
             v4_linear_batch(m->rt, &m->abuf, wqkv, tqkv, gdn_c, H, n, h_qkv, m->gdn_qkv, gdn_c);
             v4_linear_batch(m->rt, &m->abuf, wz,   tz,   gdn_z, H, n, h_z,   m->gdn_z,   gdn_z);
         }
-        if (L->t_alpha == L->t_beta && n == 1) {
+        if (L->t_alpha == TRIPI_GGML_F32 && L->t_beta == TRIPI_GGML_F32 && n > 1) {
+            v4_f32_dual_proj_batch(
+                m->rt, (const float *)L->ssm_alpha_w, (const float *)L->ssm_beta_w,
+                NV, NV, H, n, m->h_buf, m->gdn_alpha, NV, m->gdn_beta, NV
+            );
+        } else if (L->t_alpha == L->t_beta) {
             const uint8_t *ws[2] = { L->ssm_alpha_w, L->ssm_beta_w };
             float         *ys[2] = { m->gdn_alpha, m->gdn_beta };
             const int      ns[2] = { NV, NV };
             const int      ss[2] = { NV, NV };
-            v4_linear_multi_batch(m->rt, &m->abuf, 2, ws, ys, ns, ss, L->t_alpha, H, 1, m->h_buf);
+            v4_linear_multi_batch(m->rt, &m->abuf, 2, ws, ys, ns, ss, L->t_alpha, H, n, m->h_buf);
         } else {
             v4_linear_batch(m->rt, &m->abuf, L->ssm_alpha_w, L->t_alpha, NV, H, n, m->h_buf, m->gdn_alpha, NV);
             v4_linear_batch(m->rt, &m->abuf, L->ssm_beta_w,  L->t_beta,  NV, H, n, m->h_buf, m->gdn_beta,  NV);
@@ -3099,7 +3224,8 @@ static void v4_moe_run_layer_attn_ex(
         }
 
         v4_moe_int_gdn_run_conv_silu(m, L, l, n, gdn_c);
-        v4_moe_int_gdn_l2norm_qk(m->gdn_qkv, n, NK, DK, gdn_c, s->eps, NULL);
+        const int share_kq = (NK <= H && n <= m->max_pf);
+        v4_moe_int_gdn_l2norm_qk_parallel(m->rt, m->gdn_qkv, n, NK, DK, gdn_c, s->eps, share_kq ? m->o_buf : NULL);
 
         if (m->spec_capture && n <= m->spec_cap && m->spec_gdn_qkv && m->spec_gdn_qkv[l]) {
             memcpy(m->spec_gdn_qkv[l],   m->gdn_qkv,   (size_t)n * (size_t)gdn_c * sizeof(float));
@@ -3107,7 +3233,7 @@ static void v4_moe_run_layer_attn_ex(
             memcpy(m->spec_gdn_beta[l],  m->gdn_beta,  (size_t)n * (size_t)NV    * sizeof(float));
         }
 
-        v4_moe_int_gdn_run_recurrence(m, L, l, n, NK, NV, DK, DV, gdn_c);
+        v4_moe_int_gdn_run_recurrence_impl(m, L, l, n, NK, NV, DK, DV, gdn_c, 0, share_kq ? m->o_buf : NULL);
 
         const float *o_in = m->gdn_out;
         if (lmask & TRIPI_V4_HDMD_WO) {
@@ -3133,11 +3259,15 @@ static void v4_moe_run_layer_attn_ex(
             h_rot = m->hdmd_buf;
         }
         int kv_done = 0;
+        int fuse_qg_split = 0;
+        const int hq_bit = (lmask & TRIPI_V4_HDMD_WQ) != 0;
+        const int hk_bit = (lmask & TRIPI_V4_HDMD_WK) != 0;
+        const int hv_bit = (lmask & TRIPI_V4_HDMD_WV) != 0;
         if (s->attn_q_gated == 3 && L->wattn_gate) {
             const uint8_t *wg_a = (n > 1 && L->wattn_gate_pf) ? L->wattn_gate_pf : L->wattn_gate;
             const int      tg_a = (n > 1 && L->wattn_gate_pf) ? L->tattn_gate_pf : L->tattn_gate;
-            v4_linear_batch(m->rt, &m->abuf, wq,   tq,   q_dim, H, n, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, m->q_buf, q_dim);
-            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, H, n, m->q_buf, q_dim);
+            v4_linear_batch(m->rt, &m->abuf, wq,   tq,   q_dim, H, n, hq_bit ? h_rot : m->h_buf, m->q_buf, q_dim);
+            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, hq_bit ? h_rot : m->h_buf, H, n, m->q_buf, q_dim);
             v4_linear_batch(m->rt, &m->abuf, wg_a, tg_a, NH,    H, n, m->h_buf, m->gdn_z, NH);
             v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_ATTN_GATE, m->h_buf, H, n, m->gdn_z, NH);
         } else if (s->attn_q_gated == 2 && L->wattn_gate) {
@@ -3152,43 +3282,62 @@ static void v4_moe_run_layer_attn_ex(
                 v4_linear_multi_batch(m->rt, &m->abuf, 4, ws, ys, ns, ss, tq, H, n, m->h_buf);
                 kv_done = 1;
             } else {
-                v4_linear_batch(m->rt, &m->abuf, wq,   tq,   q_dim, H, n, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, m->q_buf, q_dim);
+                v4_linear_batch(m->rt, &m->abuf, wq,   tq,   q_dim, H, n, hq_bit ? h_rot : m->h_buf, m->q_buf, q_dim);
                 v4_linear_batch(m->rt, &m->abuf, wg_a, tg_a, q_dim, H, n, m->h_buf, m->gdn_z, q_dim);
             }
-            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, H, n, m->q_buf, q_dim);
+            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, hq_bit ? h_rot : m->h_buf, H, n, m->q_buf, q_dim);
             v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_ATTN_GATE, m->h_buf, H, n, m->gdn_z, q_dim);
         } else if (s->attn_q_gated == 1) {
-            v4_linear_batch(m->rt, &m->abuf, wq, tq, 2 * q_dim, H, n, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, m->qg_buf, 2 * q_dim);
-            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, H, n, m->qg_buf, 2 * q_dim);
-            for (int t = 0; t < n; t++) {
-                const float *qg = m->qg_buf + (size_t)t * (size_t)(2 * q_dim);
-                float *qt = m->q_buf + (size_t)t * (size_t)q_dim;
-                float *gt = m->gdn_z + (size_t)t * (size_t)q_dim;
-                for (int h = 0; h < NH; h++) {
-                    memcpy(qt + (size_t)h * (size_t)HD, qg + (size_t)h * (size_t)(2 * HD),      (size_t)HD * sizeof(float));
-                    memcpy(gt + (size_t)h * (size_t)HD, qg + (size_t)h * (size_t)(2 * HD) + HD, (size_t)HD * sizeof(float));
+            if (tq == tk && tk == tv && hq_bit == hk_bit && hk_bit == hv_bit &&
+                !(tq == TRIPI_GGML_PQ2_0 && n == 48 && m->env_pq48_block > 0)) {
+                const uint8_t *ws[3] = { wq, wk, wv };
+                float         *ys[3] = { m->qg_buf, m->k_buf, m->v_buf };
+                const int      ns[3] = { 2 * q_dim, kv_dim, kv_dim };
+                const int      ss[3] = { 2 * q_dim, kv_dim, kv_dim };
+                v4_linear_multi_batch(m->rt, &m->abuf, 3, ws, ys, ns, ss, tq, H, n, hq_bit ? h_rot : m->h_buf);
+                kv_done = 1;
+            } else {
+                v4_linear_batch(m->rt, &m->abuf, wq, tq, 2 * q_dim, H, n, hq_bit ? h_rot : m->h_buf, m->qg_buf, 2 * q_dim);
+            }
+            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, hq_bit ? h_rot : m->h_buf, H, n, m->qg_buf, 2 * q_dim);
+            if (v4_lora_rt_has(&m->lora, l_w, TRIPI_LORA_QKV)) {
+                V4AttnQgSplitCtx sc = { m->qg_buf, m->q_buf, m->gdn_z, n, NH, HD, q_dim };
+                if (n >= 4 && tripi_runtime_get_active_threads(m->rt) > 1) {
+                    tripi_v4_parallel(m->rt, v4_attn_qg_split_task, &sc);
+                } else {
+                    v4_attn_qg_split_task(0, 1, &sc);
                 }
+            } else {
+                fuse_qg_split = 1;
             }
         } else {
-            v4_linear_batch(m->rt, &m->abuf, wq, tq, q_dim, H, n, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, m->q_buf, q_dim);
-            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, (lmask & TRIPI_V4_HDMD_WQ) ? h_rot : m->h_buf, H, n, m->q_buf, q_dim);
+            if (tq == tk && tk == tv && hq_bit == hk_bit && hk_bit == hv_bit &&
+                !(tq == TRIPI_GGML_PQ2_0 && n == 48 && m->env_pq48_block > 0)) {
+                const uint8_t *ws[3] = { wq, wk, wv };
+                float         *ys[3] = { m->q_buf, m->k_buf, m->v_buf };
+                const int      ns[3] = { q_dim, kv_dim, kv_dim };
+                const int      ss[3] = { q_dim, kv_dim, kv_dim };
+                v4_linear_multi_batch(m->rt, &m->abuf, 3, ws, ys, ns, ss, tq, H, n, hq_bit ? h_rot : m->h_buf);
+                kv_done = 1;
+            } else {
+                v4_linear_batch(m->rt, &m->abuf, wq, tq, q_dim, H, n, hq_bit ? h_rot : m->h_buf, m->q_buf, q_dim);
+            }
+            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_Q, hq_bit ? h_rot : m->h_buf, H, n, m->q_buf, q_dim);
         }
         if (!kv_done) {
-            const int hk = (lmask & TRIPI_V4_HDMD_WK) != 0;
-            const int hv = (lmask & TRIPI_V4_HDMD_WV) != 0;
-            if (tk == tv && hk == hv) {
+            if (tk == tv && hk_bit == hv_bit) {
                 const uint8_t *ws[2] = { wk, wv };
                 float         *ys[2] = { m->k_buf, m->v_buf };
                 const int      ns[2] = { kv_dim, kv_dim };
                 const int      ss[2] = { kv_dim, kv_dim };
-                v4_linear_multi_batch(m->rt, &m->abuf, 2, ws, ys, ns, ss, tk, H, n, hk ? h_rot : m->h_buf);
+                v4_linear_multi_batch(m->rt, &m->abuf, 2, ws, ys, ns, ss, tk, H, n, hk_bit ? h_rot : m->h_buf);
             } else {
-                v4_linear_batch(m->rt, &m->abuf, wk, tk, kv_dim, H, n, hk ? h_rot : m->h_buf, m->k_buf, kv_dim);
-                v4_linear_batch(m->rt, &m->abuf, wv, tv, kv_dim, H, n, hv ? h_rot : m->h_buf, m->v_buf, kv_dim);
+                v4_linear_batch(m->rt, &m->abuf, wk, tk, kv_dim, H, n, hk_bit ? h_rot : m->h_buf, m->k_buf, kv_dim);
+                v4_linear_batch(m->rt, &m->abuf, wv, tv, kv_dim, H, n, hv_bit ? h_rot : m->h_buf, m->v_buf, kv_dim);
             }
         }
-        v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_K, (lmask & TRIPI_V4_HDMD_WK) ? h_rot : m->h_buf, H, n, m->k_buf, kv_dim);
-        v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_V, (lmask & TRIPI_V4_HDMD_WV) ? h_rot : m->h_buf, H, n, m->v_buf, kv_dim);
+        v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_K, hk_bit ? h_rot : m->h_buf, H, n, m->k_buf, kv_dim);
+        v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_V, hv_bit ? h_rot : m->h_buf, H, n, m->v_buf, kv_dim);
         v4_lora_rt_apply_split3(m->rt, &m->abuf, &m->lora, l_w, TRIPI_LORA_QKV, m->h_buf, H, n,
                                 m->q_buf, q_dim, q_dim, m->k_buf, kv_dim, kv_dim, m->v_buf, kv_dim, kv_dim);
 
@@ -3196,19 +3345,15 @@ static void v4_moe_run_layer_attn_ex(
         const float *rs = (L->is_swa && m->rope_sin_swa) ? m->rope_sin_swa : m->rope_sin;
         const int rcap   = v4_moe_layer_rcap(m, L);
         const int rsinks = v4_moe_layer_rsinks(m, L);
-        for (int t = 0; t < n; t++) {
-            float *qt = m->q_buf + (size_t)t * (size_t)q_dim;
-            float *kt = m->k_buf + (size_t)t * (size_t)kv_dim;
-            float *vt = m->v_buf + (size_t)t * (size_t)kv_dim;
-            if (L->q_norm) for (int h = 0; h < NH;  h++) v4_rmsnorm(qt + (size_t)h * (size_t)HD, L->q_norm, HD, s->eps, qt + (size_t)h * (size_t)HD);
-            if (L->k_norm) for (int h = 0; h < NKV; h++) v4_rmsnorm(kt + (size_t)h * (size_t)HD, L->k_norm, HD, s->eps, kt + (size_t)h * (size_t)HD);
-            if (L->use_rope) {
-                const int rpos = v4_moe_ss_rope_pos(m, pos0, t);
-                v4_moe_apply_rope_token(m, qt, NH,  HD, s->rope_dim, rpos, s->rope_type, rc, rs);
-                v4_moe_apply_rope_token(m, kt, NKV, HD, s->rope_dim, rpos, s->rope_type, rc, rs);
-            }
-            const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
-            v4_kv_store_row(m->k_cache[l], m->v_cache[l], pk, kt, vt, NKV, HD, m->kv_type);
+        V4AttnQkRopeKvCtx qkc = {
+            m, L, rc, rs, m->k_cache[l], m->v_cache[l],
+            n, pos0, NH, NKV, HD, q_dim, kv_dim, rcap, rsinks, m->kv_type, fuse_qg_split
+        };
+        if (n >= 4 && v4_kv_chunk_is_disjoint(pos0, n, rcap, rsinks) &&
+            tripi_runtime_get_active_threads(m->rt) > 1) {
+            tripi_v4_parallel(m->rt, v4_attn_qk_rope_kv_task, &qkc);
+        } else {
+            v4_attn_qk_rope_kv_task(0, 1, &qkc);
         }
 
         const int eff_win   = L->is_swa ? s->swa_window : m->kv_window;
@@ -3244,24 +3389,20 @@ static void v4_moe_run_layer_attn_ex(
         }
 
         if (s->attn_q_gated == 3 && L->wattn_gate) {
-            for (int t = 0; t < n; t++) {
-                const float *gt = m->gdn_z + (size_t)t * (size_t)NH;
-                float *at = m->attn_buf + (size_t)t * (size_t)q_dim;
-                for (int h = 0; h < NH; h++) {
-                    float sig = 1.0f / (1.0f + expf(-gt[h]));
-                    v4_scale_f32_vec(at + (size_t)h * (size_t)HD, sig, HD);
-                }
+            V4AttnGateCtx gc = { m->rt, m->attn_buf, m->gdn_z, n * q_dim, 1, n, NH, HD, q_dim };
+            if (n >= 4 && tripi_runtime_get_active_threads(m->rt) > 1) {
+                tripi_v4_parallel(m->rt, v4_attn_gate_task, &gc);
+            } else {
+                v4_attn_gate_task(0, 1, &gc);
             }
         } else if (s->attn_q_gated) {
             const int tot = n * q_dim;
-            int i = 0;
-#if defined(__aarch64__)
-            for (; i + 4 <= tot; i += 4) {
-                float32x4_t sig = tripi_sigmoid_f32x4(vld1q_f32(m->gdn_z + i));
-                vst1q_f32(m->attn_buf + i, vmulq_f32(vld1q_f32(m->attn_buf + i), sig));
+            V4AttnGateCtx gc = { m->rt, m->attn_buf, m->gdn_z, tot, 0, n, NH, HD, q_dim };
+            if (tot >= 4096 && tripi_runtime_get_active_threads(m->rt) > 1) {
+                tripi_v4_parallel(m->rt, v4_attn_gate_task, &gc);
+            } else {
+                v4_attn_gate_task(0, 1, &gc);
             }
-#endif
-            for (; i < tot; i++) m->attn_buf[i] *= tripi_sigmoid_f32(m->gdn_z[i]);
         }
 
         const float *o_in = m->attn_buf;
@@ -4914,8 +5055,15 @@ void tripi_v4_moe_dense_attn_cpu(TriPiV4Moe *m, int layer, int n, int pos0, int 
         const int      tqkv = (n > 1 && L->wq_pf) ? L->tq_pf : L->tq;
         const float *h_qkv = (lmask & TRIPI_V4_HDMD_WQ) ? m->hdmd_buf : m->h_buf;
         v4_linear_batch(m->rt, &m->abuf, wqkv, tqkv, cpu_qkv, H, n, h_qkv, m->gdn_qkv, gdn_c);
-        v4_linear_batch(m->rt, &m->abuf, L->ssm_alpha_w, L->t_alpha, NV, H, n, m->h_buf, m->gdn_alpha, NV);
-        v4_linear_batch(m->rt, &m->abuf, L->ssm_beta_w,  L->t_beta,  NV, H, n, m->h_buf, m->gdn_beta,  NV);
+        if (L->t_alpha == TRIPI_GGML_F32 && L->t_beta == TRIPI_GGML_F32 && n > 1) {
+            v4_f32_dual_proj_batch(
+                m->rt, (const float *)L->ssm_alpha_w, (const float *)L->ssm_beta_w,
+                NV, NV, H, n, m->h_buf, m->gdn_alpha, NV, m->gdn_beta, NV
+            );
+        } else {
+            v4_linear_batch(m->rt, &m->abuf, L->ssm_alpha_w, L->t_alpha, NV, H, n, m->h_buf, m->gdn_alpha, NV);
+            v4_linear_batch(m->rt, &m->abuf, L->ssm_beta_w,  L->t_beta,  NV, H, n, m->h_buf, m->gdn_beta,  NV);
+        }
         if (extra_qkv > 0) return;
         if (m->spec_capture && n <= m->spec_cap && m->spec_conv_in && m->spec_conv_in[layer]) {
             memcpy(m->spec_conv_in[layer], m->gdn_qkv, (size_t)n * (size_t)gdn_c * sizeof(float));
@@ -4923,7 +5071,7 @@ void tripi_v4_moe_dense_attn_cpu(TriPiV4Moe *m, int layer, int n, int pos0, int 
         v4_moe_int_gdn_run_conv_silu(m, L, layer, n, gdn_c);
         const int do_gdn_ov = m->env_gdn_overlap;
         const int share_kq = (do_gdn_ov && NK <= H);
-        v4_moe_int_gdn_l2norm_qk(m->gdn_qkv, n, NK, DK, gdn_c, s->eps, share_kq ? m->o_buf : NULL);
+        v4_moe_int_gdn_l2norm_qk_parallel(m->rt, m->gdn_qkv, n, NK, DK, gdn_c, s->eps, share_kq ? m->o_buf : NULL);
         if (m->spec_capture && n <= m->spec_cap && m->spec_gdn_qkv && m->spec_gdn_qkv[layer]) {
             memcpy(m->spec_gdn_qkv[layer],   m->gdn_qkv,   (size_t)n * (size_t)gdn_c * sizeof(float));
             memcpy(m->spec_gdn_alpha[layer], m->gdn_alpha, (size_t)n * (size_t)NV    * sizeof(float));
@@ -5044,7 +5192,7 @@ static void v4_dense_attn_post_npu(
             }
             v4_moe_int_gdn_run_conv_silu(m, L, layer, n, gdn_c);
             const int share_kq = (NK <= H);
-            v4_moe_int_gdn_l2norm_qk(m->gdn_qkv, n, NK, DK, gdn_c, s->eps, share_kq ? m->o_buf : NULL);
+            v4_moe_int_gdn_l2norm_qk_parallel(m->rt, m->gdn_qkv, n, NK, DK, gdn_c, s->eps, share_kq ? m->o_buf : NULL);
             if (m->spec_capture && n <= m->spec_cap && m->spec_gdn_qkv && m->spec_gdn_qkv[layer]) {
                 memcpy(m->spec_gdn_qkv[layer],   m->gdn_qkv,   (size_t)n * (size_t)gdn_c * sizeof(float));
                 memcpy(m->spec_gdn_alpha[layer], m->gdn_alpha, (size_t)n * (size_t)NV    * sizeof(float));
@@ -5626,7 +5774,7 @@ int tripi_v4_moe_cpu_layer_prep_npu_ex(
         v4_linear_batch(m->rt, &m->abuf, L->ssm_beta_w,  L->t_beta,  NV, H, n, m->h_buf, m->gdn_beta,  NV);
 
         v4_moe_int_gdn_run_conv_silu(m, L, layer, n, gdn_c);
-        v4_moe_int_gdn_l2norm_qk(m->gdn_qkv, n, NK, DK, gdn_c, s->eps, NULL);
+        v4_moe_int_gdn_l2norm_qk_parallel(m->rt, m->gdn_qkv, n, NK, DK, gdn_c, s->eps, NULL);
         v4_moe_int_gdn_run_recurrence(m, L, layer, n, NK, NV, DK, DV, gdn_c);
         v4_linear_batch(m->rt, &m->abuf, wo, to, H, gdn_z, n, m->gdn_out, m->o_buf, H);
         v4_moe_int_apply_solospec_lora(m, layer, m->gdn_out, gdn_z, n, m->o_buf, H);
