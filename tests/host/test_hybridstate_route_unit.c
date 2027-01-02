@@ -1160,22 +1160,25 @@ static void test_v2_envelope_and_recurrent_codecs(void) {
         TriPiHybridFingerprintPolicy pol = { mhex, thex, NULL };
         TriPiHybridCache *c = tripi_hybrid_cache_create(sizeof(v3) * 2u, 4u);
         CHECK(c != NULL);
-        TriPiHybridPageInfo info;
-        bool reused = false;
-        CHECK(tripi_hybrid_cache_put_renew(c, "t1", "v3_h1", v3, sizeof(v3),
-                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
-                                           &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
-        CHECK(!reused && info.lease_count == 1u && info.version == 3u && info.mm_meta.present);
-        for (int k = 0; k < 10; k++) {
-            CHECK(tripi_hybrid_cache_lease_renew(c, "t1", "v3_h1", TRIPI_HYBRID_FAMILY_QWEN4,
-                                                 &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
-            CHECK(info.lease_count == 1u);
+        if (c) {
+            TriPiHybridPageInfo info;
+            memset(&info, 0, sizeof(info));
+            bool reused = false;
+            CHECK(tripi_hybrid_cache_put_renew(c, "t1", "v3_h1", v3, sizeof(v3),
+                                               TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                               &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+            CHECK(!reused && info.lease_count == 1u && info.version == 3u && info.mm_meta.present);
+            for (int k = 0; k < 10; k++) {
+                CHECK(tripi_hybrid_cache_lease_renew(c, "t1", "v3_h1", TRIPI_HYBRID_FAMILY_QWEN4,
+                                                     &pol, &info, err, sizeof(err)) == TRIPI_HYBRID_OK);
+                CHECK(info.lease_count == 1u);
+            }
+            CHECK(tripi_hybrid_cache_put_renew(c, "t1", "v3_h1", v3, sizeof(v3),
+                                               TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                               &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
+            CHECK(reused && info.lease_count == 1u);
+            tripi_hybrid_cache_destroy(c);
         }
-        CHECK(tripi_hybrid_cache_put_renew(c, "t1", "v3_h1", v3, sizeof(v3),
-                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
-                                           &info, &reused, err, sizeof(err)) == TRIPI_HYBRID_OK);
-        CHECK(reused && info.lease_count == 1u);
-        tripi_hybrid_cache_destroy(c);
     }
 }
 

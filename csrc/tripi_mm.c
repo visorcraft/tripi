@@ -2841,7 +2841,8 @@ int tripi_mm_compute_canonical_media_digest(
         tripi_sha256_update(&sh, it->decoded_rgb8_sha256, TRIPI_SHA256_BYTES);
         mm_sha_le32(&sh, (uint32_t)it->slice_rows);
         mm_sha_le32(&sh, (uint32_t)it->slice_cols);
-        int nt = (it->n_tiles >= 0 && it->n_tiles <= TRIPI_MM_MAX_TILES) ? it->n_tiles : 0;
+        if (it->n_tiles < 0 || it->n_tiles > TRIPI_MM_MAX_TILES) return -EINVAL;
+        int nt = it->n_tiles;
         mm_sha_le32(&sh, (uint32_t)nt);
         for (int t = 0; t < nt; t++) {
             mm_sha_le32(&sh, (uint32_t)it->tile_tok_counts[t]);
@@ -3317,7 +3318,7 @@ int tripi_mm_encode_video_bytes_ex(TriPiMmContext *mm, const uint8_t *raw, size_
     out->vpu_pixfmt = pctx.vpu_pixfmt;
     out->decoded_w  = (int)vid_src_w;
     out->decoded_h  = (int)vid_src_h;
-    mm_video_meta_sha256(vid_src_w, vid_src_h, tw, th, n_want, want_pts, out->decoded_rgb8_sha256);
+    mm_video_meta_sha256(vid_src_w, vid_src_h, tw, th, got_frames, out->frame_pts_us, out->decoded_rgb8_sha256);
     if (use_cache) mm_cache_store(mm, key_hex, out);
     return 0;
 }
@@ -4549,6 +4550,44 @@ bool tripi_mm_is_minicpm_gap_marker(const TriPiTokenizer *tok, int32_t tok_id) {
     return is_mc_gap_marker(tok_id, &mt);
 }
 
+bool tripi_mm_boundary_bpe_clean(
+    const TriPiTokenizer *tok, int32_t last_prefix_tok,
+    const char *suffix_text, size_t suffix_len,
+    const int32_t *suffix_ids, int32_t n_suffix
+) {
+    if (!tok || last_prefix_tok < 0 || !suffix_text || suffix_len == 0u || !suffix_ids || n_suffix <= 0) {
+        return false;
+    }
+    size_t last_len = 0u;
+    char *last_dec = tripi_tok_decode(tok, &last_prefix_tok, 1, false, &last_len);
+    if (!last_dec || last_len == 0u) {
+        free(last_dec);
+        return false;
+    }
+    if (last_len > SIZE_MAX - suffix_len - 1u) {
+        free(last_dec);
+        return false;
+    }
+    char *comb = (char *)malloc(last_len + suffix_len + 1u);
+    if (!comb) {
+        free(last_dec);
+        return false;
+    }
+    memcpy(comb, last_dec, last_len);
+    memcpy(comb + last_len, suffix_text, suffix_len);
+    comb[last_len + suffix_len] = '\0';
+    free(last_dec);
+
+    int32_t *comb_ids = NULL;
+    int32_t n_comb = tripi_tok_encode(tok, comb, last_len + suffix_len, 0, true, &comb_ids);
+    free(comb);
+    bool ok = (n_comb == 1 + n_suffix && comb_ids != NULL &&
+               comb_ids[0] == last_prefix_tok &&
+               memcmp(comb_ids + 1, suffix_ids, (size_t)n_suffix * sizeof(int32_t)) == 0);
+    free(comb_ids);
+    return ok;
+}
+
 int tripi_mm_compute_canvas_mrope_ex(
     const TriPiTokenizer *tok,
     const TriPiMmPrepared *prep,
@@ -4562,6 +4601,8 @@ int tripi_mm_compute_canvas_mrope_ex(
 ) {
     if (!tok || !prep || !prompt_ids || n_prompt <= 0 ||
         start_logical_pos < 0 || prefix_token_offset < 0 ||
+        (int64_t)start_logical_pos + (int64_t)n_prompt > (int64_t)INT32_MAX ||
+        (int64_t)prefix_token_offset + (int64_t)n_prompt > (int64_t)INT32_MAX ||
         !out_pos_3xn || !out_rope_delta) return -EINVAL;
     *out_pos_3xn    = NULL;
     *out_rope_delta = 0;
@@ -4854,8 +4895,15 @@ int tripi_mm_compute_canvas_mrope_ex(
     for (size_t i = 0; i < total_mrope_elems; i++) {
         if (pos[i] > max_p) max_p = pos[i];
     }
+    int64_t delta64 = (int64_t)max_p + 1LL - ((int64_t)prefix_token_offset + (int64_t)n_prompt);
+    if (delta64 < (int64_t)INT32_MIN || delta64 > (int64_t)INT32_MAX) {
+        free(pos);
+        free(frames);
+        free(groups);
+        return -EINVAL;
+    }
     *out_pos_3xn    = pos;
-    *out_rope_delta = max_p + 1 - (prefix_token_offset + n_prompt);
+    *out_rope_delta = (int32_t)delta64;
     if (out_last_frame_end) {
         *out_last_frame_end = (n_groups > 0) ? groups[n_groups - 1].group_end : 0;
     }

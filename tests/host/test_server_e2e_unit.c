@@ -191,7 +191,17 @@ typedef struct {
     _Atomic bool     destroyed;
     _Atomic int      active_calls;
     _Atomic uint64_t total_steps;
+    /* Suite 3 MHSP v3 multimodal + M-RoPE leak detection state */
+    _Atomic bool     mrope_active;
+    int32_t          mrope_delta;
+    int32_t          mhsp_tok_hist[256];
+    int              mhsp_n_pos;
 } SynBackend;
+
+static _Atomic int  g_e2e_set_mrope_calls    = 0;
+static _Atomic int  g_e2e_clear_mrope_calls  = 0;
+static _Atomic int  g_e2e_text_saw_mrope     = 0;
+static _Atomic bool g_e2e_enable_mm_stubs    = false;
 
 static _Thread_local SynBackend *t_active_syn = NULL;
 
@@ -358,6 +368,14 @@ int tripi_engine_prefill_embeds_ex(TriPiEngine *eng, const int32_t *ids, const f
         sb->live.state    = 0x1122334455667788ULL;
         sb->live.n_pos    = 0;
         sb->live.gen_step = 0;
+        sb->mhsp_n_pos    = 0;
+    }
+    if (!embeds_opt && atomic_load(&sb->mrope_active) && pos0 == 0) {
+        atomic_fetch_add(&g_e2e_text_saw_mrope, 1);
+    }
+    if (pos0 >= 0 && pos0 + n <= 256) {
+        memcpy(sb->mhsp_tok_hist + pos0, ids, (size_t)n * sizeof(int32_t));
+        sb->mhsp_n_pos = pos0 + n;
     }
     sb->live.n_pos = pos0 + n;
     int32_t tok0 = syn_token_at(sb, 0);
@@ -641,6 +659,8 @@ int32_t tripi_engine_nh_chsp_pos(const struct TriPiEngine *e) {
 size_t  tripi_engine_q4_mhsp_size_ex(struct TriPiEngine *e, int n, TriPiHybridRecurrentQuant rq) {
     (void)n;
     if (!e || !e->ops_ctx) return 0u;
+    const SynBackend *sb = (const SynBackend *)e->ops_ctx;
+    if (atomic_load(&sb->mrope_active)) return 0u;
     if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
         rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
         rq != TRIPI_HYBRID_RECURRENT_BF16) return 0u;
@@ -652,6 +672,11 @@ size_t  tripi_engine_q4_mhsp_size(struct TriPiEngine *e, int n) {
 int     tripi_engine_q4_mhsp_serialize_ex(struct TriPiEngine *e, int n, TriPiHybridRecurrentQuant rq, const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32], uint8_t *o, size_t c, size_t *ol, char *er, size_t ec) {
     if (er && ec > 0u) er[0] = '\0';
     if (!e || !e->ops_ctx || !m || !t || !a || !p || !o || c < 228u + 64u) return -1;
+    const SynBackend *sb = (const SynBackend *)e->ops_ctx;
+    if (atomic_load(&sb->mrope_active)) {
+        if (er && ec > 0u) snprintf(er, ec, "stale M-RoPE active during text-only MHSP v1/v2 capture");
+        return -1;
+    }
     if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
         rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
         rq != TRIPI_HYBRID_RECURRENT_BF16) return -1;
@@ -701,7 +726,91 @@ int     tripi_engine_q4_mhsp_restore(struct TriPiEngine *e, const uint8_t *b, si
     return 0;
 }
 void    tripi_engine_q4_mhsp_reset_slot(struct TriPiEngine *e) {
-    if (e && e->ops_ctx) ((SynBackend *)e->ops_ctx)->live.n_pos = 0;
+    if (e && e->ops_ctx) {
+        SynBackend *sb = (SynBackend *)e->ops_ctx;
+        sb->live.n_pos = 0;
+        sb->mhsp_n_pos = 0;
+    }
+}
+int     tripi_engine_set_mrope(struct TriPiEngine *e, const int32_t *pos_3xn, int n_pos, int rope_delta, const int32_t sec[3]) {
+    (void)pos_3xn; (void)n_pos; (void)sec;
+    if (!e || !e->ops_ctx) return -1;
+    SynBackend *sb = (SynBackend *)e->ops_ctx;
+    atomic_store(&sb->mrope_active, true);
+    sb->mrope_delta = rope_delta;
+    atomic_fetch_add(&g_e2e_set_mrope_calls, 1);
+    return 0;
+}
+void    tripi_engine_clear_mrope(struct TriPiEngine *e) {
+    if (!e || !e->ops_ctx) return;
+    SynBackend *sb = (SynBackend *)e->ops_ctx;
+    atomic_store(&sb->mrope_active, false);
+    sb->mrope_delta = 0;
+    atomic_fetch_add(&g_e2e_clear_mrope_calls, 1);
+}
+size_t  tripi_engine_q4_mhsp_size_v3(struct TriPiEngine *e, int n, TriPiHybridRecurrentQuant rq, const TriPiHybridMmMeta *mm_ext) {
+    if (!e || !e->ops_ctx || !mm_ext || n <= 0 || n > 256) return 0u;
+    if (rq != TRIPI_HYBRID_RECURRENT_FP32 &&
+        rq != TRIPI_HYBRID_RECURRENT_INT8_G32 &&
+        rq != TRIPI_HYBRID_RECURRENT_BF16) return 0u;
+    return (size_t)TRIPI_HYBRID_MHSP_V3_HEADER_BYTES + (size_t)n * 4u + 64u;
+}
+int     tripi_engine_q4_mhsp_serialize_v3(struct TriPiEngine *e, int n, TriPiHybridRecurrentQuant rq,
+                                          const TriPiHybridMmMeta *mm_ext,
+                                          const uint8_t m[32], const uint8_t t[32], const uint8_t a[32], const uint8_t p[32],
+                                          uint8_t *o, size_t c, size_t *ol, char *er, size_t ec) {
+    if (er && ec > 0u) er[0] = '\0';
+    size_t need = tripi_engine_q4_mhsp_size_v3(e, n, rq, mm_ext);
+    if (need == 0u || !m || !t || !a || !p || !o || c < need) return -1;
+    const SynBackend *sb = (const SynBackend *)e->ops_ctx;
+    if (sb->mhsp_n_pos != n) {
+        if (er && ec > 0u) snprintf(er, ec, "synthetic MHSP v3 tok_hist length mismatch");
+        return -1;
+    }
+    memset(o, 0, need);
+    memcpy(o, "MHSP", 4u);
+    syn_wr_u16_le(o + 4u, TRIPI_HYBRID_VERSION_V3);
+    syn_wr_u16_le(o + 6u, tripi_hybrid_recurrent_flags(rq));
+    syn_wr_u32_le(o + 8u, TRIPI_HYBRID_MHSP_V3_HEADER_BYTES);
+    syn_wr_u32_le(o + 12u, (uint32_t)(need - TRIPI_HYBRID_MHSP_V3_HEADER_BYTES));
+    syn_wr_u32_le(o + 16u, (uint32_t)n);
+    syn_wr_u32_le(o + 20u, (uint32_t)e->info.tmax);
+    memcpy(o + 24u, m, 32u);
+    memcpy(o + 56u, t, 32u);
+    memcpy(o + 88u, a, 32u);
+    memcpy(o + 120u, p, 32u);
+    tripi_hybrid_mhsp_v3_write_mm_ext(mm_ext, o + 228u);
+    for (int i = 0; i < n; i++) {
+        syn_wr_u32_le(o + TRIPI_HYBRID_MHSP_V3_HEADER_BYTES + (size_t)i * 4u, (uint32_t)sb->mhsp_tok_hist[i]);
+    }
+    if (ol) *ol = need;
+    return 0;
+}
+int     tripi_q4_mhsp_read_tok_hist(const uint8_t *page, size_t len, int32_t *out_ids,
+                                    uint32_t cap, uint32_t *out_n_pos, char *err, size_t err_cap) {
+    if (out_n_pos) *out_n_pos = 0u;
+    if (!page || !out_ids) return -1;
+    TriPiHybridEnvelope env;
+    if (tripi_hybrid_envelope_parse(page, len, &env, err, err_cap) != TRIPI_HYBRID_OK) return -1;
+    if (env.version != TRIPI_HYBRID_VERSION_V3 || env.n_pos > cap ||
+        len < (size_t)env.header_bytes + (size_t)env.n_pos * 4u) return -1;
+    const uint8_t *tp = page + env.header_bytes;
+    uint8_t sha[32];
+    TriPiSha256 sh;
+    tripi_sha256_init(&sh);
+    tripi_sha256_update(&sh, tp, (size_t)env.n_pos * 4u);
+    tripi_sha256_final(&sh, sha);
+    if (!tripi_hybrid_ct_eq32(sha, env.prefix_token_sha256)) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "tok_hist SHA-256 mismatch");
+        return -1;
+    }
+    for (uint32_t i = 0u; i < env.n_pos; i++) {
+        uint32_t v = (uint32_t)tp[i * 4u] | ((uint32_t)tp[i * 4u + 1u] << 8) |
+                     ((uint32_t)tp[i * 4u + 2u] << 16) | ((uint32_t)tp[i * 4u + 3u] << 24);
+        out_ids[i] = (int32_t)v;
+    }
+    if (out_n_pos) *out_n_pos = env.n_pos;
+    return 0;
 }
 
 /* Gemma-4 / NPU / Dense27B / Drafter / Flung / Pixel / Stream / Zaya seam stubs */
@@ -870,10 +979,139 @@ void tripi_detect_format_json(TriPiJsonBuf *jb, const TriPiDetectResult *res, bo
 TriPiMmContext *tripi_mm_open(const char *p, const char *l, const char *s, int v, const char *vd, int nt, float gf, int gm, int vs, char *e, size_t ec) { (void)p; (void)l; (void)s; (void)v; (void)vd; (void)nt; (void)gf; (void)gm; (void)vs; (void)e; (void)ec; return NULL; }
 void tripi_mm_close(TriPiMmContext *mm) { (void)mm; }
 void tripi_mm_info(const TriPiMmContext *mm, TriPiMmInfo *out) { (void)mm; if (out) memset(out, 0, sizeof(*out)); }
-bool tripi_mm_messages_have_media(const TriPiJson *jmsgs) { (void)jmsgs; return false; }
-int  tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jm, int H, TriPiMmPrepared *o, char *e, size_t ec) { (void)mm; (void)jm; (void)H; (void)o; (void)e; (void)ec; return -1; }
-void tripi_mm_prepared_free(TriPiMmPrepared *prep) { (void)prep; }
-int  tripi_mm_splice_prompt(const char *a, const TriPiGguf *g, const TriPiTokenizer *t, const char *rp, size_t rl, const TriPiMmPrepared *p, int H, int tm, int32_t **oi, float **oe, int32_t *on, char *e, size_t ec) { (void)a; (void)g; (void)t; (void)rp; (void)rl; (void)p; (void)H; (void)tm; (void)oi; (void)oe; (void)on; (void)e; (void)ec; return -1; }
+bool tripi_mm_messages_have_media(const TriPiJson *jmsgs) {
+    if (!atomic_load(&g_e2e_enable_mm_stubs)) return false;
+    if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY) return false;
+    for (size_t i = 0u; i < jmsgs->v.arr.len; i++) {
+        const TriPiJson *m = jmsgs->v.arr.items[i];
+        const TriPiJson *jc = (m && m->type == TRIPI_JSON_OBJECT) ? tripi_json_get(m, "content") : NULL;
+        if (!jc || jc->type != TRIPI_JSON_ARRAY) continue;
+        for (size_t k = 0u; k < jc->v.arr.len; k++) {
+            const TriPiJson *it = jc->v.arr.items[k];
+            const char *ty = (it && it->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(it, "type", "") : "";
+            if (strcmp(ty, "image_url") == 0 || strcmp(ty, "input_image") == 0 ||
+                strcmp(ty, "video_url") == 0 || strcmp(ty, "input_video") == 0) return true;
+        }
+    }
+    return false;
+}
+int  tripi_mm_prepare_messages_ex(TriPiMmContext *mm, const TriPiJson *jm, int H, bool disable_cache, TriPiMmPrepared *o, char *e, size_t ec) {
+    (void)disable_cache;
+    if (!mm || !jm || jm->type != TRIPI_JSON_ARRAY || !o || H <= 0) {
+        if (e && ec > 0u) snprintf(e, ec, "invalid mm prepare args");
+        return -1;
+    }
+    memset(o, 0, sizeof(*o));
+    const size_t nm = jm->v.arr.len;
+    o->text_msgs = (TriPiChatMessage *)calloc(nm ? nm : 1u, sizeof(TriPiChatMessage));
+    o->owned_strings = (char **)calloc(nm ? nm : 1u, sizeof(char *));
+    if (!o->text_msgs || !o->owned_strings) return -1;
+    int n_imgs = 0, n_vids = 0;
+    for (size_t i = 0u; i < nm; i++) {
+        const TriPiJson *m = jm->v.arr.items[i];
+        const char *role = tripi_json_get_str(m, "role", "user");
+        const TriPiJson *jc = tripi_json_get(m, "content");
+        if (jc && jc->type == TRIPI_JSON_STRING && jc->v.str.s) {
+            o->text_msgs[i].role = role;
+            o->text_msgs[i].content = jc->v.str.s;
+        } else if (jc && jc->type == TRIPI_JSON_ARRAY) {
+            TriPiJsonBuf sb;
+            tripi_jb_init(&sb, 128u);
+            int parts = 0;
+            for (size_t k = 0u; k < jc->v.arr.len; k++) {
+                const TriPiJson *it = jc->v.arr.items[k];
+                const char *ty = tripi_json_get_str(it, "type", "");
+                if (strcmp(ty, "image_url") == 0 || strcmp(ty, "input_image") == 0) {
+                    const TriPiJson *iu = tripi_json_get(it, "image_url");
+                    const char *url = (iu && iu->type == TRIPI_JSON_OBJECT) ? tripi_json_get_str(iu, "url", "") : "";
+                    int idx = o->n_items++;
+                    snprintf(o->markers[idx], sizeof(o->markers[idx]), "__TRIPI_MM_ITEM_%d__", idx);
+                    o->item_n_frames[idx] = 1;
+                    o->item_tok_counts[idx][0] = 4;
+                    o->item_n_tiles[idx] = 1;
+                    o->item_tile_tok_counts[idx][0] = 4;
+                    o->item_tile_grid_h[idx][0] = 2;
+                    o->item_tile_grid_w[idx][0] = 2;
+                    if (strstr(url, "video/") != NULL || strstr(url, ".mp4") != NULL) {
+                        o->item_is_video[idx] = true;
+                        n_vids++;
+                    } else {
+                        n_imgs++;
+                    }
+                    if (parts > 0) tripi_jb_putc(&sb, '\n');
+                    tripi_jb_puts(&sb, o->markers[idx]);
+                    parts++;
+                }
+            }
+            o->owned_strings[o->n_owned_strings++] = sb.buf;
+            o->text_msgs[i].role = role;
+            o->text_msgs[i].content = sb.buf ? sb.buf : "";
+        }
+    }
+    o->n_messages     = (int)nm;
+    o->has_media      = (o->n_items > 0);
+    o->n_images       = n_imgs;
+    o->n_video_frames = n_vids;
+    o->proj_dim       = H;
+    o->vis_arch       = 6;
+    o->n_vis_tokens   = o->n_items * 4;
+    if (o->n_vis_tokens > 0) {
+        o->vis_embeds = (float *)calloc((size_t)o->n_vis_tokens * (size_t)H, sizeof(float));
+    }
+    memset(o->media_digest_v3, 0x5Au, 32u);
+    tripi_sha256_hex(o->media_digest_v3, o->media_digest_v3_hex);
+    o->has_media_digest_v3 = true;
+    memcpy(o->media_digest, o->media_digest_v3_hex, 24u);
+    o->media_digest[24] = '\0';
+    return 0;
+}
+int  tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jm, int H, TriPiMmPrepared *o, char *e, size_t ec) {
+    return tripi_mm_prepare_messages_ex(mm, jm, H, false, o, e, ec);
+}
+void tripi_mm_prepared_free(TriPiMmPrepared *prep) {
+    if (!prep) return;
+    for (int i = 0; i < prep->n_owned_strings; i++) free(prep->owned_strings[i]);
+    free(prep->owned_strings);
+    free(prep->text_msgs);
+    free(prep->vis_embeds);
+    memset(prep, 0, sizeof(*prep));
+}
+int  tripi_mm_splice_prompt_ex(const char *a, const TriPiGguf *g, const TriPiTokenizer *t,
+                               const char *rp, size_t rl, const TriPiMmPrepared *p, int add_bos,
+                               int H, int tm, int32_t **oi, float **oe, int32_t *on, char *e, size_t ec) {
+    (void)a; (void)g; (void)p; (void)tm; (void)e; (void)ec;
+    if (!t || !rp || rl == 0u || !oi || !oe || !on || H <= 0) return -1;
+    int32_t *ids = NULL;
+    int32_t n = tripi_tok_encode(t, rp, rl, add_bos >= 0 ? add_bos : 0, true, &ids);
+    if (n <= 0 || !ids) { free(ids); return -1; }
+    float *embs = (float *)calloc((size_t)n * (size_t)H, sizeof(float));
+    if (!embs) { free(ids); return -1; }
+    *oi = ids;
+    *oe = embs;
+    *on = n;
+    return 0;
+}
+int  tripi_mm_splice_prompt(const char *a, const TriPiGguf *g, const TriPiTokenizer *t, const char *rp, size_t rl, const TriPiMmPrepared *p, int H, int tm, int32_t **oi, float **oe, int32_t *on, char *e, size_t ec) {
+    return tripi_mm_splice_prompt_ex(a, g, t, rp, rl, p, -1, H, tm, oi, oe, on, e, ec);
+}
+bool tripi_mm_is_minicpm_gap_marker(const TriPiTokenizer *t, int32_t tok_id) {
+    (void)t;
+    /* In the synthetic byte-level GPT-2 vocab, token 10 is '\n' ("Ċ"). */
+    return tok_id == 10;
+}
+int  tripi_mm_compute_canvas_mrope_ex(const TriPiTokenizer *t, const TriPiMmPrepared *p,
+                                      const int32_t *ids, int32_t n,
+                                      int32_t start_logical_pos, int32_t prefix_token_offset,
+                                      int32_t **op, int32_t *od, int32_t *out_last_frame_end) {
+    (void)t; (void)p; (void)ids; (void)start_logical_pos; (void)prefix_token_offset;
+    if (n <= 0 || !op || !od) return -1;
+    int32_t *mpos = (int32_t *)calloc(3u * (size_t)n, sizeof(int32_t));
+    if (!mpos) return -1;
+    *op = mpos;
+    *od = (n >= 58) ? -58 : -(n - 1);
+    if (out_last_frame_end) *out_last_frame_end = n;
+    return 0;
+}
 int32_t tripi_mm_count_item_tokens(const TriPiTokenizer *t, const TriPiMmPrepared *p, int idx, int lidx) {
     (void)t; (void)lidx;
     if (!p || idx < 0 || idx >= p->n_items) return 0;
@@ -6107,6 +6345,65 @@ static void run_p5_video_e2e_suite(const char *workdir, const char *gguf_path) {
     printf("  [PASS] Suite P Phase 5E-Video /v1/videos/generations*\n");
 }
 
+static int write_synthetic_minicpm_bpe_gguf(const char *path) {
+    char b2u[256][5];
+    uint8_t direct[256] = {0};
+    for (int i = '!'; i <= '~'; i++) direct[i] = 1;
+    for (int i = 0xA1; i <= 0xAC; i++) direct[i] = 1;
+    for (int i = 0xAE; i <= 0xFF; i++) direct[i] = 1;
+    uint32_t next_cp = 256;
+    for (int i = 0; i < 256; i++) {
+        uint32_t cp = direct[i] ? (uint32_t)i : next_cp++;
+        if (cp < 0x80u) {
+            b2u[i][0] = (char)cp; b2u[i][1] = '\0';
+        } else {
+            b2u[i][0] = (char)(0xC0u | (cp >> 6));
+            b2u[i][1] = (char)(0x80u | (cp & 0x3Fu));
+            b2u[i][2] = '\0';
+        }
+    }
+    const char *specials[] = {
+        "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|begin_of_text|>", "<|end_of_text|>",
+        "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>",
+        "\xC4\x8A\xC4\x8A",         /* token 264 = "ĊĊ" ("\n\n") */
+        "\xC4\x8A\xC4\x8A\xC4\x8A", /* token 265 = "ĊĊĊ" ("\n\n\n") */
+    };
+    const char *vocab[SYN_VOCAB];
+    int32_t ttypes[SYN_VOCAB];
+    for (size_t i = 0u; i < 256u; i++) { vocab[i] = b2u[i]; ttypes[i] = 1; }
+    for (size_t i = 0u; i < 10u; i++) {
+        vocab[256u + i] = specials[i];
+        ttypes[256u + i] = (i >= 8u) ? 1 : 3;
+    }
+    const char *merges[] = {
+        "\xC4\x8A \xC4\x8A",         /* '\n' + '\n' -> "ĊĊ" (tok 264) */
+        "\xC4\x8A \xC4\x8A\xC4\x8A", /* '\n' + "\n\n" -> "ĊĊĊ" (tok 265) */
+    };
+
+    GgufBuf gb = { NULL, 0u, 0u };
+    int rc = 0;
+    rc |= gb_bytes(&gb, "GGUF", 4u);
+    rc |= gb_u32(&gb, 3u);
+    rc |= gb_u64(&gb, 0ULL);
+    rc |= gb_u64(&gb, 9ULL);
+    rc |= gb_kv_str(&gb, "general.architecture", "qwen35");
+    rc |= gb_kv_str(&gb, "tokenizer.ggml.model", "gpt2");
+    rc |= gb_kv_bool(&gb, "tokenizer.ggml.add_bos_token", false);
+    rc |= gb_kv_u32(&gb, "tokenizer.ggml.bos_token_id", 259u);
+    rc |= gb_kv_u32(&gb, "tokenizer.ggml.eos_token_id", SYN_EOS_ID);
+    rc |= gb_kv_u32(&gb, "tokenizer.ggml.eot_token_id", 257u);
+    rc |= gb_kv_str_arr(&gb, "tokenizer.ggml.tokens", vocab, SYN_VOCAB);
+    rc |= gb_kv_i32_arr(&gb, "tokenizer.ggml.token_type", ttypes, SYN_VOCAB);
+    rc |= gb_kv_str_arr(&gb, "tokenizer.ggml.merges", merges, 2u);
+    if (rc != 0) { free(gb.buf); return -1; }
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(gb.buf); return -1; }
+    bool ok = (fwrite(gb.buf, 1u, gb.len, f) == gb.len);
+    fclose(f);
+    free(gb.buf);
+    return ok ? 0 : -1;
+}
+
 static int hybrid_e2e_load_backend(const TriPiCatalogModelSpec *spec, void *dev_handle, TriPiModelRuntime *rt,
                                    uint64_t *out_actual_bytes, char *err_buf, size_t err_cap, void *user) {
     int rc = e2e_load_backend(spec, dev_handle, rt, out_actual_bytes, err_buf, err_cap, user);
@@ -6121,6 +6418,18 @@ static int hybrid_e2e_load_backend(const TriPiCatalogModelSpec *spec, void *dev_
         rt->info.family         = TRIPI_FAMILY_QWEN4;
         rt->eng->info.can_batch = false;
         rt->info.can_batch      = false;
+    } else if (strcmp(spec->id, "minicpm-mm-hyb") == 0) {
+        rt->eng->info.family        = TRIPI_FAMILY_MOE;
+        rt->info.family             = TRIPI_FAMILY_MOE;
+        rt->eng->info.has_recurrent = true;
+        rt->info.has_recurrent      = true;
+        rt->eng->info.can_batch     = false;
+        rt->info.can_batch          = false;
+        snprintf(rt->eng->info.arch, sizeof(rt->eng->info.arch), "qwen35");
+        snprintf(rt->info.arch, sizeof(rt->info.arch), "qwen35");
+        rt->mm               = (TriPiMmContext *)(uintptr_t)0x1;
+        rt->mm_info.arch     = 6; /* TRIPI_VIS_ARCH_MINICPMV47 */
+        rt->mm_info.proj_dim = SYN_H;
     }
     return 0;
 }
@@ -6311,6 +6620,24 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
                           "Q %s full-body renew keeps lease_count==2 (body=%s)", fams[fi][0], r.body);
                     tripi_json_free(jl);
                 }
+                http_resp_free(&r);
+
+                /* Contradictory X-TriPi-Hybrid-Renew: true + X-TriPi-Hybrid-Lease: false -> 400 (P2-1) */
+                char lhdrs_conflict_renew[384];
+                snprintf(lhdrs_conflict_renew, sizeof(lhdrs_conflict_renew),
+                         "X-Tenant-Id: tenant-alpha\r\nX-TriPi-Model: %s\r\n"
+                         "X-TriPi-Hybrid-Handle: %s\r\nX-TriPi-Hybrid-Renew: true\r\n"
+                         "X-TriPi-Hybrid-Lease: false\r\n",
+                         fams[fi][4], fams[fi][5]);
+                CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                              lhdrs_conflict_renew, NULL, 0u, false, &r) == 0 &&
+                      r.status == 400, "Q %s empty-body Renew:true+Lease:false -> 400 (got %d)",
+                      fams[fi][0], r.status);
+                http_resp_free(&r);
+                CHECK(e2e_http_request_bin_ex(port, "POST", fams[fi][2], "application/octet-stream",
+                                              lhdrs_conflict_renew, (const uint8_t *)rcap.body, rcap.body_len, false, &r) == 0 &&
+                      r.status == 400, "Q %s full-body Renew:true+Lease:false -> 400 (got %d)",
+                      fams[fi][0], r.status);
                 http_resp_free(&r);
 
                 /* Invalid X-TriPi-Hybrid-Renew header -> 400 Bad Request */
@@ -6606,7 +6933,171 @@ static void run_hybrid_state_restored_e2e_suite(const char *gguf_path) {
     }
 
     CHECK(tripi_server_app_shutdown(app) == 0, "Q shutdown");
-    printf("  [PASS] Suite Q Hybrid-state wire alignment\n");
+
+    /* Suite Q2: Real Loopback HTTP MHSP v3 Multimodal Capture, M-RoPE Clear (P1-1),
+     *           Disguised Video Guard (P2-5b), Suffix-Only Restore, Media Digest Pin,
+     *           Guard A (gap marker) & Guard B (real GPT-2 BPE merge "\nZ" -> "ĊZ")! */
+    {
+        atomic_store(&g_e2e_set_mrope_calls, 0);
+        atomic_store(&g_e2e_clear_mrope_calls, 0);
+        atomic_store(&g_e2e_text_saw_mrope, 0);
+        atomic_store(&g_e2e_enable_mm_stubs, true);
+
+        char mm_gguf[512];
+        snprintf(mm_gguf, sizeof(mm_gguf), "%s.mm_bpe.gguf", gguf_path);
+        REQUIRE(write_synthetic_minicpm_bpe_gguf(mm_gguf) == 0, "Q2 write minicpm BPE GGUF");
+
+        E2eFactoryCtx fc2;
+        memset(&fc2, 0, sizeof(fc2));
+        snprintf(fc2.gguf_path, sizeof(fc2.gguf_path), "%s", mm_gguf);
+
+        TriPiModelCatalog cat2;
+        tripi_model_catalog_init(&cat2);
+        char cat2_json[1024], err2[256] = {0};
+        snprintf(cat2_json, sizeof(cat2_json),
+                 "{\"ram_budget_bytes\":1073741824,\"models\":["
+                 "{\"id\":\"minicpm-mm-hyb\",\"model_path\":\"%s\",\"role\":\"chat\","
+                 "\"device_policy\":\"cpu\",\"resident_bytes\":67108864,\"preload\":true}]}",
+                 mm_gguf);
+        REQUIRE(tripi_model_catalog_parse_json(cat2_json, strlen(cat2_json), &cat2, err2, sizeof(err2)) == 0,
+                "Q2 cat: %s", err2);
+        TriPiServerBackendFactory bf2 = {
+            .load_backend   = hybrid_e2e_load_backend,
+            .destroy_engine = e2e_destroy_engine,
+            .user           = &fc2,
+        };
+        TriPiServerAppConfig cfg2;
+        tripi_server_app_config_default(&cfg2);
+        cfg2.catalog               = &cat2;
+        cfg2.backend_factory       = &bf2;
+        cfg2.ignore_env_auth       = true;
+        cfg2.model_fingerprint     = k_model_fp;
+        cfg2.tokenizer_fingerprint = k_tok_fp;
+
+        TriPiServerApp *app2 = NULL;
+        uint16_t port2 = 0u;
+        REQUIRE(tripi_server_app_init(&app2, &cfg2, err2, sizeof(err2)) == 0, "Q2 init: %s", err2);
+        tripi_model_catalog_free(&cat2);
+        REQUIRE(tripi_server_app_start_loopback(app2, &port2, err2, sizeof(err2)) == 0, "Q2 start: %s", err2);
+
+        /* 1. Capture multimodal_prefix MHSP v3 -> 200 OK with v3 envelope + additive headers */
+        const char *mm_cap_req =
+            "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+            "\"capture_mode\":\"multimodal_prefix\",\"recurrent_quant\":\"int8_g32\","
+            "\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAAA\"}}]}]}";
+        HttpResp rmm;
+        CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/hybridstate/qwen4/capture", NULL, mm_cap_req, &rmm) == 0 &&
+              rmm.status == 200 && rmm.body && rmm.body_len >= TRIPI_HYBRID_MHSP_V3_HEADER_BYTES,
+              "Q2 multimodal_prefix capture -> 200 (got %d body=%s)", rmm.status, (rmm.status != 200 && rmm.body) ? rmm.body : "");
+        CHECK(rmm.headers &&
+              strstr(rmm.headers, "X-TriPi-Hybrid-Mrope-Delta:") != NULL &&
+              strstr(rmm.headers, "X-TriPi-Hybrid-Media-Digest: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a") != NULL &&
+              strstr(rmm.headers, "X-TriPi-Hybrid-Next-Image-Idx: 1") != NULL,
+              "Q2 capture returns additive MHSP v3 headers (hdrs=%s)", rmm.headers ? rmm.headers : "");
+        CHECK(atomic_load(&g_e2e_set_mrope_calls) >= 1 && atomic_load(&g_e2e_clear_mrope_calls) >= 1,
+              "Q2 P1-1 capture set AND cleared M-RoPE cleanly (set=%d clear=%d)",
+              atomic_load(&g_e2e_set_mrope_calls), atomic_load(&g_e2e_clear_mrope_calls));
+
+        /* 2. P1-1 regression: IMMEDIATELY run text-only capture + text-only chat after multimodal capture! */
+        const char *txt_cap_after =
+            "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+            "\"packed_evidence\":\"hello world context\",\"separator\":\"\\n---\\n\",\"question\":\"q?\","
+            "\"messages\":[{\"role\":\"user\",\"content\":\"hello world context\\n---\\nq?\"}]}";
+        CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/hybridstate/qwen4/capture", NULL, txt_cap_after, &r) == 0 &&
+              r.status == 200, "Q2 P1-1 text-only capture right after multimodal capture -> 200 (got %d body=%s)",
+              r.status, (r.status != 200 && r.body) ? r.body : "");
+        http_resp_free(&r);
+        const char *txt_chat_after =
+            "{\"model\":\"minicpm-mm-hyb\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":4,\"stream\":false}";
+        CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/chat/completions", NULL, txt_chat_after, &r) == 0 &&
+              r.status == 200 && atomic_load(&g_e2e_text_saw_mrope) == 0,
+              "Q2 P1-1 text-only chat after multimodal capture saw zero stale M-RoPE (status=%d saw=%d)",
+              r.status, atomic_load(&g_e2e_text_saw_mrope));
+        http_resp_free(&r);
+
+        /* 3. P2-5b: Disguised video URL inside image_url on multimodal_prefix capture -> 400 Bad Request */
+        const char *vid_cap_req =
+            "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+            "\"capture_mode\":\"multimodal_prefix\","
+            "\"messages\":[{\"role\":\"user\",\"content\":["
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:video/mp4;base64,AAAA\"}}]}]}";
+        CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/hybridstate/qwen4/capture", NULL, vid_cap_req, &r) == 0 &&
+              r.status == 400, "Q2 P2-5b disguised video in image_url -> 400 (got %d)", r.status);
+        http_resp_free(&r);
+
+        /* 4. Load MHSP v3 page with X-TriPi-Hybrid-Renew: true + verify version=3 & media_digest fields */
+        if (rmm.status == 200 && rmm.body && rmm.body_len >= TRIPI_HYBRID_MHSP_V3_HEADER_BYTES) {
+            const char *v3_hdrs =
+                "X-Tenant-Id: tenant-mm\r\nX-TriPi-Model: minicpm-mm-hyb\r\n"
+                "X-TriPi-Hybrid-Handle: mm_v3_h1\r\nX-TriPi-Hybrid-Renew: true\r\n";
+            CHECK(e2e_http_request_bin_ex(port2, "POST", "/v1/hybridstate/qwen4/load",
+                                          "application/octet-stream", v3_hdrs,
+                                          (const uint8_t *)rmm.body, rmm.body_len, false, &r) == 0 &&
+                  r.status == 200 && r.body &&
+                  strstr(r.body, "\"version\":3") != NULL &&
+                  strstr(r.body, "\"lease_count\":1") != NULL &&
+                  strstr(r.body, "\"next_image_idx\":1") != NULL &&
+                  strstr(r.body, "\"media_digest\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"") != NULL,
+                  "Q2 load MHSP v3 -> 200 with v3 fields (got %d body=%s)", r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* 5a. Suffix-only restore with matching media_digest pin & clean question -> 200 OK */
+            const char *suf_ok =
+                "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+                "\"hybrid_state_page_handle\":\"mm_v3_h1\",\"hybrid_state_suffix_mode\":true,"
+                "\"hybrid_state_media_digest\":\"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"hello?\"}],"
+                "\"max_tokens\":4,\"stream\":false,\"include_tripi_stats\":true}";
+            CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/chat/completions", NULL, suf_ok, &r) == 0 &&
+                  r.status == 200 && r.body && strstr(r.body, "\"hybrid_state_restored\":true") != NULL,
+                  "Q2 suffix-only restore (matching digest + clean boundary) -> 200 (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* 5b. Suffix-only restore with MISMATCHED media_digest pin -> 400 Bad Request */
+            const char *suf_bad_dig =
+                "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+                "\"hybrid_state_page_handle\":\"mm_v3_h1\",\"hybrid_state_suffix_mode\":true,"
+                "\"hybrid_state_media_digest\":\"5b5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"hello?\"}],"
+                "\"max_tokens\":4,\"stream\":false}";
+            CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/chat/completions", NULL, suf_bad_dig, &r) == 0 &&
+                  r.status == 400, "Q2 suffix-only mismatched media_digest -> 400 (got %d)", r.status);
+            http_resp_free(&r);
+
+            /* 5c. Guard A: suffix starting with '\n' gap marker -> 400 Bad Request */
+            const char *suf_guard_a =
+                "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+                "\"hybrid_state_page_handle\":\"mm_v3_h1\",\"hybrid_state_suffix_mode\":true,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"\\nhello?\"}],"
+                "\"max_tokens\":4,\"stream\":false}";
+            CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/chat/completions", NULL, suf_guard_a, &r) == 0 &&
+                  r.status == 400 && r.body && strstr(r.body, "gap marker") != NULL,
+                  "Q2 Guard A leading '\\n' gap marker -> 400 (got %d body=%s)", r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+
+            /* 5d. Guard B: suffix starting with "\n\n" (encodes to tok 264 "ĊĊ", passes Guard A,
+             *     then BPE-merges with prefix's trailing '\n' tok 10 -> tok 265 "ĊĊĊ"!) -> 400! */
+            const char *suf_guard_b =
+                "{\"model\":\"minicpm-mm-hyb\",\"tenant_id\":\"tenant-mm\","
+                "\"hybrid_state_page_handle\":\"mm_v3_h1\",\"hybrid_state_suffix_mode\":true,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"\\n\\nhello?\"}],"
+                "\"max_tokens\":4,\"stream\":false}";
+            CHECK(e2e_http_request(port2, false, NULL, "POST", "/v1/chat/completions", NULL, suf_guard_b, &r) == 0 &&
+                  r.status == 400 && r.body && strstr(r.body, "BPE") != NULL,
+                  "Q2 Guard B real double-newline BPE merge '\\n'+'\\n\\n' -> 400 (got %d body=%s)",
+                  r.status, r.body ? r.body : "");
+            http_resp_free(&r);
+        }
+        http_resp_free(&rmm);
+
+        CHECK(tripi_server_app_shutdown(app2) == 0, "Q2 shutdown");
+        atomic_store(&g_e2e_enable_mm_stubs, false);
+        unlink(mm_gguf);
+    }
+
+    printf("  [PASS] Suite Q Hybrid-state wire alignment + MHSP v3 capture/restore/Guard A+B E2E\n");
 }
 
 static void run_server_sec_remediation_e2e_suite(const char *workdir, const char *gguf_path) {

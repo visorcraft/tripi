@@ -355,6 +355,7 @@ struct TriPiV4Moe {
     int                    mhsp_tok_cap;
     int                    mhsp_n_pos;
     int                    mhsp_has_embeds;
+    int                    mhsp_has_mrope;
 };
 
 /* ============================================================================

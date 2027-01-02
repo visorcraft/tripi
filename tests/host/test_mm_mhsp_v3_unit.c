@@ -817,10 +817,6 @@ static void test_suite_1_mhsp_v3_codec_and_negatives(void) {
 
     /* (j) Missing required layer presence in v3 (dynamic offset 272!) -> MUST fail closed! */
     {
-        uint8_t exp_pres[2] = {
-            (uint8_t)(TRIPI_Q4_MHSP_PRESENCE_CONV | TRIPI_Q4_MHSP_PRESENCE_GDN),
-            TRIPI_Q4_MHSP_PRESENCE_KV
-        };
         /* Craft a valid-CRC v3 page with layer 0 presence = 0 (missing CONV|GDN) */
         TriPiQ4MhspLayer bad_l[2];
         memset(bad_l, 0, sizeof(bad_l));
@@ -856,7 +852,6 @@ static void test_suite_1_mhsp_v3_codec_and_negatives(void) {
               "serialize bad presence v3: %s", err);
         CHECK(tripi_v4_moe_mhsp_validate(m, bbuf, bw, mfp, tfp, afp, err, sizeof(err)) != 0,
               "v4_moe_mhsp_validate rejects missing GDN presence in v3 (dynamic header_bytes=272)");
-        (void)exp_pres;
     }
 
     /* (k) Corrupted prefix_token_sha256 (offset 120) fails read_tok_hist SHA-256 check */
@@ -869,22 +864,94 @@ static void test_suite_1_mhsp_v3_codec_and_negatives(void) {
               "read_tok_hist rejects corrupted prefix_token_sha256");
     }
 
+    /* (l) P2-2: Pure-text TriPiV4Moe (without set_default_mrope_sec) MUST reject HAS_CANVAS_MROPE v3,
+     *     and pure-text prefill followed by set_mrope without re-prefilling MUST NOT forge v3! */
+    {
+        TriPiV4Moe *m_text = build_minicpm_hybrid_moe(&bag, rt, 0x31002ULL, TRIPI_KV_Q8_0, 128, NULL);
+        /* Build a fresh non-M-RoPE handle directly without calling set_default_mrope_sec:
+         * verify provenance forgery check on m first: prefill pure text, then attach M-RoPE -> MUST reject! */
+        tripi_v4_moe_clear_mrope(m_text);
+        tripi_v4_moe_reset_kv(m_text);
+        (void)tripi_v4_moe_prefill(m_text, toks, 12, 0, NULL, 0);
+        CHECK(tripi_v4_moe_set_mrope(m_text, mpos, 12, -4, sec) == 0, "attach mrope after pure-text prefill");
+        CHECK(tripi_v4_moe_mhsp_size_v3(m_text, 12, TRIPI_HYBRID_RECURRENT_FP32, &mm) == 0u,
+              "forged M-RoPE after pure-text prefill MUST fail closed on size_v3");
+        uint8_t fbuf[4096];
+        size_t fw = 0u;
+        CHECK(tripi_v4_moe_mhsp_serialize_v3(m_text, 12, TRIPI_HYBRID_RECURRENT_FP32, &mm,
+                                             mfp, tfp, afp, psha, fbuf, sizeof(fbuf), &fw, err, sizeof(err)) != 0,
+              "forged M-RoPE after pure-text prefill MUST fail closed on serialize_v3");
+        /* Also prefill pure text WITH active M-RoPE (no embeds): HAS_MEDIA MUST fail closed! */
+        tripi_v4_moe_reset_kv(m_text);
+        CHECK(tripi_v4_moe_set_mrope(m_text, mpos, 12, -4, sec) == 0, "set_mrope before pure-text prefill");
+        (void)tripi_v4_moe_prefill(m_text, toks, 12, 0, NULL, 0);
+        CHECK(tripi_v4_moe_mhsp_size_v3(m_text, 12, TRIPI_HYBRID_RECURRENT_FP32, &mm) == 0u,
+              "HAS_MEDIA without multimodal embeds MUST fail closed on size_v3");
+        tripi_v4_moe_destroy(m_text);
+
+        /* Non-M-RoPE TriPiV4Moe (has_default_mrope_sec == 0) MUST reject HAS_CANVAS_MROPE v3 */
+        uint64_t trng = 0x31003ULL;
+        TriPiV4MoeLayer *tl = (TriPiV4MoeLayer *)bag_calloc(&bag, 2u * sizeof(*tl));
+        const int gdn_c = 2 * 2 * 16 + 4 * 16, gdn_z = 4 * 16;
+        for (int l = 0; l < 2; l++) {
+            tl[l].attn_norm = mk_ones(&bag, 64u, 1.0f);
+            tl[l].ffn_norm  = mk_ones(&bag, 64u, 1.0f);
+            tl[l].use_rope = 1; tl[l].is_dense_ffn = 1; tl[l].ff_exp = 128;
+            if (l == 0) {
+                tl[l].is_conv = 2;
+                tl[l].wq = mk_q8_0(&bag, &trng, gdn_c, 64, 0.08f); tl[l].tq = GGML_T_Q8_0;
+                tl[l].wk = mk_q8_0(&bag, &trng, gdn_z, 64, 0.08f); tl[l].tk = GGML_T_Q8_0;
+                tl[l].wo = mk_q8_0(&bag, &trng, 64, gdn_z, 0.08f); tl[l].to = GGML_T_Q8_0;
+                tl[l].conv_w = mk_f32(&bag, &trng, (size_t)gdn_c * 4u, 0.15f);
+                tl[l].ssm_alpha_w = (const uint8_t *)mk_f32(&bag, &trng, 4u * 64u, 0.08f);
+                tl[l].ssm_beta_w  = (const uint8_t *)mk_f32(&bag, &trng, 4u * 64u, 0.08f);
+                tl[l].t_alpha = GGML_T_F32; tl[l].t_beta = GGML_T_F32;
+                tl[l].ssm_a = mk_ones(&bag, 4u, -0.25f);
+                tl[l].ssm_dt_bias = mk_f32(&bag, &trng, 4u, 0.2f);
+                tl[l].ssm_norm = mk_ones(&bag, 16u, 1.0f);
+            } else {
+                tl[l].is_conv = 0;
+                tl[l].wq = mk_q8_0(&bag, &trng, 2 * 4 * 64, 64, 0.08f); tl[l].tq = GGML_T_Q8_0;
+                tl[l].wk = mk_q8_0(&bag, &trng, 2 * 64, 64, 0.08f);     tl[l].tk = GGML_T_Q8_0;
+                tl[l].wv = mk_q8_0(&bag, &trng, 2 * 64, 64, 0.08f);     tl[l].tv = GGML_T_Q8_0;
+                tl[l].wo = mk_q8_0(&bag, &trng, 64, 4 * 64, 0.08f);     tl[l].to = GGML_T_Q8_0;
+                tl[l].q_norm = mk_ones(&bag, 64u, 1.0f);
+                tl[l].k_norm = mk_ones(&bag, 64u, 1.0f);
+            }
+            tl[l].wgate_exps = mk_q8_0(&bag, &trng, 128, 64, 0.08f); tl[l].tgate = GGML_T_Q8_0;
+            tl[l].wup_exps   = mk_q8_0(&bag, &trng, 128, 64, 0.08f); tl[l].tup   = GGML_T_Q8_0;
+            tl[l].wdown_exps = mk_q8_0(&bag, &trng, 64, 128, 0.08f); tl[l].tdown = GGML_T_Q8_0;
+        }
+        TriPiV4MoeSpec tsp;
+        memset(&tsp, 0, sizeof(tsp));
+        tsp.nl = 2; tsp.H = 64; tsp.NH = 4; tsp.NKV = 2; tsp.HD = 64;
+        tsp.FF = 128; tsp.vocab = 32; tsp.tmax = 128;
+        tsp.rope_type = 1; tsp.rope_dim = 64; tsp.attn_q_gated = 1;
+        tsp.gdn_nk = 2; tsp.gdn_nv = 4; tsp.gdn_dk = 16; tsp.gdn_dv = 16; tsp.gdn_dconv = 4;
+        tsp.eps = 1e-5f; tsp.rope_theta = 10000.0f;
+        tsp.tok_embd = mk_q8_0(&bag, &trng, 32, 64, 0.25f); tsp.tok_embd_type = GGML_T_Q8_0;
+        tsp.out_norm = mk_ones(&bag, 64u, 1.0f);
+        tsp.output_w = mk_q8_0(&bag, &trng, 32, 64, 0.15f); tsp.output_type = GGML_T_Q8_0;
+        tsp.layers   = tl;
+        TriPiV4Moe *m_nomrope = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &tsp, TRIPI_KV_Q8_0, 0, 0, &m_nomrope) == 0 && m_nomrope != NULL,
+              "create non-M-RoPE v4_moe");
+        CHECK(tripi_v4_moe_mhsp_validate(m_nomrope, saved_v3, saved_len, mfp, tfp, afp, err, sizeof(err)) != 0,
+              "non-M-RoPE TriPiV4Moe MUST reject HAS_CANVAS_MROPE v3 page");
+        tripi_v4_moe_destroy(m_nomrope);
+    }
+
     free(mut);
     tripi_v4_moe_destroy(m);
     tripi_runtime_destroy(rt);
     bag_free(&bag);
-    printf("  [PASS] Suite 1: MHSP v3 (272 B) codec, tok_hist SHA-256 & 11 fail-closed negative checks\n");
+    printf("  [PASS] Suite 1: MHSP v3 (272 B) codec, tok_hist SHA-256 & 14 fail-closed negative checks\n");
 }
 
 /* ============================================================================
  * Suite 2 & 3: Arm D MHSP v3 Parity + Delta-Only M-RoPE + DSpark + Arm C Slot
  * ============================================================================ */
 static void test_suite_2_3_arm_d_and_arm_c_parity(void) {
-    TestBag bag = {0};
-    TriPiRuntime *rt = mk_runtime(2u);
-    const uint8_t *tok_embd = NULL;
-    TriPiV4Moe *m = build_minicpm_hybrid_moe(&bag, rt, 0x32001ULL, TRIPI_KV_F16, 128, &tok_embd);
-
     const int n_pre = 24;
     const int n_suf = 6;
     const int n_tot = n_pre + n_suf;
@@ -893,13 +960,6 @@ static void test_suite_2_3_arm_d_and_arm_c_parity(void) {
 
     int32_t full_ids[30];
     for (int i = 0; i < n_tot; i++) full_ids[i] = (i * 5 + 3) % 32;
-    float full_emb[30 * 64];
-    tripi_v4_dequant_rows_f32(rt, tok_embd, GGML_T_Q8_0, full_ids, n_tot, 64, full_emb);
-    for (int i = 4; i < 20; i++) {
-        for (int d = 0; d < 64; d++) {
-            full_emb[i * 64 + d] = 0.2f * sinf((float)(i * 11 + d) * 0.13f);
-        }
-    }
 
     int32_t full_mpos[3 * 30];
     for (int i = 0; i < n_pre; i++) {
@@ -926,9 +986,22 @@ static void test_suite_2_3_arm_d_and_arm_c_parity(void) {
         memcpy(pre_mpos + d * n_pre, full_mpos + d * n_tot, (size_t)n_pre * sizeof(int32_t));
     }
 
-    /* Test BOTH TRIPI_GDN_WY=0 (bit-tight) and TRIPI_GDN_WY=1 */
+    /* Test BOTH TRIPI_GDN_WY=0 (sequential bit-tight) and TRIPI_GDN_WY=1 (chunked WY),
+     * setting TRIPI_GDN_WY strictly BEFORE creating runtime/model (TSan-safe, latches knob). */
     for (int wy = 0; wy <= 1; wy++) {
         setenv("TRIPI_GDN_WY", wy ? "1" : "0", 1);
+        TestBag bag = {0};
+        TriPiRuntime *rt = mk_runtime(2u);
+        const uint8_t *tok_embd = NULL;
+        TriPiV4Moe *m = build_minicpm_hybrid_moe(&bag, rt, 0x32001ULL, TRIPI_KV_F16, 128, &tok_embd);
+
+        float full_emb[30 * 64];
+        tripi_v4_dequant_rows_f32(rt, tok_embd, GGML_T_Q8_0, full_ids, n_tot, 64, full_emb);
+        for (int i = 4; i < 20; i++) {
+            for (int d = 0; d < 64; d++) {
+                full_emb[i * 64 + d] = 0.2f * sinf((float)(i * 11 + d) * 0.13f);
+            }
+        }
 
         /* Cold Reference: full prefill [0..30) + 3 greedy decode steps */
         float h_ref[64], lg_ref[32];
@@ -1056,12 +1129,12 @@ static void test_suite_2_3_arm_d_and_arm_c_parity(void) {
         CHECK(tripi_v4_moe_set_mrope(m, NULL, 0, 0, NULL) == 0, "clear set_mrope");
         CHECK(tripi_v4_moe_set_mrope(m, NULL, 0, -14, (const int32_t[3]){ 20, 20, 20 }) != 0,
               "delta-only set_mrope rejects sum > eff_rot/2");
+
+        tripi_v4_moe_destroy(m);
+        tripi_runtime_destroy(rt);
+        bag_free(&bag);
     }
     unsetenv("TRIPI_GDN_WY");
-
-    tripi_v4_moe_destroy(m);
-    tripi_runtime_destroy(rt);
-    bag_free(&bag);
     printf("  [PASS] Suite 2 & 3: Arm D MHSP v3 (WY=0/1, fp32/int8_g32/bf16, DSpark) + Arm C Slot M-RoPE parity\n");
 }
 
@@ -1091,9 +1164,10 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
           strcmp(info_a.mmproj_sha256_hex, file_sha_hex) == 0,
           "mmproj_sha256_hex matches full file SHA-256");
 
-    /* Fail closed on all-zero mmproj_sha256 in canonical digest helper */
+    /* Fail closed on all-zero mmproj_sha256 and invalid n_tiles (P2-3) in canonical digest helper */
     {
-        uint8_t zsha[32] = {0}, outd[32] = {0};
+        uint8_t zsha[32] = {0}, oksha[32], outd[32] = {0};
+        memset(oksha, 0x42, 32u);
         TriPiMmDigestItem dummy;
         memset(&dummy, 0, sizeof(dummy));
         dummy.raw_len = 10u; dummy.decoded_w = 32; dummy.decoded_h = 32;
@@ -1101,6 +1175,14 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
         CHECK(tripi_mm_compute_canonical_media_digest(zsha, TRIPI_VIS_ARCH_MINICPMV47, 448, 9, 14, 4,
                                                       m3, s3, &dummy, 1, outd) != 0,
               "canonical media_digest rejects all-zero mmproj_sha256");
+        dummy.n_tiles = -1;
+        CHECK(tripi_mm_compute_canonical_media_digest(oksha, TRIPI_VIS_ARCH_MINICPMV47, 448, 9, 14, 4,
+                                                      m3, s3, &dummy, 1, outd) != 0,
+              "canonical media_digest rejects negative n_tiles");
+        dummy.n_tiles = TRIPI_MM_MAX_TILES + 1;
+        CHECK(tripi_mm_compute_canonical_media_digest(oksha, TRIPI_VIS_ARCH_MINICPMV47, 448, 9, 14, 4,
+                                                      m3, s3, &dummy, 1, outd) != 0,
+              "canonical media_digest rejects n_tiles > TRIPI_MM_MAX_TILES");
     }
 
     /* 4b. Create test images (PNG data URLs): imgA, imgA_raw1b (+1 trailing byte), imgA_pix1 (1 pixel changed), imgB */
@@ -1232,7 +1314,7 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
     TriPiTokenizer *tok = tripi_tok_from_gguf(gg);
     CHECK(tok != NULL, "tok_from_gguf");
 
-    /* Verify is_minicpm_gap_marker classification */
+    /* Verify is_minicpm_gap_marker classification + real GPT-2 BPE Guard B merges (P1-3) + overflow (P2-4) */
     CHECK(tripi_mm_is_minicpm_gap_marker(tok, 2)  == true,  "nl is gap marker");
     CHECK(tripi_mm_is_minicpm_gap_marker(tok, 7)  == true,  "<image> is gap marker");
     CHECK(tripi_mm_is_minicpm_gap_marker(tok, 9)  == true,  "</image> is gap marker");
@@ -1241,6 +1323,56 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
     CHECK(tripi_mm_is_minicpm_gap_marker(tok, 3)  == false, "<image_id> is NOT gap marker");
     CHECK(tripi_mm_is_minicpm_gap_marker(tok, 13) == false, "'A' is NOT gap marker");
     CHECK(tripi_mm_is_minicpm_gap_marker(tok, 19) == false, "'Q' is NOT gap marker");
+
+    {
+        /* Build a real GPT-2 BPE tokenizer with merges "Ċ Ċ" -> "ĊĊ" and "Ċ ĊĊ" -> "ĊĊĊ"
+         * (mirroring real Qwen3.5 / MiniCPM-V-4.7 newline BPE merges from Audit §1.3!)
+         * plus "Q ?" -> "Q?" for general text-seam verification. */
+        char bpe_path[256];
+        snprintf(bpe_path, sizeof(bpe_path), "%s/bpe_guard.gguf", tmp_dir);
+        static const char *const bvoc[] = { "Ċ", "A", "Q", "?", "ĊĊ", "ĊĊĊ", "QA" };
+        static const int32_t     btt[]  = {  1,   1,   1,   1,    1,     1,    1  };
+        static const char *const bmrg[] = { "Ċ Ċ", "Ċ ĊĊ", "Q A" };
+        Buf bkv = {0};
+        uint64_t bn = 0u;
+        kv_str(&bkv, "general.architecture", "qwen35"); bn++;
+        kv_str(&bkv, "tokenizer.ggml.model", "gpt2"); bn++;
+        kv_str_arr(&bkv, "tokenizer.ggml.tokens", bvoc, 7u); bn++;
+        kv_i32_arr(&bkv, "tokenizer.ggml.token_type", btt, 7u); bn++;
+        kv_str_arr(&bkv, "tokenizer.ggml.merges", bmrg, 3u); bn++;
+        SynTensorList btl = {0};
+        write_gguf_file(bpe_path, bn, &bkv, &btl);
+        free(bkv.data);
+        stl_free(&btl);
+
+        TriPiGguf *bg = tripi_gguf_open(bpe_path);
+        CHECK(bg != NULL, "open bpe_guard.gguf");
+        TriPiTokenizer *btok = tripi_tok_from_gguf(bg);
+        CHECK(btok != NULL, "tok from bpe_guard.gguf");
+        const int32_t nl_tok = 0; /* "Ċ" == '\n' */
+        const int32_t q_tok  = 2; /* "Q" */
+        int32_t *s_ids = NULL;
+        int32_t n_s = tripi_tok_encode(btok, "Q?", 2u, 0, true, &s_ids);
+        CHECK(n_s == 2 && tripi_mm_boundary_bpe_clean(btok, nl_tok, "Q?", 2u, s_ids, n_s) == true,
+              "Guard B accepts clean suffix 'Q?' after '\\n'");
+        free(s_ids);
+        n_s = tripi_tok_encode(btok, "\nQ?", 3u, 0, true, &s_ids);
+        CHECK(n_s > 0 && tripi_mm_boundary_bpe_clean(btok, nl_tok, "\nQ?", 3u, s_ids, n_s) == false,
+              "Guard B rejects '\\n'+'\\n' -> 'ĊĊ' BPE merge across boundary");
+        free(s_ids);
+        n_s = tripi_tok_encode(btok, "\n\nQ?", 4u, 0, true, &s_ids);
+        CHECK(n_s > 0 && s_ids[0] == 4 /* ĊĊ */ &&
+              tripi_mm_boundary_bpe_clean(btok, nl_tok, "\n\nQ?", 4u, s_ids, n_s) == false,
+              "Guard B rejects '\\n'+'\\n\\n' -> 'ĊĊĊ' BPE merge (real Qwen3.5 double-newline hazard)");
+        free(s_ids);
+        n_s = tripi_tok_encode(btok, "A?", 2u, 0, true, &s_ids);
+        CHECK(n_s == 2 && tripi_mm_boundary_bpe_clean(btok, q_tok, "A?", 2u, s_ids, n_s) == false,
+              "Guard B rejects 'Q'+'A' -> 'QA' BPE merge across text boundary");
+        free(s_ids);
+        tripi_tok_free(btok);
+        tripi_gguf_close(bg);
+        unlink(bpe_path);
+    }
 
     /* Build Cold [imgA, imgB, "Q?"] */
     char cold_rendered[512];
@@ -1294,6 +1426,17 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
                                            &suf_mpos, &ext_delta, NULL) == 0,
           "compute_canvas_mrope_ex extension");
 
+    /* P2-4: int32_t overflow in start_logical_pos / prefix_token_offset MUST fail closed */
+    {
+        int32_t *ov_pos = NULL, ov_delta = 0;
+        CHECK(tripi_mm_compute_canvas_mrope_ex(tok, &p_tail, suf_ids, n_suf,
+                                               INT32_MAX, 0, &ov_pos, &ov_delta, NULL) != 0 && !ov_pos,
+              "start_logical_pos overflow fails closed");
+        CHECK(tripi_mm_compute_canvas_mrope_ex(tok, &p_tail, suf_ids, n_suf,
+                                               0, INT32_MAX, &ov_pos, &ov_delta, NULL) != 0 && !ov_pos,
+              "prefix_token_offset overflow fails closed");
+    }
+
     /* Verify BIT-FOR-BIT identity of IDs, embeddings, 3D M-RoPE positions, and rope_delta! */
     CHECK(n_pfx + n_suf == n_cold, "token count match (%d+%d == %d)", n_pfx, n_suf, n_cold);
     CHECK(memcmp(cold_ids, pfx_ids, (size_t)n_pfx * sizeof(int32_t)) == 0, "prefix IDs bit-identical");
@@ -1309,13 +1452,14 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
               "suffix M-RoPE dim %d bit-identical", d);
     }
 
-    /* End-to-End TriPiV4Moe parity: MHSP v3 restore [imgA] + prefill_embeds [imgB, Q?] vs Cold [imgA, imgB, Q?] */
-    {
+    /* End-to-End TriPiV4Moe parity: MHSP v3 restore [imgA] + prefill_embeds [imgB, Q?] vs Cold [imgA, imgB, Q?]
+     * Tested for BOTH WY=0 (bit-tight sequential) and WY=1 (chunked WY), setting env strictly before runtime creation. */
+    for (int wy = 0; wy <= 1; wy++) {
+        setenv("TRIPI_GDN_WY", wy ? "1" : "0", 1);
         TestBag bag = {0};
         TriPiRuntime *rt = mk_runtime(2u);
         TriPiV4Moe *m = build_minicpm_hybrid_moe(&bag, rt, 0x36001ULL, TRIPI_KV_F16, 256, NULL);
         const int32_t sec[3] = { 11, 11, 10 };
-        setenv("TRIPI_GDN_WY", "0", 1);
 
         /* Cold full [imgA, imgB, Q?] */
         float h_cold[64], lg_cold[32];
@@ -1346,14 +1490,14 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
         size_t written = 0u;
         CHECK(tripi_v4_moe_mhsp_serialize_v3(m, n_pfx, TRIPI_HYBRID_RECURRENT_FP32, &mm,
                                              mfp, tfp, afp, psha, v3buf, need, &written, err, sizeof(err)) == 0,
-              "ext serialize A: %s", err);
+              "ext serialize A wy=%d: %s", wy, err);
 
         /* Reset -> restore [imgA] -> set full-indexed extension M-RoPE -> prefill_embeds [imgB, Q?] at pos0 = n_pfx */
         tripi_v4_moe_clear_mrope(m);
         tripi_v4_moe_reset_kv(m);
         int rpos = 0;
         CHECK(tripi_v4_moe_mhsp_restore(m, v3buf, written, mfp, tfp, afp, NULL, &rpos, err, sizeof(err)) == 0 &&
-              rpos == n_pfx, "ext restore A: %s", err);
+              rpos == n_pfx, "ext restore A wy=%d: %s", wy, err);
 
         int32_t *ext_full_mpos = (int32_t *)calloc(3u * (size_t)n_cold, sizeof(int32_t));
         CHECK(ext_full_mpos != NULL, "alloc ext_full_mpos");
@@ -1367,14 +1511,14 @@ static void test_suite_4_5_6_mm_digest_cache_and_extension(const char *tmp_dir) 
         int32_t tok_ext = tripi_v4_moe_prefill_embeds(m, suf_ids, suf_emb, n_suf, n_pfx, h_ext, 1);
         tripi_v4_moe_logits(m, h_ext, lg_ext);
         float diff = max_abs_diff(lg_ext, lg_cold, 32u);
-        CHECK(diff < 1e-4f && tok_ext == tok_cold,
-              "sequential multi-image extension parity diff=%g tok=(%d vs %d)", diff, tok_ext, tok_cold);
+        CHECK(diff < (wy ? 5e-3f : 1e-4f) && tok_ext == tok_cold,
+              "sequential multi-image extension parity wy=%d diff=%g tok=(%d vs %d)", wy, diff, tok_ext, tok_cold);
 
-        unsetenv("TRIPI_GDN_WY");
         tripi_v4_moe_destroy(m);
         tripi_runtime_destroy(rt);
         bag_free(&bag);
     }
+    unsetenv("TRIPI_GDN_WY");
 
     free(cold_ids); free(cold_emb); free(cold_mpos);
     free(pfx_ids);  free(pfx_emb);  free(pfx_mpos);
@@ -1420,6 +1564,18 @@ static void make_v3_envelope_page(uint8_t *buf, size_t total_len,
     tripi_hybrid_mhsp_v3_write_mm_ext(&mm, buf + TRIPI_Q4_MHSP_HEADER_BYTES);
     /* Non-zero payload byte so distinct digest_seeds have distinct page SHA-256 */
     buf[total_len - 1u] = digest_seed;
+}
+
+typedef struct {
+    TriPiV4Moe    *m;
+    const uint8_t *mfp;
+    const uint8_t *tfp;
+    const uint8_t *afp;
+} Suite7MoeValCtx;
+
+static int suite7_v4_moe_validator_cb(void *user, const uint8_t *page, size_t len, char *err, size_t err_cap) {
+    Suite7MoeValCtx *c = (Suite7MoeValCtx *)user;
+    return tripi_v4_moe_mhsp_validate(c->m, page, len, c->mfp, c->tfp, c->afp, err, err_cap);
 }
 
 static void test_suite_7_idempotent_renew_and_working_set_eviction(void) {
@@ -1520,7 +1676,67 @@ static void test_suite_7_idempotent_renew_and_working_set_eviction(void) {
     }
 
     tripi_hybrid_cache_destroy(c);
-    printf("  [PASS] Suite 7: Idempotent X-TriPi-Hybrid-Renew & working-set > capacity LRU eviction\n");
+
+    /* P2-6: Admit a REAL serialized TriPiV4Moe MHSP v3 page via tripi_hybrid_admit_page + put_renew! */
+    {
+        TestBag bag = {0};
+        TriPiRuntime *rt = mk_runtime(2u);
+        TriPiV4Moe *m = build_minicpm_hybrid_moe(&bag, rt, 0x37001ULL, TRIPI_KV_Q8_0, 128, NULL);
+        const int32_t rtoks[8] = { 0, 1, 2, 3, 4, 6, 7, 8 };
+        float rembs[8 * 64];
+        for (int i = 0; i < 8 * 64; i++) rembs[i] = 0.04f * cosf((float)i * 0.09f);
+        int32_t rmpos[3 * 8];
+        for (int i = 0; i < 8; i++) rmpos[i] = rmpos[8 + i] = rmpos[16 + i] = (i < 4) ? i : 4;
+        const int32_t rsec[3] = { 11, 11, 10 };
+        CHECK(tripi_v4_moe_set_mrope(m, rmpos, 8, -3, rsec) == 0, "suite7 real set_mrope");
+        tripi_v4_moe_reset_kv(m);
+        (void)tripi_v4_moe_prefill_embeds(m, rtoks, rembs, 8, 0, NULL, 0);
+
+        uint8_t afp[32] = {0}, psha[32] = {0};
+        tripi_hybrid_prefix_token_sha256(rtoks, 8u, psha);
+        TriPiHybridMmMeta mm;
+        memset(&mm, 0, sizeof(mm));
+        mm.present = true; mm.mrope_delta = -3;
+        mm.mrope_sec[0] = 11u; mm.mrope_sec[1] = 11u; mm.mrope_sec[2] = 10u;
+        mm.mm_flags = (uint8_t)(TRIPI_HYBRID_MM_FLAG_HAS_MEDIA | TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE);
+        mm.next_image_idx = 1u;
+        memset(mm.media_digest, 0xEE, 32u);
+
+        size_t need = tripi_v4_moe_mhsp_size_v3(m, 8, TRIPI_HYBRID_RECURRENT_INT8_G32, &mm);
+        CHECK(need > TRIPI_HYBRID_MHSP_V3_HEADER_BYTES, "suite7 real v3 size");
+        uint8_t *real_v3 = (uint8_t *)bag_calloc(&bag, need);
+        size_t written = 0u;
+        CHECK(tripi_v4_moe_mhsp_serialize_v3(m, 8, TRIPI_HYBRID_RECURRENT_INT8_G32, &mm,
+                                             mfp, tfp, afp, psha, real_v3, need, &written, err, sizeof(err)) == 0,
+              "suite7 real serialize_v3: %s", err);
+
+        Suite7MoeValCtx vctx = { m, mfp, tfp, afp };
+        TriPiHybridPageValidator val = { suite7_v4_moe_validator_cb, &vctx };
+        TriPiHybridEnvelope aenv;
+        memset(&aenv, 0, sizeof(aenv));
+        CHECK(tripi_hybrid_admit_page(real_v3, written, TRIPI_HYBRID_FAMILY_QWEN4, &pol, &val, &aenv, err, sizeof(err)) == TRIPI_HYBRID_OK,
+              "suite7 real admit_page with v4_moe validator: %s", err);
+        TriPiHybridCache *rc = tripi_hybrid_cache_create(written * 2u, 4u);
+        CHECK(rc != NULL, "suite7 real cache create");
+        TriPiHybridPageInfo rinfo;
+        memset(&rinfo, 0, sizeof(rinfo));
+        bool rreused = false;
+        CHECK(tripi_hybrid_cache_put_renew(rc, "tenant1", "real_v3_page", real_v3, written,
+                                           TRIPI_HYBRID_FAMILY_QWEN4, &pol, true, true,
+                                           &rinfo, &rreused, err, sizeof(err)) == TRIPI_HYBRID_OK,
+              "suite7 real put_renew: %s", err);
+        CHECK(!rreused && rinfo.version == 3u && rinfo.lease_count == 1u &&
+              rinfo.mm_meta.present && rinfo.mm_meta.mrope_delta == -3, "suite7 real put_renew info");
+        CHECK(tripi_hybrid_cache_lease_renew(rc, "tenant1", "real_v3_page", TRIPI_HYBRID_FAMILY_QWEN4,
+                                             &pol, &rinfo, err, sizeof(err)) == TRIPI_HYBRID_OK &&
+              rinfo.lease_count == 1u, "suite7 real lease_renew idempotent");
+        tripi_hybrid_cache_destroy(rc);
+        tripi_v4_moe_destroy(m);
+        tripi_runtime_destroy(rt);
+        bag_free(&bag);
+    }
+
+    printf("  [PASS] Suite 7: Idempotent X-TriPi-Hybrid-Renew, real MHSP v3 admit & working-set LRU eviction\n");
 }
 
 int main(void) {

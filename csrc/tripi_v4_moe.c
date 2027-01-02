@@ -648,6 +648,7 @@ static int v4_moe_realloc_kv_caches(TriPiV4Moe *m, int kv_type, int window, int 
     m->kv_ring_sinks = ring_sinks;
     m->mhsp_n_pos = 0;
     m->mhsp_has_embeds = 0;
+    m->mhsp_has_mrope = 0;
     v4_moe_kv_page_reset_state(m);
     if (m->kv_page.mode != TRIPI_V4_KV_PAGE_MODE_OFF) {
         m->kv_page.model_eligible = v4_moe_kv_page_check_model_eligible(m);
@@ -687,6 +688,7 @@ void tripi_v4_moe_destroy(TriPiV4Moe *m) {
     m->mhsp_tok_cap  = 0;
     m->mhsp_n_pos    = 0;
     m->mhsp_has_embeds = 0;
+    m->mhsp_has_mrope  = 0;
     free(m->mrope_pos);
     m->mrope_pos = NULL;
     m->mrope_active = 0;
@@ -1063,6 +1065,13 @@ int tripi_v4_moe_set_mrope(TriPiV4Moe *m, const int32_t *pos_3xn, int n_pos, int
     m->mrope_active = 0;
     m->mrope_n_pos  = 0;
     m->mrope_delta  = 0;
+    /* Changing M-RoPE invalidates any previously recorded prefix provenance so a caller
+     * cannot prefill pure text and then attach M-RoPE to forge an MHSP v3 header. */
+    if (m->mhsp_n_pos > 0) {
+        m->mhsp_n_pos      = 0;
+        m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope  = 0;
+    }
     if ((!pos_3xn && n_pos > 0) || (pos_3xn && n_pos <= 0) || n_pos < 0) return -1;
     if (!pos_3xn && n_pos == 0) {
         /* Backward-compatible clear when both rope_delta == 0 and sec == NULL;
@@ -1125,6 +1134,11 @@ void tripi_v4_moe_clear_mrope(TriPiV4Moe *m) {
     m->mrope_active = 0;
     m->mrope_n_pos  = 0;
     m->mrope_delta  = 0;
+    if (m->mhsp_n_pos > 0) {
+        m->mhsp_n_pos      = 0;
+        m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope  = 0;
+    }
 }
 
 static inline void v4_moe_apply_rope_token(
@@ -1175,6 +1189,7 @@ void tripi_v4_moe_reset_kv(TriPiV4Moe *m) {
     if (!m || !m->active) return;
     m->mhsp_n_pos = 0;
     m->mhsp_has_embeds = 0;
+    m->mhsp_has_mrope = 0;
     m->last_chunk_n = 0;
     m->gdn_spec_active = 0;
     m->gdn_spec_written = 0;
@@ -1424,6 +1439,7 @@ void tripi_v4_moe_set_bounded_kv(TriPiV4Moe *m, int window, int sinks) {
         m->kv_sinks  = eff_sinks;
         m->mhsp_n_pos = 0;
         m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope = 0;
         v4_moe_int_kv_page_invalidate_all(m);
         if (m->kv_page.mode != TRIPI_V4_KV_PAGE_MODE_OFF) {
             m->kv_page.model_eligible = v4_moe_kv_page_check_model_eligible(m);
@@ -4451,6 +4467,7 @@ int32_t tripi_v4_moe_prefill_embeds(
         if (m->stream_last_err != 0) {
             m->mhsp_n_pos = 0;
             m->mhsp_has_embeds = 0;
+            m->mhsp_has_mrope = 0;
             return -1;
         }
         done += cur;
@@ -4458,14 +4475,20 @@ int32_t tripi_v4_moe_prefill_embeds(
     }
     if (ids && tripi_v4_moe_supports_mhsp(m)) {
         if (tripi_v4_moe_mhsp_record_tokens(m, ids, n, pos0) == 0) {
-            if (pos0 == 0) m->mhsp_has_embeds = 0;
-            if (embeds || m->mrope_active || m->mrope_delta != 0) m->mhsp_has_embeds = 1;
+            if (pos0 == 0) {
+                m->mhsp_has_embeds = 0;
+                m->mhsp_has_mrope  = 0;
+            }
+            if (embeds) m->mhsp_has_embeds = 1;
+            if (m->mrope_active || m->mrope_delta != 0) m->mhsp_has_mrope = 1;
         } else {
             m->mhsp_has_embeds = 0;
+            m->mhsp_has_mrope  = 0;
         }
     } else {
         m->mhsp_n_pos = 0;
         m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope = 0;
     }
     float *h_last = m->tmp_h_buf;
     float *h_rot  = m->tmp_h2_buf;
@@ -4489,6 +4512,7 @@ int tripi_v4_moe_prefill_all_h(
     if (!m || !m->active || !ids || !out_all_h || n <= 0) return -1;
     m->mhsp_n_pos = 0;
     m->mhsp_has_embeds = 0;
+    m->mhsp_has_mrope = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     const int eff_max_pf = (m->loopres_active && m->loopres_bank_cap > 0) ? m->loopres_bank_cap : m->max_pf;
     int done = 0;
@@ -4511,6 +4535,7 @@ int32_t tripi_v4_moe_step(
     if (!m || !m->active) return -1;
     m->mhsp_n_pos = 0;
     m->mhsp_has_embeds = 0;
+    m->mhsp_has_mrope = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     v4_moe_int_forward_chunk_ex(m, &tok, NULL, 1, pos);
     if (m->stream_last_err != 0) return -1;
@@ -4530,6 +4555,7 @@ void tripi_v4_moe_body_step(
     if (!m || !m->active) return;
     m->mhsp_n_pos = 0;
     m->mhsp_has_embeds = 0;
+    m->mhsp_has_mrope = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     v4_moe_int_forward_chunk_ex(m, &tok, NULL, 1, pos);
     if (out_x_raw)  memcpy(out_x_raw, m->x_buf, (size_t)s->H * sizeof(float));
@@ -6573,18 +6599,26 @@ static int v4_moe_mhsp_ensure_tok_hist(TriPiV4Moe *m, int need_cap) {
 int tripi_v4_moe_mhsp_record_tokens(TriPiV4Moe *m, const int32_t *ids, int n, int pos0) {
     if (!m || !ids || n <= 0 || pos0 < 0 || !tripi_v4_moe_supports_mhsp(m)) return -1;
     if (pos0 > m->spec.tmax - n) {
-        m->mhsp_n_pos = 0;
+        m->mhsp_n_pos      = 0;
+        m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope  = 0;
         return -1;
     }
     if (pos0 == 0) {
-        m->mhsp_n_pos = 0;
+        m->mhsp_n_pos      = 0;
+        m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope  = 0;
     } else if (pos0 != m->mhsp_n_pos) {
-        m->mhsp_n_pos = 0;
+        m->mhsp_n_pos      = 0;
+        m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope  = 0;
         return -1;
     }
     const int end_pos = pos0 + n;
     if (v4_moe_mhsp_ensure_tok_hist(m, end_pos) != 0) {
-        m->mhsp_n_pos = 0;
+        m->mhsp_n_pos      = 0;
+        m->mhsp_has_embeds = 0;
+        m->mhsp_has_mrope  = 0;
         return -1;
     }
     memcpy(m->mhsp_tok_hist + pos0, ids, (size_t)n * sizeof(int32_t));
@@ -6718,8 +6752,11 @@ static void v4_moe_mhsp_fill_expect(
     }
     expect->layer_types       = types;
     expect->expected_presence = pres;
+    /* Always enforce mrope_sec (matching TriPiV4Q4): when no GGUF rope.dimension_sections
+     * were configured, expected_mrope_sec remains {0,0,0} so HAS_CANVAS_MROPE v3 pages
+     * fail closed on non-M-RoPE models. */
+    expect->check_mrope_sec = 1;
     if (m->has_default_mrope_sec) {
-        expect->check_mrope_sec       = 1;
         expect->expected_mrope_sec[0] = (uint16_t)m->default_mrope_sec[0];
         expect->expected_mrope_sec[1] = (uint16_t)m->default_mrope_sec[1];
         expect->expected_mrope_sec[2] = (uint16_t)m->default_mrope_sec[2];
@@ -6738,16 +6775,40 @@ static int v4_moe_mhsp_check_live_mm_ext(
     if (tripi_hybrid_mhsp_v3_validate_mm_meta(&norm, (uint32_t)n_pos, (uint32_t)m->spec.tmax, err, err_cap) != 0) {
         return -1;
     }
+    const int has_media = ((mm_ext->mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_MEDIA) != 0u);
     const int has_mrope = ((mm_ext->mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE) != 0u);
+    if (has_media != (m->mhsp_has_embeds != 0)) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap,
+                     has_media ? "v4_moe MHSP v3: HAS_MEDIA requested without recorded multimodal embeddings"
+                               : "v4_moe MHSP v3: recorded multimodal embeddings require HAS_MEDIA flag");
+        }
+        return -1;
+    }
+    if (has_mrope != (m->mhsp_has_mrope != 0)) {
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap,
+                     has_mrope ? "v4_moe MHSP v3: HAS_CANVAS_MROPE requested without M-RoPE prefill provenance"
+                               : "v4_moe MHSP v3: recorded M-RoPE prefill requires HAS_CANVAS_MROPE flag");
+        }
+        return -1;
+    }
     if (has_mrope) {
         if (!m->mrope_active) {
             if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP v3: HAS_CANVAS_MROPE requested but live M-RoPE is inactive");
             return -1;
         }
+        if (!m->has_default_mrope_sec) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP v3: model has no configured M-RoPE sections");
+            return -1;
+        }
         if (m->mrope_delta != mm_ext->mrope_delta ||
             m->mrope_sec[0] != (int)mm_ext->mrope_sec[0] ||
             m->mrope_sec[1] != (int)mm_ext->mrope_sec[1] ||
-            m->mrope_sec[2] != (int)mm_ext->mrope_sec[2]) {
+            m->mrope_sec[2] != (int)mm_ext->mrope_sec[2] ||
+            m->default_mrope_sec[0] != (int)mm_ext->mrope_sec[0] ||
+            m->default_mrope_sec[1] != (int)mm_ext->mrope_sec[1] ||
+            m->default_mrope_sec[2] != (int)mm_ext->mrope_sec[2]) {
             if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP v3: mm_ext M-RoPE parameters mismatch live engine state");
             return -1;
         }
@@ -6769,7 +6830,7 @@ static int v4_moe_mhsp_check_live_mm_ext(
 
 size_t tripi_v4_moe_mhsp_size_ex(const TriPiV4Moe *m, int n_pos, TriPiHybridRecurrentQuant rq) {
     if (!tripi_v4_moe_supports_mhsp(m) || n_pos <= 0 || n_pos > m->spec.tmax) return 0u;
-    if (m->mrope_active || m->mrope_delta != 0 || m->mhsp_has_embeds) return 0u;
+    if (m->mrope_active || m->mrope_delta != 0 || m->mhsp_has_embeds || m->mhsp_has_mrope) return 0u;
     if (!m->mhsp_tok_hist || m->mhsp_n_pos != n_pos || m->mhsp_tok_cap < n_pos) return 0u;
     const int nl = m->spec.nl;
     TriPiQ4MhspLayer *layers = (TriPiQ4MhspLayer *)calloc((size_t)nl, sizeof(TriPiQ4MhspLayer));
@@ -6800,7 +6861,8 @@ int tripi_v4_moe_mhsp_serialize_ex(
     if (out_bytes) *out_bytes = 0u;
     if (err && err_cap > 0u) err[0] = '\0';
     if (!tripi_v4_moe_supports_mhsp(m) || !buf || !model_fp || !tokenizer_fp ||
-        n_pos <= 0 || n_pos > m->spec.tmax || m->mrope_active || m->mrope_delta != 0 || m->mhsp_has_embeds) {
+        n_pos <= 0 || n_pos > m->spec.tmax || m->mrope_active || m->mrope_delta != 0 ||
+        m->mhsp_has_embeds || m->mhsp_has_mrope) {
         if (err && err_cap > 0u) snprintf(err, err_cap, "v4_moe MHSP serialize: invalid argument or unsupported model");
         return -1;
     }
@@ -7045,8 +7107,10 @@ static int v4_moe_mhsp_restore_common(
 
     m->mhsp_n_pos            = qsa_only ? 0 : (int)v.n_pos;
     m->mhsp_has_embeds       = (!qsa_only && v.mm_ext.present &&
-                                (v.mm_ext.mm_flags & (uint8_t)(TRIPI_HYBRID_MM_FLAG_HAS_MEDIA |
-                                                               TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE)) != 0u)
+                                (v.mm_ext.mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_MEDIA) != 0u)
+                             ? 1 : 0;
+    m->mhsp_has_mrope        = (!qsa_only && v.mm_ext.present &&
+                                (v.mm_ext.mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE) != 0u)
                              ? 1 : 0;
     m->last_chunk_n          = 0;
     m->gdn_spec_active       = 0;

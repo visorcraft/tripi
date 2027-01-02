@@ -131,6 +131,7 @@ extern __typeof__(tripi_mm_splice_prompt_ex)              tripi_mm_splice_prompt
 extern __typeof__(tripi_mm_splice_prompt_from_idx)        tripi_mm_splice_prompt_from_idx        __attribute__((weak));
 extern __typeof__(tripi_mm_compute_canvas_mrope_ex)       tripi_mm_compute_canvas_mrope_ex       __attribute__((weak));
 extern __typeof__(tripi_mm_is_minicpm_gap_marker)         tripi_mm_is_minicpm_gap_marker         __attribute__((weak));
+extern __typeof__(tripi_mm_boundary_bpe_clean)            tripi_mm_boundary_bpe_clean            __attribute__((weak));
 extern __typeof__(tripi_q4_mhsp_read_tok_hist)            tripi_q4_mhsp_read_tok_hist            __attribute__((weak));
 extern __typeof__(tripi_engine_q4_mhsp_size_v3)           tripi_engine_q4_mhsp_size_v3           __attribute__((weak));
 extern __typeof__(tripi_engine_q4_mhsp_serialize_v3)      tripi_engine_q4_mhsp_serialize_v3      __attribute__((weak));
@@ -3358,6 +3359,9 @@ static bool server_hybrid_boundary_bpe_clean(
     const char *suffix_text, size_t suffix_len,
     const int32_t *suffix_ids, int32_t n_suffix
 ) {
+    if (tripi_mm_boundary_bpe_clean) {
+        return tripi_mm_boundary_bpe_clean(tok, last_prefix_tok, suffix_text, suffix_len, suffix_ids, n_suffix);
+    }
     if (!tok || last_prefix_tok < 0 || !suffix_text || suffix_len == 0u || !suffix_ids || n_suffix <= 0) {
         return false;
     }
@@ -3367,8 +3371,6 @@ static bool server_hybrid_boundary_bpe_clean(
         free(last_dec);
         return false;
     }
-    /* Bound probe to the leading portion (<= 256 bytes) if suffix is very long? No,
-     * encode full last_dec + suffix_text so every seam merge is caught deterministically. */
     char *comb = (char *)malloc(last_len + suffix_len + 1u);
     if (!comb) {
         free(last_dec);
@@ -10324,6 +10326,11 @@ static void handle_hybrid_state_load(ServerState *srv, TriPiHttpConn *conn, cons
                                     err[0] ? err : "invalid X-TriPi-Hybrid-Renew header");
         return;
     }
+    if (want_renew && req->has_hybrid_lease_hdr && !want_lease) {
+        (void)send_http_error_param(conn, 400, "Bad Request", "X-TriPi-Hybrid-Renew",
+                                    "X-TriPi-Hybrid-Renew: true conflicts with X-TriPi-Hybrid-Lease: false");
+        return;
+    }
     const bool lease_probe = ((want_lease || want_renew) && req->body_len == 0u);
     if (!lease_probe && (!req->body || req->body_len < (size_t)TRIPI_HYBRID_ENVELOPE_BYTES)) {
         (void)send_http_error_param(conn, 400, "Bad Request", "body",
@@ -10635,7 +10642,9 @@ static int server_hybrid_capture_cb(void *vctx) {
     rc = 0;
 
 done:
-    /* Reset the model/slot unconditionally, even on error, so no captured state leaks. */
+    /* Reset the model/slot AND clear Canvas M-RoPE unconditionally, even on error,
+     * so no captured recurrent/KV/M-RoPE state can leak to subsequent requests. */
+    if (tripi_engine_clear_mrope) tripi_engine_clear_mrope(eng);
     if (c->family == TRIPI_HYBRID_FAMILY_CASCADE) tripi_engine_nh_chsp_reset(eng);
     else                                          tripi_engine_q4_mhsp_reset_slot(eng);
     if (rc != 0) {
@@ -10901,7 +10910,8 @@ static void handle_hybrid_state_capture(ServerState *srv, TriPiHttpConn *conn, c
         memset(&mprep, 0, sizeof(mprep));
         char mm_err[256] = {0};
         if (server_run_mm_prepare(rt, jmsgs, disable_vis_cache_cap, 0, &mprep, mm_err, sizeof(mm_err)) != 0 ||
-            !mprep.has_media || mprep.n_images <= 0 || mprep.n_images > (int)TRIPI_HYBRID_MM_MAX_IMAGES ||
+            !mprep.has_media || mprep.n_video_frames > 0 || mprep.n_items != mprep.n_images ||
+            mprep.n_images <= 0 || mprep.n_images > (int)TRIPI_HYBRID_MM_MAX_IMAGES ||
             !mprep.has_media_digest_v3 || mprep.n_messages <= 0) {
             tripi_mm_prepared_free(&mprep);
             (void)tripi_server_models_release_lease(srv->models, &mlease);

@@ -211,6 +211,13 @@ int tripi_mm_compute_canvas_mrope_ex(
  * (<slice>, </slice>, <image>, </image>, or '\n') that would merge into an adjacent visual frame. */
 bool tripi_mm_is_minicpm_gap_marker(const TriPiTokenizer *tok, int32_t tok_id);
 
+/* True iff concatenating decoded `last_prefix_tok` with `suffix_text` encodes cleanly as
+ * [last_prefix_tok, suffix_ids[0..n_suffix)] with zero BPE token merge across the boundary. */
+bool tripi_mm_boundary_bpe_clean(
+    const TriPiTokenizer *tok, int32_t last_prefix_tok,
+    const char *suffix_text, size_t suffix_len,
+    const int32_t *suffix_ids, int32_t n_suffix);
+
 /* Canonical MHSP v3 full 256-bit media_digest over projector SHA-256, preprocessing params,
  * raw encoded media SHA-256, decoded RGB8 SHA-256, and tile/slice geometry. */
 int tripi_mm_compute_canonical_media_digest(

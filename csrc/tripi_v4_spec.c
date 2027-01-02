@@ -1254,6 +1254,7 @@ int tripi_v4_moe_slot_load(TriPiV4Moe *m, int slot_id, int *out_n_pos) {
     }
     m->mhsp_n_pos            = 0;
     m->mhsp_has_embeds       = 0;
+    m->mhsp_has_mrope        = 0;
     m->last_chunk_n          = 0;
     m->gdn_spec_active       = 0;
     m->gdn_spec_written      = 0;
