@@ -6,6 +6,7 @@
 
 #include "tripi_anon_kv.h"
 #include "tripi_backend_bind.h"
+#include "tripi_executor.h"
 #include "tripi_gemma4.h"
 #include "tripi_math_neon.h"
 #include "tripi_spec_prefill.h"
@@ -99,6 +100,10 @@ typedef struct {
     uint8_t *kv_blob;          /* contiguous lazy anon mmap mirror of all own_lim K+V rings */
     size_t   kv_blob_bytes;
     size_t   kv_blob_map_bytes;
+    bool     kv_blob_synced;   /* true when kv_blob mirrors active KV rows at saved state */
+    uint64_t prefix_tag;       /* non-zero shared-prefix lineage tag minted by slot_copy */
+    int32_t  prefix_lo[G4_MAX_KV_LAYERS];
+    int32_t  prefix_hi[G4_MAX_KV_LAYERS];
 } G4SlotState;
 
 struct TriPiGemma4Runner {
@@ -202,6 +207,25 @@ struct TriPiGemma4Runner {
     G4SlotState      slots[TRIPI_G4_MAX_SLOTS];
     int32_t          active_slot;    /* currently loaded slot in NPU DDR, or -1 */
     int32_t          last_h_row_idx; /* row index in va_h_out holding the most recent token's hidden state */
+
+    /* Incremental dirty-row KV save, exact shared-prefix skipping, and lazy B>1 batch buffers */
+    int32_t          active_synced_pos;
+    bool             active_kv_dirty_full;
+    uint64_t         next_prefix_tag;
+    uint64_t         live_prefix_tag[G4_MAX_KV_LAYERS];
+    int32_t          live_prefix_lo[G4_MAX_KV_LAYERS];
+    int32_t          live_prefix_hi[G4_MAX_KV_LAYERS];
+    TriPiExecutor   *kv_exec;
+    bool             kv_exec_inited;
+    int32_t          kv_threads_cfg;
+    bool             batch_head_enabled;
+    bool             batch_ple_enabled;
+    float           *batch_h_buf;
+    int32_t          batch_h_cap;
+    float           *batch_x_buf;
+    int32_t          batch_x_cap;
+    float           *batch_ple_buf;
+    int32_t          batch_ple_cap;
 
     /* T1: Optional borrowed speculative-prefill phase profiler (NULL = zero overhead) */
     TriPiSpecPrefillProfile *spec_profile;
@@ -822,6 +846,51 @@ static int g4_setup_split_weights_and_chains(TriPiGemma4Runner *r, const char *c
     }
 
     if (any_split_head) {
+        /* Opt-in GPU head override for M=1..8 A/B benchmarking (default 0 preserves fast head_*.bin mmap). */
+        int32_t gpu_head_override = 0;
+        const char *gh_env = getenv("TRIPI_G4_GPU_HEAD_ROWS");
+        if (gh_env && gh_env[0]) {
+            int v = atoi(gh_env);
+            if (v > 0) gpu_head_override = (v / 64) * 64;
+        }
+        bool force_cold_head = false;
+        if (gpu_head_override > 0) {
+            uint32_t g_lo = (uint32_t)r->info.vocab, g_hi = 0u;
+            uint32_t c_lo = (uint32_t)r->info.vocab, c_hi = 0u;
+            for (int m = 1; m <= 12; m++) {
+                if (r->head_splits[m].gpu_N == 0u &&
+                    r->head_splits[m].cpu_N > (uint32_t)gpu_head_override) {
+                    uint32_t take = (uint32_t)gpu_head_override;
+                    uint32_t rem  = r->head_splits[m].cpu_N - take;
+                    if ((rem & 3u) == 0u && rem > 0u) {
+                        uint32_t base = r->head_splits[m].cpu_row_off;
+                        r->head_splits[m].gpu_row_off = base;
+                        r->head_splits[m].gpu_N       = take;
+                        r->head_splits[m].cpu_row_off = base + take;
+                        r->head_splits[m].cpu_N       = rem;
+                        force_cold_head = true;
+                    }
+                }
+                if (r->head_splits[m].gpu_N > 0u) {
+                    if (r->head_splits[m].gpu_row_off < g_lo) g_lo = r->head_splits[m].gpu_row_off;
+                    if (r->head_splits[m].gpu_row_off + r->head_splits[m].gpu_N > g_hi) {
+                        g_hi = r->head_splits[m].gpu_row_off + r->head_splits[m].gpu_N;
+                    }
+                }
+                if (r->head_splits[m].cpu_N > 0u) {
+                    if (r->head_splits[m].cpu_row_off < c_lo) c_lo = r->head_splits[m].cpu_row_off;
+                    if (r->head_splits[m].cpu_row_off + r->head_splits[m].cpu_N > c_hi) {
+                        c_hi = r->head_splits[m].cpu_row_off + r->head_splits[m].cpu_N;
+                    }
+                }
+            }
+            if (force_cold_head) {
+                gpu_buf_off = g_lo;
+                gpu_buf_end = g_hi;
+                cpu_buf_off = c_lo;
+                cpu_buf_end = c_hi;
+            }
+        }
         uint32_t gpu_buf_N = (gpu_buf_end > gpu_buf_off) ? (gpu_buf_end - gpu_buf_off) : 0u;
         uint32_t cpu_buf_N = (cpu_buf_end > cpu_buf_off) ? (cpu_buf_end - cpu_buf_off) : 0u;
         char sd_buf[1024];
@@ -830,7 +899,7 @@ static int g4_setup_split_weights_and_chains(TriPiGemma4Runner *r, const char *c
 
         char h_json[1024], h_bin[1024];
         HeadValCtx hv = { head_fmt, (int32_t)gpu_buf_N, (int32_t)cpu_buf_N, r->H };
-        if (r->fn_head_init_pre &&
+        if (!force_cold_head && r->fn_head_init_pre &&
             find_newest_packed_bundle(cache_dir, "head", h_json, sizeof(h_json), h_bin, sizeof(h_bin),
                                       validate_head_manifest, &hv) == 0) {
             size_t hsz = 0;
@@ -1032,8 +1101,9 @@ static int g4_exec_graph(TriPiGemma4Runner *r, int kind, int real_m, uint32_t po
 
 static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, const float *embeds_opt,
                            int m_geom, int n_real, bool need_ple) {
+    if (n_real <= 0 || n_real > m_geom) return -1;
     if (!embeds_opt || (need_ple && r->ple_tok_ptr && r->npu_info.va_ple_tok)) {
-        for (int m = 0; m < m_geom; m++) {
+        for (int m = 0; m < n_real; m++) {
             if (ids_padded[m] < 0 || ids_padded[m] >= r->info.vocab) return -1;
         }
     }
@@ -1048,39 +1118,79 @@ static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, cons
         }
         if (r->fn_clean) r->fn_clean(va_x, (size_t)m_geom * (size_t)H * sizeof(float));
     } else if (r->emb_type == 8 && r->fn_stage_q8) {
-        r->fn_stage_q8(va_x, r->emb_ptr, ids_padded, m_geom, H, H, emb_sc);
+        r->fn_stage_q8(va_x, r->emb_ptr, ids_padded, n_real, H, H, emb_sc);
+        if (n_real < m_geom) {
+            const float *last_row = va_x + (size_t)(n_real - 1) * (size_t)H;
+            for (int i = n_real; i < m_geom; i++) {
+                memcpy(va_x + (size_t)i * (size_t)H, last_row, (size_t)H * sizeof(float));
+            }
+            if (r->fn_clean) {
+                r->fn_clean(va_x + (size_t)n_real * (size_t)H,
+                            (size_t)(m_geom - n_real) * (size_t)H * sizeof(float));
+            }
+        }
     } else if (r->emb_type == 8) {
-        stage_q8_rows_fallback(va_x, r->emb_ptr, ids_padded, m_geom, H, H, emb_sc);
+        stage_q8_rows_fallback(va_x, r->emb_ptr, ids_padded, n_real, H, H, emb_sc);
+        const float *last_row = va_x + (size_t)(n_real - 1) * (size_t)H;
+        for (int i = n_real; i < m_geom; i++) {
+            memcpy(va_x + (size_t)i * (size_t)H, last_row, (size_t)H * sizeof(float));
+        }
         if (r->fn_clean) r->fn_clean(va_x, (size_t)m_geom * (size_t)H * sizeof(float));
     } else {
-        tripi_v4_dequant_rows_f32(NULL, r->emb_ptr, r->emb_type, ids_padded, m_geom, H, va_x);
-        const size_t n_el = (size_t)m_geom * (size_t)H;
+        tripi_v4_dequant_rows_f32(NULL, r->emb_ptr, r->emb_type, ids_padded, n_real, H, va_x);
+        const size_t n_el = (size_t)n_real * (size_t)H;
         for (size_t i = 0; i < n_el; i++) va_x[i] *= emb_sc;
-        if (r->fn_clean) r->fn_clean(va_x, n_el * sizeof(float));
+        const float *last_row = va_x + (size_t)(n_real - 1) * (size_t)H;
+        for (int i = n_real; i < m_geom; i++) {
+            memcpy(va_x + (size_t)i * (size_t)H, last_row, (size_t)H * sizeof(float));
+        }
+        if (r->fn_clean) r->fn_clean(va_x, (size_t)m_geom * (size_t)H * sizeof(float));
     }
 
     if (need_ple && r->ple_tok_ptr && r->npu_info.va_ple_tok) {
         float *va_pt = (float *)r->npu_info.va_ple_tok;
         const int want_cols = r->nl * r->PLE;
         if (r->ple_tok_type == 8 && r->ple_tok_cols == want_cols && r->fn_stage_q8) {
-            r->fn_stage_q8(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, want_cols, ple_sc);
+            r->fn_stage_q8(va_pt, r->ple_tok_ptr, ids_padded, n_real, r->ple_tok_cols, want_cols, ple_sc);
+            if (n_real < m_geom) {
+                const float *last_row = va_pt + (size_t)(n_real - 1) * (size_t)want_cols;
+                for (int i = n_real; i < m_geom; i++) {
+                    memcpy(va_pt + (size_t)i * (size_t)want_cols, last_row, (size_t)want_cols * sizeof(float));
+                }
+                if (r->fn_clean) {
+                    r->fn_clean(va_pt + (size_t)n_real * (size_t)want_cols,
+                                (size_t)(m_geom - n_real) * (size_t)want_cols * sizeof(float));
+                }
+            }
         } else if (r->ple_tok_type == 8) {
-            stage_q8_rows_fallback(va_pt, r->ple_tok_ptr, ids_padded, m_geom, r->ple_tok_cols, want_cols, ple_sc);
+            stage_q8_rows_fallback(va_pt, r->ple_tok_ptr, ids_padded, n_real, r->ple_tok_cols, want_cols, ple_sc);
+            const float *last_row = va_pt + (size_t)(n_real - 1) * (size_t)want_cols;
+            for (int i = n_real; i < m_geom; i++) {
+                memcpy(va_pt + (size_t)i * (size_t)want_cols, last_row, (size_t)want_cols * sizeof(float));
+            }
             if (r->fn_clean) r->fn_clean(va_pt, (size_t)m_geom * (size_t)want_cols * sizeof(float));
         } else if (r->ple_tok_cols == want_cols) {
-            tripi_v4_dequant_rows_f32(NULL, r->ple_tok_ptr, r->ple_tok_type, ids_padded, m_geom, want_cols, va_pt);
-            const size_t n_el = (size_t)m_geom * (size_t)want_cols;
+            tripi_v4_dequant_rows_f32(NULL, r->ple_tok_ptr, r->ple_tok_type, ids_padded, n_real, want_cols, va_pt);
+            const size_t n_el = (size_t)n_real * (size_t)want_cols;
             for (size_t i = 0; i < n_el; i++) va_pt[i] *= ple_sc;
-            if (r->fn_clean) r->fn_clean(va_pt, n_el * sizeof(float));
+            const float *last_row = va_pt + (size_t)(n_real - 1) * (size_t)want_cols;
+            for (int i = n_real; i < m_geom; i++) {
+                memcpy(va_pt + (size_t)i * (size_t)want_cols, last_row, (size_t)want_cols * sizeof(float));
+            }
+            if (r->fn_clean) r->fn_clean(va_pt, (size_t)m_geom * (size_t)want_cols * sizeof(float));
         } else {
             float *tmp = (float *)malloc((size_t)r->ple_tok_cols * sizeof(float));
             if (!tmp) return -1;
-            for (int m = 0; m < m_geom; m++) {
+            for (int m = 0; m < n_real; m++) {
                 tripi_v4_dequant_rows_f32(NULL, r->ple_tok_ptr, r->ple_tok_type, &ids_padded[m], 1, r->ple_tok_cols, tmp);
                 float *dst = va_pt + (size_t)m * (size_t)want_cols;
                 for (int c = 0; c < want_cols; c++) dst[c] = tmp[c] * ple_sc;
             }
             free(tmp);
+            const float *last_row = va_pt + (size_t)(n_real - 1) * (size_t)want_cols;
+            for (int i = n_real; i < m_geom; i++) {
+                memcpy(va_pt + (size_t)i * (size_t)want_cols, last_row, (size_t)want_cols * sizeof(float));
+            }
             if (r->fn_clean) r->fn_clean(va_pt, (size_t)m_geom * (size_t)want_cols * sizeof(float));
         }
     }
@@ -1090,7 +1200,23 @@ static int g4_stage_tokens(TriPiGemma4Runner *r, const int32_t *ids_padded, cons
 static inline void g4_apply_softcap_vec(float *logits, int n, float softcap) {
     if (softcap <= 0.0f) return;
     const float inv_sc = 1.0f / softcap;
-    for (int i = 0; i < n; i++) {
+    int i = 0;
+#if TRIPI_MATH_HAS_NEON
+    const float32x4_t vsc   = vdupq_n_f32(softcap);
+    const float32x4_t vinv  = vdupq_n_f32(inv_sc);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t vone  = vdupq_n_f32(1.0f);
+    const float32x4_t vmtwo = vdupq_n_f32(-2.0f);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t y  = vmulq_f32(vld1q_f32(logits + i), vinv);
+        float32x4_t ay = vabsq_f32(y);
+        float32x4_t e  = tripi_fast_exp_f32x4(vmulq_f32(vmtwo, ay));
+        float32x4_t t  = vdivq_f32(vsubq_f32(vone, e), vaddq_f32(vone, e));
+        t = vbslq_f32(vcltq_f32(y, vzero), vnegq_f32(t), t);
+        vst1q_f32(logits + i, vmulq_f32(vsc, t));
+    }
+#endif
+    for (; i < n; i++) {
         logits[i] = softcap * tanhf(logits[i] * inv_sc);
     }
 }
@@ -1351,7 +1477,6 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
     bool use_cix = (r->head_cix_active && r->head_n_npu[m_geom] < r->info.vocab);
     if (use_cix) {
         r->fn_head_launch(va_h, r->out_norm, G4_EPS, m_geom);
-        if (r->head_splits[m_geom].gpu_N > 0) r->stats.gpu_head_dispatches++;
     }
 
     int rc = g4_exec_graph(r, TRIPI_G4_GRAPH_HEAD, m_geom, 0, NULL);
@@ -1370,22 +1495,21 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
     const float *ho = (const float *)r->npu_info.va_head_out;
     if (r->fn_inval) r->fn_inval((void *)ho, 12u * (size_t)m_geom * 4u * sizeof(float));
 
-    const float sc = r->final_logit_softcap;
-    const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    /* softcap * tanh(raw / softcap) is strictly monotone in raw; compare raw logits directly. */
+    bool gpu_failed = false;
     for (int m = 0; m < n_real; m++) {
-        float best_v = -3.4e38f;
-        float best_raw = -3.4e38f;
+        float best_raw = -INFINITY;
         int32_t best_id = 0;
         for (int t = 0; t < 12; t++) {
             const float *p = ho + ((size_t)t * (size_t)m_geom + (size_t)m) * 4u;
             float raw = p[0];
-            float v = (sc > 0.0f) ? (sc * tanhf(raw * inv_sc)) : raw;
-            if (v > best_v || (v == best_v && raw > best_raw)) {
-                best_v = v; best_raw = raw; best_id = (int32_t)p[1];
+            if (t == 0 || raw > best_raw) {
+                best_raw = raw; best_id = (int32_t)p[1];
             }
         }
         if (use_cix && r->head_splits[m_geom].gpu_N > 0 && gpu_id[m] < 0) {
             /* P0-3: GPU head failed; fall back to full-vocab CPU scan instead of partial slice. */
+            gpu_failed = true;
             float *full_lg = (float *)malloc((size_t)r->info.vocab * sizeof(float));
             if (!full_lg) return -1;
             int frc = g4_compute_full_logits_row(r, va_h + (size_t)m * (size_t)H, full_lg);
@@ -1403,25 +1527,140 @@ static int g4_run_head(TriPiGemma4Runner *r, int m_geom, int n_real,
             continue;
         }
         if (use_cix) {
-            if (gpu_id[m] >= 0) {
-                float raw = gpu_max[m];
-                float v = (sc > 0.0f) ? (sc * tanhf(raw * inv_sc)) : raw;
-                if (v > best_v || (v == best_v && raw > best_raw)) {
-                    best_v = v; best_raw = raw; best_id = gpu_id[m];
-                }
+            if (gpu_id[m] >= 0 && gpu_max[m] > best_raw) {
+                best_raw = gpu_max[m]; best_id = gpu_id[m];
             }
-            if (cpu_id[m] >= 0) {
-                float raw = cpu_max[m];
-                float v = (sc > 0.0f) ? (sc * tanhf(raw * inv_sc)) : raw;
-                if (v > best_v || (v == best_v && raw > best_raw)) {
-                    best_v = v; best_raw = raw; best_id = cpu_id[m];
-                }
+            if (cpu_id[m] >= 0 && cpu_max[m] > best_raw) {
+                best_raw = cpu_max[m]; best_id = cpu_id[m];
             }
         }
         if (out_ids) out_ids[m] = best_id;
     }
+    if (use_cix && r->head_splits[m_geom].gpu_N > 0 && !gpu_failed) {
+        r->stats.gpu_head_dispatches++;
+    }
     r->stats.head_exec_s += (mono_sec() - th0);
     return 0;
+}
+
+/* Map logical half-open range [pos_start, pos_end) onto 0..2 disjoint sorted physical
+ * row spans [out_lo[k], out_hi[k]) in [0, ring). Matches gattn_kvd_f16::_g4_row exactly. */
+static int g4_kv_dirty_spans(int32_t pos_start, int32_t pos_end, int32_t ring, int32_t sink,
+                             int32_t out_lo[2], int32_t out_hi[2]) {
+    if (ring <= 0 || pos_end <= pos_start) return 0;
+    if (pos_start < 0) {
+        out_lo[0] = 0;
+        out_hi[0] = ring;
+        return 1;
+    }
+    int64_t cnt64 = (int64_t)pos_end - (int64_t)pos_start;
+    if (sink <= 0 || sink >= ring) {
+        if (cnt64 >= (int64_t)ring) {
+            out_lo[0] = 0;
+            out_hi[0] = ring;
+            return 1;
+        }
+        int32_t cnt = (int32_t)cnt64;
+        int32_t r0  = pos_start % ring;
+        if (r0 + cnt <= ring) {
+            out_lo[0] = r0;
+            out_hi[0] = r0 + cnt;
+            return 1;
+        }
+        out_lo[0] = 0;
+        out_hi[0] = (r0 + cnt) - ring;
+        out_lo[1] = r0;
+        out_hi[1] = ring;
+        return 2;
+    }
+    const int32_t rrec = ring - sink;
+    if (pos_end <= sink) {
+        out_lo[0] = pos_start;
+        out_hi[0] = pos_end;
+        return 1;
+    }
+    if (pos_start < sink) {
+        int64_t rcnt64 = (int64_t)pos_end - (int64_t)sink;
+        out_lo[0] = pos_start;
+        out_hi[0] = (rcnt64 >= (int64_t)rrec) ? ring : pos_end;
+        return 1;
+    }
+    if (cnt64 >= (int64_t)rrec) {
+        out_lo[0] = sink;
+        out_hi[0] = ring;
+        return 1;
+    }
+    int32_t cnt = (int32_t)cnt64;
+    int32_t off = (pos_start - sink) % rrec;
+    if (off + cnt <= rrec) {
+        out_lo[0] = sink + off;
+        out_hi[0] = sink + off + cnt;
+        return 1;
+    }
+    out_lo[0] = sink;
+    out_hi[0] = sink + (off + cnt) - rrec;
+    out_lo[1] = sink + off;
+    out_hi[1] = ring;
+    return 2;
+}
+
+#ifdef TRIPI_G4_UNIT_TEST
+int tripi_g4_test_kv_dirty_spans(int32_t pos_start, int32_t pos_end, int32_t ring, int32_t sink,
+                                 int32_t out_lo[2], int32_t out_hi[2]) {
+    return g4_kv_dirty_spans(pos_start, pos_end, ring, sink, out_lo, out_hi);
+}
+#endif
+
+static void g4_subtract_interval(int32_t *lo, int32_t *hi, int32_t wlo, int32_t whi) {
+    if (*lo >= *hi || wlo >= whi) return;
+    if (whi <= *lo || wlo >= *hi) return;
+    if (wlo <= *lo && whi >= *hi) {
+        *lo = 0;
+        *hi = 0;
+    } else if (wlo <= *lo) {
+        *lo = whi;
+    } else if (whi >= *hi) {
+        *hi = wlo;
+    } else {
+        if (wlo - *lo >= *hi - whi) *hi = wlo;
+        else                        *lo = whi;
+    }
+    if (*lo >= *hi) {
+        *lo = 0;
+        *hi = 0;
+    }
+}
+
+static void g4_invalidate_live_prefix(TriPiGemma4Runner *r) {
+    if (!r) return;
+    memset(r->live_prefix_tag, 0, sizeof(r->live_prefix_tag));
+    memset(r->live_prefix_lo,  0, sizeof(r->live_prefix_lo));
+    memset(r->live_prefix_hi,  0, sizeof(r->live_prefix_hi));
+}
+
+static void g4_mark_live_kv_written(TriPiGemma4Runner *r, int32_t pos_start, int32_t n_written, int32_t n_real) {
+    if (!r || n_written <= 0) return;
+    G4SlotState *act = (r->active_slot >= 0 && r->active_slot < TRIPI_G4_MAX_SLOTS)
+                     ? &r->slots[r->active_slot] : NULL;
+    for (int l = 0; l < r->own_lim && l < G4_MAX_KV_LAYERS; l++) {
+        bool is_swa = (r->is_swa[l] != 0);
+        int32_t ring = is_swa ? r->info.local_kv_ring : r->info.global_kv_ring;
+        int32_t sink = is_swa ? 0 : r->info.global_kv_sinks;
+        int32_t slo[2], shi[2];
+        int ns = g4_kv_dirty_spans(pos_start, pos_start + n_written, ring, sink, slo, shi);
+        for (int s = 0; s < ns; s++) {
+            if (r->live_prefix_tag[l] != 0u) {
+                g4_subtract_interval(&r->live_prefix_lo[l], &r->live_prefix_hi[l], slo[s], shi[s]);
+                if (r->live_prefix_lo[l] >= r->live_prefix_hi[l]) r->live_prefix_tag[l] = 0u;
+            }
+            if (act && act->prefix_tag != 0u) {
+                g4_subtract_interval(&act->prefix_lo[l], &act->prefix_hi[l], slo[s], shi[s]);
+            }
+        }
+    }
+    if (n_real != n_written || pos_start < r->active_synced_pos) {
+        r->active_kv_dirty_full = true;
+    }
 }
 
 /* Exact Bounded-KV FP16 RoPE rebase at quiescent device boundary (own_lim SWA + global rings).
@@ -1493,6 +1732,14 @@ static int32_t g4_rebase_bounded_kv(TriPiGemma4Runner *r, int32_t pos) {
     r->phys_offset += shift;
     r->n_rebases++;
     r->stats.n_rebases++;
+    r->active_kv_dirty_full = true;
+    g4_invalidate_live_prefix(r);
+    if (r->active_slot >= 0 && r->active_slot < TRIPI_G4_MAX_SLOTS) {
+        G4SlotState *act = &r->slots[r->active_slot];
+        act->prefix_tag = 0u;
+        memset(act->prefix_lo, 0, sizeof(act->prefix_lo));
+        memset(act->prefix_hi, 0, sizeof(act->prefix_hi));
+    }
     for (int l = 0; l < r->own_lim; l++) {
         r->kv_min_pos[l] = tripi_g4_rebase_kv_min_pos(
             r->kv_min_pos[l], shift, S_glo, r->is_swa[l] != 0);
@@ -1660,6 +1907,35 @@ static void g4_gather_aux_rows(TriPiGemma4Runner *r, int n_rows, float *dst) {
     if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_AUX_CAPTURE);
 }
 
+/* Execute body graph when va_x_in and va_ple_in are already staged for m_geom rows. */
+static int g4_run_body_prestaged(TriPiGemma4Runner *r, int n_real, int m_geom,
+                                 bool kv_only, bool capture_aux, float *out_aux) {
+    if (n_real <= 0 || n_real > m_geom || m_geom > 48) return -1;
+    if (g4_maybe_rebase(r, m_geom, 12, 32) != 0) return -1;
+
+    int32_t pos_before = r->phys_pos;
+    int body_kind = kv_only ? TRIPI_G4_GRAPH_KV_ONLY_15L : TRIPI_G4_GRAPH_FULL_35L;
+    int rc = g4_exec_graph(r, body_kind, m_geom, (uint32_t)pos_before, NULL);
+    if (rc != 0) {
+        g4_invalidate_live_prefix(r);
+        r->active_kv_dirty_full = true;
+        return rc;
+    }
+
+    g4_mark_live_kv_written(r, pos_before, m_geom, n_real);
+
+    if (kv_only) r->stats.kv_only_chunks++;
+    else {
+        r->stats.full_chunks++;
+        r->last_h_row_idx = (n_real > 0) ? (n_real - 1) : 0;
+    }
+
+    if (!kv_only && capture_aux && out_aux) {
+        g4_gather_aux_rows(r, n_real, out_aux);
+    }
+    return 0;
+}
+
 /* Execute one full or KV-only chunk (handles padding + PLE + graph execution + optional aux capture) */
 static int g4_run_chunk(TriPiGemma4Runner *r, const int32_t *ids, const float *embeds_opt,
                         int n_real, int m_geom, bool kv_only, bool capture_aux, float *out_aux) {
@@ -1677,20 +1953,7 @@ static int g4_run_chunk(TriPiGemma4Runner *r, const int32_t *ids, const float *e
     int rc = g4_exec_graph(r, ple_kind, m_geom, 0, NULL);
     if (rc != 0) return rc;
 
-    int body_kind = kv_only ? TRIPI_G4_GRAPH_KV_ONLY_15L : TRIPI_G4_GRAPH_FULL_35L;
-    rc = g4_exec_graph(r, body_kind, m_geom, (uint32_t)r->phys_pos, NULL);
-    if (rc != 0) return rc;
-
-    if (kv_only) r->stats.kv_only_chunks++;
-    else {
-        r->stats.full_chunks++;
-        r->last_h_row_idx = (n_real > 0) ? (n_real - 1) : 0;
-    }
-
-    if (!kv_only && capture_aux && out_aux) {
-        g4_gather_aux_rows(r, n_real, out_aux);
-    }
-    return 0;
+    return g4_run_body_prestaged(r, n_real, m_geom, kv_only, capture_aux, out_aux);
 }
 
 TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf *gguf,
@@ -1729,6 +1992,15 @@ TriPiGemma4Runner *tripi_gemma4_open(const char *npu_cache_dir, const TriPiGguf 
     if (!r) { tripi_npu_g4_close(npu); set_err(err_buf, err_cap, "OOM"); return NULL; }
     r->npu = npu;
     r->active_slot = -1;
+    r->active_kv_dirty_full = true;
+    {
+        const char *bh = getenv("TRIPI_G4_BATCH_HEAD");
+        const char *bp = getenv("TRIPI_G4_BATCH_PLE");
+        const char *kt = getenv("TRIPI_G4_KV_THREADS");
+        r->batch_head_enabled = (!bh || !bh[0] || atoi(bh) != 0);
+        r->batch_ple_enabled  = (!bp || !bp[0] || atoi(bp) != 0);
+        r->kv_threads_cfg     = (kt && kt[0]) ? atoi(kt) : 0;
+    }
     tripi_npu_g4_info(npu, &r->npu_info);
     r->rebase_limit = G4_REBASE_DEF;
 
@@ -1909,6 +2181,13 @@ void tripi_gemma4_close(TriPiGemma4Runner *r) {
         r->slots[s].kv_blob_bytes = 0u;
         r->slots[s].kv_blob_map_bytes = 0u;
     }
+    if (r->kv_exec) {
+        tripi_executor_destroy(r->kv_exec);
+        r->kv_exec = NULL;
+    }
+    free(r->batch_h_buf);
+    free(r->batch_x_buf);
+    free(r->batch_ple_buf);
     free(r->head_h_norm);
     if (r->npu) tripi_npu_g4_close(r->npu);
     free(r);
@@ -1999,6 +2278,9 @@ void tripi_gemma4_reset(TriPiGemma4Runner *r) {
     r->phys_offset = 0;
     r->n_rebases   = 0;
     r->active_slot = -1;
+    r->active_synced_pos    = 0;
+    r->active_kv_dirty_full = true;
+    g4_invalidate_live_prefix(r);
     memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
     r->mkkv_active = false;
     g4_sync_kv_min_pos(r);
@@ -2366,6 +2648,13 @@ int tripi_gemma4_inject_mkkv_v2_ex(
         if (lid >= 0 && lid < r->own_lim) r->kv_min_pos[lid] = pos_offset;
     }
     r->mkkv_active = true;
+    r->active_kv_dirty_full = true;
+    g4_invalidate_live_prefix(r);
+    if (r->active_slot >= 0 && r->active_slot < TRIPI_G4_MAX_SLOTS) {
+        r->slots[r->active_slot].prefix_tag = 0u;
+        memset(r->slots[r->active_slot].prefix_lo, 0, sizeof(r->slots[r->active_slot].prefix_lo));
+        memset(r->slots[r->active_slot].prefix_hi, 0, sizeof(r->slots[r->active_slot].prefix_hi));
+    }
     g4_sync_kv_min_pos(r);
 
     if (out_stats) {
@@ -2555,6 +2844,13 @@ int tripi_gemma4_inject_mkkv_hydrated(
         if (lid >= 0 && lid < r->own_lim) r->kv_min_pos[lid] = pos_offset;
     }
     r->mkkv_active = true;
+    r->active_kv_dirty_full = true;
+    g4_invalidate_live_prefix(r);
+    if (r->active_slot >= 0 && r->active_slot < TRIPI_G4_MAX_SLOTS) {
+        r->slots[r->active_slot].prefix_tag = 0u;
+        memset(r->slots[r->active_slot].prefix_lo, 0, sizeof(r->slots[r->active_slot].prefix_lo));
+        memset(r->slots[r->active_slot].prefix_hi, 0, sizeof(r->slots[r->active_slot].prefix_hi));
+    }
     g4_sync_kv_min_pos(r);
 
     if (out_stats) {
@@ -3069,7 +3365,11 @@ int tripi_gemma4_head_last_topk(TriPiGemma4Runner *r, TriPiG4Topk *topk) {
 }
 
 void tripi_gemma4_slot_detach_active(TriPiGemma4Runner *r) {
-    if (r) r->active_slot = -1;
+    if (!r) return;
+    r->active_slot          = -1;
+    r->active_synced_pos    = 0;
+    r->active_kv_dirty_full = true;
+    g4_invalidate_live_prefix(r);
 }
 
 int tripi_gemma4_step(TriPiGemma4Runner *r, int32_t tok, bool capture_aux,
@@ -3135,6 +3435,7 @@ int tripi_gemma4_verify_batch_penalized(
     TriPiSpecPrefillProfile *prof = r->spec_profile;
     if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
     int rc = g4_run_chunk(r, toks, NULL, m_ver, gm, false, (out_aux_opt != NULL), out_aux_opt);
+    r->active_kv_dirty_full = true;
     if (rc != 0) {
         if (prof) tripi_spec_prefill_phase_pop_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
         return rc;
@@ -3191,6 +3492,7 @@ int tripi_gemma4_verify_batch(TriPiGemma4Runner *r, const int32_t *toks, int m_v
     TriPiSpecPrefillProfile *prof = r->spec_profile;
     if (prof) tripi_spec_prefill_phase_push_now(prof, TRIPI_SPF_PHASE_VERIFICATION);
     int rc = g4_run_chunk(r, toks, NULL, m_ver, gm, false, (out_aux_opt != NULL), out_aux_opt);
+    r->active_kv_dirty_full = true;
     if (rc == 0) {
         rc = g4_run_head(r, gm, m_ver, out_ids, out_logits_opt);
     }
@@ -3199,18 +3501,162 @@ int tripi_gemma4_verify_batch(TriPiGemma4Runner *r, const int32_t *toks, int m_v
 }
 
 void tripi_gemma4_commit_pos(TriPiGemma4Runner *r, int n_commit) {
-    if (r && n_commit > 0) r->phys_pos += n_commit;
+    if (r && n_commit > 0) {
+        r->phys_pos += n_commit;
+        r->active_kv_dirty_full = true;
+    }
 }
 
 /* ============================================================================
  * W4 / W9.1: Gemma-4 Multi-Slot KV Management & Batched Head / Forward
  * ============================================================================ */
 
-static size_t g4_layer_kv_bytes(const TriPiGemma4Runner *r, int l) {
+#define G4_KV_PAR_THRESH_BYTES (256u * 1024u)
+#define G4_KV_PAR_MAX_RAW_OPS  (G4_MAX_KV_LAYERS * 4)
+#define G4_KV_PAR_MAX_CHUNKS   512
+
+typedef struct {
+    uint8_t *dst;
+    uint8_t *src;
+    size_t   len;
+} G4KvSliceOp;
+
+typedef struct {
+    const G4KvSliceOp *ops;
+    int                n_ops;
+    bool               is_save;
+    g4_cache_fn        fn_inval;
+    g4_cache_fn        fn_clean;
+    _Atomic int        next_op;
+} G4KvParCtx;
+
+static void g4_kv_transfer_worker(int tid, int nt, void *arg) {
+    (void)tid;
+    (void)nt;
+    G4KvParCtx *ctx = (G4KvParCtx *)arg;
+    for (;;) {
+        int idx = atomic_fetch_add_explicit(&ctx->next_op, 1, memory_order_relaxed);
+        if (idx >= ctx->n_ops) break;
+        const G4KvSliceOp *op = &ctx->ops[idx];
+        if (ctx->is_save) {
+            if (ctx->fn_inval) ctx->fn_inval(op->src, op->len);
+            memcpy(op->dst, op->src, op->len);
+        } else {
+            memcpy(op->dst, op->src, op->len);
+            if (ctx->fn_clean) ctx->fn_clean(op->dst, op->len);
+        }
+    }
+}
+
+static TriPiExecutor *g4_ensure_kv_exec(TriPiGemma4Runner *r) {
+    if (!r) return NULL;
+    if (r->kv_exec_inited) return r->kv_exec;
+    r->kv_exec_inited = true;
+
+    int nt = r->kv_threads_cfg;
+    if (nt <= 0) {
+        long n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
+        nt = (n_cpu > 1) ? (int)n_cpu : 1;
+        if (nt > 4) nt = 4;
+    } else if (nt > 8) {
+        nt = 8;
+    }
+    if (nt <= 1) return NULL;
+
+    TriPiExecutorConfig cfg;
+    tripi_executor_config_default(&cfg);
+    cfg.n_threads  = nt;
+    cfg.cpu_ids    = NULL;
+    cfg.weights    = NULL;
+    cfg.spin_limit = 1; /* sleep immediately after KV copy so NPU/CIX threads see zero contention */
+    cfg.pin_caller = false;
+    r->kv_exec = tripi_executor_create(&cfg);
+    return r->kv_exec;
+}
+
+static void g4_kv_transfer_parallel(TriPiGemma4Runner *r, const G4KvSliceOp *raw_ops, int n_raw,
+                                    size_t total_bytes, bool is_save,
+                                    g4_cache_fn fn_inval, g4_cache_fn fn_clean) {
+    if (n_raw <= 0 || total_bytes == 0u) return;
+    TriPiExecutor *ex = (total_bytes >= G4_KV_PAR_THRESH_BYTES) ? g4_ensure_kv_exec(r) : NULL;
+    if (!ex) {
+        for (int i = 0; i < n_raw; i++) {
+            const G4KvSliceOp *op = &raw_ops[i];
+            if (is_save) {
+                if (fn_inval) fn_inval(op->src, op->len);
+                memcpy(op->dst, op->src, op->len);
+            } else {
+                memcpy(op->dst, op->src, op->len);
+                if (fn_clean) fn_clean(op->dst, op->len);
+            }
+        }
+        return;
+    }
+
+    int nt = tripi_executor_get_active_threads(ex);
+    if (nt < 2) nt = 2;
+    size_t chunk_sz = total_bytes / (size_t)(nt * 4);
+    if (chunk_sz < (256u * 1024u))  chunk_sz = 256u * 1024u;
+    if (chunk_sz > (1024u * 1024u)) chunk_sz = 1024u * 1024u;
+    chunk_sz = (chunk_sz + 63u) & ~(size_t)63u;
+
+    G4KvSliceOp chunks[G4_KV_PAR_MAX_CHUNKS];
+    int n_chunks = 0;
+    for (int i = 0; i < n_raw; i++) {
+        size_t rem = raw_ops[i].len;
+        size_t off = 0u;
+        int reserve = n_raw - 1 - i;
+        while (rem > 0u) {
+            if (n_chunks + 1 + reserve >= G4_KV_PAR_MAX_CHUNKS) {
+                chunks[n_chunks].dst = raw_ops[i].dst + off;
+                chunks[n_chunks].src = raw_ops[i].src + off;
+                chunks[n_chunks].len = rem;
+                n_chunks++;
+                break;
+            }
+            size_t take = (rem > chunk_sz) ? chunk_sz : rem;
+            chunks[n_chunks].dst = raw_ops[i].dst + off;
+            chunks[n_chunks].src = raw_ops[i].src + off;
+            chunks[n_chunks].len = take;
+            n_chunks++;
+            off += take;
+            rem -= take;
+        }
+    }
+
+    G4KvParCtx pctx;
+    pctx.ops      = chunks;
+    pctx.n_ops    = n_chunks;
+    pctx.is_save  = is_save;
+    pctx.fn_inval = fn_inval;
+    pctx.fn_clean = fn_clean;
+    atomic_init(&pctx.next_op, 0);
+    tripi_executor_dispatch(ex, g4_kv_transfer_worker, &pctx);
+}
+
+static size_t g4_layer_kv_row_bytes(const TriPiGemma4Runner *r, int l) {
     bool is_swa = (r->is_swa[l] != 0);
-    int32_t ring = is_swa ? r->info.local_kv_ring : r->info.global_kv_ring;
-    int32_t hd   = is_swa ? r->hd_swa : r->hd_glob;
-    return (size_t)ring * (size_t)r->nkv * (size_t)hd * sizeof(uint16_t);
+    int32_t hd  = is_swa ? r->hd_swa : r->hd_glob;
+    return (size_t)r->nkv * (size_t)hd * sizeof(uint16_t);
+}
+
+static int32_t g4_layer_kv_ring(const TriPiGemma4Runner *r, int l) {
+    return (r->is_swa[l] != 0) ? r->info.local_kv_ring : r->info.global_kv_ring;
+}
+
+static int32_t g4_layer_active_kv_rows(const TriPiGemma4Runner *r, int l,
+                                       int32_t phys_pos, int32_t phys_offset, int32_t n_rebases) {
+    int32_t ring = g4_layer_kv_ring(r, l);
+    if (ring <= 0) return 0;
+    if (n_rebases != 0 || phys_offset != 0 || phys_pos >= ring) return ring;
+    if (phys_pos <= 0) return 0;
+    return phys_pos;
+}
+
+static size_t g4_layer_kv_bytes(const TriPiGemma4Runner *r, int l) {
+    int32_t ring = g4_layer_kv_ring(r, l);
+    if (ring <= 0) return 0u;
+    return (size_t)ring * g4_layer_kv_row_bytes(r, l);
 }
 
 /* Active prefix byte range for layer l: when unrewound (n_rebases == 0 && phys_offset == 0)
@@ -3219,16 +3665,9 @@ static size_t g4_layer_kv_bytes(const TriPiGemma4Runner *r, int l) {
  * in the lazy anonymous kv_blob mirror and cuts save/load/copy traffic & RSS proportionally. */
 static size_t g4_layer_active_kv_bytes(const TriPiGemma4Runner *r, int l,
                                        int32_t phys_pos, int32_t phys_offset, int32_t n_rebases) {
-    bool is_swa = (r->is_swa[l] != 0);
-    int32_t ring = is_swa ? r->info.local_kv_ring : r->info.global_kv_ring;
-    int32_t hd   = is_swa ? r->hd_swa : r->hd_glob;
-    if (ring <= 0) return 0u;
-    size_t row_bytes = (size_t)r->nkv * (size_t)hd * sizeof(uint16_t);
-    if (n_rebases != 0 || phys_offset != 0 || phys_pos >= ring) {
-        return (size_t)ring * row_bytes;
-    }
-    if (phys_pos <= 0) return 0u;
-    return (size_t)phys_pos * row_bytes;
+    int32_t rows = g4_layer_active_kv_rows(r, l, phys_pos, phys_offset, n_rebases);
+    if (rows <= 0) return 0u;
+    return (size_t)rows * g4_layer_kv_row_bytes(r, l);
 }
 
 static size_t g4_total_kv_blob_bytes(const TriPiGemma4Runner *r) {
@@ -3250,6 +3689,7 @@ static int g4_slot_ensure_alloc(TriPiGemma4Runner *r, int slot_id) {
         sl->kv_blob = NULL;
         sl->kv_blob_bytes = 0u;
         sl->kv_blob_map_bytes = 0u;
+        sl->kv_blob_synced = (sl->phys_pos == 0 && sl->phys_offset == 0 && sl->n_rebases == 0);
         return 0;
     }
     size_t map_bytes = 0u;
@@ -3259,6 +3699,7 @@ static int g4_slot_ensure_alloc(TriPiGemma4Runner *r, int slot_id) {
     sl->kv_blob_bytes = need;
     sl->kv_blob_map_bytes = map_bytes;
     sl->allocated = true;
+    sl->kv_blob_synced = (sl->phys_pos == 0 && sl->phys_offset == 0 && sl->n_rebases == 0);
     return 0;
 }
 
@@ -3266,33 +3707,129 @@ int tripi_gemma4_slot_save_live(TriPiGemma4Runner *r, int slot_id) {
     if (!r || slot_id < 0 || slot_id >= TRIPI_G4_MAX_SLOTS) return -1;
     if (g4_slot_ensure_alloc(r, slot_id) != 0) return -1;
     G4SlotState *sl = &r->slots[slot_id];
-    /* If reusing a slot that previously held a larger/wrapped state, release stale tail pages. */
+
+    bool can_incremental =
+        (r->active_slot == slot_id) &&
+        sl->kv_blob_synced &&
+        !r->active_kv_dirty_full &&
+        r->phys_offset == sl->phys_offset &&
+        r->n_rebases   == sl->n_rebases &&
+        r->mkkv_active == sl->mkkv_active &&
+        memcmp(r->kv_min_pos, sl->kv_min_pos, sizeof(sl->kv_min_pos)) == 0 &&
+        r->phys_pos >= r->active_synced_pos;
+
+    G4KvSliceOp ops[G4_KV_PAR_MAX_RAW_OPS];
+    int n_ops = 0;
+    size_t total_bytes = 0u;
+
+    if (can_incremental) {
+        if (r->phys_pos > r->active_synced_pos && sl->kv_blob && sl->kv_blob_bytes > 0u) {
+            size_t off = 0u;
+            for (int l = 0; l < r->own_lim; l++) {
+                uint8_t *kva = (uint8_t *)r->npu_info.va_kv_k[l];
+                uint8_t *vva = (uint8_t *)r->npu_info.va_kv_v[l];
+                if (!kva || !vva) continue;
+                size_t lb = g4_layer_kv_bytes(r, l);
+                size_t rb = g4_layer_kv_row_bytes(r, l);
+                int32_t ring = g4_layer_kv_ring(r, l);
+                int32_t sink = (r->is_swa[l] != 0) ? 0 : r->info.global_kv_sinks;
+                int32_t slo[2], shi[2];
+                int ns = g4_kv_dirty_spans(r->active_synced_pos, r->phys_pos, ring, sink, slo, shi);
+                for (int s = 0; s < ns; s++) {
+                    size_t boff = (size_t)slo[s] * rb;
+                    size_t blen = (size_t)(shi[s] - slo[s]) * rb;
+                    if (blen == 0u) continue;
+                    ops[n_ops++] = (G4KvSliceOp){ sl->kv_blob + off + boff,      kva + boff, blen };
+                    ops[n_ops++] = (G4KvSliceOp){ sl->kv_blob + off + lb + boff, vva + boff, blen };
+                    total_bytes += 2u * blen;
+                }
+                off += 2u * lb;
+            }
+            if (n_ops > 0) {
+                g4_kv_transfer_parallel(r, ops, n_ops, total_bytes, true, r->fn_inval, NULL);
+            }
+        }
+        sl->phys_pos = r->phys_pos;
+        if (sl->prefix_tag != 0u) {
+            bool any_left = false;
+            for (int l = 0; l < r->own_lim && l < G4_MAX_KV_LAYERS; l++) {
+                if (r->live_prefix_tag[l] == sl->prefix_tag) {
+                    if (r->live_prefix_lo[l] > sl->prefix_lo[l]) sl->prefix_lo[l] = r->live_prefix_lo[l];
+                    if (r->live_prefix_hi[l] < sl->prefix_hi[l]) sl->prefix_hi[l] = r->live_prefix_hi[l];
+                    if (sl->prefix_lo[l] < sl->prefix_hi[l]) any_left = true;
+                    else { sl->prefix_lo[l] = 0; sl->prefix_hi[l] = 0; }
+                } else {
+                    sl->prefix_lo[l] = 0;
+                    sl->prefix_hi[l] = 0;
+                }
+            }
+            if (!any_left) sl->prefix_tag = 0u;
+        }
+        sl->kv_blob_synced      = true;
+        r->active_slot          = slot_id;
+        r->active_synced_pos    = r->phys_pos;
+        r->active_kv_dirty_full = false;
+        return 0;
+    }
+
+    /* Full active save path: release stale tail pages only when the active footprint shrinks. */
+    bool old_full = (sl->n_rebases != 0 || sl->phys_offset != 0);
+    bool new_full = (r->n_rebases != 0 || r->phys_offset != 0);
     if (sl->kv_blob && sl->kv_blob_map_bytes > 0u &&
-        (sl->n_rebases != 0 || sl->phys_offset != 0 || sl->phys_pos > r->phys_pos)) {
+        ((old_full && !new_full) || (!old_full && !new_full && sl->phys_pos > r->phys_pos))) {
         tripi_anon_kv_dontneed(sl->kv_blob, sl->kv_blob_map_bytes);
     }
+
+    bool same_slot = (r->active_slot == slot_id);
     sl->phys_pos    = r->phys_pos;
     sl->phys_offset = r->phys_offset;
     sl->n_rebases   = r->n_rebases;
     memcpy(sl->kv_min_pos, r->kv_min_pos, sizeof(sl->kv_min_pos));
     sl->mkkv_active = r->mkkv_active;
     if (sl->kv_blob && sl->kv_blob_bytes > 0u) {
-        size_t off = 0;
+        size_t off = 0u;
         for (int l = 0; l < r->own_lim; l++) {
-            void *kva = r->npu_info.va_kv_k[l];
-            void *vva = r->npu_info.va_kv_v[l];
+            uint8_t *kva = (uint8_t *)r->npu_info.va_kv_k[l];
+            uint8_t *vva = (uint8_t *)r->npu_info.va_kv_v[l];
             if (!kva || !vva) continue;
             size_t lb = g4_layer_kv_bytes(r, l);
             size_t ab = g4_layer_active_kv_bytes(r, l, r->phys_pos, r->phys_offset, r->n_rebases);
             if (ab > 0u) {
-                if (r->fn_inval) { r->fn_inval(kva, ab); r->fn_inval(vva, ab); }
-                memcpy(sl->kv_blob + off,      kva, ab);
-                memcpy(sl->kv_blob + off + lb, vva, ab);
+                ops[n_ops++] = (G4KvSliceOp){ sl->kv_blob + off,      kva, ab };
+                ops[n_ops++] = (G4KvSliceOp){ sl->kv_blob + off + lb, vva, ab };
+                total_bytes += 2u * ab;
             }
             off += 2u * lb;
         }
+        if (n_ops > 0) {
+            g4_kv_transfer_parallel(r, ops, n_ops, total_bytes, true, r->fn_inval, NULL);
+        }
     }
-    r->active_slot = slot_id;
+    if (same_slot && sl->prefix_tag != 0u && !new_full) {
+        bool any_left = false;
+        for (int l = 0; l < r->own_lim && l < G4_MAX_KV_LAYERS; l++) {
+            int32_t act = g4_layer_active_kv_rows(r, l, sl->phys_pos, sl->phys_offset, sl->n_rebases);
+            if (r->live_prefix_tag[l] == sl->prefix_tag) {
+                if (r->live_prefix_lo[l] > sl->prefix_lo[l]) sl->prefix_lo[l] = r->live_prefix_lo[l];
+                if (r->live_prefix_hi[l] < sl->prefix_hi[l]) sl->prefix_hi[l] = r->live_prefix_hi[l];
+                if (sl->prefix_hi[l] > act) sl->prefix_hi[l] = act;
+                if (sl->prefix_lo[l] < sl->prefix_hi[l]) any_left = true;
+                else { sl->prefix_lo[l] = 0; sl->prefix_hi[l] = 0; }
+            } else {
+                sl->prefix_lo[l] = 0;
+                sl->prefix_hi[l] = 0;
+            }
+        }
+        if (!any_left) sl->prefix_tag = 0u;
+    } else {
+        sl->prefix_tag = 0u;
+        memset(sl->prefix_lo, 0, sizeof(sl->prefix_lo));
+        memset(sl->prefix_hi, 0, sizeof(sl->prefix_hi));
+    }
+    sl->kv_blob_synced      = true;
+    r->active_slot          = slot_id;
+    r->active_synced_pos    = r->phys_pos;
+    r->active_kv_dirty_full = false;
     return 0;
 }
 
@@ -3311,23 +3848,78 @@ int tripi_gemma4_slot_load_live(TriPiGemma4Runner *r, int slot_id) {
     r->mkkv_active = sl->mkkv_active;
     g4_sync_kv_min_pos(r);
     tripi_gemma4_clear_attn_sculpt(r);
+
     if (sl->kv_blob && sl->kv_blob_bytes > 0u) {
-        size_t off = 0;
+        G4KvSliceOp ops[G4_KV_PAR_MAX_RAW_OPS];
+        int n_ops = 0;
+        size_t total_bytes = 0u;
+        size_t off = 0u;
+        bool unrewound = (sl->n_rebases == 0 && sl->phys_offset == 0);
         for (int l = 0; l < r->own_lim; l++) {
-            void *kva = r->npu_info.va_kv_k[l];
-            void *vva = r->npu_info.va_kv_v[l];
+            uint8_t *kva = (uint8_t *)r->npu_info.va_kv_k[l];
+            uint8_t *vva = (uint8_t *)r->npu_info.va_kv_v[l];
             if (!kva || !vva) continue;
             size_t lb = g4_layer_kv_bytes(r, l);
-            size_t ab = g4_layer_active_kv_bytes(r, l, sl->phys_pos, sl->phys_offset, sl->n_rebases);
-            if (ab > 0u) {
-                memcpy(kva, sl->kv_blob + off,      ab);
-                memcpy(vva, sl->kv_blob + off + lb, ab);
-                if (r->fn_clean) { r->fn_clean(kva, ab); r->fn_clean(vva, ab); }
+            size_t rb = g4_layer_kv_row_bytes(r, l);
+            int32_t act_rows = g4_layer_active_kv_rows(r, l, sl->phys_pos, sl->phys_offset, sl->n_rebases);
+            if (act_rows > 0) {
+                int32_t skip_lo = 0, skip_hi = 0;
+                if (unrewound && sl->prefix_tag != 0u && sl->prefix_tag == r->live_prefix_tag[l]) {
+                    int32_t ilo = (sl->prefix_lo[l] > r->live_prefix_lo[l]) ? sl->prefix_lo[l] : r->live_prefix_lo[l];
+                    int32_t ihi = (sl->prefix_hi[l] < r->live_prefix_hi[l]) ? sl->prefix_hi[l] : r->live_prefix_hi[l];
+                    if (ilo < 0) ilo = 0;
+                    if (ihi > act_rows) ihi = act_rows;
+                    if (ihi > ilo) {
+                        skip_lo = ilo;
+                        skip_hi = ihi;
+                    }
+                }
+                if (skip_lo < skip_hi) {
+                    if (skip_lo > 0) {
+                        size_t blen = (size_t)skip_lo * rb;
+                        ops[n_ops++] = (G4KvSliceOp){ kva, sl->kv_blob + off,      blen };
+                        ops[n_ops++] = (G4KvSliceOp){ vva, sl->kv_blob + off + lb, blen };
+                        total_bytes += 2u * blen;
+                    }
+                    if (skip_hi < act_rows) {
+                        size_t boff = (size_t)skip_hi * rb;
+                        size_t blen = (size_t)(act_rows - skip_hi) * rb;
+                        ops[n_ops++] = (G4KvSliceOp){ kva + boff, sl->kv_blob + off + boff,      blen };
+                        ops[n_ops++] = (G4KvSliceOp){ vva + boff, sl->kv_blob + off + lb + boff, blen };
+                        total_bytes += 2u * blen;
+                    }
+                } else {
+                    size_t ab = (size_t)act_rows * rb;
+                    ops[n_ops++] = (G4KvSliceOp){ kva, sl->kv_blob + off,      ab };
+                    ops[n_ops++] = (G4KvSliceOp){ vva, sl->kv_blob + off + lb, ab };
+                    total_bytes += 2u * ab;
+                }
+            }
+            if (unrewound && sl->prefix_tag != 0u && sl->prefix_lo[l] < sl->prefix_hi[l] &&
+                sl->prefix_lo[l] < act_rows) {
+                r->live_prefix_tag[l] = sl->prefix_tag;
+                r->live_prefix_lo[l]  = (sl->prefix_lo[l] > 0) ? sl->prefix_lo[l] : 0;
+                r->live_prefix_hi[l]  = (sl->prefix_hi[l] < act_rows) ? sl->prefix_hi[l] : act_rows;
+            } else {
+                r->live_prefix_tag[l] = 0u;
+                r->live_prefix_lo[l]  = 0;
+                r->live_prefix_hi[l]  = 0;
             }
             off += 2u * lb;
         }
+        if (n_ops > 0) {
+            g4_kv_transfer_parallel(r, ops, n_ops, total_bytes, false, NULL, r->fn_clean);
+        }
+    } else {
+        g4_invalidate_live_prefix(r);
     }
-    r->active_slot = slot_id;
+
+    if (sl->phys_pos == 0 && sl->phys_offset == 0 && sl->n_rebases == 0) {
+        sl->kv_blob_synced = true;
+    }
+    r->active_slot          = slot_id;
+    r->active_synced_pos    = sl->phys_pos;
+    r->active_kv_dirty_full = !sl->kv_blob_synced;
     return 0;
 }
 
@@ -3335,18 +3927,25 @@ int tripi_gemma4_slot_reset(TriPiGemma4Runner *r, int slot_id) {
     if (!r || slot_id < 0 || slot_id >= TRIPI_G4_MAX_SLOTS) return -1;
     if (g4_slot_ensure_alloc(r, slot_id) != 0) return -1;
     G4SlotState *sl = &r->slots[slot_id];
-    sl->phys_pos    = 0;
-    sl->phys_offset = 0;
-    sl->n_rebases   = 0;
+    sl->phys_pos       = 0;
+    sl->phys_offset    = 0;
+    sl->n_rebases      = 0;
     memset(sl->kv_min_pos, 0, sizeof(sl->kv_min_pos));
-    sl->mkkv_active = false;
+    sl->mkkv_active    = false;
+    sl->kv_blob_synced = true;
+    sl->prefix_tag     = 0u;
+    memset(sl->prefix_lo, 0, sizeof(sl->prefix_lo));
+    memset(sl->prefix_hi, 0, sizeof(sl->prefix_hi));
     if (sl->kv_blob && sl->kv_blob_map_bytes > 0u) {
         tripi_anon_kv_dontneed(sl->kv_blob, sl->kv_blob_map_bytes);
     }
     if (r->active_slot == slot_id) {
-        r->phys_pos    = 0;
-        r->phys_offset = 0;
-        r->n_rebases   = 0;
+        r->phys_pos             = 0;
+        r->phys_offset          = 0;
+        r->n_rebases            = 0;
+        r->active_synced_pos    = 0;
+        r->active_kv_dirty_full = false;
+        g4_invalidate_live_prefix(r);
         memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
         r->mkkv_active = false;
         g4_sync_kv_min_pos(r);
@@ -3357,7 +3956,12 @@ int tripi_gemma4_slot_reset(TriPiGemma4Runner *r, int slot_id) {
 
 int tripi_gemma4_slot_free(TriPiGemma4Runner *r, int slot_id) {
     if (!r || slot_id < 0 || slot_id >= TRIPI_G4_MAX_SLOTS) return -1;
-    if (r->active_slot == slot_id) r->active_slot = -1;
+    if (r->active_slot == slot_id) {
+        r->active_slot          = -1;
+        r->active_synced_pos    = 0;
+        r->active_kv_dirty_full = true;
+        g4_invalidate_live_prefix(r);
+    }
     tripi_anon_kv_free(r->slots[slot_id].kv_blob, r->slots[slot_id].kv_blob_map_bytes);
     memset(&r->slots[slot_id], 0, sizeof(G4SlotState));
     return 0;
@@ -3373,9 +3977,11 @@ int tripi_gemma4_slot_copy(TriPiGemma4Runner *r, int dst_slot, int src_slot) {
     if (!r->slots[src_slot].allocated) return -1;
     if (g4_slot_ensure_alloc(r, dst_slot) != 0) return -1;
     G4SlotState *dst = &r->slots[dst_slot];
-    const G4SlotState *src = &r->slots[src_slot];
+    G4SlotState *src = &r->slots[src_slot];
+    bool old_full = (dst->n_rebases != 0 || dst->phys_offset != 0);
+    bool new_full = (src->n_rebases != 0 || src->phys_offset != 0);
     if (dst->kv_blob && dst->kv_blob_map_bytes > 0u &&
-        (dst->n_rebases != 0 || dst->phys_offset != 0 || dst->phys_pos > src->phys_pos)) {
+        ((old_full && !new_full) || (!old_full && !new_full && dst->phys_pos > src->phys_pos))) {
         tripi_anon_kv_dontneed(dst->kv_blob, dst->kv_blob_map_bytes);
     }
     dst->phys_pos    = src->phys_pos;
@@ -3385,19 +3991,75 @@ int tripi_gemma4_slot_copy(TriPiGemma4Runner *r, int dst_slot, int src_slot) {
     dst->mkkv_active = src->mkkv_active;
     if (dst->kv_blob && src->kv_blob && dst->kv_blob_bytes == src->kv_blob_bytes &&
         dst->kv_blob_bytes > 0u) {
-        size_t off = 0;
+        G4KvSliceOp ops[G4_KV_PAR_MAX_RAW_OPS];
+        int n_ops = 0;
+        size_t total_bytes = 0u;
+        size_t off = 0u;
         for (int l = 0; l < r->own_lim; l++) {
             if (!r->npu_info.va_kv_k[l] || !r->npu_info.va_kv_v[l]) continue;
             size_t lb = g4_layer_kv_bytes(r, l);
             size_t ab = g4_layer_active_kv_bytes(r, l, src->phys_pos, src->phys_offset, src->n_rebases);
             if (ab > 0u) {
-                memcpy(dst->kv_blob + off,      src->kv_blob + off,      ab);
-                memcpy(dst->kv_blob + off + lb, src->kv_blob + off + lb, ab);
+                ops[n_ops++] = (G4KvSliceOp){ dst->kv_blob + off,      src->kv_blob + off,      ab };
+                ops[n_ops++] = (G4KvSliceOp){ dst->kv_blob + off + lb, src->kv_blob + off + lb, ab };
+                total_bytes += 2u * ab;
             }
             off += 2u * lb;
         }
+        if (n_ops > 0) {
+            g4_kv_transfer_parallel(r, ops, n_ops, total_bytes, true, NULL, NULL);
+        }
     }
-    if (r->active_slot == dst_slot) r->active_slot = -1;
+
+    /* Assign or propagate an exact shared-prefix lineage tag for unrewound copies. */
+    if (!new_full && src->phys_pos > 0) {
+        bool src_has_intact = false;
+        if (src->prefix_tag != 0u) {
+            for (int l = 0; l < r->own_lim && l < G4_MAX_KV_LAYERS; l++) {
+                if (src->prefix_lo[l] < src->prefix_hi[l]) { src_has_intact = true; break; }
+            }
+        }
+        if (!src_has_intact) {
+            uint64_t tag = ++r->next_prefix_tag;
+            if (tag == 0u) tag = ++r->next_prefix_tag;
+            src->prefix_tag = tag;
+            bool live_matches_src =
+                (r->active_slot == src_slot) &&
+                src->kv_blob_synced &&
+                !r->active_kv_dirty_full &&
+                r->phys_pos == src->phys_pos &&
+                r->phys_pos == r->active_synced_pos &&
+                r->phys_offset == src->phys_offset &&
+                r->n_rebases == src->n_rebases &&
+                r->mkkv_active == src->mkkv_active &&
+                memcmp(r->kv_min_pos, src->kv_min_pos, sizeof(src->kv_min_pos)) == 0;
+            for (int l = 0; l < r->own_lim && l < G4_MAX_KV_LAYERS; l++) {
+                int32_t act = g4_layer_active_kv_rows(r, l, src->phys_pos, 0, 0);
+                src->prefix_lo[l] = 0;
+                src->prefix_hi[l] = act;
+                if (live_matches_src) {
+                    r->live_prefix_tag[l] = tag;
+                    r->live_prefix_lo[l]  = 0;
+                    r->live_prefix_hi[l]  = act;
+                }
+            }
+        }
+        dst->prefix_tag = src->prefix_tag;
+        memcpy(dst->prefix_lo, src->prefix_lo, sizeof(dst->prefix_lo));
+        memcpy(dst->prefix_hi, src->prefix_hi, sizeof(dst->prefix_hi));
+    } else {
+        dst->prefix_tag = 0u;
+        memset(dst->prefix_lo, 0, sizeof(dst->prefix_lo));
+        memset(dst->prefix_hi, 0, sizeof(dst->prefix_hi));
+    }
+    dst->kv_blob_synced = true;
+
+    if (r->active_slot == dst_slot) {
+        r->active_slot          = -1;
+        r->active_synced_pos    = 0;
+        r->active_kv_dirty_full = true;
+        g4_invalidate_live_prefix(r);
+    }
     return 0;
 }
 
@@ -3406,21 +4068,45 @@ int tripi_gemma4_logits_row(TriPiGemma4Runner *r, const float *h_raw, float *out
     return g4_compute_full_logits_row(r, h_raw, out_logits);
 }
 
+static int g4_max_head_geom(const TriPiGemma4Runner *r) {
+    int best = -1;
+    for (int i = 0; i < r->n_avail_geoms; i++) {
+        int gm = r->avail_geoms[i];
+        if (gm >= 1 && gm <= 12 && gm > best &&
+            tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_HEAD, gm)) {
+            best = gm;
+        }
+    }
+    return best;
+}
+
+static int g4_pick_head_geom(const TriPiGemma4Runner *r, int n_tok) {
+    for (int i = 0; i < r->n_avail_geoms; i++) {
+        int gm = r->avail_geoms[i];
+        if (gm >= n_tok && gm <= 12 &&
+            tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_HEAD, gm)) {
+            return gm;
+        }
+    }
+    return -1;
+}
+
 int tripi_gemma4_head_batch_argmax(TriPiGemma4Runner *r, const float *h_rows, int M_tok, int32_t *out_ids) {
     if (!r || !h_rows || M_tok <= 0 || !out_ids) return -1;
     const int H = r->H;
 
     /* Prefer 3-way NPU + Mali GPU + CPU split head when healthy and graphs exist */
-    if (!tripi_gemma4_is_quarantined(r) && r->npu_info.va_h_out != NULL) {
+    int max_hgm = g4_max_head_geom(r);
+    if (!tripi_gemma4_is_quarantined(r) && r->npu_info.va_h_out != NULL && max_hgm >= 1) {
         int off = 0;
         bool ok = true;
         while (off < M_tok) {
             int rem = M_tok - off;
-            int n_chunk = (rem > 12) ? 12 : rem;
-            int gm = g4_pick_verify_geom(r, n_chunk);
+            int n_chunk = (rem > max_hgm) ? max_hgm : rem;
+            int gm = g4_pick_head_geom(r, n_chunk);
             if (gm < 0 && n_chunk > 1) {
                 n_chunk = 1;
-                gm = g4_pick_verify_geom(r, 1);
+                gm = g4_pick_head_geom(r, 1);
             }
             if (gm < 0) { ok = false; break; }
             float *va_h = (float *)r->npu_info.va_h_out;
@@ -3489,8 +4175,108 @@ int tripi_gemma4_head_batch_topk(TriPiGemma4Runner *r, const float *h_rows, int 
     return 0;
 }
 
-/* Exact multi-slot batch forward: executes each slot against its isolated KV state using the
- * exact B=1 Gemma-4 NPU+GPU+CPU path, guaranteeing bit-exact per-slot parity vs B=1. */
+/* Activate a slot at pos0 == 0 without loading dead KV bytes from its previous host mirror. */
+static int g4_slot_activate_at_zero(TriPiGemma4Runner *r, int slot_id) {
+    if (!r || slot_id < 0 || slot_id >= TRIPI_G4_MAX_SLOTS) return -1;
+    if (r->active_slot != slot_id &&
+        r->active_slot >= 0 && r->active_slot < TRIPI_G4_MAX_SLOTS &&
+        r->slots[r->active_slot].allocated) {
+        if (tripi_gemma4_slot_save_live(r, r->active_slot) != 0) return -1;
+    }
+    if (g4_slot_ensure_alloc(r, slot_id) != 0) return -1;
+    G4SlotState *sl = &r->slots[slot_id];
+    if (sl->kv_blob && sl->kv_blob_map_bytes > 0u &&
+        (sl->phys_pos > 0 || sl->phys_offset != 0 || sl->n_rebases != 0)) {
+        tripi_anon_kv_dontneed(sl->kv_blob, sl->kv_blob_map_bytes);
+    }
+    sl->phys_pos       = 0;
+    sl->phys_offset    = 0;
+    sl->n_rebases      = 0;
+    memset(sl->kv_min_pos, 0, sizeof(sl->kv_min_pos));
+    sl->mkkv_active    = false;
+    sl->kv_blob_synced = true;
+    sl->prefix_tag     = 0u;
+    memset(sl->prefix_lo, 0, sizeof(sl->prefix_lo));
+    memset(sl->prefix_hi, 0, sizeof(sl->prefix_hi));
+
+    r->active_slot          = slot_id;
+    r->phys_pos             = 0;
+    r->phys_offset          = 0;
+    r->n_rebases            = 0;
+    r->active_synced_pos    = 0;
+    r->active_kv_dirty_full = false;
+    g4_invalidate_live_prefix(r);
+    memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
+    r->mkkv_active = false;
+    g4_sync_kv_min_pos(r);
+    tripi_gemma4_clear_attn_sculpt(r);
+    return 0;
+}
+
+static int g4_activate_batch_slot(TriPiGemma4Runner *r, int sid, int pos0) {
+    if (pos0 == 0) {
+        return g4_slot_activate_at_zero(r, sid);
+    }
+    if (tripi_gemma4_slot_load_live(r, sid) != 0) return -1;
+    int32_t slot_logical_pos = r->phys_offset + r->phys_pos;
+    if (pos0 != slot_logical_pos) return -1;
+    return 0;
+}
+
+static int g4_ensure_batch_h_buf(TriPiGemma4Runner *r, int need_rows) {
+    if (need_rows <= r->batch_h_cap && r->batch_h_buf) return 0;
+    float *nb = (float *)aligned64_alloc((size_t)need_rows * (size_t)r->H * sizeof(float));
+    if (!nb) return -1;
+    free(r->batch_h_buf);
+    r->batch_h_buf = nb;
+    r->batch_h_cap = need_rows;
+    return 0;
+}
+
+static int g4_ensure_batch_ple_scratch(TriPiGemma4Runner *r, int extra_rows) {
+    if (extra_rows <= 0) return 0;
+    if (extra_rows > r->batch_x_cap || !r->batch_x_buf) {
+        float *nx = (float *)aligned64_alloc((size_t)extra_rows * (size_t)r->H * sizeof(float));
+        if (!nx) return -1;
+        free(r->batch_x_buf);
+        r->batch_x_buf = nx;
+        r->batch_x_cap = extra_rows;
+    }
+    if (extra_rows > r->batch_ple_cap || !r->batch_ple_buf) {
+        float *np = (float *)aligned64_alloc((size_t)extra_rows * (size_t)r->nl * (size_t)r->PLE * sizeof(float));
+        if (!np) return -1;
+        free(r->batch_ple_buf);
+        r->batch_ple_buf = np;
+        r->batch_ple_cap = extra_rows;
+    }
+    return 0;
+}
+
+/* Pick a batched PLE geometry for G >= 2 decode tokens, preferring M <= 4 so PLE uses the exact M=1 split. */
+static int g4_pick_batch_ple_geom(const TriPiGemma4Runner *r, int rem, int *out_group_n) {
+    int max_prow = (r->info.ple_rows < 12) ? r->info.ple_rows : 12;
+    if (rem < 2 || max_prow < 2) return -1;
+
+    int max4 = (max_prow < 4) ? max_prow : 4;
+    int target4 = (rem < max4) ? rem : max4;
+    for (int gm = target4; gm <= max4; gm++) {
+        if (gm >= 2 && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_PLE, gm)) {
+            *out_group_n = target4;
+            return gm;
+        }
+    }
+    int target12 = (rem < max_prow) ? rem : max_prow;
+    for (int gm = target12; gm <= max_prow; gm++) {
+        if (gm >= 2 && tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_PLE, gm)) {
+            *out_group_n = target12;
+            return gm;
+        }
+    }
+    return -1;
+}
+
+/* Exact multi-slot batch forward: resident-first slot ordering, incremental dirty-row KV save,
+ * shared-prefix skipping, parallel KV transfer, batched PLE(M=B), and batched HEAD(M=B). */
 int tripi_gemma4_batch_forward(
     TriPiGemma4Runner *r,
     int B,
@@ -3506,70 +4292,238 @@ int tripi_gemma4_batch_forward(
     if (tripi_gemma4_is_quarantined(r)) return -2;
     if (is_verify) return -1; /* Gemma-4 multi-slot verify uses plain B-slot decode */
 
-    const int H = r->H;
-    int off = 0;
-    tripi_gemma4_clear_attn_sculpt(r);
+    int stack_offs[64];
+    int stack_ord[64];
+    int *tok_offs = (B <= 64) ? stack_offs : (int *)malloc((size_t)B * sizeof(int));
+    int *order    = (B <= 64) ? stack_ord  : (int *)malloc((size_t)B * sizeof(int));
+    if (!tok_offs || !order) {
+        if (tok_offs != stack_offs) free(tok_offs);
+        if (order    != stack_ord)  free(order);
+        return -1;
+    }
+
+    int total_toks = 0;
+    bool all_decode   = true;
+    bool all_distinct = true;
+    uint8_t seen_slot[TRIPI_G4_MAX_SLOTS];
+    memset(seen_slot, 0, sizeof(seen_slot));
     for (int b = 0; b < B; b++) {
         int sid = slot_ids[b];
         int n   = lens[b];
-        if (sid < 0 || sid >= TRIPI_G4_MAX_SLOTS || n <= 0 || pos0s[b] < 0) return -1;
-        if (tripi_gemma4_slot_load_live(r, sid) != 0) return -1;
-        if (pos0s[b] == 0) {
-            if (r->phys_pos != 0 || r->phys_offset != 0 || r->mkkv_active) {
-                r->phys_pos    = 0;
-                r->phys_offset = 0;
-                r->n_rebases   = 0;
-                memset(r->kv_min_pos, 0, sizeof(r->kv_min_pos));
-                r->mkkv_active = false;
-                g4_sync_kv_min_pos(r);
+        if (sid < 0 || sid >= TRIPI_G4_MAX_SLOTS || n <= 0 || pos0s[b] < 0) {
+            if (tok_offs != stack_offs) free(tok_offs);
+            if (order    != stack_ord)  free(order);
+            return -1;
+        }
+        if (seen_slot[sid]) all_distinct = false;
+        seen_slot[sid] = 1u;
+        if (n != 1) all_decode = false;
+        tok_offs[b] = total_toks;
+        order[b]    = b;
+        for (int t = 0; t < n; t++) {
+            int32_t tid = flat_ids[total_toks + t];
+            if (tid < 0 || tid >= r->info.vocab) {
+                if (tok_offs != stack_offs) free(tok_offs);
+                if (order    != stack_ord)  free(order);
+                return -1;
             }
+        }
+        total_toks += n;
+    }
+
+    /* Fail closed before mutating any state for all batches (including duplicate slot_ids). */
+    int64_t sim_pos[TRIPI_G4_MAX_SLOTS];
+    uint8_t sim_init[TRIPI_G4_MAX_SLOTS];
+    memset(sim_init, 0, sizeof(sim_init));
+    for (int b = 0; b < B; b++) {
+        int sid = slot_ids[b];
+        if (!sim_init[sid]) {
+            if (sid == r->active_slot) {
+                sim_pos[sid] = (int64_t)r->phys_offset + (int64_t)r->phys_pos;
+            } else if (r->slots[sid].allocated) {
+                sim_pos[sid] = (int64_t)r->slots[sid].phys_offset + (int64_t)r->slots[sid].phys_pos;
+            } else {
+                sim_pos[sid] = 0;
+            }
+            sim_init[sid] = 1u;
+        }
+        if (pos0s[b] == 0) {
+            sim_pos[sid] = (int64_t)lens[b];
         } else {
-            /* Explicitly validate caller pos0 against slot's logical KV position */
-            int32_t slot_logical_pos = r->phys_offset + r->phys_pos;
-            if (pos0s[b] != slot_logical_pos) return -1;
+            if ((int64_t)pos0s[b] != sim_pos[sid]) {
+                if (tok_offs != stack_offs) free(tok_offs);
+                if (order    != stack_ord)  free(order);
+                return -1;
+            }
+            sim_pos[sid] += (int64_t)lens[b];
+        }
+    }
+
+    /* Resident-first slot ordering (only when all slots are distinct so intra-slot order is preserved). */
+    if (all_distinct && B >= 2 && r->active_slot >= 0) {
+        for (int k = 1; k < B; k++) {
+            if (slot_ids[k] == r->active_slot && pos0s[k] > 0) {
+                int tmp  = order[0];
+                order[0] = order[k];
+                order[k] = tmp;
+                break;
+            }
+        }
+    }
+
+    const int H = r->H;
+    bool use_batch_head = (r->batch_head_enabled && out_argmax_opt != NULL && B >= 2 &&
+                           r->npu_info.va_h_out != NULL &&
+                           g4_max_head_geom(r) >= 2);
+    float *h_collect = out_h_final_opt;
+    if (!h_collect && use_batch_head) {
+        if (g4_ensure_batch_h_buf(r, B) == 0) {
+            h_collect = r->batch_h_buf;
+        } else {
+            use_batch_head = false;
+        }
+    }
+
+    bool can_batch_ple = (r->batch_ple_enabled && all_decode && B >= 2 &&
+                          r->npu_info.va_x_in != NULL && r->npu_info.va_ple_in != NULL &&
+                          r->info.ple_rows >= 2 &&
+                          tripi_npu_g4_has_graph(r->npu, TRIPI_G4_GRAPH_FULL_35L, 1));
+
+    tripi_gemma4_clear_attn_sculpt(r);
+
+    int rc = 0;
+    int idx = 0;
+    while (idx < B) {
+        int rem = B - idx;
+        int grp_n = 0;
+        int gm_ple = can_batch_ple ? g4_pick_batch_ple_geom(r, rem, &grp_n) : -1;
+        if (gm_ple >= 2 && grp_n >= 2 && g4_ensure_batch_ple_scratch(r, grp_n - 1) == 0) {
+            /* Batched PLE(M=gm_ple): run per_layer_model_proj ONCE for all grp_n decode slots! */
+            int32_t pad_ids[12];
+            for (int j = 0; j < grp_n; j++) {
+                pad_ids[j] = flat_ids[tok_offs[order[idx + j]]];
+            }
+            for (int j = grp_n; j < gm_ple; j++) {
+                pad_ids[j] = pad_ids[grp_n - 1];
+            }
+
+            rc = g4_stage_tokens(r, pad_ids, NULL, gm_ple, grp_n, true);
+            if (rc != 0) break;
+
+            /* Preserve rows 1..grp_n-1 of va_x_in before FULL_35L(M=1) overwrites va_x_in[0]. */
+            const float *va_x = (const float *)r->npu_info.va_x_in;
+            memcpy(r->batch_x_buf, va_x + (size_t)H, (size_t)(grp_n - 1) * (size_t)H * sizeof(float));
+
+            rc = g4_exec_graph(r, TRIPI_G4_GRAPH_PLE, gm_ple, 0, NULL);
+            if (rc != 0) break;
+
+            /* Copy rows 1..grp_n-1 of va_ple_in out into host scratch once (row 0 is already in place!). */
+            const int ple_rows = r->info.ple_rows;
+            const int PLE      = r->PLE;
+            const size_t ple_row_b  = (size_t)PLE * sizeof(float);
+            const size_t ple_span_b = (size_t)(grp_n - 1) * ple_row_b;
+            float *va_ple = (float *)r->npu_info.va_ple_in;
+            for (int l = 0; l < r->nl; l++) {
+                float *src_l1 = va_ple + ((size_t)l * (size_t)ple_rows + 1u) * (size_t)PLE;
+                if (r->fn_inval) r->fn_inval(src_l1, ple_span_b);
+                for (int j = 1; j < grp_n; j++) {
+                    float *dst = r->batch_ple_buf + ((size_t)(j - 1) * (size_t)r->nl + (size_t)l) * (size_t)PLE;
+                    memcpy(dst, src_l1 + (size_t)(j - 1) * (size_t)PLE, ple_row_b);
+                }
+            }
+
+            for (int j = 0; j < grp_n; j++) {
+                int b   = order[idx + j];
+                int sid = slot_ids[b];
+                rc = g4_activate_batch_slot(r, sid, pos0s[b]);
+                if (rc != 0) break;
+
+                if (j > 0) {
+                    float *va_x_dst = (float *)r->npu_info.va_x_in;
+                    memcpy(va_x_dst, r->batch_x_buf + (size_t)(j - 1) * (size_t)H, (size_t)H * sizeof(float));
+                    if (r->fn_clean) r->fn_clean(va_x_dst, (size_t)H * sizeof(float));
+                    for (int l = 0; l < r->nl; l++) {
+                        float *dst0 = va_ple + (size_t)l * (size_t)ple_rows * (size_t)PLE;
+                        const float *src_p = r->batch_ple_buf + ((size_t)(j - 1) * (size_t)r->nl + (size_t)l) * (size_t)PLE;
+                        memcpy(dst0, src_p, ple_row_b);
+                        if (r->fn_clean) r->fn_clean(dst0, ple_row_b);
+                    }
+                }
+
+                rc = g4_run_body_prestaged(r, 1, 1, false, false, NULL);
+                if (rc != 0) break;
+                r->phys_pos += 1;
+
+                if (h_collect) {
+                    const float *va_h = (const float *)r->npu_info.va_h_out;
+                    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)H * sizeof(float));
+                    memcpy(h_collect + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
+                }
+                if (!use_batch_head && out_argmax_opt) {
+                    rc = g4_run_head(r, 1, 1, &out_argmax_opt[b], NULL);
+                    if (rc != 0) break;
+                }
+            }
+            if (rc != 0) break;
+            idx += grp_n;
+            continue;
         }
 
-        int rc = 0;
+        /* Per-slot fallback (B == 1, prefill / mixed lengths, or batched PLE disabled/unavailable). */
+        int b   = order[idx];
+        int sid = slot_ids[b];
+        int n   = lens[b];
+        rc = g4_activate_batch_slot(r, sid, pos0s[b]);
+        if (rc != 0) break;
+
         if (n == 1) {
-            int32_t tok_in = flat_ids[off];
-            if (out_h_final_opt && !out_argmax_opt) {
+            int32_t tok_in = flat_ids[tok_offs[b]];
+            if (use_batch_head || !out_argmax_opt) {
                 rc = g4_run_chunk(r, &tok_in, NULL, 1, 1, false, false, NULL);
                 if (rc == 0) {
                     r->phys_pos += 1;
-                    const float *va_h = (const float *)r->npu_info.va_h_out;
-                    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)H * sizeof(float));
-                    memcpy(out_h_final_opt + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
+                    if (h_collect) {
+                        const float *va_h = (const float *)r->npu_info.va_h_out;
+                        if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)H * sizeof(float));
+                        memcpy(h_collect + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
+                    }
                 }
             } else {
                 int32_t nt = 0;
                 rc = tripi_gemma4_step(r, tok_in, false, NULL, NULL, &nt);
                 if (rc == 0) {
-                    if (out_argmax_opt) out_argmax_opt[b] = nt;
-                    if (out_h_final_opt) {
+                    out_argmax_opt[b] = nt;
+                    if (h_collect) {
                         const float *va_h = (const float *)r->npu_info.va_h_out;
                         if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)H * sizeof(float));
-                        memcpy(out_h_final_opt + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
+                        memcpy(h_collect + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
                     }
                 }
             }
         } else {
             int32_t nt = 0;
-            bool do_head = (out_argmax_opt != NULL);
-            rc = tripi_gemma4_prefill(r, flat_ids + off, n, do_head, false, 0, NULL, NULL, NULL, do_head ? &nt : NULL);
+            bool do_head_now = (out_argmax_opt != NULL && !use_batch_head);
+            rc = tripi_gemma4_prefill(r, flat_ids + tok_offs[b], n, do_head_now, false, 0,
+                                      NULL, NULL, NULL, do_head_now ? &nt : NULL);
             if (rc == 0) {
-                if (out_argmax_opt) out_argmax_opt[b] = nt;
-                if (out_h_final_opt) {
+                if (do_head_now) out_argmax_opt[b] = nt;
+                if (h_collect) {
                     int32_t last_row = (r->last_h_row_idx >= 0) ? r->last_h_row_idx : 0;
-                    const float *va_h = (const float *)r->npu_info.va_h_out;
-                    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)(last_row + 1) * (size_t)H * sizeof(float));
-                    memcpy(out_h_final_opt + (size_t)b * (size_t)H,
-                           va_h + (size_t)last_row * (size_t)H,
-                           (size_t)H * sizeof(float));
+                    const float *va_h = (const float *)r->npu_info.va_h_out + (size_t)last_row * (size_t)H;
+                    if (r->fn_inval) r->fn_inval((void *)va_h, (size_t)H * sizeof(float));
+                    memcpy(h_collect + (size_t)b * (size_t)H, va_h, (size_t)H * sizeof(float));
                 }
             }
         }
-        if (rc != 0) return rc;
-        off += n;
+        if (rc != 0) break;
+        idx++;
     }
-    return 0;
+
+    if (rc == 0 && use_batch_head) {
+        rc = tripi_gemma4_head_batch_argmax(r, h_collect, B, out_argmax_opt);
+    }
+
+    if (tok_offs != stack_offs) free(tok_offs);
+    if (order    != stack_ord)  free(order);
+    return rc;
 }

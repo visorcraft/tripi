@@ -1016,7 +1016,9 @@ int tripi_g4_emit_ple_mix_cl(int nl, int p_dim, int h_dim, int nrb, float eps, i
     int w0 = 0;
     int c0 = p_dim * 4;
     int t0 = c0 + 7 * 2304;
-    int v0 = t0 + rm * p_dim * 4;
+    int t_stride = rm * p_dim * 4;
+    bool db_t = (t0 + 2 * t_stride + p_dim * 4 <= 32704);
+    int v0 = t0 + (db_t ? (2 * t_stride) : t_stride);
     if (v0 + p_dim * 4 > 32704) return -1;
 
     TriPiV3DescSpec ds[10];
@@ -1038,37 +1040,49 @@ int tripi_g4_emit_ple_mix_cl(int nl, int p_dim, int h_dim, int nrb, float eps, i
     tripi_v3_sb_printf(&sb,
         "__kernel void ple_mix32d(__global float* restrict out, __global float* restrict ct, __global float* restrict tok, __global float* restrict w, __global int* restrict desc, const int core_id) {\n"
         "  DMA_FILL(3, DESC(desc, 7), %d, (int)w); DMA_WAIT(3);\n"
-        "  __global float* Wl = LSF(%d); __global float* C = LSF(%d); __global float* T = LSF(%d); __global float* Vr = LSF(%d);\n"
+        "  __global float* Wl = LSF(%d); __global float* C = LSF(%d); __global float* Vr = LSF(%d);\n"
         "  float8 h8 = BC(%.10ef);\n"
+        "  int bp = 0, has_drain = 0;\n"
         "  for (int l = core_id; l < %d; l += 12) {\n"
         "    int col0 = l * %d, ga = col0 / 48, gb = (col0 + %d) / 48, gn = gb - ga + 1;\n"
         "    int sg0 = (col0 / 48 - ga) * 3 + (col0 %% 48) / 16, jt0 = (col0 %% 16) / 4;\n"
         "    for (int rb = 0; rb < %d; rb++) {\n"
+        "      int toff = %d + bp * %d;\n"
+        "      if (!%d && has_drain) DMA_WAIT(2);\n"
         "      DMA_FILL(0, DESC(desc, gn - 1), %d, (int)(ct + ga * %d + rb * 576));\n"
-        "      DMA_FILL(1, DESC(desc, 8), %d, (int)(tok + rb * 12 * %d + col0));\n"
+        "      DMA_FILL(1, DESC(desc, 8), toff, (int)(tok + rb * 12 * %d + col0));\n"
         "      DMA_WAIT(0); DMA_WAIT(1);\n"
+        "      __global float* T = LSF(toff);\n"
         "      for (int r = 0; r < %d; r++) {\n"
         "        int roff = (r >> 2) * 64 + (r & 3) * 4;\n"
-        "        float4 acc = (float4){0.0f, 0.0f, 0.0f, 0.0f};\n"
+        "        float8 acc8 = BC(0.0f);\n"
         "        int sg = sg0, jt = jt0;\n"
-        "        for (int j = 0; j < %d; j += 4) {\n"
-        "          float4 v = *(__global float4*)(C + sg * 192 + jt * 16 + roff);\n"
+        "        for (int j = 0; j < %d; j += 8) {\n"
+        "          float4 v0 = *(__global float4*)(C + sg * 192 + jt * 16 + roff);\n"
         "          if (++jt == 4) { jt = 0; sg++; }\n"
-        "          *(__global float4*)(Vr + j) = v; acc += v * v;\n"
+        "          float4 v1 = *(__global float4*)(C + sg * 192 + jt * 16 + roff);\n"
+        "          if (++jt == 4) { jt = 0; sg++; }\n"
+        "          float8 v8 = F8(v0, v1);\n"
+        "          *(__global float8*)(Vr + j) = v8; acc8 += v8 * v8;\n"
         "        }\n"
-        "        float inv = %.10ef / __builtin_sqrtf((acc[0] + acc[1] + acc[2] + acc[3]) * %.10ef + %.10ef);\n"
+        "        float inv = %.10ef / __builtin_sqrtf(hsum8(acc8) * %.10ef + %.10ef);\n"
         "        float8 iv8 = BC(inv); __global float* Tr = T + r * %d;\n"
         "        for (int j = 0; j < %d; j += 8) {\n"
         "          *(__global float8*)(Tr + j) = (*(__global float8*)(Vr + j) * iv8 * *(__global float8*)(Wl + j) + *(__global float8*)(Tr + j)) * h8;\n"
         "        }\n"
         "      }\n"
-        "      DMA_DRAIN(2, DESC(desc, 9), %d, (int)(out + l * %d + rb * 12 * %d)); DMA_WAIT(2);\n"
+        "      if (%d && has_drain) DMA_WAIT(2);\n"
+        "      DMA_DRAIN(2, DESC(desc, 9), toff, (int)(out + l * %d + rb * 12 * %d));\n"
+        "      has_drain = 1;\n"
+        "      if (%d) bp ^= 1;\n"
         "    }\n"
         "  }\n"
         "  DMA_WAIT_ALL();\n"
         "}\n",
-        w0, w0, c0, t0, v0, inv_sq2, nl_eff, p_dim, p_dim - 1, rb_cnt,
-        c0, nrb * 576, t0, N, rm, p_dim, sq, inv_ph, (double)eps, p_dim, p_dim, t0, prow * p_dim, p_dim);
+        w0, w0, c0, v0, inv_sq2, nl_eff, p_dim, p_dim - 1, rb_cnt,
+        t0, db_t ? t_stride : 0, db_t ? 1 : 0,
+        c0, nrb * 576, N, rm, p_dim, sq, inv_ph, (double)eps, p_dim, p_dim,
+        db_t ? 1 : 0, prow * p_dim, p_dim, db_t ? 1 : 0);
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
     return rc;
@@ -1149,32 +1163,67 @@ int tripi_g4_emit_gattn_kvd_f16_cl(int nkv, int hd, float eps, int m, int kr,
         snprintf(row_expr, sizeof(row_expr), "(kv_pos)");
     }
 
+    const bool allow_bseq = (m <= 12);
     TriPiV3Sb sb;
     tripi_v3_sb_init(&sb, 6144);
     sb_append_g4_prelude(&sb);
     sb_append_norm_rope(&sb, hd, eps);
-    tripi_v3_sb_printf(&sb,
-        "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
-        "  int pos0 = idx[0]; int tree = idx[1]; int rope_shift = idx[48];\n"
-        "  if (rope_shift < 0) rope_shift = 0;\n"
-        "  for (int u = core_id; u < %d; u += 12) {\n"
-        "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
-        "    int kv_pos = pos0 + t;\n"
-        "    int rope_pos = pos0 + rope_shift + (tree ? (idx[2 + t] >> 16) : t);\n"
-        "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
-        "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
-        "    __global float* dst = LSF(%d);\n"
-        "    if (isv) norm_rope(dst, src, (__global float*)0, (__global float*)0);\n"
-        "    else     norm_rope(dst, src, knw, cs + rope_pos * %d);\n"
-        "    __global half* dsth = LSH(%d);\n"
-        "    for (int i = 0; i < %d; i += 16) *(__global half16*)(dsth + i) = CVT16(*(__global float8*)(dst + i), *(__global float8*)(dst + i + 8));\n"
-        "    int slot = %s;\n"
-        "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)((isv ? Vc : Kc) + (slot * %d + h) * %d)); DMA_WAIT(1);\n"
-        "  }\n"
-        "  DMA_WAIT_ALL();\n"
-        "}\n",
-        m * nkv * 2, nkv * 2, nkv, kr, vsame ? 0 : (nkv * hd), hd, out1, hd, out2, hd,
-        row_expr, out2, nkv, hd);
+    if (allow_bseq) {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
+            "  int pos0 = idx[0]; int mode = idx[1]; int rope_shift = idx[48];\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "  int slot_stride = (mode == 2) ? idx[14] : 0;\n"
+            "  int has_drain = 0;\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
+            "    int kv_pos = (mode == 2) ? idx[2 + t] : (pos0 + t);\n"
+            "    if (mode == 2 && kv_pos < 0) continue;\n"
+            "    int rope_pos = (mode == 2) ? (kv_pos + rope_shift) : (pos0 + rope_shift + (mode == 1 ? (idx[2 + t] >> 16) : t));\n"
+            "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
+            "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
+            "    __global float* dst = LSF(%d);\n"
+            "    if (isv) norm_rope(dst, src, (__global float*)0, (__global float*)0);\n"
+            "    else     norm_rope(dst, src, knw, cs + rope_pos * %d);\n"
+            "    if (has_drain) DMA_WAIT(1);\n"
+            "    __global half* dsth = LSH(%d);\n"
+            "    for (int i = 0; i < %d; i += 16) *(__global half16*)(dsth + i) = CVT16(*(__global float8*)(dst + i), *(__global float8*)(dst + i + 8));\n"
+            "    int slot_base = (mode == 2) ? (idx[50 + t] * slot_stride) : 0;\n"
+            "    int slot = slot_base + %s;\n"
+            "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)((isv ? Vc : Kc) + (slot * %d + h) * %d));\n"
+            "    has_drain = 1;\n"
+            "  }\n"
+            "  DMA_WAIT_ALL();\n"
+            "}\n",
+            m * nkv * 2, nkv * 2, nkv, kr, vsame ? 0 : (nkv * hd), hd, out1, hd, out2, hd,
+            row_expr, out2, nkv, hd);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_kvd_f16(__global half* restrict Kc, __global half* restrict Vc, __global float* restrict kv_rows, __global float* restrict knw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int core_id) {\n"
+            "  int pos0 = idx[0]; int mode = idx[1]; int rope_shift = idx[48];\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "  int has_drain = 0;\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int t = u / %d, h = (u / 2) %% %d, isv = u & 1;\n"
+            "    int kv_pos = pos0 + t;\n"
+            "    int rope_pos = pos0 + rope_shift + (mode == 1 ? (idx[2 + t] >> 16) : t);\n"
+            "    DMA_FILL(0, DESC(desc, 0), 0, (int)(kv_rows + t * %d)); DMA_WAIT(0);\n"
+            "    __global float* src = LSF(0) + (isv ? %d : 0) + h * %d;\n"
+            "    __global float* dst = LSF(%d);\n"
+            "    if (isv) norm_rope(dst, src, (__global float*)0, (__global float*)0);\n"
+            "    else     norm_rope(dst, src, knw, cs + rope_pos * %d);\n"
+            "    if (has_drain) DMA_WAIT(1);\n"
+            "    __global half* dsth = LSH(%d);\n"
+            "    for (int i = 0; i < %d; i += 16) *(__global half16*)(dsth + i) = CVT16(*(__global float8*)(dst + i), *(__global float8*)(dst + i + 8));\n"
+            "    int slot = %s;\n"
+            "    DMA_DRAIN(1, DESC(desc, 1), %d, (int)((isv ? Vc : Kc) + (slot * %d + h) * %d));\n"
+            "    has_drain = 1;\n"
+            "  }\n"
+            "  DMA_WAIT_ALL();\n"
+            "}\n",
+            m * nkv * 2, nkv * 2, nkv, kr, vsame ? 0 : (nkv * hd), hd, out1, hd, out2, hd,
+            row_expr, out2, nkv, hd);
+    }
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
     return rc;
@@ -1204,7 +1253,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
     if (tmp + hd * 4 > 32704) return -1;
     if (use_alt_kv ? (vb + bt * hd * 2 > 32704) : (vb + 2 * bt * hd * 2 > 32704)) return -1;
 
-    TriPiV3DescSpec *ds = (TriPiV3DescSpec *)calloc((size_t)(bt + 3), sizeof(TriPiV3DescSpec));
+    TriPiV3DescSpec *ds = (TriPiV3DescSpec *)calloc((size_t)(bt + 4), sizeof(TriPiV3DescSpec));
     if (!ds) return -1;
     for (int b = 0; b < bt; b++) {
         ds[b] = (TriPiV3DescSpec){ (uint32_t)((b + 1) * hd * 2), (uint32_t)(hd * 2), (uint32_t)(nkv * hd * 2), (uint32_t)(hd * 2) };
@@ -1212,7 +1261,8 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
     ds[bt]     = (TriPiV3DescSpec){ (uint32_t)(hg * hd * 4), 0, 0, 0 };
     ds[bt + 1] = (TriPiV3DescSpec){ (uint32_t)(hd * 4), 0, 0, 0 };
     ds[bt + 2] = (TriPiV3DescSpec){ (uint32_t)(blk * 4), 0, 0, 0 };
-    int drc = tripi_v3_desc_slots(ds, bt + 3, out_desc, out_desc_len);
+    ds[bt + 3] = (TriPiV3DescSpec){ (uint32_t)(mr * hg * 8), 0, 0, 0 };
+    int drc = tripi_v3_desc_slots(ds, bt + 4, out_desc, out_desc_len);
     free(ds);
     if (drc != 0) return -1;
 
@@ -1273,22 +1323,111 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         sl_bias_load = "            int has_bj = (bias_len > 0 && tt < bias_len); float bj = has_bj ? doc_bias[tt] : 0.0f;\n";
     }
 
+    const bool allow_bseq = (m <= 12 && mr == 1);
+    if (allow_bseq) {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
+            "  int pos = idx[0]; int mode = idx[1]; int tree = (mode == 1); int bseq = (mode == 2); int min_pos = idx[16 + kv_src];\n"
+            "  int rope_shift = idx[48];\n"
+            "  int slot_stride = bseq ? idx[14] : 0;\n"
+            "  if (min_pos < 0) min_pos = 0;\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "%s"
+            "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
+            "    int h0 = kh * %d + hg * %d, r0 = rg * %d;\n"
+            "    int pos_u = bseq ? idx[2 + r0] : pos;\n"
+            "    int r0_u  = bseq ? 0 : r0;\n"
+            "    if (bseq && pos_u < 0) {\n"
+            "      for (int i = 0; i < %d; i++) { ml[2 * i] = -3.0e38f; ml[2 * i + 1] = 0.0f; }\n"
+            "      DMA_DRAIN(2, DESC(desc, %d), %d, (int)(part + (u / %d + c * %d) * %d + %d));\n"
+            "      if (u + 12 < %d) DMA_WAIT(2);\n"
+            "      continue;\n"
+            "    }\n"
+            "    int slot_off = bseq ? (idx[50 + r0] * slot_stride * %d) : 0;\n"
+            "    __global half* Kc_u = Kc + slot_off;\n"
+            "    __global half* Vc_u = Vc + slot_off;\n",
+            bias_decl,
+            qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr,
+            mr * hg, bt + 3, ml, p, nkv * nhg * nrg, blk, mr * hg * hd, nu,
+            nkv * hd);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
+            "  int pos = idx[0]; int mode = idx[1]; int tree = (mode == 1); int bseq = 0; int min_pos = idx[16 + kv_src];\n"
+            "  int rope_shift = idx[48];\n"
+            "  if (min_pos < 0) min_pos = 0;\n"
+            "  if (rope_shift < 0) rope_shift = 0;\n"
+            "%s"
+            "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
+            "    int h0 = kh * %d + hg * %d, r0 = rg * %d;\n"
+            "    int pos_u = pos;\n"
+            "    int r0_u  = r0;\n"
+            "    __global half* Kc_u = Kc;\n"
+            "    __global half* Vc_u = Vc;\n",
+            bias_decl,
+            qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr);
+    }
+
+    if (sink > 0) {
+        tripi_v3_sb_printf(&sb,
+            "    int lo_raw = _g4_lo(pos_u, (tree || bseq) ? 0 : r0_u);\n"
+            "    int sink_eff = (lo_raw > %d && min_pos < %d) ? %d : 0;\n"
+            "    int lo = (lo_raw > %d) ? lo_raw : 0;\n"
+            "    if (min_pos > lo) lo = min_pos;\n"
+            "    int T = pos_u + r0_u + %d - lo;\n"
+            "    if (T < 0) T = 0;\n"
+            "    int n_blks = (T + %d) / %d;\n"
+            "    int main_t0 = lo + (c * n_blks / %d) * %d;\n"
+            "    int main_t1 = lo + ((c + 1) * n_blks / %d) * %d;\n"
+            "    if (main_t0 > lo + T) main_t0 = lo + T;\n"
+            "    if (main_t1 > lo + T) main_t1 = lo + T;\n"
+            "    int sink_t0 = 0, sink_t1 = 0;\n"
+            "    if (sink_eff > min_pos) {\n"
+            "      int s_blks = (sink_eff - min_pos + %d) / %d;\n"
+            "      sink_t0 = min_pos + (c * s_blks / %d) * %d;\n"
+            "      sink_t1 = min_pos + ((c + 1) * s_blks / %d) * %d;\n"
+            "      if (sink_t0 > sink_eff) sink_t0 = sink_eff;\n"
+            "      if (sink_t1 > sink_eff) sink_t1 = sink_eff;\n"
+            "    }\n"
+            "    if (main_t0 >= main_t1 && sink_t0 >= sink_t1) {\n"
+            "      for (int i = 0; i < %d; i++) { ml[2 * i] = -3.0e38f; ml[2 * i + 1] = 0.0f; }\n"
+            "      DMA_DRAIN(2, DESC(desc, %d), %d, (int)(part + (u / %d + c * %d) * %d + %d));\n"
+            "      if (u + 12 < %d) DMA_WAIT(2);\n"
+            "      continue;\n"
+            "    }\n",
+            sink, sink, sink, sink, mr, bt - 1, bt, p, bt, p, bt, bt - 1, bt, p, bt, p, bt,
+            mr * hg, bt + 3, ml, p, nkv * nhg * nrg, blk, mr * hg * hd, nu);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "    int lo = _g4_lo(pos_u, (tree || bseq) ? 0 : r0_u);\n"
+            "    if (min_pos > lo) lo = min_pos;\n"
+            "    int T = pos_u + r0_u + %d - lo;\n"
+            "    if (T < 0) T = 0;\n"
+            "    int n_blks = (T + %d) / %d;\n"
+            "    int t0 = lo + (c * n_blks / %d) * %d;\n"
+            "    int t1 = lo + ((c + 1) * n_blks / %d) * %d;\n"
+            "    if (t0 > lo + T) t0 = lo + T;\n"
+            "    if (t1 > lo + T) t1 = lo + T;\n"
+            "    if (t0 >= t1) {\n"
+            "      for (int i = 0; i < %d; i++) { ml[2 * i] = -3.0e38f; ml[2 * i + 1] = 0.0f; }\n"
+            "      DMA_DRAIN(2, DESC(desc, %d), %d, (int)(part + (u / %d + c * %d) * %d + %d));\n"
+            "      if (u + 12 < %d) DMA_WAIT(2);\n"
+            "      continue;\n"
+            "    }\n",
+            mr, bt - 1, bt, p, bt, p, bt,
+            mr * hg, bt + 3, ml, p, nkv * nhg * nrg, blk, mr * hg * hd, nu);
+    }
+
     tripi_v3_sb_printf(&sb,
-        "__kernel void gattn_part_f16(__global float* restrict part, __global float* restrict q_rows, __global half* restrict Kc, __global half* restrict Vc, __global float* restrict qnw, __global float* restrict cs, __global int* restrict idx, __global int* restrict desc, const int kv_src, const int core_id) {\n"
-        "  int pos = idx[0]; int tree = idx[1]; int min_pos = idx[16 + kv_src];\n"
-        "  int rope_shift = idx[48];\n"
-        "  if (min_pos < 0) min_pos = 0;\n"
-        "  if (rope_shift < 0) rope_shift = 0;\n"
-        "%s"
-        "  __global half* qs = LSH(%d); __global float* os = LSF(%d); __global float* ml = LSF(%d);\n"
-        "  for (int u = core_id; u < %d; u += 12) {\n"
-        "    int kh = u / %d, hg = (u / %d) %% %d, rg = (u / %d) %% %d, c = u %% %d;\n"
-        "    int h0 = kh * %d + hg * %d, r0 = rg * %d;\n"
         "    DMA_FILL(3, DESC(desc, %d), %d, (int)qnw); DMA_WAIT(3);\n"
         "    for (int r = 0; r < %d; r++) {\n"
-        "      int r_off = tree ? (idx[2 + r0 + r] >> 16) : (r0 + r);\n"
+        "      int r_off = bseq ? r : (tree ? (idx[2 + r0 + r] >> 16) : (r0 + r));\n"
         "      DMA_FILL(2, DESC(desc, %d), %d + r * %d, (int)(q_rows + (r0 + r) * %d + h0 * %d));\n"
-        "      DMA_FILL(3, DESC(desc, %d), %d, (int)(cs + (pos + rope_shift + r_off) * %d)); DMA_WAIT(2); DMA_WAIT(3);\n"
+        "      DMA_FILL(3, DESC(desc, %d), %d, (int)(cs + (pos_u + rope_shift + r_off) * %d)); DMA_WAIT(2); DMA_WAIT(3);\n"
         "      for (int h = 0; h < %d; h++) {\n"
         "        norm_rope(LSF(%d), os + (r * %d + h) * %d, LSF(%d), LSF(%d));\n"
         "        __global half* qd = qs + (r * %d + h) * %d;\n"
@@ -1298,53 +1437,30 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         "    float mx[%d], sm[%d];\n"
         "    for (int i = 0; i < %d; i++) { mx[i] = -3.0e38f; sm[i] = 0.0f; }\n"
         "    for (int i = 0; i < %d; i += 8) *(__global float8*)(os + i) = BC(0.0f);\n",
-        bias_decl,
-        qs, os, ml, nu, nhg * nrg * p, nrg * p, nhg, p, nrg, p, g, hg, mr,
         bt + 1, qno, mr, bt, os, hg * hd * 4, qr, hd, bt + 1, cso, hd,
         hg, tmp, hg, hd, qno, cso, hg, hd, hd, tmp, tmp,
         mr * hg, mr * hg, mr * hg, mr * hg * hd);
 
     if (sink > 0) {
-        tripi_v3_sb_printf(&sb,
-            "    int lo_raw = _g4_lo(pos, tree ? 0 : r0);\n"
-            "    int sink_eff = (lo_raw > %d && min_pos < %d) ? %d : 0;\n"
-            "    int lo = (lo_raw > %d) ? lo_raw : 0;\n"
-            "    if (min_pos > lo) lo = min_pos;\n"
-            "    int T = pos + r0 + %d - lo;\n"
-            "    if (T < 0) T = 0;\n"
-            "    int main_t0 = lo + c * T / %d, main_t1 = lo + (c + 1) * T / %d;\n"
-            "    int sink_t0 = 0, sink_t1 = 0;\n"
-            "    if (sink_eff > min_pos) {\n"
-            "      int s_blks = (sink_eff - min_pos + %d) / %d;\n"
-            "      sink_t0 = min_pos + (c * s_blks / %d) * %d;\n"
-            "      sink_t1 = min_pos + ((c + 1) * s_blks / %d) * %d;\n"
-            "      if (sink_t1 > sink_eff) sink_t1 = sink_eff;\n"
-            "    }\n"
+        tripi_v3_sb_puts(&sb,
             "    for (int seg_ = 0; seg_ < 2; seg_++) {\n"
             "      int t0 = (seg_ == 0) ? sink_t0 : main_t0;\n"
             "      int t1 = (seg_ == 0) ? sink_t1 : main_t1;\n"
-            "      if (t0 >= t1) continue;\n",
-            sink, sink, sink, sink, mr, p, p, bt - 1, bt, p, bt, p, bt);
+            "      if (t0 >= t1) continue;\n");
     } else {
-        tripi_v3_sb_printf(&sb,
-            "    int lo = _g4_lo(pos, tree ? 0 : r0);\n"
-            "    if (min_pos > lo) lo = min_pos;\n"
-            "    int T = pos + r0 + %d - lo;\n"
-            "    if (T < 0) T = 0;\n"
-            "    int t0 = lo + c * T / %d, t1 = lo + (c + 1) * T / %d;\n"
+        tripi_v3_sb_puts(&sb,
             "    for (int seg_ = 0; seg_ < 1; seg_++) {\n"
-            "      if (t0 >= t1) continue;\n",
-            mr, p, p);
+            "      if (t0 >= t1) continue;\n");
     }
 
     char skip_cond[96];
     char fh_cond[160];
     if (sink > 0) {
         snprintf(skip_cond, sizeof(skip_cond), "tt < min_pos || (tt >= %d && tt < lr)", sink);
-        snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && t >= min_pos && (t >= lr0 || tn <= %d) && tn <= pos)", bt, sink);
+        snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && t >= min_pos && (t >= lr0 || tn <= %d) && tn <= pos_u)", bt, sink);
     } else {
         snprintf(skip_cond, sizeof(skip_cond), "tt < lr");
-        snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && t >= lr0 && tn <= pos)", bt);
+        snprintf(fh_cond, sizeof(fh_cond), "(bl == %d && t >= lr0 && tn <= pos_u)", bt);
     }
     bool use_fast_hist = (mr == 1 && (hg % 2) == 0 && bt >= 2 && (bt % 2) == 0);
 
@@ -1353,16 +1469,16 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         tripi_v3_sb_printf(&sb,
             "      int t = t0;\n"
             "      { int bl_ = _g4_blen(t, t1);\n"
-            "        DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc + _g4_row(t) * %d + kh * %d)); }\n"
+            "        DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc_u + _g4_row(t) * %d + kh * %d)); }\n"
             "      while (t < t1) {\n"
             "        int bl = _g4_blen(t, t1), tn = t + bl;\n"
-            "        DMA_FILL(1, DESC(desc, bl - 1), %d, (int)(Vc + _g4_row(t) * %d + kh * %d));\n"
+            "        DMA_FILL(1, DESC(desc, bl - 1), %d, (int)(Vc_u + _g4_row(t) * %d + kh * %d));\n"
             "        DMA_WAIT(0);\n"
             "        __global half* kbuf = LSH(%d); __global half* vbuf = LSH(%d);\n"
             "        int r_ent0 = tree ? idx[2 + r0] : 0;\n"
-            "        int r_off0 = tree ? (r_ent0 >> 16) : r0;\n"
+            "        int r_off0 = bseq ? 0 : (tree ? (r_ent0 >> 16) : r0_u);\n"
             "        int r_msk0 = r_ent0 & 0xFFFF;\n"
-            "        int lr0 = _g4_lo(pos, r_off0); if (min_pos > lr0) lr0 = min_pos; int hr0 = pos + r0;\n"
+            "        int lr0 = _g4_lo(pos_u, r_off0); if (min_pos > lr0) lr0 = min_pos; int hr0 = pos_u + r0_u;\n"
             "        float8 s8a_all[%d], s8b_all[%d];\n"
             "        int j_lo = 0, j_hi = bl;\n"
             "        if %s {\n"
@@ -1413,7 +1529,7 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             "        }\n"
             "        if (tn < t1) {\n"
             "          int bl_ = _g4_blen(tn, t1);\n"
-            "          DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc + _g4_row(tn) * %d + kh * %d));\n"
+            "          DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc_u + _g4_row(tn) * %d + kh * %d));\n"
             "        }\n"
             "        DMA_WAIT(1);\n"
             "        if (j_lo < j_hi) {\n"
@@ -1491,14 +1607,14 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         tripi_v3_sb_printf(&sb,
             "      int t = t0, bp = 0;\n"
             "      { int bl_ = _g4_blen(t, t1);\n"
-            "        DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc + _g4_row(t) * %d + kh * %d));\n"
-            "        DMA_FILL(2, DESC(desc, bl_ - 1), %d, (int)(Vc + _g4_row(t) * %d + kh * %d)); }\n"
+            "        DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc_u + _g4_row(t) * %d + kh * %d));\n"
+            "        DMA_FILL(2, DESC(desc, bl_ - 1), %d, (int)(Vc_u + _g4_row(t) * %d + kh * %d)); }\n"
             "      while (t < t1) {\n"
             "        int bl = _g4_blen(t, t1), tn = t + bl;\n"
             "        if (tn < t1) {\n"
             "          int bl_ = _g4_blen(tn, t1);\n"
-            "          if (bp == 0) { DMA_FILL(1, DESC(desc, bl_ - 1), %d, (int)(Kc + _g4_row(tn) * %d + kh * %d)); DMA_FILL(3, DESC(desc, bl_ - 1), %d, (int)(Vc + _g4_row(tn) * %d + kh * %d)); }\n"
-            "          else         { DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc + _g4_row(tn) * %d + kh * %d)); DMA_FILL(2, DESC(desc, bl_ - 1), %d, (int)(Vc + _g4_row(tn) * %d + kh * %d)); }\n"
+            "          if (bp == 0) { DMA_FILL(1, DESC(desc, bl_ - 1), %d, (int)(Kc_u + _g4_row(tn) * %d + kh * %d)); DMA_FILL(3, DESC(desc, bl_ - 1), %d, (int)(Vc_u + _g4_row(tn) * %d + kh * %d)); }\n"
+            "          else         { DMA_FILL(0, DESC(desc, bl_ - 1), %d, (int)(Kc_u + _g4_row(tn) * %d + kh * %d)); DMA_FILL(2, DESC(desc, bl_ - 1), %d, (int)(Vc_u + _g4_row(tn) * %d + kh * %d)); }\n"
             "        }\n"
             "        if (bp == 0) { DMA_WAIT(0); DMA_WAIT(2); } else { DMA_WAIT(1); DMA_WAIT(3); }\n"
             "        __global half* kbuf = LSH(%d + bp * %d); __global half* vbuf = LSH(%d + bp * %d);\n",
@@ -1511,8 +1627,8 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
             /* Branchless 2x2 QK + PV2 fast-history inner loop (compile-time unrolled BT!) */
             tripi_v3_sb_printf(&sb,
                 "        int r_ent0 = tree ? idx[2 + r0] : 0;\n"
-                "        int r_off0 = tree ? (r_ent0 >> 16) : r0;\n"
-                "        int lr0 = _g4_lo(pos, r_off0); if (min_pos > lr0) lr0 = min_pos;\n"
+                "        int r_off0 = bseq ? 0 : (tree ? (r_ent0 >> 16) : r0_u);\n"
+                "        int lr0 = _g4_lo(pos_u, r_off0); if (min_pos > lr0) lr0 = min_pos;\n"
                 "        if %s {\n"
                 "%s"
                 "          for (int h = 0; h < %d; h += 2) {\n"
@@ -1592,9 +1708,9 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         tripi_v3_sb_printf(&sb,
             "        for (int r = 0; r < %d; r++) {\n"
             "          int r_ent = tree ? idx[2 + r0 + r] : 0;\n"
-            "          int r_off = tree ? (r_ent >> 16) : (r0 + r);\n"
+            "          int r_off = bseq ? r : (tree ? (r_ent >> 16) : (r0_u + r));\n"
             "          int r_msk = r_ent & 0xFFFF;\n"
-            "          int lr = _g4_lo(pos, r_off); if (min_pos > lr) lr = min_pos; int hr = pos + r0 + r;\n"
+            "          int lr = _g4_lo(pos_u, r_off); if (min_pos > lr) lr = min_pos; int hr = pos_u + r0_u + r;\n"
             "          float8 s8[%d];\n"
             "          for (int h = 0; h < %d; h++) s8[h] = BC(-3.0e38f);\n"
             "          int j_lo = bl, j_hi = 0;\n"
@@ -1677,11 +1793,12 @@ int tripi_g4_emit_gattn_part_f16_cl(int nh, int nkv, int hd, float eps, int m, i
         "      }\n"
         "      ml[2 * i] = mx[i]; ml[2 * i + 1] = sm[i];\n"
         "    }\n"
-        "    DMA_DRAIN(2, DESC(desc, %d), %d, (int)(part + (u / %d + c * %d) * %d)); DMA_WAIT(2);\n"
+        "    DMA_DRAIN(2, DESC(desc, %d), %d, (int)(part + (u / %d + c * %d) * %d));\n"
+        "    if (u + 12 < %d) DMA_WAIT(2);\n"
         "  }\n"
         "  DMA_WAIT_ALL();\n"
         "}\n",
-        mr * hg, hd, hd, bt + 2, os, p, nkv * nhg * nrg, blk);
+        mr * hg, hd, hd, bt + 2, os, p, nkv * nhg * nrg, blk, nu);
 
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
@@ -1694,11 +1811,15 @@ int tripi_g4_emit_gattn_comb_f16_cl(int nh, int nkv, int hd, int m,
     TriPiG4AttnCfg cfg;
     if (tripi_g4_attn_cfg(nh, nkv, hd, m, &cfg) != 0) return -1;
     int hg = cfg.hg, p = cfg.p, mr = cfg.mr, blk = cfg.blk_floats;
+    if (p < 1 || p > 16) return -1;
     int g = nh / nkv, nhg = g / hg, nrg = m / mr;
     uint32_t sp = (uint32_t)(nkv * nhg * nrg * blk * 4);
-    int ob = p * hd * 4;
-    int mb = ob + hd * 4;
-    if (mb + p * 8 > 32704) return -1;
+    int ob0 = p * hd * 4;
+    int mb0 = ob0 + hd * 4;
+    int slot_b = (mb0 + p * 8 + 31) & ~31;
+    if (mb0 + p * 8 > 32704) return -1;
+    bool use_db = (2 * slot_b <= 32704);
+    int total_u = m * nh;
 
     TriPiV3DescSpec ds[3] = {
         { (uint32_t)(p * hd * 4), (uint32_t)(hd * 4), sp, (uint32_t)(hd * 4) },
@@ -1708,36 +1829,137 @@ int tripi_g4_emit_gattn_comb_f16_cl(int nh, int nkv, int hd, int m,
     if (tripi_v3_desc_slots(ds, 3, out_desc, out_desc_len) != 0) return -1;
 
     TriPiV3Sb sb;
-    tripi_v3_sb_init(&sb, 4096);
+    tripi_v3_sb_init(&sb, 8192);
     sb_append_g4_prelude(&sb);
-    sb_append_g4_exp_gelu(&sb);
-    tripi_v3_sb_printf(&sb,
-        "__kernel void gattn_comb_f16(__global float* restrict o_rows, __global float* restrict part, __global int* restrict desc, const int core_id) {\n"
-        "  for (int u = core_id; u < %d; u += 12) {\n"
-        "    int r = u / %d, h = u %% %d;\n"
-        "    int un = ((h / %d) * %d + (h %% %d) / %d) * %d + r / %d;\n"
-        "    int i = (r %% %d) * %d + h %% %d;\n"
-        "    __global float* base = part + un * %d;\n"
-        "    DMA_FILL(0, DESC(desc, 0), 0, (int)(base + i * %d));\n"
-        "    DMA_FILL(1, DESC(desc, 1), %d, (int)(base + %d + 2 * i));\n"
-        "    DMA_WAIT(0); DMA_WAIT(1);\n"
-        "    __global float* pp = LSF(0); __global float* ob = LSF(%d); __global float* mm = LSF(%d);\n"
-        "    float mx = -3.0e38f;\n"
-        "    for (int c = 0; c < %d; c++) if (mm[2 * c + 1] > 0.0f && mm[2 * c] > mx) mx = mm[2 * c];\n"
-        "    float w[%d], l = 0.0f;\n"
-        "    for (int c = 0; c < %d; c++) { w[c] = (mm[2 * c + 1] > 0.0f) ? exp2_d4(BC((mm[2 * c] - mx) * 1.4426950408889634f))[0] : 0.0f; l += w[c] * mm[2 * c + 1]; }\n"
-        "    float8 inv = BC(l > 0.0f ? (1.0f / l) : 0.0f);\n"
-        "    for (int e = 0; e < %d; e += 8) {\n"
-        "      float8 o = BC(0.0f);\n"
-        "      for (int c = 0; c < %d; c++) o += BC(w[c]) * *(__global float8*)(pp + c * %d + e);\n"
-        "      *(__global float8*)(ob + e) = o * inv;\n"
-        "    }\n"
-        "    DMA_DRAIN(2, DESC(desc, 2), %d, (int)(o_rows + r * %d + h * %d)); DMA_WAIT(2);\n"
-        "  }\n"
-        "  DMA_WAIT_ALL();\n"
-        "}\n",
-        m * nh, nh, nh, g, nhg, g, hg, nrg, mr, mr, hg, hg, blk, hd, mb, mr * hg * hd, ob, mb,
-        p, p, p, hd, p, hd, ob, nh * hd, hd);
+    if (p > 1) sb_append_g4_exp_gelu(&sb);
+
+    if (use_db) {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_comb_f16(__global float* restrict o_rows, __global float* restrict part, __global int* restrict desc, const int core_id) {\n"
+            "  if (core_id < %d) {\n"
+            "    int bp = 0, has_drain = 0;\n"
+            "    {\n"
+            "      int r_ = core_id / %d, h_ = core_id %% %d;\n"
+            "      int un_ = ((h_ / %d) * %d + (h_ %% %d) / %d) * %d + r_ / %d;\n"
+            "      int i_ = (r_ %% %d) * %d + h_ %% %d;\n"
+            "      __global float* base_ = part + un_ * %d;\n"
+            "      DMA_FILL(0, DESC(desc, 0), 0, (int)(base_ + i_ * %d));\n"
+            "      DMA_FILL(1, DESC(desc, 1), %d, (int)(base_ + %d + 2 * i_));\n"
+            "    }\n"
+            "    for (int u = core_id; u < %d; u += 12) {\n"
+            "      int r = u / %d, h = u %% %d;\n"
+            "      DMA_WAIT(0); DMA_WAIT(1);\n"
+            "      int unext = u + 12;\n"
+            "      if (unext < %d) {\n"
+            "        int nbo = (bp ^ 1) * %d;\n"
+            "        int rn = unext / %d, hn = unext %% %d;\n"
+            "        int unn = ((hn / %d) * %d + (hn %% %d) / %d) * %d + rn / %d;\n"
+            "        int in_ = (rn %% %d) * %d + hn %% %d;\n"
+            "        __global float* basen = part + unn * %d;\n"
+            "        DMA_FILL(0, DESC(desc, 0), nbo, (int)(basen + in_ * %d));\n"
+            "        DMA_FILL(1, DESC(desc, 1), nbo + %d, (int)(basen + %d + 2 * in_));\n"
+            "      }\n"
+            "      int bo = bp * %d;\n"
+            "      __global float* pp = LSF(bo); __global float* ob = LSF(bo + %d); __global float* mm = LSF(bo + %d);\n",
+            total_u, nh, nh, g, nhg, g, hg, nrg, mr, mr, hg, hg, blk, hd, mb0, mr * hg * hd,
+            total_u, nh, nh,
+            total_u, slot_b, nh, nh, g, nhg, g, hg, nrg, mr, mr, hg, hg, blk, hd, mb0, mr * hg * hd,
+            slot_b, ob0, mb0);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "__kernel void gattn_comb_f16(__global float* restrict o_rows, __global float* restrict part, __global int* restrict desc, const int core_id) {\n"
+            "  int has_drain = 0;\n"
+            "  for (int u = core_id; u < %d; u += 12) {\n"
+            "    int r = u / %d, h = u %% %d;\n"
+            "    int un = ((h / %d) * %d + (h %% %d) / %d) * %d + r / %d;\n"
+            "    int i = (r %% %d) * %d + h %% %d;\n"
+            "    __global float* base = part + un * %d;\n"
+            "    DMA_FILL(0, DESC(desc, 0), 0, (int)(base + i * %d));\n"
+            "    DMA_FILL(1, DESC(desc, 1), %d, (int)(base + %d + 2 * i));\n"
+            "    DMA_WAIT(0); DMA_WAIT(1);\n"
+            "    if (has_drain) DMA_WAIT(2);\n"
+            "    __global float* pp = LSF(0); __global float* ob = LSF(%d); __global float* mm = LSF(%d);\n",
+            total_u, nh, nh, g, nhg, g, hg, nrg, mr, mr, hg, hg, blk, hd, mb0, mr * hg * hd, ob0, mb0);
+    }
+
+    if (p == 1) {
+        tripi_v3_sb_printf(&sb,
+            "      if (mm[1] > 0.0f) {\n"
+            "        float8 inv = BC(1.0f / mm[1]);\n"
+            "        for (int e = 0; e < %d; e += 8) *(__global float8*)(ob + e) = *(__global float8*)(pp + e) * inv;\n"
+            "      } else {\n"
+            "        for (int e = 0; e < %d; e += 8) *(__global float8*)(ob + e) = BC(0.0f);\n"
+            "      }\n",
+            hd, hd);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "      int ac[16]; int na = 0; float mx = -3.0e38f;\n"
+            "      for (int c = 0; c < %d; c++) {\n"
+            "        float sc = mm[2 * c + 1];\n"
+            "        if (sc > 0.0f) {\n"
+            "          float mc = mm[2 * c];\n"
+            "          if (mc > mx) mx = mc;\n"
+            "          ac[na++] = c;\n"
+            "        }\n"
+            "      }\n"
+            "      if (na == 0) {\n"
+            "        for (int e = 0; e < %d; e += 8) *(__global float8*)(ob + e) = BC(0.0f);\n"
+            "      } else if (na == 1) {\n"
+            "        int c0 = ac[0];\n"
+            "        float8 inv = BC(1.0f / mm[2 * c0 + 1]);\n"
+            "        __global float* p0 = pp + c0 * %d;\n"
+            "        for (int e = 0; e < %d; e += 8) *(__global float8*)(ob + e) = *(__global float8*)(p0 + e) * inv;\n"
+            "      } else {\n"
+            "        float ws[16]; float l = 0.0f;\n"
+            "        for (int k0 = 0; k0 < na; k0 += 8) {\n"
+            "          int kn = (na - k0 < 8) ? (na - k0) : 8;\n"
+            "          float d0 = (kn > 0) ? (mm[2 * ac[k0 + 0]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d1 = (kn > 1) ? (mm[2 * ac[k0 + 1]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d2 = (kn > 2) ? (mm[2 * ac[k0 + 2]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d3 = (kn > 3) ? (mm[2 * ac[k0 + 3]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d4 = (kn > 4) ? (mm[2 * ac[k0 + 4]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d5 = (kn > 5) ? (mm[2 * ac[k0 + 5]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d6 = (kn > 6) ? (mm[2 * ac[k0 + 6]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float d7 = (kn > 7) ? (mm[2 * ac[k0 + 7]] - mx) * 1.4426950408889634f : -126.0f;\n"
+            "          float8 ev = exp2_d4((float8){d0, d1, d2, d3, d4, d5, d6, d7});\n"
+            "          float ea[8] = { ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7] };\n"
+            "          for (int j = 0; j < kn; j++) {\n"
+            "            float wj = ea[j];\n"
+            "            ws[k0 + j] = wj;\n"
+            "            l += wj * mm[2 * ac[k0 + j] + 1];\n"
+            "          }\n"
+            "        }\n"
+            "        float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;\n"
+            "        for (int k = 0; k < na; k++) ws[k] *= inv;\n"
+            "        for (int e = 0; e < %d; e += 8) {\n"
+            "          float8 o = BC(ws[0]) * *(__global float8*)(pp + ac[0] * %d + e);\n"
+            "          for (int k = 1; k < na; k++) o += BC(ws[k]) * *(__global float8*)(pp + ac[k] * %d + e);\n"
+            "          *(__global float8*)(ob + e) = o;\n"
+            "        }\n"
+            "      }\n",
+            p, hd, hd, hd, hd, hd, hd);
+    }
+
+    if (use_db) {
+        tripi_v3_sb_printf(&sb,
+            "      if (has_drain) DMA_WAIT(2);\n"
+            "      DMA_DRAIN(2, DESC(desc, 2), bo + %d, (int)(o_rows + r * %d + h * %d));\n"
+            "      has_drain = 1; bp ^= 1;\n"
+            "    }\n"
+            "  }\n"
+            "  DMA_WAIT_ALL();\n"
+            "}\n",
+            ob0, nh * hd, hd);
+    } else {
+        tripi_v3_sb_printf(&sb,
+            "    DMA_DRAIN(2, DESC(desc, 2), %d, (int)(o_rows + r * %d + h * %d));\n"
+            "    has_drain = 1;\n"
+            "  }\n"
+            "  DMA_WAIT_ALL();\n"
+            "}\n",
+            ob0, nh * hd, hd);
+    }
+
     int rc = tripi_v3_compile_cl(sb.data, out_img, err, err_cap);
     tripi_v3_sb_free(&sb);
     return rc;
