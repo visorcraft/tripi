@@ -261,16 +261,24 @@ int tripi_engine_set_phase_threads(TriPiEngine *eng, int prefill_threads, int de
         prefill_threads > TRIPI_PHASE_THREADS_MAX || decode_threads > TRIPI_PHASE_THREADS_MAX) {
         return -1;
     }
-    eng->override_pf_threads  = prefill_threads;
-    eng->override_dec_threads = decode_threads;
+    TriPiCfgSource spf = prefill_threads > 0 ? TRIPI_CFG_SRC_EXPLICIT : TRIPI_CFG_SRC_DEFAULT;
+    TriPiCfgSource sdc = decode_threads  > 0 ? TRIPI_CFG_SRC_EXPLICIT : TRIPI_CFG_SRC_DEFAULT;
+    atomic_store_explicit(&eng->phase_thr_packed,
+                          tripi_eng_pack_phase_thr(prefill_threads, decode_threads, spf, sdc),
+                          memory_order_release);
     eng->resolved_cfg.model.prefill_threads = prefill_threads > 0 ? prefill_threads : eng->cfg.n_threads;
     eng->resolved_cfg.model.decode_threads  = decode_threads  > 0 ? decode_threads  : eng->cfg.n_threads;
     return 0;
 }
 void tripi_engine_get_phase_threads(const TriPiEngine *eng, int *out_pf, int *out_dec) {
     int base = (eng && eng->cfg.n_threads > 0) ? eng->cfg.n_threads : 1;
-    if (out_pf)  *out_pf  = eng ? (eng->override_pf_threads  > 0 ? eng->override_pf_threads  : base) : 0;
-    if (out_dec) *out_dec = eng ? (eng->override_dec_threads > 0 ? eng->override_dec_threads : base) : 0;
+    int ov_pf = 0, ov_dec = 0;
+    if (eng) {
+        tripi_eng_unpack_phase_thr(atomic_load_explicit(&eng->phase_thr_packed, memory_order_acquire),
+                                   &ov_pf, &ov_dec, NULL, NULL);
+    }
+    if (out_pf)  *out_pf  = eng ? (ov_pf  > 0 ? ov_pf  : base) : 0;
+    if (out_dec) *out_dec = eng ? (ov_dec > 0 ? ov_dec : base) : 0;
 }
 void         tripi_engine_destroy(TriPiEngine *eng) { (void)eng; }
 void         tripi_engine_info(const TriPiEngine *eng, TriPiEngineInfo *out) { if (eng && out) *out = eng->info; }
@@ -1096,9 +1104,12 @@ static int e2e_load_backend(const TriPiCatalogModelSpec *spec,
     eng->info.kv_bytes                 = 1024u * 1024u;
     eng->info.can_batch                = false;
 
-    eng->cfg.n_threads        = spec->n_threads;
-    eng->override_pf_threads  = spec->prefill_threads;
-    eng->override_dec_threads = spec->decode_threads;
+    eng->cfg.n_threads = spec->n_threads;
+    atomic_init(&eng->phase_thr_packed,
+                tripi_eng_pack_phase_thr(
+                    spec->prefill_threads, spec->decode_threads,
+                    spec->prefill_threads > 0 ? TRIPI_CFG_SRC_EXPLICIT : TRIPI_CFG_SRC_DEFAULT,
+                    spec->decode_threads  > 0 ? TRIPI_CFG_SRC_EXPLICIT : TRIPI_CFG_SRC_DEFAULT));
     {
         TriPiConfigModelInput minp = {
             .n_threads       = spec->n_threads,

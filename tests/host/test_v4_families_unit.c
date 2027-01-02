@@ -2903,7 +2903,9 @@ static void test_suite_15_moe_qwen35_mhsp(void) {
 }
 
 /* ============================================================================
- * Suite 16: Real 8T Prefill / 4T Decode Active-Thread Switching Parity (MoE GDN + Qwen4)
+ * Suite 16: libtripi_v4 Runtime 8T Prefill / 4T Decode Active-Thread Parity
+ * (Kernel/executor parity for 8T -> 4T -> 8T switching on MoE GDN + Qwen4;
+ *  engine/generate override wiring is verified in test_multi_instance & test_gen_compat_unit.)
  * ============================================================================ */
 static void test_suite_16_phase_thread_switching_parity(void) {
     TestBag bag = {0};

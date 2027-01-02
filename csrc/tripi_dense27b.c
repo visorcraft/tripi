@@ -10,6 +10,7 @@
 #include "tripi_v4_families.h"
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,8 @@ struct TriPiDense27BRunner {
     bool               m1_use_cpu;
     int                coop_threads;
     int                cpu_m1_threads;
+    _Atomic int        override_pf_threads;  /* 0 = default (coop_threads) */
+    _Atomic int        override_dec_threads; /* 0 = default (cpu_m1_threads / coop_threads) */
     int                last_error;
     TriPiDense27BStats stats;
 };
@@ -161,6 +164,29 @@ void tripi_dense27b_attach_v4(TriPiDense27BRunner *r, struct TriPiRuntime *rt, s
     bool allow_phase_thr = (!pt_env || !pt_env[0] || atoi(pt_env) != 0);
     r->coop_threads   = (cur_nt > 0) ? cur_nt : 7;
     r->cpu_m1_threads = (allow_phase_thr && max_nt > r->coop_threads) ? max_nt : r->coop_threads;
+}
+
+void tripi_dense27b_set_phase_threads(TriPiDense27BRunner *r, int prefill_threads, int decode_threads) {
+    if (!r) return;
+    atomic_store_explicit(&r->override_pf_threads,
+                          (prefill_threads > 0) ? prefill_threads : 0,
+                          memory_order_release);
+    atomic_store_explicit(&r->override_dec_threads,
+                          (decode_threads > 0) ? decode_threads : 0,
+                          memory_order_release);
+}
+
+static void dense27b_apply_phase_threads(TriPiDense27BRunner *r, bool is_prefill, bool is_cpu_m1) {
+    if (!r || !r->rt) return;
+    int ov = is_prefill
+           ? atomic_load_explicit(&r->override_pf_threads, memory_order_acquire)
+           : atomic_load_explicit(&r->override_dec_threads, memory_order_acquire);
+    int target = (ov > 0) ? ov : (is_cpu_m1 ? r->cpu_m1_threads : r->coop_threads);
+    if (target > 0) {
+        int sp = tripi_runtime_get_spawned_threads(r->rt);
+        if (sp > 0 && target > sp) target = sp;
+        (void)tripi_runtime_set_active_threads(r->rt, target);
+    }
 }
 
 void tripi_dense27b_close(TriPiDense27BRunner *r) {
@@ -353,15 +379,16 @@ static int dense27b_run_layer(
     return 0;
 }
 
-int tripi_dense27b_forward_chunk(
+static int dense27b_forward_chunk_phase(
     TriPiDense27BRunner *r,
     const int32_t *ids_opt,
     const float *embeds_opt,
     int n,
-    int pos0
+    int pos0,
+    bool is_prefill
 ) {
     if (!r || !r->npu || !r->moe || n <= 0 || (!ids_opt && !embeds_opt)) return -1;
-    if (r->rt && r->coop_threads > 0) (void)tripi_runtime_set_active_threads(r->rt, r->coop_threads);
+    dense27b_apply_phase_threads(r, is_prefill, false);
     if (tripi_npu_dense_is_quarantined(r->npu)) {
         r->last_error = -2;
         return -2;
@@ -496,6 +523,16 @@ int tripi_dense27b_forward_chunk(
     return 0;
 }
 
+int tripi_dense27b_forward_chunk(
+    TriPiDense27BRunner *r,
+    const int32_t *ids_opt,
+    const float *embeds_opt,
+    int n,
+    int pos0
+) {
+    return dense27b_forward_chunk_phase(r, ids_opt, embeds_opt, n, pos0, true);
+}
+
 int tripi_dense27b_prefill(
     TriPiDense27BRunner *r,
     const int32_t *ids_opt,
@@ -518,12 +555,13 @@ int tripi_dense27b_prefill(
     int last_cur = 0;
     for (int ci = 0; ci < nc; ci++) {
         int cur = chunks[ci];
-        int rc = tripi_dense27b_forward_chunk(
+        int rc = dense27b_forward_chunk_phase(
             r,
             ids_opt    ? (ids_opt + done) : NULL,
             embeds_opt ? (embeds_opt + (size_t)done * (size_t)H) : NULL,
             cur,
-            pos0 + done
+            pos0 + done,
+            true
         );
         if (rc != 0) return rc;
         if (out_all_h_opt) {
@@ -560,11 +598,11 @@ int tripi_dense27b_body_step(
 ) {
     if (!r || !r->moe) return -1;
     if (r->m1_use_cpu) {
-        if (r->rt && r->cpu_m1_threads > 0) (void)tripi_runtime_set_active_threads(r->rt, r->cpu_m1_threads);
+        dense27b_apply_phase_threads(r, false, true);
         tripi_v4_moe_body_step(r->moe, tok, pos, out_x_raw, out_h_norm);
         return tripi_v4_moe_get_last_error(r->moe);
     }
-    int rc = tripi_dense27b_forward_chunk(r, &tok, NULL, 1, pos);
+    int rc = dense27b_forward_chunk_phase(r, &tok, NULL, 1, pos, false);
     if (rc != 0) return rc;
     if (out_x_raw || out_h_norm) {
         tripi_v4_moe_get_last_x(r->moe, 1, out_x_raw, out_h_norm);
@@ -586,7 +624,7 @@ int tripi_dense27b_verify_body(
         r->last_error = -12;
         return -12;
     }
-    int rc = tripi_dense27b_forward_chunk(r, toks, NULL, m_ver, pos0);
+    int rc = dense27b_forward_chunk_phase(r, toks, NULL, m_ver, pos0, false);
     (void)tripi_v4_moe_set_spec_capture(r->moe, 0, 0);
     if (rc != 0) return rc;
 
@@ -626,7 +664,8 @@ int tripi_dense27b_batch_forward(
     const float *va_dout = (const float *)in->va_dout[gi];
     if (!va_hin || !va_dout) return -1;
 
-    if (r->rt && r->coop_threads > 0) (void)tripi_runtime_set_active_threads(r->rt, r->coop_threads);
+    const bool is_prefill = (!is_verify && total_n > B);
+    dense27b_apply_phase_threads(r, is_prefill, false);
     int brc = tripi_v4_moe_batch_begin(r->moe, B, slot_ids, pos0s, lens, flat_ids, is_verify);
     if (brc != total_n) return (brc < 0) ? brc : -1;
 

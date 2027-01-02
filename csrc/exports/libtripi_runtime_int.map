@@ -132,6 +132,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_v4_q4;
         tripi_engine_v4_runtime;
         tripi_dense27b_attach_v4;
+        tripi_dense27b_set_phase_threads;
         tripi_gen_params_default;
         tripi_proc_mem_mib;
 

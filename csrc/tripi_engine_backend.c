@@ -937,6 +937,7 @@ bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng) {
         return false;
     }
     tripi_dense27b_attach_v4(dr, eng->v4_rt, eng->v4_moe);
+    tripi_eng_apply_dense27b_phase_threads_to(eng, dr);
     eng->info.load_timers.npu_open_ms += (tripi_eng_now_sec() - t_no0) * 1e3;
     {
         TriPiNpuDenseInfo dni;

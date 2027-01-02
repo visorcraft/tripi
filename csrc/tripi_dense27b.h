@@ -52,6 +52,7 @@ TriPiDense27BRunner *tripi_dense27b_open(
 );
 
 void tripi_dense27b_attach_v4(TriPiDense27BRunner *r, struct TriPiRuntime *rt, struct TriPiV4Moe *moe);
+void tripi_dense27b_set_phase_threads(TriPiDense27BRunner *r, int prefill_threads, int decode_threads);
 void tripi_dense27b_close(TriPiDense27BRunner *r);
 
 void tripi_dense27b_info(const TriPiDense27BRunner *r, TriPiNpuDenseInfo *out);

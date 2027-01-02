@@ -5,15 +5,25 @@
 #define _GNU_SOURCE
 #include "tripi_engine_priv.h"
 #if defined(__GNUC__)
-extern __typeof__(tripi_engine_clear_mrope)      tripi_engine_clear_mrope      __attribute__((weak));
-extern __typeof__(tripi_eng_reset_kv_only)       tripi_eng_reset_kv_only       __attribute__((weak));
-extern __typeof__(tripi_eng_apply_phase_threads) tripi_eng_apply_phase_threads __attribute__((weak));
+extern __typeof__(tripi_engine_clear_mrope)             tripi_engine_clear_mrope             __attribute__((weak));
+extern __typeof__(tripi_engine_get_phase_threads)       tripi_engine_get_phase_threads       __attribute__((weak));
+extern __typeof__(tripi_eng_reset_kv_only)              tripi_eng_reset_kv_only              __attribute__((weak));
+extern __typeof__(tripi_eng_apply_phase_threads)        tripi_eng_apply_phase_threads        __attribute__((weak));
+extern __typeof__(tripi_eng_sync_dense27b_phase_threads) tripi_eng_sync_dense27b_phase_threads __attribute__((weak));
+extern __typeof__(tripi_eng_prefill_moe_hetero_phase)   tripi_eng_prefill_moe_hetero_phase   __attribute__((weak));
 #endif
 static inline void gen_apply_phase_threads(TriPiEngine *eng, TriPiExecPhase phase) {
 #if defined(__GNUC__)
     if (tripi_eng_apply_phase_threads) tripi_eng_apply_phase_threads(eng, phase);
 #else
     tripi_eng_apply_phase_threads(eng, phase);
+#endif
+}
+static inline void gen_sync_dense27b_phase_threads(TriPiEngine *eng) {
+#if defined(__GNUC__)
+    if (tripi_eng_sync_dense27b_phase_threads) tripi_eng_sync_dense27b_phase_threads(eng);
+#else
+    tripi_eng_sync_dense27b_phase_threads(eng);
 #endif
 }
 #include "tripi_grammar.h"
@@ -600,10 +610,19 @@ static TriPiSpecEconPriorKey spec_build_prior_key(const TriPiEngine *eng,
     if (det_penalized)                                            bflags |= (1u << 5);
     int dv = (gp && gp->draft_vocab > 0 && gp->draft_vocab < eng->info.vocab)
            ? gp->draft_vocab : eng->info.vocab;
-    int dt = (eng->resolved_cfg.initialized && eng->resolved_cfg.model.decode_threads > 0)
+    int dt = 0;
+#if defined(__GNUC__)
+    if (tripi_engine_get_phase_threads) {
+        tripi_engine_get_phase_threads(eng, NULL, &dt);
+    }
+#else
+    tripi_engine_get_phase_threads(eng, NULL, &dt);
+#endif
+    if (dt <= 0) {
+        dt = (eng->resolved_cfg.initialized && eng->resolved_cfg.model.decode_threads > 0)
            ? eng->resolved_cfg.model.decode_threads
-           : ((eng->override_dec_threads > 0) ? eng->override_dec_threads
-              : ((eng->w2_dec_threads > 0) ? eng->w2_dec_threads : eng->cfg.n_threads));
+           : ((eng->w2_dec_threads > 0) ? eng->w2_dec_threads : eng->cfg.n_threads);
+    }
     TriPiSpecEconPriorKey key = {
         .strategy_kind = strategy_kind,
         .backend_flags = bflags,
@@ -2346,6 +2365,7 @@ static int generate_embeds_handoff_impl(
                 if (pf_start == 0 && eng->info.family == TRIPI_FAMILY_MOE &&
                     (eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                     !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+                    gen_sync_dense27b_phase_threads(eng);
                     gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + tpos, ce, cur_n, tpos,
                                                     eng->x_raw_buf, eng->h_buf, NULL, aux_pf, di.n_aux);
                     if (gen_rc == 0 && is_last) nt = tripi_eng_run_moe_head(eng, eng->x_raw_buf, eng->h_buf);
@@ -2436,6 +2456,7 @@ static int generate_embeds_handoff_impl(
             int32_t nt = -1;
             if ((eng->dense27b_runner || tripi_eng_try_lazy_dense27b_init(eng)) &&
                 !tripi_dense27b_is_quarantined(eng->dense27b_runner)) {
+                gen_sync_dense27b_phase_threads(eng);
                 gen_rc = tripi_dense27b_prefill(eng->dense27b_runner, prompt_ids + done, ce, cur_n, done,
                                                 eng->x_raw_buf, eng->h_buf, h_chunk, NULL, 0);
                 if (gen_rc == 0 && is_last) nt = tripi_eng_run_moe_head(eng, eng->x_raw_buf, eng->h_buf);
@@ -4335,7 +4356,18 @@ static int generate_embeds_handoff_impl(
             tripi_v4_moe_set_solospec_mask(eng->v4_moe, 2, M, bm, pos_arr, NULL);
             tripi_v4_moe_set_zaya_canvas(eng->v4_moe, cs, ZAYA_CANVAS, 0);
             if (npu_sf_ok && !tripi_npu_moe_is_quarantined(eng->npu_runner)) {
-                gen_rc = tripi_eng_prefill_moe_hetero(eng, toks, NULL, M, pos, false, eng->h_buf, NULL);
+#if defined(__GNUC__)
+                if (tripi_eng_prefill_moe_hetero_phase) {
+                    gen_rc = tripi_eng_prefill_moe_hetero_phase(eng, toks, NULL, M, pos, false,
+                                                                TRIPI_PHASE_DECODE, eng->h_buf, NULL);
+                } else {
+                    gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
+                    gen_rc = tripi_eng_prefill_moe_hetero(eng, toks, NULL, M, pos, false, eng->h_buf, NULL);
+                }
+#else
+                gen_rc = tripi_eng_prefill_moe_hetero_phase(eng, toks, NULL, M, pos, false,
+                                                            TRIPI_PHASE_DECODE, eng->h_buf, NULL);
+#endif
             } else {
                 gen_apply_phase_threads(eng, TRIPI_PHASE_DECODE);
                 (void)tripi_v4_moe_prefill(eng->v4_moe, toks, M, pos, NULL, 0);

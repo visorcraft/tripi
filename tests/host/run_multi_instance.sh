@@ -21,6 +21,7 @@ SRCS=(
     "$ROOT/csrc/tripi_backend_bind.c"
     "$ROOT/csrc/tripi_engine_c.c"
     "$ROOT/csrc/tripi_engine_backend.c"
+    "$ROOT/csrc/tripi_dense27b.c"
     "$ROOT/csrc/tripi_gguf.c"
     "$ROOT/csrc/tripi_hash.c"
     "$ROOT/csrc/tripi_json.c"
@@ -66,6 +67,7 @@ headers = [
 mi_srcs = [
     "csrc/tripi_config.c", "csrc/tripi_registry.c", "csrc/tripi_device_lease.c",
     "csrc/tripi_backend_bind.c", "csrc/tripi_engine_c.c", "csrc/tripi_engine_backend.c",
+    "csrc/tripi_dense27b.c",
     "csrc/tripi_gguf.c", "csrc/tripi_hash.c", "csrc/tripi_json.c",
     "csrc/tripi_tokenizer.c", "csrc/tripi_pld.c", "csrc/tripi_planner.c",
     "csrc/tripi_placement.c", "csrc/tripi_executor.c",
@@ -171,7 +173,7 @@ run_pass() {
     local obj_dir="$TMP/obj_${label}"
     local bin="$TMP/test_multi_instance_${label}"
     mkdir -p "$obj_dir"
-    echo "== [$label] compiling 21 real portable TUs + typed host shims & running test_multi_instance"
+    echo "== [$label] compiling 22 real portable TUs + typed host shims & running test_multi_instance"
 
     local all_srcs=("${SRCS[@]}" "$TMP/host_mi_typed_shims.c")
     local active=0
