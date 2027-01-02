@@ -2,13 +2,28 @@
 
 All notable changes to TriPi are documented in this file.
 
-## [Unreleased]
+## [3.3.0] - 2027-01-02
+
+### Added
+- **MHSP v3 Persistent Multimodal Memory & Arms A/B/C/D (`csrc/tripi_qwen4_mhsp.{h,c}`, `csrc/tripi_v4_moe.c`, `csrc/tripi_mm.{h,c}`, `csrc/tripi_scheduler.c`, `csrc/tripi_server_app.c`, `csrc/tripi_cli.c`, `tests/host/test_mm_mhsp_v3_unit.c`):**
+  - Added additive 272-byte `MongrelKV v1.3.0` `MHSP v3` multimodal hybrid-state page support (44-byte `[228..272)` extension block carrying `mrope_delta`, `mrope_sec`, `mm_flags`, `next_image_idx`, and canonical 32-byte `media_digest`) with dynamic `header_bytes` validation, full 32-byte `mmproj` SHA-256 binding, single-pass `v4_moe` M-RoPE restore, and fail-closed `HAS_CANVAS_MROPE` rejection on non-canvas families while keeping `MHSP v1/v2` (228 B) and `csrc/exports/libtripi_engine.map` (25 public symbols) frozen.
+  - Added `multimodal_prefix` capture on `/v1/hybridstate/qwen4/capture`, idempotent `X-TriPi-Hybrid-Renew` lease renewal without `lease_count` leakage, off-scheduler payload validation, and `/v1/chat/completions` suffix-only restore, zero-ViT full-media match, and sequential multi-image extension with exact gap-marker and BPE boundary guards.
+  - Added Arm A/B/C controls (`TRIPI_MM_VISION_CACHE=0`, `--no-vision-cache`, per-request `disable_vision_cache`, per-item `vision_cache_hits`/`vision_cache_misses` counters, and RAM-only `TriPiV4MoeSlot` M-RoPE checkpointing bounded by `--max-prefix-slots`) plus `test-mm-mhsp-v3-unit` (ASan+UBSan+LSan + TSan), expanding the portable host manifest to `100` entries.
 
 ### Performance
 - **`tripi-server --max-batch 1` Single-Stream Text Routing (`csrc/tripi_scheduler.c`, `tests/host/test_sched_unit.c`):**
-  - Plain text requests on a batch-capable backend at an effective batch cap of 1 (`--max-batch 1` or a backend cap of 1) now run unchunked single-stream `tripi_generate` like `tripi-cli` and multimodal requests, instead of the chunked `B=1` batch path (Caelum Suite 1: `665.32` vs `723.79-749.02 tok/s` `PP512`). Requests that can hit or seed the split-prefix, conversation, disk checkpoint, or cross-process prefix index caches stay on the batch path, `--force-batch` still wins, and `--max-batch > 1` routing is unchanged.
+  - Plain text requests on a batch-capable backend at an effective batch cap of 1 (`--max-batch 1` or a backend cap of 1) now run unchunked single-stream `tripi_generate` like `tripi-cli` and multimodal requests, instead of the chunked `B=1` batch path (`665.32` vs `723.79-749.02 tok/s` `PP512` on CIX P1, `+12.7%` peak text HTTP prefill). Requests that can hit or seed the split-prefix, conversation, disk checkpoint, or cross-process prefix index caches stay on the batch path, `--force-batch` still wins, and `--max-batch > 1` routing is unchanged.
 - **Auto Mali ViT Fraction for `BF16` mmproj (`csrc/tripi_mm.{h,c}`, `csrc/tripi_server_app.c`, `csrc/tripi_cli.c`, `tests/host/test_bonsai2_vision.c`):**
-  - `--vision-gpu-frac` now defaults to `auto`: `BF16` ViT weights on CPUs with `BFMMLA` run CPU-only (Caelum Suite 2 CIX P1: `0.24` Mali split regressed `BF16` ViT `+8.8%`, `2,504.5 -> 2,724.6 ms`), and every other mmproj format keeps the `0.24` Mali-G720 split. Explicit `--vision-gpu-frac <f>` values are never rewritten. `TriPiMmInfo` reports the resolved `vis_gpu_frac`, `vis_gpu_frac_auto`, and `vit_weight_type`.
+  - `--vision-gpu-frac` now defaults to `auto`: `BF16` ViT weights on CPUs with `BFMMLA` run CPU-only (CIX P1: `0.24` Mali split regressed `BF16` ViT `+8.8%`, `2,504.5 -> 2,724.6 ms`), and every other mmproj format keeps the `0.24` Mali-G720 split. Explicit `--vision-gpu-frac <f>` values are never rewritten. `TriPiMmInfo` reports the resolved `vis_gpu_frac`, `vis_gpu_frac_auto`, and `vit_weight_type`.
+
+### Fixed
+- **Fail-Closed `--vision-gpu-frac` Parsing & Non-Finite Resolver Guard (`csrc/tripi_server_app.c`, `csrc/tripi_mm.{h,c}`, `tests/host/test_bonsai2_vision.c`, `tests/host/test_server_e2e_unit.c`):**
+  - Added strict `server_parse_cli_vis_gpu_frac()` accepting `"auto"` or a finite float in `[0.0, 1.0]` and exiting `2` on missing arguments, negative values (including `-0.0`), `NaN`/`Inf`, `> 1.0`, leading whitespace, or trailing garbage.
+  - Hardened `tripi_mm_resolve_vis_gpu_frac()`, `tripi_mm_open()`, and `server_factory_resolve_domains()` to fail closed to `0.0f` on non-finite inputs and normalize `-0.0f` to `+0.0f` so resolver, `TriPiMmInfo`, and GPU-vision domain leases agree across all IEEE-754 inputs.
+
+### Changed
+- **Ecosystem Documentation Alignment (`README.md`, `docs/`):**
+  - Updated live integration documentation to reference `MongrelDB v0.72.2` (`v0.71.0+` C ABI) and `MongrelKV v1.3.0` (`MHSP v3`) while preserving historical dated benchmark records verbatim.
 
 ## [3.2.1] - 2027-01-02
 

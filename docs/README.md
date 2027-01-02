@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Quick Start](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Model Guides (37 Models)](models/README.md)
 
-Complete guide index for **TriPi™** (`v3.2.1`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi™** (`v3.3.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Benchmarks, Models & Telemetry
 
@@ -58,7 +58,7 @@ Complete guide index for **TriPi™** (`v3.2.1`), a C11 and Vulkan SPIR-V 5-comp
 
 | Guide | What You Will Find |
 | :--- | :--- |
-| [Long Context, Bounded KV & Persistent Recall](LONG_CONTEXT_AND_RECALL.md) | `19.12 MiB` bounded KV (`W=2048, S=64`), RULER 128K, Cortex-A520 `MongrelDB v0.71.0` `TRM1` v2 recall, cost-aware recall arbiter, tenant/conversation isolation, off-path episodic archive & erasure, MKKV provenance/probe/auto-route, cross-process prefix index, Hadamard KV, and KV-Page Scoring record. |
+| [Long Context, Bounded KV & Persistent Recall](LONG_CONTEXT_AND_RECALL.md) | `19.12 MiB` bounded KV (`W=2048, S=64`), RULER 128K, Cortex-A520 `MongrelDB v0.72.2` (`v0.71.0+` C ABI) `TRM1` v2 recall, cost-aware recall arbiter, tenant/conversation isolation, off-path episodic archive & erasure, `MongrelKV v1.3.0` (`MKKV` / `MHSP v3`) provenance/probe/auto-route, cross-process prefix index, Hadamard KV, and KV-Page Scoring record. |
 | [KV Precision Profiles & Per-Backend Batching](KV_PRECISION_AND_BATCHING.md) | Request-selectable KV precision/context profiles & checkpoint layout identity, plus per-backend continuous batching for streamed MoE, LoopRes, FLUNG, and multimodal prefill. |
 | [Min-Max KV-Page Scoring & Paged CPU Decode Selection](KV_PAGE_SCORING.md) | Closed experiment record: FP32 KV-page min-max heuristic scorer, `12K–16K` quality findings, default-off `TRIPI_KV_PAGE_MODE`, and why long context remains on bounded-KV + MongrelDB recall. |
 | [Embeddings & Bidirectional Encoders](EMBEDDINGS_AND_ENCODERS.md) | Checked explicit static embedding role, contextual embedding runtime with hidden-state sentinel verification, and true bidirectional BERT/XLM-R encoder. |
