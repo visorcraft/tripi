@@ -67,6 +67,7 @@ typedef uint16_t anima_f16_t;
 #define ANIMA_HD    TRIPI_ANIMA_HEAD_DIM
 #define ANIMA_TX    TRIPI_ANIMA_TEXT_DIM
 #define ANIMA_ADALN TRIPI_ANIMA_ADALN_DIM
+#define ANIMA_FA_BK 64
 
 static double anima_now_ms(void) {
     struct timespec ts;
@@ -359,173 +360,267 @@ static void quant_pack_q4t_f32(const float *w_f32, int N, int K, uint8_t *dst) {
 }
 
 typedef struct {
-    const uint8_t *w;
-    const int8_t  *xq;       /* Packed USMMLA pairs: [total_pairs, nb_k, 4, 64] bytes */
-    const float   *xs;       /* [total_even, K/128] float scales */
-    const int32_t *xsum;     /* [total_even, K/128] sum of xq in each 128-group (for -8 offset) */
-    float         *y;        /* [M, y_stride] */
-    int            N, K, M, y_stride;
-    int            pair_off; /* Starting token-pair offset into pre-quantized xq/xs/xsum */
+    const uint8_t       *w;
+    const int8_t        *xq;       /* Packed USMMLA pairs: [total_pairs, nb_k, 4, 64] bytes */
+    const float         *xs;       /* [total_even, K/128] float scales */
+    const int32_t       *xsum;     /* [total_even, K/128] sum of xq in each 128-group (for -8 offset) */
+    float               *y;        /* [M, y_stride] */
+    int                  N, K, M, y_stride;
+    int                  pair_off; /* Starting token-pair offset into pre-quantized xq/xs/xsum */
+    const TriPiExecutor *exec;
 } Q4tGemmCtx;
 
-#define Q4T_PANEL_PAIRS 16
+#if ANIMA_DIT_HAS_NEON && ANIMA_DIT_HAS_I8MM
+/* Register-clean 4-pair (8-token) x 4-row Q4_t USMMLA microkernel (0 Q-register spills on GCC 16).
+ * Keeps 8 FP32 + 8 INT32 accumulators in registers, unpacking lo/hi nibbles in-register per ji. */
+static __attribute__((noinline)) void q4t_gemm_panel4_g(
+    const uint8_t * restrict w_g,
+    const int8_t  * restrict xq,
+    const float   * restrict xs,
+    const int32_t * restrict xsum,
+    float         * restrict y,
+    int                      y_stride,
+    int                      n_base,
+    int                      M,
+    int                      nb_k,
+    int                      p0,
+    int                      gp0,
+    int                      pc
+) {
+    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
+    float32x4_t f01_0 = vdupq_n_f32(0.0f), f23_0 = vdupq_n_f32(0.0f);
+    float32x4_t f01_1 = vdupq_n_f32(0.0f), f23_1 = vdupq_n_f32(0.0f);
+    float32x4_t f01_2 = vdupq_n_f32(0.0f), f23_2 = vdupq_n_f32(0.0f);
+    float32x4_t f01_3 = vdupq_n_f32(0.0f), f23_3 = vdupq_n_f32(0.0f);
+
+    if (pc == 4) {
+        for (int bk = 0; bk < nb_k; bk++) {
+            const uint8_t  *blk = w_g + (size_t)bk * Q4T_BLK_BYTES;
+            if (bk + 1 < nb_k) __builtin_prefetch(blk + Q4T_BLK_BYTES, 0, 0);
+            const uint16_t *sc  = (const uint16_t *)blk;
+            const uint8_t  *qs  = blk + 8;
+
+            int32x4_t a01_0 = vdupq_n_s32(0), a23_0 = vdupq_n_s32(0);
+            int32x4_t a01_1 = vdupq_n_s32(0), a23_1 = vdupq_n_s32(0);
+            int32x4_t a01_2 = vdupq_n_s32(0), a23_2 = vdupq_n_s32(0);
+            int32x4_t a01_3 = vdupq_n_s32(0), a23_3 = vdupq_n_s32(0);
+
+            const int8_t *xp0 = xq + ((size_t)(gp0 + 0) * (size_t)nb_k + (size_t)bk) * 256u;
+            const int8_t *xp1 = xq + ((size_t)(gp0 + 1) * (size_t)nb_k + (size_t)bk) * 256u;
+            const int8_t *xp2 = xq + ((size_t)(gp0 + 2) * (size_t)nb_k + (size_t)bk) * 256u;
+            const int8_t *xp3 = xq + ((size_t)(gp0 + 3) * (size_t)nb_k + (size_t)bk) * 256u;
+
+            for (int ji = 0; ji < 4; ji++) {
+                size_t off = (size_t)ji * 64u;
+                uint8x16_t b0 = vld1q_u8(qs + 0 * 64 + ji * 16);
+                uint8x16_t b1 = vld1q_u8(qs + 1 * 64 + ji * 16);
+                uint8x16_t b2 = vld1q_u8(qs + 2 * 64 + ji * 16);
+                uint8x16_t b3 = vld1q_u8(qs + 3 * 64 + ji * 16);
+
+                uint8x16_t l0 = vandq_u8(b0, mask_lo), l1 = vandq_u8(b1, mask_lo);
+                uint8x16_t l2 = vandq_u8(b2, mask_lo), l3 = vandq_u8(b3, mask_lo);
+                uint8x16_t w01_0 = vcombine_u8(vget_low_u8(l0),  vget_low_u8(l1));
+                uint8x16_t w01_1 = vcombine_u8(vget_high_u8(l0), vget_high_u8(l1));
+                uint8x16_t w23_0 = vcombine_u8(vget_low_u8(l2),  vget_low_u8(l3));
+                uint8x16_t w23_1 = vcombine_u8(vget_high_u8(l2), vget_high_u8(l3));
+
+                int8x16_t x0 = vld1q_s8(xp0 + off + 0), x1 = vld1q_s8(xp0 + off + 16);
+                a01_0 = vusmmlaq_s32(a01_0, w01_0, x0); a23_0 = vusmmlaq_s32(a23_0, w23_0, x0);
+                a01_0 = vusmmlaq_s32(a01_0, w01_1, x1); a23_0 = vusmmlaq_s32(a23_0, w23_1, x1);
+
+                x0 = vld1q_s8(xp1 + off + 0); x1 = vld1q_s8(xp1 + off + 16);
+                a01_1 = vusmmlaq_s32(a01_1, w01_0, x0); a23_1 = vusmmlaq_s32(a23_1, w23_0, x0);
+                a01_1 = vusmmlaq_s32(a01_1, w01_1, x1); a23_1 = vusmmlaq_s32(a23_1, w23_1, x1);
+
+                x0 = vld1q_s8(xp2 + off + 0); x1 = vld1q_s8(xp2 + off + 16);
+                a01_2 = vusmmlaq_s32(a01_2, w01_0, x0); a23_2 = vusmmlaq_s32(a23_2, w23_0, x0);
+                a01_2 = vusmmlaq_s32(a01_2, w01_1, x1); a23_2 = vusmmlaq_s32(a23_2, w23_1, x1);
+
+                x0 = vld1q_s8(xp3 + off + 0); x1 = vld1q_s8(xp3 + off + 16);
+                a01_3 = vusmmlaq_s32(a01_3, w01_0, x0); a23_3 = vusmmlaq_s32(a23_3, w23_0, x0);
+                a01_3 = vusmmlaq_s32(a01_3, w01_1, x1); a23_3 = vusmmlaq_s32(a23_3, w23_1, x1);
+
+                uint8x16_t h0 = vshrq_n_u8(b0, 4), h1 = vshrq_n_u8(b1, 4);
+                uint8x16_t h2 = vshrq_n_u8(b2, 4), h3 = vshrq_n_u8(b3, 4);
+                uint8x16_t w01_2 = vcombine_u8(vget_low_u8(h0),  vget_low_u8(h1));
+                uint8x16_t w01_3 = vcombine_u8(vget_high_u8(h0), vget_high_u8(h1));
+                uint8x16_t w23_2 = vcombine_u8(vget_low_u8(h2),  vget_low_u8(h3));
+                uint8x16_t w23_3 = vcombine_u8(vget_high_u8(h2), vget_high_u8(h3));
+
+                x0 = vld1q_s8(xp0 + off + 32); x1 = vld1q_s8(xp0 + off + 48);
+                a01_0 = vusmmlaq_s32(a01_0, w01_2, x0); a23_0 = vusmmlaq_s32(a23_0, w23_2, x0);
+                a01_0 = vusmmlaq_s32(a01_0, w01_3, x1); a23_0 = vusmmlaq_s32(a23_0, w23_3, x1);
+
+                x0 = vld1q_s8(xp1 + off + 32); x1 = vld1q_s8(xp1 + off + 48);
+                a01_1 = vusmmlaq_s32(a01_1, w01_2, x0); a23_1 = vusmmlaq_s32(a23_1, w23_2, x0);
+                a01_1 = vusmmlaq_s32(a01_1, w01_3, x1); a23_1 = vusmmlaq_s32(a23_1, w23_3, x1);
+
+                x0 = vld1q_s8(xp2 + off + 32); x1 = vld1q_s8(xp2 + off + 48);
+                a01_2 = vusmmlaq_s32(a01_2, w01_2, x0); a23_2 = vusmmlaq_s32(a23_2, w23_2, x0);
+                a01_2 = vusmmlaq_s32(a01_2, w01_3, x1); a23_2 = vusmmlaq_s32(a23_2, w23_3, x1);
+
+                x0 = vld1q_s8(xp3 + off + 32); x1 = vld1q_s8(xp3 + off + 48);
+                a01_3 = vusmmlaq_s32(a01_3, w01_2, x0); a23_3 = vusmmlaq_s32(a23_3, w23_2, x0);
+                a01_3 = vusmmlaq_s32(a01_3, w01_3, x1); a23_3 = vusmmlaq_s32(a23_3, w23_3, x1);
+            }
+
+            float ws0 = f16_bits_to_f32(sc[0]);
+            float ws1 = f16_bits_to_f32(sc[1]);
+            float ws2 = f16_bits_to_f32(sc[2]);
+            float ws3 = f16_bits_to_f32(sc[3]);
+            float32x4_t vws01 = { ws0, ws0, ws1, ws1 };
+            float32x4_t vws23 = { ws2, ws2, ws3, ws3 };
+
+            #define Q4T_ACC_PAIR(PI, A01, A23, F01, F23) do { \
+                int _m0 = (gp0 + (PI)) * 2; \
+                float _s0 = xs[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
+                float _s1 = xs[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
+                int32_t _b0 = 8 * xsum[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
+                int32_t _b1 = 8 * xsum[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
+                int32x4_t _vb = { _b0, _b1, _b0, _b1 }; \
+                float32x4_t _vs = { _s0, _s1, _s0, _s1 }; \
+                F01 = vfmaq_f32(F01, vcvtq_f32_s32(vsubq_s32(A01, _vb)), vmulq_f32(vws01, _vs)); \
+                F23 = vfmaq_f32(F23, vcvtq_f32_s32(vsubq_s32(A23, _vb)), vmulq_f32(vws23, _vs)); \
+            } while (0)
+
+            Q4T_ACC_PAIR(0, a01_0, a23_0, f01_0, f23_0);
+            Q4T_ACC_PAIR(1, a01_1, a23_1, f01_1, f23_1);
+            Q4T_ACC_PAIR(2, a01_2, a23_2, f01_2, f23_2);
+            Q4T_ACC_PAIR(3, a01_3, a23_3, f01_3, f23_3);
+            #undef Q4T_ACC_PAIR
+            __asm__ volatile("" : "+r"(bk));
+        }
+    } else {
+        for (int bk = 0; bk < nb_k; bk++) {
+            const uint8_t  *blk = w_g + (size_t)bk * Q4T_BLK_BYTES;
+            if (bk + 1 < nb_k) __builtin_prefetch(blk + Q4T_BLK_BYTES, 0, 0);
+            const uint16_t *sc  = (const uint16_t *)blk;
+            const uint8_t  *qs  = blk + 8;
+
+            int32x4_t a01_0 = vdupq_n_s32(0), a23_0 = vdupq_n_s32(0);
+            int32x4_t a01_1 = vdupq_n_s32(0), a23_1 = vdupq_n_s32(0);
+            int32x4_t a01_2 = vdupq_n_s32(0), a23_2 = vdupq_n_s32(0);
+
+            const int8_t *xp0 = xq + ((size_t)(gp0 + 0) * (size_t)nb_k + (size_t)bk) * 256u;
+            const int8_t *xp1 = (pc > 1) ? xq + ((size_t)(gp0 + 1) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
+            const int8_t *xp2 = (pc > 2) ? xq + ((size_t)(gp0 + 2) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
+
+            for (int ji = 0; ji < 4; ji++) {
+                size_t off = (size_t)ji * 64u;
+                uint8x16_t b0 = vld1q_u8(qs + 0 * 64 + ji * 16);
+                uint8x16_t b1 = vld1q_u8(qs + 1 * 64 + ji * 16);
+                uint8x16_t b2 = vld1q_u8(qs + 2 * 64 + ji * 16);
+                uint8x16_t b3 = vld1q_u8(qs + 3 * 64 + ji * 16);
+
+                uint8x16_t l0 = vandq_u8(b0, mask_lo), l1 = vandq_u8(b1, mask_lo);
+                uint8x16_t l2 = vandq_u8(b2, mask_lo), l3 = vandq_u8(b3, mask_lo);
+                uint8x16_t w01_0 = vcombine_u8(vget_low_u8(l0),  vget_low_u8(l1));
+                uint8x16_t w01_1 = vcombine_u8(vget_high_u8(l0), vget_high_u8(l1));
+                uint8x16_t w23_0 = vcombine_u8(vget_low_u8(l2),  vget_low_u8(l3));
+                uint8x16_t w23_1 = vcombine_u8(vget_high_u8(l2), vget_high_u8(l3));
+
+                int8x16_t x0 = vld1q_s8(xp0 + off + 0), x1 = vld1q_s8(xp0 + off + 16);
+                a01_0 = vusmmlaq_s32(a01_0, w01_0, x0); a23_0 = vusmmlaq_s32(a23_0, w23_0, x0);
+                a01_0 = vusmmlaq_s32(a01_0, w01_1, x1); a23_0 = vusmmlaq_s32(a23_0, w23_1, x1);
+                if (pc > 1) {
+                    x0 = vld1q_s8(xp1 + off + 0); x1 = vld1q_s8(xp1 + off + 16);
+                    a01_1 = vusmmlaq_s32(a01_1, w01_0, x0); a23_1 = vusmmlaq_s32(a23_1, w23_0, x0);
+                    a01_1 = vusmmlaq_s32(a01_1, w01_1, x1); a23_1 = vusmmlaq_s32(a23_1, w23_1, x1);
+                }
+                if (pc > 2) {
+                    x0 = vld1q_s8(xp2 + off + 0); x1 = vld1q_s8(xp2 + off + 16);
+                    a01_2 = vusmmlaq_s32(a01_2, w01_0, x0); a23_2 = vusmmlaq_s32(a23_2, w23_0, x0);
+                    a01_2 = vusmmlaq_s32(a01_2, w01_1, x1); a23_2 = vusmmlaq_s32(a23_2, w23_1, x1);
+                }
+
+                uint8x16_t h0 = vshrq_n_u8(b0, 4), h1 = vshrq_n_u8(b1, 4);
+                uint8x16_t h2 = vshrq_n_u8(b2, 4), h3 = vshrq_n_u8(b3, 4);
+                uint8x16_t w01_2 = vcombine_u8(vget_low_u8(h0),  vget_low_u8(h1));
+                uint8x16_t w01_3 = vcombine_u8(vget_high_u8(h0), vget_high_u8(h1));
+                uint8x16_t w23_2 = vcombine_u8(vget_low_u8(h2),  vget_low_u8(h3));
+                uint8x16_t w23_3 = vcombine_u8(vget_high_u8(h2), vget_high_u8(h3));
+
+                x0 = vld1q_s8(xp0 + off + 32); x1 = vld1q_s8(xp0 + off + 48);
+                a01_0 = vusmmlaq_s32(a01_0, w01_2, x0); a23_0 = vusmmlaq_s32(a23_0, w23_2, x0);
+                a01_0 = vusmmlaq_s32(a01_0, w01_3, x1); a23_0 = vusmmlaq_s32(a23_0, w23_3, x1);
+                if (pc > 1) {
+                    x0 = vld1q_s8(xp1 + off + 32); x1 = vld1q_s8(xp1 + off + 48);
+                    a01_1 = vusmmlaq_s32(a01_1, w01_2, x0); a23_1 = vusmmlaq_s32(a23_1, w23_2, x0);
+                    a01_1 = vusmmlaq_s32(a01_1, w01_3, x1); a23_1 = vusmmlaq_s32(a23_1, w23_3, x1);
+                }
+                if (pc > 2) {
+                    x0 = vld1q_s8(xp2 + off + 32); x1 = vld1q_s8(xp2 + off + 48);
+                    a01_2 = vusmmlaq_s32(a01_2, w01_2, x0); a23_2 = vusmmlaq_s32(a23_2, w23_2, x0);
+                    a01_2 = vusmmlaq_s32(a01_2, w01_3, x1); a23_2 = vusmmlaq_s32(a23_2, w23_3, x1);
+                }
+            }
+
+            float ws0 = f16_bits_to_f32(sc[0]);
+            float ws1 = f16_bits_to_f32(sc[1]);
+            float ws2 = f16_bits_to_f32(sc[2]);
+            float ws3 = f16_bits_to_f32(sc[3]);
+            float32x4_t vws01 = { ws0, ws0, ws1, ws1 };
+            float32x4_t vws23 = { ws2, ws2, ws3, ws3 };
+
+            #define Q4T_ACC_PAIR(PI, A01, A23, F01, F23) do { \
+                int _m0 = (gp0 + (PI)) * 2; \
+                float _s0 = xs[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
+                float _s1 = xs[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
+                int32_t _b0 = 8 * xsum[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
+                int32_t _b1 = 8 * xsum[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
+                int32x4_t _vb = { _b0, _b1, _b0, _b1 }; \
+                float32x4_t _vs = { _s0, _s1, _s0, _s1 }; \
+                F01 = vfmaq_f32(F01, vcvtq_f32_s32(vsubq_s32(A01, _vb)), vmulq_f32(vws01, _vs)); \
+                F23 = vfmaq_f32(F23, vcvtq_f32_s32(vsubq_s32(A23, _vb)), vmulq_f32(vws23, _vs)); \
+            } while (0)
+
+            Q4T_ACC_PAIR(0, a01_0, a23_0, f01_0, f23_0);
+            if (pc > 1) Q4T_ACC_PAIR(1, a01_1, a23_1, f01_1, f23_1);
+            if (pc > 2) Q4T_ACC_PAIR(2, a01_2, a23_2, f01_2, f23_2);
+            #undef Q4T_ACC_PAIR
+            __asm__ volatile("" : "+r"(bk));
+        }
+    }
+
+    #define Q4T_STORE_PAIR(PI, F01, F23) do { \
+        int _m0 = (p0 + (PI)) * 2; \
+        vst1q_f32(y + (size_t)_m0 * (size_t)y_stride + n_base, vuzp1q_f32(F01, F23)); \
+        if (_m0 + 1 < M) { \
+            vst1q_f32(y + (size_t)(_m0 + 1) * (size_t)y_stride + n_base, vuzp2q_f32(F01, F23)); \
+        } \
+    } while (0)
+
+    Q4T_STORE_PAIR(0, f01_0, f23_0);
+    if (pc > 1) Q4T_STORE_PAIR(1, f01_1, f23_1);
+    if (pc > 2) Q4T_STORE_PAIR(2, f01_2, f23_2);
+    if (pc > 3) Q4T_STORE_PAIR(3, f01_3, f23_3);
+    #undef Q4T_STORE_PAIR
+}
+#endif
 
 static void q4t_gemm_task(int tid, int nt, void *arg) {
     const Q4tGemmCtx *c = (const Q4tGemmCtx *)arg;
     const int N4 = c->N / 4;
     const int nb_k = c->K / 128;
     const int n_pairs = (c->M + 1) / 2;
-    const int g0 = (tid * N4) / nt;
-    const int g1 = ((tid + 1) * N4) / nt;
+    int g0 = 0, g1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, N4, 1, &g0, &g1);
+    else { g0 = (tid * N4) / nt; g1 = ((tid + 1) * N4) / nt; }
     if (g0 >= g1 || n_pairs <= 0) return;
 
 #if ANIMA_DIT_HAS_NEON && ANIMA_DIT_HAS_I8MM
-    const uint8x16_t mask_lo = vdupq_n_u8(0x0Fu);
-
-    /* L2-blocked M-panel traversal (16 pairs = 32 tokens: <= 256 KiB xq panel in private L2)
-     * with pre-unpacked 512B L1-resident weight nibbles reused across 4x4 token-pair chunks. */
-    for (int pp = 0; pp < n_pairs; pp += Q4T_PANEL_PAIRS) {
-        int pp_end = (pp + Q4T_PANEL_PAIRS < n_pairs) ? (pp + Q4T_PANEL_PAIRS) : n_pairs;
-        int n_chunks = (pp_end - pp + 3) / 4;
-
+    /* L2-blocked M-panel traversal (32 pairs for K<=2048 -> 128 KiB xq, 16 pairs for K>2048 -> 256 KiB xq)
+     * with L1D-hot w_g (4.2..16.9 KiB) reused across 4-pair register-clean microkernel calls. */
+    const int panel_pairs = (c->K <= 2048) ? 32 : 16;
+    for (int pp = 0; pp < n_pairs; pp += panel_pairs) {
+        int pp_end = (pp + panel_pairs < n_pairs) ? (pp + panel_pairs) : n_pairs;
         for (int g = g0; g < g1; g++) {
             const uint8_t *w_g = c->w + (size_t)g * (size_t)nb_k * Q4T_BLK_BYTES;
             int n_base = g * 4;
-
-            float32x4_t f01[4][4];
-            float32x4_t f23[4][4];
-            for (int ci = 0; ci < n_chunks; ci++) {
-                f01[ci][0] = vdupq_n_f32(0.0f); f23[ci][0] = vdupq_n_f32(0.0f);
-                f01[ci][1] = vdupq_n_f32(0.0f); f23[ci][1] = vdupq_n_f32(0.0f);
-                f01[ci][2] = vdupq_n_f32(0.0f); f23[ci][2] = vdupq_n_f32(0.0f);
-                f01[ci][3] = vdupq_n_f32(0.0f); f23[ci][3] = vdupq_n_f32(0.0f);
-            }
-
-            for (int bk = 0; bk < nb_k; bk++) {
-                const uint8_t  *blk = w_g + (size_t)bk * Q4T_BLK_BYTES;
-                if (bk + 1 < nb_k) __builtin_prefetch(blk + Q4T_BLK_BYTES, 0, 0);
-                const uint16_t *sc  = (const uint16_t *)blk;
-                const uint8_t  *qs  = blk + 8;
-                float ws0 = f16_bits_to_f32(sc[0]);
-                float ws1 = f16_bits_to_f32(sc[1]);
-                float ws2 = f16_bits_to_f32(sc[2]);
-                float ws3 = f16_bits_to_f32(sc[3]);
-                float32x4_t vws01 = { ws0, ws0, ws1, ws1 };
-                float32x4_t vws23 = { ws2, ws2, ws3, ws3 };
-
-                /* Unpack 4 weight rows x 128 nibbles ONCE into 512-byte L1-hot buffer */
-                uint8x16_t wu01[16], wu23[16];
-                for (int ji = 0; ji < 4; ji++) {
-                    uint8x16_t b0 = vld1q_u8(qs + 0 * 64 + ji * 16);
-                    uint8x16_t b1 = vld1q_u8(qs + 1 * 64 + ji * 16);
-                    uint8x16_t b2 = vld1q_u8(qs + 2 * 64 + ji * 16);
-                    uint8x16_t b3 = vld1q_u8(qs + 3 * 64 + ji * 16);
-
-                    uint8x16_t l0 = vandq_u8(b0, mask_lo), h0 = vshrq_n_u8(b0, 4);
-                    uint8x16_t l1 = vandq_u8(b1, mask_lo), h1 = vshrq_n_u8(b1, 4);
-                    uint8x16_t l2 = vandq_u8(b2, mask_lo), h2 = vshrq_n_u8(b2, 4);
-                    uint8x16_t l3 = vandq_u8(b3, mask_lo), h3 = vshrq_n_u8(b3, 4);
-
-                    wu01[ji * 4 + 0] = vcombine_u8(vget_low_u8(l0),  vget_low_u8(l1));
-                    wu01[ji * 4 + 1] = vcombine_u8(vget_high_u8(l0), vget_high_u8(l1));
-                    wu01[ji * 4 + 2] = vcombine_u8(vget_low_u8(h0),  vget_low_u8(h1));
-                    wu01[ji * 4 + 3] = vcombine_u8(vget_high_u8(h0), vget_high_u8(h1));
-
-                    wu23[ji * 4 + 0] = vcombine_u8(vget_low_u8(l2),  vget_low_u8(l3));
-                    wu23[ji * 4 + 1] = vcombine_u8(vget_high_u8(l2), vget_high_u8(l3));
-                    wu23[ji * 4 + 2] = vcombine_u8(vget_low_u8(h2),  vget_low_u8(h3));
-                    wu23[ji * 4 + 3] = vcombine_u8(vget_high_u8(h2), vget_high_u8(h3));
-                }
-
-                for (int ci = 0; ci < n_chunks; ci++) {
-                    int p0 = pp + ci * 4;
-                    int pc = (pp_end - p0 < 4) ? (pp_end - p0) : 4;
-                    int gp0 = c->pair_off + p0;
-
-                    int32x4_t a01_0 = vdupq_n_s32(0), a23_0 = vdupq_n_s32(0);
-                    int32x4_t a01_1 = vdupq_n_s32(0), a23_1 = vdupq_n_s32(0);
-                    int32x4_t a01_2 = vdupq_n_s32(0), a23_2 = vdupq_n_s32(0);
-                    int32x4_t a01_3 = vdupq_n_s32(0), a23_3 = vdupq_n_s32(0);
-
-                    const int8_t *xp0 = c->xq + ((size_t)(gp0 + 0) * (size_t)nb_k + (size_t)bk) * 256u;
-                    const int8_t *xp1 = (pc > 1) ? c->xq + ((size_t)(gp0 + 1) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
-                    const int8_t *xp2 = (pc > 2) ? c->xq + ((size_t)(gp0 + 2) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
-                    const int8_t *xp3 = (pc > 3) ? c->xq + ((size_t)(gp0 + 3) * (size_t)nb_k + (size_t)bk) * 256u : xp0;
-
-                    for (int ji = 0; ji < 4; ji++) {
-                        uint8x16_t w01_0 = wu01[ji * 4 + 0], w01_1 = wu01[ji * 4 + 1];
-                        uint8x16_t w01_2 = wu01[ji * 4 + 2], w01_3 = wu01[ji * 4 + 3];
-                        uint8x16_t w23_0 = wu23[ji * 4 + 0], w23_1 = wu23[ji * 4 + 1];
-                        uint8x16_t w23_2 = wu23[ji * 4 + 2], w23_3 = wu23[ji * 4 + 3];
-                        size_t off = (size_t)ji * 64u;
-                        int8x16_t x0 = vld1q_s8(xp0 + off + 0),  x1 = vld1q_s8(xp0 + off + 16);
-                        int8x16_t x2 = vld1q_s8(xp0 + off + 32), x3 = vld1q_s8(xp0 + off + 48);
-                        a01_0 = vusmmlaq_s32(a01_0, w01_0, x0); a23_0 = vusmmlaq_s32(a23_0, w23_0, x0);
-                        a01_0 = vusmmlaq_s32(a01_0, w01_1, x1); a23_0 = vusmmlaq_s32(a23_0, w23_1, x1);
-                        a01_0 = vusmmlaq_s32(a01_0, w01_2, x2); a23_0 = vusmmlaq_s32(a23_0, w23_2, x2);
-                        a01_0 = vusmmlaq_s32(a01_0, w01_3, x3); a23_0 = vusmmlaq_s32(a23_0, w23_3, x3);
-
-                        if (pc > 1) {
-                            x0 = vld1q_s8(xp1 + off + 0);  x1 = vld1q_s8(xp1 + off + 16);
-                            x2 = vld1q_s8(xp1 + off + 32); x3 = vld1q_s8(xp1 + off + 48);
-                            a01_1 = vusmmlaq_s32(a01_1, w01_0, x0); a23_1 = vusmmlaq_s32(a23_1, w23_0, x0);
-                            a01_1 = vusmmlaq_s32(a01_1, w01_1, x1); a23_1 = vusmmlaq_s32(a23_1, w23_1, x1);
-                            a01_1 = vusmmlaq_s32(a01_1, w01_2, x2); a23_1 = vusmmlaq_s32(a23_1, w23_2, x2);
-                            a01_1 = vusmmlaq_s32(a01_1, w01_3, x3); a23_1 = vusmmlaq_s32(a23_1, w23_3, x3);
-                        }
-                        if (pc > 2) {
-                            x0 = vld1q_s8(xp2 + off + 0);  x1 = vld1q_s8(xp2 + off + 16);
-                            x2 = vld1q_s8(xp2 + off + 32); x3 = vld1q_s8(xp2 + off + 48);
-                            a01_2 = vusmmlaq_s32(a01_2, w01_0, x0); a23_2 = vusmmlaq_s32(a23_2, w23_0, x0);
-                            a01_2 = vusmmlaq_s32(a01_2, w01_1, x1); a23_2 = vusmmlaq_s32(a23_2, w23_1, x1);
-                            a01_2 = vusmmlaq_s32(a01_2, w01_2, x2); a23_2 = vusmmlaq_s32(a23_2, w23_2, x2);
-                            a01_2 = vusmmlaq_s32(a01_2, w01_3, x3); a23_2 = vusmmlaq_s32(a23_2, w23_3, x3);
-                        }
-                        if (pc > 3) {
-                            x0 = vld1q_s8(xp3 + off + 0);  x1 = vld1q_s8(xp3 + off + 16);
-                            x2 = vld1q_s8(xp3 + off + 32); x3 = vld1q_s8(xp3 + off + 48);
-                            a01_3 = vusmmlaq_s32(a01_3, w01_0, x0); a23_3 = vusmmlaq_s32(a23_3, w23_0, x0);
-                            a01_3 = vusmmlaq_s32(a01_3, w01_1, x1); a23_3 = vusmmlaq_s32(a23_3, w23_1, x1);
-                            a01_3 = vusmmlaq_s32(a01_3, w01_2, x2); a23_3 = vusmmlaq_s32(a23_3, w23_2, x2);
-                            a01_3 = vusmmlaq_s32(a01_3, w01_3, x3); a23_3 = vusmmlaq_s32(a23_3, w23_3, x3);
-                        }
-                    }
-
-                    #define Q4T_ACC_PAIR(PI, A01, A23, F01, F23) do { \
-                        int _m0 = (gp0 + (PI)) * 2; \
-                        float _s0 = c->xs[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
-                        float _s1 = c->xs[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
-                        int32_t _b0 = 8 * c->xsum[(size_t)_m0 * (size_t)nb_k + (size_t)bk]; \
-                        int32_t _b1 = 8 * c->xsum[(size_t)(_m0 + 1) * (size_t)nb_k + (size_t)bk]; \
-                        int32x4_t _vb = { _b0, _b1, _b0, _b1 }; \
-                        float32x4_t _vs = { _s0, _s1, _s0, _s1 }; \
-                        F01 = vfmaq_f32(F01, vcvtq_f32_s32(vsubq_s32(A01, _vb)), vmulq_f32(vws01, _vs)); \
-                        F23 = vfmaq_f32(F23, vcvtq_f32_s32(vsubq_s32(A23, _vb)), vmulq_f32(vws23, _vs)); \
-                    } while (0)
-
-                    Q4T_ACC_PAIR(0, a01_0, a23_0, f01[ci][0], f23[ci][0]);
-                    if (pc > 1) Q4T_ACC_PAIR(1, a01_1, a23_1, f01[ci][1], f23[ci][1]);
-                    if (pc > 2) Q4T_ACC_PAIR(2, a01_2, a23_2, f01[ci][2], f23[ci][2]);
-                    if (pc > 3) Q4T_ACC_PAIR(3, a01_3, a23_3, f01[ci][3], f23[ci][3]);
-                    #undef Q4T_ACC_PAIR
-                }
-            }
-
-            for (int ci = 0; ci < n_chunks; ci++) {
-                int p0 = pp + ci * 4;
+            for (int p0 = pp; p0 < pp_end; p0 += 4) {
                 int pc = (pp_end - p0 < 4) ? (pp_end - p0) : 4;
-                for (int pi = 0; pi < pc; pi++) {
-                    float u01[4], u23[4];
-                    vst1q_f32(u01, f01[ci][pi]);
-                    vst1q_f32(u23, f23[ci][pi]);
-                    int m0 = (p0 + pi) * 2;
-                    float *y0 = c->y + (size_t)m0 * (size_t)c->y_stride + n_base;
-                    y0[0] = u01[0]; y0[1] = u01[2]; y0[2] = u23[0]; y0[3] = u23[2];
-                    if (m0 + 1 < c->M) {
-                        float *y1 = c->y + (size_t)(m0 + 1) * (size_t)c->y_stride + n_base;
-                        y1[0] = u01[1]; y1[1] = u01[3]; y1[2] = u23[1]; y1[3] = u23[3];
-                    }
-                }
+                q4t_gemm_panel4_g(w_g, c->xq, c->xs, c->xsum, c->y, c->y_stride,
+                                  n_base, c->M, nb_k, p0, c->pair_off + p0, pc);
             }
         }
     }
@@ -583,11 +678,12 @@ static void q4t_gemm_task(int tid, int nt, void *arg) {
 }
 
 typedef struct {
-    const float *x;
-    int8_t      *xq;
-    float       *xs;
-    int32_t     *xsum;
-    int          M, K;
+    const float         *x;
+    int8_t              *xq;
+    float               *xs;
+    int32_t             *xsum;
+    int                  M, K;
+    const TriPiExecutor *exec;
 } Q4tQuantActCtx;
 
 static inline void q4t_quant_one_group(const float *src, int8_t dst[128],
@@ -639,8 +735,9 @@ static void q4t_quant_act_task(int tid, int nt, void *arg) {
     const Q4tQuantActCtx *c = (const Q4tQuantActCtx *)arg;
     const int nb_k = c->K / 128;
     const int n_pairs = (c->M + 1) / 2;
-    const int p0 = (tid * n_pairs) / nt;
-    const int p1 = ((tid + 1) * n_pairs) / nt;
+    int p0 = 0, p1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, n_pairs, 1, &p0, &p1);
+    else { p0 = (tid * n_pairs) / nt; p1 = ((tid + 1) * n_pairs) / nt; }
     int8_t q0[128], q1[128];
     for (int p = p0; p < p1; p++) {
         int m0 = 2 * p;
@@ -690,7 +787,7 @@ static void q4t_quant_act_task(int tid, int nt, void *arg) {
 
 static void anima_q4t_quant_all(AnimaPool *pool, int K, int M, const float *x,
                                 int8_t *xq_scratch, float *xs_scratch, int32_t *xsum_scratch) {
-    Q4tQuantActCtx qc = { x, xq_scratch, xs_scratch, xsum_scratch, M, K };
+    Q4tQuantActCtx qc = { x, xq_scratch, xs_scratch, xsum_scratch, M, K, pool ? pool->exec : NULL };
     anima_pool_run(pool, q4t_quant_act_task, &qc);
 }
 
@@ -698,7 +795,8 @@ static void anima_q4t_gemm_prequant(AnimaPool *pool, const uint8_t *w, int N, in
                                     int pair_off, float *y, int y_stride,
                                     const int8_t *xq_scratch, const float *xs_scratch,
                                     const int32_t *xsum_scratch) {
-    Q4tGemmCtx gc = { w, xq_scratch, xs_scratch, xsum_scratch, y, N, K, M, y_stride, pair_off };
+    Q4tGemmCtx gc = { w, xq_scratch, xs_scratch, xsum_scratch, y, N, K, M, y_stride, pair_off,
+                      pool ? pool->exec : NULL };
     anima_pool_run(pool, q4t_gemm_task, &gc);
 }
 
@@ -890,6 +988,7 @@ typedef struct {
 
 struct TriPiAnimaDit {
     int            quant_mode;
+    int            caller_cpu;
     AnimaPool     *pool;
     TriPiRuntime  *v4_rt;
     AnimaGpuAttn   gpu_attn;
@@ -924,6 +1023,7 @@ struct TriPiAnimaDit {
     float     *buf_cpu_tmp; /* [max_tile, 8192] for NPU+CPU N-split */
     uint16_t  *buf_k_hm;    /* [cap_tokens, 2048] head-major FP16 or BF16 K */
     uint16_t  *buf_v_hm;    /* [cap_tokens, 2048] head-major FP16 or BF16 V */
+    uint16_t  *buf_v_t_hm;  /* [NH, ceil(cap_tokens/64), 128, 64] pre-transposed BF16 V */
     int        use_bf16_attn;
 };
 
@@ -933,23 +1033,25 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
     free(dit->buf_q);    free(dit->buf_k);    free(dit->buf_v);
     free(dit->buf_attn); free(dit->buf_ff);
     free(dit->buf_xq);   free(dit->buf_xs); free(dit->buf_xsum);
-    free(dit->buf_k_hm); free(dit->buf_v_hm);
+    free(dit->buf_k_hm); free(dit->buf_v_hm); free(dit->buf_v_t_hm);
 
     size_t nt = (size_t)n_tokens;
     size_t nt_even = (nt + 1u) & ~1u;
-    dit->buf_x    = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
-    dit->buf_norm = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
-    dit->buf_qkv  = (float *)anima_alloc64(nt * 3u * ANIMA_H * sizeof(float));
-    dit->buf_q    = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
-    dit->buf_k    = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
-    dit->buf_v    = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
-    dit->buf_attn = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
-    dit->buf_ff   = (float *)anima_alloc64(nt * ANIMA_FF * sizeof(float));
-    dit->buf_xq   = (int8_t *)anima_alloc64(nt_even * ANIMA_FF);
-    dit->buf_xs   = (float *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(float));
-    dit->buf_xsum = (int32_t *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(int32_t));
-    dit->buf_k_hm = (uint16_t *)anima_alloc64(nt * ANIMA_H * sizeof(uint16_t));
-    dit->buf_v_hm = (uint16_t *)anima_alloc64(nt * ANIMA_H * sizeof(uint16_t));
+    size_t n_kb_max = (nt + (size_t)ANIMA_FA_BK - 1u) / (size_t)ANIMA_FA_BK;
+    dit->buf_x      = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
+    dit->buf_norm   = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
+    dit->buf_qkv    = (float *)anima_alloc64(nt * 3u * ANIMA_H * sizeof(float));
+    dit->buf_q      = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
+    dit->buf_k      = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
+    dit->buf_v      = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
+    dit->buf_attn   = (float *)anima_alloc64(nt * ANIMA_H * sizeof(float));
+    dit->buf_ff     = (float *)anima_alloc64(nt * ANIMA_FF * sizeof(float));
+    dit->buf_xq     = (int8_t *)anima_alloc64(nt_even * ANIMA_FF);
+    dit->buf_xs     = (float *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(float));
+    dit->buf_xsum   = (int32_t *)anima_alloc64(nt_even * (ANIMA_FF / 128) * sizeof(int32_t));
+    dit->buf_k_hm   = (uint16_t *)anima_alloc64(nt * ANIMA_H * sizeof(uint16_t));
+    dit->buf_v_hm   = (uint16_t *)anima_alloc64(nt * ANIMA_H * sizeof(uint16_t));
+    dit->buf_v_t_hm = (uint16_t *)anima_alloc64(n_kb_max * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
     if (!dit->buf_cpu_tmp) {
         size_t mt = (dit->npu && dit->npu_info.max_tile > 256) ? (size_t)dit->npu_info.max_tile : 256u;
         dit->buf_cpu_tmp = (float *)anima_alloc64(mt * ANIMA_FF * sizeof(float));
@@ -957,7 +1059,7 @@ static int anima_ensure_scratch(TriPiAnimaDit *dit, int n_tokens) {
     if (!dit->buf_x || !dit->buf_norm || !dit->buf_qkv || !dit->buf_q ||
         !dit->buf_k || !dit->buf_v || !dit->buf_attn || !dit->buf_ff ||
         !dit->buf_xq || !dit->buf_xs || !dit->buf_xsum || !dit->buf_cpu_tmp ||
-        !dit->buf_k_hm || !dit->buf_v_hm) {
+        !dit->buf_k_hm || !dit->buf_v_hm || !dit->buf_v_t_hm) {
         dit->cap_tokens = 0;
         return -1;
     }
@@ -1363,17 +1465,19 @@ static void anima_adaln_mod_precomp(const float *silu_t, const float *temb,
 }
 
 typedef struct {
-    const float *x;
-    const float *shift;
-    const float *scale;
-    float       *out;
-    int          n_tokens;
+    const float         *x;
+    const float         *shift;
+    const float         *scale;
+    float               *out;
+    int                  n_tokens;
+    const TriPiExecutor *exec;
 } AdaLnNormCtx;
 
 static void adaln_norm_task(int tid, int nt, void *arg) {
     const AdaLnNormCtx *c = (const AdaLnNormCtx *)arg;
-    int t0 = (tid * c->n_tokens) / nt;
-    int t1 = ((tid + 1) * c->n_tokens) / nt;
+    int t0 = 0, t1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, c->n_tokens, 1, &t0, &t1);
+    else { t0 = (tid * c->n_tokens) / nt; t1 = ((tid + 1) * c->n_tokens) / nt; }
 #if ANIMA_DIT_HAS_NEON
     const float32x4_t one = vdupq_n_f32(1.0f);
     for (int t = t0; t < t1; t++) {
@@ -1423,16 +1527,18 @@ static void adaln_norm_task(int tid, int nt, void *arg) {
 }
 
 typedef struct {
-    float       *x;
-    const float *y;
-    const float *gate;
-    int          n_tokens;
+    float               *x;
+    const float         *y;
+    const float         *gate;
+    int                  n_tokens;
+    const TriPiExecutor *exec;
 } GateResCtx;
 
 static void gate_res_task(int tid, int nt, void *arg) {
     const GateResCtx *c = (const GateResCtx *)arg;
-    int t0 = (tid * c->n_tokens) / nt;
-    int t1 = ((tid + 1) * c->n_tokens) / nt;
+    int t0 = 0, t1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, c->n_tokens, 1, &t0, &t1);
+    else { t0 = (tid * c->n_tokens) / nt; t1 = ((tid + 1) * c->n_tokens) / nt; }
     for (int t = t0; t < t1; t++) {
         float *xr = c->x + (size_t)t * ANIMA_H;
         const float *yr = c->y + (size_t)t * ANIMA_H;
@@ -1495,14 +1601,23 @@ static inline float anima_gelu_exact_fast_f32(float v) {
 }
 
 typedef struct {
-    float *buf;
-    size_t n;
+    float               *buf;
+    size_t               n;
+    const TriPiExecutor *exec;
 } GeluCtx;
 
 static void gelu_exact_task(int tid, int nt, void *arg) {
     const GeluCtx *c = (const GeluCtx *)arg;
-    size_t i0 = ((size_t)tid * c->n) / (size_t)nt;
-    size_t i1 = ((size_t)(tid + 1) * c->n) / (size_t)nt;
+    size_t i0, i1;
+    if (c->exec && c->n <= (size_t)INT32_MAX) {
+        int lo = 0, hi = 0;
+        tripi_executor_split_range(c->exec, tid, nt, (int)c->n, 8, &lo, &hi);
+        i0 = (size_t)lo;
+        i1 = (size_t)hi;
+    } else {
+        i0 = ((size_t)tid * c->n) / (size_t)nt;
+        i1 = ((size_t)(tid + 1) * c->n) / (size_t)nt;
+    }
     float *b = c->buf;
     size_t i = i0;
 #if ANIMA_DIT_HAS_NEON
@@ -1523,15 +1638,17 @@ static void gelu_exact_task(int tid, int nt, void *arg) {
 
 /* Parallel per-head RMSNorm for cross-attention Q [n_tokens, ANIMA_H] */
 typedef struct {
-    float       *q;
-    const float *q_norm;
-    int          n_tokens;
+    float               *q;
+    const float         *q_norm;
+    int                  n_tokens;
+    const TriPiExecutor *exec;
 } CaQNormCtx;
 
 static void ca_q_norm_task(int tid, int nt, void *arg) {
     const CaQNormCtx *c = (const CaQNormCtx *)arg;
-    int t0 = (tid * c->n_tokens) / nt;
-    int t1 = ((tid + 1) * c->n_tokens) / nt;
+    int t0 = 0, t1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, c->n_tokens, 1, &t0, &t1);
+    else { t0 = (tid * c->n_tokens) / nt; t1 = ((tid + 1) * c->n_tokens) / nt; }
     for (int t = t0; t < t1; t++) {
         float *qt = c->q + (size_t)t * ANIMA_H;
         for (int h = 0; h < ANIMA_NH; h++) {
@@ -1543,18 +1660,19 @@ static void ca_q_norm_task(int tid, int nt, void *arg) {
 /* Split fused QKV [B*M, 6144] -> Q [B*M, 2048] + either FP32 K/V (GPU path) or
  * direct head-major 16-bit K/V [B, NH, M, HD] (FP16 or BF16 on CPU path, skipping buf_k/buf_v traffic!). */
 typedef struct {
-    const float *qkv;
-    const float *q_norm;
-    const float *k_norm;
-    const float *rope_cos;
-    const float *rope_sin;
-    float       *q_out;
-    float       *k_out;     /* Non-NULL on GPU path */
-    float       *v_out;     /* Non-NULL on GPU path */
-    uint16_t    *k_hm_out;  /* Non-NULL on direct CPU head-major path */
-    uint16_t    *v_hm_out;  /* Non-NULL on direct CPU head-major path */
-    int          use_bf16;  /* 1 = emit bfloat16_t in k_hm_out/v_hm_out, 0 = FP16 */
-    int          B, M;
+    const float         *qkv;
+    const float         *q_norm;
+    const float         *k_norm;
+    const float         *rope_cos;
+    const float         *rope_sin;
+    float               *q_out;
+    float               *k_out;     /* Non-NULL on GPU path */
+    float               *v_out;     /* Non-NULL on GPU path */
+    uint16_t            *k_hm_out;  /* Non-NULL on direct CPU head-major path */
+    uint16_t            *v_hm_out;  /* Non-NULL on direct CPU head-major path */
+    int                  use_bf16;  /* 1 = emit bfloat16_t in k_hm_out/v_hm_out, 0 = FP16 */
+    int                  B, M;
+    const TriPiExecutor *exec;
 } QkvPrepCtx;
 
 static inline void anima_store_128_to_u16(const float *src, uint16_t *dst, int as_bf16) {
@@ -1589,8 +1707,9 @@ static inline void anima_store_128_to_u16(const float *src, uint16_t *dst, int a
 static void qkv_prep_task(int tid, int nt, void *arg) {
     const QkvPrepCtx *c = (const QkvPrepCtx *)arg;
     int tot = c->B * c->M;
-    int t0 = (tid * tot) / nt;
-    int t1 = ((tid + 1) * tot) / nt;
+    int t0 = 0, t1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, tot, 1, &t0, &t1);
+    else { t0 = (tid * tot) / nt; t1 = ((tid + 1) * tot) / nt; }
     const int M = c->M;
     const bool direct_hm = (c->k_hm_out != NULL && c->v_hm_out != NULL);
 
@@ -1678,16 +1797,103 @@ static void kv_transpose_hm_task(int tid, int nt, void *arg) {
 }
 
 typedef struct {
-    const float    *q;      /* [M_q, NH*HD] FP32 */
-    const uint16_t *k_hm;   /* [NH, M_k, HD] FP16 or BF16 head-major */
-    const uint16_t *v_hm;   /* [NH, M_k, HD] FP16 or BF16 head-major */
-    float          *out;    /* [M_q, NH*HD] FP32 */
-    int             M_q, M_k;
-    int             first_head;
-    int             head_count;
-    int             is_bf16;
-    float           scale;
+    const float         *q;      /* [M_q, NH*HD] FP32 */
+    const uint16_t      *k_hm;   /* [NH, M_k, HD] FP16 or BF16 head-major */
+    const uint16_t      *v_hm;   /* [NH, M_k, HD] FP16 or BF16 head-major */
+    float               *out;    /* [M_q, NH*HD] FP32 */
+    int                  M_q, M_k;
+    int                  first_head;
+    int                  head_count;
+    int                  is_bf16;
+    float                scale;
+    const uint16_t      *v_t_hm; /* Optional pre-transposed [NH, ceil(M_k/64), HD, 64] BF16 */
+    const TriPiExecutor *exec;
 } FlashAttnHmCtx;
+
+#if ANIMA_DIT_HAS_NEON
+/* 8x8 uint16 transpose helper for fast V[cnt, 128] -> Vt[128, 64] BF16 transpose */
+static inline void anima_transpose_u16_8x8(const uint16_t *src, int src_stride,
+                                           uint16_t *dst, int dst_stride) {
+    uint16x8_t r0 = vld1q_u16(src + 0 * src_stride), r1 = vld1q_u16(src + 1 * src_stride);
+    uint16x8_t r2 = vld1q_u16(src + 2 * src_stride), r3 = vld1q_u16(src + 3 * src_stride);
+    uint16x8_t r4 = vld1q_u16(src + 4 * src_stride), r5 = vld1q_u16(src + 5 * src_stride);
+    uint16x8_t r6 = vld1q_u16(src + 6 * src_stride), r7 = vld1q_u16(src + 7 * src_stride);
+
+    uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
+    uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
+    uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
+    uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
+
+    uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+    uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+    uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+    uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+    uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+    uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+    uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+    uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+
+    vst1q_u16(dst + 0 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
+    vst1q_u16(dst + 1 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
+    vst1q_u16(dst + 2 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
+    vst1q_u16(dst + 3 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
+    vst1q_u16(dst + 4 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
+    vst1q_u16(dst + 5 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
+    vst1q_u16(dst + 6 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
+    vst1q_u16(dst + 7 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
+}
+#endif
+
+/* Parallel pre-transpose of V_hm[NH, M_k, 128] -> V_t_hm[NH, ceil(M_k/64), 128, 64] ONCE per head,
+ * eliminating redundant per-query-panel V transposes inside BFMMLA Flash-Attention. */
+typedef struct {
+    const uint16_t      *v_hm;
+    uint16_t            *v_t_hm;
+    int                  M_k;
+    int                  first_head;
+    int                  head_count;
+    const TriPiExecutor *exec;
+} VTransposeBk64Ctx;
+
+static void v_transpose_bk64_task(int tid, int nt, void *arg) {
+    const VTransposeBk64Ctx *c = (const VTransposeBk64Ctx *)arg;
+    const int M_k = c->M_k;
+    if (M_k <= 0 || c->head_count <= 0) return;
+    const int n_kb = (M_k + ANIMA_FA_BK - 1) / ANIMA_FA_BK;
+    const int total_units = c->head_count * n_kb;
+    int u0 = 0, u1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, total_units, 1, &u0, &u1);
+    else { u0 = (tid * total_units) / nt; u1 = ((tid + 1) * total_units) / nt; }
+
+    for (int u = u0; u < u1; u++) {
+        int h = c->first_head + (u / n_kb);
+        int kbi = u % n_kb;
+        int kb = kbi * ANIMA_FA_BK;
+        int cnt = (M_k - kb < ANIMA_FA_BK) ? (M_k - kb) : ANIMA_FA_BK;
+        int cnt4 = (cnt + 3) & ~3;
+        const uint16_t *v_src = c->v_hm + ((size_t)h * (size_t)M_k + (size_t)kb) * ANIMA_HD;
+        uint16_t *vt_dst = c->v_t_hm + ((size_t)h * (size_t)n_kb + (size_t)kbi) * ((size_t)ANIMA_HD * ANIMA_FA_BK);
+        int j0 = 0;
+#if ANIMA_DIT_HAS_NEON
+        for (; j0 + 8 <= cnt; j0 += 8) {
+            for (int d0 = 0; d0 < ANIMA_HD; d0 += 8) {
+                anima_transpose_u16_8x8(v_src + (size_t)j0 * ANIMA_HD + d0, ANIMA_HD,
+                                        vt_dst + (size_t)d0 * ANIMA_FA_BK + j0, ANIMA_FA_BK);
+            }
+        }
+#endif
+        if (j0 < cnt4) {
+            for (int d = 0; d < ANIMA_HD; d++) {
+                for (int j = j0; j < cnt; j++) {
+                    vt_dst[(size_t)d * ANIMA_FA_BK + j] = v_src[(size_t)j * ANIMA_HD + d];
+                }
+                for (int j = cnt; j < cnt4; j++) {
+                    vt_dst[(size_t)d * ANIMA_FA_BK + j] = 0u;
+                }
+            }
+        }
+    }
+}
 
 static inline void anima_u16_tile_to_f32(const uint16_t *src, int cnt, int is_bf16, float dst[][ANIMA_HD]) {
     for (int j = 0; j < cnt; j++) {
@@ -1719,15 +1925,15 @@ static inline void anima_u16_tile_to_f32(const uint16_t *src, int cnt, int is_bf
 }
 
 #define ANIMA_FA_BQ_F32 16
-#define ANIMA_FA_BK     64
 
 /* 2D-blocked FP32 NEON Flash-Attention (BQ=16 queries x BK=64 keys in L1D, 4x4 reg-blocked) */
 static void flash_attn_hm_f32_task(int tid, int nt, void *arg) {
     const FlashAttnHmCtx *c = (const FlashAttnHmCtx *)arg;
     const int nq_panels = (c->M_q + ANIMA_FA_BQ_F32 - 1) / ANIMA_FA_BQ_F32;
     const int total_units = c->head_count * nq_panels;
-    const int u0 = (tid * total_units) / nt;
-    const int u1 = ((tid + 1) * total_units) / nt;
+    int u0 = 0, u1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, total_units, 1, &u0, &u1);
+    else { u0 = (tid * total_units) / nt; u1 = ((tid + 1) * total_units) / nt; }
     const float scale = c->scale;
     const int M_k = c->M_k;
 
@@ -1995,53 +2201,162 @@ static inline void anima_pack_m8_bf16_pairs(const float * restrict x_rows, int r
     }
 }
 
-/* 8x8 uint16 transpose helper for fast V[cnt, 128] -> Vt[128, cnt4] BF16 transpose */
-static inline void anima_transpose_u16_8x8(const uint16_t *src, int src_stride,
-                                           uint16_t *dst, int dst_stride) {
-    uint16x8_t r0 = vld1q_u16(src + 0 * src_stride), r1 = vld1q_u16(src + 1 * src_stride);
-    uint16x8_t r2 = vld1q_u16(src + 2 * src_stride), r3 = vld1q_u16(src + 3 * src_stride);
-    uint16x8_t r4 = vld1q_u16(src + 4 * src_stride), r5 = vld1q_u16(src + 5 * src_stride);
-    uint16x8_t r6 = vld1q_u16(src + 6 * src_stride), r7 = vld1q_u16(src + 7 * src_stride);
+/* Register-clean 8x8 BFMMLA microkernel (0 Q-register spills on GCC 16, 2x fewer X loads) */
+static __attribute__((noinline)) void anima_bfmmla_8rows_m8(
+    const bfloat16_t * restrict wb, int row_stride,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float out[8][8]
+) {
+    const bfloat16_t *w0 = wb + (size_t)0 * (size_t)row_stride;
+    const bfloat16_t *w1 = wb + (size_t)1 * (size_t)row_stride;
+    const bfloat16_t *w2 = wb + (size_t)2 * (size_t)row_stride;
+    const bfloat16_t *w3 = wb + (size_t)3 * (size_t)row_stride;
+    const bfloat16_t *w4 = wb + (size_t)4 * (size_t)row_stride;
+    const bfloat16_t *w5 = wb + (size_t)5 * (size_t)row_stride;
+    const bfloat16_t *w6 = wb + (size_t)6 * (size_t)row_stride;
+    const bfloat16_t *w7 = wb + (size_t)7 * (size_t)row_stride;
 
-    uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
-    uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
-    uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
-    uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
 
-    uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-    uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-    uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
-    uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
-    uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-    uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
-    uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
-    uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+    const bfloat16_t *xp0 = x_pairs;
+    const bfloat16_t *xp1 = (mpairs >= 2) ? (x_pairs + (size_t)1 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp2 = (mpairs >= 3) ? (x_pairs + (size_t)2 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp3 = (mpairs >= 4) ? (x_pairs + (size_t)3 * (size_t)nk4 * 8u) : xp0;
 
-    vst1q_u16(dst + 0 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
-    vst1q_u16(dst + 1 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
-    vst1q_u16(dst + 2 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
-    vst1q_u16(dst + 3 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
-    vst1q_u16(dst + 4 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
-    vst1q_u16(dst + 5 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
-    vst1q_u16(dst + 6 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
-    vst1q_u16(dst + 7 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
+    int g = 0;
+    if (mpairs == 4) {
+        for (; g + 2 <= nk4; g += 2) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0l = vld1q_bf16(xp0 + xo), x0h = vld1q_bf16(xp0 + xo + 8u);
+            bfloat16x8_t x1l = vld1q_bf16(xp1 + xo), x1h = vld1q_bf16(xp1 + xo + 8u);
+            bfloat16x8_t x2l = vld1q_bf16(xp2 + xo), x2h = vld1q_bf16(xp2 + xo + 8u);
+            bfloat16x8_t x3l = vld1q_bf16(xp3 + xo), x3h = vld1q_bf16(xp3 + xo + 8u);
+
+            bfloat16x8_t ra = vld1q_bf16(w0 + wo), rb = vld1q_bf16(w1 + wo);
+            bfloat16x8_t wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            bfloat16x8_t wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c00 = vbfmmlaq_f32(c00, wl, x0l); c00 = vbfmmlaq_f32(c00, wh, x0h);
+            c01 = vbfmmlaq_f32(c01, wl, x1l); c01 = vbfmmlaq_f32(c01, wh, x1h);
+            c02 = vbfmmlaq_f32(c02, wl, x2l); c02 = vbfmmlaq_f32(c02, wh, x2h);
+            c03 = vbfmmlaq_f32(c03, wl, x3l); c03 = vbfmmlaq_f32(c03, wh, x3h);
+
+            ra = vld1q_bf16(w2 + wo); rb = vld1q_bf16(w3 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c10 = vbfmmlaq_f32(c10, wl, x0l); c10 = vbfmmlaq_f32(c10, wh, x0h);
+            c11 = vbfmmlaq_f32(c11, wl, x1l); c11 = vbfmmlaq_f32(c11, wh, x1h);
+            c12 = vbfmmlaq_f32(c12, wl, x2l); c12 = vbfmmlaq_f32(c12, wh, x2h);
+            c13 = vbfmmlaq_f32(c13, wl, x3l); c13 = vbfmmlaq_f32(c13, wh, x3h);
+
+            ra = vld1q_bf16(w4 + wo); rb = vld1q_bf16(w5 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c20 = vbfmmlaq_f32(c20, wl, x0l); c20 = vbfmmlaq_f32(c20, wh, x0h);
+            c21 = vbfmmlaq_f32(c21, wl, x1l); c21 = vbfmmlaq_f32(c21, wh, x1h);
+            c22 = vbfmmlaq_f32(c22, wl, x2l); c22 = vbfmmlaq_f32(c22, wh, x2h);
+            c23 = vbfmmlaq_f32(c23, wl, x3l); c23 = vbfmmlaq_f32(c23, wh, x3h);
+
+            ra = vld1q_bf16(w6 + wo); rb = vld1q_bf16(w7 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c30 = vbfmmlaq_f32(c30, wl, x0l); c30 = vbfmmlaq_f32(c30, wh, x0h);
+            c31 = vbfmmlaq_f32(c31, wl, x1l); c31 = vbfmmlaq_f32(c31, wh, x1h);
+            c32 = vbfmmlaq_f32(c32, wl, x2l); c32 = vbfmmlaq_f32(c32, wh, x2h);
+            c33 = vbfmmlaq_f32(c33, wl, x3l); c33 = vbfmmlaq_f32(c33, wh, x3h);
+            __asm__ volatile("" : "+r"(g));
+        }
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo), x1 = vld1q_bf16(xp1 + xo);
+            bfloat16x8_t x2 = vld1q_bf16(xp2 + xo), x3 = vld1q_bf16(xp3 + xo);
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0); c01 = vbfmmlaq_f32(c01, wp, x1);
+            c02 = vbfmmlaq_f32(c02, wp, x2); c03 = vbfmmlaq_f32(c03, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0); c11 = vbfmmlaq_f32(c11, wp, x1);
+            c12 = vbfmmlaq_f32(c12, wp, x2); c13 = vbfmmlaq_f32(c13, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0); c21 = vbfmmlaq_f32(c21, wp, x1);
+            c22 = vbfmmlaq_f32(c22, wp, x2); c23 = vbfmmlaq_f32(c23, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0); c31 = vbfmmlaq_f32(c31, wp, x1);
+            c32 = vbfmmlaq_f32(c32, wp, x2); c33 = vbfmmlaq_f32(c33, wp, x3);
+        }
+    } else {
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo);
+            bfloat16x8_t x1 = (mpairs >= 2) ? vld1q_bf16(xp1 + xo) : x0;
+            bfloat16x8_t x2 = (mpairs >= 3) ? vld1q_bf16(xp2 + xo) : x0;
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0);
+            if (mpairs >= 2) c01 = vbfmmlaq_f32(c01, wp, x1);
+            if (mpairs >= 3) c02 = vbfmmlaq_f32(c02, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0);
+            if (mpairs >= 2) c11 = vbfmmlaq_f32(c11, wp, x1);
+            if (mpairs >= 3) c12 = vbfmmlaq_f32(c12, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0);
+            if (mpairs >= 2) c21 = vbfmmlaq_f32(c21, wp, x1);
+            if (mpairs >= 3) c22 = vbfmmlaq_f32(c22, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0);
+            if (mpairs >= 2) c31 = vbfmmlaq_f32(c31, wp, x1);
+            if (mpairs >= 3) c32 = vbfmmlaq_f32(c32, wp, x2);
+            __asm__ volatile("" : "+r"(g));
+        }
+    }
+
+    vst1q_f32(out[0],     vcombine_f32(vget_low_f32(c00),  vget_low_f32(c01)));
+    vst1q_f32(out[1],     vcombine_f32(vget_high_f32(c00), vget_high_f32(c01)));
+    vst1q_f32(out[2],     vcombine_f32(vget_low_f32(c10),  vget_low_f32(c11)));
+    vst1q_f32(out[3],     vcombine_f32(vget_high_f32(c10), vget_high_f32(c11)));
+    vst1q_f32(out[4],     vcombine_f32(vget_low_f32(c20),  vget_low_f32(c21)));
+    vst1q_f32(out[5],     vcombine_f32(vget_high_f32(c20), vget_high_f32(c21)));
+    vst1q_f32(out[6],     vcombine_f32(vget_low_f32(c30),  vget_low_f32(c31)));
+    vst1q_f32(out[7],     vcombine_f32(vget_high_f32(c30), vget_high_f32(c31)));
+    if (mpairs >= 3) {
+        vst1q_f32(out[0] + 4, vcombine_f32(vget_low_f32(c02),  vget_low_f32(c03)));
+        vst1q_f32(out[1] + 4, vcombine_f32(vget_high_f32(c02), vget_high_f32(c03)));
+        vst1q_f32(out[2] + 4, vcombine_f32(vget_low_f32(c12),  vget_low_f32(c13)));
+        vst1q_f32(out[3] + 4, vcombine_f32(vget_high_f32(c12), vget_high_f32(c13)));
+        vst1q_f32(out[4] + 4, vcombine_f32(vget_low_f32(c22),  vget_low_f32(c23)));
+        vst1q_f32(out[5] + 4, vcombine_f32(vget_high_f32(c22), vget_high_f32(c23)));
+        vst1q_f32(out[6] + 4, vcombine_f32(vget_low_f32(c32),  vget_low_f32(c33)));
+        vst1q_f32(out[7] + 4, vcombine_f32(vget_high_f32(c32), vget_high_f32(c33)));
+    }
 }
 
-/* 2D-blocked ARMv9.2 BFMMLA Flash-Attention (BQ=32 queries x BK=64 keys, 1.33 TFLOPS ceiling,
- * 8x K/V reuse, FP32 online softmax + FP32 accumulation). */
+static __attribute__((noinline)) void anima_bfmmla_4rows_m8(
+    const bfloat16_t * restrict w0, const bfloat16_t * restrict w1,
+    const bfloat16_t * restrict w2, const bfloat16_t * restrict w3,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float o0[8], float o1[8], float o2[8], float o3[8]
+) {
+    tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs, nk4, mpairs, o0, o1, o2, o3);
+}
+
+/* 2D-blocked ARMv9.2 BFMMLA Flash-Attention (BQ=32 queries x BK=64 keys, 8x8 register-clean BFMMLA,
+ * pre-transposed V_t_hm support, FP32 online softmax + FP32 accumulation). */
 static void flash_attn_hm_bf16_task(int tid, int nt, void *arg) {
     const FlashAttnHmCtx *c = (const FlashAttnHmCtx *)arg;
     const int nq_panels = (c->M_q + ANIMA_FA_BQ_BF16 - 1) / ANIMA_FA_BQ_BF16;
     const int total_units = c->head_count * nq_panels;
-    const int u0 = (tid * total_units) / nt;
-    const int u1 = ((tid + 1) * total_units) / nt;
+    int u0 = 0, u1 = 0;
+    if (c->exec) tripi_executor_split_range(c->exec, tid, nt, total_units, 1, &u0, &u1);
+    else { u0 = (tid * total_units) / nt; u1 = ((tid + 1) * total_units) / nt; }
     const float scale = c->scale;
     const int M_k = c->M_k;
+    const int n_kb = (M_k + ANIMA_FA_BK - 1) / ANIMA_FA_BK;
     const int nk4_hd = ANIMA_HD / 4; /* 32 */
 
     bfloat16_t q_pack[4][4 * 32 * 8]; /* 32 queries x 128 dims = 8 KiB */
     bfloat16_t p_pack[4][4 * 16 * 8]; /* 32 queries x 64 keys  = 4 KiB */
-    bfloat16_t v_t[ANIMA_HD][ANIMA_FA_BK]; /* 128 x 64 BF16 = 16 KiB */
+    bfloat16_t v_t[ANIMA_HD][ANIMA_FA_BK]; /* Fallback only when c->v_t_hm == NULL */
     float scores[ANIMA_FA_BQ_BF16][ANIMA_FA_BK];
     float acc[ANIMA_FA_BQ_BF16][ANIMA_HD];
 
@@ -2067,16 +2382,47 @@ static void flash_attn_hm_bf16_task(int tid, int nt, void *arg) {
 
         const bfloat16_t *kh_base = (const bfloat16_t *)(c->k_hm + (size_t)h * (size_t)M_k * ANIMA_HD);
         const bfloat16_t *vh_base = (const bfloat16_t *)(c->v_hm + (size_t)h * (size_t)M_k * ANIMA_HD);
+        const bfloat16_t *vt_head = c->v_t_hm
+            ? (const bfloat16_t *)(c->v_t_hm + (size_t)h * (size_t)n_kb * ((size_t)ANIMA_HD * ANIMA_FA_BK))
+            : NULL;
 
         for (int kb = 0; kb < M_k; kb += ANIMA_FA_BK) {
+            int kbi = kb / ANIMA_FA_BK;
             int cnt = (M_k - kb < ANIMA_FA_BK) ? (M_k - kb) : ANIMA_FA_BK;
             int cnt4 = (cnt + 3) & ~3;
             int nk4_k = cnt4 / 4;
             float tmax[ANIMA_FA_BQ_BF16];
             for (int qi = 0; qi < mc_panel; qi++) tmax[qi] = -1e30f;
 
-            /* 1. BFMMLA Q @ K^T: each 4-key group reused across all mc_panel <= 32 queries */
-            for (int j = 0; j < cnt; j += 4) {
+            /* 1. 8x8 BFMMLA Q @ K^T: each 8-key slab reused across all mc_panel <= 32 queries */
+            int j = 0;
+            for (; j + 8 <= cnt; j += 8) {
+                const bfloat16_t *kbase = kh_base + (size_t)(kb + j) * ANIMA_HD;
+                for (int bi = 0; bi < n_qblks; bi++) {
+                    float out8[8][8];
+                    anima_bfmmla_8rows_m8(kbase, ANIMA_HD, q_pack[bi], nk4_hd, q_mp[bi], out8);
+                    int qoff = bi * 8;
+                    int qn = q_mc[bi];
+                    for (int qi = 0; qi < qn; qi++) {
+                        float s0 = out8[0][qi] * scale, s1 = out8[1][qi] * scale;
+                        float s2 = out8[2][qi] * scale, s3 = out8[3][qi] * scale;
+                        float s4 = out8[4][qi] * scale, s5 = out8[5][qi] * scale;
+                        float s6 = out8[6][qi] * scale, s7 = out8[7][qi] * scale;
+                        float *sc = scores[qoff + qi] + j;
+                        sc[0] = s0; sc[1] = s1; sc[2] = s2; sc[3] = s3;
+                        sc[4] = s4; sc[5] = s5; sc[6] = s6; sc[7] = s7;
+                        float m01 = (s0 > s1) ? s0 : s1;
+                        float m23 = (s2 > s3) ? s2 : s3;
+                        float m45 = (s4 > s5) ? s4 : s5;
+                        float m67 = (s6 > s7) ? s6 : s7;
+                        float m03 = (m01 > m23) ? m01 : m23;
+                        float m47 = (m45 > m67) ? m45 : m67;
+                        float mx  = (m03 > m47) ? m03 : m47;
+                        if (mx > tmax[qoff + qi]) tmax[qoff + qi] = mx;
+                    }
+                }
+            }
+            for (; j < cnt; j += 4) {
                 int jr = (cnt - j < 4) ? (cnt - j) : 4;
                 const bfloat16_t *k0 = kh_base + (size_t)(kb + j + 0) * ANIMA_HD;
                 const bfloat16_t *k1 = (jr > 1) ? (kh_base + (size_t)(kb + j + 1) * ANIMA_HD) : k0;
@@ -2084,7 +2430,7 @@ static void flash_attn_hm_bf16_task(int tid, int nt, void *arg) {
                 const bfloat16_t *k3 = (jr > 3) ? (kh_base + (size_t)(kb + j + 3) * ANIMA_HD) : k0;
                 for (int bi = 0; bi < n_qblks; bi++) {
                     float o0[8], o1[8], o2[8], o3[8];
-                    tripi_bfmmla_4rows_m8(k0, k1, k2, k3, q_pack[bi], nk4_hd, q_mp[bi], o0, o1, o2, o3);
+                    anima_bfmmla_4rows_m8(k0, k1, k2, k3, q_pack[bi], nk4_hd, q_mp[bi], o0, o1, o2, o3);
                     int qoff = bi * 8;
                     int qn = q_mc[bi];
                     if (jr == 4) {
@@ -2127,60 +2473,64 @@ static void flash_attn_hm_bf16_task(int tid, int nt, void *arg) {
                 m_run[qi] = nm;
 
                 float32x4_t vnm = vdupq_n_f32(nm);
-                int j = 0;
-                for (; j + 4 <= cnt; j += 4) {
-                    float32x4_t w4 = anima_vexpq_f32(vsubq_f32(vld1q_f32(scores[qi] + j), vnm));
-                    vst1q_f32(scores[qi] + j, w4);
+                int jj = 0;
+                for (; jj + 4 <= cnt; jj += 4) {
+                    float32x4_t w4 = anima_vexpq_f32(vsubq_f32(vld1q_f32(scores[qi] + jj), vnm));
+                    vst1q_f32(scores[qi] + jj, w4);
                     l_run[qi] += vaddvq_f32(w4);
                 }
-                for (; j < cnt; j++) {
-                    float w = expf(scores[qi][j] - nm);
-                    scores[qi][j] = w;
+                for (; jj < cnt; jj++) {
+                    float w = expf(scores[qi][jj] - nm);
+                    scores[qi][jj] = w;
                     l_run[qi] += w;
                 }
-                for (; j < cnt4; j++) scores[qi][j] = 0.0f;
+                for (; jj < cnt4; jj++) scores[qi][jj] = 0.0f;
             }
 
-            /* 3. Pack P[mc_panel, cnt4] to BF16 pairs + transpose V[cnt, 128] -> Vt[128, cnt4] */
+            /* 3. Pack P[mc_panel, cnt4] to BF16 pairs + bind pre-transposed V (or fallback transpose) */
             for (int bi = 0; bi < n_qblks; bi++) {
                 anima_pack_m8_bf16_pairs(scores[bi * 8], ANIMA_FA_BK, q_mc[bi], cnt4, p_pack[bi]);
             }
-            const uint16_t *vu_base = (const uint16_t *)(vh_base + (size_t)kb * ANIMA_HD);
-            uint16_t *vt_u16 = (uint16_t *)v_t;
-            int j0 = 0;
-            for (; j0 + 8 <= cnt; j0 += 8) {
-                for (int d0 = 0; d0 < ANIMA_HD; d0 += 8) {
-                    anima_transpose_u16_8x8(vu_base + (size_t)j0 * ANIMA_HD + d0, ANIMA_HD,
-                                            vt_u16 + (size_t)d0 * ANIMA_FA_BK + j0, ANIMA_FA_BK);
-                }
-            }
-            if (j0 < cnt4) {
-                for (int d = 0; d < ANIMA_HD; d++) {
-                    for (int j = j0; j < cnt; j++) {
-                        vt_u16[(size_t)d * ANIMA_FA_BK + j] = vu_base[(size_t)j * ANIMA_HD + d];
-                    }
-                    for (int j = cnt; j < cnt4; j++) {
-                        vt_u16[(size_t)d * ANIMA_FA_BK + j] = 0u;
+            const bfloat16_t *vt_cur;
+            if (vt_head) {
+                vt_cur = vt_head + (size_t)kbi * ((size_t)ANIMA_HD * ANIMA_FA_BK);
+            } else {
+                const uint16_t *vu_base = (const uint16_t *)(vh_base + (size_t)kb * ANIMA_HD);
+                uint16_t *vt_u16 = (uint16_t *)v_t;
+                int j0 = 0;
+                for (; j0 + 8 <= cnt; j0 += 8) {
+                    for (int d0 = 0; d0 < ANIMA_HD; d0 += 8) {
+                        anima_transpose_u16_8x8(vu_base + (size_t)j0 * ANIMA_HD + d0, ANIMA_HD,
+                                                vt_u16 + (size_t)d0 * ANIMA_FA_BK + j0, ANIMA_FA_BK);
                     }
                 }
+                if (j0 < cnt4) {
+                    for (int d = 0; d < ANIMA_HD; d++) {
+                        for (int jj = j0; jj < cnt; jj++) {
+                            vt_u16[(size_t)d * ANIMA_FA_BK + jj] = vu_base[(size_t)jj * ANIMA_HD + d];
+                        }
+                        for (int jj = cnt; jj < cnt4; jj++) {
+                            vt_u16[(size_t)d * ANIMA_FA_BK + jj] = 0u;
+                        }
+                    }
+                }
+                vt_cur = &v_t[0][0];
             }
 
-            /* 4. BFMMLA P @ V: accumulate into FP32 acc[mc_panel][128] */
-            for (int d = 0; d < ANIMA_HD; d += 4) {
-                const bfloat16_t *v0 = v_t[d + 0];
-                const bfloat16_t *v1 = v_t[d + 1];
-                const bfloat16_t *v2 = v_t[d + 2];
-                const bfloat16_t *v3 = v_t[d + 3];
+            /* 4. 8x8 BFMMLA P @ V: accumulate into FP32 acc[mc_panel][128] (128 is multiple of 8) */
+            for (int d = 0; d < ANIMA_HD; d += 8) {
+                const bfloat16_t *vbase = vt_cur + (size_t)d * ANIMA_FA_BK;
                 for (int bi = 0; bi < n_qblks; bi++) {
-                    float o0[8], o1[8], o2[8], o3[8];
-                    tripi_bfmmla_4rows_m8(v0, v1, v2, v3, p_pack[bi], nk4_k, q_mp[bi], o0, o1, o2, o3);
+                    float out8[8][8];
+                    anima_bfmmla_8rows_m8(vbase, ANIMA_FA_BK, p_pack[bi], nk4_k, q_mp[bi], out8);
                     int qoff = bi * 8;
                     int qn = q_mc[bi];
                     for (int qi = 0; qi < qn; qi++) {
-                        acc[qoff + qi][d + 0] += o0[qi];
-                        acc[qoff + qi][d + 1] += o1[qi];
-                        acc[qoff + qi][d + 2] += o2[qi];
-                        acc[qoff + qi][d + 3] += o3[qi];
+                        float *ad = acc[qoff + qi] + d;
+                        ad[0] += out8[0][qi]; ad[1] += out8[1][qi];
+                        ad[2] += out8[2][qi]; ad[3] += out8[3][qi];
+                        ad[4] += out8[4][qi]; ad[5] += out8[5][qi];
+                        ad[6] += out8[6][qi]; ad[7] += out8[7][qi];
                     }
                 }
             }
@@ -2218,14 +2568,16 @@ typedef struct {
     int       b_is_zero[2];
     uint16_t *k_cache[ANIMA_NL][2];
     uint16_t *v_cache[ANIMA_NL][2];
+    uint16_t *vt_cache[ANIMA_NL][2];
 } AnimaCrossKvCache;
 
 static void anima_cross_kv_free(AnimaCrossKvCache *kv) {
     if (!kv) return;
     for (int l = 0; l < ANIMA_NL; l++) {
         for (int b = 0; b < 2; b++) {
-            free(kv->k_cache[l][b]); kv->k_cache[l][b] = NULL;
-            free(kv->v_cache[l][b]); kv->v_cache[l][b] = NULL;
+            free(kv->k_cache[l][b]);  kv->k_cache[l][b]  = NULL;
+            free(kv->v_cache[l][b]);  kv->v_cache[l][b]  = NULL;
+            free(kv->vt_cache[l][b]); kv->vt_cache[l][b] = NULL;
         }
     }
 }
@@ -2300,6 +2652,22 @@ static int anima_cross_kv_build(TriPiAnimaDit *dit, const float *ctx_b0, const f
                 kv->k_cache[l][b], kv->v_cache[l][b], ctx_len, kv->is_bf16
             };
             anima_pool_run(dit->pool, cross_kv_pack_task, &pk);
+#if ANIMA_DIT_HAS_BFMMLA
+            if (kv->is_bf16) {
+                size_t n_kb = ((size_t)ctx_len + (size_t)ANIMA_FA_BK - 1u) / (size_t)ANIMA_FA_BK;
+                kv->vt_cache[l][b] = (uint16_t *)anima_alloc64(n_kb * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
+                if (!kv->vt_cache[l][b]) {
+                    free(tmp_k); free(tmp_v);
+                    anima_cross_kv_free(kv);
+                    return -1;
+                }
+                VTransposeBk64Ctx vtc = {
+                    kv->v_cache[l][b], kv->vt_cache[l][b], ctx_len, 0, ANIMA_NH,
+                    dit->pool ? dit->pool->exec : NULL
+                };
+                anima_pool_run(dit->pool, v_transpose_bk64_task, &vtc);
+            }
+#endif
         }
     }
     free(tmp_k);
@@ -2493,13 +2861,19 @@ TriPiAnimaDit *tripi_anima_dit_open(
         anima_set_err(err_buf, err_cap, "OOM allocating TriPiAnimaDit");
         return NULL;
     }
-    int big_cpus[8] = { 9, 10, 11, 5, 6, 7, 8, 0 };
-    if (tripi_cpu_topo()->valid) {
-        memcpy(big_cpus, tripi_cpu_topo()->workers, 7 * sizeof(int));
-        big_cpus[7] = tripi_cpu_topo()->host;
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    int big_cpus[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    const int *pin_ids = NULL;
+    dit->caller_cpu = -1;
+    if (topo && topo->valid && topo->n_big > 0) {
+        for (int i = 0; i < 8; i++) {
+            big_cpus[i] = (i < topo->n_big) ? topo->big[i] : topo->big[topo->n_big - 1];
+        }
+        pin_ids = big_cpus;
+        dit->caller_cpu = topo->big[0];
     }
     dit->quant_mode = quant_mode;
-    dit->pool = anima_pool_create(8, big_cpus);
+    dit->pool = anima_pool_create(8, pin_ids);
 #if ANIMA_DIT_HAS_BFMMLA
     {
         const char *bf_env = getenv("TRIPI_ANIMA_ATTN_BF16");
@@ -2611,7 +2985,12 @@ TriPiAnimaDit *tripi_anima_dit_open(
     memcpy(lctx.cpu_sz,  cpu_sz,  sizeof(cpu_sz));
     lctx.failed_layer  = -1;
 
-    anima_pool_run(dit->pool, anima_block_load_task, &lctx);
+    {
+        TriPiExecAffGuard aff;
+        tripi_executor_aff_guard_enter(dit->caller_cpu, &aff);
+        anima_pool_run(dit->pool, anima_block_load_task, &lctx);
+        tripi_executor_aff_guard_leave(&aff);
+    }
     if (lctx.failed_layer >= 0) {
         anima_set_err(err_buf, err_cap, "failed loading Anima DiT block %d", lctx.failed_layer);
         tripi_st_close(st);
@@ -2688,7 +3067,7 @@ void tripi_anima_dit_close(TriPiAnimaDit *dit) {
     free(dit->buf_q);    free(dit->buf_k);    free(dit->buf_v);
     free(dit->buf_attn); free(dit->buf_ff);
     free(dit->buf_xq);   free(dit->buf_xs); free(dit->buf_xsum); free(dit->buf_cpu_tmp);
-    free(dit->buf_k_hm); free(dit->buf_v_hm);
+    free(dit->buf_k_hm); free(dit->buf_v_hm); free(dit->buf_v_t_hm);
     free(dit);
 }
 
@@ -2818,13 +3197,15 @@ static int anima_dit_step_internal(
     anima_rmsnorm_vec(t_proj, dit->t_norm_w, ANIMA_H, 1e-6f, emb_t);
     for (int i = 0; i < ANIMA_H; i++) silu_emb_t[i] = emb_t[i] / (1.0f + expf(-emb_t[i]));
 
+    const TriPiExecutor *exec = dit->pool ? dit->pool->exec : NULL;
+
     /* 3. Optional TeaCache check on block 0 modulated input */
     int skip_blocks = 0;
     float *x_in_copy = NULL;
     if (teacache_thresh > 0.0f && tc_prev_mod && tc_prev_res && tc_accum && tc_has_prev) {
         float mod0[3 * ANIMA_H];
         anima_adaln_mod_precomp(silu_emb_t, temb, dit->blocks[0].adaln_sa_w1, dit->blocks[0].adaln_sa_w2, 3 * ANIMA_H, mod0);
-        AdaLnNormCtx nc0 = { dit->buf_x, mod0, mod0 + ANIMA_H, dit->buf_norm, M };
+        AdaLnNormCtx nc0 = { dit->buf_x, mod0, mod0 + ANIMA_H, dit->buf_norm, M, exec };
         anima_pool_run(dit->pool, adaln_norm_task, &nc0);
 
         if (allow_teacache && *tc_has_prev) {
@@ -2869,7 +3250,7 @@ static int anima_dit_step_internal(
 
             /* --- 4a. Self-Attention --- */
             anima_adaln_mod_precomp(silu_emb_t, temb, blk->adaln_sa_w1, blk->adaln_sa_w2, 3 * ANIMA_H, mod);
-            AdaLnNormCtx nc1 = { dit->buf_x, mod, mod + ANIMA_H, dit->buf_norm, tot_tok };
+            AdaLnNormCtx nc1 = { dit->buf_x, mod, mod + ANIMA_H, dit->buf_norm, tot_tok, exec };
             anima_pool_run(dit->pool, adaln_norm_task, &nc1);
 
             double tg0 = anima_now_ms();
@@ -2888,7 +3269,7 @@ static int anima_dit_step_internal(
                 use_gpu_sa ? NULL : dit->buf_k_hm,
                 use_gpu_sa ? NULL : dit->buf_v_hm,
                 dit->use_bf16_attn,
-                B, M
+                B, M, exec
             };
             anima_pool_run(dit->pool, qkv_prep_task, &qp);
 
@@ -2899,8 +3280,17 @@ static int anima_dit_step_internal(
                 if (!use_gpu_sa) {
                     const uint16_t *k_hm_b = dit->buf_k_hm + (size_t)b * (size_t)M * ANIMA_H;
                     const uint16_t *v_hm_b = dit->buf_v_hm + (size_t)b * (size_t)M * ANIMA_H;
+                    const uint16_t *v_t_ptr = NULL;
+#if ANIMA_DIT_HAS_BFMMLA
+                    if (dit->use_bf16_attn && dit->buf_v_t_hm) {
+                        VTransposeBk64Ctx vtc = { v_hm_b, dit->buf_v_t_hm, M, 0, ANIMA_NH, exec };
+                        anima_pool_run(dit->pool, v_transpose_bk64_task, &vtc);
+                        v_t_ptr = dit->buf_v_t_hm;
+                    }
+#endif
                     FlashAttnHmCtx fa = {
-                        qb, k_hm_b, v_hm_b, ob, M, M, 0, ANIMA_NH, dit->use_bf16_attn, attn_scale
+                        qb, k_hm_b, v_hm_b, ob, M, M, 0, ANIMA_NH, dit->use_bf16_attn, attn_scale,
+                        v_t_ptr, exec
                     };
                     anima_run_flash_attn(dit->pool, &fa);
                 } else {
@@ -2925,9 +3315,17 @@ static int anima_dit_step_internal(
                     KvTransposeCtx tc = { kb, vb, dit->buf_k_hm, dit->buf_v_hm, M, dit->use_bf16_attn };
                     anima_pool_run(dit->pool, kv_transpose_hm_task, &tc);
                     if (ANIMA_NH - gpu_heads > 0) {
+                        const uint16_t *v_t_ptr = NULL;
+#if ANIMA_DIT_HAS_BFMMLA
+                        if (dit->use_bf16_attn && dit->buf_v_t_hm) {
+                            VTransposeBk64Ctx vtc = { dit->buf_v_hm, dit->buf_v_t_hm, M, 0, ANIMA_NH - gpu_heads, exec };
+                            anima_pool_run(dit->pool, v_transpose_bk64_task, &vtc);
+                            v_t_ptr = dit->buf_v_t_hm;
+                        }
+#endif
                         FlashAttnHmCtx fa = {
                             qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, 0, ANIMA_NH - gpu_heads,
-                            dit->use_bf16_attn, attn_scale
+                            dit->use_bf16_attn, attn_scale, v_t_ptr, exec
                         };
                         anima_run_flash_attn(dit->pool, &fa);
                     }
@@ -2938,7 +3336,7 @@ static int anima_dit_step_internal(
                             dit->gpu_attn.enabled = 0;
                             FlashAttnHmCtx fa_fb = {
                                 qb, dit->buf_k_hm, dit->buf_v_hm, ob, M, M, (int)gpu_first_head, gpu_heads,
-                                dit->use_bf16_attn, attn_scale
+                                dit->use_bf16_attn, attn_scale, NULL, exec
                             };
                             anima_run_flash_attn(dit->pool, &fa_fb);
                         }
@@ -2954,7 +3352,7 @@ static int anima_dit_step_internal(
             }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
-            GateResCtx gr1 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok };
+            GateResCtx gr1 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok, exec };
             anima_pool_run(dit->pool, gate_res_task, &gr1);
 
             /* --- 4b. Cross-Attention (exact skip of verified all-zero context branches; no CA bias) --- */
@@ -2965,7 +3363,7 @@ static int anima_dit_step_internal(
                 float *ca_attn_ptr = dit->buf_attn + (size_t)ca_tok_off * ANIMA_H;
 
                 anima_adaln_mod_precomp(silu_emb_t, temb, blk->adaln_ca_w1, blk->adaln_ca_w2, 3 * ANIMA_H, mod);
-                AdaLnNormCtx nc2 = { ca_x_ptr, mod, mod + ANIMA_H, ca_norm_ptr, ca_n_tok };
+                AdaLnNormCtx nc2 = { ca_x_ptr, mod, mod + ANIMA_H, ca_norm_ptr, ca_n_tok, exec };
                 anima_pool_run(dit->pool, adaln_norm_task, &nc2);
 
                 tg0 = anima_now_ms();
@@ -2976,7 +3374,7 @@ static int anima_dit_step_internal(
                 if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
                 /* Parallel per-head RMSNorm on cross-attn Q (active branches only) */
-                CaQNormCtx cqn = { ca_q_ptr, blk->ca_q_norm, ca_n_tok };
+                CaQNormCtx cqn = { ca_q_ptr, blk->ca_q_norm, ca_n_tok, exec };
                 anima_pool_run(dit->pool, ca_q_norm_task, &cqn);
 
                 double tc0 = anima_now_ms();
@@ -2986,7 +3384,8 @@ static int anima_dit_step_internal(
                     float       *ob = dit->buf_attn + (size_t)b * (size_t)M * ANIMA_H;
                     FlashAttnHmCtx fa = {
                         qb, kv_cache->k_cache[l][b], kv_cache->v_cache[l][b],
-                        ob, M, kv_cache->ctx_len, 0, ANIMA_NH, kv_cache->is_bf16, attn_scale
+                        ob, M, kv_cache->ctx_len, 0, ANIMA_NH, kv_cache->is_bf16, attn_scale,
+                        kv_cache->vt_cache[l][b], exec
                     };
                     anima_run_flash_attn(dit->pool, &fa);
                 }
@@ -2999,13 +3398,13 @@ static int anima_dit_step_internal(
                 }
                 if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
-                GateResCtx gr2 = { ca_x_ptr, ca_norm_ptr, mod + 2 * ANIMA_H, ca_n_tok };
+                GateResCtx gr2 = { ca_x_ptr, ca_norm_ptr, mod + 2 * ANIMA_H, ca_n_tok, exec };
                 anima_pool_run(dit->pool, gate_res_task, &gr2);
             }
 
             /* --- 4c. MLP (2048 -> 8192 -> 2048, exact vectorized GELU) --- */
             anima_adaln_mod_precomp(silu_emb_t, temb, blk->adaln_ff_w1, blk->adaln_ff_w2, 3 * ANIMA_H, mod);
-            AdaLnNormCtx nc3 = { dit->buf_x, mod, mod + ANIMA_H, dit->buf_norm, tot_tok };
+            AdaLnNormCtx nc3 = { dit->buf_x, mod, mod + ANIMA_H, dit->buf_norm, tot_tok, exec };
             anima_pool_run(dit->pool, adaln_norm_task, &nc3);
 
             tg0 = anima_now_ms();
@@ -3013,7 +3412,7 @@ static int anima_dit_step_internal(
                 free(x_in_copy);
                 return -1;
             }
-            GeluCtx gc = { dit->buf_ff, (size_t)tot_tok * ANIMA_FF };
+            GeluCtx gc = { dit->buf_ff, (size_t)tot_tok * ANIMA_FF, exec };
             anima_pool_run(dit->pool, gelu_exact_task, &gc);
             if (anima_run_linear_npu(dit, l, TRIPI_ANIMA_MAT_MLP2, &blk->mlp_w2, tot_tok, dit->buf_ff, dit->buf_norm, stats) != 0) {
                 free(x_in_copy);
@@ -3021,7 +3420,7 @@ static int anima_dit_step_internal(
             }
             if (stats) stats->gemm_ms += anima_now_ms() - tg0;
 
-            GateResCtx gr3 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok };
+            GateResCtx gr3 = { dit->buf_x, dit->buf_norm, mod + 2 * ANIMA_H, tot_tok, exec };
             anima_pool_run(dit->pool, gate_res_task, &gr3);
         }
 
@@ -3036,7 +3435,7 @@ static int anima_dit_step_internal(
     /* 5. Final layer AdaLN + parallel linear [64, 2048] + parallel Cosmos unpatchify */
     float fmod[2 * ANIMA_H];
     anima_adaln_mod_precomp(silu_emb_t, temb, dit->final_adaln_w1, dit->final_adaln_w2, 2 * ANIMA_H, fmod);
-    AdaLnNormCtx ncf = { dit->buf_x, fmod, fmod + ANIMA_H, dit->buf_norm, tot_tok };
+    AdaLnNormCtx ncf = { dit->buf_x, fmod, fmod + ANIMA_H, dit->buf_norm, tot_tok, exec };
     anima_pool_run(dit->pool, adaln_norm_task, &ncf);
 
     float *proj_out = (float *)anima_alloc64((size_t)tot_tok * 64u * sizeof(float));
@@ -3055,7 +3454,7 @@ static int anima_dit_step_internal(
 /* ============================================================================
  * Public Single-Step Forward & Full Denoising Loop
  * ============================================================================ */
-int tripi_anima_dit_forward(
+static int anima_dit_forward_impl(
     TriPiAnimaDit *dit,
     const float   *latent_in,
     int            batch_size,
@@ -3066,10 +3465,6 @@ int tripi_anima_dit_forward(
     int            ctx_len,
     float         *vel_out
 ) {
-    if (!dit || !latent_in || !vel_out || batch_size < 1 || batch_size > 2 ||
-        lat_h <= 0 || lat_w <= 0 || (lat_h & 1) || (lat_w & 1) || ctx_len <= 0) {
-        return -1;
-    }
     const int M = (lat_h / 2) * (lat_w / 2);
     float *rc = (float *)anima_alloc64((size_t)M * ANIMA_HD * sizeof(float));
     float *rs = (float *)anima_alloc64((size_t)M * ANIMA_HD * sizeof(float));
@@ -3088,6 +3483,29 @@ int tripi_anima_dit_forward(
                                       &kv, rc, rs, vel_out, 0.0f, 0, NULL, NULL, NULL, NULL, NULL);
     anima_cross_kv_free(&kv);
     free(rc); free(rs);
+    return ret;
+}
+
+int tripi_anima_dit_forward(
+    TriPiAnimaDit *dit,
+    const float   *latent_in,
+    int            batch_size,
+    int            lat_h,
+    int            lat_w,
+    float          sigma,
+    const float   *ctx_embeds,
+    int            ctx_len,
+    float         *vel_out
+) {
+    if (!dit || !latent_in || !vel_out || batch_size < 1 || batch_size > 2 ||
+        lat_h <= 0 || lat_w <= 0 || (lat_h & 1) || (lat_w & 1) || ctx_len <= 0) {
+        return -1;
+    }
+    TriPiExecAffGuard aff;
+    tripi_executor_aff_guard_enter(dit->caller_cpu, &aff);
+    int ret = anima_dit_forward_impl(dit, latent_in, batch_size, lat_h, lat_w, sigma,
+                                     ctx_embeds, ctx_len, vel_out);
+    tripi_executor_aff_guard_leave(&aff);
     return ret;
 }
 
@@ -3166,7 +3584,7 @@ void tripi_anima_dit_blend_masked_latent(
     }
 }
 
-int tripi_anima_dit_denoise_ex(
+static int anima_dit_denoise_ex_impl(
     TriPiAnimaDit             *dit,
     const TriPiAnimaDitParams *params,
     const float               *cond_embeds,
@@ -3341,6 +3759,24 @@ int tripi_anima_dit_denoise_ex(
     free(sigmas); free(rc); free(rs); free(lat_batched); free(vel_batched);
     free(eps_img2img); free(x0_prev); free(tc_prev_mod); free(tc_prev_res);
     return 0;
+}
+
+int tripi_anima_dit_denoise_ex(
+    TriPiAnimaDit             *dit,
+    const TriPiAnimaDitParams *params,
+    const float               *cond_embeds,
+    const float               *uncond_embeds,
+    int                        ctx_len,
+    float                     *latents_io,
+    TriPiAnimaDitStats        *stats_out
+) {
+    if (!dit) return -1;
+    TriPiExecAffGuard aff;
+    tripi_executor_aff_guard_enter(dit->caller_cpu, &aff);
+    int ret = anima_dit_denoise_ex_impl(dit, params, cond_embeds, uncond_embeds,
+                                        ctx_len, latents_io, stats_out);
+    tripi_executor_aff_guard_leave(&aff);
+    return ret;
 }
 
 /* ============================================================================

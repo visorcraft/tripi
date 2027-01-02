@@ -154,6 +154,7 @@ typedef struct {
 
 struct TriPiAnimaVae {
     int             n_threads;
+    int             caller_cpu;
     int             base_dim; /* 96 for full AutoencoderKLWan; inferred for tiny test checkpoints */
     bool            has_encoder;
     TriPiExecutor  *exec;
@@ -661,11 +662,18 @@ TriPiAnimaVae *tripi_anima_vae_load_ex(
 
     tripi_st_close(st);
 
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    vae->caller_cpu = (topo && topo->valid) ? topo->big[0] : -1;
     if (vae->n_threads > 1) {
         TriPiExecutorConfig ecfg;
         tripi_executor_config_default(&ecfg);
         ecfg.n_threads  = vae->n_threads;
         ecfg.pin_caller = false;
+        int big_cpus[8];
+        if (topo && topo->valid && vae->n_threads <= 8) {
+            for (int i = 0; i < vae->n_threads; i++) big_cpus[i] = topo->big[i];
+            ecfg.cpu_ids = big_cpus;
+        }
         vae->exec = tripi_executor_create(&ecfg);
     }
     return vae;
@@ -918,12 +926,179 @@ typedef struct {
     int                 in_H;
     int                 in_W;
     int                 out_H;
-    int                 out_W;
-    int                 stride; /* 1 (symmetric pad=1 for 3x3) or 2 (ZeroPad2d(0,1,0,1) for 3x3) */
-    _Atomic int        *oom;
+    int                  out_W;
+    int                  stride; /* 1 (symmetric pad=1 for 3x3) or 2 (ZeroPad2d(0,1,0,1) for 3x3) */
+    _Atomic int         *oom;
+    const TriPiExecutor *exec;
 } AnimaConv2dCtx;
 
 #if AVAE_HAS_BFMMLA
+/* Register-clean 8x8 BFMMLA microkernel (0 Q-register spills on GCC 16, 2x fewer X loads) */
+static __attribute__((noinline)) void avae_bfmmla_8rows_m8(
+    const bfloat16_t * restrict wb, int k_pad,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float out[8][8]
+) {
+    const bfloat16_t *w0 = wb + (size_t)0 * (size_t)k_pad;
+    const bfloat16_t *w1 = wb + (size_t)1 * (size_t)k_pad;
+    const bfloat16_t *w2 = wb + (size_t)2 * (size_t)k_pad;
+    const bfloat16_t *w3 = wb + (size_t)3 * (size_t)k_pad;
+    const bfloat16_t *w4 = wb + (size_t)4 * (size_t)k_pad;
+    const bfloat16_t *w5 = wb + (size_t)5 * (size_t)k_pad;
+    const bfloat16_t *w6 = wb + (size_t)6 * (size_t)k_pad;
+    const bfloat16_t *w7 = wb + (size_t)7 * (size_t)k_pad;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+    const bfloat16_t *xp0 = x_pairs;
+    const bfloat16_t *xp1 = (mpairs >= 2) ? (x_pairs + (size_t)1 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp2 = (mpairs >= 3) ? (x_pairs + (size_t)2 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp3 = (mpairs >= 4) ? (x_pairs + (size_t)3 * (size_t)nk4 * 8u) : xp0;
+
+    int g = 0;
+    if (mpairs == 4) {
+        for (; g + 2 <= nk4; g += 2) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0l = vld1q_bf16(xp0 + xo), x0h = vld1q_bf16(xp0 + xo + 8u);
+            bfloat16x8_t x1l = vld1q_bf16(xp1 + xo), x1h = vld1q_bf16(xp1 + xo + 8u);
+            bfloat16x8_t x2l = vld1q_bf16(xp2 + xo), x2h = vld1q_bf16(xp2 + xo + 8u);
+            bfloat16x8_t x3l = vld1q_bf16(xp3 + xo), x3h = vld1q_bf16(xp3 + xo + 8u);
+
+            bfloat16x8_t ra = vld1q_bf16(w0 + wo), rb = vld1q_bf16(w1 + wo);
+            bfloat16x8_t wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            bfloat16x8_t wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c00 = vbfmmlaq_f32(c00, wl, x0l); c00 = vbfmmlaq_f32(c00, wh, x0h);
+            c01 = vbfmmlaq_f32(c01, wl, x1l); c01 = vbfmmlaq_f32(c01, wh, x1h);
+            c02 = vbfmmlaq_f32(c02, wl, x2l); c02 = vbfmmlaq_f32(c02, wh, x2h);
+            c03 = vbfmmlaq_f32(c03, wl, x3l); c03 = vbfmmlaq_f32(c03, wh, x3h);
+
+            ra = vld1q_bf16(w2 + wo); rb = vld1q_bf16(w3 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c10 = vbfmmlaq_f32(c10, wl, x0l); c10 = vbfmmlaq_f32(c10, wh, x0h);
+            c11 = vbfmmlaq_f32(c11, wl, x1l); c11 = vbfmmlaq_f32(c11, wh, x1h);
+            c12 = vbfmmlaq_f32(c12, wl, x2l); c12 = vbfmmlaq_f32(c12, wh, x2h);
+            c13 = vbfmmlaq_f32(c13, wl, x3l); c13 = vbfmmlaq_f32(c13, wh, x3h);
+
+            ra = vld1q_bf16(w4 + wo); rb = vld1q_bf16(w5 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c20 = vbfmmlaq_f32(c20, wl, x0l); c20 = vbfmmlaq_f32(c20, wh, x0h);
+            c21 = vbfmmlaq_f32(c21, wl, x1l); c21 = vbfmmlaq_f32(c21, wh, x1h);
+            c22 = vbfmmlaq_f32(c22, wl, x2l); c22 = vbfmmlaq_f32(c22, wh, x2h);
+            c23 = vbfmmlaq_f32(c23, wl, x3l); c23 = vbfmmlaq_f32(c23, wh, x3h);
+
+            ra = vld1q_bf16(w6 + wo); rb = vld1q_bf16(w7 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c30 = vbfmmlaq_f32(c30, wl, x0l); c30 = vbfmmlaq_f32(c30, wh, x0h);
+            c31 = vbfmmlaq_f32(c31, wl, x1l); c31 = vbfmmlaq_f32(c31, wh, x1h);
+            c32 = vbfmmlaq_f32(c32, wl, x2l); c32 = vbfmmlaq_f32(c32, wh, x2h);
+            c33 = vbfmmlaq_f32(c33, wl, x3l); c33 = vbfmmlaq_f32(c33, wh, x3h);
+            __asm__ volatile("" : "+r"(g));
+        }
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo), x1 = vld1q_bf16(xp1 + xo);
+            bfloat16x8_t x2 = vld1q_bf16(xp2 + xo), x3 = vld1q_bf16(xp3 + xo);
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0); c01 = vbfmmlaq_f32(c01, wp, x1);
+            c02 = vbfmmlaq_f32(c02, wp, x2); c03 = vbfmmlaq_f32(c03, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0); c11 = vbfmmlaq_f32(c11, wp, x1);
+            c12 = vbfmmlaq_f32(c12, wp, x2); c13 = vbfmmlaq_f32(c13, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0); c21 = vbfmmlaq_f32(c21, wp, x1);
+            c22 = vbfmmlaq_f32(c22, wp, x2); c23 = vbfmmlaq_f32(c23, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0); c31 = vbfmmlaq_f32(c31, wp, x1);
+            c32 = vbfmmlaq_f32(c32, wp, x2); c33 = vbfmmlaq_f32(c33, wp, x3);
+        }
+    } else {
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo);
+            bfloat16x8_t x1 = (mpairs >= 2) ? vld1q_bf16(xp1 + xo) : x0;
+            bfloat16x8_t x2 = (mpairs >= 3) ? vld1q_bf16(xp2 + xo) : x0;
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0);
+            if (mpairs >= 2) c01 = vbfmmlaq_f32(c01, wp, x1);
+            if (mpairs >= 3) c02 = vbfmmlaq_f32(c02, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0);
+            if (mpairs >= 2) c11 = vbfmmlaq_f32(c11, wp, x1);
+            if (mpairs >= 3) c12 = vbfmmlaq_f32(c12, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0);
+            if (mpairs >= 2) c21 = vbfmmlaq_f32(c21, wp, x1);
+            if (mpairs >= 3) c22 = vbfmmlaq_f32(c22, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0);
+            if (mpairs >= 2) c31 = vbfmmlaq_f32(c31, wp, x1);
+            if (mpairs >= 3) c32 = vbfmmlaq_f32(c32, wp, x2);
+            __asm__ volatile("" : "+r"(g));
+        }
+    }
+
+    vst1q_f32(out[0],     vcombine_f32(vget_low_f32(c00),  vget_low_f32(c01)));
+    vst1q_f32(out[1],     vcombine_f32(vget_high_f32(c00), vget_high_f32(c01)));
+    vst1q_f32(out[2],     vcombine_f32(vget_low_f32(c10),  vget_low_f32(c11)));
+    vst1q_f32(out[3],     vcombine_f32(vget_high_f32(c10), vget_high_f32(c11)));
+    vst1q_f32(out[4],     vcombine_f32(vget_low_f32(c20),  vget_low_f32(c21)));
+    vst1q_f32(out[5],     vcombine_f32(vget_high_f32(c20), vget_high_f32(c21)));
+    vst1q_f32(out[6],     vcombine_f32(vget_low_f32(c30),  vget_low_f32(c31)));
+    vst1q_f32(out[7],     vcombine_f32(vget_high_f32(c30), vget_high_f32(c31)));
+    if (mpairs >= 3) {
+        vst1q_f32(out[0] + 4, vcombine_f32(vget_low_f32(c02),  vget_low_f32(c03)));
+        vst1q_f32(out[1] + 4, vcombine_f32(vget_high_f32(c02), vget_high_f32(c03)));
+        vst1q_f32(out[2] + 4, vcombine_f32(vget_low_f32(c12),  vget_low_f32(c13)));
+        vst1q_f32(out[3] + 4, vcombine_f32(vget_high_f32(c12), vget_high_f32(c13)));
+        vst1q_f32(out[4] + 4, vcombine_f32(vget_low_f32(c22),  vget_low_f32(c23)));
+        vst1q_f32(out[5] + 4, vcombine_f32(vget_high_f32(c22), vget_high_f32(c23)));
+        vst1q_f32(out[6] + 4, vcombine_f32(vget_low_f32(c32),  vget_low_f32(c33)));
+        vst1q_f32(out[7] + 4, vcombine_f32(vget_high_f32(c32), vget_high_f32(c33)));
+    }
+}
+
+static __attribute__((noinline)) void avae_bfmmla_4rows_m8(
+    const bfloat16_t * restrict w0, const bfloat16_t * restrict w1,
+    const bfloat16_t * restrict w2, const bfloat16_t * restrict w3,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float o0[8], float o1[8], float o2[8], float o3[8]
+) {
+    tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs, nk4, mpairs, o0, o1, o2, o3);
+}
+
+static inline void avae_transpose_u16_8x8(const uint16_t *src, int src_stride,
+                                          uint16_t *dst, int dst_stride) {
+    uint16x8_t r0 = vld1q_u16(src + 0 * src_stride), r1 = vld1q_u16(src + 1 * src_stride);
+    uint16x8_t r2 = vld1q_u16(src + 2 * src_stride), r3 = vld1q_u16(src + 3 * src_stride);
+    uint16x8_t r4 = vld1q_u16(src + 4 * src_stride), r5 = vld1q_u16(src + 5 * src_stride);
+    uint16x8_t r6 = vld1q_u16(src + 6 * src_stride), r7 = vld1q_u16(src + 7 * src_stride);
+    uint16x8_t t0 = vtrn1q_u16(r0, r1), t1 = vtrn2q_u16(r0, r1);
+    uint16x8_t t2 = vtrn1q_u16(r2, r3), t3 = vtrn2q_u16(r2, r3);
+    uint16x8_t t4 = vtrn1q_u16(r4, r5), t5 = vtrn2q_u16(r4, r5);
+    uint16x8_t t6 = vtrn1q_u16(r6, r7), t7 = vtrn2q_u16(r6, r7);
+    uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+    uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+    uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_u16(t0), vreinterpretq_u32_u16(t2));
+    uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_u16(t1), vreinterpretq_u32_u16(t3));
+    uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+    uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+    uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_u16(t4), vreinterpretq_u32_u16(t6));
+    uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_u16(t5), vreinterpretq_u32_u16(t7));
+    vst1q_u16(dst + 0 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
+    vst1q_u16(dst + 1 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
+    vst1q_u16(dst + 2 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
+    vst1q_u16(dst + 3 * dst_stride, vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
+    vst1q_u16(dst + 4 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u0), vreinterpretq_u64_u32(u4))));
+    vst1q_u16(dst + 5 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u1), vreinterpretq_u64_u32(u5))));
+    vst1q_u16(dst + 6 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u2), vreinterpretq_u64_u32(u6))));
+    vst1q_u16(dst + 7 * dst_stride, vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(u3), vreinterpretq_u64_u32(u7))));
+}
 /* Pack 4 K-rows (each 8 pixels) -> 1 group of mpairs BF16 pairs in x_pairs at group index g */
 static inline void avae_pack_4x8_group(
     const float * restrict r0, const float * restrict r1,
@@ -997,8 +1172,16 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
     const int out_W = t->out_W;
     const size_t in_HW  = (size_t)H * (size_t)W;
     const size_t out_HW = (size_t)out_H * (size_t)out_W;
-    const size_t p_start = (out_HW * (size_t)tid) / (size_t)nt;
-    const size_t p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)nt;
+    size_t p_start, p_end;
+    if (t->exec && out_HW <= (size_t)INT32_MAX) {
+        int lo = 0, hi = 0;
+        tripi_executor_split_range(t->exec, tid, nt, (int)out_HW, 8, &lo, &hi);
+        p_start = (size_t)lo;
+        p_end   = (size_t)hi;
+    } else {
+        p_start = (out_HW * (size_t)tid) / (size_t)nt;
+        p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)nt;
+    }
     if (p_start >= p_end) return;
 
     const int K = c->cin * c->kh * c->kw;
@@ -1192,6 +1375,28 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
         const bfloat16_t *wb = c->w_bf16;
         const float *bias = c->b;
         int oc = 0;
+        for (; oc + 8 <= Cout; oc += 8) {
+            const bfloat16_t *wbase = wb + (size_t)oc * (size_t)k_pad;
+            for (int bi = 0; bi < n_blks; bi++) {
+                size_t p0 = p_tile + (size_t)bi * 8u;
+                int mc = blk_mc[bi];
+                float out8[8][8];
+                avae_bfmmla_8rows_m8(wbase, k_pad,
+                                     x_pairs_all + (size_t)bi * blk_stride,
+                                     nk4, blk_mp[bi], out8);
+                for (int r = 0; r < 8; r++) {
+                    float br = bias[oc + r];
+                    float *yr = t->Y + (size_t)(oc + r) * out_HW + p0;
+                    if (mc == 8) {
+                        float32x4_t vb = vdupq_n_f32(br);
+                        vst1q_f32(yr,     vaddq_f32(vld1q_f32(out8[r]),     vb));
+                        vst1q_f32(yr + 4, vaddq_f32(vld1q_f32(out8[r] + 4), vb));
+                    } else {
+                        for (int m = 0; m < mc; m++) yr[m] = out8[r][m] + br;
+                    }
+                }
+            }
+        }
         for (; oc + 4 <= Cout; oc += 4) {
             const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)k_pad;
             const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)k_pad;
@@ -1204,8 +1409,8 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
                 size_t p0 = p_tile + (size_t)bi * 8u;
                 int mc = blk_mc[bi];
                 float o0[8], o1[8], o2[8], o3[8];
-                tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs_all + (size_t)bi * blk_stride,
-                                      nk4, blk_mp[bi], o0, o1, o2, o3);
+                avae_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs_all + (size_t)bi * blk_stride,
+                                     nk4, blk_mp[bi], o0, o1, o2, o3);
                 float *y0 = t->Y + (size_t)(oc + 0) * out_HW + p0;
                 float *y1 = t->Y + (size_t)(oc + 1) * out_HW + p0;
                 float *y2 = t->Y + (size_t)(oc + 2) * out_HW + p0;
@@ -1236,8 +1441,8 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
                 size_t p0 = p_tile + (size_t)bi * 8u;
                 int mc = blk_mc[bi];
                 float o0[8], o1[8], o2[8], o3[8];
-                tripi_bfmmla_4rows_m8(w0, w1, w2, w0, x_pairs_all + (size_t)bi * blk_stride,
-                                      nk4, blk_mp[bi], o0, o1, o2, o3);
+                avae_bfmmla_4rows_m8(w0, w1, w2, w0, x_pairs_all + (size_t)bi * blk_stride,
+                                     nk4, blk_mp[bi], o0, o1, o2, o3);
                 float *outs[3] = { o0, o1, o2 };
                 for (int r = 0; r < rem; r++) {
                     float br = bias[oc + r];
@@ -1261,8 +1466,16 @@ static void avae_conv2d_worker(int tid, int nt, void *arg) {
     const int out_W = t->out_W;
     const size_t in_HW  = (size_t)H * (size_t)W;
     const size_t out_HW = (size_t)out_H * (size_t)out_W;
-    const size_t p_start = (out_HW * (size_t)tid) / (size_t)nt;
-    const size_t p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)nt;
+    size_t p_start, p_end;
+    if (t->exec && out_HW <= (size_t)INT32_MAX) {
+        int lo = 0, hi = 0;
+        tripi_executor_split_range(t->exec, tid, nt, (int)out_HW, 8, &lo, &hi);
+        p_start = (size_t)lo;
+        p_end   = (size_t)hi;
+    } else {
+        p_start = (out_HW * (size_t)tid) / (size_t)nt;
+        p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)nt;
+    }
     if (p_start >= p_end) return;
 
     const int K = c->cin * c->kh * c->kw;
@@ -1341,7 +1554,7 @@ static int avae_run_conv2d(
 ) {
     size_t HW = (size_t)H * (size_t)W;
     _Atomic int oom = 0;
-    AnimaConv2dCtx ctx = { Y, X, conv, H, W, H, W, 1, &oom };
+    AnimaConv2dCtx ctx = { Y, X, conv, H, W, H, W, 1, &oom, vae ? vae->exec : NULL };
     if (!vae || !vae->exec || vae->n_threads <= 1 || HW < 256u) {
         avae_conv2d_worker(0, 1, &ctx);
     } else {
@@ -1361,7 +1574,7 @@ static int avae_run_conv2d_downsample2x(
     int out_W = W / 2;
     size_t out_HW = (size_t)out_H * (size_t)out_W;
     _Atomic int oom = 0;
-    AnimaConv2dCtx ctx = { Y, X, conv, H, W, out_H, out_W, 2, &oom };
+    AnimaConv2dCtx ctx = { Y, X, conv, H, W, out_H, out_W, 2, &oom, vae ? vae->exec : NULL };
     if (!vae || !vae->exec || vae->n_threads <= 1 || out_HW < 256u) {
         avae_conv2d_worker(0, 1, &ctx);
     } else {
@@ -1560,11 +1773,12 @@ typedef struct {
     const bfloat16_t *K_bf16;
     const bfloat16_t *V_bf16;
 #endif
-    float       *out_chw; /* [C, N] */
-    int          C;
-    size_t       N;
-    float        scale;
-    _Atomic int *oom;
+    float               *out_chw; /* [C, N] */
+    int                  C;
+    size_t               N;
+    float                scale;
+    _Atomic int         *oom;
+    const TriPiExecutor *exec;
 } AvaeMidAttnCtx;
 
 #if AVAE_HAS_BFMMLA
@@ -1602,8 +1816,15 @@ static void avae_mid_attn_bf16_worker(int tid, int nt, void *arg) {
     const int C = a->C;
     const int nk4_c = C / 4;
     const size_t n_panels = (N + AVAE_ATTN_BQ - 1u) / AVAE_ATTN_BQ;
-    const size_t u0 = (n_panels * (size_t)tid) / (size_t)nt;
-    const size_t u1 = (n_panels * (size_t)(tid + 1)) / (size_t)nt;
+    size_t u0, u1;
+    if (a->exec && n_panels <= (size_t)INT32_MAX) {
+        int lo = 0, hi = 0;
+        tripi_executor_split_range(a->exec, tid, nt, (int)n_panels, 1, &lo, &hi);
+        u0 = (size_t)lo; u1 = (size_t)hi;
+    } else {
+        u0 = (n_panels * (size_t)tid) / (size_t)nt;
+        u1 = (n_panels * (size_t)(tid + 1)) / (size_t)nt;
+    }
     if (u0 >= u1) return;
 
     const size_t q_blk_elems = (size_t)4u * (size_t)nk4_c * 8u;
@@ -1651,7 +1872,27 @@ static void avae_mid_attn_bf16_worker(int tid, int nt, void *arg) {
             float tmax[AVAE_ATTN_BQ];
             for (int qi = 0; qi < mc; qi++) tmax[qi] = -1e30f;
 
-            for (int j = 0; j < cnt; j += 4) {
+            int j = 0;
+            for (; j + 8 <= cnt; j += 8) {
+                const bfloat16_t *kbase = a->K_bf16 + (kb + (size_t)j) * (size_t)C;
+                for (int bi = 0; bi < n_qblks; bi++) {
+                    float out8[8][8];
+                    avae_bfmmla_8rows_m8(kbase, C, q_pack + (size_t)bi * q_blk_elems,
+                                         nk4_c, q_mp[bi], out8);
+                    int qoff = bi * 8;
+                    int qn = q_mc[bi];
+                    for (int qi = 0; qi < qn; qi++) {
+                        float mx = tmax[qoff + qi];
+                        for (int r = 0; r < 8; r++) {
+                            float sv = out8[r][qi] * scale;
+                            scores[qoff + qi][j + r] = sv;
+                            if (sv > mx) mx = sv;
+                        }
+                        tmax[qoff + qi] = mx;
+                    }
+                }
+            }
+            for (; j < cnt; j += 4) {
                 int jr = (cnt - j < 4) ? (cnt - j) : 4;
                 const bfloat16_t *k0 = a->K_bf16 + (kb + (size_t)j + 0u) * (size_t)C;
                 const bfloat16_t *k1 = (jr > 1) ? (a->K_bf16 + (kb + (size_t)j + 1u) * (size_t)C) : k0;
@@ -1659,8 +1900,8 @@ static void avae_mid_attn_bf16_worker(int tid, int nt, void *arg) {
                 const bfloat16_t *k3 = (jr > 3) ? (a->K_bf16 + (kb + (size_t)j + 3u) * (size_t)C) : k0;
                 for (int bi = 0; bi < n_qblks; bi++) {
                     float o0[8], o1[8], o2[8], o3[8];
-                    tripi_bfmmla_4rows_m8(k0, k1, k2, k3, q_pack + (size_t)bi * q_blk_elems,
-                                          nk4_c, q_mp[bi], o0, o1, o2, o3);
+                    avae_bfmmla_4rows_m8(k0, k1, k2, k3, q_pack + (size_t)bi * q_blk_elems,
+                                         nk4_c, q_mp[bi], o0, o1, o2, o3);
                     int qoff = bi * 8;
                     int qn = q_mc[bi];
                     float *os[4] = { o0, o1, o2, o3 };
@@ -1705,22 +1946,59 @@ static void avae_mid_attn_bf16_worker(int tid, int nt, void *arg) {
                                   p_pack + (size_t)bi * p_blk_elems);
             }
 
-            const bfloat16_t *vb_base = a->V_bf16 + kb * (size_t)C;
-            for (int d = 0; d < C; d++) {
-                bfloat16_t *vrow = v_t + (size_t)d * AVAE_ATTN_BK;
-                for (int j = 0; j < cnt; j++) vrow[j] = vb_base[(size_t)j * (size_t)C + (size_t)d];
-                for (int j = cnt; j < cnt4; j++) vrow[j] = vcvth_bf16_f32(0.0f);
+            const uint16_t *vu_base = (const uint16_t *)(a->V_bf16 + kb * (size_t)C);
+            uint16_t *vt_u16 = (uint16_t *)v_t;
+            int j0 = 0;
+            for (; j0 + 8 <= cnt; j0 += 8) {
+                int d0 = 0;
+                for (; d0 + 8 <= C; d0 += 8) {
+                    avae_transpose_u16_8x8(vu_base + (size_t)j0 * (size_t)C + d0, C,
+                                           vt_u16 + (size_t)d0 * AVAE_ATTN_BK + j0, AVAE_ATTN_BK);
+                }
+                for (; d0 < C; d0++) {
+                    for (int jj = 0; jj < 8; jj++) {
+                        vt_u16[(size_t)d0 * AVAE_ATTN_BK + (j0 + jj)] = vu_base[(size_t)(j0 + jj) * (size_t)C + (size_t)d0];
+                    }
+                }
+            }
+            if (j0 < cnt4) {
+                for (int d = 0; d < C; d++) {
+                    for (int jj = j0; jj < cnt; jj++) {
+                        vt_u16[(size_t)d * AVAE_ATTN_BK + jj] = vu_base[(size_t)jj * (size_t)C + (size_t)d];
+                    }
+                    for (int jj = cnt; jj < cnt4; jj++) {
+                        vt_u16[(size_t)d * AVAE_ATTN_BK + jj] = 0u;
+                    }
+                }
             }
 
-            for (int d = 0; d < C; d += 4) {
+            int d = 0;
+            for (; d + 8 <= C; d += 8) {
+                const bfloat16_t *vbase = v_t + (size_t)d * AVAE_ATTN_BK;
+                for (int bi = 0; bi < n_qblks; bi++) {
+                    float out8[8][8];
+                    avae_bfmmla_8rows_m8(vbase, AVAE_ATTN_BK, p_pack + (size_t)bi * p_blk_elems,
+                                         nk4_k, q_mp[bi], out8);
+                    int qoff = bi * 8;
+                    int qn = q_mc[bi];
+                    for (int qi = 0; qi < qn; qi++) {
+                        float *arow = acc + (size_t)(qoff + qi) * (size_t)C + d;
+                        arow[0] += out8[0][qi]; arow[1] += out8[1][qi];
+                        arow[2] += out8[2][qi]; arow[3] += out8[3][qi];
+                        arow[4] += out8[4][qi]; arow[5] += out8[5][qi];
+                        arow[6] += out8[6][qi]; arow[7] += out8[7][qi];
+                    }
+                }
+            }
+            for (; d < C; d += 4) {
                 const bfloat16_t *v0 = v_t + (size_t)(d + 0) * AVAE_ATTN_BK;
                 const bfloat16_t *v1 = v_t + (size_t)(d + 1) * AVAE_ATTN_BK;
                 const bfloat16_t *v2 = v_t + (size_t)(d + 2) * AVAE_ATTN_BK;
                 const bfloat16_t *v3 = v_t + (size_t)(d + 3) * AVAE_ATTN_BK;
                 for (int bi = 0; bi < n_qblks; bi++) {
                     float o0[8], o1[8], o2[8], o3[8];
-                    tripi_bfmmla_4rows_m8(v0, v1, v2, v3, p_pack + (size_t)bi * p_blk_elems,
-                                          nk4_k, q_mp[bi], o0, o1, o2, o3);
+                    avae_bfmmla_4rows_m8(v0, v1, v2, v3, p_pack + (size_t)bi * p_blk_elems,
+                                         nk4_k, q_mp[bi], o0, o1, o2, o3);
                     int qoff = bi * 8;
                     int qn = q_mc[bi];
                     for (int qi = 0; qi < qn; qi++) {
@@ -1750,8 +2028,15 @@ static void avae_mid_attn_f32_worker(int tid, int nt, void *arg) {
     const size_t N = a->N;
     const int C = a->C;
     const size_t n_panels = (N + AVAE_ATTN_BQ - 1u) / AVAE_ATTN_BQ;
-    const size_t u0 = (n_panels * (size_t)tid) / (size_t)nt;
-    const size_t u1 = (n_panels * (size_t)(tid + 1)) / (size_t)nt;
+    size_t u0, u1;
+    if (a->exec && n_panels <= (size_t)INT32_MAX) {
+        int lo = 0, hi = 0;
+        tripi_executor_split_range(a->exec, tid, nt, (int)n_panels, 1, &lo, &hi);
+        u0 = (size_t)lo; u1 = (size_t)hi;
+    } else {
+        u0 = (n_panels * (size_t)tid) / (size_t)nt;
+        u1 = (n_panels * (size_t)(tid + 1)) / (size_t)nt;
+    }
     if (u0 >= u1) return;
 
     float *acc = avae_alloc_f32_aligned((size_t)AVAE_ATTN_BQ * (size_t)C);
@@ -1950,6 +2235,7 @@ static float *avae_run_mid_attn(
         actx.out_chw = xn; actx.C = C; actx.N = N;
         actx.scale = 1.0f / sqrtf((float)C);
         actx.oom = &attn_oom;
+        actx.exec = vae ? vae->exec : NULL;
 #if AVAE_HAS_BFMMLA
         if (K_bf16 && V_bf16) {
             if (vae && vae->exec && vae->n_threads > 1 && N >= 32u) {
@@ -2222,7 +2508,7 @@ static float *avae_decode_tiled(
     return full;
 }
 
-int tripi_anima_vae_decode(
+static int avae_decode_impl(
     TriPiAnimaVae *vae,
     const float *latents_16xHxW,
     int lat_h,
@@ -2305,6 +2591,27 @@ int tripi_anima_vae_decode(
 
     free(rgb);
     return 0;
+}
+
+int tripi_anima_vae_decode(
+    TriPiAnimaVae *vae,
+    const float *latents_16xHxW,
+    int lat_h,
+    int lat_w,
+    bool unscale_latents,
+    bool use_tiling,
+    float *out_rgb_f32,
+    uint8_t *out_rgb_u8,
+    char *err,
+    size_t err_cap
+) {
+    TriPiExecAffGuard aff;
+    memset(&aff, 0, sizeof(aff));
+    if (vae && vae->caller_cpu >= 0) tripi_executor_aff_guard_enter(vae->caller_cpu, &aff);
+    int rc = avae_decode_impl(vae, latents_16xHxW, lat_h, lat_w, unscale_latents,
+                              use_tiling, out_rgb_f32, out_rgb_u8, err, err_cap);
+    if (aff.active) tripi_executor_aff_guard_leave(&aff);
+    return rc;
 }
 
 /* =========================================================================
@@ -2500,7 +2807,7 @@ static float *avae_encode_tiled(
     return full;
 }
 
-int tripi_anima_vae_encode(
+static int avae_encode_impl(
     TriPiAnimaVae *vae,
     const float *rgb_chw_f32,
     int height,
@@ -2556,6 +2863,26 @@ int tripi_anima_vae_encode(
 
     free(mu);
     return 0;
+}
+
+int tripi_anima_vae_encode(
+    TriPiAnimaVae *vae,
+    const float *rgb_chw_f32,
+    int height,
+    int width,
+    bool normalize_latents,
+    bool use_tiling,
+    float *out_latents_16xHxW,
+    char *err,
+    size_t err_cap
+) {
+    TriPiExecAffGuard aff;
+    memset(&aff, 0, sizeof(aff));
+    if (vae && vae->caller_cpu >= 0) tripi_executor_aff_guard_enter(vae->caller_cpu, &aff);
+    int rc = avae_encode_impl(vae, rgb_chw_f32, height, width, normalize_latents,
+                              use_tiling, out_latents_16xHxW, err, err_cap);
+    if (aff.active) tripi_executor_aff_guard_leave(&aff);
+    return rc;
 }
 
 int tripi_anima_vae_encode_rgb_u8(

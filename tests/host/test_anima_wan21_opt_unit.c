@@ -218,7 +218,7 @@ int main(void) {
             got[i] = v;
             ref[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
         }
-        GeluCtx gc = { got, N };
+        GeluCtx gc = { got, N, pool->exec };
         anima_pool_run(pool, gelu_exact_task, &gc);
         double md = opt_max_abs(got, ref, N);
         double cs = opt_cos(got, ref, N);
@@ -227,7 +227,7 @@ int main(void) {
 
         /* Extreme negative & positive saturation parity (NEON 4-wide + scalar tail) */
         float ext[9] = { -1e30f, -1e10f, -50.0f, -8.5f, 0.0f, 8.5f, 50.0f, 1e10f, 1e30f };
-        GeluCtx gce = { ext, 9u };
+        GeluCtx gce = { ext, 9u, NULL };
         gelu_exact_task(0, 1, &gce);
         OPT_CHECK(ext[0] == 0.0f && ext[1] == 0.0f && ext[2] == 0.0f && ext[3] == 0.0f &&
                   ext[4] == 0.0f && ext[5] == 8.5f && ext[6] == 50.0f &&
@@ -259,14 +259,14 @@ int main(void) {
         float *q_ref = (float *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(float));
         float *k_ref = (float *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(float));
         float *v_ref = (float *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(float));
-        QkvPrepCtx rctx = { qkv, qn, kn, rc, rs, q_ref, k_ref, v_ref, NULL, NULL, 0, B, M };
+        QkvPrepCtx rctx = { qkv, qn, kn, rc, rs, q_ref, k_ref, v_ref, NULL, NULL, 0, B, M, pool->exec };
         anima_pool_run(pool, qkv_prep_task, &rctx);
 
         for (int as_bf16 = 0; as_bf16 <= 1; as_bf16++) {
             float *q_hm = (float *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(float));
             uint16_t *k_hm = (uint16_t *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(uint16_t));
             uint16_t *v_hm = (uint16_t *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(uint16_t));
-            QkvPrepCtx dctx = { qkv, qn, kn, rc, rs, q_hm, NULL, NULL, k_hm, v_hm, as_bf16, B, M };
+            QkvPrepCtx dctx = { qkv, qn, kn, rc, rs, q_hm, NULL, NULL, k_hm, v_hm, as_bf16, B, M, pool->exec };
             anima_pool_run(pool, qkv_prep_task, &dctx);
 
             uint16_t *k_hm2 = (uint16_t *)anima_alloc64((size_t)(B * M) * ANIMA_H * sizeof(uint16_t));
@@ -319,30 +319,63 @@ int main(void) {
                 k_bf16[i] = opt_f32_to_bf16(kv); v_bf16[i] = opt_f32_to_bf16(vv);
             }
             ref_flash_attn(q, k_fp16, v_fp16, M_q, M_k, 0, scale, ref_f16);
-            FlashAttnHmCtx fa0 = { q, k_fp16, v_fp16, out_f32, M_q, M_k, 0, ANIMA_NH, 0, scale };
+            FlashAttnHmCtx fa0 = { q, k_fp16, v_fp16, out_f32, M_q, M_k, 0, ANIMA_NH, 0, scale, NULL, pool->exec };
             anima_pool_run(pool, flash_attn_hm_f32_task, &fa0);
             double c0 = opt_cos(out_f32, ref_f16, (size_t)M_q * ANIMA_H);
             double m0 = opt_max_abs(out_f32, ref_f16, (size_t)M_q * ANIMA_H);
             OPT_CHECK(c0 >= 0.99999 && m0 < 1e-4, "AnimaDiT: flash_attn_hm_f32_task FP16 parity");
 
             ref_flash_attn(q, k_bf16, v_bf16, M_q, M_k, 1, scale, ref_bf);
-            FlashAttnHmCtx fa1 = { q, k_bf16, v_bf16, out_f32, M_q, M_k, 0, ANIMA_NH, 1, scale };
+            FlashAttnHmCtx fa1 = { q, k_bf16, v_bf16, out_f32, M_q, M_k, 0, ANIMA_NH, 1, scale, NULL, pool->exec };
             anima_pool_run(pool, flash_attn_hm_f32_task, &fa1);
             double c1 = opt_cos(out_f32, ref_bf, (size_t)M_q * ANIMA_H);
             OPT_CHECK(c1 >= 0.99999, "AnimaDiT: flash_attn_hm_f32_task BF16 parity");
 
+            /* Verify pre-transpose v_transpose_bk64_task layout & zero-padding on odd M_k (73, 37, 71) */
+            size_t n_kb = ((size_t)M_k + (size_t)ANIMA_FA_BK - 1u) / (size_t)ANIMA_FA_BK;
+            uint16_t *v_t_hm = (uint16_t *)anima_alloc64(n_kb * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
+            memset(v_t_hm, 0xA5, n_kb * (size_t)ANIMA_FA_BK * ANIMA_H * sizeof(uint16_t));
+            VTransposeBk64Ctx vtc = { v_bf16, v_t_hm, M_k, 0, ANIMA_NH, pool->exec };
+            anima_pool_run(pool, v_transpose_bk64_task, &vtc);
+            bool vt_ok = true;
+            for (int h = 0; h < ANIMA_NH && vt_ok; h++) {
+                for (size_t kbi = 0u; kbi < n_kb && vt_ok; kbi++) {
+                    int kb = (int)kbi * ANIMA_FA_BK;
+                    int cnt = (M_k - kb < ANIMA_FA_BK) ? (M_k - kb) : ANIMA_FA_BK;
+                    int cnt4 = (cnt + 3) & ~3;
+                    const uint16_t *vt_blk = v_t_hm + ((size_t)h * n_kb + kbi) * ((size_t)ANIMA_HD * ANIMA_FA_BK);
+                    for (int d = 0; d < ANIMA_HD && vt_ok; d++) {
+                        for (int j = 0; j < cnt; j++) {
+                            uint16_t exp = v_bf16[((size_t)h * (size_t)M_k + (size_t)(kb + j)) * ANIMA_HD + (size_t)d];
+                            if (vt_blk[(size_t)d * ANIMA_FA_BK + (size_t)j] != exp) vt_ok = false;
+                        }
+                        for (int j = cnt; j < cnt4; j++) {
+                            if (vt_blk[(size_t)d * ANIMA_FA_BK + (size_t)j] != 0u) vt_ok = false;
+                        }
+                    }
+                }
+            }
+            OPT_CHECK(vt_ok, "AnimaDiT: v_transpose_bk64_task transposes V and zeroes cnt..cnt4 tail cleanly");
+
 #if ANIMA_DIT_HAS_BFMMLA
             float *out_bf = (float *)anima_alloc64((size_t)M_q * ANIMA_H * sizeof(float));
-            FlashAttnHmCtx fab = { q, k_bf16, v_bf16, out_bf, M_q, M_k, 0, ANIMA_NH, 1, scale };
+            float *out_bf_vt = (float *)anima_alloc64((size_t)M_q * ANIMA_H * sizeof(float));
+            FlashAttnHmCtx fab = { q, k_bf16, v_bf16, out_bf, M_q, M_k, 0, ANIMA_NH, 1, scale, NULL, pool->exec };
             anima_pool_run(pool, flash_attn_hm_bf16_task, &fab);
             double cb = opt_cos(out_bf, ref_bf, (size_t)M_q * ANIMA_H);
             double mb = opt_max_abs(out_bf, ref_bf, (size_t)M_q * ANIMA_H);
             if (cb < 0.9999) {
                 fprintf(stderr, "AnimaDiT BF16 FA case %d: cos=%.6f max_abs=%.6f\n", ci, cb, mb);
             }
-            OPT_CHECK(cb >= 0.9999 && mb < 5e-2, "AnimaDiT: flash_attn_hm_bf16_task AArch64 BFMMLA parity");
-            free(out_bf);
+            OPT_CHECK(cb >= 0.9999 && mb < 5e-2, "AnimaDiT: flash_attn_hm_bf16_task AArch64 8x8 BFMMLA parity");
+
+            FlashAttnHmCtx fab_vt = { q, k_bf16, v_bf16, out_bf_vt, M_q, M_k, 0, ANIMA_NH, 1, scale, v_t_hm, pool->exec };
+            anima_pool_run(pool, flash_attn_hm_bf16_task, &fab_vt);
+            OPT_CHECK(opt_max_abs(out_bf, out_bf_vt, (size_t)M_q * ANIMA_H) == 0.0,
+                      "AnimaDiT: flash_attn_hm_bf16_task pre-transposed v_t_hm is bit-identical to fallback");
+            free(out_bf); free(out_bf_vt);
 #endif
+            free(v_t_hm);
             free(q); free(k_fp16); free(v_fp16); free(k_bf16); free(v_bf16);
             free(out_f32); free(ref_f16); free(ref_bf);
         }
@@ -894,7 +927,7 @@ int main(void) {
             AvaeMidAttnCtx actx;
             memset(&actx, 0, sizeof(actx));
             actx.Q = Q; actx.K = K; actx.V = V; actx.out_chw = O; actx.C = C; actx.N = N; actx.scale = scale;
-            actx.oom = &attn_oom;
+            actx.oom = &attn_oom; actx.exec = vae.exec;
             tripi_executor_dispatch(vae.exec, avae_mid_attn_f32_worker, &actx);
             OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
                       opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,
@@ -1030,20 +1063,25 @@ int main(void) {
         free(x); free(w); free(b); free(sc); free(sh); free(got); free(ref);
     }
 
-    /* 3. BF16 Linear: K<=2048 M-panel + K>2048 3-level L2-blocked (incl. K=8960 FF-down!) */
+    /* 3. BF16 Linear: single-pass W-outer 8x8 (K<=2048 or M<=64) + 3-level L1D/L2 8x8 (K>2048 & M>64)
+     *    + zero-copy w_borrowed non-free safety */
     {
-        const int cfgs[3][3] = {
-            { 19, 35, 259  }, /* K<=2048, odd K padding, N%4!=0, M%8!=0 */
-            { 35, 37, 4100 }, /* K>2048 3-level (MC=32, NC=32, KC=1024), 5 K-slices */
-            { 17, 35, 8960 }, /* Real Wan21 FF-down K=8960, 9 K-slices! */
+        const int cfgs[5][3] = {
+            { 19, 35, 259  }, /* K<=2048, M<=64, odd K padding, N%4!=0, M%8!=0 */
+            { 73, 37, 259  }, /* K<=2048, M>64, W-outer 8x8 BFMMLA */
+            { 19, 37, 4100 }, /* K>2048, M<=64, single-pass W-outer 8x8 BFMMLA */
+            { 35, 37, 4100 }, /* K>2048, M<=64, N%8=5 tail */
+            { 73, 35, 8960 }, /* K>2048 & M>64: real Wan21 FF-down K=8960 3-level L1D/L2 8x8 BFMMLA! */
         };
-        for (int ci = 0; ci < 3; ci++) {
+        for (int ci = 0; ci < 5; ci++) {
             int M = cfgs[ci][0], N = cfgs[ci][1], K = cfgs[ci][2];
             int k_pad = (K + 3) & ~3;
             WanBf16Linear lin;
             memset(&lin, 0, sizeof(lin));
             lin.out_dim = N; lin.in_dim = K; lin.k_pad = k_pad;
-            lin.w_bf16 = (uint16_t *)w21_alloc64((size_t)N * (size_t)k_pad * sizeof(uint16_t));
+            uint16_t *w_backing = (uint16_t *)w21_alloc64((size_t)N * (size_t)k_pad * sizeof(uint16_t));
+            lin.w_bf16 = w_backing;
+            lin.w_borrowed = (ci == 4); /* Also exercise borrowed mmap-style non-free path */
             lin.b_f32  = (float *)w21_alloc64((size_t)N * sizeof(float));
             float *X   = (float *)w21_alloc64((size_t)M * (size_t)K * sizeof(float));
             float *Y1  = (float *)w21_alloc64((size_t)M * (size_t)N * sizeof(float));
@@ -1052,7 +1090,7 @@ int main(void) {
             for (int n = 0; n < N; n++) {
                 lin.b_f32[n] = opt_det(3200u + (uint64_t)ci, (size_t)n, 0.3f);
                 for (int k = 0; k < K; k++) {
-                    lin.w_bf16[(size_t)n * (size_t)k_pad + (size_t)k] =
+                    w_backing[(size_t)n * (size_t)k_pad + (size_t)k] =
                         opt_f32_to_bf16(opt_det(3300u + (uint64_t)ci, (size_t)n * (size_t)K + (size_t)k, 0.2f));
                 }
             }
@@ -1062,7 +1100,7 @@ int main(void) {
                     double s = (double)lin.b_f32[n];
                     for (int k = 0; k < K; k++) {
                         s += (double)opt_bf16_to_f32(opt_f32_to_bf16(X[(size_t)m * (size_t)K + (size_t)k])) *
-                             (double)opt_bf16_to_f32(lin.w_bf16[(size_t)n * (size_t)k_pad + (size_t)k]);
+                             (double)opt_bf16_to_f32(w_backing[(size_t)n * (size_t)k_pad + (size_t)k]);
                     }
                     Ref[(size_t)m * (size_t)N + (size_t)n] = (float)s;
                 }
@@ -1074,10 +1112,18 @@ int main(void) {
             run_bf16_linear_ws(exec, &lin, X, M, Y1, N, xp, false);
             run_bf16_linear_ws(exec, &lin, X, M, Y2, N, xp, true);
             double cs = opt_cos(Y1, Ref, (size_t)M * (size_t)N);
-            OPT_CHECK(cs >= 0.99995, "Wan21: BF16 linear (incl. K=8960 3-level L2 BFMMLA) matches ref");
+            OPT_CHECK(cs >= 0.99995, "Wan21: BF16 linear (W-outer 8x8 + K=8960 M=73 3-level L1D/L2) matches ref");
             OPT_CHECK(opt_max_abs(Y1, Y2, (size_t)M * (size_t)N) == 0.0,
                       "Wan21: x_already_packed reuse is bit-identical");
-            free(xp); bf16_linear_free(&lin); free(X); free(Y1); free(Y2); free(Ref);
+            free(xp);
+            bf16_linear_free(&lin);
+            if (ci == 4) {
+                /* Must still be readable after bf16_linear_free when w_borrowed=true! */
+                OPT_CHECK(w_backing[0] == w_backing[0] && lin.w_bf16 == NULL && !lin.w_borrowed,
+                          "Wan21: bf16_linear_free does not free borrowed weight buffer");
+                free(w_backing);
+            }
+            free(X); free(Y1); free(Y2); free(Ref);
         }
     }
 
@@ -1160,7 +1206,7 @@ int main(void) {
                 for (int j = 0; j < seq; j++)
                     bkt[i * seq + j] = umt5_rel_pos_bucket(j - i, nbkt, 128);
             _Atomic int attn_oom = 0;
-            W21Umt5AttnCtx ac = { Q, K, V, rb, bkt, O, seq, nh, dkv, inner, &attn_oom };
+            W21Umt5AttnCtx ac = { Q, K, V, rb, bkt, O, seq, nh, dkv, inner, &attn_oom, exec };
             tripi_executor_dispatch(exec, w21_umt5_attn_task, &ac);
             OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0,
                       "Wan21: w21_umt5_attn_task oom flag stays 0");
@@ -1405,7 +1451,7 @@ int main(void) {
                 free(sc);
             }
             _Atomic int attn_oom = 0;
-            WvaeMidAttnCtx actx = { Q, K, V, O, C, N, scale, &attn_oom };
+            WvaeMidAttnCtx actx = { Q, K, V, O, C, N, scale, &attn_oom, exec };
             tripi_executor_dispatch(exec, wvae_mid_attn_f32_task, &actx);
             OPT_CHECK(atomic_load_explicit(&attn_oom, memory_order_relaxed) == 0 &&
                       opt_cos(O, R, N * (size_t)C) >= 0.99999 && opt_max_abs(O, R, N * (size_t)C) < 1e-4,

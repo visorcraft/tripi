@@ -1125,6 +1125,145 @@ static inline float dot_f32_bf16(const float *a, const uint16_t *b, int K) {
 }
 
 #if ANIMA_TEXT_HAS_BFMMLA
+/* Register-clean 8x8 BFMMLA microkernel (0 Q-register spills on GCC 16, 2x fewer X loads) */
+static __attribute__((noinline)) void atxt_bfmmla_8rows_m8(
+    const bfloat16_t * restrict wb, int K,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float out[8][8]
+) {
+    const bfloat16_t *w0 = wb + (size_t)0 * (size_t)K;
+    const bfloat16_t *w1 = wb + (size_t)1 * (size_t)K;
+    const bfloat16_t *w2 = wb + (size_t)2 * (size_t)K;
+    const bfloat16_t *w3 = wb + (size_t)3 * (size_t)K;
+    const bfloat16_t *w4 = wb + (size_t)4 * (size_t)K;
+    const bfloat16_t *w5 = wb + (size_t)5 * (size_t)K;
+    const bfloat16_t *w6 = wb + (size_t)6 * (size_t)K;
+    const bfloat16_t *w7 = wb + (size_t)7 * (size_t)K;
+
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+
+    const bfloat16_t *xp0 = x_pairs;
+    const bfloat16_t *xp1 = (mpairs >= 2) ? (x_pairs + (size_t)1 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp2 = (mpairs >= 3) ? (x_pairs + (size_t)2 * (size_t)nk4 * 8u) : xp0;
+    const bfloat16_t *xp3 = (mpairs >= 4) ? (x_pairs + (size_t)3 * (size_t)nk4 * 8u) : xp0;
+
+    int g = 0;
+    if (mpairs == 4) {
+        for (; g + 2 <= nk4; g += 2) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0l = vld1q_bf16(xp0 + xo), x0h = vld1q_bf16(xp0 + xo + 8u);
+            bfloat16x8_t x1l = vld1q_bf16(xp1 + xo), x1h = vld1q_bf16(xp1 + xo + 8u);
+            bfloat16x8_t x2l = vld1q_bf16(xp2 + xo), x2h = vld1q_bf16(xp2 + xo + 8u);
+            bfloat16x8_t x3l = vld1q_bf16(xp3 + xo), x3h = vld1q_bf16(xp3 + xo + 8u);
+
+            bfloat16x8_t ra = vld1q_bf16(w0 + wo), rb = vld1q_bf16(w1 + wo);
+            bfloat16x8_t wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            bfloat16x8_t wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c00 = vbfmmlaq_f32(c00, wl, x0l); c00 = vbfmmlaq_f32(c00, wh, x0h);
+            c01 = vbfmmlaq_f32(c01, wl, x1l); c01 = vbfmmlaq_f32(c01, wh, x1h);
+            c02 = vbfmmlaq_f32(c02, wl, x2l); c02 = vbfmmlaq_f32(c02, wh, x2h);
+            c03 = vbfmmlaq_f32(c03, wl, x3l); c03 = vbfmmlaq_f32(c03, wh, x3h);
+
+            ra = vld1q_bf16(w2 + wo); rb = vld1q_bf16(w3 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c10 = vbfmmlaq_f32(c10, wl, x0l); c10 = vbfmmlaq_f32(c10, wh, x0h);
+            c11 = vbfmmlaq_f32(c11, wl, x1l); c11 = vbfmmlaq_f32(c11, wh, x1h);
+            c12 = vbfmmlaq_f32(c12, wl, x2l); c12 = vbfmmlaq_f32(c12, wh, x2h);
+            c13 = vbfmmlaq_f32(c13, wl, x3l); c13 = vbfmmlaq_f32(c13, wh, x3h);
+
+            ra = vld1q_bf16(w4 + wo); rb = vld1q_bf16(w5 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c20 = vbfmmlaq_f32(c20, wl, x0l); c20 = vbfmmlaq_f32(c20, wh, x0h);
+            c21 = vbfmmlaq_f32(c21, wl, x1l); c21 = vbfmmlaq_f32(c21, wh, x1h);
+            c22 = vbfmmlaq_f32(c22, wl, x2l); c22 = vbfmmlaq_f32(c22, wh, x2h);
+            c23 = vbfmmlaq_f32(c23, wl, x3l); c23 = vbfmmlaq_f32(c23, wh, x3h);
+
+            ra = vld1q_bf16(w6 + wo); rb = vld1q_bf16(w7 + wo);
+            wl = vcombine_bf16(vget_low_bf16(ra), vget_low_bf16(rb));
+            wh = vcombine_bf16(vget_high_bf16(ra), vget_high_bf16(rb));
+            c30 = vbfmmlaq_f32(c30, wl, x0l); c30 = vbfmmlaq_f32(c30, wh, x0h);
+            c31 = vbfmmlaq_f32(c31, wl, x1l); c31 = vbfmmlaq_f32(c31, wh, x1h);
+            c32 = vbfmmlaq_f32(c32, wl, x2l); c32 = vbfmmlaq_f32(c32, wh, x2h);
+            c33 = vbfmmlaq_f32(c33, wl, x3l); c33 = vbfmmlaq_f32(c33, wh, x3h);
+            __asm__ volatile("" : "+r"(g));
+        }
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo), x1 = vld1q_bf16(xp1 + xo);
+            bfloat16x8_t x2 = vld1q_bf16(xp2 + xo), x3 = vld1q_bf16(xp3 + xo);
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0); c01 = vbfmmlaq_f32(c01, wp, x1);
+            c02 = vbfmmlaq_f32(c02, wp, x2); c03 = vbfmmlaq_f32(c03, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0); c11 = vbfmmlaq_f32(c11, wp, x1);
+            c12 = vbfmmlaq_f32(c12, wp, x2); c13 = vbfmmlaq_f32(c13, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0); c21 = vbfmmlaq_f32(c21, wp, x1);
+            c22 = vbfmmlaq_f32(c22, wp, x2); c23 = vbfmmlaq_f32(c23, wp, x3);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0); c31 = vbfmmlaq_f32(c31, wp, x1);
+            c32 = vbfmmlaq_f32(c32, wp, x2); c33 = vbfmmlaq_f32(c33, wp, x3);
+        }
+    } else {
+        for (; g < nk4; g++) {
+            size_t xo = (size_t)g * 8u, wo = (size_t)g * 4u;
+            bfloat16x8_t x0 = vld1q_bf16(xp0 + xo);
+            bfloat16x8_t x1 = (mpairs >= 2) ? vld1q_bf16(xp1 + xo) : x0;
+            bfloat16x8_t x2 = (mpairs >= 3) ? vld1q_bf16(xp2 + xo) : x0;
+            bfloat16x8_t wp = vcombine_bf16(vld1_bf16(w0 + wo), vld1_bf16(w1 + wo));
+            c00 = vbfmmlaq_f32(c00, wp, x0);
+            if (mpairs >= 2) c01 = vbfmmlaq_f32(c01, wp, x1);
+            if (mpairs >= 3) c02 = vbfmmlaq_f32(c02, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w2 + wo), vld1_bf16(w3 + wo));
+            c10 = vbfmmlaq_f32(c10, wp, x0);
+            if (mpairs >= 2) c11 = vbfmmlaq_f32(c11, wp, x1);
+            if (mpairs >= 3) c12 = vbfmmlaq_f32(c12, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w4 + wo), vld1_bf16(w5 + wo));
+            c20 = vbfmmlaq_f32(c20, wp, x0);
+            if (mpairs >= 2) c21 = vbfmmlaq_f32(c21, wp, x1);
+            if (mpairs >= 3) c22 = vbfmmlaq_f32(c22, wp, x2);
+            wp = vcombine_bf16(vld1_bf16(w6 + wo), vld1_bf16(w7 + wo));
+            c30 = vbfmmlaq_f32(c30, wp, x0);
+            if (mpairs >= 2) c31 = vbfmmlaq_f32(c31, wp, x1);
+            if (mpairs >= 3) c32 = vbfmmlaq_f32(c32, wp, x2);
+            __asm__ volatile("" : "+r"(g));
+        }
+    }
+
+    vst1q_f32(out[0],     vcombine_f32(vget_low_f32(c00),  vget_low_f32(c01)));
+    vst1q_f32(out[1],     vcombine_f32(vget_high_f32(c00), vget_high_f32(c01)));
+    vst1q_f32(out[2],     vcombine_f32(vget_low_f32(c10),  vget_low_f32(c11)));
+    vst1q_f32(out[3],     vcombine_f32(vget_high_f32(c10), vget_high_f32(c11)));
+    vst1q_f32(out[4],     vcombine_f32(vget_low_f32(c20),  vget_low_f32(c21)));
+    vst1q_f32(out[5],     vcombine_f32(vget_high_f32(c20), vget_high_f32(c21)));
+    vst1q_f32(out[6],     vcombine_f32(vget_low_f32(c30),  vget_low_f32(c31)));
+    vst1q_f32(out[7],     vcombine_f32(vget_high_f32(c30), vget_high_f32(c31)));
+    if (mpairs >= 3) {
+        vst1q_f32(out[0] + 4, vcombine_f32(vget_low_f32(c02),  vget_low_f32(c03)));
+        vst1q_f32(out[1] + 4, vcombine_f32(vget_high_f32(c02), vget_high_f32(c03)));
+        vst1q_f32(out[2] + 4, vcombine_f32(vget_low_f32(c12),  vget_low_f32(c13)));
+        vst1q_f32(out[3] + 4, vcombine_f32(vget_high_f32(c12), vget_high_f32(c13)));
+        vst1q_f32(out[4] + 4, vcombine_f32(vget_low_f32(c22),  vget_low_f32(c23)));
+        vst1q_f32(out[5] + 4, vcombine_f32(vget_high_f32(c22), vget_high_f32(c23)));
+        vst1q_f32(out[6] + 4, vcombine_f32(vget_low_f32(c32),  vget_low_f32(c33)));
+        vst1q_f32(out[7] + 4, vcombine_f32(vget_high_f32(c32), vget_high_f32(c33)));
+    }
+}
+
+static __attribute__((noinline)) void atxt_bfmmla_4rows_m8(
+    const bfloat16_t * restrict w0, const bfloat16_t * restrict w1,
+    const bfloat16_t * restrict w2, const bfloat16_t * restrict w3,
+    const bfloat16_t * restrict x_pairs, int nk4, int mpairs,
+    float o0[8], float o1[8], float o2[8], float o3[8]
+) {
+    tripi_bfmmla_4rows_m8(w0, w1, w2, w3, x_pairs, nk4, mpairs, o0, o1, o2, o3);
+}
+
 typedef struct {
     const float *X;
     bfloat16_t  *x_packed;
@@ -1177,19 +1316,21 @@ typedef struct {
     const uint16_t *W_bf16; /* [N, K] */
     const uint16_t *B_bf16; /* [N] or NULL */
     float          *Y;      /* [M, N] */
-    int             M;
-    int             N;
-    int             K;
+    int                  M;
+    int                  N;
+    int                  K;
+    const TriPiExecutor *exec;
 #if ANIMA_TEXT_HAS_BFMMLA
-    const bfloat16_t *x_packed;
-    int               n_blks;
+    const bfloat16_t    *x_packed;
+    int                  n_blks;
 #endif
 } Bf16GemmCtx;
 
 static void bf16_gemm_exec_worker(int tid, int nt, void *arg) {
     const Bf16GemmCtx *t = (const Bf16GemmCtx *)arg;
-    const int n_start = (t->N * tid) / nt;
-    const int n_end   = (t->N * (tid + 1)) / nt;
+    int n_start = 0, n_end = 0;
+    if (t->exec) tripi_executor_split_range(t->exec, tid, nt, t->N, 8, &n_start, &n_end);
+    else { n_start = (t->N * tid) / nt; n_end = (t->N * (tid + 1)) / nt; }
     if (n_start >= n_end) return;
 
 #if ANIMA_TEXT_HAS_BFMMLA
@@ -1197,54 +1338,77 @@ static void bf16_gemm_exec_worker(int tid, int nt, void *arg) {
         const int nk4 = t->K / 4;
         const size_t blk_stride = (size_t)4u * (size_t)nk4 * 8u;
         const bfloat16_t *wb = (const bfloat16_t *)t->W_bf16;
-        /* M-panel blocking (MC_BLKS=4 -> 32 tokens <= 256 KiB packed X in private L2) */
-        const int mc_blks = (t->K > 2048) ? 4 : 8;
-        for (int bi0 = 0; bi0 < t->n_blks; bi0 += mc_blks) {
-            int bi_end = (bi0 + mc_blks < t->n_blks) ? (bi0 + mc_blks) : t->n_blks;
-            int oc = n_start;
-            for (; oc + 4 <= n_end; oc += 4) {
-                const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)t->K;
-                const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)t->K;
-                const bfloat16_t *w2 = wb + (size_t)(oc + 2) * (size_t)t->K;
-                const bfloat16_t *w3 = wb + (size_t)(oc + 3) * (size_t)t->K;
-                float b0 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 0]) : 0.0f;
-                float b1 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 1]) : 0.0f;
-                float b2 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 2]) : 0.0f;
-                float b3 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 3]) : 0.0f;
-                for (int bi = bi0; bi < bi_end; bi++) {
-                    int m0 = bi * 8;
-                    int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
-                    int mpairs = (mc + 1) / 2;
-                    float o0[8], o1[8], o2[8], o3[8];
-                    tripi_bfmmla_4rows_m8(w0, w1, w2, w3,
-                                          t->x_packed + (size_t)bi * blk_stride,
-                                          nk4, mpairs, o0, o1, o2, o3);
-                    for (int m = 0; m < mc; m++) {
-                        float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
-                        ym[0] = o0[m] + b0; ym[1] = o1[m] + b1;
-                        ym[2] = o2[m] + b2; ym[3] = o3[m] + b3;
-                    }
+        /* W-outer 8x8 BFMMLA: reads every weight byte from DRAM ONCE while sweeping all M blocks */
+        int oc = n_start;
+        for (; oc + 8 <= n_end; oc += 8) {
+            const bfloat16_t *wbase = wb + (size_t)oc * (size_t)t->K;
+            float b0 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 0]) : 0.0f;
+            float b1 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 1]) : 0.0f;
+            float b2 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 2]) : 0.0f;
+            float b3 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 3]) : 0.0f;
+            float b4 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 4]) : 0.0f;
+            float b5 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 5]) : 0.0f;
+            float b6 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 6]) : 0.0f;
+            float b7 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 7]) : 0.0f;
+            for (int bi = 0; bi < t->n_blks; bi++) {
+                int m0 = bi * 8;
+                int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
+                int mpairs = (mc + 1) / 2;
+                float out8[8][8];
+                atxt_bfmmla_8rows_m8(wbase, t->K,
+                                     t->x_packed + (size_t)bi * blk_stride,
+                                     nk4, mpairs, out8);
+                for (int m = 0; m < mc; m++) {
+                    float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
+                    ym[0] = out8[0][m] + b0; ym[1] = out8[1][m] + b1;
+                    ym[2] = out8[2][m] + b2; ym[3] = out8[3][m] + b3;
+                    ym[4] = out8[4][m] + b4; ym[5] = out8[5][m] + b5;
+                    ym[6] = out8[6][m] + b6; ym[7] = out8[7][m] + b7;
                 }
             }
-            if (oc < n_end) {
-                int rem = n_end - oc;
-                const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)t->K;
-                const bfloat16_t *w1 = (rem > 1) ? wb + (size_t)(oc + 1) * (size_t)t->K : w0;
-                const bfloat16_t *w2 = (rem > 2) ? wb + (size_t)(oc + 2) * (size_t)t->K : w0;
-                for (int bi = bi0; bi < bi_end; bi++) {
-                    int m0 = bi * 8;
-                    int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
-                    int mpairs = (mc + 1) / 2;
-                    float o0[8], o1[8], o2[8], o3[8];
-                    tripi_bfmmla_4rows_m8(w0, w1, w2, w0,
-                                          t->x_packed + (size_t)bi * blk_stride,
-                                          nk4, mpairs, o0, o1, o2, o3);
-                    float *outs[3] = { o0, o1, o2 };
-                    for (int m = 0; m < mc; m++) {
-                        float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
-                        for (int r = 0; r < rem; r++) {
-                            ym[r] = outs[r][m] + (t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + r]) : 0.0f);
-                        }
+        }
+        for (; oc + 4 <= n_end; oc += 4) {
+            const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)t->K;
+            const bfloat16_t *w1 = wb + (size_t)(oc + 1) * (size_t)t->K;
+            const bfloat16_t *w2 = wb + (size_t)(oc + 2) * (size_t)t->K;
+            const bfloat16_t *w3 = wb + (size_t)(oc + 3) * (size_t)t->K;
+            float b0 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 0]) : 0.0f;
+            float b1 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 1]) : 0.0f;
+            float b2 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 2]) : 0.0f;
+            float b3 = t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + 3]) : 0.0f;
+            for (int bi = 0; bi < t->n_blks; bi++) {
+                int m0 = bi * 8;
+                int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
+                int mpairs = (mc + 1) / 2;
+                float o0[8], o1[8], o2[8], o3[8];
+                atxt_bfmmla_4rows_m8(w0, w1, w2, w3,
+                                     t->x_packed + (size_t)bi * blk_stride,
+                                     nk4, mpairs, o0, o1, o2, o3);
+                for (int m = 0; m < mc; m++) {
+                    float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
+                    ym[0] = o0[m] + b0; ym[1] = o1[m] + b1;
+                    ym[2] = o2[m] + b2; ym[3] = o3[m] + b3;
+                }
+            }
+        }
+        if (oc < n_end) {
+            int rem = n_end - oc;
+            const bfloat16_t *w0 = wb + (size_t)(oc + 0) * (size_t)t->K;
+            const bfloat16_t *w1 = (rem > 1) ? wb + (size_t)(oc + 1) * (size_t)t->K : w0;
+            const bfloat16_t *w2 = (rem > 2) ? wb + (size_t)(oc + 2) * (size_t)t->K : w0;
+            for (int bi = 0; bi < t->n_blks; bi++) {
+                int m0 = bi * 8;
+                int mc = (t->M - m0 < 8) ? (t->M - m0) : 8;
+                int mpairs = (mc + 1) / 2;
+                float o0[8], o1[8], o2[8], o3[8];
+                atxt_bfmmla_4rows_m8(w0, w1, w2, w0,
+                                     t->x_packed + (size_t)bi * blk_stride,
+                                     nk4, mpairs, o0, o1, o2, o3);
+                float *outs[3] = { o0, o1, o2 };
+                for (int m = 0; m < mc; m++) {
+                    float *ym = t->Y + (size_t)(m0 + m) * (size_t)t->N + oc;
+                    for (int r = 0; r < rem; r++) {
+                        ym[r] = outs[r][m] + (t->B_bf16 ? bf16_to_f32(t->B_bf16[oc + r]) : 0.0f);
                     }
                 }
             }
@@ -1317,6 +1481,7 @@ static void linear_f32_bf16w_prepacked(
     ctx.M      = M;
     ctx.N      = N;
     ctx.K      = K;
+    ctx.exec   = exec;
 #if ANIMA_TEXT_HAS_BFMMLA
     ctx.x_packed = (const bfloat16_t *)x_packed;
     ctx.n_blks   = (M + 7) / 8;
@@ -1594,6 +1759,7 @@ typedef struct {
 
 struct TriPiAnimaTextEncoder {
     int               n_threads;
+    int               caller_cpu;
     TriPiExecutor    *exec;
     TriPiHfTokenizer *qwen_tok;
     TriPiHfTokenizer *t5_tok;
@@ -1650,23 +1816,22 @@ TriPiAnimaTextEncoder *tripi_anima_text_load(
     TriPiAnimaTextEncoder *enc = (TriPiAnimaTextEncoder *)calloc(1, sizeof(*enc));
     if (!enc) return NULL;
 
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
     if (n_threads <= 0) {
-        const TriPiCpuTopo *topo = tripi_cpu_topo();
         enc->n_threads = (topo && topo->valid) ? 8 : 4;
     } else {
         enc->n_threads = n_threads;
     }
     if (enc->n_threads > TRIPI_EXEC_MAX_THREADS) enc->n_threads = TRIPI_EXEC_MAX_THREADS;
+    enc->caller_cpu = (topo && topo->valid) ? topo->big[0] : -1;
     if (enc->n_threads > 1) {
         TriPiExecutorConfig ecfg;
         tripi_executor_config_default(&ecfg);
         ecfg.n_threads  = enc->n_threads;
         ecfg.pin_caller = false;
         int big_cpus[8];
-        const TriPiCpuTopo *topo = tripi_cpu_topo();
         if (topo && topo->valid && enc->n_threads <= 8) {
-            memcpy(big_cpus, topo->workers, 7 * sizeof(int));
-            big_cpus[7] = topo->host;
+            for (int i = 0; i < enc->n_threads; i++) big_cpus[i] = topo->big[i];
             ecfg.cpu_ids = big_cpus;
         }
         enc->exec = tripi_executor_create(&ecfg);
@@ -2115,7 +2280,7 @@ static bool is_blank_prompt(const char *s) {
     return true;
 }
 
-int tripi_anima_text_encode(
+static int atxt_encode_impl(
     TriPiAnimaTextEncoder *enc,
     const char *prompt,
     float *out_embeds_512x1024,
@@ -2173,4 +2338,20 @@ int tripi_anima_text_encode(
     }
     if (out_n_tokens) *out_n_tokens = nt;
     return 0;
+}
+
+int tripi_anima_text_encode(
+    TriPiAnimaTextEncoder *enc,
+    const char *prompt,
+    float *out_embeds_512x1024,
+    int *out_n_tokens,
+    char *err,
+    size_t err_cap
+) {
+    TriPiExecAffGuard aff;
+    memset(&aff, 0, sizeof(aff));
+    if (enc && enc->caller_cpu >= 0) tripi_executor_aff_guard_enter(enc->caller_cpu, &aff);
+    int rc = atxt_encode_impl(enc, prompt, out_embeds_512x1024, out_n_tokens, err, err_cap);
+    if (aff.active) tripi_executor_aff_guard_leave(&aff);
+    return rc;
 }
