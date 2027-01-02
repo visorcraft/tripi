@@ -206,6 +206,13 @@ int tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out) {
         free(rt);
         return TRIPI_ENOMEM;
     }
+    {
+        /* Disable per-slice clock_gettime telemetry on the hot inference path unless
+         * explicitly requested via TRIPI_EXEC_PROFILE=1. */
+        const char *prof_env = getenv("TRIPI_EXEC_PROFILE");
+        bool prof_on = (prof_env && prof_env[0] && atoi(prof_env) != 0);
+        tripi_executor_set_profiling(rt->exec, prof_on);
+    }
     int spawned = tripi_executor_get_spawned_threads(rt->exec);
     rt->n_spawned = spawned;
     atomic_init(&rt->nt, spawned);

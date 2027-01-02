@@ -3138,7 +3138,7 @@ static void v4_attn_gate_task(int tid, int nt, void *p) {
 }
 
 static void v4_moe_run_layer_attn_ex(
-    TriPiV4Moe *m, int l, int n, int pos0, const int32_t *early_top_ids
+    TriPiV4Moe *m, int l, int n, int pos0, const int32_t *early_top_ids, int skip_in_norm
 ) {
     const TriPiV4MoeSpec *s = &m->spec;
     const int l_w = v4_moe_phys_layer(m, l);
@@ -3160,8 +3160,8 @@ static void v4_moe_run_layer_attn_ex(
     if (s->pre_attn_router && !early_top_ids) {
         memcpy(m->router_in, m->x_buf, (size_t)n * (size_t)H * sizeof(float));
     }
-    for (int t = 0; t < n; t++) {
-        v4_rmsnorm(m->x_buf + (size_t)t * (size_t)H, L->attn_norm, H, s->eps, m->h_buf + (size_t)t * (size_t)H);
+    if (!skip_in_norm) {
+        v4_rmsnorm_batch(m->rt, m->x_buf, L->attn_norm, H, s->eps, m->h_buf, n);
     }
 
     if (L->is_conv == 1) {
@@ -3447,23 +3447,18 @@ static void v4_moe_run_layer_attn_ex(
                 xt[i] = v;
             }
         }
+        v4_rmsnorm_batch(m->rt, m->x_buf, L->ffn_norm, H, s->eps, m->h_buf, n);
+    } else if (L->post_attn_norm) {
+        const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
+        v4_rmsnorm_batch(m->rt, m->o_buf, L->post_attn_norm, H, pn_eps, m->o_buf, n);
+        v4_residual_add_rmsnorm_batch(m->rt, m->x_buf, m->o_buf, L->ffn_norm, H, s->eps, m->h_buf, n);
     } else {
-        if (L->post_attn_norm) {
-            const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
-            for (int t = 0; t < n; t++) {
-                v4_rmsnorm(m->o_buf + (size_t)t * (size_t)H, L->post_attn_norm, H, pn_eps,
-                           m->o_buf + (size_t)t * (size_t)H);
-            }
-        }
-        v4_add_vec_f32(m->x_buf, m->o_buf, n * H);
-    }
-    for (int t = 0; t < n; t++) {
-        v4_rmsnorm(m->x_buf + (size_t)t * (size_t)H, L->ffn_norm, H, s->eps, m->h_buf + (size_t)t * (size_t)H);
+        v4_residual_add_rmsnorm_batch(m->rt, m->x_buf, m->o_buf, L->ffn_norm, H, s->eps, m->h_buf, n);
     }
 }
 
 static inline void v4_moe_run_layer_attn(TriPiV4Moe *m, int l, int n, int pos0) {
-    v4_moe_run_layer_attn_ex(m, l, n, pos0, NULL);
+    v4_moe_run_layer_attn_ex(m, l, n, pos0, NULL, 0);
 }
 
 /* NVMe Tiered Weight Streaming, Policy, Tracer & Transition Table */
@@ -3975,9 +3970,11 @@ static void v4_moe_run_cpu_shexp_add(
     }
 }
 
-static void v4_moe_run_single_layer(
-    TriPiV4Moe *m, int l_w, int l_m, int n, int pos0, int32_t *top_ids, float *top_wts
+static void v4_moe_run_single_layer_ex(
+    TriPiV4Moe *m, int l_w, int l_m, int n, int pos0, int32_t *top_ids, float *top_wts,
+    int skip_in_norm, const float *fuse_next_attn_norm, int *out_next_norm_done
 ) {
+    if (out_next_norm_done) *out_next_norm_done = 0;
     const TriPiV4MoeSpec *s = &m->spec;
     const int H = s->H, TOPK = v4_moe_active_topk(m);
     const TriPiV4MoeLayer *L = &m->layers[l_w];
@@ -3986,7 +3983,7 @@ static void v4_moe_run_single_layer(
     if (early_route) {
         v4_moe_int_route_tokens(m, L, m->x_buf, n, top_ids, top_wts);
     }
-    v4_moe_run_layer_attn_ex(m, l_m, n, pos0, early_route ? top_ids : NULL);
+    v4_moe_run_layer_attn_ex(m, l_m, n, pos0, early_route ? top_ids : NULL, skip_in_norm);
 
     if (L->is_dense_ffn) {
         const int dff = L->ff_exp;
@@ -4004,52 +4001,69 @@ static void v4_moe_run_single_layer(
         }
         const float *xg = (lmask & TRIPI_V4_HDMD_GATE) ? h_rot : m->h_buf;
         const float *xu = (lmask & TRIPI_V4_HDMD_UP)   ? h_rot : m->h_buf;
-        if (tg == tu && xg == xu && s->act_type == 0 && !v4_moe_layer_has_ffn_gu_lora(m, l_w) &&
-            !(tg == TRIPI_GGML_PQ2_0 && n == 48 && m->env_pq48_block > 0)) {
-            const int tile = (tg == TRIPI_V4_FMT_Q4_G32) ? 4 :
-                             ((tg == TRIPI_GGML_Q4_K || tg == TRIPI_GGML_Q5_K || tg == TRIPI_GGML_IQ4_NL ||
-                               v4_fmt_uses_m16_q8k_smmla(tg, H)) ? 16 : TRIPI_V4_MAX_M_TILE);
-            for (int m0 = 0; m0 < n; m0 += tile) {
-                int mc = (n - m0 < tile) ? (n - m0) : tile;
-                v4_quant_act_for_fmt(m->rt, &m->abuf, xg + (size_t)m0 * (size_t)H, mc, H, tg);
-                TriPiV4LinSwiGluCtx sc = {
-                    m->rt, &m->abuf, wg, wu,
-                    m->dense_gate + (size_t)m0 * (size_t)dff,
-                    m->dense_up   + (size_t)m0 * (size_t)dff,
-                    tg, dff, H, mc, dff
-                };
-                tripi_v4_parallel(m->rt, v4_lin_swiglu_task, &sc);
-            }
-        } else {
-            v4_linear_batch(m->rt, &m->abuf, wg, tg, dff, H, n, xg, m->dense_gate, dff);
-            v4_linear_batch(m->rt, &m->abuf, wu, tu, dff, H, n, xu, m->dense_up,   dff);
-            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_FFN_GATE, xg, H, n, m->dense_gate, dff);
-            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_FFN_UP,   xu, H, n, m->dense_up,   dff);
-            v4_lora_rt_apply_split2(m->rt, &m->abuf, &m->lora, l_w, TRIPI_LORA_FFN_GATE_UP, m->h_buf, H, n,
-                                    m->dense_gate, dff, dff, m->dense_up, dff, dff);
-            if (s->act_type == 1) {
-                for (int t = 0; t < n; t++) {
-                    v4_moe_act_mul_row(m->dense_gate + (size_t)t * (size_t)dff,
-                                       m->dense_up   + (size_t)t * (size_t)dff,
-                                       m->dense_gate + (size_t)t * (size_t)dff, dff, 1);
+        int ffn_down_done = 0;
+        if (n > 1 && tg == tu && xg == xu && s->act_type == 0 &&
+            !v4_moe_layer_has_ffn_gu_lora(m, l_w) &&
+            !v4_lora_rt_has(&m->lora, l_w, TRIPI_LORA_FFN_DOWN) &&
+            !(lmask & TRIPI_V4_HDMD_DOWN) &&
+            (tg == TRIPI_V4_FMT_Q8_I8MM4 || tg == TRIPI_GGML_Q8_0) &&
+            (td == TRIPI_V4_FMT_Q8_I8MM4 || td == TRIPI_GGML_Q8_0) &&
+            m->dense_gate && m->max_pf > 0 && m->max_dense_ff > 0) {
+            const size_t scratch_b = (size_t)m->max_pf * (size_t)m->max_dense_ff * sizeof(float);
+            ffn_down_done = v4_dense_ffn_q8_fused_batch(
+                m->rt, &m->abuf, wg, wu, wd, tg, td, H, dff, n, xg, m->o_buf, m->dense_gate, scratch_b
+            );
+        }
+        if (!ffn_down_done) {
+            if (tg == tu && xg == xu && s->act_type == 0 && !v4_moe_layer_has_ffn_gu_lora(m, l_w) &&
+                !(tg == TRIPI_GGML_PQ2_0 && n == 48 && m->env_pq48_block > 0)) {
+                const int tile = (tg == TRIPI_V4_FMT_Q4_G32) ? 4 :
+                                 ((tg == TRIPI_GGML_Q4_K || tg == TRIPI_GGML_Q5_K || tg == TRIPI_GGML_IQ4_NL ||
+                                   v4_fmt_uses_m16_q8k_smmla(tg, H)) ? 16 : TRIPI_V4_MAX_M_TILE);
+                for (int m0 = 0; m0 < n; m0 += tile) {
+                    int mc = (n - m0 < tile) ? (n - m0) : tile;
+                    v4_quant_act_for_fmt(m->rt, &m->abuf, xg + (size_t)m0 * (size_t)H, mc, H, tg);
+                    TriPiV4LinSwiGluCtx sc = {
+                        m->rt, &m->abuf, wg, wu,
+                        m->dense_gate + (size_t)m0 * (size_t)dff,
+                        m->dense_up   + (size_t)m0 * (size_t)dff,
+                        tg, dff, H, mc, dff
+                    };
+                    tripi_v4_parallel(m->rt, v4_lin_swiglu_task, &sc);
                 }
             } else {
-                v4_swiglu_batch(m->rt, NULL, m->dense_gate, m->dense_up, m->dense_gate, n, dff, 0);
+                v4_linear_batch(m->rt, &m->abuf, wg, tg, dff, H, n, xg, m->dense_gate, dff);
+                v4_linear_batch(m->rt, &m->abuf, wu, tu, dff, H, n, xu, m->dense_up,   dff);
+                v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_FFN_GATE, xg, H, n, m->dense_gate, dff);
+                v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_FFN_UP,   xu, H, n, m->dense_up,   dff);
+                v4_lora_rt_apply_split2(m->rt, &m->abuf, &m->lora, l_w, TRIPI_LORA_FFN_GATE_UP, m->h_buf, H, n,
+                                        m->dense_gate, dff, dff, m->dense_up, dff, dff);
+                if (s->act_type == 1) {
+                    for (int t = 0; t < n; t++) {
+                        v4_moe_act_mul_row(m->dense_gate + (size_t)t * (size_t)dff,
+                                           m->dense_up   + (size_t)t * (size_t)dff,
+                                           m->dense_gate + (size_t)t * (size_t)dff, dff, 1);
+                    }
+                } else {
+                    v4_swiglu_batch(m->rt, NULL, m->dense_gate, m->dense_up, m->dense_gate, n, dff, 0);
+                }
             }
+            if (lmask & TRIPI_V4_HDMD_DOWN) {
+                v4_moe_int_hdmd_transform_batch(m, m->dense_gate, m->dense_gate, n, dff, 0, 0, 0);
+            }
+            v4_linear_batch(m->rt, &m->abuf, wd, td, H, dff, n, m->dense_gate, m->o_buf, H);
+            v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_FFN_DOWN, m->dense_gate, dff, n, m->o_buf, H);
         }
-        if (lmask & TRIPI_V4_HDMD_DOWN) {
-            v4_moe_int_hdmd_transform_batch(m, m->dense_gate, m->dense_gate, n, dff, 0, 0, 0);
-        }
-        v4_linear_batch(m->rt, &m->abuf, wd, td, H, dff, n, m->dense_gate, m->o_buf, H);
-        v4_moe_apply_lora_slot(m, l_w, TRIPI_LORA_FFN_DOWN, m->dense_gate, dff, n, m->o_buf, H);
         if (L->post_ffw_norm) {
             const float pn_eps = (s->post_norm_eps > 0.0f) ? s->post_norm_eps : s->eps;
-            for (int t = 0; t < n; t++) {
-                v4_rmsnorm(m->o_buf + (size_t)t * (size_t)H, L->post_ffw_norm, H, pn_eps,
-                           m->o_buf + (size_t)t * (size_t)H);
-            }
+            v4_rmsnorm_batch(m->rt, m->o_buf, L->post_ffw_norm, H, pn_eps, m->o_buf, n);
         }
-        v4_add_vec_f32(m->x_buf, m->o_buf, n * H);
+        if (fuse_next_attn_norm && n >= 4) {
+            v4_residual_add_rmsnorm_batch(m->rt, m->x_buf, m->o_buf, fuse_next_attn_norm, H, s->eps, m->h_buf, n);
+            if (out_next_norm_done) *out_next_norm_done = 1;
+        } else {
+            v4_add_vec_f32_batch(m->rt, m->x_buf, m->o_buf, n, H);
+        }
         return;
     }
 
@@ -4139,6 +4153,12 @@ static void v4_moe_run_single_layer(
     if (!gpu_sh_ok && L->shexp_ff > 0) {
         v4_moe_run_cpu_shexp_add(m, l_w, n, m->x_buf);
     }
+}
+
+static inline void v4_moe_run_single_layer(
+    TriPiV4Moe *m, int l_w, int l_m, int n, int pos0, int32_t *top_ids, float *top_wts
+) {
+    v4_moe_run_single_layer_ex(m, l_w, l_m, n, pos0, top_ids, top_wts, 0, NULL, NULL);
 }
 
 /* ============================================================================
@@ -4257,10 +4277,18 @@ void v4_moe_int_forward_chunk_ex(
     if (!m->loopres_active) {
         const int n_loops = (s->num_loops > 1) ? s->num_loops : 1;
         for (int lp = 0; lp < n_loops; lp++) {
+            int next_norm_done = 0;
             for (int l = 0; l < s->nl; l++) {
-                v4_moe_run_single_layer(m, l, lp * s->nl + l, n, pos0, top_ids, top_wts);
+                const int can_fuse_next = (l + 1 < s->nl && (!s->relay_w || l != s->relay_after_layer));
+                const float *next_an = can_fuse_next ? m->layers[l + 1].attn_norm : NULL;
+                int produced_next = 0;
+                v4_moe_run_single_layer_ex(
+                    m, l, lp * s->nl + l, n, pos0, top_ids, top_wts,
+                    next_norm_done, next_an, &produced_next
+                );
                 if (m->stream_last_err != 0) goto done_fwd;
                 tripi_v4_moe_apply_relay_if_needed(m, l, n);
+                next_norm_done = produced_next;
             }
             if (lp + 1 < n_loops && !s->skip_loop_final_norm) {
                 tripi_v4_moe_apply_inter_loop_norm(m, n);
