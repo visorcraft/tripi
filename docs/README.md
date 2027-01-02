@@ -2,7 +2,7 @@
 
 [README](../README.md) · [Quick Start](QUICKSTART.md) · [Benchmarks](BENCHMARKS.md) · [Model Guides (37 Models)](models/README.md)
 
-Complete guide index for **TriPi™** (`v3.1.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
+Complete guide index for **TriPi™** (`v3.2.0`), a C11 and Vulkan SPIR-V 5-complex inference engine for **CIX P1 (Sky1 / CD8180)** systems.
 
 ## Benchmarks, Models & Telemetry
 

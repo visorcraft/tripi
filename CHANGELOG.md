@@ -2,6 +2,37 @@
 
 All notable changes to TriPi are documented in this file.
 
+## [3.2.0] - 2027-01-02
+
+### Added
+- **Native MiniCPM-V-4.7-1B Support, Full-Vocab DSpark & `qwen35` MHSP (`csrc/tripi_mm.{h,c}`, `csrc/tripi_vision.{h,c}`, `csrc/tripi_v4_moe.c`, `csrc/tripi_drafter.c`, `csrc/tripi_npu.c`, `scripts/convert_minicpmv47_gguf.py`, `tests/host/test_minicpmv47_unit.c`):**
+  - Added native `MiniCPM-V-4.7-1B` multimodal support (nearest-bucket 2D ViT positional embeddings, intra-ViT 2x2 window-attention merger, canvas M-RoPE, `TNPU0002` dense-Q8 NPU packing, and full-vocab lossless DSpark speculation).
+  - Enabled linear GDN + Full-Attention `v4_moe` (`qwen35`) MHSP v1/v2 capture and restore with per-layer presence enforcement and `tripi_stats.hybrid_state_inject_ms` telemetry.
+- **Zero-ABI-Break Per-Phase Prefill/Decode Thread Overrides (`csrc/tripi_engine_c.c`, `csrc/tripi_generate.c`, `csrc/tripi_dense27b.{h,c}`, `csrc/tripi_server_models.c`, `csrc/tripi_cli.c`, `csrc/exports/libtripi_runtime_int.map`):**
+  - Added strict fail-closed `TRIPI_PREFILL_THREADS` / `TRIPI_DECODE_THREADS` environment variables, `--prefill-threads` / `--decode-threads` CLI flags, catalog JSON `prefill_threads` / `decode_threads` overrides, and internal runtime APIs (`tripi_engine_{set,get}_phase_threads`, `tripi_dense27b_set_phase_threads`) across `v4`, `v4_moe`, Dense-27B (preserving baseline `coop_threads` across lazy attach), and Zaya NPU speculative verify paths while keeping `libtripi_engine.map` frozen at 25 public symbols.
+- **MongrelKV v1.2.0 Upgrade & ARM64 Hardware CRC32 (`csrc/tripi_mkkv.{h,c}`, `csrc/tripi_mkkv_cache.{h,c}`, `csrc/tripi_ckpt_transfer.c`):**
+  - Added ARM64 hardware IEEE-802.3 `__crc32d` fast path and upgraded to MongrelKV v1.2.0 (`scope_id=9` MLA `k_pe`-only FP64 RoPE rebase with bit-invariant `c_kv`, FWHT modes `4..=7`, and `captured_token_origin` domain isolation across `ctx_compat_sha256` and scheduler checkpoints).
+  - Raised default ARM64/NPU MKKV byte caps (`512 MiB` blob / `2 GiB` decoded) with fail-closed `TRIPI_MKKV_MAX_*` / `MONGRELKV_MAX_*` overrides and exact minimum byte hints in ceiling and HTTP 507 errors.
+
+### Performance
+- **`v4` / `v4_moe` PP512 Tiers 1-3 & Cortex-A720 Q8 SMMLA Polish (`csrc/tripi_v4_gdn.c`, `csrc/tripi_v4_qwen4.c`, `csrc/tripi_v4_attn.c`, `csrc/tripi_v4_moe.c`, `csrc/tripi_v4_dense.c`, `csrc/tripi_executor.c`, `csrc/tripi_engine_load.c`):**
+  - Added chunked WY/UT matrix-form GDN prefill (`B=32`), GQA-shared blocked online-softmax causal SDPA (`Q_BLK=8, KV_BLK=32`), prefill-only lossless `Q8_I8MM4` dense FFN packing, L1D/L2 N-blocked `M=32/64` zero-spill Q8 SMMLA panels, fused SwiGLU-to-Q8 quantization, parallel fused `residual_add + rmsnorm`, and lock-free `cfg_seq` executor seqlock dispatch.
+  - Lifted `MiniCPM-V-4.7-1B` `Q8_0` 8T CIX P1 `PP512` from `585.11` to `749.30 tok/s` (`+28.06%`, `683.3 ms`) with full bit-exact greedy parity.
+- **Whisper & Kokoro-82M Audio Tiers 1-3 (`csrc/tripi_whisper.c`, `csrc/tripi_kokoro.c`, `tests/host/test_{whisper,kokoro}_kernels_parity.c`):**
+  - Added L1/L2-blocked FP32/BF16 BFMMLA and hoisted `Q8_0` I8MM GEMM/Conv1d, Flash encoder attention, cross-KV reuse for `lang=auto`, opt-in `TRIPI_WHISPER_AUDIO_CTX=auto`, direct reflected-pad polyphase ConvTranspose1d, channel-parallel fused AdaIN + SIMD Snake1D, parallel BiLSTM and STFT/iSTFT, and exact FP32 acoustic frontend with BF16 ISTFTNet vocoder.
+  - Achieved `7.99x` speedup on Kokoro-82M (`8,546.08 -> 1,069.98 ms`, `7.45x RT`, `40.25 dB` SNR, `cos=0.999953`) and `4.94x-6.23x` default BF16 / `13.50x-20.30x` `Q8_0` I8MM / `24.01x-38.15x` `CTX=auto` speedups on Whisper Small and Large-v3-Turbo on CIX P1 with 100% byte-identical transcripts.
+- **Gemma-4 Continuous-Batch & Gemma4V ViT Tiers 1-3 (`csrc/tripi_gemma4.c`, `csrc/tripi_g4_kernels.c`, `csrc/tripi_vision.c`, `tests/host/test_gemma4_vit_opt_unit.c`):**
+  - Added incremental dirty-row KV save, shared-prefix skip, 4T parallel KV transfers, resident-first slot ordering, batched `PLE(M=B)` and `HEAD(M=B)`, double-buffered Zhouyi V3 LSRAM kernels, LRU packed BF16 ViT weight cache, L2 M-blocking, 4-query attention, and fused post-norm residual adds.
+  - Lifted Gemma-4 `E2B-it` `B=4` `TG128` throughput by `1.28x-1.33x` (`20.70 -> 26.43` / `19.07 -> 25.27 tok/s`) and `Gemma4V` ViT by `1.20x-1.24x` (`384px`: `402.60 -> 334.43 ms`; `512px`: `1,007.79 -> 816.07 ms`) on CIX P1 with 100% greedy token parity.
+- **Ideogram 4 (`9.3B` NF4 DiT) Tiers 1-3 & Hardware Polish (`csrc/tripi_ideogram4.c`, `tests/host/test_ideogram4.c`):**
+  - Added parallel AdaLN/SwiGLU/norms/QKV-MRoPE, reusable DiT and Qwen3-VL workspaces, cached text conditioning and MRoPE, Cortex-A720 big-core pinning, zero-copy `mmap` archive with validated borrowed NF4 absmax, fused aligned-64 NF4-to-BF16 NEON dequant, L2-blocked `8x8` BFMMLA GEMM, and balanced Flash attention.
+  - Cut 4-step `256x256` CIX P1 E2E generation from `105.88 s` to `41.84 s` (`2.531x`, `-60.5%`) and peak HWM by `-4.19 GiB` (`14,905.9 -> 10,611.1 MiB`, `44.39 dB` PSNR).
+
+### Fixed
+- **Cross-Engine Parity, Disk Confinement & Memory Safety (`csrc/tripi_mkkv_cache.c`, `csrc/tripi_mm.c`, `csrc/tripi_scheduler.c`, `csrc/tripi_server_app.c`, `csrc/tripi_vision.c`):**
+  - Hardened confined MKKV disk loading with `O_PATH|O_DIRECTORY|O_NOFOLLOW` ancestor walks (preserving execute-only `0711`/`0111` ancestor traversal), atomic `openat(..., O_NOFOLLOW)` leaf open, strict `.manifest.json` + `.raw` sidecar validation, and stat-hit digest verification.
+  - Fixed streaming `/v1/completions` `cached_tokens` and multi-choice fanout usage reporting, decoupled GPU vision leases from GPU head policy, added scoped Cortex-A720 caller affinity pinning around vision encoding, added white alpha-compositing (`tripi_mm_composite_rgba_white_inplace` / `tripi_mm_decode_rgb8_memory`) for RGBA/LA/tRNS/GIF ViT inputs, and fixed a GCC 15 `-Werror=use-after-free` in `tripi_mm_splice_prompt_ex`.
+
 ## [3.1.0] - 2027-01-01
 
 ### Added
