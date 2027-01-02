@@ -3991,12 +3991,13 @@ static void v4_moe_run_single_layer_ex(
     if (L->is_dense_ffn) {
         const int dff = L->ff_exp;
         const uint32_t lmask = v4_moe_int_hdmd_layer_mask(m, l_w);
-        const uint8_t *wg = (n > 1 && L->wgate_pf_exps) ? L->wgate_pf_exps : L->wgate_exps;
-        const int      tg = (n > 1 && L->wgate_pf_exps) ? L->tgate_pf      : L->tgate;
-        const uint8_t *wu = (n > 1 && L->wup_pf_exps)   ? L->wup_pf_exps   : L->wup_exps;
-        const int      tu = (n > 1 && L->wup_pf_exps)   ? L->tup_pf        : L->tup;
-        const uint8_t *wd = (n > 1 && L->wdown_pf_exps) ? L->wdown_pf_exps : L->wdown_exps;
-        const int      td = (n > 1 && L->wdown_pf_exps) ? L->tdown_pf      : L->tdown;
+        const int use_ffn_pf = (n > 8 && !m->in_verify);
+        const uint8_t *wg = (use_ffn_pf && L->wgate_pf_exps) ? L->wgate_pf_exps : L->wgate_exps;
+        const int      tg = (use_ffn_pf && L->wgate_pf_exps) ? L->tgate_pf      : L->tgate;
+        const uint8_t *wu = (use_ffn_pf && L->wup_pf_exps)   ? L->wup_pf_exps   : L->wup_exps;
+        const int      tu = (use_ffn_pf && L->wup_pf_exps)   ? L->tup_pf        : L->tup;
+        const uint8_t *wd = (use_ffn_pf && L->wdown_pf_exps) ? L->wdown_pf_exps : L->wdown_exps;
+        const int      td = (use_ffn_pf && L->wdown_pf_exps) ? L->tdown_pf      : L->tdown;
         const float *h_rot = m->h_buf;
         if (lmask & (TRIPI_V4_HDMD_GATE | TRIPI_V4_HDMD_UP)) {
             v4_moe_int_hdmd_transform_batch(m, m->h_buf, m->hdmd_buf, n, H, 0, 0, 0);
@@ -4005,7 +4006,7 @@ static void v4_moe_run_single_layer_ex(
         const float *xg = (lmask & TRIPI_V4_HDMD_GATE) ? h_rot : m->h_buf;
         const float *xu = (lmask & TRIPI_V4_HDMD_UP)   ? h_rot : m->h_buf;
         int ffn_down_done = 0;
-        if (n > 1 && tg == tu && xg == xu && s->act_type == 0 &&
+        if (use_ffn_pf && tg == tu && xg == xu && s->act_type == 0 &&
             !v4_moe_layer_has_ffn_gu_lora(m, l_w) &&
             !v4_lora_rt_has(&m->lora, l_w, TRIPI_LORA_FFN_DOWN) &&
             !(lmask & TRIPI_V4_HDMD_DOWN) &&
@@ -6069,12 +6070,13 @@ void tripi_v4_moe_run_cpu_exps_cur(
     }
     if (L->is_dense_ffn) {
         const int ff = L->ff_exp;
-        const uint8_t *wg = (n > 1 && L->wgate_pf_exps) ? L->wgate_pf_exps : L->wgate_exps;
-        const int      tg = (n > 1 && L->wgate_pf_exps) ? L->tgate_pf      : L->tgate;
-        const uint8_t *wu = (n > 1 && L->wup_pf_exps)   ? L->wup_pf_exps   : L->wup_exps;
-        const int      tu = (n > 1 && L->wup_pf_exps)   ? L->tup_pf        : L->tup;
-        const uint8_t *wd = (n > 1 && L->wdown_pf_exps) ? L->wdown_pf_exps : L->wdown_exps;
-        const int      td = (n > 1 && L->wdown_pf_exps) ? L->tdown_pf      : L->tdown;
+        const int use_ffn_pf = (n > 8 && !m->in_verify);
+        const uint8_t *wg = (use_ffn_pf && L->wgate_pf_exps) ? L->wgate_pf_exps : L->wgate_exps;
+        const int      tg = (use_ffn_pf && L->wgate_pf_exps) ? L->tgate_pf      : L->tgate;
+        const uint8_t *wu = (use_ffn_pf && L->wup_pf_exps)   ? L->wup_pf_exps   : L->wup_exps;
+        const int      tu = (use_ffn_pf && L->wup_pf_exps)   ? L->tup_pf        : L->tup;
+        const uint8_t *wd = (use_ffn_pf && L->wdown_pf_exps) ? L->wdown_pf_exps : L->wdown_exps;
+        const int      td = (use_ffn_pf && L->wdown_pf_exps) ? L->tdown_pf      : L->tdown;
         v4_linear_batch(m->rt, &m->abuf, wg, tg, ff, H, n, m->h_buf, m->dense_gate, ff);
         v4_linear_batch(m->rt, &m->abuf, wu, tu, ff, H, n, m->h_buf, m->dense_up,   ff);
         if (m->spec.act_type == 1) {

@@ -647,7 +647,7 @@ int v4_gdn_wy_run_head(
         }
 
         /* 2. Build lower-triangular L_mat (j < i) and M_mat (j <= i; upper triangle zeroed) */
-        memset(M_mat, 0, (size_t)tb * (size_t)TRIPI_V4_GDN_WY_B * sizeof(float));
+        memset(M_mat, 0, sizeof(M_mat));
         for (int i0 = 0; i0 < tb; i0 += 4) {
             const float *ki0 = K_blk + (size_t)i0 * (size_t)DK;
             const float *ki1 = (i0 + 1 < tb) ? (ki0 + DK) : ki0;

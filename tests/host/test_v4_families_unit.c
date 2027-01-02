@@ -3070,7 +3070,8 @@ static void test_suite_15b_gqa_blocked_sdpa_parity(void) {
     const AttnCase cases[] = {
         /* MiniCPM-V-4.7 exact GQA geometry (NH=8, NKV=2, G=4, HD=256) */
         { 8, 2, 256,   8,  0, TRIPI_KV_F16,   0,  0, 0 },
-        { 8, 2, 256,   9,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  16,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  17,  0, TRIPI_KV_F16,   0,  0, 0 },
         { 8, 2, 256,  31,  0, TRIPI_KV_F16,   0,  0, 0 },
         { 8, 2, 256,  33,  0, TRIPI_KV_F16,   0,  0, 0 },
         { 8, 2, 256,  65,  0, TRIPI_KV_F16,   0,  0, 0 },
@@ -3078,7 +3079,7 @@ static void test_suite_15b_gqa_blocked_sdpa_parity(void) {
         /* Q8_0 KV with G=4, HD=64/128/256, pos0 > 0 continuation, strided Q */
         { 8, 2, 256,  65,  0, TRIPI_KV_Q8_0,  0,  0, 0 },
         { 8, 2, 128,  33, 41, TRIPI_KV_Q8_0, 32,  0, 0 },
-        { 8, 2,  64,  15, 19, TRIPI_KV_Q8_0,  0,  0, 0 },
+        { 8, 2,  64,  23, 19, TRIPI_KV_Q8_0,  0,  0, 0 },
         /* G=2 and G=1 geometries + non-16-multiple HD=72 (F16) */
         { 6, 3, 128,  33, 11, TRIPI_KV_F16,  16,  0, 0 },
         { 4, 4,  72,  17,  7, TRIPI_KV_F16,   0,  0, 0 },

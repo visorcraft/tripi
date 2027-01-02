@@ -1355,7 +1355,9 @@ int tripi_v4_attn_exec(
                 return 0;
             }
         }
-        if (params->M >= V4_ATTN_QBLK && params->attn_mode == 0 && params->swa_window == 0) {
+        /* Keep M <= 8 (including DSpark verify_batch) on zero-malloc L1-resident v4_attn_fast_task;
+         * engage GQA-shared blocked SDPA at M >= 16 where KV reuse amortizes panel dequantization. */
+        if (params->M >= 16 && params->attn_mode == 0 && params->swa_window == 0) {
             const char *e_gqa = getenv("TRIPI_ATTN_GQA_BLOCK");
             if (!e_gqa || e_gqa[0] != '0') {
                 const int n_qblk = (params->M + V4_ATTN_QBLK - 1) / V4_ATTN_QBLK;
