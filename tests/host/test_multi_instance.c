@@ -2536,6 +2536,68 @@ static int test_phase_thread_overrides(const char *dense_gguf, const char *moe_g
         tripi_engine_destroy(eng);
     }
 
+    /* 6h. Lazy Dense-27B attach after a transient 2T decode call MUST capture d27_base_coop_threads=7
+     *     (not transient 2T) so clearing overrides (0, 0) restores 7T coop and 8T CPU M=1! */
+    {
+        TriPiEngineConfig cfg;
+        tripi_engine_config_default(&cfg);
+        cfg.gguf_path       = qwen35_gguf;
+        cfg.npu_policy      = TRIPI_POLICY_OFF;
+        cfg.gpu_head_policy = TRIPI_POLICY_OFF;
+        cfg.n_threads       = 8;
+
+        TriPiEnginePhaseThreads pt = { .prefill_threads = 6, .decode_threads = 2 };
+        TriPiEngine *eng = tripi_engine_create_ex(&cfg, &pt);
+        CHECK(eng != NULL && eng->v4_rt != NULL && eng->dense27b_runner == NULL,
+              "create qwen35 engine for lazy dense27b attach baseline test");
+        eng->v4_rt->spawned_threads = 8;
+        eng->d27_base_coop_threads  = 7;
+        eng->unreserved_cpu_only    = false;
+        eng->cfg.npu_policy         = TRIPI_POLICY_AUTO;
+        eng->reserved_dev_mask     |= TRIPI_LEASE_DEV_NPU;
+        eng->dense27b_lazy_pending  = true;
+        eng->dense27b_lazy_failed   = false;
+        snprintf(eng->dense27b_dir, sizeof(eng->dense27b_dir), "/mock/d27");
+
+        /* Step 1: 1-token batch_forward skips lazy init (total_n < 2) and leaves v4_rt at transient 2T */
+        int sid1[1] = { 0 }, pos1[1] = { 0 }, len1[1] = { 1 };
+        int32_t flat1[1] = { 1 }, bout1[1] = { -1 };
+        atomic_store(&g_obs_moe_batch_thr, 0);
+        CHECK(tripi_engine_batch_forward(eng, 1, sid1, pos1, len1, flat1, 0, bout1, NULL) == 0 &&
+              eng->dense27b_runner == NULL &&
+              atomic_load(&g_obs_moe_batch_thr) == 2 &&
+              tripi_runtime_get_active_threads(eng->v4_rt) == 2,
+              "1-token batch skips lazy d27 init and leaves active threads at transient 2T");
+
+        /* Step 2: 4-token prefill triggers lazy dense27b attach while v4_rt was at 2T -> runs at override 6T */
+        const int32_t prompt[4] = { 1, 2, 3, 4 };
+        float h_out[32] = { 0 };
+        int32_t tok = -1;
+        atomic_store(&g_mock_d27_enable, 1);
+        atomic_store(&g_obs_d27_ffn_thr, 0);
+        int prc = tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_out, &tok);
+        atomic_store(&g_mock_d27_enable, 0);
+        CHECK(prc == 0 && eng->dense27b_runner != NULL && atomic_load(&g_obs_d27_ffn_thr) == 6,
+              "lazy d27 attach during prefill runs at override 6T (rc=%d dr=%p ffn=%d)",
+              prc, (void *)eng->dense27b_runner, atomic_load(&g_obs_d27_ffn_thr));
+
+        /* Step 3: Clear overrides (0, 0) -> MUST restore baseline coop_threads=7 (NOT transient 2T!) */
+        CHECK(tripi_engine_set_phase_threads(eng, 0, 0) == 0, "lazy d27 clear overrides");
+        atomic_store(&g_obs_d27_ffn_thr, 0);
+        CHECK(tripi_engine_prefill_ex(eng, prompt, 4, 0, true, h_out, &tok) == 0 &&
+              atomic_load(&g_obs_d27_ffn_thr) == 7,
+              "lazy d27 clear MUST restore baseline coop_threads=7, not transient 2T (got %d)",
+              atomic_load(&g_obs_d27_ffn_thr));
+        tripi_dense27b_set_cpu_m1(eng->dense27b_runner, true);
+        atomic_store(&g_obs_moe_bstep_thr, 0);
+        CHECK(tripi_engine_step_ex(eng, tok, 4, h_out, &tok) == 0 &&
+              atomic_load(&g_obs_moe_bstep_thr) == 8,
+              "lazy d27 clear MUST restore cpu_m1_threads=8 (got %d)",
+              atomic_load(&g_obs_moe_bstep_thr));
+
+        tripi_engine_destroy(eng);
+    }
+
     /* 7. Zaya NPU hetero phase selection: true prefill -> 8T vs Zaya NPU verify -> 4T */
     {
         TriPiEngineConfig cfg;

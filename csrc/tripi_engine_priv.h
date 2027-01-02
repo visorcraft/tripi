@@ -260,6 +260,7 @@ struct TriPiEngine {
      * phase_thr_packed packs [0..15]=override_pf, [16..31]=override_dec, [32..39]=src_pf,
      * [40..47]=src_dec into a single atomic word for tear-free concurrent reads and writes. */
     int                        req_n_threads;        /* caller explicit cfg.n_threads (0 = auto) */
+    int                        d27_base_coop_threads;/* immutable v4_rt cooperative baseline for lazy dense27b attach */
     _Atomic uint64_t           phase_thr_packed;
     pthread_mutex_t            phase_thr_mu;         /* serializes set_phase_threads + resolved_cfg_nodes */
     bool                       phase_thr_mu_init;

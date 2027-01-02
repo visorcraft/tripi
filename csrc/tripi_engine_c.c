@@ -2616,6 +2616,9 @@ TriPiEngine *tripi_engine_create_ex(const TriPiEngineConfig *cfg,
         if (active_override > 0) {
             (void)tripi_runtime_set_active_threads(eng->v4_rt, active_override);
         }
+        eng->d27_base_coop_threads = (active_override > 0)
+                                   ? active_override
+                                   : (int)rcfg.worker_count;
     }
 
     int rc = -1;
