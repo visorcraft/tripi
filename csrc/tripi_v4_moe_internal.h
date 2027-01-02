@@ -332,6 +332,7 @@ struct TriPiV4Moe {
     int                    env_npu_nc_maint;
     int                    env_gdn_overlap;
     int                    env_gdn_tile;
+    int                    env_gdn_wy;
     int                    env_sm_det_reduce;
     int                    env_early_route_pf;
     int                    env_sm_packed;

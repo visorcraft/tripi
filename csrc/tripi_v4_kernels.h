@@ -4949,4 +4949,23 @@ static inline void v4_gdn_gate_range(float *out, const float *z, int count) {
     for (; j < count; j++) out[j] *= tripi_silu_f32(z[j]);
 }
 
+/* Chunked WY / UT matrix-form GDN prefill block size & cross-TU internal helper
+ * (defined in tripi_v4_gdn.c, shared with tripi_v4_qwen4.c inside libtripi_v4). */
+#define TRIPI_V4_GDN_WY_B 32
+
+static inline size_t v4_gdn_wy_scratch_floats(int DK, int DV) {
+    return (size_t)(2 * TRIPI_V4_GDN_WY_B) * ((size_t)DK + (size_t)DV);
+}
+
+/* gate_mode: 0 = no gate (deferred), 1 = SiLU gate (Qwen3.5/SmolSwarm), 2 = Sigmoid gate (Qwen4).
+ * Returns 1 if WY ran all n tokens, 0 if caller should fall back to sequential recurrence. */
+int v4_gdn_wy_run_head(
+    int hv, int hk, int off, int n, int NK, int NV, int DK, int DV, int C,
+    float a_val, float dt_b, const float *ssm_norm, float eps, int gate_mode,
+    const float *S_in0, float *S_out,
+    const float *qkv, const float *z_all, const float *alpha, const float *beta,
+    const float *kq_all, float *out_all,
+    float *scratch
+);
+
 #endif /* TRIPI_V4_KERNELS_H */

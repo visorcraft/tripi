@@ -35,6 +35,9 @@ static void v4_moe_parse_env_knobs(TriPiV4Moe *m) {
         m->env_gdn_tile = (t == 1 || t == 4 || t == 8 || t == 16 || t == 32) ? t : 16;
     }
 
+    e = getenv("TRIPI_GDN_WY");
+    m->env_gdn_wy = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+
     e = getenv("TRIPI_SM_DET_REDUCE");
     m->env_sm_det_reduce = (!e || e[0] != '0') ? 1 : 0;
 

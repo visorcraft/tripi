@@ -84,6 +84,7 @@ struct TriPiV4Q4 {
     int                        fused_single;
     int                        moe_lpt;
     int                        gdn_tile_rows;
+    int                        gdn_wy;
 
     // Persistent KV + QSA Indexer caches (allocated for QSA layers in [0..nl + has_mtp))
     uint8_t                  **k_cache;       // [l] -> [tmax, NKV * kv_head_bytes]
@@ -1255,7 +1256,7 @@ static inline void q4_gdn_run_conv_silu(
 
 typedef struct {
     const TriPiV4Q4Layer *L;
-    int                   layer, n, NK, NV, DK, DV, C, row_tile;
+    int                   layer, n, NK, NV, DK, DV, C, row_tile, use_wy;
     float                 eps;
     const float          *S_in;
     float                *S_out;
@@ -1546,17 +1547,30 @@ static inline void q4_gdn_head_run_tiled(
 static void q4_gdn_recurrence_task(int tid, int nt, void *p) {
     Q4GdnRecCtx *c = (Q4GdnRecCtx *)p;
     const int NV = c->NV, NK = c->NK, DK = c->DK, DV = c->DV;
+    const int try_wy = (c->use_wy && c->n >= 16 && DK >= 4 && DV >= 4 && (DK & 3) == 0 && (DV & 3) == 0);
+    float *wy_scratch = try_wy
+        ? (float *)v4_aligned_alloc(v4_gdn_wy_scratch_floats(DK, DV) * sizeof(float))
+        : NULL;
     (void)tid; (void)nt;
     while (1) {
         int hv = atomic_fetch_add_explicit(&c->next_hv, 1, memory_order_relaxed);
         if (hv >= NV) break;
+        const int hk = hv % NK;
+        const float *S_in0 = c->S_in + (size_t)hv * (size_t)DV * (size_t)DK;
+        float       *S_out = c->S_out + (size_t)hv * (size_t)DV * (size_t)DK;
+        if (wy_scratch && v4_gdn_wy_run_head(
+                hv, hk, 0, c->n, NK, NV, DK, DV, c->C,
+                c->L->ssm_a[hv], c->L->ssm_dt_bias[hv], c->L->ssm_norm, c->eps, 2,
+                S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all,
+                wy_scratch)) {
+            continue;
+        }
         q4_gdn_head_run_tiled(
-            c->L, hv, hv % NK, 0, c->n, NK, NV, DK, DV, c->C, c->eps, c->row_tile,
-            c->S_in + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->S_out + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
+            c->L, hv, hk, 0, c->n, NK, NV, DK, DV, c->C, c->eps, c->row_tile,
+            S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
         );
     }
+    free(wy_scratch);
 }
 
 typedef struct {
@@ -1714,6 +1728,7 @@ static void q4_run_gdn_layer(
     Q4GdnRecCtx rc;
     rc.L = L; rc.layer = l; rc.n = n; rc.NK = NK; rc.NV = NV; rc.DK = DK; rc.DV = DV; rc.C = gdn_c;
     rc.row_tile = q4->gdn_tile_rows;
+    rc.use_wy   = q4->gdn_wy;
     rc.eps = s->eps; rc.qkv = q4->gdn_qkv; rc.z_all = q4->gdn_z; rc.alpha = q4->gdn_alpha; rc.beta = q4->gdn_beta;
     rc.kq_all = kq_shared; rc.out_all = q4->gdn_out;
     if (q4->gdn_spec_active && q4->in_verify && q4->gdn_snap && q4->gdn_snap[l]) {
@@ -4446,6 +4461,8 @@ int tripi_v4_q4_create_kv(TriPiRuntime *rt, const TriPiV4Q4Spec *spec, int kv_ty
         if (gtile > 64) gtile = 64;
         if (gtile > 0 && (gtile & 1)) gtile &= ~1;
         q4->gdn_tile_rows = gtile;
+        e = getenv("TRIPI_GDN_WY");
+        q4->gdn_wy = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
     }
 
     q4->layers = (TriPiV4Q4Layer *)malloc((size_t)n_all * sizeof(TriPiV4Q4Layer));
@@ -6723,7 +6740,7 @@ static int q4_ple_apply_multi(
 
 typedef struct {
     const TriPiV4Q4Layer *L;
-    int                   B, layer, NK, NV, DK, DV, C, row_tile;
+    int                   B, layer, NK, NV, DK, DV, C, row_tile, use_wy;
     float                 eps;
     const int32_t        *offs;
     const int32_t        *lens;
@@ -6742,19 +6759,37 @@ static void q4_gdn_recurrence_multi_task(int tid, int nt, void *p) {
     Q4GdnRecMultiCtx *c = (Q4GdnRecMultiCtx *)p;
     const int B = c->B, NK = c->NK, NV = c->NV, DK = c->DK, DV = c->DV;
     const int total_jobs = B * NV;
+    int any_long = 0;
+    if (c->use_wy && DK >= 4 && DV >= 4 && (DK & 3) == 0 && (DV & 3) == 0) {
+        for (int b = 0; b < B; b++) {
+            if (c->lens[b] >= 16) { any_long = 1; break; }
+        }
+    }
+    float *wy_scratch = any_long
+        ? (float *)v4_aligned_alloc(v4_gdn_wy_scratch_floats(DK, DV) * sizeof(float))
+        : NULL;
     (void)tid; (void)nt;
     while (1) {
         int job = atomic_fetch_add_explicit(&c->next_job, 1, memory_order_relaxed);
         if (job >= total_jobs) break;
         const int b  = job / NV;
         const int hv = job % NV;
+        const int hk = hv % NK;
+        const float *S_in0 = c->S_in[b] + (size_t)hv * (size_t)DV * (size_t)DK;
+        float       *S_out = c->S_out[b] + (size_t)hv * (size_t)DV * (size_t)DK;
+        if (wy_scratch && c->lens[b] >= 16 && v4_gdn_wy_run_head(
+                hv, hk, c->offs[b], c->lens[b], NK, NV, DK, DV, c->C,
+                c->L->ssm_a[hv], c->L->ssm_dt_bias[hv], c->L->ssm_norm, c->eps, 2,
+                S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all,
+                wy_scratch)) {
+            continue;
+        }
         q4_gdn_head_run_tiled(
-            c->L, hv, hv % NK, c->offs[b], c->lens[b], NK, NV, DK, DV, c->C, c->eps, c->row_tile,
-            c->S_in[b] + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->S_out[b] + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
+            c->L, hv, hk, c->offs[b], c->lens[b], NK, NV, DK, DV, c->C, c->eps, c->row_tile,
+            S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
         );
     }
+    free(wy_scratch);
 }
 
 static void q4_run_gdn_layer_multi(
@@ -6824,6 +6859,7 @@ static void q4_run_gdn_layer_multi(
     Q4GdnRecMultiCtx rc;
     rc.L = L; rc.B = B; rc.layer = l; rc.NK = NK; rc.NV = NV; rc.DK = DK; rc.DV = DV; rc.C = gdn_c;
     rc.row_tile = q4->gdn_tile_rows;
+    rc.use_wy   = q4->gdn_wy;
     rc.eps = s->eps; rc.offs = offs; rc.lens = lens;
     rc.qkv = q4->gdn_qkv; rc.z_all = q4->gdn_z; rc.alpha = q4->gdn_alpha; rc.beta = q4->gdn_beta;
     rc.kq_all = kq_shared; rc.out_all = q4->gdn_out;

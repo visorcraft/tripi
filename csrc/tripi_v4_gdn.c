@@ -499,8 +499,506 @@ typedef struct {
     const float           *kq_all;
     float                 *out_all;
     int                    row_tile;
+    int                    use_wy;
     _Atomic int            next_hv;
 } V4GdnRecCtx;
+
+static inline void v4_gdn_wy_dot4x4_f32(
+    const float *a0, const float *a1, const float *a2, const float *a3,
+    const float *b0, const float *b1, const float *b2, const float *b3,
+    int K, float out0[4], float out1[4], float out2[4], float out3[4]
+) {
+#if defined(__aarch64__)
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    for (int k = 0; k < K; k += 4) {
+        float32x4_t va0 = vld1q_f32(a0 + k);
+        float32x4_t va1 = vld1q_f32(a1 + k);
+        float32x4_t va2 = vld1q_f32(a2 + k);
+        float32x4_t va3 = vld1q_f32(a3 + k);
+        float32x4_t vb0 = vld1q_f32(b0 + k);
+        float32x4_t vb1 = vld1q_f32(b1 + k);
+        float32x4_t vb2 = vld1q_f32(b2 + k);
+        float32x4_t vb3 = vld1q_f32(b3 + k);
+        c00 = vfmaq_f32(c00, va0, vb0); c01 = vfmaq_f32(c01, va0, vb1); c02 = vfmaq_f32(c02, va0, vb2); c03 = vfmaq_f32(c03, va0, vb3);
+        c10 = vfmaq_f32(c10, va1, vb0); c11 = vfmaq_f32(c11, va1, vb1); c12 = vfmaq_f32(c12, va1, vb2); c13 = vfmaq_f32(c13, va1, vb3);
+        c20 = vfmaq_f32(c20, va2, vb0); c21 = vfmaq_f32(c21, va2, vb1); c22 = vfmaq_f32(c22, va2, vb2); c23 = vfmaq_f32(c23, va2, vb3);
+        c30 = vfmaq_f32(c30, va3, vb0); c31 = vfmaq_f32(c31, va3, vb1); c32 = vfmaq_f32(c32, va3, vb2); c33 = vfmaq_f32(c33, va3, vb3);
+    }
+    vst1q_f32(out0, vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03)));
+    vst1q_f32(out1, vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13)));
+    vst1q_f32(out2, vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23)));
+    vst1q_f32(out3, vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33)));
+#else
+    const float *as[4] = { a0, a1, a2, a3 };
+    const float *bs[4] = { b0, b1, b2, b3 };
+    float *os[4] = { out0, out1, out2, out3 };
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; k++) acc += as[i][k] * bs[j][k];
+            os[i][j] = acc;
+        }
+    }
+#endif
+}
+
+static inline void v4_gdn_wy_apply_gate(float *out_h, const float *z, int DV, int gate_mode) {
+    if (!z || gate_mode == 0) return;
+    if (gate_mode == 1) {
+        v4_gdn_gate_range(out_h, z, DV);
+    } else if (gate_mode == 2) {
+        int j = 0;
+#if defined(__aarch64__)
+        for (; j + 4 <= DV; j += 4) {
+            float32x4_t vz = vld1q_f32(z + j);
+            vst1q_f32(out_h + j, vmulq_f32(vld1q_f32(out_h + j), tripi_sigmoid_f32x4(vz)));
+        }
+#endif
+        for (; j < DV; j++) out_h[j] *= tripi_sigmoid_f32(z[j]);
+    }
+}
+
+/* Chunked WY / UT matrix-form GDN prefill (B=32).
+ * Algebraically equivalent to the sequential recurrence:
+ *   S^{(t+1)} = exp(g_t) S^{(t)} + d_t k_t^T
+ *   d_t = beta_t * (v_t - exp(g_t) S^{(t)} k_t)
+ *   o_t = (1/sqrt(DK)) * (exp(g_t) S^{(t)} q_t + d_t (k_t . q_t))
+ * with state materialized once per 32-token block using register-blocked NEON GEMMs. */
+int v4_gdn_wy_run_head(
+    int hv, int hk, int off, int n, int NK, int NV, int DK, int DV, int C,
+    float a_val, float dt_b, const float *ssm_norm, float eps, int gate_mode,
+    const float *S_in0, float *S_out,
+    const float *qkv, const float *z_all, const float *alpha, const float *beta,
+    const float *kq_all, float *out_all,
+    float *scratch
+) {
+    if (n < 16 || DK < 4 || DV < 4 || (DK & 3) != 0 || (DV & 3) != 0 || !scratch) return 0;
+    if (!isfinite(a_val) || !isfinite(dt_b) || a_val > 0.0f) return 0;
+
+    const float scale = 1.0f / sqrtf((float)DK);
+    float *K_blk = scratch;
+    float *Q_blk = K_blk + (size_t)TRIPI_V4_GDN_WY_B * (size_t)DK;
+    float *D_buf = Q_blk + (size_t)TRIPI_V4_GDN_WY_B * (size_t)DK;
+    float *P_buf = D_buf + (size_t)TRIPI_V4_GDN_WY_B * (size_t)DV;
+
+    float  L_mat[TRIPI_V4_GDN_WY_B * TRIPI_V4_GDN_WY_B] __attribute__((aligned(64)));
+    float  M_mat[TRIPI_V4_GDN_WY_B * TRIPI_V4_GDN_WY_B] __attribute__((aligned(64)));
+    double G_cum[TRIPI_V4_GDN_WY_B];
+    float  exp_G[TRIPI_V4_GDN_WY_B];
+    float  beta_t[TRIPI_V4_GDN_WY_B];
+
+    for (int t0 = 0; t0 < n; t0 += TRIPI_V4_GDN_WY_B) {
+        const int tb = (t0 + TRIPI_V4_GDN_WY_B <= n) ? TRIPI_V4_GDN_WY_B : (n - t0);
+        const float *S_rd = (t0 == 0) ? S_in0 : S_out;
+
+        /* 1. Pack Q_blk / K_blk and accumulate log-decay prefix sums G_cum in double */
+        double g_acc = 0.0;
+        int chunk_ok = 1;
+        for (int tt = 0; tt < tb; tt++) {
+            const int gt = off + t0 + tt;
+            const size_t ix = (size_t)gt * (size_t)NV + (size_t)hv;
+            const float alp = alpha[ix] + dt_b;
+            const float sp  = (alp > 20.0f) ? alp : log1pf(expf(alp));
+            const float g_v = a_val * sp;
+            if (!isfinite(g_v) || g_v > 0.0f) { chunk_ok = 0; break; }
+            g_acc += (double)g_v;
+            G_cum[tt]  = g_acc;
+            exp_G[tt]  = (g_acc < -88.0) ? 0.0f : expf((float)g_acc);
+            beta_t[tt] = 1.0f / (1.0f + expf(-beta[ix]));
+            const float *q = qkv + (size_t)gt * (size_t)C + (size_t)hk * (size_t)DK;
+            const float *k = qkv + (size_t)gt * (size_t)C + (size_t)(NK + hk) * (size_t)DK;
+            memcpy(Q_blk + (size_t)tt * (size_t)DK, q, (size_t)DK * sizeof(float));
+            memcpy(K_blk + (size_t)tt * (size_t)DK, k, (size_t)DK * sizeof(float));
+        }
+        if (!chunk_ok) {
+            /* Safe exact sequential fallback for this chunk if non-finite or g_v > 0 */
+            for (int tt = 0; tt < tb; tt++) {
+                const int gt = off + t0 + tt;
+                const float *S_step = (tt == 0) ? S_rd : S_out;
+                const size_t ix = (size_t)gt * (size_t)NV + (size_t)hv;
+                const float alp = alpha[ix] + dt_b;
+                const float sp  = (alp > 20.0f) ? alp : log1pf(expf(alp));
+                const float decay  = expf(a_val * sp);
+                const float beta_v = 1.0f / (1.0f + expf(-beta[ix]));
+                const float *q = qkv + (size_t)gt * (size_t)C + (size_t)hk * (size_t)DK;
+                const float *k = qkv + (size_t)gt * (size_t)C + (size_t)(NK + hk) * (size_t)DK;
+                const float *v = qkv + (size_t)gt * (size_t)C + (size_t)(2 * NK * DK) + (size_t)hv * (size_t)DV;
+                float *out_h   = out_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                const float kq = kq_all ? kq_all[(size_t)gt * (size_t)NK + (size_t)hk] : v4_gdn_kq(k, q, DK);
+                for (int r = 0; r < DV; r++) {
+                    const float *sr = S_step + (size_t)r * (size_t)DK;
+                    float       *sw = S_out  + (size_t)r * (size_t)DK;
+                    float sk = 0.0f, sq = 0.0f;
+                    for (int i = 0; i < DK; i++) { sk += sr[i] * k[i]; sq += sr[i] * q[i]; }
+                    const float dr = (v[r] - decay * sk) * beta_v;
+                    out_h[r] = (decay * sq + dr * kq) * scale;
+                    for (int i = 0; i < DK; i++) sw[i] = sr[i] * decay + dr * k[i];
+                }
+                v4_rmsnorm(out_h, ssm_norm, DV, eps, out_h);
+                if (z_all && gate_mode != 0) {
+                    const float *z = z_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                    v4_gdn_wy_apply_gate(out_h, z, DV, gate_mode);
+                }
+            }
+            continue;
+        }
+
+        /* 2. Build lower-triangular L_mat (j < i) and M_mat (j <= i; upper triangle zeroed) */
+        memset(M_mat, 0, (size_t)tb * (size_t)TRIPI_V4_GDN_WY_B * sizeof(float));
+        for (int i0 = 0; i0 < tb; i0 += 4) {
+            const float *ki0 = K_blk + (size_t)i0 * (size_t)DK;
+            const float *ki1 = (i0 + 1 < tb) ? (ki0 + DK) : ki0;
+            const float *ki2 = (i0 + 2 < tb) ? (ki0 + 2 * DK) : ki0;
+            const float *ki3 = (i0 + 3 < tb) ? (ki0 + 3 * DK) : ki0;
+            const float *qi0 = Q_blk + (size_t)i0 * (size_t)DK;
+            const float *qi1 = (i0 + 1 < tb) ? (qi0 + DK) : qi0;
+            const float *qi2 = (i0 + 2 < tb) ? (qi0 + 2 * DK) : qi0;
+            const float *qi3 = (i0 + 3 < tb) ? (qi0 + 3 * DK) : qi0;
+            const int i_lim = (i0 + 4 <= tb) ? 4 : (tb - i0);
+            for (int j0 = 0; j0 <= i0; j0 += 4) {
+                const float *kj0 = K_blk + (size_t)j0 * (size_t)DK;
+                const float *kj1 = (j0 + 1 < tb) ? (kj0 + DK) : kj0;
+                const float *kj2 = (j0 + 2 < tb) ? (kj0 + 2 * DK) : kj0;
+                const float *kj3 = (j0 + 3 < tb) ? (kj0 + 3 * DK) : kj0;
+                float kk_t[4][4] __attribute__((aligned(64)));
+                float qk_t[4][4] __attribute__((aligned(64)));
+                v4_gdn_wy_dot4x4_f32(ki0, ki1, ki2, ki3, kj0, kj1, kj2, kj3, DK,
+                                     kk_t[0], kk_t[1], kk_t[2], kk_t[3]);
+                v4_gdn_wy_dot4x4_f32(qi0, qi1, qi2, qi3, kj0, kj1, kj2, kj3, DK,
+                                     qk_t[0], qk_t[1], qk_t[2], qk_t[3]);
+                for (int di = 0; di < i_lim; di++) {
+                    const int i = i0 + di;
+                    const int j_max = (j0 + 4 <= i + 1) ? (j0 + 4) : (i + 1);
+                    for (int j = j0; j < j_max; j++) {
+                        const int dj = j - j0;
+                        if (j < i) {
+                            const double dg = G_cum[i] - G_cum[j];
+                            const float g_ij = (dg < -88.0) ? 0.0f : expf((float)dg);
+                            L_mat[i * TRIPI_V4_GDN_WY_B + j] = beta_t[i] * g_ij * kk_t[di][dj];
+                            M_mat[i * TRIPI_V4_GDN_WY_B + j] = g_ij * qk_t[di][dj];
+                        } else {
+                            M_mat[i * TRIPI_V4_GDN_WY_B + i] = kq_all
+                                ? kq_all[(size_t)(off + t0 + i) * (size_t)NK + (size_t)hk]
+                                : qk_t[di][dj];
+                        }
+                    }
+                }
+            }
+        }
+
+        /* 3. Single L1D-tiled pass over S_rd: compute R = beta*(v - e^G * K S_rd^T) -> D_buf
+         *    and P = e^G * Q S_rd^T -> P_buf in 16-row state tiles (8 KiB at DK=128). */
+        for (int r0 = 0; r0 < DV; r0 += 16) {
+            const int r1 = (r0 + 16 <= DV) ? (r0 + 16) : DV;
+            for (int r = r0; r < r1; r += 4) {
+                const float *s0 = S_rd + (size_t)r * (size_t)DK;
+                const float *s1 = s0 + DK;
+                const float *s2 = s1 + DK;
+                const float *s3 = s2 + DK;
+                for (int t = 0; t < tb; t += 4) {
+                    const int tc = (t + 4 <= tb) ? 4 : (tb - t);
+                    const float *k0 = K_blk + (size_t)t * (size_t)DK;
+                    const float *k1 = (tc > 1) ? (k0 + DK) : k0;
+                    const float *k2 = (tc > 2) ? (k0 + 2 * DK) : k0;
+                    const float *k3 = (tc > 3) ? (k0 + 3 * DK) : k0;
+                    const float *q0 = Q_blk + (size_t)t * (size_t)DK;
+                    const float *q1 = (tc > 1) ? (q0 + DK) : q0;
+                    const float *q2 = (tc > 2) ? (q0 + 2 * DK) : q0;
+                    const float *q3 = (tc > 3) ? (q0 + 3 * DK) : q0;
+                    float u_t[4][4] __attribute__((aligned(64)));
+                    float p_t[4][4] __attribute__((aligned(64)));
+                    v4_gdn_wy_dot4x4_f32(k0, k1, k2, k3, s0, s1, s2, s3, DK,
+                                         u_t[0], u_t[1], u_t[2], u_t[3]);
+                    v4_gdn_wy_dot4x4_f32(q0, q1, q2, q3, s0, s1, s2, s3, DK,
+                                         p_t[0], p_t[1], p_t[2], p_t[3]);
+                    for (int dt = 0; dt < tc; dt++) {
+                        const int tt = t + dt;
+                        const int gt = off + t0 + tt;
+                        const float *vh = qkv + (size_t)gt * (size_t)C + (size_t)(2 * NK * DK)
+                                        + (size_t)hv * (size_t)DV + r;
+                        float *dd = D_buf + (size_t)tt * (size_t)DV + r;
+                        float *pd = P_buf + (size_t)tt * (size_t)DV + r;
+                        const float eg = exp_G[tt];
+                        const float bv = beta_t[tt];
+#if defined(__aarch64__)
+                        const float32x4_t veg = vdupq_n_f32(eg);
+                        const float32x4_t vbv = vdupq_n_f32(bv);
+                        float32x4_t vv = vld1q_f32(vh);
+                        float32x4_t vu = vld1q_f32(u_t[dt]);
+                        float32x4_t vp = vld1q_f32(p_t[dt]);
+                        vst1q_f32(dd, vmulq_f32(vfmsq_f32(vv, veg, vu), vbv));
+                        vst1q_f32(pd, vmulq_f32(veg, vp));
+#else
+                        for (int m = 0; m < 4; m++) {
+                            dd[m] = (vh[m] - eg * u_t[dt][m]) * bv;
+                            pd[m] = eg * p_t[dt][m];
+                        }
+#endif
+                    }
+                }
+            }
+        }
+
+        /* 4. Solve unit lower-triangular L * D = R in-place on D_buf[tb, DV] */
+        for (int i = 1; i < tb; i++) {
+            const float *Li = L_mat + i * TRIPI_V4_GDN_WY_B;
+            float *di = D_buf + (size_t)i * (size_t)DV;
+            int r = 0;
+#if defined(__aarch64__)
+            for (; r + 16 <= DV; r += 16) {
+                float32x4_t acc0 = vld1q_f32(di + r);
+                float32x4_t acc1 = vld1q_f32(di + r + 4);
+                float32x4_t acc2 = vld1q_f32(di + r + 8);
+                float32x4_t acc3 = vld1q_f32(di + r + 12);
+                for (int j = 0; j < i; j++) {
+                    const float32x4_t vl = vdupq_n_f32(Li[j]);
+                    const float *dj = D_buf + (size_t)j * (size_t)DV + r;
+                    acc0 = vfmsq_f32(acc0, vld1q_f32(dj),      vl);
+                    acc1 = vfmsq_f32(acc1, vld1q_f32(dj + 4),  vl);
+                    acc2 = vfmsq_f32(acc2, vld1q_f32(dj + 8),  vl);
+                    acc3 = vfmsq_f32(acc3, vld1q_f32(dj + 12), vl);
+                }
+                vst1q_f32(di + r,      acc0);
+                vst1q_f32(di + r + 4,  acc1);
+                vst1q_f32(di + r + 8,  acc2);
+                vst1q_f32(di + r + 12, acc3);
+            }
+            for (; r + 4 <= DV; r += 4) {
+                float32x4_t acc0 = vld1q_f32(di + r);
+                for (int j = 0; j < i; j++) {
+                    const float32x4_t vl = vdupq_n_f32(Li[j]);
+                    acc0 = vfmsq_f32(acc0, vld1q_f32(D_buf + (size_t)j * (size_t)DV + r), vl);
+                }
+                vst1q_f32(di + r, acc0);
+            }
+#else
+            for (; r < DV; r++) {
+                float acc = di[r];
+                for (int j = 0; j < i; j++) {
+                    acc -= Li[j] * D_buf[(size_t)j * (size_t)DV + (size_t)r];
+                }
+                di[r] = acc;
+            }
+#endif
+        }
+
+        /* 5. Outputs O_i = scale * (P_buf[i] + sum_{j<=i} M[i,j] D[j]) + RMSNorm + Gate */
+        int i0 = 0;
+#if defined(__aarch64__)
+        const float32x4_t vscale = vdupq_n_f32(scale);
+        for (; i0 + 4 <= tb; i0 += 4) {
+            float m4[TRIPI_V4_GDN_WY_B][4] __attribute__((aligned(64)));
+            const int j_end = i0 + 4;
+            for (int j = 0; j < j_end; j++) {
+                m4[j][0] = M_mat[(i0 + 0) * TRIPI_V4_GDN_WY_B + j];
+                m4[j][1] = M_mat[(i0 + 1) * TRIPI_V4_GDN_WY_B + j];
+                m4[j][2] = M_mat[(i0 + 2) * TRIPI_V4_GDN_WY_B + j];
+                m4[j][3] = M_mat[(i0 + 3) * TRIPI_V4_GDN_WY_B + j];
+            }
+            const float *p0 = P_buf + (size_t)(i0 + 0) * (size_t)DV;
+            const float *p1 = P_buf + (size_t)(i0 + 1) * (size_t)DV;
+            const float *p2 = P_buf + (size_t)(i0 + 2) * (size_t)DV;
+            const float *p3 = P_buf + (size_t)(i0 + 3) * (size_t)DV;
+            float *out0 = out_all + (size_t)(off + t0 + i0 + 0) * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+            float *out1 = out_all + (size_t)(off + t0 + i0 + 1) * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+            float *out2 = out_all + (size_t)(off + t0 + i0 + 2) * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+            float *out3 = out_all + (size_t)(off + t0 + i0 + 3) * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+            int r = 0;
+            for (; r + 16 <= DV; r += 16) {
+                float32x4_t o00 = vld1q_f32(p0 + r),      o01 = vld1q_f32(p0 + r + 4);
+                float32x4_t o02 = vld1q_f32(p0 + r + 8),  o03 = vld1q_f32(p0 + r + 12);
+                float32x4_t o10 = vld1q_f32(p1 + r),      o11 = vld1q_f32(p1 + r + 4);
+                float32x4_t o12 = vld1q_f32(p1 + r + 8),  o13 = vld1q_f32(p1 + r + 12);
+                float32x4_t o20 = vld1q_f32(p2 + r),      o21 = vld1q_f32(p2 + r + 4);
+                float32x4_t o22 = vld1q_f32(p2 + r + 8),  o23 = vld1q_f32(p2 + r + 12);
+                float32x4_t o30 = vld1q_f32(p3 + r),      o31 = vld1q_f32(p3 + r + 4);
+                float32x4_t o32 = vld1q_f32(p3 + r + 8),  o33 = vld1q_f32(p3 + r + 12);
+                for (int j = 0; j < j_end; j++) {
+                    const float32x4_t vm = vld1q_f32(m4[j]);
+                    const float *dj = D_buf + (size_t)j * (size_t)DV + r;
+                    const float32x4_t d0 = vld1q_f32(dj),      d1 = vld1q_f32(dj + 4);
+                    const float32x4_t d2 = vld1q_f32(dj + 8),  d3 = vld1q_f32(dj + 12);
+                    o00 = vfmaq_laneq_f32(o00, d0, vm, 0); o01 = vfmaq_laneq_f32(o01, d1, vm, 0);
+                    o02 = vfmaq_laneq_f32(o02, d2, vm, 0); o03 = vfmaq_laneq_f32(o03, d3, vm, 0);
+                    o10 = vfmaq_laneq_f32(o10, d0, vm, 1); o11 = vfmaq_laneq_f32(o11, d1, vm, 1);
+                    o12 = vfmaq_laneq_f32(o12, d2, vm, 1); o13 = vfmaq_laneq_f32(o13, d3, vm, 1);
+                    o20 = vfmaq_laneq_f32(o20, d0, vm, 2); o21 = vfmaq_laneq_f32(o21, d1, vm, 2);
+                    o22 = vfmaq_laneq_f32(o22, d2, vm, 2); o23 = vfmaq_laneq_f32(o23, d3, vm, 2);
+                    o30 = vfmaq_laneq_f32(o30, d0, vm, 3); o31 = vfmaq_laneq_f32(o31, d1, vm, 3);
+                    o32 = vfmaq_laneq_f32(o32, d2, vm, 3); o33 = vfmaq_laneq_f32(o33, d3, vm, 3);
+                }
+                vst1q_f32(out0 + r, vmulq_f32(o00, vscale)); vst1q_f32(out0 + r + 4, vmulq_f32(o01, vscale));
+                vst1q_f32(out0 + r + 8, vmulq_f32(o02, vscale)); vst1q_f32(out0 + r + 12, vmulq_f32(o03, vscale));
+                vst1q_f32(out1 + r, vmulq_f32(o10, vscale)); vst1q_f32(out1 + r + 4, vmulq_f32(o11, vscale));
+                vst1q_f32(out1 + r + 8, vmulq_f32(o12, vscale)); vst1q_f32(out1 + r + 12, vmulq_f32(o13, vscale));
+                vst1q_f32(out2 + r, vmulq_f32(o20, vscale)); vst1q_f32(out2 + r + 4, vmulq_f32(o21, vscale));
+                vst1q_f32(out2 + r + 8, vmulq_f32(o22, vscale)); vst1q_f32(out2 + r + 12, vmulq_f32(o23, vscale));
+                vst1q_f32(out3 + r, vmulq_f32(o30, vscale)); vst1q_f32(out3 + r + 4, vmulq_f32(o31, vscale));
+                vst1q_f32(out3 + r + 8, vmulq_f32(o32, vscale)); vst1q_f32(out3 + r + 12, vmulq_f32(o33, vscale));
+            }
+            for (; r + 4 <= DV; r += 4) {
+                float32x4_t o00 = vld1q_f32(p0 + r), o10 = vld1q_f32(p1 + r);
+                float32x4_t o20 = vld1q_f32(p2 + r), o30 = vld1q_f32(p3 + r);
+                for (int j = 0; j < j_end; j++) {
+                    const float32x4_t vm = vld1q_f32(m4[j]);
+                    const float32x4_t d0 = vld1q_f32(D_buf + (size_t)j * (size_t)DV + r);
+                    o00 = vfmaq_laneq_f32(o00, d0, vm, 0);
+                    o10 = vfmaq_laneq_f32(o10, d0, vm, 1);
+                    o20 = vfmaq_laneq_f32(o20, d0, vm, 2);
+                    o30 = vfmaq_laneq_f32(o30, d0, vm, 3);
+                }
+                vst1q_f32(out0 + r, vmulq_f32(o00, vscale));
+                vst1q_f32(out1 + r, vmulq_f32(o10, vscale));
+                vst1q_f32(out2 + r, vmulq_f32(o20, vscale));
+                vst1q_f32(out3 + r, vmulq_f32(o30, vscale));
+            }
+            float *outs[4] = { out0, out1, out2, out3 };
+            for (int di = 0; di < 4; di++) {
+                const int gt = off + t0 + i0 + di;
+                v4_rmsnorm(outs[di], ssm_norm, DV, eps, outs[di]);
+                if (z_all && gate_mode != 0) {
+                    const float *z = z_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                    v4_gdn_wy_apply_gate(outs[di], z, DV, gate_mode);
+                }
+            }
+        }
+#endif
+        for (; i0 < tb; i0++) {
+            const float *Mi = M_mat + i0 * TRIPI_V4_GDN_WY_B;
+            const float *pi = P_buf + (size_t)i0 * (size_t)DV;
+            const int gt = off + t0 + i0;
+            float *out_h = out_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+            int r = 0;
+#if defined(__aarch64__)
+            for (; r + 16 <= DV; r += 16) {
+                float32x4_t o0 = vld1q_f32(pi + r),     o1 = vld1q_f32(pi + r + 4);
+                float32x4_t o2 = vld1q_f32(pi + r + 8), o3 = vld1q_f32(pi + r + 12);
+                for (int j = 0; j <= i0; j++) {
+                    const float32x4_t vm = vdupq_n_f32(Mi[j]);
+                    const float *dj = D_buf + (size_t)j * (size_t)DV + r;
+                    o0 = vfmaq_f32(o0, vld1q_f32(dj),      vm);
+                    o1 = vfmaq_f32(o1, vld1q_f32(dj + 4),  vm);
+                    o2 = vfmaq_f32(o2, vld1q_f32(dj + 8),  vm);
+                    o3 = vfmaq_f32(o3, vld1q_f32(dj + 12), vm);
+                }
+                vst1q_f32(out_h + r,      vmulq_f32(o0, vscale));
+                vst1q_f32(out_h + r + 4,  vmulq_f32(o1, vscale));
+                vst1q_f32(out_h + r + 8,  vmulq_f32(o2, vscale));
+                vst1q_f32(out_h + r + 12, vmulq_f32(o3, vscale));
+            }
+            for (; r + 4 <= DV; r += 4) {
+                float32x4_t o0 = vld1q_f32(pi + r);
+                for (int j = 0; j <= i0; j++) {
+                    o0 = vfmaq_f32(o0, vld1q_f32(D_buf + (size_t)j * (size_t)DV + r), vdupq_n_f32(Mi[j]));
+                }
+                vst1q_f32(out_h + r, vmulq_f32(o0, vscale));
+            }
+#else
+            for (; r < DV; r++) {
+                float acc = pi[r];
+                for (int j = 0; j <= i0; j++) {
+                    acc += Mi[j] * D_buf[(size_t)j * (size_t)DV + (size_t)r];
+                }
+                out_h[r] = acc * scale;
+            }
+#endif
+            v4_rmsnorm(out_h, ssm_norm, DV, eps, out_h);
+            if (z_all && gate_mode != 0) {
+                const float *z = z_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
+                v4_gdn_wy_apply_gate(out_h, z, DV, gate_mode);
+            }
+        }
+
+        /* 6. Single end-of-chunk state update: S_out = exp(G_{tb-1}) * S_rd + D_tilde^T * K_blk */
+        const double g_end = G_cum[tb - 1];
+        for (int j = 0; j < tb - 1; j++) {
+            const double dg = g_end - G_cum[j];
+            const float fac = (dg < -88.0) ? 0.0f : expf((float)dg);
+            v4_scale_f32_vec(D_buf + (size_t)j * (size_t)DV, fac, DV);
+        }
+        const float gamma_blk = exp_G[tb - 1];
+#if defined(__aarch64__)
+        const float32x4_t vgam = vdupq_n_f32(gamma_blk);
+        for (int r = 0; r < DV; r += 4) {
+            const float *sr0 = S_rd  + (size_t)r * (size_t)DK;
+            const float *sr1 = sr0 + DK, *sr2 = sr1 + DK, *sr3 = sr2 + DK;
+            float       *sw0 = S_out + (size_t)r * (size_t)DK;
+            float       *sw1 = sw0 + DK, *sw2 = sw1 + DK, *sw3 = sw2 + DK;
+            int k = 0;
+            for (; k + 16 <= DK; k += 16) {
+                float32x4_t s00 = vmulq_f32(vld1q_f32(sr0 + k),      vgam);
+                float32x4_t s01 = vmulq_f32(vld1q_f32(sr0 + k + 4),  vgam);
+                float32x4_t s02 = vmulq_f32(vld1q_f32(sr0 + k + 8),  vgam);
+                float32x4_t s03 = vmulq_f32(vld1q_f32(sr0 + k + 12), vgam);
+                float32x4_t s10 = vmulq_f32(vld1q_f32(sr1 + k),      vgam);
+                float32x4_t s11 = vmulq_f32(vld1q_f32(sr1 + k + 4),  vgam);
+                float32x4_t s12 = vmulq_f32(vld1q_f32(sr1 + k + 8),  vgam);
+                float32x4_t s13 = vmulq_f32(vld1q_f32(sr1 + k + 12), vgam);
+                float32x4_t s20 = vmulq_f32(vld1q_f32(sr2 + k),      vgam);
+                float32x4_t s21 = vmulq_f32(vld1q_f32(sr2 + k + 4),  vgam);
+                float32x4_t s22 = vmulq_f32(vld1q_f32(sr2 + k + 8),  vgam);
+                float32x4_t s23 = vmulq_f32(vld1q_f32(sr2 + k + 12), vgam);
+                float32x4_t s30 = vmulq_f32(vld1q_f32(sr3 + k),      vgam);
+                float32x4_t s31 = vmulq_f32(vld1q_f32(sr3 + k + 4),  vgam);
+                float32x4_t s32 = vmulq_f32(vld1q_f32(sr3 + k + 8),  vgam);
+                float32x4_t s33 = vmulq_f32(vld1q_f32(sr3 + k + 12), vgam);
+                for (int j = 0; j < tb; j++) {
+                    const float32x4_t vd = vld1q_f32(D_buf + (size_t)j * (size_t)DV + r);
+                    const float *kj = K_blk + (size_t)j * (size_t)DK + k;
+                    const float32x4_t vk0 = vld1q_f32(kj),      vk1 = vld1q_f32(kj + 4);
+                    const float32x4_t vk2 = vld1q_f32(kj + 8),  vk3 = vld1q_f32(kj + 12);
+                    s00 = vfmaq_laneq_f32(s00, vk0, vd, 0); s01 = vfmaq_laneq_f32(s01, vk1, vd, 0);
+                    s02 = vfmaq_laneq_f32(s02, vk2, vd, 0); s03 = vfmaq_laneq_f32(s03, vk3, vd, 0);
+                    s10 = vfmaq_laneq_f32(s10, vk0, vd, 1); s11 = vfmaq_laneq_f32(s11, vk1, vd, 1);
+                    s12 = vfmaq_laneq_f32(s12, vk2, vd, 1); s13 = vfmaq_laneq_f32(s13, vk3, vd, 1);
+                    s20 = vfmaq_laneq_f32(s20, vk0, vd, 2); s21 = vfmaq_laneq_f32(s21, vk1, vd, 2);
+                    s22 = vfmaq_laneq_f32(s22, vk2, vd, 2); s23 = vfmaq_laneq_f32(s23, vk3, vd, 2);
+                    s30 = vfmaq_laneq_f32(s30, vk0, vd, 3); s31 = vfmaq_laneq_f32(s31, vk1, vd, 3);
+                    s32 = vfmaq_laneq_f32(s32, vk2, vd, 3); s33 = vfmaq_laneq_f32(s33, vk3, vd, 3);
+                }
+                vst1q_f32(sw0 + k, s00); vst1q_f32(sw0 + k + 4, s01); vst1q_f32(sw0 + k + 8, s02); vst1q_f32(sw0 + k + 12, s03);
+                vst1q_f32(sw1 + k, s10); vst1q_f32(sw1 + k + 4, s11); vst1q_f32(sw1 + k + 8, s12); vst1q_f32(sw1 + k + 12, s13);
+                vst1q_f32(sw2 + k, s20); vst1q_f32(sw2 + k + 4, s21); vst1q_f32(sw2 + k + 8, s22); vst1q_f32(sw2 + k + 12, s23);
+                vst1q_f32(sw3 + k, s30); vst1q_f32(sw3 + k + 4, s31); vst1q_f32(sw3 + k + 8, s32); vst1q_f32(sw3 + k + 12, s33);
+            }
+            for (; k + 4 <= DK; k += 4) {
+                float32x4_t s00 = vmulq_f32(vld1q_f32(sr0 + k), vgam);
+                float32x4_t s10 = vmulq_f32(vld1q_f32(sr1 + k), vgam);
+                float32x4_t s20 = vmulq_f32(vld1q_f32(sr2 + k), vgam);
+                float32x4_t s30 = vmulq_f32(vld1q_f32(sr3 + k), vgam);
+                for (int j = 0; j < tb; j++) {
+                    const float32x4_t vd = vld1q_f32(D_buf + (size_t)j * (size_t)DV + r);
+                    const float32x4_t vk = vld1q_f32(K_blk + (size_t)j * (size_t)DK + k);
+                    s00 = vfmaq_laneq_f32(s00, vk, vd, 0);
+                    s10 = vfmaq_laneq_f32(s10, vk, vd, 1);
+                    s20 = vfmaq_laneq_f32(s20, vk, vd, 2);
+                    s30 = vfmaq_laneq_f32(s30, vk, vd, 3);
+                }
+                vst1q_f32(sw0 + k, s00);
+                vst1q_f32(sw1 + k, s10);
+                vst1q_f32(sw2 + k, s20);
+                vst1q_f32(sw3 + k, s30);
+            }
+        }
+#else
+        for (int r = 0; r < DV; r++) {
+            const float *sr = S_rd  + (size_t)r * (size_t)DK;
+            float       *sw = S_out + (size_t)r * (size_t)DK;
+            for (int k = 0; k < DK; k++) {
+                float acc = sr[k] * gamma_blk;
+                for (int j = 0; j < tb; j++) {
+                    acc += D_buf[(size_t)j * (size_t)DV + (size_t)r] * K_blk[(size_t)j * (size_t)DK + (size_t)k];
+                }
+                sw[k] = acc;
+            }
+        }
+#endif
+    }
+    return 1;
+}
 
 static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
     V4GdnRecCtx *c = (V4GdnRecCtx *)p;
@@ -508,9 +1006,13 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
     const int n = c->n, NK = c->NK, NV = c->NV, DK = c->DK, DV = c->DV, C = c->C;
     const float scale = 1.0f / sqrtf((float)DK);
     const int rtile = (c->row_tile > 0 && n > 1 && (DV & 1) == 0) ? c->row_tile : 0;
+    const int try_wy = (c->use_wy && n >= 16 && DK >= 4 && DV >= 4 && (DK & 3) == 0 && (DV & 3) == 0);
+    float *wy_scratch = try_wy
+        ? (float *)v4_aligned_alloc(v4_gdn_wy_scratch_floats(DK, DV) * sizeof(float))
+        : NULL;
     float o_tmp_stk[256] __attribute__((aligned(64)));
     float *o_tmp = (DV <= 256) ? o_tmp_stk : (float *)v4_aligned_alloc((size_t)DV * sizeof(float));
-    if (!o_tmp) return;
+    if (!o_tmp) { free(wy_scratch); return; }
     (void)tid; (void)nt;
 
     while (1) {
@@ -521,6 +1023,14 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
         float       *S_out = c->S_out + (size_t)hv * (size_t)DV * (size_t)DK;
         const float a_val = L->ssm_a[hv];
         const float dt_b  = L->ssm_dt_bias[hv];
+
+        if (wy_scratch && v4_gdn_wy_run_head(
+                hv, hk, 0, n, NK, NV, DK, DV, C,
+                a_val, dt_b, L->ssm_norm, c->eps, c->z_all ? 1 : 0,
+                S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all,
+                wy_scratch)) {
+            continue;
+        }
 
         if (rtile > 0) {
             float decay_t[TRIPI_V4_MOE_SPEC_MAX_M];
@@ -771,6 +1281,7 @@ static void v4_gdn_recurrence_task(int tid, int nt, void *p) {
     }
 
     if (o_tmp != o_tmp_stk) free(o_tmp);
+    free(wy_scratch);
 }
 
 typedef struct {
@@ -1035,6 +1546,7 @@ void v4_moe_int_gdn_run_recurrence_impl(
     rc.eps = m->spec.eps; rc.qkv = m->gdn_qkv; rc.z_all = defer_gate ? NULL : m->gdn_z;
     rc.alpha = m->gdn_alpha; rc.beta = m->gdn_beta; rc.kq_all = kq_all; rc.out_all = m->gdn_out;
     rc.row_tile = m->env_gdn_tile;
+    rc.use_wy   = m->env_gdn_wy;
     if (m->gdn_spec_active && m->in_verify && m->gdn_snap && m->gdn_snap[layer]) {
         rc.S_in  = m->gdn_state[layer];
         rc.S_out = m->gdn_snap[layer];
@@ -1071,6 +1583,7 @@ void v4_moe_int_gdn_run_recurrence_slot(
     rc.qkv = qkv; rc.z_all = z_all; rc.alpha = alpha; rc.beta = beta;
     rc.kq_all = NULL; rc.out_all = out_all;
     rc.row_tile = m->env_gdn_tile;
+    rc.use_wy   = m->env_gdn_wy;
     atomic_store(&rc.next_hv, 0);
     tripi_v4_parallel(m->rt, v4_gdn_recurrence_task, &rc);
 }
