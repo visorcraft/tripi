@@ -347,6 +347,17 @@ static void test_vis_gpu_frac_auto_policy(void) {
     VG_CHECK(tripi_mm_resolve_vis_gpu_frac(0.24f, BF16, true) == 0.24f);
     VG_CHECK(tripi_mm_resolve_vis_gpu_frac(0.5f, BF16, true) == 0.5f);
     VG_CHECK(tripi_mm_resolve_vis_gpu_frac(0.0f, Q8_0, false) == 0.0f);
+    VG_CHECK(tripi_mm_resolve_vis_gpu_frac(-0.0f, Q8_0, false) == 0.0f);
+    VG_CHECK(!signbit(tripi_mm_resolve_vis_gpu_frac(-0.0f, Q8_0, false)));
+
+    /* non-finite inputs fail closed to 0.0f (never enter auto or propagate NaN/Inf) */
+    const float non_finite[] = { (float)NAN, (float)INFINITY, -(float)INFINITY };
+    for (size_t i = 0; i < sizeof(non_finite) / sizeof(non_finite[0]); i++) {
+        VG_CHECK(tripi_mm_resolve_vis_gpu_frac(non_finite[i], Q8_0, false) == 0.0f);
+        VG_CHECK(tripi_mm_resolve_vis_gpu_frac(non_finite[i], Q8_0, true) == 0.0f);
+        VG_CHECK(tripi_mm_resolve_vis_gpu_frac(non_finite[i], BF16, true) == 0.0f);
+        VG_CHECK(!(isfinite(non_finite[i]) && non_finite[i] < 0.0f));
+    }
 
     /* dominant ViT weight type */
     const int all_bf16[] = { BF16, BF16, BF16, BF16 };

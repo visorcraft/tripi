@@ -88,7 +88,8 @@ int tripi_mm_dominant_ggml_type(const int *types, size_t n) {
 }
 
 float tripi_mm_resolve_vis_gpu_frac(float requested, int vit_weight_ggml_type, bool cpu_bfmmla) {
-    if (requested >= 0.0f) return requested;
+    if (!isfinite(requested)) return 0.0f;
+    if (requested >= 0.0f) return (requested == 0.0f) ? 0.0f : requested;
     if (vit_weight_ggml_type == MM_GGML_TYPE_BF16 && cpu_bfmmla) return 0.0f;
     return TRIPI_MM_VIS_GPU_FRAC_DEFAULT;
 }
@@ -1952,7 +1953,7 @@ TriPiMmContext *tripi_mm_open(
 
     /* Optional Mali-G720 GPU vision shader attach (auto fraction resolved from ViT weights) */
     mm->info.vit_weight_type   = mm_vit_weight_type(sp->layers, sp->n_layers);
-    mm->info.vis_gpu_frac_auto = (gpu_frac < 0.0f);
+    mm->info.vis_gpu_frac_auto = isfinite(gpu_frac) && (gpu_frac < 0.0f);
     gpu_frac = tripi_mm_resolve_vis_gpu_frac(gpu_frac, mm->info.vit_weight_type, tripi_mm_cpu_has_bfmmla());
     mm->info.vis_gpu_frac = gpu_frac;
     if (gpu_frac > 0.01f && mm->fn_vis_gpu_attach_ex) {

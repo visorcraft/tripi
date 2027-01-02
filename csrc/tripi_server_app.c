@@ -606,6 +606,23 @@ static bool server_parse_cli_lora_scale(const char *arg, float *out_scale) {
     return true;
 }
 
+static bool server_parse_cli_vis_gpu_frac(const char *arg, float *out_frac) {
+    if (!arg || !arg[0] || !out_frac) return false;
+    if (strcmp(arg, "auto") == 0) {
+        *out_frac = TRIPI_MM_VIS_GPU_FRAC_AUTO;
+        return true;
+    }
+    if (isspace((unsigned char)arg[0]) || arg[0] == '-') return false;
+    errno = 0;
+    char *endp = NULL;
+    float v = strtof(arg, &endp);
+    if (errno != 0 || endp == arg || *endp != '\0' || !isfinite(v) || v < 0.0f || v > 1.0f) {
+        return false;
+    }
+    *out_frac = (v == 0.0f) ? 0.0f : v;
+    return true;
+}
+
 /* Returns 0 if absent/null, 1 if present and valid, -1 if invalid. */
 static int server_parse_json_lora_scale(const TriPiJson *j, float *out_scale,
                                         char *err_buf, size_t err_cap) {
@@ -13876,8 +13893,8 @@ static uint32_t server_factory_resolve_domains(const TriPiCatalogModelSpec *spec
         }
         if ((spec->mmproj_path && spec->mmproj_path[0]) || spec->role == TRIPI_MODEL_ROLE_VISION) {
             if (fcfg->use_vpu) d |= TRIPI_LEASE_DEV_VPU;
-            /* Auto (< 0) may still resolve to a Mali split for non-BF16 mmproj. */
-            if ((fcfg->vis_gfrac > 0.0f || fcfg->vis_gfrac < 0.0f) &&
+            /* Finite auto (< 0) may still resolve to a Mali split for non-BF16 mmproj; non-finite fails closed. */
+            if (isfinite(fcfg->vis_gfrac) && (fcfg->vis_gfrac > 0.0f || fcfg->vis_gfrac < 0.0f) &&
                 spec->device_policy != TRIPI_DEV_POLICY_NPU) {
                 d |= TRIPI_LEASE_DEV_GPU_VISION;
             }
@@ -15103,7 +15120,7 @@ static void print_usage(const char *prog) {
         "  --vpu-dev <path>           Linlon VPU device path (default: /dev/video0)\n"
         "  --vision-size <n>          Default aligned vision resolution (default: projector native)\n"
         "  --vision-gpu-frac <f|auto> Mali-G720 GPU vision fraction (default: auto = CPU-only for BF16\n"
-        "                             mmproj on BFMMLA CPUs, else 0.24; 0=CPU)\n"
+        "                             mmproj on BFMMLA CPUs, else 0.24; 0=CPU, range [0.0, 1.0])\n"
         "  --vision-gpu-mode <bf16|i8> Mali-G720 vision shader mode (default: bf16)\n"
         "  --anima-quant <q8|q4|bf16> Anima DiT weight quantization (default: q8)\n"
         "  --dit <path>               Optional Anima DiT .safetensors override\n"
@@ -15440,9 +15457,11 @@ int tripi_server_app_main(int argc, char **argv) {
         else if (strcmp(a, "--no-vpu") == 0) use_vpu = 0;
         else if (strcmp(a, "--vpu-dev") == 0 && i + 1 < argc) vpu_dev = argv[++i];
         else if (strcmp(a, "--vision-size") == 0 && i + 1 < argc) vis_size = atoi(argv[++i]);
-        else if (strcmp(a, "--vision-gpu-frac") == 0 && i + 1 < argc) {
-            const char *vf = argv[++i];
-            vis_gfrac = (strcmp(vf, "auto") == 0) ? TRIPI_MM_VIS_GPU_FRAC_AUTO : strtof(vf, NULL);
+        else if (strcmp(a, "--vision-gpu-frac") == 0) {
+            if (i + 1 >= argc || !server_parse_cli_vis_gpu_frac(argv[++i], &vis_gfrac)) {
+                fprintf(stderr, "[tripi-server] --vision-gpu-frac must be 'auto' or a finite number in [0.0, 1.0]\n");
+                return 2;
+            }
         }
         else if (strcmp(a, "--vision-gpu-mode") == 0 && i + 1 < argc) {
             const char *vm = argv[++i];

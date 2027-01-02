@@ -1788,6 +1788,23 @@ static void run_plaintext_e2e_suite(const char *gguf_path) {
         setenv("TRIPI_PREFILL_THREADS", "0", 1);
         CHECK(tripi_server_app_main(5, a_env) == 2, "server CLI rejects TRIPI_PREFILL_THREADS=0 env");
         unsetenv("TRIPI_PREFILL_THREADS");
+
+        /* --vision-gpu-frac: accept 'auto' or finite [0.0, 1.0]; fail closed on negative, non-finite, out-of-range, garbage, missing */
+        const char *bad_vgf[] = { "-0.5", "-0.0", "NaN", "nan", "inf", "-inf", "1.5", "0.24abc", "", " 0.24" };
+        for (size_t i = 0; i < sizeof(bad_vgf) / sizeof(bad_vgf[0]); i++) {
+            char *a_vgf_bad[] = { "tripi-server", "-m", "/tmp/dummy.gguf", "--vision-gpu-frac", (char *)bad_vgf[i] };
+            CHECK(tripi_server_app_main(5, a_vgf_bad) == 2,
+                  "server CLI rejects --vision-gpu-frac '%s'", bad_vgf[i]);
+        }
+        char *a_vgf_miss[] = { "tripi-server", "-m", "/tmp/dummy.gguf", "--vision-gpu-frac" };
+        CHECK(tripi_server_app_main(4, a_vgf_miss) == 2, "server CLI rejects missing --vision-gpu-frac value");
+
+        const char *ok_vgf[] = { "auto", "0", "0.0", "0.24", "1.0" };
+        for (size_t i = 0; i < sizeof(ok_vgf) / sizeof(ok_vgf[0]); i++) {
+            char *a_vgf_ok[] = { "tripi-server", "--vision-gpu-frac", (char *)ok_vgf[i], "--version" };
+            CHECK(tripi_server_app_main(4, a_vgf_ok) == 0,
+                  "server CLI accepts --vision-gpu-frac '%s'", ok_vgf[i]);
+        }
     }
 
     TriPiModelCatalog cat;
