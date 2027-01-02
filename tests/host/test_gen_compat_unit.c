@@ -75,6 +75,19 @@ struct TriPiPixelState   { int dummy; };
 struct TriPiFlung        { int dummy; };
 struct TriPiDrafter      { int dummy; };
 struct TriPiZayaHeads    { int dummy; };
+struct TriPiRuntime {
+    int         spawned_threads;
+    _Atomic int active_threads;
+};
+struct TriPiV4Moe  { int dummy; };
+struct TriPiNpuMoe { int dummy; };
+
+static _Atomic int g_gc_cur_active_thr      = 1;
+static _Atomic int g_gc_obs_zaya_pf_thr     = 0;
+static _Atomic int g_gc_obs_zaya_ver_thr    = 0;
+static _Atomic int g_gc_obs_zaya_ver_calls  = 0;
+static _Atomic int g_gc_obs_zaya_head_thr   = 0;
+static _Atomic int g_gc_obs_zaya_head_calls = 0;
 
 void tripi_v4_fwht_rows_f32(TriPiRuntime *rt, float *x, int n_rows, int K, int block_size, const float *signs_opt) {
     (void)rt; (void)x; (void)n_rows; (void)K; (void)block_size; (void)signs_opt;
@@ -90,9 +103,18 @@ void tripi_v4_dequant_rows_f32(TriPiRuntime *rt, const uint8_t *src, int type, c
 uint32_t tripi_v4_abi_version(void) { return TRIPI_V4_ABI_VERSION; }
 int  tripi_runtime_create(const TriPiRuntimeConfig *cfg, TriPiRuntime **out) { (void)cfg; if (out) *out = NULL; return 0; }
 void tripi_runtime_destroy(TriPiRuntime *rt) { (void)rt; }
-int  tripi_runtime_get_spawned_threads(const TriPiRuntime *rt) { (void)rt; return 1; }
-int  tripi_runtime_get_active_threads(const TriPiRuntime *rt) { (void)rt; return 1; }
-int  tripi_runtime_set_active_threads(TriPiRuntime *rt, int n) { (void)rt; return n; }
+int  tripi_runtime_get_spawned_threads(const TriPiRuntime *rt) { return rt ? rt->spawned_threads : 1; }
+int  tripi_runtime_get_active_threads(const TriPiRuntime *rt) {
+    return rt ? atomic_load(&rt->active_threads) : atomic_load(&g_gc_cur_active_thr);
+}
+int  tripi_runtime_set_active_threads(TriPiRuntime *rt, int n) {
+    int sp = rt ? rt->spawned_threads : 1;
+    int clamped = (n > 0) ? n : 1;
+    if (sp > 0 && clamped > sp) clamped = sp;
+    if (rt) atomic_store(&rt->active_threads, clamped);
+    atomic_store(&g_gc_cur_active_thr, clamped);
+    return clamped;
+}
 void tripi_runtime_pin_caller(TriPiRuntime *rt) { (void)rt; }
 void tripi_runtime_restore_caller_affinity(TriPiRuntime *rt) { (void)rt; }
 void tripi_v4_dense_destroy(TriPiV4Dense *d) { (void)d; }
@@ -113,7 +135,11 @@ int  tripi_v4_moe_set_lora(TriPiV4Moe *m, const TriPiLoraSpec *s) { (void)m;(voi
 int  tripi_v4_moe_set_lora_scale(TriPiV4Moe *m, float s) { (void)m;(void)s; return 0; }
 void tripi_v4_moe_set_aux_layers(TriPiV4Moe *m, const int32_t *l, int n) { (void)m;(void)l;(void)n; }
 int  tripi_v4_moe_set_solospec_lora(TriPiV4Moe *m, int nl, int rk, int wk, float sc, int fm, const uint8_t *const *a, const uint8_t *const *b) { (void)m;(void)nl;(void)rk;(void)wk;(void)sc;(void)fm;(void)a;(void)b; return 0; }
-int32_t tripi_v4_moe_prefill(TriPiV4Moe *m, const int32_t *i, int n, int p, float *h, int d) { (void)m;(void)i;(void)n;(void)p;(void)h;(void)d; return 1; }
+int32_t tripi_v4_moe_prefill(TriPiV4Moe *m, const int32_t *i, int n, int p, float *h, int d) {
+    (void)m; (void)i; (void)n; (void)p; (void)h; (void)d;
+    atomic_store(&g_gc_obs_zaya_pf_thr, atomic_load(&g_gc_cur_active_thr));
+    return (int32_t)'a';
+}
 int32_t tripi_v4_moe_prefill_embeds(TriPiV4Moe *m, const int32_t *i, const float *e, int n, int p, float *h, int d) { (void)m;(void)i;(void)e;(void)n;(void)p;(void)h;(void)d; return 1; }
 int  tripi_v4_moe_prefill_all_h(TriPiV4Moe *m, const int32_t *i, int n, int p, float *o) { (void)m;(void)i;(void)n;(void)p;(void)o; return 0; }
 void tripi_v4_moe_body_step(TriPiV4Moe *m, int32_t t, int p, float *x, float *h) { (void)m;(void)t;(void)p;(void)x;(void)h; }
@@ -133,7 +159,15 @@ void tripi_v4_moe_set_next_verify_keep_rows(TriPiV4Moe *m, int k) { (void)m;(voi
 void tripi_v4_moe_verify_batch(TriPiV4Moe *m, const int32_t *t, int mt, int p, int32_t *o, float *h) { (void)m;(void)t;(void)mt;(void)p;(void)o;(void)h; }
 void tripi_v4_moe_commit_spec_state(TriPiV4Moe *m, const int32_t *t, int p, int a, int mv) { (void)m;(void)t;(void)p;(void)a;(void)mv; }
 void tripi_v4_moe_head_slice(TriPiV4Moe *m, const float *h, int r0, int r1, float *ov, int32_t *oi) { (void)m;(void)h;(void)r0;(void)r1;(void)ov;(void)oi; }
-void tripi_v4_moe_head_batch_slice(TriPiV4Moe *m, const float *h, int mt, int r0, int r1, float *ov, int32_t *oi) { (void)m;(void)h;(void)mt;(void)r0;(void)r1;(void)ov;(void)oi; }
+void tripi_v4_moe_head_batch_slice(TriPiV4Moe *m, const float *h, int mt, int r0, int r1, float *ov, int32_t *oi) {
+    (void)m; (void)h; (void)r0; (void)r1;
+    atomic_store(&g_gc_obs_zaya_head_thr, atomic_load(&g_gc_cur_active_thr));
+    atomic_fetch_add(&g_gc_obs_zaya_head_calls, 1);
+    for (int i = 0; i < mt; i++) {
+        if (ov) ov[i] = 1.0f;
+        if (oi) oi[i] = (int32_t)'b';
+    }
+}
 void tripi_v4_moe_prep_head_rows(TriPiV4Moe *m, const float *h, int mt, float *o) { (void)m;(void)h;(void)mt;(void)o; }
 void tripi_v4_moe_get_last_x(TriPiV4Moe *m, int c, float *x, float *h) { (void)m;(void)c;(void)x;(void)h; }
 void tripi_v4_moe_get_all_h_norm(TriPiV4Moe *m, int n, float *o) { (void)m;(void)n;(void)o; }
@@ -145,7 +179,11 @@ int32_t tripi_v4_moe_mtp_step(TriPiV4Moe *m, const int32_t *t, const float *h, i
 void tripi_v4_moe_embed_batch(TriPiV4Moe *m, const int32_t *i, int n) { (void)m;(void)i;(void)n; }
 void tripi_v4_moe_embed_override(TriPiV4Moe *m, const float *e, int n) { (void)m;(void)e;(void)n; }
 int  tripi_v4_moe_cpu_layer_prep_npu_ex(TriPiV4Moe *m, int l, int c, int p, int se, int er, int sm, int sg, int sd, int zr, int fl, const int32_t *sl, int nl, float *vh, int32_t *vt, int32_t *vsg, int32_t *vsd, int32_t *ve, float *vw, int32_t *ti, float *tw, TriPiV4NpuPrepTelemetry *tel) { (void)m;(void)l;(void)c;(void)p;(void)se;(void)er;(void)sm;(void)sg;(void)sd;(void)zr;(void)fl;(void)sl;(void)nl;(void)vh;(void)vt;(void)vsg;(void)vsd;(void)ve;(void)vw;(void)ti;(void)tw;(void)tel; return 0; }
-void tripi_v4_moe_run_cpu_exps_cur(TriPiV4Moe *m, int l, int c, const int32_t *ti, const float *tw, int lo, int hi) { (void)m;(void)l;(void)c;(void)ti;(void)tw;(void)lo;(void)hi; }
+void tripi_v4_moe_run_cpu_exps_cur(TriPiV4Moe *m, int l, int c, const int32_t *ti, const float *tw, int lo, int hi) {
+    (void)m; (void)l; (void)c; (void)ti; (void)tw; (void)lo; (void)hi;
+    atomic_store(&g_gc_obs_zaya_ver_thr, atomic_load(&g_gc_cur_active_thr));
+    atomic_fetch_add(&g_gc_obs_zaya_ver_calls, 1);
+}
 void tripi_v4_moe_merge_npu_delta_layer(TriPiV4Moe *m, int l, int c, const float *d) { (void)m;(void)l;(void)c;(void)d; }
 void tripi_v4_moe_merge_npu_delta_folded(TriPiV4Moe *m, int c, int gf, const float *d) { (void)m;(void)c;(void)gf;(void)d; }
 int  tripi_v4_moe_set_solospec_mask(TriPiV4Moe *m, int mode, int n, const uint8_t *b, const int32_t *p, const int32_t *k) { (void)m;(void)mode;(void)n;(void)b;(void)p;(void)k; return 0; }
@@ -301,7 +339,15 @@ int  tripi_drafter_step_linear(TriPiDrafter *d, const float *a, int na, int cp, 
 int  tripi_drafter_step_linear_timed(TriPiDrafter *d, const float *a, int na, int cp, int32_t cur, int pp, int nd, int sfa, int32_t *od, double *t1, double *t2, double *t3, double *t4) { (void)d;(void)a;(void)na;(void)cp;(void)cur;(void)pp;(void)nd;(void)sfa;(void)od;(void)t1;(void)t2;(void)t3;(void)t4; return 0; }
 const float *tripi_drafter_last_probs(const TriPiDrafter *d) { (void)d; return NULL; }
 void tripi_zaya_heads_close(TriPiZayaHeads *z) { free(z); }
-void tripi_zaya_heads_draft(TriPiZayaHeads *z, const float *h, int nd, int32_t t, float tp, float th, uint64_t *r, int32_t *od, float *op, double *tm, double *os) { (void)z;(void)h;(void)nd;(void)t;(void)tp;(void)th;(void)r;(void)od;(void)op;(void)tm;(void)os; }
+void tripi_zaya_heads_draft(TriPiZayaHeads *z, const float *h, int nd, int32_t t, float tp, float th, uint64_t *r, int32_t *od, float *op, double *tm, double *os) {
+    (void)z; (void)h; (void)t; (void)tp; (void)th; (void)r;
+    for (int i = 0; i < nd; i++) {
+        if (od) od[i] = (int32_t)'b';
+        if (op) op[i] = 0.9f;
+    }
+    if (tm) *tm = 0.0;
+    if (os) *os = 0.0;
+}
 TriPiDrafter *tripi_drafter_open(const char *p, const TriPiGguf *g, const TriPiTokenizer *t, const char *s, int tm, int bf, int hf, int hv, char *eb, size_t ec) { (void)p;(void)g;(void)t;(void)s;(void)tm;(void)bf;(void)hf;(void)hv;(void)eb;(void)ec; return NULL; }
 TriPiSoloSpecAdapter *tripi_solospec_open(const char *d, int nl, int H, int wk, int nk, int nv, int dv, char *eb, size_t ec) { (void)d;(void)nl;(void)H;(void)wk;(void)nk;(void)nv;(void)dv;(void)eb;(void)ec; return NULL; }
 TriPiZayaHeads *tripi_zaya_heads_open(const char *p, const TriPiTokenizer *t, int tv, int H, int hf, int hv, char *eb, size_t ec) { (void)p;(void)t;(void)tv;(void)H;(void)hf;(void)hv;(void)eb;(void)ec; return NULL; }
@@ -316,11 +362,20 @@ void tripi_stream_get_stats(const TriPiStreamStore *s, TriPiStreamStats *o) { (v
 int  tripi_npu_validate_dir(const char *d, TriPiNpuBundleHeader *h, char *eb, size_t ec) { (void)d;(void)h;(void)eb;(void)ec; return -1; }
 int  tripi_npu_dense_validate_dir(const char *d, TriPiDenseBundleHeader *h, char *eb, size_t ec) { (void)d;(void)h;(void)eb;(void)ec; return -1; }
 void tripi_npu_moe_close(TriPiNpuMoe *n) { (void)n; }
-void tripi_npu_moe_info(const TriPiNpuMoe *n, TriPiNpuMoeInfo *o) { (void)n; if (o) memset(o, 0, sizeof(*o)); }
+void tripi_npu_moe_info(const TriPiNpuMoe *n, TriPiNpuMoeInfo *o) {
+    if (!o) return;
+    memset(o, 0, sizeof(*o));
+    if (n) {
+        o->nl      = 1;
+        o->chunk_m = 32;
+        o->split_e = 0;
+        o->TOPK    = 2;
+    }
+}
 void tripi_npu_moe_stats(const TriPiNpuMoe *n, TriPiNpuMoeStats *o) { (void)n; if (o) memset(o, 0, sizeof(*o)); }
 void tripi_npu_moe_telemetry(const TriPiNpuMoe *n, TriPiNpuTelemetry *o) { (void)n; if (o) memset(o, 0, sizeof(*o)); }
 void tripi_npu_moe_reset_stats(TriPiNpuMoe *n) { (void)n; }
-int  tripi_npu_moe_is_quarantined(const TriPiNpuMoe *n) { (void)n; return 1; }
+int  tripi_npu_moe_is_quarantined(const TriPiNpuMoe *n) { return n ? 0 : 1; }
 int  tripi_npu_moe_prefetch_async(TriPiNpuMoe *n, int l) { (void)n;(void)l; return -1; }
 int  tripi_npu_moe_pick_bucket(const TriPiNpuMoe *n, int s) { (void)n;(void)s; return -1; }
 int  tripi_npu_moe_submit_async(TriPiNpuMoe *n, int l, int b) { (void)n;(void)l;(void)b; return -1; }
@@ -2332,6 +2387,88 @@ static void run_suite7_h3_metrics(void) {
     tripi_metrics_destroy(m);
 }
 
+static void run_suite8_zaya_npu_phase_threads(TriPiTokenizer *tok) {
+    printf("Suite 8: Zaya NPU speculative verify phase-thread selection through real tripi_generate.c...\n");
+    TriPiRuntime   rt  = { .spawned_threads = 8, .active_threads = 8 };
+    TriPiV4Moe     moe = { 0 };
+    TriPiNpuMoe    npu = { 0 };
+    TriPiZayaHeads zh  = { 0 };
+
+    TriPiEngine *eng = (TriPiEngine *)calloc(1u, sizeof(*eng));
+    CHECK(eng != NULL, "oom TriPiEngine for Zaya suite 8");
+    snprintf(eng->info.arch, sizeof(eng->info.arch), "zaya1");
+    eng->info.family         = TRIPI_FAMILY_MOE;
+    eng->info.nl             = 1;
+    eng->info.H              = SYN_H;
+    eng->info.vocab          = SYN_VOCAB;
+    eng->info.tmax           = SYN_MAX_POS;
+    eng->info.NE             = 32;
+    eng->info.TOPK           = 2;
+    eng->info.has_zaya_heads = true;
+    eng->info.has_npu        = true;
+    eng->cfg.n_threads       = 8;
+    eng->req_n_threads       = 8;
+    eng->tok                 = tok;
+    eng->v4_rt               = &rt;
+    eng->v4_moe              = &moe;
+    eng->npu_runner          = &npu;
+    eng->zaya_heads          = &zh;
+    eng->h_buf               = (float *)calloc(SYN_H, sizeof(float));
+    eng->x_raw_buf           = (float *)calloc(SYN_H, sizeof(float));
+    eng->logits_buf          = (float *)calloc(SYN_VOCAB, sizeof(float));
+    eng->spec_hall           = (float *)calloc(17u * SYN_H, sizeof(float));
+    CHECK(eng->h_buf && eng->x_raw_buf && eng->logits_buf && eng->spec_hall, "oom zaya scratch");
+    pthread_mutex_init(&eng->spec_prior_mu, NULL);
+    pthread_mutex_init(&eng->phase_thr_mu, NULL);
+    eng->phase_thr_mu_init = true;
+
+    CHECK(tripi_engine_set_phase_threads(eng, 8, 4) == 0, "set phase threads 8/4");
+
+    atomic_store(&g_gc_obs_zaya_pf_thr, 0);
+    atomic_store(&g_gc_obs_zaya_ver_thr, 0);
+    atomic_store(&g_gc_obs_zaya_ver_calls, 0);
+    atomic_store(&g_gc_obs_zaya_head_thr, 0);
+    atomic_store(&g_gc_obs_zaya_head_calls, 0);
+
+    TriPiGenParams gp;
+    tripi_gen_params_default(&gp);
+    gp.temperature    = 0.0f;
+    gp.max_new        = 4;
+    gp.zaya_sf_policy = TRIPI_POLICY_ON;
+
+    const int32_t prompt[4] = { (int32_t)'h', (int32_t)'i', (int32_t)'!', (int32_t)' ' };
+    int32_t *out_ids = NULL;
+    int n_out = 0;
+    TriPiGenStats st;
+    memset(&st, 0, sizeof(st));
+
+    int grc = tripi_engine_generate_ids(eng, prompt, 4, &gp, NULL, NULL, &out_ids, &n_out, &st);
+    CHECK(grc == 0 && n_out == 4, "zaya generate_ids failed (rc=%d n_out=%d)", grc, n_out);
+    CHECK(atomic_load(&g_gc_obs_zaya_pf_thr) == 8,
+          "zaya prompt prefill must run at 8T (got %d)", atomic_load(&g_gc_obs_zaya_pf_thr));
+    CHECK(atomic_load(&g_gc_obs_zaya_ver_calls) >= 1 &&
+          atomic_load(&g_gc_obs_zaya_ver_thr) == 4,
+          "zaya NPU speculative verify must run at 4T (calls=%d thr=%d)",
+          atomic_load(&g_gc_obs_zaya_ver_calls), atomic_load(&g_gc_obs_zaya_ver_thr));
+    CHECK(atomic_load(&g_gc_obs_zaya_head_calls) >= 1 &&
+          atomic_load(&g_gc_obs_zaya_head_thr) == 4,
+          "zaya verify head batch must run at 4T (calls=%d thr=%d)",
+          atomic_load(&g_gc_obs_zaya_head_calls), atomic_load(&g_gc_obs_zaya_head_thr));
+
+    free(out_ids);
+    free(eng->gen_out_buf);
+    free(eng->gen_itl_buf);
+    free(eng->gen_pass_ms_buf);
+    free(eng->gen_pass_toks_buf);
+    free(eng->h_buf);
+    free(eng->x_raw_buf);
+    free(eng->logits_buf);
+    free(eng->spec_hall);
+    pthread_mutex_destroy(&eng->spec_prior_mu);
+    pthread_mutex_destroy(&eng->phase_thr_mu);
+    free(eng);
+}
+
 int main(void) {
     printf("=== test_gen_compat_unit (Wave 6 / P2) ===\n");
 
@@ -2345,10 +2482,11 @@ int main(void) {
     run_suite5_e5_grammar_and_x2_wiring(tok);
     run_suite6_p3_jinja_prompt_wiring();
     run_suite7_h3_metrics();
+    run_suite8_zaya_npu_phase_threads(tok);
 
     tripi_tok_free(tok);
     tripi_gguf_close(g);
 
-    printf("=== test_gen_compat_unit: ALL 7 SUITES PASS ===\n");
+    printf("=== test_gen_compat_unit: ALL 8 SUITES PASS ===\n");
     return 0;
 }

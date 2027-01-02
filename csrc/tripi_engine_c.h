@@ -264,7 +264,16 @@ void         tripi_engine_spec_gate_stats(const TriPiEngine *eng, TriPiSpecGateS
 void         tripi_gen_params_default(TriPiGenParams *p);
 bool         tripi_engine_mtp_enabled(const TriPiEngine *eng, const TriPiGenParams *gp);
 
+/* Optional per-phase worker thread overrides passed to tripi_engine_create_ex().
+ * Separate from ABI-frozen TriPiEngineConfig so struct size/offsets never change. */
+typedef struct {
+    int prefill_threads; /* 0 = unset (env/W2/spawned), >0 = explicit prefill active threads */
+    int decode_threads;  /* 0 = unset (env/W2/spawned), >0 = explicit decode active threads */
+} TriPiEnginePhaseThreads;
+
 TriPiEngine *tripi_engine_create(const TriPiEngineConfig *cfg);
+TriPiEngine *tripi_engine_create_ex(const TriPiEngineConfig *cfg,
+                                    const TriPiEnginePhaseThreads *phase_opt);
 /* Create an engine backed by a registered/synthetic TriPiArchDescriptor + ops vtable (R7). */
 TriPiEngine *tripi_engine_create_synthetic(const TriPiArchDescriptor *desc,
                                            void *backend_ctx,
@@ -317,6 +326,15 @@ int tripi_engine_attach_npu(TriPiEngine *eng, void *npu_runner);
 
 /* Last sticky error from prefill/step/generate (0 = ok, <0 = failure). */
 int tripi_engine_last_error(const TriPiEngine *eng);
+
+/* Set/query per-phase active worker thread overrides (prefill vs decode) without
+ * changing TriPiEngineConfig ABI. Passing 0 clears that phase's override back to
+ * W2/spawned default. Values < 0, > TRIPI_PHASE_THREADS_MAX, or exceeding explicit
+ * cfg.n_threads fail closed with -1. Effective values > spawned workers clamp to spawned. */
+int  tripi_engine_set_phase_threads(TriPiEngine *eng, int prefill_threads, int decode_threads);
+void tripi_engine_get_phase_threads(const TriPiEngine *eng,
+                                    int *out_prefill_threads,
+                                    int *out_decode_threads);
 
 /* Set/get active runtime LoRA scale multiplier in [0.0, 16.0] (default 1.0f).
  * Rejects non-finite/out-of-range values. When !info.has_lora (e.g. base model or

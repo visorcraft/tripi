@@ -936,7 +936,15 @@ bool tripi_eng_try_lazy_dense27b_init(TriPiEngine *eng) {
         if (eng->v4_rt) (void)tripi_runtime_set_active_threads(eng->v4_rt, tripi_runtime_get_spawned_threads(eng->v4_rt));
         return false;
     }
+    int prev_act = eng->v4_rt ? tripi_runtime_get_active_threads(eng->v4_rt) : 0;
+    if (eng->v4_rt && eng->d27_base_coop_threads > 0) {
+        (void)tripi_runtime_set_active_threads(eng->v4_rt, eng->d27_base_coop_threads);
+    }
     tripi_dense27b_attach_v4(dr, eng->v4_rt, eng->v4_moe);
+    if (eng->v4_rt && prev_act > 0 && prev_act != eng->d27_base_coop_threads) {
+        (void)tripi_runtime_set_active_threads(eng->v4_rt, prev_act);
+    }
+    tripi_eng_apply_dense27b_phase_threads_to(eng, dr);
     eng->info.load_timers.npu_open_ms += (tripi_eng_now_sec() - t_no0) * 1e3;
     {
         TriPiNpuDenseInfo dni;

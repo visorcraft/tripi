@@ -48,8 +48,12 @@ typedef struct {
     TriPiCfgSource src_npu_cpu;
 } TriPiResolvedRuntimeConfig;
 
+#define TRIPI_PHASE_THREADS_MAX 256
+
 typedef struct {
     int            n_threads;          /* 0 = planner auto, >0 = explicit */
+    int            prefill_threads;    /* 0 = unset/auto (uses n_threads/spawned), >0 = active prefill threads */
+    int            decode_threads;     /* 0 = unset/auto (uses n_threads/spawned), >0 = active decode threads */
     int            tmax;               /* default 4096 */
     int            kv_type;            /* 0 = f16, 1 = q8_0 */
     int            kv_window;          /* 0 = unbounded */
@@ -73,6 +77,8 @@ typedef struct {
     bool           sched_adaptive_b;   /* default false */
 
     TriPiCfgSource src_n_threads;
+    TriPiCfgSource src_prefill_threads;
+    TriPiCfgSource src_decode_threads;
     TriPiCfgSource src_tmax;
     TriPiCfgSource src_kv_type;
     TriPiCfgSource src_gpu_head_frac;
@@ -107,6 +113,8 @@ typedef struct {
 /* Explicit API/CLI input subset for model resolution (avoids header coupling). */
 typedef struct {
     int         n_threads;       /* 0 = unset/auto */
+    int         prefill_threads; /* <= 0 = unset/auto */
+    int         decode_threads;  /* <= 0 = unset/auto */
     int         tmax;            /* <= 0 = unset/default */
     int         kv_type;         /* < 0 = unset/auto (use arch default), 0 = f16, 1 = q8_0 */
     int         kv_window;       /* <= 0 = unset */
@@ -124,6 +132,22 @@ typedef struct {
     int  eagle3_stream_k;        /* <= 0 = unset */
     bool has_stream;             /* model streams experts from NVMe */
 } TriPiConfigRequestInput;
+
+/* Strict positive decimal integer parser for thread counts: rejects NULL, empty,
+ * signs (+/-), whitespace, trailing characters, overflow, or values outside
+ * [min_val, max_val]. Returns 0 on success, -1 on failure. */
+int tripi_config_parse_thread_count_strict(const char *s, int min_val, int max_val, int *out_val);
+
+/* Strictly parse TRIPI_PREFILL_THREADS and TRIPI_DECODE_THREADS env vars.
+ * Unset or empty env leaves corresponding out_* = 0. Non-empty invalid values
+ * (zero, negative, non-numeric, whitespace, trailing garbage, overflow, > max)
+ * fail closed (returns -1 with diagnostic in err_buf). Set skip_prefill or
+ * skip_decode true when explicitly overridden by CLI/catalog/API. */
+int tripi_config_parse_phase_threads_env_ex(bool skip_prefill,
+                                            bool skip_decode,
+                                            int *out_prefill_threads,
+                                            int *out_decode_threads,
+                                            char *err_buf, size_t err_cap);
 
 /* Runtime config defaults and env resolution (explicit_opt fields beat env). */
 void tripi_config_runtime_default(TriPiResolvedRuntimeConfig *out);

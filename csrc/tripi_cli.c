@@ -277,6 +277,8 @@ static void print_usage(const char *prog) {
         "  --npu-cache <dir>          Optional Zhouyi V3 NPU pack dir\n"
         "  --spv-dir <dir>            SPIR-V shader dir for Mali-G720 GPU head (default: auto via $ORIGIN)\n"
         "  --threads <n>              Worker threads (default: 0 = planner auto)\n"
+        "  --prefill-threads <n>      Active worker threads during prefill (default: TRIPI_PREFILL_THREADS or --threads; clamped to spawned)\n"
+        "  --decode-threads <n>       Active worker threads during decode (default: TRIPI_DECODE_THREADS or --threads; clamped to spawned)\n"
         "  --tmax <n>                 Max sequence length (default: 4096)\n"
         "  --kv-type <f16|q8_0>       KV cache dtype (default: planner auto)\n"
         "  --kv-profile <codec|list>  Validate/select KV precision profile (f16|q8_0|k8v4_had|had4|had3|list)\n"
@@ -744,6 +746,8 @@ int main(int argc, char **argv) {
     int  add_bos        = -1;
     TriPiToolParserMode tool_parser = TRIPI_TOOL_PARSER_AUTO;
     bool tool_parser_explicit = false;
+    int cli_prefill_threads = 0;
+    int cli_decode_threads  = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -864,6 +868,24 @@ int main(int argc, char **argv) {
             cfg.spv_dir = argv[++i];
         } else if (strcmp(a, "--threads") == 0 && i + 1 < argc) {
             cfg.n_threads = atoi(argv[++i]);
+        } else if (strcmp(a, "--prefill-threads") == 0) {
+            if (i + 1 >= argc ||
+                tripi_config_parse_thread_count_strict(argv[++i], 1, TRIPI_PHASE_THREADS_MAX,
+                                                       &cli_prefill_threads) != 0) {
+                fprintf(stderr, "error: --prefill-threads requires an integer in [1, %d]\n",
+                        TRIPI_PHASE_THREADS_MAX);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+        } else if (strcmp(a, "--decode-threads") == 0) {
+            if (i + 1 >= argc ||
+                tripi_config_parse_thread_count_strict(argv[++i], 1, TRIPI_PHASE_THREADS_MAX,
+                                                       &cli_decode_threads) != 0) {
+                fprintf(stderr, "error: --decode-threads requires an integer in [1, %d]\n",
+                        TRIPI_PHASE_THREADS_MAX);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
         } else if (strcmp(a, "--tmax") == 0 && i + 1 < argc) {
             cfg.tmax = atoi(argv[++i]);
         } else if (strcmp(a, "--kv-type") == 0 && i + 1 < argc) {
@@ -1381,6 +1403,34 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        int env_pf = 0, env_dec = 0;
+        char env_err[256] = {0};
+        if (tripi_config_parse_phase_threads_env_ex(cli_prefill_threads > 0, cli_decode_threads > 0,
+                                                    &env_pf, &env_dec, env_err, sizeof(env_err)) != 0) {
+            fprintf(stderr, "error: %s\n",
+                    env_err[0] ? env_err : "invalid TRIPI_PREFILL_THREADS / TRIPI_DECODE_THREADS");
+            tripi_req_opts_destroy(&req_opts);
+            return 2;
+        }
+        int eff_pf  = (cli_prefill_threads > 0) ? cli_prefill_threads : env_pf;
+        int eff_dec = (cli_decode_threads  > 0) ? cli_decode_threads  : env_dec;
+        if (cfg.n_threads > 0) {
+            if (eff_pf > cfg.n_threads) {
+                fprintf(stderr, "error: prefill threads (%d) exceeds --threads (%d)\n",
+                        eff_pf, cfg.n_threads);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+            if (eff_dec > cfg.n_threads) {
+                fprintf(stderr, "error: decode threads (%d) exceeds --threads (%d)\n",
+                        eff_dec, cfg.n_threads);
+                tripi_req_opts_destroy(&req_opts);
+                return 2;
+            }
+        }
+    }
+
     if (req_opts.xtc_probability > 0.0f) {
         if (!xtc_threshold_set) {
             req_opts.xtc_threshold = 0.1f;
@@ -1828,7 +1878,13 @@ int main(int argc, char **argv) {
     }
 
     double t_total0 = mono_sec();
-    TriPiEngine *eng = tripi_engine_create(&cfg);
+    TriPiEnginePhaseThreads phase_thr = {
+        .prefill_threads = cli_prefill_threads,
+        .decode_threads  = cli_decode_threads,
+    };
+    TriPiEngine *eng = (cli_prefill_threads > 0 || cli_decode_threads > 0)
+                     ? tripi_engine_create_ex(&cfg, &phase_thr)
+                     : tripi_engine_create(&cfg);
     if (!eng) {
         fprintf(stderr, "error: tripi_engine_create failed for %s\n", cfg.gguf_path);
         tripi_req_opts_destroy(&req_opts);
@@ -2225,6 +2281,8 @@ int main(int argc, char **argv) {
     tripi_req_opts_destroy(&req_opts);
     if (lp_col.oom && rc == 0) rc = -1;
     tripi_engine_info(eng, &info);
+    int eff_pf_threads = 0, eff_dec_threads = 0;
+    tripi_engine_get_phase_threads(eng, &eff_pf_threads, &eff_dec_threads);
     double total_s = mono_sec() - t_total0;
     double rss_mib = 0.0, hwm_mib = 0.0;
     tripi_proc_mem_mib(&rss_mib, &hwm_mib);
@@ -2254,6 +2312,7 @@ int main(int argc, char **argv) {
             ",\"toks_per_pass\":%.4f,\"logical_mb_per_pass\":%.2f,\"logical_mb_per_tok\":%.2f,\"est_mb_per_tok\":%.2f"
             ",\"npu_jobs\":%llu,\"npu_fallbacks\":%llu,\"npu_exec_ms\":%.2f,\"npu_wait_ms\":%.2f,\"gpu_head_dispatches\":%llu"
             ",\"kv_mib\":%.3f,\"rss_mib\":%.2f,\"hwm_mib\":%.2f,\"npu_wbuf_mib\":%.2f,\"npu_dma_mib\":%.2f"
+            ",\"prefill_threads\":%d,\"decode_threads\":%d"
             ",\"has_mtp\":%s,\"has_gpu_head\":%s,\"has_npu\":%s,\"finish_reason\":",
             (int)info.family, info.load_s * 1e3, tok_us,
             info.load_timers.gguf_open_ms, info.load_timers.tok_init_ms, info.load_timers.pack_cache_open_ms,
@@ -2275,6 +2334,7 @@ int main(int argc, char **argv) {
             st.npu_exec_s * 1e3, st.npu_exposed_wait_s * 1e3, (unsigned long long)st.gpu_head_dispatches,
             (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib, hwm_mib,
             (double)st.npu_wbuf_bytes / (1024.0 * 1024.0), (double)st.npu_dma_bytes / (1024.0 * 1024.0),
+            eff_pf_threads, eff_dec_threads,
             info.has_mtp ? "true" : "false",
             info.has_gpu_head ? "true" : "false",
             info.has_npu ? "true" : "false");
@@ -2398,9 +2458,10 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr,
                 "[tripi-cli] arch=%s load=%.1fms tok=%.0fus pp=%.2f tok/s (n=%d, ttft=%.1fms) "
-                "dec=%.2f tok/s (n=%d, tau=%.2f) kv=%.1f MiB rss=%.1f MiB\n",
+                "dec=%.2f tok/s (n=%d, tau=%.2f) pf_t=%d dec_t=%d kv=%.1f MiB rss=%.1f MiB\n",
                 info.arch, info.load_s * 1e3, tok_us, st.pp_tps, st.prompt_tokens, st.ttft_ms,
                 st.decode_tps, st.generated_tokens, st.toks_per_pass,
+                eff_pf_threads, eff_dec_threads,
                 (double)info.kv_bytes / (1024.0 * 1024.0), rss_mib);
     }
 

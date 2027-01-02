@@ -24,6 +24,8 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_config_log_summary;
         tripi_config_model_default;
         tripi_config_model_resolve;
+        tripi_config_parse_phase_threads_env_ex;
+        tripi_config_parse_thread_count_strict;
         tripi_config_request_default;
         tripi_config_request_resolve;
         tripi_config_resolve_all;
@@ -68,6 +70,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_clear_mrope;
         tripi_engine_config_default;
         tripi_engine_create;
+        tripi_engine_create_ex;
         tripi_engine_create_synthetic;
         tripi_engine_descriptor;
         tripi_engine_destroy;
@@ -86,6 +89,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_generate_ids;
         tripi_engine_generate_ids_opts;
         tripi_engine_get_lora_scale_mult;
+        tripi_engine_get_phase_threads;
         tripi_engine_gguf;
         tripi_engine_has_kv_min_pos;
         tripi_engine_has_mkkv_attn_sculpt;
@@ -114,6 +118,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_save_live_slot;
         tripi_engine_set_lora_scale_mult;
         tripi_engine_set_mrope;
+        tripi_engine_set_phase_threads;
         tripi_engine_spec_gate_stats;
         tripi_engine_step;
         tripi_engine_step_ex;
@@ -127,6 +132,7 @@ TRIPI_RUNTIME_INT_1.0 {
         tripi_engine_v4_q4;
         tripi_engine_v4_runtime;
         tripi_dense27b_attach_v4;
+        tripi_dense27b_set_phase_threads;
         tripi_gen_params_default;
         tripi_proc_mem_mib;
 

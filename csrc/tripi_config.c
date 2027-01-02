@@ -4,6 +4,8 @@
 #include "tripi_config.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +64,62 @@ static void copy_str(char *dst, size_t cap, const char *src) {
         return;
     }
     snprintf(dst, cap, "%s", src);
+}
+
+int tripi_config_parse_thread_count_strict(const char *s, int min_val, int max_val, int *out_val) {
+    if (!s || s[0] == '\0' || !out_val || min_val > max_val) return -1;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return -1;
+    }
+    errno = 0;
+    char *end = NULL;
+    long long parsed = strtoll(s, &end, 10);
+    if (errno == ERANGE || !end || end == s || *end != '\0') return -1;
+    if (parsed < (long long)min_val || parsed > (long long)max_val) return -1;
+    *out_val = (int)parsed;
+    return 0;
+}
+
+int tripi_config_parse_phase_threads_env_ex(bool skip_prefill,
+                                            bool skip_decode,
+                                            int *out_prefill_threads,
+                                            int *out_decode_threads,
+                                            char *err_buf, size_t err_cap) {
+    if (out_prefill_threads) *out_prefill_threads = 0;
+    if (out_decode_threads)  *out_decode_threads  = 0;
+    if (err_buf && err_cap > 0) err_buf[0] = '\0';
+
+    int pf = 0;
+    int dec = 0;
+    if (!skip_prefill) {
+        const char *v = getenv("TRIPI_PREFILL_THREADS");
+        if (v && v[0] != '\0') {
+            if (tripi_config_parse_thread_count_strict(v, 1, TRIPI_PHASE_THREADS_MAX, &pf) != 0) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap,
+                             "invalid TRIPI_PREFILL_THREADS='%s' (expected integer in [1, %d])",
+                             v, TRIPI_PHASE_THREADS_MAX);
+                }
+                return -1;
+            }
+        }
+    }
+    if (!skip_decode) {
+        const char *v = getenv("TRIPI_DECODE_THREADS");
+        if (v && v[0] != '\0') {
+            if (tripi_config_parse_thread_count_strict(v, 1, TRIPI_PHASE_THREADS_MAX, &dec) != 0) {
+                if (err_buf && err_cap > 0) {
+                    snprintf(err_buf, err_cap,
+                             "invalid TRIPI_DECODE_THREADS='%s' (expected integer in [1, %d])",
+                             v, TRIPI_PHASE_THREADS_MAX);
+                }
+                return -1;
+            }
+        }
+    }
+    if (out_prefill_threads) *out_prefill_threads = pf;
+    if (out_decode_threads)  *out_decode_threads  = dec;
+    return 0;
 }
 
 void tripi_config_runtime_default(TriPiResolvedRuntimeConfig *out) {
@@ -150,6 +208,8 @@ void tripi_config_model_default(TriPiModelConfig *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->n_threads          = 0;
+    out->prefill_threads    = 0;
+    out->decode_threads     = 0;
     out->tmax               = 4096;
     out->kv_type            = 0;
     out->kv_window          = 0;
@@ -222,6 +282,18 @@ void tripi_config_model_resolve(const TriPiConfigModelInput *explicit_opt,
         out->n_threads = env_nt;
         out->src_n_threads = TRIPI_CFG_SRC_ENV;
     }
+    int env_pf = 0;
+    if (env_nonempty("TRIPI_PREFILL_THREADS", &v) &&
+        tripi_config_parse_thread_count_strict(v, 1, TRIPI_PHASE_THREADS_MAX, &env_pf) == 0) {
+        out->prefill_threads = env_pf;
+        out->src_prefill_threads = TRIPI_CFG_SRC_ENV;
+    }
+    int env_dec = 0;
+    if (env_nonempty("TRIPI_DECODE_THREADS", &v) &&
+        tripi_config_parse_thread_count_strict(v, 1, TRIPI_PHASE_THREADS_MAX, &env_dec) == 0) {
+        out->decode_threads = env_dec;
+        out->src_decode_threads = TRIPI_CFG_SRC_ENV;
+    }
     int env_tmax = 0;
     if (parse_env_int("TRIPI_TMAX", &env_tmax) && env_tmax > 0) {
         out->tmax = env_tmax;
@@ -233,6 +305,14 @@ void tripi_config_model_resolve(const TriPiConfigModelInput *explicit_opt,
         if (explicit_opt->n_threads > 0) {
             out->n_threads = explicit_opt->n_threads;
             out->src_n_threads = TRIPI_CFG_SRC_EXPLICIT;
+        }
+        if (explicit_opt->prefill_threads > 0) {
+            out->prefill_threads = explicit_opt->prefill_threads;
+            out->src_prefill_threads = TRIPI_CFG_SRC_EXPLICIT;
+        }
+        if (explicit_opt->decode_threads > 0) {
+            out->decode_threads = explicit_opt->decode_threads;
+            out->src_decode_threads = TRIPI_CFG_SRC_EXPLICIT;
         }
         if (explicit_opt->tmax > 0) {
             out->tmax = explicit_opt->tmax;
@@ -380,11 +460,17 @@ size_t tripi_config_format_json(const TriPiResolvedConfig *cfg, char *buf, size_
     size_t pos = 0;
     int n = snprintf(buf ? buf + pos : NULL, (buf && pos < cap) ? cap - pos : 0,
         "{\"kv_type\":\"%s\",\"kv_src\":\"%s\",\"n_threads\":%d,\"n_threads_src\":\"%s\","
+        "\"prefill_threads\":%d,\"prefill_threads_src\":\"%s\","
+        "\"decode_threads\":%d,\"decode_threads_src\":\"%s\","
         "\"tmax\":%d,\"gpu_head_frac\":%.3f,\"gpu_head_fmt\":",
         cfg->model.kv_type == 1 ? "q8_0" : "f16",
         tripi_cfg_source_name(cfg->model.src_kv_type),
         cfg->model.n_threads,
         tripi_cfg_source_name(cfg->model.src_n_threads),
+        cfg->model.prefill_threads,
+        tripi_cfg_source_name(cfg->model.src_prefill_threads),
+        cfg->model.decode_threads,
+        tripi_cfg_source_name(cfg->model.src_decode_threads),
         cfg->model.tmax,
         (double)cfg->model.gpu_head_frac);
     if (n > 0) pos += (size_t)n;
@@ -411,13 +497,17 @@ size_t tripi_config_format_json(const TriPiResolvedConfig *cfg, char *buf, size_
 void tripi_config_log_summary(const char *arch, const TriPiResolvedConfig *cfg) {
     if (!cfg || !cfg->initialized) return;
     fprintf(stderr,
-            "[tripi_cfg] arch=%s kv=%s(%s) nt=%d(%s) tmax=%d gpu_fmt=%s "
+            "[tripi_cfg] arch=%s kv=%s(%s) nt=%d(%s) pf_nt=%d(%s) dec_nt=%d(%s) tmax=%d gpu_fmt=%s "
             "f9_phase=%d(%s) b6_auto=%d d27_cv=%d spec_gate=%d(%s) adaptive_b=%d\n",
             arch ? arch : "?",
             cfg->model.kv_type == 1 ? "q8_0" : "f16",
             tripi_cfg_source_name(cfg->model.src_kv_type),
             cfg->model.n_threads,
             tripi_cfg_source_name(cfg->model.src_n_threads),
+            cfg->model.prefill_threads,
+            tripi_cfg_source_name(cfg->model.src_prefill_threads),
+            cfg->model.decode_threads,
+            tripi_cfg_source_name(cfg->model.src_decode_threads),
             cfg->model.tmax,
             cfg->model.gpu_head_fmt,
             cfg->runtime.f9_phase_threads ? 1 : 0,

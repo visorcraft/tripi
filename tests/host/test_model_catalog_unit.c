@@ -888,6 +888,124 @@ static void test_ownership_free_json_and_move_safety(void) {
     printf("ok (6) heap ownership, freeing source JSON, tripi_model_catalog_move, raw memmove, and clone\n");
 }
 
+static void test_phase_threads_catalog_and_legacy(void) {
+    /* 1. Valid per-phase overrides with explicit n_threads and planner-auto n_threads */
+    const char *ok_json =
+        "{\n"
+        "  \"ram_budget_bytes\": 68719476736,\n"
+        "  \"models\": [\n"
+        "    {\n"
+        "      \"id\": \"qwen35-split\",\n"
+        "      \"model_path\": \"/opt/models/qwen35.gguf\",\n"
+        "      \"resident_bytes\": 10737418240,\n"
+        "      \"n_threads\": 8,\n"
+        "      \"prefill_threads\": 8,\n"
+        "      \"decode_threads\": 4\n"
+        "    },\n"
+        "    {\n"
+        "      \"id\": \"qwen4-auto-nt\",\n"
+        "      \"model_path\": \"/opt/models/qwen4.gguf\",\n"
+        "      \"resident_bytes\": 10737418240,\n"
+        "      \"decode_threads\": 4\n"
+        "    }\n"
+        "  ]\n"
+        "}\n";
+    TriPiModelCatalog cat;
+    tripi_model_catalog_init(&cat);
+    char err[256] = {0};
+    CHECK(tripi_model_catalog_parse_json(ok_json, strlen(ok_json), &cat, err, sizeof(err)) == 0,
+          "valid phase threads catalog should parse: %s", err);
+    if (cat.n_models == 2) {
+        CHECK(cat.models[0].n_threads == 8 &&
+              cat.models[0].prefill_threads == 8 &&
+              cat.models[0].decode_threads == 4,
+              "m0 explicit 8/8/4 phase threads");
+        CHECK((cat.models[0].explicit_mask & TRIPI_SPEC_EXP_PREFILL_THREADS) != 0u &&
+              (cat.models[0].explicit_mask & TRIPI_SPEC_EXP_DECODE_THREADS) != 0u,
+              "m0 explicit_mask tracks prefill/decode threads");
+        CHECK(cat.models[1].n_threads == 0 &&
+              cat.models[1].prefill_threads == 0 &&
+              cat.models[1].decode_threads == 4,
+              "m1 auto n_threads with decode_threads=4");
+        CHECK((cat.models[1].explicit_mask & TRIPI_SPEC_EXP_PREFILL_THREADS) == 0u &&
+              (cat.models[1].explicit_mask & TRIPI_SPEC_EXP_DECODE_THREADS) != 0u,
+              "m1 explicit_mask only marks decode_threads");
+
+        TriPiModelCatalog cloned;
+        tripi_model_catalog_init(&cloned);
+        CHECK(tripi_model_catalog_clone(&cloned, &cat, err, sizeof(err)) == 0 &&
+              cloned.n_models == 2 &&
+              cloned.models[0].prefill_threads == 8 &&
+              cloned.models[0].decode_threads == 4 &&
+              cloned.models[1].decode_threads == 4,
+              "clone preserves prefill_threads and decode_threads");
+        tripi_model_catalog_free(&cloned);
+    }
+    tripi_model_catalog_free(&cat);
+
+    /* 2. Strict fail-closed rejections on invalid JSON values & cross-field > n_threads */
+    expect_parse_fail_cstr("decode_threads=0 rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"decode_threads\":0}]}");
+    expect_parse_fail_cstr("prefill_threads=0 rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"prefill_threads\":0}]}");
+    expect_parse_fail_cstr("decode_threads negative rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"decode_threads\":-2}]}");
+    expect_parse_fail_cstr("prefill_threads > 256 rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"prefill_threads\":257}]}");
+    expect_parse_fail_cstr("decode_threads string rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"decode_threads\":\"4\"}]}");
+    expect_parse_fail_cstr("decode_threads float rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"decode_threads\":4.5}]}");
+    expect_parse_fail_cstr("decode_threads null rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"decode_threads\":null}]}");
+    expect_parse_fail_cstr("decode_threads > n_threads rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"n_threads\":4,\"decode_threads\":8}]}");
+    expect_parse_fail_cstr("prefill_threads > n_threads rejected",
+        "{\"ram_budget_bytes\":1024,\"models\":[{\"id\":\"m\",\"model_path\":\"/opt/m.gguf\","
+        "\"resident_bytes\":512,\"n_threads\":4,\"prefill_threads\":6}]}");
+
+    /* 3. Legacy single-model synthesis propagates & validates phase threads */
+    TriPiLegacyModelOpts lo;
+    tripi_legacy_model_opts_default(&lo);
+    lo.model_path      = "/opt/models/qwen35.gguf";
+    lo.n_threads       = 8;
+    lo.prefill_threads = 8;
+    lo.decode_threads  = 4;
+    tripi_model_catalog_init(&cat);
+    CHECK(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) == 0 &&
+          cat.n_models == 1 &&
+          cat.models[0].n_threads == 8 &&
+          cat.models[0].prefill_threads == 8 &&
+          cat.models[0].decode_threads == 4,
+          "legacy synth propagates 8/8/4 phase threads: %s", err);
+    tripi_model_catalog_free(&cat);
+
+    lo.n_threads      = 4;
+    lo.decode_threads = 8;
+    tripi_model_catalog_init(&cat);
+    CHECK(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) != 0,
+          "legacy synth rejects decode_threads > n_threads");
+    tripi_model_catalog_free(&cat);
+
+    lo.n_threads       = 0;
+    lo.prefill_threads = -1;
+    lo.decode_threads  = 0;
+    tripi_model_catalog_init(&cat);
+    CHECK(tripi_model_catalog_synth_legacy(&lo, &cat, err, sizeof(err)) != 0,
+          "legacy synth rejects negative prefill_threads");
+    tripi_model_catalog_free(&cat);
+
+    printf("ok (7) per-phase prefill_threads / decode_threads catalog & legacy validation\n");
+}
+
 int main(void) {
     test_valid_two_model_catalog_and_file_io();
     test_all_enums_states_and_residency_rules();
@@ -895,6 +1013,7 @@ int main(void) {
     test_capacity_and_size_bounds();
     test_strict_rejections_and_collisions();
     test_ownership_free_json_and_move_safety();
+    test_phase_threads_catalog_and_legacy();
 
     if (g_failures != 0) {
         fprintf(stderr, "test_model_catalog_unit: %d FAILURE(S)\n", g_failures);

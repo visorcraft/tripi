@@ -25,11 +25,17 @@
 #include "tripi_v4_families.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
+
+typedef struct TriPiResolvedCfgNode {
+    TriPiResolvedConfig          cfg;
+    struct TriPiResolvedCfgNode *next;
+} TriPiResolvedCfgNode;
 
 #ifdef __cplusplus
 extern "C" {
@@ -218,11 +224,15 @@ struct TriPiEngine {
     pthread_mutex_t    spec_prior_mu;/* protects spec_prior */
     TriPiGenPhaseStats last_phase_stats; /* per-phase ms/committed-tok telemetry from last generate */
 
-    /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config */
+    /* R7: model registry descriptor, coarse backend ops facade, and typed resolved config.
+     * resolved_cfg is populated during init and never mutated afterward; runtime updates
+     * publish deduplicated immutable snapshots via resolved_cfg_pub for race-free readers. */
     const TriPiArchDescriptor *arch_desc;
     const TriPiBackendOps     *ops;
     void                      *ops_ctx;
     TriPiResolvedConfig        resolved_cfg;
+    _Atomic(const TriPiResolvedConfig *) resolved_cfg_pub;
+    TriPiResolvedCfgNode      *resolved_cfg_nodes;
 
     /* Phase 3C: explicit handle-based libtripi_v4 runtime & family handles + CIX drafter contexts */
     TriPiRuntime              *v4_rt;
@@ -246,6 +256,15 @@ struct TriPiEngine {
     int                        w2_dec_allow_gpu;  /* -1 = default, 0 = force CPU head, 1 = allow GPU head */
     bool                       w2_gpu_user_explicit; /* caller passed explicit gpu_head_frac > 0 */
 
+    /* Explicit per-phase thread overrides (CLI / catalog / API / env); take precedence over W2.
+     * phase_thr_packed packs [0..15]=override_pf, [16..31]=override_dec, [32..39]=src_pf,
+     * [40..47]=src_dec into a single atomic word for tear-free concurrent reads and writes. */
+    int                        req_n_threads;        /* caller explicit cfg.n_threads (0 = auto) */
+    int                        d27_base_coop_threads;/* immutable v4_rt cooperative baseline for lazy dense27b attach */
+    _Atomic uint64_t           phase_thr_packed;
+    pthread_mutex_t            phase_thr_mu;         /* serializes set_phase_threads + resolved_cfg_nodes */
+    bool                       phase_thr_mu_init;
+
     /* S2: process-wide device lease, reservation mask, fault isolation & tracked TLS contexts */
     TriPiDeviceLease           dev_lease;
     uint32_t                   reserved_dev_mask;
@@ -258,6 +277,26 @@ struct TriPiEngine {
 
 static inline void tripi_eng_bind_ctx(const TriPiEngine *eng) {
     (void)tripi_engine_bind_context(eng);
+}
+
+static inline uint64_t tripi_eng_pack_phase_thr(int pf, int dec,
+                                                TriPiCfgSource src_pf,
+                                                TriPiCfgSource src_dec) {
+    uint64_t u_pf  = (pf  > 0) ? ((uint64_t)(unsigned int)pf  & 0xFFFFULL) : 0ULL;
+    uint64_t u_dec = (dec > 0) ? ((uint64_t)(unsigned int)dec & 0xFFFFULL) : 0ULL;
+    uint64_t u_spf = ((uint64_t)(unsigned int)src_pf  & 0xFFULL);
+    uint64_t u_sdc = ((uint64_t)(unsigned int)src_dec & 0xFFULL);
+    return u_pf | (u_dec << 16) | (u_spf << 32) | (u_sdc << 40);
+}
+
+static inline void tripi_eng_unpack_phase_thr(uint64_t packed,
+                                              int *out_pf, int *out_dec,
+                                              TriPiCfgSource *out_src_pf,
+                                              TriPiCfgSource *out_src_dec) {
+    if (out_pf)      *out_pf      = (int)(packed & 0xFFFFULL);
+    if (out_dec)     *out_dec     = (int)((packed >> 16) & 0xFFFFULL);
+    if (out_src_pf)  *out_src_pf  = (TriPiCfgSource)((packed >> 32) & 0xFFULL);
+    if (out_src_dec) *out_src_dec = (TriPiCfgSource)((packed >> 40) & 0xFFULL);
 }
 
 /* Core helpers (tripi_engine_c.c) */
@@ -398,7 +437,13 @@ int     tripi_eng_moe_verify_batch(TriPiEngine *eng, const int32_t *toks, int m_
                                    int32_t *out_ids, float *out_h_all);
 void    tripi_eng_clear_backend_err(TriPiEngine *eng);
 int     tripi_eng_check_backend_err(TriPiEngine *eng);
+void    tripi_eng_apply_phase_threads(TriPiEngine *eng, TriPiExecPhase phase);
+void    tripi_eng_apply_dense27b_phase_threads_to(const TriPiEngine *eng, TriPiDense27BRunner *dr);
+void    tripi_eng_sync_dense27b_phase_threads(TriPiEngine *eng);
 void    tripi_eng_reset_kv_only(TriPiEngine *eng);
+int     tripi_eng_prefill_moe_hetero_phase(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
+                                           int n, int pos0, bool do_head, TriPiExecPhase phase,
+                                           float *out_h, int32_t *out_tok);
 int     tripi_eng_prefill_moe_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
                                      int n, int pos0, bool do_head, float *out_h, int32_t *out_tok);
 int     tripi_eng_prefill_q4_hetero(TriPiEngine *eng, const int32_t *ids, const float *embeds_opt,
