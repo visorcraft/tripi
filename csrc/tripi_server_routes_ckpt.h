@@ -172,7 +172,7 @@ typedef struct {
     bool                       require_tenant_match; /* Default true when auth resolves a non-empty tenant */
     uint64_t                   max_age_ms;           /* Default 60000 ms (0 disables age check) */
     uint64_t                   max_future_skew_ms;   /* Default 10000 ms (0 disables skew check) */
-    size_t                     max_body_bytes;       /* Default 64 MiB (clamped to 256 MiB) */
+    size_t                     max_body_bytes;       /* 0 = default 64 MiB, scaling with MKKV blob cap env */
     size_t                     replay_cache_cap;     /* Default 256 (ignored if external replay_guard set) */
     uint32_t                   route_flags;          /* Optional H1 route flags (0 -> TRIPI_HTTP_ROUTE_CONTROL) */
 

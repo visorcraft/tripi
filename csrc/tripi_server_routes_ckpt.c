@@ -321,7 +321,7 @@ void tripi_server_ckpt_routes_config_default(TriPiCkptRoutesConfig *cfg) {
     cfg->require_tenant_match = true;
     cfg->max_age_ms           = TRIPI_CKPT_ROUTES_DEFAULT_MAX_AGE_MS;
     cfg->max_future_skew_ms   = TRIPI_CKPT_ROUTES_DEFAULT_MAX_SKEW_MS;
-    cfg->max_body_bytes       = TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
+    cfg->max_body_bytes       = 0u; /* 0 = default 64 MiB, scaling with MKKV blob cap env */
     cfg->replay_cache_cap     = TRIPI_CKPT_XFER_GUARD_DEFAULT_CAP;
     cfg->route_flags          = TRIPI_HTTP_ROUTE_CONTROL;
 }

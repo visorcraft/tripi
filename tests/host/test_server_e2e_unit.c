@@ -4458,19 +4458,21 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         pthread_mutex_destroy(&hctx2.mu);
     }
 
-    /* M7 (P1-06): tripi_server_ckpt_routes_init scales default max_body_bytes + base64 headroom when
-     * MONGRELKV_MAX_BLOB_BYTES is raised, preserves 64 MiB default when unset, and fails closed on invalid env! */
+    /* M7 (P1-06): tripi_server_ckpt_routes_config_default() leaves max_body_bytes unset (0) so
+     * tripi_server_ckpt_routes_init scales default max_body_bytes + base64 headroom when
+     * MONGRELKV_MAX_BLOB_BYTES is raised, honors explicit 64 MiB/100 MiB caps, and fails closed on invalid env! */
     {
         unsetenv("TRIPI_MKKV_MAX_BLOB_BYTES");
         unsetenv("MONGRELKV_MAX_BLOB_BYTES");
 
         TriPiCkptRoutesConfig rcfg;
         tripi_server_ckpt_routes_config_default(&rcfg);
+        CHECK(rcfg.max_body_bytes == 0u,
+              "M7 config_default leaves max_body_bytes == 0 (unset sentinel, got %zu)", rcfg.max_body_bytes);
         rcfg.enabled         = true;
         rcfg.local_peer_id   = "m7-peer";
         rcfg.peer_secret     = (const uint8_t *)k_secret;
         rcfg.peer_secret_len = strlen(k_secret);
-        rcfg.max_body_bytes  = 0u; /* unset -> use default */
 
         TriPiCkptRoutesState rst;
         char cerr[256] = {0};
@@ -4482,10 +4484,18 @@ static void run_p5_ckpt_transfer_e2e_suite(const char *workdir, const char *gguf
         const size_t blob_128m = 128u * 1024u * 1024u;
         const size_t exp_b64   = ((blob_128m + 2u) / 3u) * 4u + 65536u;
         setenv("MONGRELKV_MAX_BLOB_BYTES", "134217728", 1);
+        /* Do NOT manually zero rcfg.max_body_bytes: tests production config_default() directly! */
         CHECK(tripi_server_ckpt_routes_init(&rst, &rcfg, cerr, sizeof(cerr)) == 0 &&
               rst.max_body_bytes == exp_b64,
-              "M7 MONGRELKV_MAX_BLOB_BYTES=128MiB scales default max_body_bytes with b64 headroom (got %zu exp %zu)",
+              "M7 MONGRELKV_MAX_BLOB_BYTES=128MiB scales config_default max_body_bytes with b64 headroom (got %zu exp %zu)",
               rst.max_body_bytes, exp_b64);
+        tripi_server_ckpt_routes_destroy(&rst);
+
+        /* Explicit 64 MiB cap MUST NOT be overridden by MONGRELKV_MAX_BLOB_BYTES */
+        rcfg.max_body_bytes = TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY;
+        CHECK(tripi_server_ckpt_routes_init(&rst, &rcfg, cerr, sizeof(cerr)) == 0 &&
+              rst.max_body_bytes == TRIPI_CKPT_ROUTES_DEFAULT_MAX_BODY,
+              "M7 explicit 64 MiB max_body_bytes preserved under raised env cap (got %zu)", rst.max_body_bytes);
         tripi_server_ckpt_routes_destroy(&rst);
 
         rcfg.max_body_bytes = 100u * 1024u * 1024u;

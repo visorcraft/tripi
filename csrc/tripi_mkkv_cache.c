@@ -2778,17 +2778,48 @@ static int open_confined_parent_dirfd(const char *base_dir,
             parent_str = parent_buf;
         }
         char *real_parent = realpath(parent_str, NULL);
-        if (!real_parent) {
+        if (!real_parent || real_parent[0] != '/') {
+            free(real_parent);
             cache_set_err(err, err_cap, "failed to canonicalize base_dir parent");
             return -1;
         }
         size_t rplen = strlen(real_parent);
         while (rplen > 1u && real_parent[rplen - 1u] == '/') rplen--;
-        int parent_fd = open(real_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        /* Walk canonical real_parent component-by-component from "/" with O_NOFOLLOW
+         * to close any post-realpath symlink-swap race before opening base_leaf. */
+        int parent_fd = open("/", dflags);
         if (parent_fd < 0) {
             free(real_parent);
-            cache_set_err(err, err_cap, "failed to open base_dir parent safely");
+            cache_set_err(err, err_cap, "failed to open root directory safely");
             return -1;
+        }
+        const char *rp = real_parent + 1;
+        while (rp < real_parent + rplen) {
+            while (rp < real_parent + rplen && *rp == '/') rp++;
+            if (rp >= real_parent + rplen) break;
+            const char *rslash = rp;
+            while (rslash < real_parent + rplen && *rslash != '/') rslash++;
+            size_t rseg = (size_t)(rslash - rp);
+            if (rseg == 0u || rseg >= 256u ||
+                (rseg == 1u && rp[0] == '.') ||
+                (rseg == 2u && rp[0] == '.' && rp[1] == '.')) {
+                close(parent_fd);
+                free(real_parent);
+                cache_set_err(err, err_cap, "unsafe canonical base_dir parent component");
+                return -1;
+            }
+            char pcomp[256];
+            memcpy(pcomp, rp, rseg);
+            pcomp[rseg] = '\0';
+            int next_pfd = openat(parent_fd, pcomp, dflags);
+            close(parent_fd);
+            if (next_pfd < 0) {
+                free(real_parent);
+                cache_set_err(err, err_cap, "base_dir parent component rejected by O_NOFOLLOW");
+                return -1;
+            }
+            parent_fd = next_pfd;
+            rp = rslash;
         }
         cur_fd = openat(parent_fd, base_leaf, dflags);
         close(parent_fd);
