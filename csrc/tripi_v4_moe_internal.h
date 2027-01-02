@@ -332,6 +332,7 @@ struct TriPiV4Moe {
     int                    env_npu_nc_maint;
     int                    env_gdn_overlap;
     int                    env_gdn_tile;
+    int                    env_gdn_wy;
     int                    env_sm_det_reduce;
     int                    env_early_route_pf;
     int                    env_sm_packed;
@@ -492,6 +493,9 @@ void v4_moe_int_shortconv_run(
 void v4_moe_int_gdn_run_conv_silu(TriPiV4Moe *m, const TriPiV4MoeLayer *L, int layer, int n, int gdn_c);
 void v4_moe_int_gdn_l2norm_qk(
     float *qkv, int n, int NK, int DK, int gdn_c, float eps, float *kq_out_opt
+);
+void v4_moe_int_gdn_l2norm_qk_parallel(
+    TriPiRuntime *rt, float *qkv, int n, int NK, int DK, int gdn_c, float eps, float *kq_out_opt
 );
 void v4_moe_int_gdn_gate_parallel(TriPiV4Moe *m, float *out, const float *z, int count);
 void v4_moe_int_gdn_run_recurrence_impl(

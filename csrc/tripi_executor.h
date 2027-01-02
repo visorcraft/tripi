@@ -96,7 +96,8 @@ int  tripi_executor_aff_guard_leave(TriPiExecAffGuard *guard);
 /* Restore caller thread's original CPU affinity captured at create/dispatch. */
 int  tripi_executor_restore_caller_affinity(const TriPiExecutor *ex);
 
-/* Telemetry snapshots & reset. */
+/* Telemetry snapshots, profiling toggle & reset. */
+void tripi_executor_set_profiling(TriPiExecutor *ex, bool enabled);
 void tripi_executor_get_stats(const TriPiExecutor *ex, TriPiExecutorStats *out);
 void tripi_executor_reset_stats(TriPiExecutor *ex);
 

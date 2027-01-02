@@ -557,6 +557,426 @@ static void v4_attn_m1_gqa_task(int tid, int nt, void *p) {
 }
 
 /* ============================================================================
+ * 2b. GQA-Shared Blocked Online-Softmax Causal Prefill SDPA (Q_BLK=8, KV_BLK=32)
+ *     Shares dequantized FP32 K/V panels across up to G=4 Q heads mapped to the
+ *     same KV head and 8 query positions (up to 32 query rows per KV panel),
+ *     using 4x4 NEON Q*K^T and 4x16 NEON P*V GEMMs with longest-job-first
+ *     dynamic atomic scheduling for heterogeneous A720 clock balancing.
+ * ============================================================================ */
+
+#define V4_ATTN_QBLK   8
+#define V4_ATTN_KVBLK  32
+#define V4_ATTN_MAX_G  4
+#define V4_ATTN_MAX_QR (V4_ATTN_QBLK * V4_ATTN_MAX_G)
+
+typedef struct {
+    const TriPiV4AttnParams *ac;
+    int                      G;
+    int                      n_qblk;
+    int                      n_grp;
+    _Atomic int              next_job;
+    _Atomic int              err;
+} TriPiV4AttnGqaBlkCtx;
+
+static inline void v4_attn_dequant_f16_row(const uint8_t *src_raw, float *dst, int HD) {
+#if defined(__aarch64__)
+    const __fp16 *src = (const __fp16 *)src_raw;
+    for (int d = 0; d < HD; d += 8) {
+        float16x8_t h8 = vld1q_f16(src + d);
+        vst1q_f32(dst + d,     vcvt_f32_f16(vget_low_f16(h8)));
+        vst1q_f32(dst + d + 4, vcvt_f32_f16(vget_high_f16(h8)));
+    }
+#else
+    const uint16_t *src = (const uint16_t *)src_raw;
+    for (int d = 0; d < HD; d++) dst[d] = tripi_fp16_to_f32(src[d]);
+#endif
+}
+
+static inline void v4_attn_dequant_q8_0_row(const uint8_t *src_raw, float *dst, int HD) {
+    const int nb = HD / 32;
+    for (int b = 0; b < nb; b++) {
+        uint16_t dh;
+        memcpy(&dh, src_raw, 2u);
+        const float d = tripi_fp16_to_f32(dh);
+        const int8_t *qs = (const int8_t *)(src_raw + 2u);
+        float *out = dst + (size_t)b * 32u;
+#if defined(__aarch64__)
+        const float32x4_t vd = vdupq_n_f32(d);
+        const int8x16_t q0 = vld1q_s8(qs);
+        const int8x16_t q1 = vld1q_s8(qs + 16);
+        const int16x8_t s0 = vmovl_s8(vget_low_s8(q0));
+        const int16x8_t s1 = vmovl_s8(vget_high_s8(q0));
+        const int16x8_t s2 = vmovl_s8(vget_low_s8(q1));
+        const int16x8_t s3 = vmovl_s8(vget_high_s8(q1));
+        vst1q_f32(out +  0, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s0))),  vd));
+        vst1q_f32(out +  4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s0))), vd));
+        vst1q_f32(out +  8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s1))),  vd));
+        vst1q_f32(out + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s1))), vd));
+        vst1q_f32(out + 16, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s2))),  vd));
+        vst1q_f32(out + 20, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s2))), vd));
+        vst1q_f32(out + 24, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s3))),  vd));
+        vst1q_f32(out + 28, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s3))), vd));
+#else
+        for (int k = 0; k < 32; k++) out[k] = (float)qs[k] * d;
+#endif
+        src_raw += 34u;
+    }
+}
+
+static inline void v4_attn_dot4x4_f32(
+    const float *a0, const float *a1, const float *a2, const float *a3,
+    const float *b0, const float *b1, const float *b2, const float *b3,
+    int HD, float out0[4], float out1[4], float out2[4], float out3[4]
+) {
+#if defined(__aarch64__)
+    float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+    float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+    float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+    float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+    for (int d = 0; d < HD; d += 4) {
+        const float32x4_t va0 = vld1q_f32(a0 + d);
+        const float32x4_t va1 = vld1q_f32(a1 + d);
+        const float32x4_t va2 = vld1q_f32(a2 + d);
+        const float32x4_t va3 = vld1q_f32(a3 + d);
+        const float32x4_t vb0 = vld1q_f32(b0 + d);
+        const float32x4_t vb1 = vld1q_f32(b1 + d);
+        const float32x4_t vb2 = vld1q_f32(b2 + d);
+        const float32x4_t vb3 = vld1q_f32(b3 + d);
+        c00 = vfmaq_f32(c00, va0, vb0); c01 = vfmaq_f32(c01, va0, vb1); c02 = vfmaq_f32(c02, va0, vb2); c03 = vfmaq_f32(c03, va0, vb3);
+        c10 = vfmaq_f32(c10, va1, vb0); c11 = vfmaq_f32(c11, va1, vb1); c12 = vfmaq_f32(c12, va1, vb2); c13 = vfmaq_f32(c13, va1, vb3);
+        c20 = vfmaq_f32(c20, va2, vb0); c21 = vfmaq_f32(c21, va2, vb1); c22 = vfmaq_f32(c22, va2, vb2); c23 = vfmaq_f32(c23, va2, vb3);
+        c30 = vfmaq_f32(c30, va3, vb0); c31 = vfmaq_f32(c31, va3, vb1); c32 = vfmaq_f32(c32, va3, vb2); c33 = vfmaq_f32(c33, va3, vb3);
+    }
+    vst1q_f32(out0, vpaddq_f32(vpaddq_f32(c00, c01), vpaddq_f32(c02, c03)));
+    vst1q_f32(out1, vpaddq_f32(vpaddq_f32(c10, c11), vpaddq_f32(c12, c13)));
+    vst1q_f32(out2, vpaddq_f32(vpaddq_f32(c20, c21), vpaddq_f32(c22, c23)));
+    vst1q_f32(out3, vpaddq_f32(vpaddq_f32(c30, c31), vpaddq_f32(c32, c33)));
+#else
+    const float *as[4] = { a0, a1, a2, a3 };
+    const float *bs[4] = { b0, b1, b2, b3 };
+    float *os[4] = { out0, out1, out2, out3 };
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float acc = 0.0f;
+            for (int d = 0; d < HD; d++) acc += as[i][d] * bs[j][d];
+            os[i][j] = acc;
+        }
+    }
+#endif
+}
+
+static inline float v4_attn_max_row(const float *s, int len) {
+    float mx = -1e30f;
+    int i = 0;
+#if defined(__aarch64__)
+    if (len >= 4) {
+        float32x4_t vmx = vld1q_f32(s);
+        i = 4;
+        for (; i + 4 <= len; i += 4) vmx = vmaxq_f32(vmx, vld1q_f32(s + i));
+        mx = vmaxvq_f32(vmx);
+    }
+#endif
+    for (; i < len; i++) {
+        if (s[i] > mx) mx = s[i];
+    }
+    return mx;
+}
+
+static void v4_attn_gqa_blocked_task(int tid, int nt, void *p) {
+    TriPiV4AttnGqaBlkCtx *gc = (TriPiV4AttnGqaBlkCtx *)p;
+    const TriPiV4AttnParams *c = gc->ac;
+    const int NH = c->NH, NKV = c->NKV, HD = c->HD, M = c->M;
+    const int gqa = NH / NKV;
+    const int G = gc->G, n_qblk = gc->n_qblk, n_grp = gc->n_grp;
+    const int total_jobs = n_qblk * n_grp;
+    const int kv_type = c->kv_type;
+    const int ring_cap = c->kv_ring_cap, ring_sinks = c->kv_ring_sinks;
+    const size_t kv_hb = v4_kv_head_bytes(HD, kv_type);
+    const size_t kv_rb = (size_t)NKV * kv_hb;
+    const uint8_t *k_base = (const uint8_t *)c->k_cache;
+    const uint8_t *v_base = (const uint8_t *)c->v_cache;
+    const size_t q_row_stride = c->q_stride ? (size_t)c->q_stride : (size_t)NH * (size_t)HD;
+    const float scale = c->scale;
+    (void)tid; (void)nt;
+
+    const size_t max_qr = (size_t)V4_ATTN_QBLK * (size_t)G;
+    const size_t buf_floats = (2u * max_qr + (size_t)V4_ATTN_KVBLK) * (size_t)HD;
+    float *scratch = (float *)v4_aligned_alloc(buf_floats * sizeof(float));
+    if (!scratch) {
+        atomic_store_explicit(&gc->err, -2, memory_order_relaxed);
+        return;
+    }
+    float *q_pack   = scratch;
+    float *o_buf    = q_pack + max_qr * (size_t)HD;
+    float *kv_panel = o_buf  + max_qr * (size_t)HD;
+
+    float s_mat[V4_ATTN_MAX_QR * V4_ATTN_KVBLK] __attribute__((aligned(64)));
+    float m_run[V4_ATTN_MAX_QR];
+    float l_run[V4_ATTN_MAX_QR];
+    int   q_vlen[V4_ATTN_MAX_QR];
+
+    while (1) {
+        if (atomic_load_explicit(&gc->err, memory_order_relaxed) != 0) break;
+        const int job = atomic_fetch_add_explicit(&gc->next_job, 1, memory_order_relaxed);
+        if (job >= total_jobs) break;
+
+        /* Longest causal blocks first so fast cores absorb tail work cleanly */
+        const int qb  = (n_qblk - 1) - (job / n_grp);
+        const int grp = job % n_grp;
+        const int t_start = qb * V4_ATTN_QBLK;
+        const int tc  = (M - t_start < V4_ATTN_QBLK) ? (M - t_start) : V4_ATTN_QBLK;
+        const int h0  = grp * G;
+        const int kvh = h0 / gqa;
+        const int n_qr = tc * G;
+        const int qpos_first = c->pos0 + t_start;
+        const int qpos_last  = c->pos0 + t_start + tc - 1;
+
+        /* Pack queries in token-major, GQA-head-minor order (qr = q * G + g), pre-scaled */
+        for (int q = 0; q < tc; q++) {
+            const float *q_tok = c->q_all + (size_t)(t_start + q) * q_row_stride;
+            for (int g = 0; g < G; g++) {
+                const int qr = q * G + g;
+                const float *src = q_tok + (size_t)(h0 + g) * (size_t)HD;
+                float *dst = q_pack + (size_t)qr * (size_t)HD;
+                int d = 0;
+#if defined(__aarch64__)
+                const float32x4_t vs = vdupq_n_f32(scale);
+                for (; d + 8 <= HD; d += 8) {
+                    vst1q_f32(dst + d,     vmulq_f32(vld1q_f32(src + d),     vs));
+                    vst1q_f32(dst + d + 4, vmulq_f32(vld1q_f32(src + d + 4), vs));
+                }
+#endif
+                for (; d < HD; d++) dst[d] = src[d] * scale;
+                m_run[qr] = -1e30f;
+                l_run[qr] = 0.0f;
+            }
+        }
+        memset(o_buf, 0, (size_t)n_qr * (size_t)HD * sizeof(float));
+
+        const int kv_end = qpos_last + 1;
+        for (int kb = 0; kb < kv_end; kb += V4_ATTN_KVBLK) {
+            const int ke   = (kb + V4_ATTN_KVBLK < kv_end) ? (kb + V4_ATTN_KVBLK) : kv_end;
+            const int tlen = ke - kb;
+            const int full_valid = (ke <= qpos_first + 1);
+
+            /* 1. Dequantize K panel once for all n_qr query rows */
+            for (int i = 0; i < tlen; i++) {
+                const int pk = v4_kv_phys_pos(kb + i, ring_cap, ring_sinks);
+                const uint8_t *kh_raw = k_base + (size_t)pk * kv_rb + (size_t)kvh * kv_hb;
+                float *kd = kv_panel + (size_t)i * (size_t)HD;
+                if (kv_type == TRIPI_KV_F16) v4_attn_dequant_f16_row(kh_raw, kd, HD);
+                else                         v4_attn_dequant_q8_0_row(kh_raw, kd, HD);
+            }
+
+            /* 2. Blocked 4x4 GEMM: S_mat[n_qr, tlen] = Q_pack * K_panel^T */
+            for (int qr0 = 0; qr0 < n_qr; qr0 += 4) {
+                const int qrc = (qr0 + 4 <= n_qr) ? 4 : (n_qr - qr0);
+                const float *qa0 = q_pack + (size_t)qr0 * (size_t)HD;
+                const float *qa1 = (qrc > 1) ? (qa0 + HD) : qa0;
+                const float *qa2 = (qrc > 2) ? (qa0 + 2 * HD) : qa0;
+                const float *qa3 = (qrc > 3) ? (qa0 + 3 * HD) : qa0;
+                float *s0 = s_mat + (size_t)qr0 * V4_ATTN_KVBLK;
+                float *s1 = (qrc > 1) ? (s0 + V4_ATTN_KVBLK) : NULL;
+                float *s2 = (qrc > 2) ? (s0 + 2 * V4_ATTN_KVBLK) : NULL;
+                float *s3 = (qrc > 3) ? (s0 + 3 * V4_ATTN_KVBLK) : NULL;
+                for (int j0 = 0; j0 < tlen; j0 += 4) {
+                    const int jc = (j0 + 4 <= tlen) ? 4 : (tlen - j0);
+                    const float *kb0 = kv_panel + (size_t)j0 * (size_t)HD;
+                    const float *kb1 = (jc > 1) ? (kb0 + HD) : kb0;
+                    const float *kb2 = (jc > 2) ? (kb0 + 2 * HD) : kb0;
+                    const float *kb3 = (jc > 3) ? (kb0 + 3 * HD) : kb0;
+                    float out0[4], out1[4], out2[4], out3[4];
+                    v4_attn_dot4x4_f32(qa0, qa1, qa2, qa3, kb0, kb1, kb2, kb3, HD,
+                                       out0, out1, out2, out3);
+                    for (int jj = 0; jj < jc; jj++) {
+                        s0[j0 + jj] = out0[jj];
+                        if (s1) s1[j0 + jj] = out1[jj];
+                        if (s2) s2[j0 + jj] = out2[jj];
+                        if (s3) s3[j0 + jj] = out3[jj];
+                    }
+                }
+            }
+
+            /* 3. Causal mask (fast-path full-valid vs diagonal tile) + online softmax */
+            int any_active = 0;
+            for (int q = 0; q < tc; q++) {
+                const int vlen_raw = full_valid ? tlen : (c->pos0 + t_start + q + 1 - kb);
+                const int vlen = (vlen_raw < 0) ? 0 : ((vlen_raw > tlen) ? tlen : vlen_raw);
+                for (int g = 0; g < G; g++) {
+                    const int qr = q * G + g;
+                    q_vlen[qr] = vlen;
+                    float *sc = s_mat + (size_t)qr * V4_ATTN_KVBLK;
+                    if (vlen <= 0) {
+                        memset(sc, 0, (size_t)tlen * sizeof(float));
+                        continue;
+                    }
+                    const float tmx = v4_attn_max_row(sc, vlen);
+                    if (tmx <= -1e29f) {
+                        memset(sc, 0, (size_t)tlen * sizeof(float));
+                        continue;
+                    }
+                    const float new_m = (tmx > m_run[qr]) ? tmx : m_run[qr];
+                    if (l_run[qr] > 0.0f && new_m > m_run[qr]) {
+                        const float alpha = expf(m_run[qr] - new_m);
+                        l_run[qr] *= alpha;
+                        v4_scale_f32_vec(o_buf + (size_t)qr * (size_t)HD, alpha, HD);
+                    }
+                    const float tsum = v4_attn_exp_tile(sc, vlen, new_m);
+                    if (vlen < tlen) {
+                        memset(sc + vlen, 0, (size_t)(tlen - vlen) * sizeof(float));
+                    }
+                    m_run[qr] = new_m;
+                    l_run[qr] += tsum;
+                    if (tsum >= 1e-12f) any_active = 1;
+                }
+            }
+            if (!any_active) continue;
+
+            /* 4. Dequantize V panel into the same kv_panel buffer */
+            for (int i = 0; i < tlen; i++) {
+                const int pk = v4_kv_phys_pos(kb + i, ring_cap, ring_sinks);
+                const uint8_t *vh_raw = v_base + (size_t)pk * kv_rb + (size_t)kvh * kv_hb;
+                float *vd = kv_panel + (size_t)i * (size_t)HD;
+                if (kv_type == TRIPI_KV_F16) v4_attn_dequant_f16_row(vh_raw, vd, HD);
+                else                         v4_attn_dequant_q8_0_row(vh_raw, vd, HD);
+            }
+
+            /* 5. Blocked 4x16 GEMM: O_buf[n_qr, HD] += S_mat * V_panel */
+            int qr0 = 0;
+#if defined(__aarch64__)
+            for (; qr0 + 4 <= n_qr; qr0 += 4) {
+                int j_end = q_vlen[qr0];
+                if (q_vlen[qr0 + 1] > j_end) j_end = q_vlen[qr0 + 1];
+                if (q_vlen[qr0 + 2] > j_end) j_end = q_vlen[qr0 + 2];
+                if (q_vlen[qr0 + 3] > j_end) j_end = q_vlen[qr0 + 3];
+                if (j_end <= 0) continue;
+
+                float pw[V4_ATTN_KVBLK][4] __attribute__((aligned(64)));
+                for (int j = 0; j < j_end; j++) {
+                    pw[j][0] = s_mat[(size_t)(qr0 + 0) * V4_ATTN_KVBLK + (size_t)j];
+                    pw[j][1] = s_mat[(size_t)(qr0 + 1) * V4_ATTN_KVBLK + (size_t)j];
+                    pw[j][2] = s_mat[(size_t)(qr0 + 2) * V4_ATTN_KVBLK + (size_t)j];
+                    pw[j][3] = s_mat[(size_t)(qr0 + 3) * V4_ATTN_KVBLK + (size_t)j];
+                }
+                float *o0 = o_buf + (size_t)(qr0 + 0) * (size_t)HD;
+                float *o1 = o0 + HD, *o2 = o1 + HD, *o3 = o2 + HD;
+                int d = 0;
+                for (; d + 16 <= HD; d += 16) {
+                    float32x4_t r00 = vld1q_f32(o0 + d),      r01 = vld1q_f32(o0 + d + 4);
+                    float32x4_t r02 = vld1q_f32(o0 + d + 8),  r03 = vld1q_f32(o0 + d + 12);
+                    float32x4_t r10 = vld1q_f32(o1 + d),      r11 = vld1q_f32(o1 + d + 4);
+                    float32x4_t r12 = vld1q_f32(o1 + d + 8),  r13 = vld1q_f32(o1 + d + 12);
+                    float32x4_t r20 = vld1q_f32(o2 + d),      r21 = vld1q_f32(o2 + d + 4);
+                    float32x4_t r22 = vld1q_f32(o2 + d + 8),  r23 = vld1q_f32(o2 + d + 12);
+                    float32x4_t r30 = vld1q_f32(o3 + d),      r31 = vld1q_f32(o3 + d + 4);
+                    float32x4_t r32 = vld1q_f32(o3 + d + 8),  r33 = vld1q_f32(o3 + d + 12);
+                    for (int j = 0; j < j_end; j++) {
+                        const float32x4_t vp = vld1q_f32(pw[j]);
+                        const float *vj = kv_panel + (size_t)j * (size_t)HD + d;
+                        const float32x4_t v0 = vld1q_f32(vj),      v1 = vld1q_f32(vj + 4);
+                        const float32x4_t v2 = vld1q_f32(vj + 8),  v3 = vld1q_f32(vj + 12);
+                        r00 = vfmaq_laneq_f32(r00, v0, vp, 0); r01 = vfmaq_laneq_f32(r01, v1, vp, 0);
+                        r02 = vfmaq_laneq_f32(r02, v2, vp, 0); r03 = vfmaq_laneq_f32(r03, v3, vp, 0);
+                        r10 = vfmaq_laneq_f32(r10, v0, vp, 1); r11 = vfmaq_laneq_f32(r11, v1, vp, 1);
+                        r12 = vfmaq_laneq_f32(r12, v2, vp, 1); r13 = vfmaq_laneq_f32(r13, v3, vp, 1);
+                        r20 = vfmaq_laneq_f32(r20, v0, vp, 2); r21 = vfmaq_laneq_f32(r21, v1, vp, 2);
+                        r22 = vfmaq_laneq_f32(r22, v2, vp, 2); r23 = vfmaq_laneq_f32(r23, v3, vp, 2);
+                        r30 = vfmaq_laneq_f32(r30, v0, vp, 3); r31 = vfmaq_laneq_f32(r31, v1, vp, 3);
+                        r32 = vfmaq_laneq_f32(r32, v2, vp, 3); r33 = vfmaq_laneq_f32(r33, v3, vp, 3);
+                    }
+                    vst1q_f32(o0 + d, r00); vst1q_f32(o0 + d + 4, r01); vst1q_f32(o0 + d + 8, r02); vst1q_f32(o0 + d + 12, r03);
+                    vst1q_f32(o1 + d, r10); vst1q_f32(o1 + d + 4, r11); vst1q_f32(o1 + d + 8, r12); vst1q_f32(o1 + d + 12, r13);
+                    vst1q_f32(o2 + d, r20); vst1q_f32(o2 + d + 4, r21); vst1q_f32(o2 + d + 8, r22); vst1q_f32(o2 + d + 12, r23);
+                    vst1q_f32(o3 + d, r30); vst1q_f32(o3 + d + 4, r31); vst1q_f32(o3 + d + 8, r32); vst1q_f32(o3 + d + 12, r33);
+                }
+                for (; d + 8 <= HD; d += 8) {
+                    float32x4_t r00 = vld1q_f32(o0 + d), r01 = vld1q_f32(o0 + d + 4);
+                    float32x4_t r10 = vld1q_f32(o1 + d), r11 = vld1q_f32(o1 + d + 4);
+                    float32x4_t r20 = vld1q_f32(o2 + d), r21 = vld1q_f32(o2 + d + 4);
+                    float32x4_t r30 = vld1q_f32(o3 + d), r31 = vld1q_f32(o3 + d + 4);
+                    for (int j = 0; j < j_end; j++) {
+                        const float32x4_t vp = vld1q_f32(pw[j]);
+                        const float *vj = kv_panel + (size_t)j * (size_t)HD + d;
+                        const float32x4_t v0 = vld1q_f32(vj), v1 = vld1q_f32(vj + 4);
+                        r00 = vfmaq_laneq_f32(r00, v0, vp, 0); r01 = vfmaq_laneq_f32(r01, v1, vp, 0);
+                        r10 = vfmaq_laneq_f32(r10, v0, vp, 1); r11 = vfmaq_laneq_f32(r11, v1, vp, 1);
+                        r20 = vfmaq_laneq_f32(r20, v0, vp, 2); r21 = vfmaq_laneq_f32(r21, v1, vp, 2);
+                        r30 = vfmaq_laneq_f32(r30, v0, vp, 3); r31 = vfmaq_laneq_f32(r31, v1, vp, 3);
+                    }
+                    vst1q_f32(o0 + d, r00); vst1q_f32(o0 + d + 4, r01);
+                    vst1q_f32(o1 + d, r10); vst1q_f32(o1 + d + 4, r11);
+                    vst1q_f32(o2 + d, r20); vst1q_f32(o2 + d + 4, r21);
+                    vst1q_f32(o3 + d, r30); vst1q_f32(o3 + d + 4, r31);
+                }
+            }
+#endif
+            for (; qr0 < n_qr; qr0++) {
+                const int j_end = q_vlen[qr0];
+                if (j_end <= 0) continue;
+                const float *sc = s_mat + (size_t)qr0 * V4_ATTN_KVBLK;
+                float *oh = o_buf + (size_t)qr0 * (size_t)HD;
+                int d = 0;
+#if defined(__aarch64__)
+                for (; d + 16 <= HD; d += 16) {
+                    float32x4_t r0 = vld1q_f32(oh + d),      r1 = vld1q_f32(oh + d + 4);
+                    float32x4_t r2 = vld1q_f32(oh + d + 8),  r3 = vld1q_f32(oh + d + 12);
+                    for (int j = 0; j < j_end; j++) {
+                        const float32x4_t vw = vdupq_n_f32(sc[j]);
+                        const float *vj = kv_panel + (size_t)j * (size_t)HD + d;
+                        r0 = vfmaq_f32(r0, vld1q_f32(vj),      vw);
+                        r1 = vfmaq_f32(r1, vld1q_f32(vj + 4),  vw);
+                        r2 = vfmaq_f32(r2, vld1q_f32(vj + 8),  vw);
+                        r3 = vfmaq_f32(r3, vld1q_f32(vj + 12), vw);
+                    }
+                    vst1q_f32(oh + d, r0);     vst1q_f32(oh + d + 4, r1);
+                    vst1q_f32(oh + d + 8, r2); vst1q_f32(oh + d + 12, r3);
+                }
+                for (; d + 8 <= HD; d += 8) {
+                    float32x4_t r0 = vld1q_f32(oh + d), r1 = vld1q_f32(oh + d + 4);
+                    for (int j = 0; j < j_end; j++) {
+                        const float32x4_t vw = vdupq_n_f32(sc[j]);
+                        const float *vj = kv_panel + (size_t)j * (size_t)HD + d;
+                        r0 = vfmaq_f32(r0, vld1q_f32(vj),     vw);
+                        r1 = vfmaq_f32(r1, vld1q_f32(vj + 4), vw);
+                    }
+                    vst1q_f32(oh + d, r0); vst1q_f32(oh + d + 4, r1);
+                }
+#else
+                for (int j = 0; j < j_end; j++) {
+                    const float w = sc[j];
+                    if (w < 1e-12f) continue;
+                    const float *vj = kv_panel + (size_t)j * (size_t)HD;
+                    for (int dd = 0; dd < HD; dd++) oh[dd] += w * vj[dd];
+                }
+                (void)d;
+#endif
+            }
+        }
+
+        /* 6. Final normalize and scatter back to out_all[t, h, HD] */
+        for (int q = 0; q < tc; q++) {
+            for (int g = 0; g < G; g++) {
+                const int qr = q * G + g;
+                const float inv = (l_run[qr] > 0.0f) ? (1.0f / l_run[qr]) : 0.0f;
+                const float *src = o_buf + (size_t)qr * (size_t)HD;
+                float *dst = c->out_all + ((size_t)(t_start + q) * (size_t)NH + (size_t)(h0 + g)) * (size_t)HD;
+                int d = 0;
+#if defined(__aarch64__)
+                const float32x4_t vi = vdupq_n_f32(inv);
+                for (; d + 8 <= HD; d += 8) {
+                    vst1q_f32(dst + d,     vmulq_f32(vld1q_f32(src + d),     vi));
+                    vst1q_f32(dst + d + 4, vmulq_f32(vld1q_f32(src + d + 4), vi));
+                }
+#endif
+                for (; d < HD; d++) dst[d] = src[d] * inv;
+            }
+        }
+    }
+
+    free(scratch);
+}
+
+/* ============================================================================
  * 3. General Quantized / Hadamard / Mixed-K/V Attention (Q4_0, HAD4, HAD3, K8V4_HAD)
  * ============================================================================ */
 
@@ -933,6 +1353,32 @@ int tripi_v4_attn_exec(
                     if (used_tmp) tripi_v4_fd_scratch_free(&tmp_fd);
                 }
                 return 0;
+            }
+        }
+        /* Keep M <= 8 (including DSpark verify_batch) on zero-malloc L1-resident v4_attn_fast_task;
+         * engage GQA-shared blocked SDPA at M >= 16 where KV reuse amortizes panel dequantization. */
+        if (params->M >= 16 && params->attn_mode == 0 && params->swa_window == 0) {
+            const char *e_gqa = getenv("TRIPI_ATTN_GQA_BLOCK");
+            if (!e_gqa || e_gqa[0] != '0') {
+                const int n_qblk = (params->M + V4_ATTN_QBLK - 1) / V4_ATTN_QBLK;
+                int G = 1;
+                if ((gqa % 4) == 0)      G = 4;
+                else if ((gqa % 2) == 0) G = 2;
+                while (G > 1 && n_qblk * (params->NH / G) < nt * 2) {
+                    G = (G == 4) ? 2 : 1;
+                }
+                TriPiV4AttnGqaBlkCtx gbc;
+                gbc.ac     = params;
+                gbc.G      = G;
+                gbc.n_qblk = n_qblk;
+                gbc.n_grp  = params->NH / G;
+                atomic_store_explicit(&gbc.next_job, 0, memory_order_relaxed);
+                atomic_store_explicit(&gbc.err, 0, memory_order_relaxed);
+                if (nt > 1) tripi_v4_parallel(rt, v4_attn_gqa_blocked_task, &gbc);
+                else        v4_attn_gqa_blocked_task(0, 1, &gbc);
+                if (atomic_load_explicit(&gbc.err, memory_order_relaxed) == 0) {
+                    return 0;
+                }
             }
         }
         if (nt > 1) tripi_v4_parallel(rt, v4_attn_fast_task, (void *)params);

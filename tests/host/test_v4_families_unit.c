@@ -2902,6 +2902,490 @@ static void test_suite_15_moe_qwen35_mhsp(void) {
     printf("  [PASS] Suite 15: TriPiV4Moe Linear GDN+Full-Attn MHSP v1/v2 Capture/Restore Parity\n");
 }
 
+/* ============================================================================
+ * Suite 16: PP512 Tier 1 / Tier 2 / Tier 3 Optimization Parity Suite
+ *   15a: Chunked WY GDN (TRIPI_GDN_WY=1) vs sequential (TRIPI_GDN_WY=0) across
+ *        n = 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 129, 247,
+ *        multi-chunk continuation, S_in != S_out verify snapshot, M-RoPE,
+ *        positive-a stability fallback, packed Q8_I8MM4 dense FFN, F32 alpha/beta,
+ *        and Qwen4 GDN WY parity.
+ *   15b: GQA-shared blocked SDPA (TRIPI_ATTN_GQA_BLOCK=1) vs legacy 4-query
+ *        SDPA (TRIPI_ATTN_GQA_BLOCK=0) across F16 & Q8_0 KV, G=4/2/1,
+ *        HD=64/72/128/256, M=8..129, pos0=0 and pos0>0, strided Q, and ring KV.
+ *   15c: Tier 2 M=32/64 outer-panel Q8_I8MM4 & raw Q8_0 matmul parity vs M=1
+ *        matvec reference + tripi_executor_set_profiling toggle verification.
+ * ============================================================================ */
+
+static uint8_t *pack_q8_i8mm4_alloc(TestBag *bag, const uint8_t *w_raw, int N, int K) {
+    CHECK((N % 4) == 0 && (K % 64) == 0, "pack_q8_i8mm4 dims N=%d K=%d", N, K);
+    size_t sz = (size_t)(N / 4) * (size_t)(K / 64) * 272u;
+    uint8_t *pk = (uint8_t *)bag_calloc(bag, sz);
+    tripi_v4_pack_q8_0_to_q8i8mm4(w_raw, N, K, pk);
+    return pk;
+}
+
+static void build_pp512_qwen35_spec(
+    TestBag *bag, uint64_t seed, float ssm_a_val, TriPiV4MoeSpec *spec_out
+) {
+    uint64_t rng = seed;
+    const int nl = 2, H = 128, NH = 8, NKV = 2, HD = 64, FF = 192, V = 32, tmax = 300;
+    const int q_dim = NH * HD, kv_dim = NKV * HD;
+    const int gdn_nk = 4, gdn_nv = 8, gdn_dk = 32, gdn_dv = 32, gdn_dconv = 4;
+    const int gdn_c = 2 * gdn_nk * gdn_dk + gdn_nv * gdn_dv;
+    const int gdn_z = gdn_nv * gdn_dv;
+
+    TriPiV4MoeLayer *layers = (TriPiV4MoeLayer *)bag_calloc(bag, (size_t)nl * sizeof(*layers));
+    for (int l = 0; l < nl; l++) {
+        TriPiV4MoeLayer *L = &layers[l];
+        L->attn_norm    = mk_ones(bag, (size_t)H, 1.0f);
+        L->ffn_norm     = mk_ones(bag, (size_t)H, 1.0f);
+        L->use_rope     = 1;
+        L->is_dense_ffn = 1;
+        L->ff_exp       = FF;
+
+        if (l == 0) {
+            /* Layer 0: GDN with packed Q8_I8MM4 projections + F32 alpha/beta + packed dense FFN */
+            L->is_conv = 2;
+            L->wq    = mk_q8_0(bag, &rng, gdn_c, H, 0.08f);     L->tq    = GGML_T_Q8_0;
+            L->wk    = mk_q8_0(bag, &rng, gdn_z, H, 0.08f);     L->tk    = GGML_T_Q8_0;
+            L->wo    = mk_q8_0(bag, &rng, H, gdn_z, 0.08f);     L->to    = GGML_T_Q8_0;
+            L->wq_pf = pack_q8_i8mm4_alloc(bag, L->wq, gdn_c, H); L->tq_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wk_pf = pack_q8_i8mm4_alloc(bag, L->wk, gdn_z, H); L->tk_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wo_pf = pack_q8_i8mm4_alloc(bag, L->wo, H, gdn_z); L->to_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->conv_w      = mk_f32(bag, &rng, (size_t)gdn_c * (size_t)gdn_dconv, 0.15f);
+            L->ssm_alpha_w = (const uint8_t *)mk_f32(bag, &rng, (size_t)gdn_nv * (size_t)H, 0.08f);
+            L->ssm_beta_w  = (const uint8_t *)mk_f32(bag, &rng, (size_t)gdn_nv * (size_t)H, 0.08f);
+            L->t_alpha     = GGML_T_F32;
+            L->t_beta      = GGML_T_F32;
+            L->ssm_a       = mk_ones(bag, (size_t)gdn_nv, ssm_a_val);
+            L->ssm_dt_bias = mk_f32(bag, &rng, (size_t)gdn_nv, 0.3f);
+            L->ssm_norm    = mk_ones(bag, (size_t)gdn_dv, 1.0f);
+
+            L->wgate_exps    = mk_q8_0(bag, &rng, FF, H, 0.08f); L->tgate = GGML_T_Q8_0;
+            L->wup_exps      = mk_q8_0(bag, &rng, FF, H, 0.08f); L->tup   = GGML_T_Q8_0;
+            L->wdown_exps    = mk_q8_0(bag, &rng, H, FF, 0.08f); L->tdown = GGML_T_Q8_0;
+            L->wgate_pf_exps = pack_q8_i8mm4_alloc(bag, L->wgate_exps, FF, H); L->tgate_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wup_pf_exps   = pack_q8_i8mm4_alloc(bag, L->wup_exps,   FF, H); L->tup_pf   = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wdown_pf_exps = pack_q8_i8mm4_alloc(bag, L->wdown_exps, H, FF); L->tdown_pf = TRIPI_V4_FMT_Q8_I8MM4;
+        } else {
+            /* Layer 1: Gated GQA Full-Attn with packed Q8_I8MM4 Q/K/V/O + raw Q8_0 dense FFN */
+            L->is_conv = 0;
+            L->wq    = mk_q8_0(bag, &rng, 2 * q_dim, H, 0.08f); L->tq    = GGML_T_Q8_0;
+            L->wk    = mk_q8_0(bag, &rng, kv_dim,    H, 0.08f); L->tk    = GGML_T_Q8_0;
+            L->wv    = mk_q8_0(bag, &rng, kv_dim,    H, 0.08f); L->tv    = GGML_T_Q8_0;
+            L->wo    = mk_q8_0(bag, &rng, H,     q_dim, 0.08f); L->to    = GGML_T_Q8_0;
+            L->wq_pf = pack_q8_i8mm4_alloc(bag, L->wq, 2 * q_dim, H); L->tq_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wk_pf = pack_q8_i8mm4_alloc(bag, L->wk, kv_dim,    H); L->tk_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wv_pf = pack_q8_i8mm4_alloc(bag, L->wv, kv_dim,    H); L->tv_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->wo_pf = pack_q8_i8mm4_alloc(bag, L->wo, H,     q_dim); L->to_pf = TRIPI_V4_FMT_Q8_I8MM4;
+            L->q_norm = mk_ones(bag, (size_t)HD, 1.0f);
+            L->k_norm = mk_ones(bag, (size_t)HD, 1.0f);
+
+            L->wgate_exps = mk_q8_0(bag, &rng, FF, H, 0.08f); L->tgate = GGML_T_Q8_0;
+            L->wup_exps   = mk_q8_0(bag, &rng, FF, H, 0.08f); L->tup   = GGML_T_Q8_0;
+            L->wdown_exps = mk_q8_0(bag, &rng, H, FF, 0.08f); L->tdown = GGML_T_Q8_0;
+        }
+    }
+
+    memset(spec_out, 0, sizeof(*spec_out));
+    spec_out->nl = nl; spec_out->H = H; spec_out->NH = NH; spec_out->NKV = NKV;
+    spec_out->HD = HD; spec_out->FF = FF; spec_out->vocab = V; spec_out->tmax = tmax;
+    spec_out->rope_type    = 1;
+    spec_out->rope_dim     = 32;
+    spec_out->attn_q_gated = 1;
+    spec_out->gdn_nk = gdn_nk; spec_out->gdn_nv = gdn_nv;
+    spec_out->gdn_dk = gdn_dk; spec_out->gdn_dv = gdn_dv; spec_out->gdn_dconv = gdn_dconv;
+    spec_out->eps          = 1e-5f;
+    spec_out->rope_theta   = 10000.0f;
+    spec_out->tok_embd     = mk_q8_0(bag, &rng, V, H, 0.25f);
+    spec_out->tok_embd_type = GGML_T_Q8_0;
+    spec_out->out_norm     = mk_ones(bag, (size_t)H, 1.0f);
+    spec_out->output_w     = mk_q8_0(bag, &rng, V, H, 0.15f);
+    spec_out->output_type  = GGML_T_Q8_0;
+    spec_out->layers       = layers;
+}
+
+static void test_suite_15a_gdn_wy_and_qwen35_pipeline(void) {
+    TestBag bag = {0};
+    TriPiRuntime *rt = mk_runtime(4u);
+
+    TriPiV4MoeSpec spec;
+    build_pp512_qwen35_spec(&bag, 0x15A00001ULL, -0.35f, &spec);
+
+    /* Create WY-enabled (m_wy) vs sequential-only (m_ref) sharing identical weights */
+    setenv("TRIPI_GDN_WY", "1", 1);
+    TriPiV4Moe *m_wy = NULL;
+    CHECK(tripi_v4_moe_create_kv(rt, &spec, TRIPI_KV_F16, 0, 0, &m_wy) == 0 && m_wy != NULL, "15a create m_wy");
+
+    setenv("TRIPI_GDN_WY", "0", 1);
+    TriPiV4Moe *m_ref = NULL;
+    CHECK(tripi_v4_moe_create_kv(rt, &spec, TRIPI_KV_F16, 0, 0, &m_ref) == 0 && m_ref != NULL, "15a create m_ref");
+    unsetenv("TRIPI_GDN_WY");
+
+    int32_t prompt[256];
+    for (int i = 0; i < 256; i++) prompt[i] = (int32_t)((i * 7 + 3) % 32);
+
+    /* 1. Exact parity across critical prompt lengths (single chunk, boundary, multi-chunk, odd tails) */
+    const int lens[] = { 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 129, 247 };
+    const int n_lens = (int)(sizeof(lens) / sizeof(lens[0]));
+    float h_wy[128], h_ref[128], lg_wy[32], lg_ref[32];
+
+    for (int li = 0; li < n_lens; li++) {
+        const int n = lens[li];
+        setenv("TRIPI_ATTN_GQA_BLOCK", "1", 1);
+        tripi_v4_moe_reset_kv(m_wy);
+        int32_t t_wy = tripi_v4_moe_prefill(m_wy, prompt, n, 0, h_wy, 1);
+        tripi_v4_moe_logits(m_wy, h_wy, lg_wy);
+
+        setenv("TRIPI_ATTN_GQA_BLOCK", "0", 1);
+        tripi_v4_moe_reset_kv(m_ref);
+        int32_t t_ref = tripi_v4_moe_prefill(m_ref, prompt, n, 0, h_ref, 1);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        unsetenv("TRIPI_ATTN_GQA_BLOCK");
+
+        float diff = max_abs_diff(lg_wy, lg_ref, 32u);
+        CHECK(diff < 1e-4f && t_wy == t_ref,
+              "15a WY+GQA vs seq parity n=%d diff=%g tok=(%d,%d)", n, diff, t_wy, t_ref);
+    }
+
+    /* 2. Multi-chunk stateful continuation: prefill(100) + prefill(47) + step(1) == prefill(148) */
+    {
+        float h_a[128], h_b[128], lg_a[32], lg_b[32];
+        tripi_v4_moe_reset_kv(m_wy);
+        (void)tripi_v4_moe_prefill(m_wy, prompt, 100, 0, NULL, 0);
+        (void)tripi_v4_moe_prefill(m_wy, prompt + 100, 47, 100, NULL, 0);
+        int32_t tok_a = tripi_v4_moe_step(m_wy, prompt[147], 147, h_a, 0, 32, NULL);
+        tripi_v4_moe_logits(m_wy, h_a, lg_a);
+
+        tripi_v4_moe_reset_kv(m_wy);
+        int32_t tok_b = tripi_v4_moe_prefill(m_wy, prompt, 148, 0, h_b, 1);
+        tripi_v4_moe_logits(m_wy, h_b, lg_b);
+
+        float diff = max_abs_diff(lg_a, lg_b, 32u);
+        CHECK(diff < 1e-4f && tok_a == tok_b,
+              "15a multi-chunk continuation diff=%g tok=(%d,%d)", diff, tok_a, tok_b);
+    }
+
+    /* 3. Snapshot / S_in != S_out verify_batch at n=20 (>= 16 so WY exercises snapshot mode!) */
+    {
+        tripi_v4_moe_reset_kv(m_wy);
+        (void)tripi_v4_moe_prefill(m_wy, prompt, 33, 0, NULL, 0);
+        tripi_v4_moe_snapshot_state(m_wy);
+        int32_t ver_ids[20];
+        float   ver_h[20 * 128];
+        tripi_v4_moe_verify_batch(m_wy, prompt + 33, 20, 33, ver_ids, ver_h);
+        tripi_v4_moe_restore_state(m_wy);
+
+        float h_st[128], lg_st[32], lg_ver[32];
+        int32_t st_tok = tripi_v4_moe_step(m_wy, prompt[33], 33, h_st, 0, 32, NULL);
+        tripi_v4_moe_logits(m_wy, h_st, lg_st);
+        tripi_v4_moe_logits(m_wy, ver_h, lg_ver);
+        float diff = max_abs_diff(lg_st, lg_ver, 32u);
+        CHECK(st_tok == ver_ids[0] && diff < 1e-4f,
+              "15a WY snapshot S_in!=S_out verify diff=%g tok=(%d,%d)", diff, st_tok, ver_ids[0]);
+    }
+
+    /* 3b. TRIPI_GDN_TILE=1 regression guard: n=7 (WY=1, below n>=16 threshold) and n=33 (WY=0),
+     *     including S_in != S_out snapshot verify at n=7 (must match m_ref on both x86_64 and AArch64). */
+    {
+        setenv("TRIPI_GDN_TILE", "1", 1);
+        setenv("TRIPI_GDN_WY",   "1", 1);
+        TriPiV4Moe *mt1_wy = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &spec, TRIPI_KV_F16, 0, 0, &mt1_wy) == 0 && mt1_wy != NULL, "15a tile1 wy");
+        setenv("TRIPI_GDN_WY",   "0", 1);
+        TriPiV4Moe *mt1_seq = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &spec, TRIPI_KV_F16, 0, 0, &mt1_seq) == 0 && mt1_seq != NULL, "15a tile1 seq");
+        unsetenv("TRIPI_GDN_TILE");
+        unsetenv("TRIPI_GDN_WY");
+
+        int32_t t_a7 = tripi_v4_moe_prefill(mt1_wy, prompt, 7, 0, h_wy, 1);
+        tripi_v4_moe_logits(mt1_wy, h_wy, lg_wy);
+        tripi_v4_moe_reset_kv(m_ref);
+        int32_t t_b7 = tripi_v4_moe_prefill(m_ref, prompt, 7, 0, h_ref, 1);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        CHECK(t_a7 == t_b7 && max_abs_diff(lg_wy, lg_ref, 32u) < 1e-4f, "15a TRIPI_GDN_TILE=1 n=7 parity");
+
+        /* Snapshot verify at n=7 (S_in != S_out) under TRIPI_GDN_TILE=1 */
+        tripi_v4_moe_snapshot_state(mt1_wy);
+        int32_t v7_ids[7];
+        float   v7_h[7 * 128];
+        tripi_v4_moe_verify_batch(mt1_wy, prompt + 7, 7, 7, v7_ids, v7_h);
+        tripi_v4_moe_restore_state(mt1_wy);
+        int32_t st7 = tripi_v4_moe_step(mt1_wy, prompt[7], 7, h_wy, 0, 32, NULL);
+        CHECK(st7 == v7_ids[0], "15a TRIPI_GDN_TILE=1 snapshot verify n=7 parity");
+
+        int32_t t_a33 = tripi_v4_moe_prefill(mt1_seq, prompt, 33, 0, h_wy, 1);
+        tripi_v4_moe_logits(mt1_seq, h_wy, lg_wy);
+        tripi_v4_moe_reset_kv(m_ref);
+        int32_t t_b33 = tripi_v4_moe_prefill(m_ref, prompt, 33, 0, h_ref, 1);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        CHECK(t_a33 == t_b33 && max_abs_diff(lg_wy, lg_ref, 32u) < 1e-4f, "15a TRIPI_GDN_TILE=1 n=33 parity");
+
+        tripi_v4_moe_destroy(mt1_wy);
+        tripi_v4_moe_destroy(mt1_seq);
+    }
+
+    /* 4. Canvas M-RoPE 3D position_ids parity (WY+GQA vs seq, and vs step) */
+    {
+        const int n_mr = 65;
+        int32_t mpos[3 * 65];
+        for (int t = 0; t < n_mr; t++) {
+            if (t < 10) {
+                mpos[0 * n_mr + t] = t; mpos[1 * n_mr + t] = t; mpos[2 * n_mr + t] = t;
+            } else if (t < 42) {
+                int idx = t - 10;
+                mpos[0 * n_mr + t] = 10;
+                mpos[1 * n_mr + t] = 10 + (idx / 8);
+                mpos[2 * n_mr + t] = 10 + (idx % 8);
+            } else {
+                int p = 18 + (t - 42);
+                mpos[0 * n_mr + t] = p; mpos[1 * n_mr + t] = p; mpos[2 * n_mr + t] = p;
+            }
+        }
+        const int32_t sec[3] = { 6, 5, 5 }; /* sum = 16 = rope_dim / 2 */
+        CHECK(tripi_v4_moe_set_mrope(m_wy,  mpos, n_mr, -24, sec) == 0, "15a set_mrope wy");
+        CHECK(tripi_v4_moe_set_mrope(m_ref, mpos, n_mr, -24, sec) == 0, "15a set_mrope ref");
+
+        setenv("TRIPI_ATTN_GQA_BLOCK", "1", 1);
+        tripi_v4_moe_reset_kv(m_wy);
+        int32_t t_a = tripi_v4_moe_prefill(m_wy, prompt, n_mr, 0, h_wy, 1);
+        tripi_v4_moe_logits(m_wy, h_wy, lg_wy);
+
+        setenv("TRIPI_ATTN_GQA_BLOCK", "0", 1);
+        tripi_v4_moe_reset_kv(m_ref);
+        int32_t t_b = tripi_v4_moe_prefill(m_ref, prompt, n_mr, 0, h_ref, 1);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        unsetenv("TRIPI_ATTN_GQA_BLOCK");
+
+        float diff = max_abs_diff(lg_wy, lg_ref, 32u);
+        CHECK(diff < 1e-4f && t_a == t_b,
+              "15a M-RoPE parity diff=%g tok=(%d,%d)", diff, t_a, t_b);
+
+        /* Follow-up decode step with rope_delta=-24 */
+        int32_t d_a = tripi_v4_moe_step(m_wy,  t_a, n_mr, h_wy,  0, 32, NULL);
+        int32_t d_b = tripi_v4_moe_step(m_ref, t_b, n_mr, h_ref, 0, 32, NULL);
+        tripi_v4_moe_logits(m_wy,  h_wy,  lg_wy);
+        tripi_v4_moe_logits(m_ref, h_ref, lg_ref);
+        CHECK(d_a == d_b && max_abs_diff(lg_wy, lg_ref, 32u) < 1e-4f,
+              "15a M-RoPE decode follow-up parity");
+    }
+
+    tripi_v4_moe_destroy(m_wy);
+    tripi_v4_moe_destroy(m_ref);
+
+    /* 5. Positive ssm_a fallback stability guard (a_val > 0 must fall back safely) */
+    {
+        TriPiV4MoeSpec pos_spec;
+        build_pp512_qwen35_spec(&bag, 0x15A00002ULL, +0.02f, &pos_spec);
+        setenv("TRIPI_GDN_WY", "1", 1);
+        TriPiV4Moe *mp_wy = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &pos_spec, TRIPI_KV_F16, 0, 0, &mp_wy) == 0, "15a pos_a wy");
+        setenv("TRIPI_GDN_WY", "0", 1);
+        TriPiV4Moe *mp_ref = NULL;
+        CHECK(tripi_v4_moe_create_kv(rt, &pos_spec, TRIPI_KV_F16, 0, 0, &mp_ref) == 0, "15a pos_a ref");
+        unsetenv("TRIPI_GDN_WY");
+
+        (void)tripi_v4_moe_prefill(mp_wy,  prompt, 40, 0, h_wy,  1);
+        (void)tripi_v4_moe_prefill(mp_ref, prompt, 40, 0, h_ref, 1);
+        tripi_v4_moe_logits(mp_wy,  h_wy,  lg_wy);
+        tripi_v4_moe_logits(mp_ref, h_ref, lg_ref);
+        CHECK(max_abs_diff(lg_wy, lg_ref, 32u) < 1e-4f, "15a positive-a fallback parity");
+        tripi_v4_moe_destroy(mp_wy);
+        tripi_v4_moe_destroy(mp_ref);
+    }
+
+    /* 6. Qwen4 (Sigmoid GDN gate) Chunked WY parity at n=37 (32 + 5 tail) */
+    {
+        setenv("TRIPI_GDN_WY", "1", 1);
+        TriPiV4Q4 *q4_wy = build_qwen4_model(&bag, rt, 0x15A00003ULL, 0);
+        setenv("TRIPI_GDN_WY", "0", 1);
+        TriPiV4Q4 *q4_ref = build_qwen4_model(&bag, rt, 0x15A00003ULL, 0);
+        unsetenv("TRIPI_GDN_WY");
+
+        float qh_a[64], qh_b[64], qlg_a[32], qlg_b[32];
+        int32_t qt_a = tripi_v4_q4_prefill(q4_wy,  prompt, 37, 0, qh_a, 1);
+        int32_t qt_b = tripi_v4_q4_prefill(q4_ref, prompt, 37, 0, qh_b, 1);
+        tripi_v4_q4_logits(q4_wy,  qh_a, qlg_a);
+        tripi_v4_q4_logits(q4_ref, qh_b, qlg_b);
+        float diff = max_abs_diff(qlg_a, qlg_b, 32u);
+        CHECK(diff < 1e-4f && qt_a == qt_b, "15a Qwen4 GDN WY parity diff=%g tok=(%d,%d)", diff, qt_a, qt_b);
+        tripi_v4_q4_destroy(q4_wy);
+        tripi_v4_q4_destroy(q4_ref);
+    }
+
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 15a: Chunked WY GDN (n=1..247, continuation, snapshot, M-RoPE, pos-a, Qwen4)\n");
+}
+
+static void test_suite_15b_gqa_blocked_sdpa_parity(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x15B00001ULL;
+    TriPiRuntime *rt = mk_runtime(4u);
+
+    typedef struct {
+        int NH, NKV, HD, M, pos0, kv_type, q_extra_stride, ring_cap, ring_sinks;
+    } AttnCase;
+
+    const AttnCase cases[] = {
+        /* MiniCPM-V-4.7 exact GQA geometry (NH=8, NKV=2, G=4, HD=256) */
+        { 8, 2, 256,   8,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  16,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  17,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  31,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  33,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256,  65,  0, TRIPI_KV_F16,   0,  0, 0 },
+        { 8, 2, 256, 129,  0, TRIPI_KV_F16,   0,  0, 0 },
+        /* Q8_0 KV with G=4, HD=64/128/256, pos0 > 0 continuation, strided Q */
+        { 8, 2, 256,  65,  0, TRIPI_KV_Q8_0,  0,  0, 0 },
+        { 8, 2, 128,  33, 41, TRIPI_KV_Q8_0, 32,  0, 0 },
+        { 8, 2,  64,  23, 19, TRIPI_KV_Q8_0,  0,  0, 0 },
+        /* G=2 and G=1 geometries + non-16-multiple HD=72 (F16) */
+        { 6, 3, 128,  33, 11, TRIPI_KV_F16,  16,  0, 0 },
+        { 4, 4,  72,  17,  7, TRIPI_KV_F16,   0,  0, 0 },
+        /* Bounded ring KV wrapping with permanent sinks */
+        { 8, 2,  64,  25, 40, TRIPI_KV_F16,   0, 48, 4 },
+        { 8, 2,  64,  25, 40, TRIPI_KV_Q8_0,  0, 48, 4 },
+    };
+    const int n_cases = (int)(sizeof(cases) / sizeof(cases[0]));
+
+    for (int ci = 0; ci < n_cases; ci++) {
+        const AttnCase *tc = &cases[ci];
+        const int kv_total = tc->pos0 + tc->M;
+        const int kv_rows  = (tc->ring_cap > 0) ? tc->ring_cap : kv_total;
+        const int q_stride = tc->NH * tc->HD + tc->q_extra_stride;
+        const size_t hb    = tripi_kv_had_head_bytes((uint32_t)tc->HD, (TriPiKvFormat)tc->kv_type);
+
+        float   *q_all = mk_f32(&bag, &rng, (size_t)tc->M * (size_t)q_stride, 0.45f);
+        uint8_t *kc    = (uint8_t *)bag_calloc(&bag, (size_t)kv_rows * (size_t)tc->NKV * hb);
+        uint8_t *vc    = (uint8_t *)bag_calloc(&bag, (size_t)kv_rows * (size_t)tc->NKV * hb);
+        float   *tmp   = (float *)bag_calloc(&bag, (size_t)tc->HD * sizeof(float));
+
+        for (int p = 0; p < kv_rows; p++) {
+            for (int h = 0; h < tc->NKV; h++) {
+                for (int d = 0; d < tc->HD; d++) tmp[d] = rng_f32(&rng, 0.45f);
+                CHECK(tripi_kv_had_quant_head(tmp, tc->HD, (TriPiKvFormat)tc->kv_type,
+                                              kc + ((size_t)p * (size_t)tc->NKV + (size_t)h) * hb) == 0,
+                      "15b quant k");
+                for (int d = 0; d < tc->HD; d++) tmp[d] = rng_f32(&rng, 0.45f);
+                CHECK(tripi_kv_had_quant_head(tmp, tc->HD, (TriPiKvFormat)tc->kv_type,
+                                              vc + ((size_t)p * (size_t)tc->NKV + (size_t)h) * hb) == 0,
+                      "15b quant v");
+            }
+        }
+
+        const size_t out_n = (size_t)tc->M * (size_t)tc->NH * (size_t)tc->HD;
+        float *o_blk = (float *)bag_calloc(&bag, out_n * sizeof(float));
+        float *o_leg = (float *)bag_calloc(&bag, out_n * sizeof(float));
+
+        TriPiV4AttnParams ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.q_all         = q_all;
+        ap.k_cache       = kc;
+        ap.v_cache       = vc;
+        ap.NH            = tc->NH;
+        ap.NKV           = tc->NKV;
+        ap.HD            = tc->HD;
+        ap.M             = tc->M;
+        ap.pos0          = tc->pos0;
+        ap.scale         = 1.0f / sqrtf((float)tc->HD);
+        ap.q_stride      = tc->q_extra_stride ? q_stride : 0;
+        ap.kv_type       = tc->kv_type;
+        ap.v_kv_type     = -1;
+        ap.kv_ring_cap   = tc->ring_cap;
+        ap.kv_ring_sinks = tc->ring_sinks;
+
+        setenv("TRIPI_ATTN_GQA_BLOCK", "1", 1);
+        ap.out_all = o_blk;
+        CHECK(tripi_v4_attn_run(rt, &ap) == 0, "15b blocked ci=%d", ci);
+
+        setenv("TRIPI_ATTN_GQA_BLOCK", "0", 1);
+        ap.out_all = o_leg;
+        CHECK(tripi_v4_attn_run(rt, &ap) == 0, "15b legacy ci=%d", ci);
+        unsetenv("TRIPI_ATTN_GQA_BLOCK");
+
+        float diff = max_abs_diff(o_blk, o_leg, out_n);
+        CHECK(diff < 1e-4f, "15b GQA blocked vs legacy ci=%d (NH=%d NKV=%d HD=%d M=%d pos0=%d kv=%d) diff=%g",
+              ci, tc->NH, tc->NKV, tc->HD, tc->M, tc->pos0, tc->kv_type, diff);
+    }
+
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 15b: GQA-Shared Blocked SDPA vs Legacy (F16 & Q8_0, G=4/2/1, HD=64..256, Ring)\n");
+}
+
+static void test_suite_15c_q8_panels_and_exec_profiling(void) {
+    TestBag bag = {0};
+    uint64_t rng = 0x15C00001ULL;
+    TriPiRuntime *rt = mk_runtime(4u);
+
+    const int N = 160, K = 256;
+    uint8_t *w_raw = mk_q8_0(&bag, &rng, N, K, 0.2f);
+    uint8_t *w_pk  = pack_q8_i8mm4_alloc(&bag, w_raw, N, K);
+
+    const int ms[] = { 9, 17, 32, 33, 64, 65 };
+    const int n_ms = (int)(sizeof(ms) / sizeof(ms[0]));
+    float *x_all = mk_f32(&bag, &rng, 65u * (size_t)K, 0.5f);
+    float *y_mm  = (float *)bag_calloc(&bag, 65u * (size_t)N * sizeof(float));
+    float *y_ref = (float *)bag_calloc(&bag, 65u * (size_t)N * sizeof(float));
+
+    const int fmts[2] = { TRIPI_V4_FMT_Q8_I8MM4, GGML_T_Q8_0 };
+    const uint8_t *ws[2] = { w_pk, w_raw };
+
+    for (int fi = 0; fi < 2; fi++) {
+        for (int row = 0; row < 65; row++) {
+            CHECK(tripi_v4_test_matvec(rt, ws[fi], fmts[fi], N, K,
+                                       x_all + (size_t)row * (size_t)K,
+                                       y_ref + (size_t)row * (size_t)N, 1) >= 0.0,
+                  "15c matvec ref fi=%d row=%d", fi, row);
+        }
+        for (int mi = 0; mi < n_ms; mi++) {
+            const int M = ms[mi];
+            memset(y_mm, 0, (size_t)M * (size_t)N * sizeof(float));
+            CHECK(tripi_v4_test_matmul(rt, ws[fi], fmts[fi], N, K, M, x_all, y_mm, 1) >= 0.0,
+                  "15c matmul panel fi=%d M=%d", fi, M);
+            float diff = max_abs_diff(y_mm, y_ref, (size_t)M * (size_t)N);
+            CHECK(diff < 1e-4f, "15c panel vs matvec fi=%d M=%d diff=%g", fi, M, diff);
+        }
+    }
+
+    /* Executor profiling gate toggle (off => 0 ns, on => > 0 ns) */
+    TriPiExecutorConfig ecfg;
+    tripi_executor_config_default(&ecfg);
+    ecfg.n_threads  = 4;
+    ecfg.pin_caller = false;
+    TriPiExecutor *ex = tripi_executor_create(&ecfg);
+    CHECK(ex != NULL, "15c create exec");
+    _Atomic int dummy_runs = 0;
+    tripi_executor_set_profiling(ex, false);
+    tripi_executor_reset_stats(ex);
+    tripi_executor_dispatch(ex, suite14_nested_inner_fn, &dummy_runs);
+    TriPiExecutorStats st;
+    tripi_executor_get_stats(ex, &st);
+    CHECK(atomic_load(&dummy_runs) == 4 && st.dispatch_calls == 1u && st.total_exec_ns == 0u,
+          "15c profiling off: runs=%d dispatches=%llu ns=%llu",
+          atomic_load(&dummy_runs), (unsigned long long)st.dispatch_calls, (unsigned long long)st.total_exec_ns);
+
+    tripi_executor_set_profiling(ex, true);
+    tripi_executor_reset_stats(ex);
+    tripi_executor_dispatch(ex, suite14_nested_inner_fn, &dummy_runs);
+    tripi_executor_get_stats(ex, &st);
+    CHECK(atomic_load(&dummy_runs) == 8 && st.dispatch_calls == 1u && st.total_exec_ns > 0u,
+          "15c profiling on: runs=%d dispatches=%llu ns=%llu",
+          atomic_load(&dummy_runs), (unsigned long long)st.dispatch_calls, (unsigned long long)st.total_exec_ns);
+    tripi_executor_destroy(ex);
+
+    tripi_runtime_destroy(rt);
+    bag_free(&bag);
+    printf("  [PASS] Suite 15c: M=32/64 Q8_I8MM4 & Q8_0 Outer Panels + Executor Profiling Gate\n");
+}
+
+static void test_suite_16_pp512_tier123_parity(void) {
+    test_suite_15a_gdn_wy_and_qwen35_pipeline();
+    test_suite_15b_gqa_blocked_sdpa_parity();
+    test_suite_15c_q8_panels_and_exec_profiling();
+}
+
 int main(void) {
     printf("=== TriPi libtripi_v4 Comprehensive Families & Concurrency Suite ===\n");
     test_suite_1_packers_linear_and_verify();
@@ -2919,6 +3403,7 @@ int main(void) {
     test_suite_13_concurrent_dual_runtimes();
     test_suite_14_rc123_guards();
     test_suite_15_moe_qwen35_mhsp();
-    printf("test_v4_families_unit: ALL 15 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
+    test_suite_16_pp512_tier123_parity();
+    printf("test_v4_families_unit: ALL 16 SUITES PASS (%d checks)\n", atomic_load(&g_checks));
     return 0;
 }

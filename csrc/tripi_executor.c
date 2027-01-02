@@ -109,6 +109,7 @@ typedef struct {
     int                      snap_nt;
     double                   snap_w_pref[TRIPI_EXEC_MAX_THREADS + 1];
     bool                     is_range;
+    bool                     do_prof;
     TriPiExecTaskFn          fn;
     void                    *ctx;
     const TriPiExecTaskItem *items;
@@ -138,9 +139,10 @@ struct TriPiExecutor {
     bool             pin_caller;
     int              cpu_ids[TRIPI_EXEC_MAX_THREADS];
 
-    /* Configuration (weights & prefix table) */
+    /* Configuration (weights & prefix table; seqlock for lock-free hot-path snapshot) */
     pthread_mutex_t  cfg_mu;
     bool             cfg_mu_init;
+    _Atomic uint64_t cfg_seq;
     double           weights[TRIPI_EXEC_MAX_THREADS];
     _Atomic uint64_t w_pref_bits[TRIPI_EXEC_MAX_THREADS + 1];
 
@@ -173,6 +175,7 @@ struct TriPiExecutor {
     ExecJobSlot      slots[EXEC_MAX_ACTIVE_JOBS];
 
     /* Lock-free telemetry */
+    _Atomic int      profile_timing;
     _Atomic uint64_t dispatch_calls;
     _Atomic uint64_t coarse_calls;
     _Atomic uint64_t total_tasks_run;
@@ -296,20 +299,27 @@ static void exec_update_max_imbalance(TriPiExecutor *ex, double ratio) {
  * ============================================================================ */
 
 static int exec_snapshot_partition(TriPiExecutor *ex, double out_w_pref[TRIPI_EXEC_MAX_THREADS + 1]) {
-    pthread_mutex_lock(&ex->cfg_mu);
-    int nt = atomic_load_explicit(&ex->active_threads, memory_order_relaxed);
-    if (nt < 1) nt = 1;
-    if (nt > TRIPI_EXEC_MAX_THREADS) nt = TRIPI_EXEC_MAX_THREADS;
-    for (int i = 0; i <= nt; i++) {
-        out_w_pref[i] = exec_u64_to_double(
-            atomic_load_explicit(&ex->w_pref_bits[i], memory_order_relaxed));
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&ex->cfg_seq, memory_order_acquire);
+        if (s1 & 1ULL) {
+            exec_cpu_relax();
+            continue;
+        }
+        int nt = atomic_load_explicit(&ex->active_threads, memory_order_acquire);
+        if (nt < 1) nt = 1;
+        if (nt > TRIPI_EXEC_MAX_THREADS) nt = TRIPI_EXEC_MAX_THREADS;
+        for (int i = 0; i <= nt; i++) {
+            out_w_pref[i] = exec_u64_to_double(
+                atomic_load_explicit(&ex->w_pref_bits[i], memory_order_acquire));
+        }
+        uint64_t s2 = atomic_load_explicit(&ex->cfg_seq, memory_order_acquire);
+        if (s1 == s2) return nt;
     }
-    pthread_mutex_unlock(&ex->cfg_mu);
-    return nt;
 }
 
 static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice, int worker_tid) {
-    uint64_t t0 = exec_now_ns();
+    const bool do_prof = slot->do_prof;
+    uint64_t t0 = do_prof ? exec_now_ns() : 0u;
     ExecActiveFrame frame;
     frame.ex     = ex;
     frame.nt     = slot->snap_nt;
@@ -326,10 +336,12 @@ static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice,
             atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
         }
         g_exec_tls_frame = frame.prev;
-        uint64_t dt = exec_now_ns() - t0;
-        int bucket = (worker_tid >= 0 && worker_tid < TRIPI_EXEC_MAX_THREADS) ? worker_tid : 0;
-        atomic_fetch_add_explicit(&slot->slice_busy_ns[bucket], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[bucket], dt, memory_order_relaxed);
+        if (do_prof) {
+            uint64_t dt = exec_now_ns() - t0;
+            int bucket = (worker_tid >= 0 && worker_tid < TRIPI_EXEC_MAX_THREADS) ? worker_tid : 0;
+            atomic_fetch_add_explicit(&slot->slice_busy_ns[bucket], dt, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[bucket], dt, memory_order_relaxed);
+        }
         return;
     }
 
@@ -344,10 +356,12 @@ static void exec_run_slot_slice(TriPiExecutor *ex, ExecJobSlot *slot, int slice,
         atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
     }
     g_exec_tls_frame = frame.prev;
-    uint64_t dt = exec_now_ns() - t0;
-    if (slice >= 0 && slice < TRIPI_EXEC_MAX_THREADS) {
-        atomic_fetch_add_explicit(&slot->slice_busy_ns[slice], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[slice], dt, memory_order_relaxed);
+    if (do_prof) {
+        uint64_t dt = exec_now_ns() - t0;
+        if (slice >= 0 && slice < TRIPI_EXEC_MAX_THREADS) {
+            atomic_fetch_add_explicit(&slot->slice_busy_ns[slice], dt, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[slice], dt, memory_order_relaxed);
+        }
     }
 }
 
@@ -564,7 +578,11 @@ TriPiExecutor *tripi_executor_create(const TriPiExecutorConfig *cfg) {
         }
     }
     exec_recompute_prefix_locked(ex, nt);
+    atomic_init(&ex->cfg_seq, 0u);
 
+    const char *prof_env = getenv("TRIPI_EXEC_PROFILE");
+    int prof_init = (prof_env && prof_env[0]) ? (atoi(prof_env) != 0 ? 1 : 0) : 1;
+    atomic_init(&ex->profile_timing, prof_init);
     atomic_init(&ex->stop, 0);
     atomic_init(&ex->sleeping, 0);
     atomic_init(&ex->submit_seq, 0u);
@@ -647,8 +665,11 @@ int tripi_executor_set_active_threads(TriPiExecutor *ex, int active_threads) {
     if (active_threads < 1) active_threads = 1;
     if (active_threads > ex->spawned_threads) active_threads = ex->spawned_threads;
     pthread_mutex_lock(&ex->cfg_mu);
+    uint64_t seq = atomic_load_explicit(&ex->cfg_seq, memory_order_relaxed);
+    atomic_store_explicit(&ex->cfg_seq, seq + 1ULL, memory_order_release);
     exec_recompute_prefix_locked(ex, active_threads);
     atomic_store_explicit(&ex->active_threads, active_threads, memory_order_release);
+    atomic_store_explicit(&ex->cfg_seq, seq + 2ULL, memory_order_release);
     pthread_mutex_unlock(&ex->cfg_mu);
     return active_threads;
 }
@@ -664,11 +685,14 @@ int tripi_executor_get_active_threads(const TriPiExecutor *ex) {
 int tripi_executor_set_weights(TriPiExecutor *ex, const double *weights, int n_weights) {
     if (!ex || !weights || n_weights <= 0) return -1;
     pthread_mutex_lock(&ex->cfg_mu);
+    uint64_t seq = atomic_load_explicit(&ex->cfg_seq, memory_order_relaxed);
+    atomic_store_explicit(&ex->cfg_seq, seq + 1ULL, memory_order_release);
     int n = (n_weights < ex->spawned_threads) ? n_weights : ex->spawned_threads;
     for (int i = 0; i < n; i++) {
         if (weights[i] > 0.0 && isfinite(weights[i])) ex->weights[i] = weights[i];
     }
     exec_recompute_prefix_locked(ex, atomic_load_explicit(&ex->active_threads, memory_order_acquire));
+    atomic_store_explicit(&ex->cfg_seq, seq + 2ULL, memory_order_release);
     pthread_mutex_unlock(&ex->cfg_mu);
     return 0;
 }
@@ -762,7 +786,8 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     if (!ex) return;
     double snap_w_pref[TRIPI_EXEC_MAX_THREADS + 1];
     const int nt = exec_snapshot_partition(ex, snap_w_pref);
-    const uint64_t t_start = exec_now_ns();
+    const bool do_prof = (atomic_load_explicit(&ex->profile_timing, memory_order_relaxed) != 0);
+    const uint64_t t_start = do_prof ? exec_now_ns() : 0u;
 
     if (ex->pin_caller && ex->cpu_ids[0] >= 0) {
         if (exec_save_caller_affinity_once(ex)) {
@@ -776,7 +801,7 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     }
 
     if (nt <= 1 || ex->n_worker_threads == 0) {
-        uint64_t t0 = exec_now_ns();
+        uint64_t t0 = do_prof ? exec_now_ns() : 0u;
         ExecActiveFrame frame = { ex, 1, snap_w_pref, g_exec_tls_frame };
         g_exec_tls_frame = &frame;
         if (items && n_items > 0) {
@@ -789,16 +814,18 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
             atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
         }
         g_exec_tls_frame = frame.prev;
-        uint64_t dt = exec_now_ns() - t0;
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
+        if (do_prof) {
+            uint64_t now = exec_now_ns();
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[0], now - t0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->total_exec_ns, now - t_start, memory_order_relaxed);
+        }
         return;
     }
 
     int slot_idx = exec_claim_free_slot(ex);
     if (slot_idx < 0) {
         /* Saturated (>64 concurrent active jobs): execute inline cleanly, never deadlock. */
-        uint64_t t0 = exec_now_ns();
+        uint64_t t0 = do_prof ? exec_now_ns() : 0u;
         ExecActiveFrame frame = { ex, nt, snap_w_pref, g_exec_tls_frame };
         g_exec_tls_frame = &frame;
         for (int s = 0; s < nt; s++) {
@@ -813,9 +840,11 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
             }
         }
         g_exec_tls_frame = frame.prev;
-        uint64_t dt = exec_now_ns() - t0;
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
+        if (do_prof) {
+            uint64_t now = exec_now_ns();
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[0], now - t0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->total_exec_ns, now - t_start, memory_order_relaxed);
+        }
         return;
     }
 
@@ -842,6 +871,7 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     slot->snap_nt     = nt;
     memcpy(slot->snap_w_pref, snap_w_pref, (size_t)(nt + 1) * sizeof(double));
     slot->is_range    = false;
+    slot->do_prof     = do_prof;
     slot->fn          = fn;
     slot->ctx         = ctx;
     slot->items       = items;
@@ -849,8 +879,10 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
     slot->range_fn    = NULL;
     slot->range_total = 0;
     slot->range_chunk = 0;
-    for (int i = 0; i < nt; i++) {
-        atomic_store_explicit(&slot->slice_busy_ns[i], 0u, memory_order_relaxed);
+    if (do_prof) {
+        for (int i = 0; i < nt; i++) {
+            atomic_store_explicit(&slot->slice_busy_ns[i], 0u, memory_order_relaxed);
+        }
     }
     atomic_store_explicit(&slot->is_static, use_static ? 1 : 0, memory_order_relaxed);
     if (use_static) {
@@ -920,22 +952,24 @@ static void exec_dispatch_impl(TriPiExecutor *ex, TriPiExecTaskFn fn, void *ctx,
         exec_cpu_relax();
     }
 
-    /* Compute job telemetry before freeing the slot. */
-    const uint64_t wall_ns = exec_now_ns() - t_start;
-    atomic_fetch_add_explicit(&ex->total_exec_ns, wall_ns, memory_order_relaxed);
+    /* Compute job telemetry before freeing the slot (only when profiling enabled). */
+    if (do_prof) {
+        const uint64_t wall_ns = exec_now_ns() - t_start;
+        atomic_fetch_add_explicit(&ex->total_exec_ns, wall_ns, memory_order_relaxed);
 
-    uint64_t max_b = 0u, sum_b = 0u;
-    for (int i = 0; i < nt; i++) {
-        uint64_t b = atomic_load_explicit(&slot->slice_busy_ns[i], memory_order_relaxed);
-        if (b > max_b) max_b = b;
-        sum_b += b;
-    }
-    if (wall_ns > max_b) {
-        atomic_fetch_add_explicit(&ex->dispatch_overhead_ns, wall_ns - max_b, memory_order_relaxed);
-    }
-    if (sum_b > 0u) {
-        double mean_b = (double)sum_b / (double)nt;
-        exec_update_max_imbalance(ex, (double)max_b / mean_b);
+        uint64_t max_b = 0u, sum_b = 0u;
+        for (int i = 0; i < nt; i++) {
+            uint64_t b = atomic_load_explicit(&slot->slice_busy_ns[i], memory_order_relaxed);
+            if (b > max_b) max_b = b;
+            sum_b += b;
+        }
+        if (wall_ns > max_b) {
+            atomic_fetch_add_explicit(&ex->dispatch_overhead_ns, wall_ns - max_b, memory_order_relaxed);
+        }
+        if (sum_b > 0u) {
+            double mean_b = (double)sum_b / (double)nt;
+            exec_update_max_imbalance(ex, (double)max_b / mean_b);
+        }
     }
 
     /* Release slot back to FREE (clear refs/status, preserve generation). */
@@ -969,7 +1003,8 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     }
     double snap_w_pref[TRIPI_EXEC_MAX_THREADS + 1];
     const int nt = exec_snapshot_partition(ex, snap_w_pref);
-    const uint64_t t_start = exec_now_ns();
+    const bool do_prof = (atomic_load_explicit(&ex->profile_timing, memory_order_relaxed) != 0);
+    const uint64_t t_start = do_prof ? exec_now_ns() : 0u;
 
     if (ex->pin_caller && ex->cpu_ids[0] >= 0) {
         if (exec_save_caller_affinity_once(ex)) {
@@ -980,12 +1015,14 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     atomic_fetch_add_explicit(&ex->dispatch_calls, 1u, memory_order_relaxed);
 
     if (nt <= 1 || ex->n_worker_threads == 0 || total <= 1) {
-        uint64_t t0 = exec_now_ns();
+        uint64_t t0 = do_prof ? exec_now_ns() : 0u;
         fn(0, total, 0, ctx);
         atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
-        uint64_t dt = exec_now_ns() - t0;
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
+        if (do_prof) {
+            uint64_t now = exec_now_ns();
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[0], now - t0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->total_exec_ns, now - t_start, memory_order_relaxed);
+        }
         return;
     }
 
@@ -997,23 +1034,27 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     }
     int n_chunks = (total + chunk - 1) / chunk;
     if (n_chunks <= 1) {
-        uint64_t t0 = exec_now_ns();
+        uint64_t t0 = do_prof ? exec_now_ns() : 0u;
         fn(0, total, 0, ctx);
         atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
-        uint64_t dt = exec_now_ns() - t0;
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
+        if (do_prof) {
+            uint64_t now = exec_now_ns();
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[0], now - t0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->total_exec_ns, now - t_start, memory_order_relaxed);
+        }
         return;
     }
 
     int slot_idx = exec_claim_free_slot(ex);
     if (slot_idx < 0) {
-        uint64_t t0 = exec_now_ns();
+        uint64_t t0 = do_prof ? exec_now_ns() : 0u;
         fn(0, total, 0, ctx);
         atomic_fetch_add_explicit(&ex->total_tasks_run, 1u, memory_order_relaxed);
-        uint64_t dt = exec_now_ns() - t0;
-        atomic_fetch_add_explicit(&ex->worker_busy_ns[0], dt, memory_order_relaxed);
-        atomic_fetch_add_explicit(&ex->total_exec_ns, exec_now_ns() - t_start, memory_order_relaxed);
+        if (do_prof) {
+            uint64_t now = exec_now_ns();
+            atomic_fetch_add_explicit(&ex->worker_busy_ns[0], now - t0, memory_order_relaxed);
+            atomic_fetch_add_explicit(&ex->total_exec_ns, now - t_start, memory_order_relaxed);
+        }
         return;
     }
 
@@ -1023,6 +1064,7 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     slot->snap_nt     = nt;
     memcpy(slot->snap_w_pref, snap_w_pref, (size_t)(nt + 1) * sizeof(double));
     slot->is_range    = true;
+    slot->do_prof     = do_prof;
     atomic_store_explicit(&slot->is_static, 0, memory_order_relaxed);
     slot->fn          = NULL;
     slot->ctx         = ctx;
@@ -1031,8 +1073,10 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
     slot->range_fn    = fn;
     slot->range_total = total;
     slot->range_chunk = chunk;
-    for (int i = 0; i < nt; i++) {
-        atomic_store_explicit(&slot->slice_busy_ns[i], 0u, memory_order_relaxed);
+    if (do_prof) {
+        for (int i = 0; i < nt; i++) {
+            atomic_store_explicit(&slot->slice_busy_ns[i], 0u, memory_order_relaxed);
+        }
     }
     atomic_store_explicit(&slot->next_slice, 0, memory_order_relaxed);
     atomic_store_explicit(&slot->hint_unclaimed, n_chunks, memory_order_relaxed);
@@ -1084,23 +1128,25 @@ void tripi_executor_dispatch_parallel(TriPiExecutor *ex, int total, int chunk_si
         exec_cpu_relax();
     }
 
-    const uint64_t wall_ns = exec_now_ns() - t_start;
-    atomic_fetch_add_explicit(&ex->total_exec_ns, wall_ns, memory_order_relaxed);
+    if (do_prof) {
+        const uint64_t wall_ns = exec_now_ns() - t_start;
+        atomic_fetch_add_explicit(&ex->total_exec_ns, wall_ns, memory_order_relaxed);
 
-    uint64_t max_b = 0u, sum_b = 0u;
-    int active_buckets = 0;
-    for (int i = 0; i < nt; i++) {
-        uint64_t b = atomic_load_explicit(&slot->slice_busy_ns[i], memory_order_relaxed);
-        if (b > 0u) active_buckets++;
-        if (b > max_b) max_b = b;
-        sum_b += b;
-    }
-    if (wall_ns > max_b) {
-        atomic_fetch_add_explicit(&ex->dispatch_overhead_ns, wall_ns - max_b, memory_order_relaxed);
-    }
-    if (sum_b > 0u && active_buckets > 0) {
-        double mean_b = (double)sum_b / (double)active_buckets;
-        exec_update_max_imbalance(ex, (double)max_b / mean_b);
+        uint64_t max_b = 0u, sum_b = 0u;
+        int active_buckets = 0;
+        for (int i = 0; i < nt; i++) {
+            uint64_t b = atomic_load_explicit(&slot->slice_busy_ns[i], memory_order_relaxed);
+            if (b > 0u) active_buckets++;
+            if (b > max_b) max_b = b;
+            sum_b += b;
+        }
+        if (wall_ns > max_b) {
+            atomic_fetch_add_explicit(&ex->dispatch_overhead_ns, wall_ns - max_b, memory_order_relaxed);
+        }
+        if (sum_b > 0u && active_buckets > 0) {
+            double mean_b = (double)sum_b / (double)active_buckets;
+            exec_update_max_imbalance(ex, (double)max_b / mean_b);
+        }
     }
 
     uint64_t free_st = (st & (~0ULL << EXEC_SLOT_GEN_SHIFT)) | EXEC_SLOT_FREE;
@@ -1142,6 +1188,11 @@ int tripi_executor_restore_caller_affinity(const TriPiExecutor *ex) {
 
     if (!do_restore) return 0;
     return pthread_setaffinity_np(self, sizeof(set), &set) == 0 ? 0 : -1;
+}
+
+void tripi_executor_set_profiling(TriPiExecutor *ex, bool enabled) {
+    if (!ex) return;
+    atomic_store_explicit(&ex->profile_timing, enabled ? 1 : 0, memory_order_relaxed);
 }
 
 void tripi_executor_get_stats(const TriPiExecutor *ex, TriPiExecutorStats *out) {

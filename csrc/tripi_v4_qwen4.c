@@ -84,6 +84,7 @@ struct TriPiV4Q4 {
     int                        fused_single;
     int                        moe_lpt;
     int                        gdn_tile_rows;
+    int                        gdn_wy;
 
     // Persistent KV + QSA Indexer caches (allocated for QSA layers in [0..nl + has_mtp))
     uint8_t                  **k_cache;       // [l] -> [tmax, NKV * kv_head_bytes]
@@ -1255,7 +1256,7 @@ static inline void q4_gdn_run_conv_silu(
 
 typedef struct {
     const TriPiV4Q4Layer *L;
-    int                   layer, n, NK, NV, DK, DV, C, row_tile;
+    int                   layer, n, NK, NV, DK, DV, C, row_tile, use_wy;
     float                 eps;
     const float          *S_in;
     float                *S_out;
@@ -1278,7 +1279,7 @@ static inline void q4_gdn_head_run_tiled(
     const float scale = 1.0f / sqrtf((float)DK);
     const float a_val = L->ssm_a[hv];
     const float dt_b  = L->ssm_dt_bias[hv];
-    const int rtile = (row_tile > 0 && n > 1 && (DV & 1) == 0) ? row_tile : 0;
+    const int rtile = (row_tile >= 2 && (row_tile & 1) == 0 && n > 1 && (DV & 1) == 0) ? row_tile : 0;
 
     if (rtile > 0) {
         float decay_t[64], beta_t[64], kq_t[64];
@@ -1313,7 +1314,71 @@ static inline void q4_gdn_head_run_tiled(
                     float *out_h   = out_all + (size_t)gt * (size_t)(NV * DV) + (size_t)hv * (size_t)DV;
 #if defined(__aarch64__)
                     const float32x4_t vdec = vdupq_n_f32(decay);
-                    for (int j = j0; j < j1; j += 2) {
+                    int j = j0;
+                    for (; j + 4 <= j1; j += 4) {
+                        const float *sr0 = S_rd  + (size_t)j * (size_t)DK;
+                        const float *sr1 = sr0   + (size_t)DK;
+                        const float *sr2 = sr1   + (size_t)DK;
+                        const float *sr3 = sr2   + (size_t)DK;
+                        float       *sw0 = S_out + (size_t)j * (size_t)DK;
+                        float       *sw1 = sw0   + (size_t)DK;
+                        float       *sw2 = sw1   + (size_t)DK;
+                        float       *sw3 = sw2   + (size_t)DK;
+                        float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
+                        float32x4_t sk1 = vdupq_n_f32(0.0f), sq1 = vdupq_n_f32(0.0f);
+                        float32x4_t sk2 = vdupq_n_f32(0.0f), sq2 = vdupq_n_f32(0.0f);
+                        float32x4_t sk3 = vdupq_n_f32(0.0f), sq3 = vdupq_n_f32(0.0f);
+                        int i = 0;
+                        for (; i + 4 <= DK; i += 4) {
+                            float32x4_t vk = vld1q_f32(k + i);
+                            float32x4_t vq = vld1q_f32(q + i);
+                            float32x4_t s0 = vld1q_f32(sr0 + i);
+                            float32x4_t s1 = vld1q_f32(sr1 + i);
+                            float32x4_t s2 = vld1q_f32(sr2 + i);
+                            float32x4_t s3 = vld1q_f32(sr3 + i);
+                            sk0 = vfmaq_f32(sk0, s0, vk); sq0 = vfmaq_f32(sq0, s0, vq);
+                            sk1 = vfmaq_f32(sk1, s1, vk); sq1 = vfmaq_f32(sq1, s1, vq);
+                            sk2 = vfmaq_f32(sk2, s2, vk); sq2 = vfmaq_f32(sq2, s2, vq);
+                            sk3 = vfmaq_f32(sk3, s3, vk); sq3 = vfmaq_f32(sq3, s3, vq);
+                        }
+                        float sk0_s = vaddvq_f32(sk0), sq0_s = vaddvq_f32(sq0);
+                        float sk1_s = vaddvq_f32(sk1), sq1_s = vaddvq_f32(sq1);
+                        float sk2_s = vaddvq_f32(sk2), sq2_s = vaddvq_f32(sq2);
+                        float sk3_s = vaddvq_f32(sk3), sq3_s = vaddvq_f32(sq3);
+                        for (; i < DK; i++) {
+                            sk0_s += sr0[i] * k[i]; sq0_s += sr0[i] * q[i];
+                            sk1_s += sr1[i] * k[i]; sq1_s += sr1[i] * q[i];
+                            sk2_s += sr2[i] * k[i]; sq2_s += sr2[i] * q[i];
+                            sk3_s += sr3[i] * k[i]; sq3_s += sr3[i] * q[i];
+                        }
+                        const float d0 = (v[j]     - decay * sk0_s) * beta_v;
+                        const float d1 = (v[j + 1] - decay * sk1_s) * beta_v;
+                        const float d2 = (v[j + 2] - decay * sk2_s) * beta_v;
+                        const float d3 = (v[j + 3] - decay * sk3_s) * beta_v;
+                        out_h[j]     = (decay * sq0_s + d0 * kq) * scale;
+                        out_h[j + 1] = (decay * sq1_s + d1 * kq) * scale;
+                        out_h[j + 2] = (decay * sq2_s + d2 * kq) * scale;
+                        out_h[j + 3] = (decay * sq3_s + d3 * kq) * scale;
+                        const float32x4_t vd0 = vdupq_n_f32(d0);
+                        const float32x4_t vd1 = vdupq_n_f32(d1);
+                        const float32x4_t vd2 = vdupq_n_f32(d2);
+                        const float32x4_t vd3 = vdupq_n_f32(d3);
+                        i = 0;
+                        for (; i + 4 <= DK; i += 4) {
+                            float32x4_t vk = vld1q_f32(k + i);
+                            vst1q_f32(sw0 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr0 + i), vdec), vd0, vk));
+                            vst1q_f32(sw1 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr1 + i), vdec), vd1, vk));
+                            vst1q_f32(sw2 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr2 + i), vdec), vd2, vk));
+                            vst1q_f32(sw3 + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr3 + i), vdec), vd3, vk));
+                        }
+                        for (; i < DK; i++) {
+                            sw0[i] = sr0[i] * decay + d0 * k[i];
+                            sw1[i] = sr1[i] * decay + d1 * k[i];
+                            sw2[i] = sr2[i] * decay + d2 * k[i];
+                            sw3[i] = sr3[i] * decay + d3 * k[i];
+                        }
+                    }
+                    for (; j + 2 <= j1; j += 2) {
                         const float *sr0 = S_rd  + (size_t)j * (size_t)DK;
                         const float *sr1 = sr0   + (size_t)DK;
                         float       *sw0 = S_out + (size_t)j * (size_t)DK;
@@ -1351,6 +1416,27 @@ static inline void q4_gdn_head_run_tiled(
                             sw0[i] = sr0[i] * decay + d0 * k[i];
                             sw1[i] = sr1[i] * decay + d1 * k[i];
                         }
+                    }
+                    for (; j < j1; j++) {
+                        const float *sr = S_rd  + (size_t)j * (size_t)DK;
+                        float       *sw = S_out + (size_t)j * (size_t)DK;
+                        float32x4_t sk0 = vdupq_n_f32(0.0f), sq0 = vdupq_n_f32(0.0f);
+                        int i = 0;
+                        for (; i + 4 <= DK; i += 4) {
+                            float32x4_t s0 = vld1q_f32(sr + i);
+                            sk0 = vfmaq_f32(sk0, s0, vld1q_f32(k + i));
+                            sq0 = vfmaq_f32(sq0, s0, vld1q_f32(q + i));
+                        }
+                        float sk_s = vaddvq_f32(sk0), sq_s = vaddvq_f32(sq0);
+                        for (; i < DK; i++) { sk_s += sr[i] * k[i]; sq_s += sr[i] * q[i]; }
+                        const float dj = (v[j] - decay * sk_s) * beta_v;
+                        out_h[j] = (decay * sq_s + dj * kq) * scale;
+                        const float32x4_t vdj = vdupq_n_f32(dj);
+                        i = 0;
+                        for (; i + 4 <= DK; i += 4) {
+                            vst1q_f32(sw + i, vfmaq_f32(vmulq_f32(vld1q_f32(sr + i), vdec), vdj, vld1q_f32(k + i)));
+                        }
+                        for (; i < DK; i++) sw[i] = sr[i] * decay + dj * k[i];
                     }
 #else
                     for (int j = j0; j < j1; j += 2) {
@@ -1482,17 +1568,30 @@ static inline void q4_gdn_head_run_tiled(
 static void q4_gdn_recurrence_task(int tid, int nt, void *p) {
     Q4GdnRecCtx *c = (Q4GdnRecCtx *)p;
     const int NV = c->NV, NK = c->NK, DK = c->DK, DV = c->DV;
+    const int try_wy = (c->use_wy && c->n >= 16 && DK >= 4 && DV >= 4 && (DK & 3) == 0 && (DV & 3) == 0);
+    float *wy_scratch = try_wy
+        ? (float *)v4_aligned_alloc(v4_gdn_wy_scratch_floats(DK, DV) * sizeof(float))
+        : NULL;
     (void)tid; (void)nt;
     while (1) {
         int hv = atomic_fetch_add_explicit(&c->next_hv, 1, memory_order_relaxed);
         if (hv >= NV) break;
+        const int hk = hv % NK;
+        const float *S_in0 = c->S_in + (size_t)hv * (size_t)DV * (size_t)DK;
+        float       *S_out = c->S_out + (size_t)hv * (size_t)DV * (size_t)DK;
+        if (wy_scratch && v4_gdn_wy_run_head(
+                hv, hk, 0, c->n, NK, NV, DK, DV, c->C,
+                c->L->ssm_a[hv], c->L->ssm_dt_bias[hv], c->L->ssm_norm, c->eps, 2,
+                S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all,
+                wy_scratch)) {
+            continue;
+        }
         q4_gdn_head_run_tiled(
-            c->L, hv, hv % NK, 0, c->n, NK, NV, DK, DV, c->C, c->eps, c->row_tile,
-            c->S_in + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->S_out + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
+            c->L, hv, hk, 0, c->n, NK, NV, DK, DV, c->C, c->eps, c->row_tile,
+            S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
         );
     }
+    free(wy_scratch);
 }
 
 typedef struct {
@@ -1650,6 +1749,7 @@ static void q4_run_gdn_layer(
     Q4GdnRecCtx rc;
     rc.L = L; rc.layer = l; rc.n = n; rc.NK = NK; rc.NV = NV; rc.DK = DK; rc.DV = DV; rc.C = gdn_c;
     rc.row_tile = q4->gdn_tile_rows;
+    rc.use_wy   = q4->gdn_wy;
     rc.eps = s->eps; rc.qkv = q4->gdn_qkv; rc.z_all = q4->gdn_z; rc.alpha = q4->gdn_alpha; rc.beta = q4->gdn_beta;
     rc.kq_all = kq_shared; rc.out_all = q4->gdn_out;
     if (q4->gdn_spec_active && q4->in_verify && q4->gdn_snap && q4->gdn_snap[l]) {
@@ -4382,6 +4482,8 @@ int tripi_v4_q4_create_kv(TriPiRuntime *rt, const TriPiV4Q4Spec *spec, int kv_ty
         if (gtile > 64) gtile = 64;
         if (gtile > 0 && (gtile & 1)) gtile &= ~1;
         q4->gdn_tile_rows = gtile;
+        e = getenv("TRIPI_GDN_WY");
+        q4->gdn_wy = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
     }
 
     q4->layers = (TriPiV4Q4Layer *)malloc((size_t)n_all * sizeof(TriPiV4Q4Layer));
@@ -6659,7 +6761,7 @@ static int q4_ple_apply_multi(
 
 typedef struct {
     const TriPiV4Q4Layer *L;
-    int                   B, layer, NK, NV, DK, DV, C, row_tile;
+    int                   B, layer, NK, NV, DK, DV, C, row_tile, use_wy;
     float                 eps;
     const int32_t        *offs;
     const int32_t        *lens;
@@ -6678,19 +6780,37 @@ static void q4_gdn_recurrence_multi_task(int tid, int nt, void *p) {
     Q4GdnRecMultiCtx *c = (Q4GdnRecMultiCtx *)p;
     const int B = c->B, NK = c->NK, NV = c->NV, DK = c->DK, DV = c->DV;
     const int total_jobs = B * NV;
+    int any_long = 0;
+    if (c->use_wy && DK >= 4 && DV >= 4 && (DK & 3) == 0 && (DV & 3) == 0) {
+        for (int b = 0; b < B; b++) {
+            if (c->lens[b] >= 16) { any_long = 1; break; }
+        }
+    }
+    float *wy_scratch = any_long
+        ? (float *)v4_aligned_alloc(v4_gdn_wy_scratch_floats(DK, DV) * sizeof(float))
+        : NULL;
     (void)tid; (void)nt;
     while (1) {
         int job = atomic_fetch_add_explicit(&c->next_job, 1, memory_order_relaxed);
         if (job >= total_jobs) break;
         const int b  = job / NV;
         const int hv = job % NV;
+        const int hk = hv % NK;
+        const float *S_in0 = c->S_in[b] + (size_t)hv * (size_t)DV * (size_t)DK;
+        float       *S_out = c->S_out[b] + (size_t)hv * (size_t)DV * (size_t)DK;
+        if (wy_scratch && c->lens[b] >= 16 && v4_gdn_wy_run_head(
+                hv, hk, c->offs[b], c->lens[b], NK, NV, DK, DV, c->C,
+                c->L->ssm_a[hv], c->L->ssm_dt_bias[hv], c->L->ssm_norm, c->eps, 2,
+                S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all,
+                wy_scratch)) {
+            continue;
+        }
         q4_gdn_head_run_tiled(
-            c->L, hv, hv % NK, c->offs[b], c->lens[b], NK, NV, DK, DV, c->C, c->eps, c->row_tile,
-            c->S_in[b] + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->S_out[b] + (size_t)hv * (size_t)DV * (size_t)DK,
-            c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
+            c->L, hv, hk, c->offs[b], c->lens[b], NK, NV, DK, DV, c->C, c->eps, c->row_tile,
+            S_in0, S_out, c->qkv, c->z_all, c->alpha, c->beta, c->kq_all, c->out_all
         );
     }
+    free(wy_scratch);
 }
 
 static void q4_run_gdn_layer_multi(
@@ -6760,6 +6880,7 @@ static void q4_run_gdn_layer_multi(
     Q4GdnRecMultiCtx rc;
     rc.L = L; rc.B = B; rc.layer = l; rc.NK = NK; rc.NV = NV; rc.DK = DK; rc.DV = DV; rc.C = gdn_c;
     rc.row_tile = q4->gdn_tile_rows;
+    rc.use_wy   = q4->gdn_wy;
     rc.eps = s->eps; rc.offs = offs; rc.lens = lens;
     rc.qkv = q4->gdn_qkv; rc.z_all = q4->gdn_z; rc.alpha = q4->gdn_alpha; rc.beta = q4->gdn_beta;
     rc.kq_all = kq_shared; rc.out_all = q4->gdn_out;
