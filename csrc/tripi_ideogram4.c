@@ -18,6 +18,7 @@
 
 #include "tripi_ideogram4.h"
 #include "tripi_arm_bfmmla.h"
+#include "tripi_cpu_topo.h"
 #include "tripi_executor.h"
 #include "tripi_json.h"
 #include "tripi_math_neon.h"
@@ -27,6 +28,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -201,7 +203,9 @@ typedef void (*I4PoolFn)(int tid, int n_workers, void *ctx);
 typedef struct I4ThreadPool I4ThreadPool;
 
 struct I4ThreadPool {
-    int            n_threads;      /* total workers including caller (tid=0) */
+    int            n_threads;                      /* total workers including caller (tid=0) */
+    int            cpu_ids[TRIPI_EXEC_MAX_THREADS];
+    int            caller_cpu;                     /* >=0 on big.LITTLE hosts for scoped caller pin */
     TriPiExecutor *exec;
 };
 
@@ -217,11 +221,26 @@ static I4ThreadPool *i4_pool_create(int n_threads) {
     if (n_threads > TRIPI_EXEC_MAX_THREADS) n_threads = TRIPI_EXEC_MAX_THREADS;
     I4ThreadPool *p = (I4ThreadPool *)calloc(1, sizeof(*p));
     if (!p) return NULL;
+    p->caller_cpu = -1;
+    for (int i = 0; i < TRIPI_EXEC_MAX_THREADS; i++) p->cpu_ids[i] = -1;
 
     TriPiExecutorConfig cfg;
     tripi_executor_config_default(&cfg);
     cfg.n_threads  = n_threads;
     cfg.pin_caller = false;
+
+    const TriPiCpuTopo *topo = tripi_cpu_topo();
+    if (topo && topo->valid && topo->n_big > 0) {
+        int idx = 0;
+        for (int i = 0; i < topo->n_big && idx < n_threads; i++) {
+            p->cpu_ids[idx++] = topo->big[i];
+        }
+        for (int i = 0; i < topo->n_little && idx < n_threads; i++) {
+            p->cpu_ids[idx++] = topo->little[i];
+        }
+        cfg.cpu_ids   = p->cpu_ids;
+        p->caller_cpu = p->cpu_ids[0];
+    }
 
     p->exec = tripi_executor_create(&cfg);
     if (!p->exec) {
@@ -234,6 +253,49 @@ static I4ThreadPool *i4_pool_create(int n_threads) {
         return NULL;
     }
     return p;
+}
+
+static inline void i4_pool_enter_caller_pin(const I4ThreadPool *p, TriPiExecAffGuard *guard) {
+    if (!guard) return;
+    memset(guard, 0, sizeof(*guard));
+    if (p && p->caller_cpu >= 0) {
+        (void)tripi_executor_aff_guard_enter(p->caller_cpu, guard);
+    }
+}
+
+static inline void i4_pool_leave_caller_pin(TriPiExecAffGuard *guard) {
+    if (guard && guard->active) {
+        (void)tripi_executor_aff_guard_leave(guard);
+    }
+}
+
+static inline void i4_pool_split_range(
+    const I4ThreadPool *p,
+    int tid,
+    int n_workers,
+    int total,
+    int align,
+    int *lo,
+    int *hi
+) {
+    if (total <= 0) {
+        *lo = 0;
+        *hi = 0;
+        return;
+    }
+    if (n_workers <= 1) {
+        *lo = 0;
+        *hi = total;
+        return;
+    }
+    if (p && p->exec) {
+        tripi_executor_split_range(p->exec, tid, n_workers, total, align, lo, hi);
+        return;
+    }
+    int base = total / n_workers;
+    int rem  = total % n_workers;
+    *lo = tid * base + (tid < rem ? tid : rem);
+    *hi = *lo + base + (tid < rem ? 1 : 0);
 }
 
 static void i4_pool_run(I4ThreadPool *p, int req_workers, I4PoolFn fn, void *ctx) {
@@ -977,6 +1039,7 @@ typedef struct {
     TriPiI4WeightDtype dtype;
     void              *weight;          /* Owned or mmap-borrowed buffer in native dtype */
     bool               borrowed_weight; /* true when weight points directly into active archive mmap */
+    bool               borrowed_absmax; /* true when absmax points directly into active archive mmap */
     float             *row_scale;       /* FP8 per-row float32 scale [out_features] */
     float             *absmax;          /* NF4 blockwise absmax */
     float             *quant_map;       /* Optional 16-entry NF4 codebook from checkpoint */
@@ -989,7 +1052,7 @@ static void i4_linear_free(I4Linear *lin) {
     if (!lin) return;
     if (!lin->borrowed_weight) free(lin->weight);
     free(lin->row_scale);
-    free(lin->absmax);
+    if (!lin->borrowed_absmax) free(lin->absmax);
     free(lin->quant_map);
     free(lin->bias);
     memset(lin, 0, sizeof(*lin));
@@ -1493,12 +1556,13 @@ static void i4_linear_dequant_row_bf16_range(
  * Layout: [kb][mt][p in 0..3][g in 0..nk4-1][8 bf16],
  * so each [MC, KC] X-panel is contiguous in memory for private L2 residency. */
 typedef struct {
-    const float *x;
-    bfloat16_t  *x_pairs_all;
-    int          M;
-    int          K;
-    int          n_kblocks;
-    int          n_mtiles;
+    const I4ThreadPool *pool;
+    const float        *x;
+    bfloat16_t         *x_pairs_all;
+    int                 M;
+    int                 K;
+    int                 n_kblocks;
+    int                 n_mtiles;
 } I4PackXCtx;
 
 static void i4_pack_x_kpanels_worker_fn(int tid, int n_workers, void *arg) {
@@ -1508,10 +1572,8 @@ static void i4_pack_x_kpanels_worker_fn(int tid, int n_workers, void *arg) {
     int n_kblocks = ctx->n_kblocks;
     int n_mtiles = ctx->n_mtiles;
     int total_tasks = n_kblocks * n_mtiles;
-    int base = total_tasks / n_workers;
-    int rem = total_tasks % n_workers;
-    int t_start = tid * base + (tid < rem ? tid : rem);
-    int t_end = t_start + base + (tid < rem ? 1 : 0);
+    int t_start = 0, t_end = 0;
+    i4_pool_split_range(ctx->pool, tid, n_workers, total_tasks, 1, &t_start, &t_end);
     if (t_start >= t_end) return;
 
     const size_t full_kb_stride = (size_t)n_mtiles * 4u * (size_t)(I4_GEMM_KC / 4) * 8u;
@@ -1569,6 +1631,107 @@ static void i4_pack_x_kpanels_worker_fn(int tid, int n_workers, void *arg) {
     }
 }
 
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+/* Fused direct-to-pair NF4 -> BF16 dequant for aligned 64-weight blocks.
+ * Produces bit-identical output to i4_nf4_dequant_bf16_range + row pairing
+ * while eliminating intermediate tmp0/tmp1 writes and reloads. */
+static void i4_nf4_dequant_pair_bf16_aligned64(
+    const uint8_t * restrict packed,
+    const float * restrict absmax,
+    const float * restrict lut,
+    size_t row_off0,
+    size_t row_off1,
+    int kc,
+    bfloat16_t * restrict dst_pair
+) {
+    if (!lut) lut = TRIPI_I4_NF4_LUT;
+    float32x4_t l0 = vld1q_f32(lut + 0);
+    float32x4_t l1 = vld1q_f32(lut + 4);
+    float32x4_t l2 = vld1q_f32(lut + 8);
+    float32x4_t l3 = vld1q_f32(lut + 12);
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+
+    int n_blks = kc >> 6;
+    size_t blk0 = row_off0 >> 6;
+    size_t blk1 = row_off1 >> 6;
+    const uint8_t *bp0 = packed + (row_off0 >> 1);
+    const uint8_t *bp1 = packed + (row_off1 >> 1);
+    bfloat16_t *dp = dst_pair;
+
+    for (int b = 0; b < n_blks; b++) {
+        float s0 = absmax ? absmax[blk0 + (size_t)b] : 1.0f;
+        float s1 = absmax ? absmax[blk1 + (size_t)b] : 1.0f;
+
+        uint8x16_t u0_01 = vreinterpretq_u8_bf16(vcombine_bf16(
+            vcvt_bf16_f32(vmulq_n_f32(l0, s0)),
+            vcvt_bf16_f32(vmulq_n_f32(l1, s0))
+        ));
+        uint8x16_t u0_23 = vreinterpretq_u8_bf16(vcombine_bf16(
+            vcvt_bf16_f32(vmulq_n_f32(l2, s0)),
+            vcvt_bf16_f32(vmulq_n_f32(l3, s0))
+        ));
+        uint8x16_t lut0_lo = vuzp1q_u8(u0_01, u0_23);
+        uint8x16_t lut0_hi = vuzp2q_u8(u0_01, u0_23);
+
+        uint8x16_t u1_01 = vreinterpretq_u8_bf16(vcombine_bf16(
+            vcvt_bf16_f32(vmulq_n_f32(l0, s1)),
+            vcvt_bf16_f32(vmulq_n_f32(l1, s1))
+        ));
+        uint8x16_t u1_23 = vreinterpretq_u8_bf16(vcombine_bf16(
+            vcvt_bf16_f32(vmulq_n_f32(l2, s1)),
+            vcvt_bf16_f32(vmulq_n_f32(l3, s1))
+        ));
+        uint8x16_t lut1_lo = vuzp1q_u8(u1_01, u1_23);
+        uint8x16_t lut1_hi = vuzp2q_u8(u1_01, u1_23);
+
+        for (int half = 0; half < 2; half++) {
+            uint8x16_t raw0 = vld1q_u8(bp0); bp0 += 16;
+            uint8x16_t raw1 = vld1q_u8(bp1); bp1 += 16;
+            uint8x16_t hi0 = vshrq_n_u8(raw0, 4);
+            uint8x16_t lo0 = vandq_u8(raw0, mask0f);
+            uint8x16_t hi1 = vshrq_n_u8(raw1, 4);
+            uint8x16_t lo1 = vandq_u8(raw1, mask0f);
+
+            /* First 16 weights of each row -> 4 paired bf16x8 vectors */
+            {
+                uint8x16_t q0 = vzip1q_u8(hi0, lo0);
+                uint8x16_t q1 = vzip1q_u8(hi1, lo1);
+                uint8x16_t a0l = vqtbl1q_u8(lut0_lo, q0);
+                uint8x16_t a0h = vqtbl1q_u8(lut0_hi, q0);
+                uint8x16_t b0l = vqtbl1q_u8(lut1_lo, q1);
+                uint8x16_t b0h = vqtbl1q_u8(lut1_hi, q1);
+                bfloat16x8_t r0_a = vreinterpretq_bf16_u8(vzip1q_u8(a0l, a0h));
+                bfloat16x8_t r1_a = vreinterpretq_bf16_u8(vzip1q_u8(b0l, b0h));
+                vst1q_bf16(dp +  0, vcombine_bf16(vget_low_bf16(r0_a),  vget_low_bf16(r1_a)));
+                vst1q_bf16(dp +  8, vcombine_bf16(vget_high_bf16(r0_a), vget_high_bf16(r1_a)));
+                bfloat16x8_t r0_b = vreinterpretq_bf16_u8(vzip2q_u8(a0l, a0h));
+                bfloat16x8_t r1_b = vreinterpretq_bf16_u8(vzip2q_u8(b0l, b0h));
+                vst1q_bf16(dp + 16, vcombine_bf16(vget_low_bf16(r0_b),  vget_low_bf16(r1_b)));
+                vst1q_bf16(dp + 24, vcombine_bf16(vget_high_bf16(r0_b), vget_high_bf16(r1_b)));
+            }
+            /* Second 16 weights of each row -> 4 paired bf16x8 vectors */
+            {
+                uint8x16_t q0 = vzip2q_u8(hi0, lo0);
+                uint8x16_t q1 = vzip2q_u8(hi1, lo1);
+                uint8x16_t a0l = vqtbl1q_u8(lut0_lo, q0);
+                uint8x16_t a0h = vqtbl1q_u8(lut0_hi, q0);
+                uint8x16_t b0l = vqtbl1q_u8(lut1_lo, q1);
+                uint8x16_t b0h = vqtbl1q_u8(lut1_hi, q1);
+                bfloat16x8_t r0_a = vreinterpretq_bf16_u8(vzip1q_u8(a0l, a0h));
+                bfloat16x8_t r1_a = vreinterpretq_bf16_u8(vzip1q_u8(b0l, b0h));
+                vst1q_bf16(dp + 32, vcombine_bf16(vget_low_bf16(r0_a),  vget_low_bf16(r1_a)));
+                vst1q_bf16(dp + 40, vcombine_bf16(vget_high_bf16(r0_a), vget_high_bf16(r1_a)));
+                bfloat16x8_t r0_b = vreinterpretq_bf16_u8(vzip2q_u8(a0l, a0h));
+                bfloat16x8_t r1_b = vreinterpretq_bf16_u8(vzip2q_u8(b0l, b0h));
+                vst1q_bf16(dp + 48, vcombine_bf16(vget_low_bf16(r0_b),  vget_low_bf16(r1_b)));
+                vst1q_bf16(dp + 56, vcombine_bf16(vget_high_bf16(r0_b), vget_high_bf16(r1_b)));
+            }
+            dp += 64;
+        }
+    }
+}
+#endif
+
 /* Dequantize and pre-pair two weight rows [r0, r1] over K-slice [k0, k0+kc)
  * directly into BFMMLA-ready 2x4 BF16 pair layout [nk4][8]. */
 static inline void i4_dequant_pair_w_bf16(
@@ -1582,6 +1745,26 @@ static inline void i4_dequant_pair_w_bf16(
     bfloat16_t *tmp1,
     bfloat16_t *dst_pair
 ) {
+#if defined(__aarch64__) && !defined(__AARCH64EB__)
+    if (lin->dtype == TRIPI_I4_DTYPE_NF4 && r0 != r1 &&
+        (lin->blocksize == 64 || lin->blocksize <= 0) && (kc & 63) == 0 && kc == kc_pad) {
+        size_t K = (size_t)lin->in_features;
+        size_t off0 = (size_t)r0 * K + (size_t)k0;
+        size_t off1 = (size_t)r1 * K + (size_t)k0;
+        if (((off0 | off1) & 63u) == 0u) {
+            i4_nf4_dequant_pair_bf16_aligned64(
+                (const uint8_t *)lin->weight,
+                lin->absmax,
+                lin->quant_map ? lin->quant_map : TRIPI_I4_NF4_LUT,
+                off0,
+                off1,
+                kc,
+                dst_pair
+            );
+            return;
+        }
+    }
+#endif
     i4_linear_dequant_row_bf16_range(lin, r0, k0, kc, tmp0, kc_pad);
     const bfloat16_t *src1 = tmp0;
     if (r1 != r0) {
@@ -1735,14 +1918,15 @@ static inline void i4_bfmmla_tail_acc(
 }
 
 typedef struct {
-    const I4Linear   *lin;
-    const bfloat16_t *x_pairs_all;
-    float            *y;
-    uint8_t          *worker_scratch;
-    size_t            worker_scratch_stride;
-    int               M;
-    int               n_kblocks;
-    int               errs[64];
+    const I4ThreadPool *pool;
+    const I4Linear     *lin;
+    const bfloat16_t   *x_pairs_all;
+    float              *y;
+    uint8_t            *worker_scratch;
+    size_t              worker_scratch_stride;
+    int                 M;
+    int                 n_kblocks;
+    int                 errs[64];
 } I4LinearBf16Ctx;
 
 static void i4_linear_bf16_worker_fn(int tid, int n_workers, void *arg) {
@@ -1755,10 +1939,9 @@ static void i4_linear_bf16_worker_fn(int tid, int n_workers, void *arg) {
     int n_mtiles = (M + 7) / 8;
     const size_t full_kb_stride = (size_t)n_mtiles * 4u * (size_t)(I4_GEMM_KC / 4) * 8u;
 
-    int base = N / n_workers;
-    int rem_w = N % n_workers;
-    int r_start = tid * base + (tid < rem_w ? tid : rem_w);
-    int r_end = r_start + base + (tid < rem_w ? 1 : 0);
+    int r_start = 0, r_end = 0;
+    int row_align = (N >= n_workers * 8) ? 8 : 1;
+    i4_pool_split_range(ctx->pool, tid, n_workers, N, row_align, &r_start, &r_end);
     if (r_start >= r_end) return;
 
     bool use_y_acc = (M <= I4_GEMM_YACC_MAX_M);
@@ -1957,14 +2140,15 @@ static inline void i4_dot_4x4_f32(
 }
 
 typedef struct {
-    const I4Linear *lin;
-    const float    *x;
-    float          *y;
-    uint8_t        *worker_scratch;
-    size_t          worker_scratch_stride;
-    int             M;
-    bool            use_tiled_4x4;
-    int             errs[64];
+    const I4ThreadPool *pool;
+    const I4Linear     *lin;
+    const float        *x;
+    float              *y;
+    uint8_t            *worker_scratch;
+    size_t              worker_scratch_stride;
+    int                 M;
+    bool                use_tiled_4x4;
+    int                 errs[64];
 } I4LinearF32Ctx;
 
 static void i4_linear_f32_worker_fn(int tid, int n_workers, void *arg) {
@@ -1974,10 +2158,9 @@ static void i4_linear_f32_worker_fn(int tid, int n_workers, void *arg) {
     int N = lin->out_features;
     int M = ctx->M;
 
-    int base = N / n_workers;
-    int rem_w = N % n_workers;
-    int r_start = tid * base + (tid < rem_w ? tid : rem_w);
-    int r_end = r_start + base + (tid < rem_w ? 1 : 0);
+    int r_start = 0, r_end = 0;
+    int row_align = (N >= n_workers * 4) ? 4 : 1;
+    i4_pool_split_range(ctx->pool, tid, n_workers, N, row_align, &r_start, &r_end);
     if (r_start >= r_end) return;
 
     if (ctx->use_tiled_4x4 && M >= 4) {
@@ -2212,6 +2395,7 @@ static int i4_linear_forward_ws(
 
         if (x_pairs_all) {
             I4PackXCtx pctx;
+            pctx.pool        = pool;
             pctx.x           = x;
             pctx.x_pairs_all = x_pairs_all;
             pctx.M           = M;
@@ -2232,6 +2416,7 @@ static int i4_linear_forward_ws(
 
             I4LinearBf16Ctx bctx;
             memset(&bctx, 0, sizeof(bctx));
+            bctx.pool        = pool;
             bctx.lin         = lin;
             bctx.x_pairs_all = x_pairs_all;
             bctx.y           = y;
@@ -2257,6 +2442,7 @@ static int i4_linear_forward_ws(
 
     I4LinearF32Ctx fctx;
     memset(&fctx, 0, sizeof(fctx));
+    fctx.pool          = pool;
     fctx.lin           = lin;
     fctx.x             = x;
     fctx.y             = y;
@@ -2324,21 +2510,20 @@ static void i4_rms_norm(
 
 /* Fused row-parallel RMSNorm + optional per-channel scale multiply. */
 typedef struct {
-    const float *x;
-    const float *weight;
-    const float *scale;
-    float       *out;
-    int          rows;
-    int          dim;
-    float        eps;
+    const I4ThreadPool *pool;
+    const float        *x;
+    const float        *weight;
+    const float        *scale;
+    float              *out;
+    int                 rows;
+    int                 dim;
+    float               eps;
 } I4RmsScaleCtx;
 
 static void i4_rms_norm_scale_worker_fn(int tid, int n_workers, void *arg) {
     I4RmsScaleCtx *c = (I4RmsScaleCtx *)arg;
-    int base = c->rows / n_workers;
-    int rem = c->rows % n_workers;
-    int r0 = tid * base + (tid < rem ? tid : rem);
-    int r1 = r0 + base + (tid < rem ? 1 : 0);
+    int r0 = 0, r1 = 0;
+    i4_pool_split_range(c->pool, tid, n_workers, c->rows, 1, &r0, &r1);
     int dim = c->dim;
     const float *w = c->weight;
     const float *sc = c->scale;
@@ -2374,7 +2559,7 @@ static void i4_rms_norm_scale_parallel(
     I4ThreadPool *pool
 ) {
     if (!x || !out || rows <= 0 || dim <= 0) return;
-    I4RmsScaleCtx ctx = { x, weight, scale, out, rows, dim, eps };
+    I4RmsScaleCtx ctx = { pool, x, weight, scale, out, rows, dim, eps };
     int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
     if (nt > rows) nt = rows;
     if (nt > 1 && (size_t)rows * (size_t)dim < 16384u) nt = 1;
@@ -2384,22 +2569,21 @@ static void i4_rms_norm_scale_parallel(
 /* Fused row-parallel RMSNorm + gated residual: out = base + gate * rmsnorm(in, weight).
  * Safe when out == base. */
 typedef struct {
-    const float *base_x;
-    const float *in_x;
-    const float *weight;
-    const float *gate;
-    float       *out;
-    int          rows;
-    int          dim;
-    float        eps;
+    const I4ThreadPool *pool;
+    const float        *base_x;
+    const float        *in_x;
+    const float        *weight;
+    const float        *gate;
+    float              *out;
+    int                 rows;
+    int                 dim;
+    float               eps;
 } I4RmsGatedResidCtx;
 
 static void i4_rms_norm_gated_resid_worker_fn(int tid, int n_workers, void *arg) {
     I4RmsGatedResidCtx *c = (I4RmsGatedResidCtx *)arg;
-    int base = c->rows / n_workers;
-    int rem = c->rows % n_workers;
-    int r0 = tid * base + (tid < rem ? tid : rem);
-    int r1 = r0 + base + (tid < rem ? 1 : 0);
+    int r0 = 0, r1 = 0;
+    i4_pool_split_range(c->pool, tid, n_workers, c->rows, 1, &r0, &r1);
     int dim = c->dim;
     const float *w = c->weight;
     const float *g = c->gate;
@@ -2451,7 +2635,7 @@ static void i4_rms_norm_gated_resid_parallel(
     I4ThreadPool *pool
 ) {
     if (!base_x || !in_x || !gate || !out || rows <= 0 || dim <= 0) return;
-    I4RmsGatedResidCtx ctx = { base_x, in_x, weight, gate, out, rows, dim, eps };
+    I4RmsGatedResidCtx ctx = { pool, base_x, in_x, weight, gate, out, rows, dim, eps };
     int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
     if (nt > rows) nt = rows;
     if (nt > 1 && (size_t)rows * (size_t)dim < 16384u) nt = 1;
@@ -2460,20 +2644,19 @@ static void i4_rms_norm_gated_resid_parallel(
 
 /* Row-parallel LayerNorm (no affine) + optional scale multiply. */
 typedef struct {
-    const float *x;
-    const float *scale;
-    float       *out;
-    int          rows;
-    int          dim;
-    float        eps;
+    const I4ThreadPool *pool;
+    const float        *x;
+    const float        *scale;
+    float              *out;
+    int                 rows;
+    int                 dim;
+    float               eps;
 } I4LnScaleCtx;
 
 static void i4_layer_norm_scale_worker_fn(int tid, int n_workers, void *arg) {
     I4LnScaleCtx *c = (I4LnScaleCtx *)arg;
-    int base = c->rows / n_workers;
-    int rem = c->rows % n_workers;
-    int r0 = tid * base + (tid < rem ? tid : rem);
-    int r1 = r0 + base + (tid < rem ? 1 : 0);
+    int r0 = 0, r1 = 0;
+    i4_pool_split_range(c->pool, tid, n_workers, c->rows, 1, &r0, &r1);
     int dim = c->dim;
     const float *sc = c->scale;
     float eps = c->eps;
@@ -2523,7 +2706,7 @@ static void i4_layer_norm_scale_parallel(
     I4ThreadPool *pool
 ) {
     if (!x || !out || rows <= 0 || dim <= 0) return;
-    I4LnScaleCtx ctx = { x, scale, out, rows, dim, eps };
+    I4LnScaleCtx ctx = { pool, x, scale, out, rows, dim, eps };
     int nt = (pool && pool->n_threads > 1) ? pool->n_threads : 1;
     if (nt > rows) nt = rows;
     if (nt > 1 && (size_t)rows * (size_t)dim < 16384u) nt = 1;
@@ -3634,8 +3817,16 @@ static int i4_load_linear_from_archive_ex(
             memcpy(lin->weight, tw->ptr, need_nf4);
         }
         lin->nbytes = need_nf4;
-        lin->absmax = i4_raw_to_f32(tam, n_blocks);
-        if (!lin->absmax) { free(loaded_qmap); i4_linear_free(lin); return -1; }
+        if (borrow_mmap && tam->dtype == I4_RAW_F32 &&
+            (((uintptr_t)tam->ptr & 3u) == 0u) &&
+            n_blocks <= (size_t)(UINT64_MAX / 4u) &&
+            (uint64_t)tam->nbytes >= (uint64_t)n_blocks * 4u) {
+            lin->absmax = (float *)(uintptr_t)tam->ptr;
+            lin->borrowed_absmax = true;
+        } else {
+            lin->absmax = i4_raw_to_f32(tam, n_blocks);
+            if (!lin->absmax) { free(loaded_qmap); i4_linear_free(lin); return -1; }
+        }
         for (size_t bi = 0; bi < n_blocks; bi++) {
             if (!isfinite(lin->absmax[bi])) {
                 free(loaded_qmap);
@@ -3701,7 +3892,7 @@ static int i4_load_linear_from_archive_ex(
     return 0;
 }
 
-static int i4_load_linear_from_archive(
+static int i4_load_linear_from_archive_borrow(
     const I4WeightArchive *ar,
     const char *prefix,
     int in_f,
@@ -3712,7 +3903,7 @@ static int i4_load_linear_from_archive(
     char *err,
     size_t err_cap
 ) {
-    return i4_load_linear_from_archive_ex(ar, prefix, in_f, out_f, has_bias, false,
+    return i4_load_linear_from_archive_ex(ar, prefix, in_f, out_f, has_bias, true,
                                           lin, total_bytes, err, err_cap);
 }
 
@@ -3774,6 +3965,7 @@ struct TriPiIdeogram4Dit {
     TriPiIdeogram4Config cfg;
     int                  n_threads;
     I4ThreadPool        *pool;
+    I4WeightArchive     *archive; /* Owned mmap archive kept alive for zero-copy borrowed weights */
     size_t               weight_bytes;
 
     I4Linear             input_proj;            /* [emb_dim, in_channels], bias */
@@ -3824,6 +4016,8 @@ void tripi_i4_dit_free(TriPiIdeogram4Dit *dit) {
     i4_linear_free(&dit->final_linear);
     i4_pool_destroy(dit->pool);
     dit->pool = NULL;
+    i4_archive_close(dit->archive);
+    dit->archive = NULL;
     free(dit);
 }
 
@@ -3947,6 +4141,7 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
 
     TriPiIdeogram4Dit *dit = (TriPiIdeogram4Dit *)calloc(1, sizeof(*dit));
     if (!dit) { i4_archive_close(ar); return NULL; }
+    dit->archive = ar;
     dit->cfg = *cfg;
     dit->n_threads = i4_auto_threads(n_threads);
 
@@ -3955,20 +4150,19 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
     int HD = H / cfg->num_heads;
     int AD = cfg->adaln_dim;
 
-    if (i4_load_linear_from_archive(ar, "input_proj", cfg->in_channels, H, true, &dit->input_proj, &dit->weight_bytes, err, err_cap) != 0 ||
+    if (i4_load_linear_from_archive_borrow(ar, "input_proj", cfg->in_channels, H, true, &dit->input_proj, &dit->weight_bytes, err, err_cap) != 0 ||
         !(dit->llm_cond_norm = i4_load_vec_f32(ar, "llm_cond_norm.weight", (size_t)cfg->llm_features_dim, &dit->weight_bytes, err, err_cap)) ||
-        i4_load_linear_from_archive(ar, "llm_cond_proj", cfg->llm_features_dim, H, true, &dit->llm_cond_proj, &dit->weight_bytes, err, err_cap) != 0 ||
-        i4_load_linear_from_archive(ar, "t_embedding.mlp_in", H, H, true, &dit->t_mlp_in, &dit->weight_bytes, err, err_cap) != 0 ||
-        i4_load_linear_from_archive(ar, "t_embedding.mlp_out", H, H, true, &dit->t_mlp_out, &dit->weight_bytes, err, err_cap) != 0 ||
-        i4_load_linear_from_archive(ar, "adaln_proj", H, AD, true, &dit->adaln_proj, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive_borrow(ar, "llm_cond_proj", cfg->llm_features_dim, H, true, &dit->llm_cond_proj, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive_borrow(ar, "t_embedding.mlp_in", H, H, true, &dit->t_mlp_in, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive_borrow(ar, "t_embedding.mlp_out", H, H, true, &dit->t_mlp_out, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive_borrow(ar, "adaln_proj", H, AD, true, &dit->adaln_proj, &dit->weight_bytes, err, err_cap) != 0 ||
         !(dit->embed_image_indicator = i4_load_vec_f32(ar, "embed_image_indicator.weight", (size_t)(2 * H), &dit->weight_bytes, err, err_cap))) {
-        i4_archive_close(ar);
         tripi_i4_dit_free(dit);
         return NULL;
     }
 
     dit->layers = (I4TransformerBlock *)calloc((size_t)cfg->num_layers, sizeof(I4TransformerBlock));
-    if (!dit->layers) { i4_archive_close(ar); tripi_i4_dit_free(dit); return NULL; }
+    if (!dit->layers) { tripi_i4_dit_free(dit); return NULL; }
 
     char k[256], k_check[256];
     for (int i = 0; i < cfg->num_layers; i++) {
@@ -3977,15 +4171,15 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
         if (i4_archive_find(ar, k_check)) {
             b->split_qkv = false;
             snprintf(k, sizeof(k), "layers.%d.attention.qkv", i);
-            if (i4_load_linear_from_archive(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            if (i4_load_linear_from_archive_borrow(ar, k, H, 3 * H, false, &b->qkv, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         } else {
             b->split_qkv = true;
             snprintf(k, sizeof(k), "layers.%d.attention.to_q", i);
-            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_q, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            if (i4_load_linear_from_archive_borrow(ar, k, H, H, false, &b->to_q, &dit->weight_bytes, err, err_cap) != 0) goto fail;
             snprintf(k, sizeof(k), "layers.%d.attention.to_k", i);
-            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_k, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            if (i4_load_linear_from_archive_borrow(ar, k, H, H, false, &b->to_k, &dit->weight_bytes, err, err_cap) != 0) goto fail;
             snprintf(k, sizeof(k), "layers.%d.attention.to_v", i);
-            if (i4_load_linear_from_archive(ar, k, H, H, false, &b->to_v, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+            if (i4_load_linear_from_archive_borrow(ar, k, H, H, false, &b->to_v, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         }
         snprintf(k, sizeof(k), "layers.%d.attention.norm_q.weight", i);
         if (!(b->norm_q = i4_load_vec_f32(ar, k, (size_t)HD, &dit->weight_bytes, err, err_cap))) goto fail;
@@ -3997,13 +4191,13 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
         } else {
             snprintf(k, sizeof(k), "layers.%d.attention.to_out.0", i);
         }
-        if (i4_load_linear_from_archive(ar, k, H, H, false, &b->o, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        if (i4_load_linear_from_archive_borrow(ar, k, H, H, false, &b->o, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         snprintf(k, sizeof(k), "layers.%d.feed_forward.w1", i);
-        if (i4_load_linear_from_archive(ar, k, H, FF, false, &b->w1, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        if (i4_load_linear_from_archive_borrow(ar, k, H, FF, false, &b->w1, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         snprintf(k, sizeof(k), "layers.%d.feed_forward.w2", i);
-        if (i4_load_linear_from_archive(ar, k, FF, H, false, &b->w2, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        if (i4_load_linear_from_archive_borrow(ar, k, FF, H, false, &b->w2, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         snprintf(k, sizeof(k), "layers.%d.feed_forward.w3", i);
-        if (i4_load_linear_from_archive(ar, k, H, FF, false, &b->w3, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        if (i4_load_linear_from_archive_borrow(ar, k, H, FF, false, &b->w3, &dit->weight_bytes, err, err_cap) != 0) goto fail;
         snprintf(k, sizeof(k), "layers.%d.attention_norm1.weight", i);
         if (!(b->attention_norm1 = i4_load_vec_f32(ar, k, (size_t)H, &dit->weight_bytes, err, err_cap))) goto fail;
         snprintf(k, sizeof(k), "layers.%d.attention_norm2.weight", i);
@@ -4013,20 +4207,18 @@ TriPiIdeogram4Dit *tripi_i4_dit_load(
         snprintf(k, sizeof(k), "layers.%d.ffn_norm2.weight", i);
         if (!(b->ffn_norm2 = i4_load_vec_f32(ar, k, (size_t)H, &dit->weight_bytes, err, err_cap))) goto fail;
         snprintf(k, sizeof(k), "layers.%d.adaln_modulation", i);
-        if (i4_load_linear_from_archive(ar, k, AD, 4 * H, true, &b->adaln_modulation, &dit->weight_bytes, err, err_cap) != 0) goto fail;
+        if (i4_load_linear_from_archive_borrow(ar, k, AD, 4 * H, true, &b->adaln_modulation, &dit->weight_bytes, err, err_cap) != 0) goto fail;
     }
 
-    if (i4_load_linear_from_archive(ar, "final_layer.adaln_modulation", AD, H, true, &dit->final_adaln, &dit->weight_bytes, err, err_cap) != 0 ||
-        i4_load_linear_from_archive(ar, "final_layer.linear", H, cfg->in_channels, true, &dit->final_linear, &dit->weight_bytes, err, err_cap) != 0) {
+    if (i4_load_linear_from_archive_borrow(ar, "final_layer.adaln_modulation", AD, H, true, &dit->final_adaln, &dit->weight_bytes, err, err_cap) != 0 ||
+        i4_load_linear_from_archive_borrow(ar, "final_layer.linear", H, cfg->in_channels, true, &dit->final_linear, &dit->weight_bytes, err, err_cap) != 0) {
         goto fail;
     }
 
-    i4_archive_close(ar);
     dit->pool = i4_pool_create(dit->n_threads);
     return dit;
 
 fail:
-    i4_archive_close(ar);
     tripi_i4_dit_free(dit);
     return NULL;
 }
@@ -4036,17 +4228,18 @@ fail:
 #define I4_ATTN_BK 64
 
 typedef struct {
-    const float   *q;
-    const float   *k;
-    const float   *v;
-    float         *out; /* [seq_len, num_heads * head_dim] */
-    const int32_t *segment_ids;
-    int            num_heads;
-    int            seq_len;
-    int            head_dim;
-    int            bq;
-    bool           fp32_ref;
-    int            errs[64];
+    const I4ThreadPool *pool;
+    const float        *q;
+    const float        *k;
+    const float        *v;
+    float              *out; /* [seq_len, num_heads * head_dim] */
+    const int32_t      *segment_ids;
+    int                 num_heads;
+    int                 seq_len;
+    int                 head_dim;
+    int                 bq;
+    bool                fp32_ref;
+    int                 errs[64];
 } I4AttnCtx;
 
 static inline void i4_vec_scale_f32(float *dst, int n, float s) {
@@ -4142,10 +4335,8 @@ static void i4_attn_pool_fn(int tid, int n_workers, void *arg) {
     int n_qblocks = (L + bq - 1) / bq;
     int total_tasks = NH * n_qblocks;
 
-    int base = total_tasks / n_workers;
-    int rem  = total_tasks % n_workers;
-    int t_start = tid * base + (tid < rem ? tid : rem);
-    int t_end   = t_start + base + (tid < rem ? 1 : 0);
+    int t_start = 0, t_end = 0;
+    i4_pool_split_range(j->pool, tid, n_workers, total_tasks, 1, &t_start, &t_end);
     if (t_start >= t_end) return;
 
     float scale = 1.0f / sqrtf((float)HD);
@@ -4398,6 +4589,7 @@ static int i4_attn_forward(
 
     I4AttnCtx actx;
     memset(&actx, 0, sizeof(actx));
+    actx.pool        = pool;
     actx.q           = q_hm;
     actx.k           = k_hm;
     actx.v           = v_hm;
@@ -4419,19 +4611,20 @@ static int i4_attn_forward(
 /* Fused parallel QKV head-major split + QK-RMSNorm + 3D MRoPE.
  * Keeps each HD=256 head vector (1 KiB) hot in L1D across norm + rotary transform. */
 typedef struct {
-    bool         split_qkv;
-    const float *qkv;
-    const float *norm_q;
-    const float *norm_k;
-    const float *cos_tbl;
-    const float *sin_tbl;
-    float       *q_hm;
-    float       *k_hm;
-    float       *v_hm;
-    int          NH;
-    int          L;
-    int          HD;
-    int          lb;
+    const I4ThreadPool *pool;
+    bool                split_qkv;
+    const float        *qkv;
+    const float        *norm_q;
+    const float        *norm_k;
+    const float        *cos_tbl;
+    const float        *sin_tbl;
+    float              *q_hm;
+    float              *k_hm;
+    float              *v_hm;
+    int                 NH;
+    int                 L;
+    int                 HD;
+    int                 lb;
 } I4QkvTransformCtx;
 
 static void i4_qkv_transform_worker_fn(int tid, int n_workers, void *arg) {
@@ -4444,10 +4637,8 @@ static void i4_qkv_transform_worker_fn(int tid, int n_workers, void *arg) {
     int n_lblocks = (L + lb - 1) / lb;
     int total_tasks = NH * n_lblocks;
 
-    int base = total_tasks / n_workers;
-    int rem  = total_tasks % n_workers;
-    int t0 = tid * base + (tid < rem ? tid : rem);
-    int t1 = t0 + base + (tid < rem ? 1 : 0);
+    int t0 = 0, t1 = 0;
+    i4_pool_split_range(c->pool, tid, n_workers, total_tasks, 1, &t0, &t1);
     if (t0 >= t1) return;
 
     const float *q_base = c->qkv;
@@ -4517,6 +4708,7 @@ static void i4_qkv_split_norm_rope_parallel(
     if (nt > 1 && (size_t)NH * (size_t)L * (size_t)HD < 16384u) nt = 1;
 
     I4QkvTransformCtx ctx;
+    ctx.pool      = pool;
     ctx.split_qkv = split_qkv;
     ctx.qkv       = qkv;
     ctx.norm_q    = norm_q;
@@ -4707,7 +4899,7 @@ static int i4_precompute_llm_cond(
     return rc;
 }
 
-static int i4_dit_forward_ex(
+static int i4_dit_forward_ex_impl(
     const TriPiIdeogram4Dit *dit,
     const float *llm_features,
     const float *precomputed_llm,
@@ -4901,6 +5093,34 @@ static int i4_dit_forward_ex(
     free(adaln); free(h); free(h_next); free(x_mask); free(cos_alloc); free(sin_alloc);
     if (owned_ws) i4_dit_workspace_free(ws);
     return fin_rc;
+}
+
+static int i4_dit_forward_ex(
+    const TriPiIdeogram4Dit *dit,
+    const float *llm_features,
+    const float *precomputed_llm,
+    int precomputed_llm_count,
+    const float *x,
+    int seq_len,
+    float t_scalar,
+    const int32_t *position_ids,
+    const int32_t *segment_ids,
+    const int32_t *indicator,
+    const float *precomputed_cos,
+    const float *precomputed_sin,
+    const float *precomputed_adaln,
+    I4DitWorkspace *ext_ws,
+    float *out_velocity
+) {
+    TriPiExecAffGuard aff_guard;
+    i4_pool_enter_caller_pin(dit ? dit->pool : NULL, &aff_guard);
+    int rc = i4_dit_forward_ex_impl(
+        dit, llm_features, precomputed_llm, precomputed_llm_count,
+        x, seq_len, t_scalar, position_ids, segment_ids, indicator,
+        precomputed_cos, precomputed_sin, precomputed_adaln, ext_ws, out_velocity
+    );
+    i4_pool_leave_caller_pin(&aff_guard);
+    return rc;
 }
 
 int tripi_i4_dit_forward(
@@ -5316,15 +5536,16 @@ static void i4_sgemm_tile_4x4(
 }
 
 typedef struct {
-    const I4Conv2d *conv;
-    const float    *X;
-    float          *Y;
-    int             H;
-    int             W;
-    int             out_H;
-    int             out_W;
-    int             stride; /* 1 (symmetric pad=1 for 3x3) or 2 (ZeroPad2d(0,1,0,1) for 3x3) */
-    int             errs[64];
+    const I4ThreadPool *pool;
+    const I4Conv2d     *conv;
+    const float        *X;
+    float              *Y;
+    int                 H;
+    int                 W;
+    int                 out_H;
+    int                 out_W;
+    int                 stride; /* 1 (symmetric pad=1 for 3x3) or 2 (ZeroPad2d(0,1,0,1) for 3x3) */
+    int                 errs[64];
 } I4Conv2dCtx;
 
 #if TRIPI_I4_HAS_BFMMLA
@@ -5464,8 +5685,17 @@ static void i4_conv2d_bf16_worker_fn(int tid, int n_workers, void *arg) {
     const int out_W = ctx->out_W;
     const size_t in_HW  = (size_t)H * (size_t)W;
     const size_t out_HW = (size_t)out_H * (size_t)out_W;
-    const size_t p_start = (out_HW * (size_t)tid) / (size_t)n_workers;
-    const size_t p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    size_t p_start = 0, p_end = 0;
+    if (out_HW <= (size_t)INT_MAX) {
+        int lo = 0, hi = 0;
+        int p_align = (out_HW >= (size_t)n_workers * 8u) ? 8 : 1;
+        i4_pool_split_range(ctx->pool, tid, n_workers, (int)out_HW, p_align, &lo, &hi);
+        p_start = (size_t)lo;
+        p_end   = (size_t)hi;
+    } else {
+        p_start = (out_HW * (size_t)tid) / (size_t)n_workers;
+        p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    }
     if (p_start >= p_end) return;
 
     const int K = c->in_ch * c->k * c->k;
@@ -5658,8 +5888,17 @@ static void i4_conv2d_f32_worker_fn(int tid, int n_workers, void *arg) {
     const int out_W = ctx->out_W;
     const size_t in_HW  = (size_t)H * (size_t)W;
     const size_t out_HW = (size_t)out_H * (size_t)out_W;
-    const size_t p_start = (out_HW * (size_t)tid) / (size_t)n_workers;
-    const size_t p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    size_t p_start = 0, p_end = 0;
+    if (out_HW <= (size_t)INT_MAX) {
+        int lo = 0, hi = 0;
+        int p_align = (out_HW >= (size_t)n_workers * 8u) ? 8 : 1;
+        i4_pool_split_range(ctx->pool, tid, n_workers, (int)out_HW, p_align, &lo, &hi);
+        p_start = (size_t)lo;
+        p_end   = (size_t)hi;
+    } else {
+        p_start = (out_HW * (size_t)tid) / (size_t)n_workers;
+        p_end   = (out_HW * (size_t)(tid + 1)) / (size_t)n_workers;
+    }
     if (p_start >= p_end) return;
 
     const int K = c->in_ch * c->k * c->k;
@@ -5762,6 +6001,7 @@ static int i4_conv2d_chw_ex(const I4Conv2d *conv, const float *x, int H, int W, 
 
     I4Conv2dCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
+    ctx.pool   = pool;
     ctx.conv   = conv;
     ctx.X      = x;
     ctx.Y      = y;
@@ -6500,7 +6740,7 @@ bool tripi_i4_vae_has_bn(const TriPiIdeogram4Vae *vae) {
     return vae != NULL && vae->bn_mean != NULL && vae->bn_std != NULL && vae->bn_channels > 0;
 }
 
-int tripi_i4_vae_encode(
+static int i4_vae_encode_impl(
     const TriPiIdeogram4Vae *vae,
     const float *rgb_chw_f32,
     int height,
@@ -6614,6 +6854,22 @@ int tripi_i4_vae_encode(
     memcpy(out_latents_chw, qout, (size_t)z_ch * lhw * sizeof(float));
     free(qout);
     return 0;
+}
+
+int tripi_i4_vae_encode(
+    const TriPiIdeogram4Vae *vae,
+    const float *rgb_chw_f32,
+    int height,
+    int width,
+    float *out_latents_chw,
+    char *err,
+    size_t err_cap
+) {
+    TriPiExecAffGuard aff_guard;
+    i4_pool_enter_caller_pin(vae ? vae->pool : NULL, &aff_guard);
+    int rc = i4_vae_encode_impl(vae, rgb_chw_f32, height, width, out_latents_chw, err, err_cap);
+    i4_pool_leave_caller_pin(&aff_guard);
+    return rc;
 }
 
 int tripi_i4_vae_normalize_latents(
@@ -6812,7 +7068,7 @@ int tripi_i4_vae_denorm_latents_chw(
     return 0;
 }
 
-int tripi_i4_vae_decode(
+static int i4_vae_decode_impl(
     const TriPiIdeogram4Vae *vae,
     const float *latents_chw,
     int lat_h,
@@ -6918,6 +7174,23 @@ int tripi_i4_vae_decode(
     }
     free(rgb);
     return 0;
+}
+
+int tripi_i4_vae_decode(
+    const TriPiIdeogram4Vae *vae,
+    const float *latents_chw,
+    int lat_h,
+    int lat_w,
+    float *out_rgb_f32,
+    uint8_t *out_rgb_u8,
+    char *err,
+    size_t err_cap
+) {
+    TriPiExecAffGuard aff_guard;
+    i4_pool_enter_caller_pin(vae ? vae->pool : NULL, &aff_guard);
+    int rc = i4_vae_decode_impl(vae, latents_chw, lat_h, lat_w, out_rgb_f32, out_rgb_u8, err, err_cap);
+    i4_pool_leave_caller_pin(&aff_guard);
+    return rc;
 }
 
 /* =========================================================================
@@ -8349,18 +8622,19 @@ static void i4_qwen_apply_rope_1d(float *x, int n_heads, int seq_len, int head_d
 
 /* Parallel causal GQA Flash-style attention for Qwen3-VL text encoder. */
 typedef struct {
-    const float *qt;    /* [NH, L, HD] */
-    const float *kt;    /* [NKV, L, HD] */
-    const float *vt;    /* [NKV, L, HD] */
-    float       *a_out; /* [L, NH, HD] */
-    int          NH;
-    int          NKV;
-    int          L;
-    int          HD;
-    int          bq;
-    float        scale;
-    bool         fp32_ref;
-    int          errs[64];
+    const I4ThreadPool *pool;
+    const float        *qt;    /* [NH, L, HD] */
+    const float        *kt;    /* [NKV, L, HD] */
+    const float        *vt;    /* [NKV, L, HD] */
+    float              *a_out; /* [L, NH, HD] */
+    int                 NH;
+    int                 NKV;
+    int                 L;
+    int                 HD;
+    int                 bq;
+    float               scale;
+    bool                fp32_ref;
+    int                 errs[64];
 } I4QwenAttnCtx;
 
 static void i4_qwen_attn_worker_fn(int tid, int n_workers, void *arg) {
@@ -8371,10 +8645,8 @@ static void i4_qwen_attn_worker_fn(int tid, int n_workers, void *arg) {
     int n_qblocks = (L + bq - 1) / bq;
     int total_tasks = NH * n_qblocks;
 
-    int base = total_tasks / n_workers;
-    int rem  = total_tasks % n_workers;
-    int t0 = tid * base + (tid < rem ? tid : rem);
-    int t1 = t0 + base + (tid < rem ? 1 : 0);
+    int t0 = 0, t1 = 0;
+    i4_pool_split_range(c->pool, tid, n_workers, total_tasks, 1, &t0, &t1);
     if (t0 >= t1) return;
 
     float scale = c->scale;
@@ -8496,6 +8768,7 @@ static int i4_qwen_causal_gqa_forward(
 
     I4QwenAttnCtx actx;
     memset(&actx, 0, sizeof(actx));
+    actx.pool     = pool;
     actx.qt       = qt;
     actx.kt       = kt;
     actx.vt       = vt;
@@ -8734,6 +9007,10 @@ static int i4_qwen3vl_encode_prompt(
     int rc = 0;
     float attn_scale = 1.0f / sqrtf((float)HD);
     I4ThreadPool *qpool = i4_pool_create(nt);
+    TriPiExecAffGuard qaff_guard;
+    i4_pool_enter_caller_pin(qpool, &qaff_guard);
+    I4DitWorkspace qws;
+    memset(&qws, 0, sizeof(qws));
 
 #ifdef MADV_WILLNEED
     long page_sz_l = sysconf(_SC_PAGESIZE);
@@ -8828,9 +9105,9 @@ static int i4_qwen3vl_encode_prompt(
         /* 1. Self-Attention with required QK-RMSNorm + 1D RoPE + Parallel Causal GQA */
         i4_rms_norm_scale_parallel(h, in_ln, NULL, L, H, qc.rms_norm_eps, h_norm, qpool);
         int lin_err = 0;
-        if (i4_linear_forward(&wq, h_norm, L, q_buf, qpool) != 0 ||
-            i4_linear_forward(&wk, h_norm, L, k_buf, qpool) != 0 ||
-            i4_linear_forward(&wv, h_norm, L, v_buf, qpool) != 0) lin_err = -1;
+        if (i4_linear_forward_ws(&wq, h_norm, L, q_buf, qpool, &qws) != 0 ||
+            i4_linear_forward_ws(&wk, h_norm, L, k_buf, qpool, &qws) != 0 ||
+            i4_linear_forward_ws(&wv, h_norm, L, v_buf, qpool, &qws) != 0) lin_err = -1;
 
         for (int t = 0; t < L && lin_err == 0; t++) {
             for (int hh = 0; hh < NH; hh++) {
@@ -8855,17 +9132,17 @@ static int i4_qwen3vl_encode_prompt(
                 lin_err = -1;
             }
         }
-        if (lin_err == 0 && i4_linear_forward(&wo, a_out, L, o_out, qpool) != 0) lin_err = -1;
+        if (lin_err == 0 && i4_linear_forward_ws(&wo, a_out, L, o_out, qpool, &qws) != 0) lin_err = -1;
         if (lin_err == 0) {
             i4_add_parallel(h, h, o_out, lh_sz, qpool);
 
             /* 2. SwiGLU MLP (parallel + SIMD) */
             i4_rms_norm_scale_parallel(h, post_ln, NULL, L, H, qc.rms_norm_eps, h_norm, qpool);
-            if (i4_linear_forward(&wg, h_norm, L, g_buf, qpool) != 0 ||
-                i4_linear_forward(&wu, h_norm, L, u_buf, qpool) != 0) lin_err = -1;
+            if (i4_linear_forward_ws(&wg, h_norm, L, g_buf, qpool, &qws) != 0 ||
+                i4_linear_forward_ws(&wu, h_norm, L, u_buf, qpool, &qws) != 0) lin_err = -1;
             if (lin_err == 0) {
                 i4_swiglu_inplace(g_buf, u_buf, lff_sz, qpool);
-                if (i4_linear_forward(&wd, g_buf, L, o_out, qpool) != 0) lin_err = -1;
+                if (i4_linear_forward_ws(&wd, g_buf, L, o_out, qpool, &qws) != 0) lin_err = -1;
                 if (lin_err == 0) {
                     i4_add_parallel(h, h, o_out, lh_sz, qpool);
                 }
@@ -8896,6 +9173,8 @@ static int i4_qwen3vl_encode_prompt(
         }
     }
 
+    i4_dit_workspace_free(&qws);
+    i4_pool_leave_caller_pin(&qaff_guard);
     i4_pool_destroy(qpool);
 #ifdef MADV_WILLNEED
 #undef I4_ADVISE_QWEN3_BLOCK

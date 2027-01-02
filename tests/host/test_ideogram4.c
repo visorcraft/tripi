@@ -424,7 +424,7 @@ static void test_end_to_end_mini_pipeline_and_png(void) {
 /* Helper to write a minimal valid Safetensors file containing a 1-layer mini
  * Ideogram4Transformer with mixed FP8 E4M3FN, NF4, and F32 tensors. */
 typedef struct {
-    char     name[96];
+    char     name[128];
     char     dtype[16];
     int      ndims;
     uint64_t dims[4];
@@ -573,6 +573,60 @@ static void test_safetensors_fp8_nf4_loader(void) {
     for (int i = 0; i < 24; i++) CHECK(isfinite(out[i]), "mixed FP8+NF4 output finite");
 
     tripi_i4_dit_free(dit);
+
+    /* Verify zero-copy borrowed NF4 absmax still rejects non-finite (NaN) scales cleanly without leaking archive. */
+    {
+        StEntry bad_entries[64];
+        int bn = 0;
+        add_fp8_entry(bad_entries, &bn, "input_proj", 16, 8);
+        add_f32_entry(bad_entries, &bn, "input_proj.bias", 1, 16, 1, 0.0f);
+        add_f32_entry(bad_entries, &bn, "llm_cond_norm.weight", 1, 16, 1, 1.0f);
+        add_nf4_entry(bad_entries, &bn, "llm_cond_proj", 16, 16);
+        /* Corrupt the first absmax float to NaN */
+        {
+            float nan_val = NAN;
+            memcpy(bad_entries[bn - 1].data, &nan_val, sizeof(float));
+        }
+        add_f32_entry(bad_entries, &bn, "llm_cond_proj.bias", 1, 16, 1, 0.0f);
+        char bhdr[8192];
+        size_t bhp = 0;
+        bhp += (size_t)snprintf(bhdr + bhp, sizeof(bhdr) - bhp, "{");
+        size_t bdo = 0;
+        for (int i = 0; i < bn; i++) {
+            StEntry *e = &bad_entries[i];
+            bhp += (size_t)snprintf(bhdr + bhp, sizeof(bhdr) - bhp, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                                    i ? "," : "", e->name, e->dtype);
+            for (int d = 0; d < e->ndims; d++) {
+                bhp += (size_t)snprintf(bhdr + bhp, sizeof(bhdr) - bhp, "%s%llu", d ? "," : "",
+                                        (unsigned long long)e->dims[d]);
+            }
+            bhp += (size_t)snprintf(bhdr + bhp, sizeof(bhdr) - bhp, "],\"data_offsets\":[%zu,%zu]}",
+                                    bdo, bdo + e->nbytes);
+            bdo += e->nbytes;
+        }
+        bhp += (size_t)snprintf(bhdr + bhp, sizeof(bhdr) - bhp, "}");
+        /* Pad header JSON with spaces so payload starts 4-byte aligned (triggers borrowed_absmax path) */
+        while (((8u + bhp) & 3u) != 0u && bhp + 1u < sizeof(bhdr)) bhdr[bhp++] = ' ';
+        bhdr[bhp] = '\0';
+        const char *bad_path = "/tmp/test_ideogram4_bad_nan_absmax.safetensors";
+        FILE *bfp = fopen(bad_path, "wb");
+        CHECK(bfp != NULL, "open temp bad absmax safetensors");
+        uint64_t bhl = (uint64_t)bhp;
+        CHECK(fwrite(&bhl, 8, 1, bfp) == 1, "write bad hdr len");
+        CHECK(fwrite(bhdr, 1, bhp, bfp) == bhp, "write bad hdr json");
+        for (int i = 0; i < bn; i++) {
+            CHECK(fwrite(bad_entries[i].data, 1, bad_entries[i].nbytes, bfp) == bad_entries[i].nbytes,
+                  "write bad tensor");
+            free(bad_entries[i].data);
+        }
+        fclose(bfp);
+        err[0] = '\0';
+        TriPiIdeogram4Dit *bad_dit = tripi_i4_dit_load(bad_path, &cfg, 2, err, sizeof(err));
+        remove(bad_path);
+        CHECK(bad_dit == NULL, "NaN NF4 borrowed absmax rejected");
+        CHECK(strstr(err, "non-finite") != NULL, "NaN NF4 absmax error reports non-finite");
+    }
+
     printf("[PASS] test_safetensors_fp8_nf4_loader\n");
     g_pass++;
 }
@@ -1226,7 +1280,8 @@ static void test_l2_blocked_gemm_parity(void) {
     } GemmCase;
     const GemmCase cases[] = {
         { TRIPI_I4_DTYPE_NF4,      33,  131, 2113, 8 },
-        { TRIPI_I4_DTYPE_NF4,      64,  128, 2048, 8 },
+        { TRIPI_I4_DTYPE_NF4,      64,  128, 2048, 8 }, /* exercises aligned-64 direct-to-pair NF4 fast path */
+        { TRIPI_I4_DTYPE_NF4,      24,   96,  256, 8 }, /* aligned-64 sub-KC NF4 fast path */
         { TRIPI_I4_DTYPE_NF4,     520,   67,  131, 4 }, /* exercises M > 512 direct-Y path */
         { TRIPI_I4_DTYPE_NF4,       7,    9, 1031, 4 },
         { TRIPI_I4_DTYPE_NF4,       1,  256,  512, 8 }, /* M=1 parallel AdaLN-like NF4 GEMV */
