@@ -7,6 +7,11 @@
 #include "tripi_hash.h"
 #include "tripi_json.h"
 #include "tripi_paths.h"
+#include "tripi_qwen4_mhsp.h"
+
+#if defined(__GNUC__)
+extern __typeof__(tripi_v4_moe_set_default_mrope_sec) tripi_v4_moe_set_default_mrope_sec __attribute__((weak));
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1520,6 +1525,18 @@ int tripi_eng_load_moe_family(TriPiEngine *eng) {
     int kv_type = (eng->cfg.kv_type == 1) ? 1 : 0;
     if (tripi_v4_moe_create_kv(eng->v4_rt, sp, kv_type, eng->cfg.kv_window, eng->cfg.kv_sinks, &eng->v4_moe) != 0) {
         return -1;
+    }
+    if (tripi_v4_moe_set_default_mrope_sec) {
+        const TriPiGgufKv *ks = tripi_gguf_arch_kv(g, "rope.dimension_sections");
+        if (ks && ks->vtype == TRIPI_GGUF_TYPE_ARRAY && ks->v.arr.count >= 3u) {
+            int64_t s0 = tripi_gguf_arr_i64(&ks->v.arr, 0);
+            int64_t s1 = tripi_gguf_arr_i64(&ks->v.arr, 1);
+            int64_t s2 = tripi_gguf_arr_i64(&ks->v.arr, 2);
+            if (s0 > 0 && s1 > 0 && s2 > 0 && s0 <= 256 && s1 <= 256 && s2 <= 256) {
+                const int32_t m_sec[3] = { (int32_t)s0, (int32_t)s1, (int32_t)s2 };
+                (void)tripi_v4_moe_set_default_mrope_sec(eng->v4_moe, m_sec);
+            }
+        }
     }
     eng->info.family = TRIPI_FAMILY_MOE;
 

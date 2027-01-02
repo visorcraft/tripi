@@ -54,7 +54,7 @@ endef
         test-deploy-validation-unit test-perf-spec-train-unit test-distributed-unit test-audio-video-unit \
         test-whisper-kokoro-unit test-wan21-unit \
         test-cascade-hybrid-unit test-qwen4-hybrid-unit test-hybridstate-route-unit test-cascade-server-renderer \
-        test-v4-families-unit test-server-e2e-unit
+        test-v4-families-unit test-server-e2e-unit test-mm-mhsp-v3-unit
 
 test-mkkv-unit:
 	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_STRICT_CFLAGS),csrc/tripi_mkkv.c csrc/tripi_mkkv_cache.c csrc/tripi_hash.c csrc/tripi_pld.c tests/host/test_mkkv_unit.c -lm -pthread,)
@@ -311,3 +311,6 @@ test-v4-families-unit:
 
 test-server-e2e-unit:
 	bash tests/host/run_server_e2e_unit.sh
+
+test-mm-mhsp-v3-unit:
+	$(call RUN_HOST_ASAN_TSAN,$(HOST_TEST_CFLAGS),tests/host/test_mm_mhsp_v3_unit.c csrc/tripi_mm.c csrc/tripi_gguf.c csrc/tripi_json.c csrc/tripi_tokenizer.c csrc/tripi_png.c csrc/tripi_runtime.c csrc/tripi_workspace.c csrc/tripi_v4_pack.c csrc/tripi_v4_attn.c csrc/tripi_v4_gdn.c csrc/tripi_v4_moe.c csrc/tripi_v4_spec.c csrc/tripi_kv_page.c csrc/tripi_kv_hadamard.c csrc/tripi_qwen4_mhsp.c csrc/tripi_hybrid_cache.c csrc/tripi_stream.c csrc/tripi_stream_policy.c csrc/tripi_hash.c csrc/tripi_arena.c csrc/tripi_executor.c -lm -ldl -pthread,)

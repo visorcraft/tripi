@@ -6432,6 +6432,7 @@ static int q4_slot_mhsp_restore_common(
     memcpy(expect.model_fingerprint, model_fp, TRIPI_SHA256_BYTES);
     memcpy(expect.tokenizer_fingerprint, tokenizer_fp, TRIPI_SHA256_BYTES);
     expect.check_adapter = 0;
+    expect.check_mrope_sec = 1; /* Qwen4 does not support Canvas M-RoPE */
     for (int l = 0; l < n_all; l++) types[l] = q4_mhsp_layer_type(q4, l);
     expect.layer_types = types;
 
@@ -6525,6 +6526,7 @@ int tripi_v4_q4_mhsp_validate(
         memcpy(expect.adapter_fingerprint, adapter_fp_opt, TRIPI_SHA256_BYTES);
         expect.check_adapter = 1;
     }
+    expect.check_mrope_sec = 1; /* Qwen4 does not support Canvas M-RoPE */
     for (int l = 0; l < n_all; l++) types[l] = q4_mhsp_layer_type(q4, l);
     expect.layer_types = types;
 

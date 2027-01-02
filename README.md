@@ -157,7 +157,7 @@ Browse the complete, categorized guide catalog in **[`docs/README.md`](docs/READ
 
 ### Verification suites
 
-Portable x86_64/ARM64 host verification executes the **`99`-entry portable host manifest** (99 entries: 85 Make targets, 3 Section-9 model programs, 1 standalone ASan/UBSan build, and 10 dry runs) separately from the CIX P1 hardware gate (`make strict-test`):
+Portable x86_64/ARM64 host verification executes the **`100`-entry portable host manifest** (100 entries: 86 Make targets, 3 Section-9 model programs, 1 standalone ASan/UBSan build, and 10 dry runs) separately from the CIX P1 hardware gate (`make strict-test`):
 
 ```bash
 # 1. Portable host sanitizer/TSan manifest, doc-sync hygiene, and CI self-tests

@@ -1888,9 +1888,12 @@ static int generate_embeds_handoff_impl(
      * pos0 = resume_pos and must never reset the restored state. Speculation stays off
      * for these turns so token parity with the restored state holds. */
     const bool hybrid_resume = (!g4_from_kv && resume_pos > 0 && resume_pos < n_prompt &&
-                                prompt_embeds_opt == NULL &&
-                                (eng->info.family == TRIPI_FAMILY_NEMOTRON_H ||
-                                 tripi_info_supports_q4_mhsp(&eng->info)));
+                                ((prompt_embeds_opt == NULL &&
+                                  (eng->info.family == TRIPI_FAMILY_NEMOTRON_H ||
+                                   tripi_info_supports_q4_mhsp(&eng->info))) ||
+                                 (prompt_embeds_opt != NULL &&
+                                  eng->info.family == TRIPI_FAMILY_MOE &&
+                                  tripi_info_supports_q4_mhsp(&eng->info))));
     int start_pos = 0;
     if (g4_from_kv) {
         if (resume_pos < 0 || resume_pos >= eng->info.tmax || n_prompt >= eng->info.tmax - resume_pos) return -2;
@@ -2579,7 +2582,10 @@ static int generate_embeds_handoff_impl(
         } else {
             int pf_pos0 = g4_kv_active ? resume_pos : pf_start;
             bool pf_do_head = (pf_dec.route == TRIPI_HEAD_ROUTE_ARGMAX);
-            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, prompt_embeds_opt,
+            const float *pf_embeds = prompt_embeds_opt
+                                   ? (prompt_embeds_opt + (size_t)pf_start * (size_t)eng->info.H)
+                                   : NULL;
+            gen_rc = tripi_engine_prefill_embeds_ex(eng, prompt_ids + pf_start, pf_embeds,
                                                     pf_len, pf_pos0, pf_do_head, eng->h_buf, &nt);
             if (gen_rc == 0) {
                 gen_rc = sample_from_h_ex(eng, eng->h_buf, nt, &gp, opts, &pf_dec, &ext, &rng,
@@ -4933,10 +4939,38 @@ int tripi_engine_generate_gemma4_resume_opts(
     int *out_n_ids_opt,
     TriPiGenStats *out_stats
 ) {
-    return generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, resume_pos, false,
-                                        params, opts,
-                                        cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
-                                        out_ids_opt, out_n_ids_opt, out_stats);
+    int rc = generate_embeds_handoff_impl(eng, prompt_ids, NULL, n_prompt, resume_pos, false,
+                                          params, opts,
+                                          cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                          out_ids_opt, out_n_ids_opt, out_stats);
+    if (tripi_engine_clear_mrope) tripi_engine_clear_mrope(eng);
+    return rc;
+}
+
+int tripi_engine_generate_embeds_resume_opts(
+    TriPiEngine *eng,
+    const int32_t *prompt_ids,
+    const float *prompt_embeds_opt,
+    int n_prompt,
+    int resume_pos,
+    const TriPiGenParams *params,
+    const TriPiReqOptions *opts,
+    TriPiTokenCallback cb,
+    void *cb_user,
+    TriPiYieldCheck yield_fn,
+    void *yield_user,
+    uint64_t *io_rng_state,
+    TriPiGenEmitHandoff *handoff_opt,
+    int32_t **out_ids_opt,
+    int *out_n_ids_opt,
+    TriPiGenStats *out_stats
+) {
+    int rc = generate_embeds_handoff_impl(eng, prompt_ids, prompt_embeds_opt, n_prompt, resume_pos, false,
+                                          params, opts,
+                                          cb, cb_user, yield_fn, yield_user, io_rng_state, handoff_opt,
+                                          out_ids_opt, out_n_ids_opt, out_stats);
+    if (tripi_engine_clear_mrope) tripi_engine_clear_mrope(eng);
+    return rc;
 }
 
 int tripi_engine_generate_gemma4_from_kv_opts(

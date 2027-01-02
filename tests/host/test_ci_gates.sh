@@ -926,15 +926,15 @@ fi
 
 # 11d. Negative: host manifest count drift in AGENTS.md MUST fail
 setup_doc_gate_copy "$TMP/doc_neg_manifest"
-sed -i 's/99-entry/95-entry/g' "$TMP/doc_neg_manifest/AGENTS.md"
+sed -i 's/100-entry/95-entry/g' "$TMP/doc_neg_manifest/AGENTS.md"
 if python3 "$ROOT/scripts/ci_check_docs.py" --root "$TMP/doc_neg_manifest" >"$TMP/neg11d.log" 2>&1; then
     fail "11d. scripts/ci_check_docs.py did NOT fail on host manifest count drift"
 else
-    if grep -q "99-entry" "$TMP/neg11d.log"; then
+    if grep -q "100-entry" "$TMP/neg11d.log"; then
         pass "11d. scripts/ci_check_docs.py catches manifest-count drift in AGENTS.md"
     else
         cat "$TMP/neg11d.log" >&2 || true
-        fail "11d. Failed without naming expected 99-entry count"
+        fail "11d. Failed without naming expected 100-entry count"
     fi
 fi
 

@@ -353,6 +353,9 @@ typedef struct TriPiPromptRequest {
     /* Append-only: opt-in programmatic lexical corpus statistics (--recall-corpus-stats,
      * default OFF; explicitly distinct from LLM-only aggregation). */
     bool                      recall_corpus_stats;
+
+    /* Append-only: per-request vision cache bypass (Suite 3 Arm A cold control). */
+    bool                      disable_vision_cache;
 } TriPiPromptRequest;
 
 void tripi_prompt_req_init_default(TriPiPromptRequest *req, TriPiPromptClient client);
@@ -434,7 +437,7 @@ typedef struct TriPiPromptPrepared {
     bool                      has_media;
     bool                      has_unencoded_media;
     int                       media_placeholder_count;
-    char                      media_digest[32];
+    char                      media_digest[65];
 
     /* Private history vs injected recall evidence accounting */
     int32_t                   private_history_msgs;
@@ -494,6 +497,7 @@ typedef struct TriPiPromptPrepared {
     int32_t                   prompt_mrope_delta;
     int32_t                   prompt_mrope_sec[3];
     bool                      has_mrope;
+    int32_t                   mm_last_frame_end;
 } TriPiPromptPrepared;
 
 typedef struct TriPiPromptCountResult {

@@ -29,10 +29,18 @@
 extern "C" {
 #endif
 
-#define TRIPI_HYBRID_ENVELOPE_BYTES        152u
-#define TRIPI_HYBRID_VERSION_V1            1u
-#define TRIPI_HYBRID_VERSION_V2            2u
-#define TRIPI_HYBRID_FLAG_ENABLE_THINKING  0x0001u
+#define TRIPI_HYBRID_ENVELOPE_BYTES           152u
+#define TRIPI_HYBRID_VERSION_V1               1u
+#define TRIPI_HYBRID_VERSION_V2               2u
+#define TRIPI_HYBRID_VERSION_V3               3u
+#define TRIPI_HYBRID_MHSP_MM_EXT_OFFSET       228u
+#define TRIPI_HYBRID_MHSP_MM_EXT_BYTES        44u
+#define TRIPI_HYBRID_MHSP_V3_HEADER_BYTES     272u
+#define TRIPI_HYBRID_MM_FLAG_HAS_MEDIA        0x01u
+#define TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE 0x02u
+#define TRIPI_HYBRID_MM_FLAG_MASK             0x03u
+#define TRIPI_HYBRID_MM_MAX_IMAGES            16u
+#define TRIPI_HYBRID_FLAG_ENABLE_THINKING     0x0001u
 #define TRIPI_HYBRID_FLAG_RECURRENT_MASK   0x000Eu
 #define TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32 0x0002u
 #define TRIPI_HYBRID_FLAG_RECURRENT_BF16   0x0004u
@@ -76,6 +84,15 @@ typedef enum {
     TRIPI_HYBRID_ERR_NOT_CONFIGURED = -10, /* fingerprint policy absent (fail closed)  */
 } TriPiHybridStatus;
 
+typedef struct TriPiHybridMmMeta {
+    bool     present;          /* true iff MHSP v3 (version == 3, header_bytes == 272) */
+    int32_t  mrope_delta;      /* signed continuation offset; 0 if HAS_CANVAS_MROPE unset */
+    uint16_t mrope_sec[3];     /* M-RoPE dimension sections (e.g. [11, 11, 10]) */
+    uint8_t  mm_flags;         /* 0x01=HAS_MEDIA, 0x02=HAS_CANVAS_MROPE; bits 2..7 == 0 */
+    uint8_t  next_image_idx;   /* 0..=16; 0 if !HAS_MEDIA, >=1 if HAS_MEDIA */
+    uint8_t  media_digest[TRIPI_SHA256_BYTES]; /* full 256-bit canonical media digest */
+} TriPiHybridMmMeta;
+
 typedef struct TriPiHybridEnvelope {
     char              magic[5];  /* "CHSP" or "MHSP" (NUL-terminated) */
     TriPiHybridFamily family;
@@ -90,6 +107,7 @@ typedef struct TriPiHybridEnvelope {
     uint8_t           adapter_fingerprint[TRIPI_SHA256_BYTES];
     uint8_t           prefix_token_sha256[TRIPI_SHA256_BYTES];
     size_t            body_len;
+    TriPiHybridMmMeta mm_meta;   /* populated iff MHSP v3 (version == 3, header_bytes == 272) */
 } TriPiHybridEnvelope;
 
 typedef struct TriPiHybridFingerprintPolicy {
@@ -121,6 +139,7 @@ typedef struct TriPiHybridPageInfo {
     uint64_t          revocation_gen;  /* global revocation generation at snapshot */
     uint32_t          lease_count;     /* active explicit persistent client leases */
     uint32_t          active_refs;     /* in-flight zero-copy execution references */
+    TriPiHybridMmMeta mm_meta;         /* MHSP v3 multimodal extension metadata */
 } TriPiHybridPageInfo;
 
 typedef struct TriPiHybridDeleteResult {
@@ -330,10 +349,11 @@ static inline uint16_t tripi_hybrid_recurrent_flags(TriPiHybridRecurrentQuant rq
 }
 
 /* Decode envelope (version, flags) -> TriPiHybridRecurrentQuant.
- * Enforces MHSP-v2.md / CHSP-v2.md §2 strictly:
+ * Enforces MHSP-v2.md / CHSP-v2.md §2 and MHSP-v3 strictly:
  *   - bit 0 (enable_thinking) MUST be 0
  *   - v1: flags MUST be 0x0000
- *   - v2: flags MUST be 0x0002 (Int8Group32) or 0x0004 (Bf16); no unknown bits */
+ *   - v2: flags MUST be 0x0002 (Int8Group32) or 0x0004 (Bf16); no unknown bits
+ *   - v3: flags MUST be 0x0000 (FP32), 0x0002 (Int8Group32), or 0x0004 (Bf16); no unknown bits */
 static inline int tripi_hybrid_envelope_recurrent_quant(uint16_t version,
                                                         uint16_t flags,
                                                         TriPiHybridRecurrentQuant *out,
@@ -351,13 +371,18 @@ static inline int tripi_hybrid_envelope_recurrent_quant(uint16_t version,
         if (out) *out = TRIPI_HYBRID_RECURRENT_FP32;
         return 0;
     }
-    if (version == (uint16_t)TRIPI_HYBRID_VERSION_V2) {
+    if (version == (uint16_t)TRIPI_HYBRID_VERSION_V2 ||
+        version == (uint16_t)TRIPI_HYBRID_VERSION_V3) {
         const uint16_t known = (uint16_t)(TRIPI_HYBRID_FLAG_ENABLE_THINKING | TRIPI_HYBRID_FLAG_RECURRENT_MASK);
         if ((flags & (uint16_t)(~known)) != 0u) {
             if (err && err_cap > 0u) snprintf(err, err_cap, "reserved envelope flag bits must be zero");
             return -1;
         }
         uint16_t qbits = (uint16_t)(flags & (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_MASK);
+        if (version == (uint16_t)TRIPI_HYBRID_VERSION_V3 && qbits == 0u) {
+            if (out) *out = TRIPI_HYBRID_RECURRENT_FP32;
+            return 0;
+        }
         if (qbits == (uint16_t)TRIPI_HYBRID_FLAG_RECURRENT_INT8_G32) {
             if (out) *out = TRIPI_HYBRID_RECURRENT_INT8_G32;
             return 0;
@@ -366,11 +391,131 @@ static inline int tripi_hybrid_envelope_recurrent_quant(uint16_t version,
             if (out) *out = TRIPI_HYBRID_RECURRENT_BF16;
             return 0;
         }
-        if (err && err_cap > 0u) snprintf(err, err_cap, "v2 envelope requires valid recurrent quant flag (0x0002 or 0x0004)");
+        if (err && err_cap > 0u) {
+            snprintf(err, err_cap,
+                     version == (uint16_t)TRIPI_HYBRID_VERSION_V3
+                         ? "v3 envelope requires valid recurrent quant flag (0x0000, 0x0002, or 0x0004)"
+                         : "v2 envelope requires valid recurrent quant flag (0x0002 or 0x0004)");
+        }
         return -1;
     }
     if (err && err_cap > 0u) snprintf(err, err_cap, "unsupported envelope version");
     return -1;
+}
+
+static inline int tripi_hybrid_mhsp_v3_validate_mm_meta(const TriPiHybridMmMeta *mm,
+                                                        uint32_t n_pos,
+                                                        uint32_t tmax,
+                                                        char *err,
+                                                        size_t err_cap) {
+    if (!mm || !mm->present) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "missing MHSP v3 multimodal extension metadata");
+        return -1;
+    }
+    if ((mm->mm_flags & (uint8_t)(~TRIPI_HYBRID_MM_FLAG_MASK)) != 0u) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 reserved mm_flags bits must be zero");
+        return -1;
+    }
+    if (mm->next_image_idx > (uint8_t)TRIPI_HYBRID_MM_MAX_IMAGES) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 next_image_idx exceeds maximum (16)");
+        return -1;
+    }
+    uint8_t dig_or = 0u;
+    for (size_t i = 0u; i < TRIPI_SHA256_BYTES; i++) dig_or = (uint8_t)(dig_or | mm->media_digest[i]);
+    const bool has_media = ((mm->mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_MEDIA) != 0u);
+    const bool has_mrope = ((mm->mm_flags & (uint8_t)TRIPI_HYBRID_MM_FLAG_HAS_CANVAS_MROPE) != 0u);
+    if (has_media) {
+        if (mm->next_image_idx == 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 HAS_MEDIA requires next_image_idx >= 1");
+            return -1;
+        }
+        if (dig_or == 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 HAS_MEDIA requires non-zero 32-byte media_digest");
+            return -1;
+        }
+    } else {
+        if (mm->next_image_idx != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 next_image_idx must be 0 when HAS_MEDIA is unset");
+            return -1;
+        }
+        if (dig_or != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 media_digest must be all-zero when HAS_MEDIA is unset");
+            return -1;
+        }
+    }
+    if (has_mrope) {
+        if ((int64_t)mm->mrope_delta < -(int64_t)n_pos || (int64_t)mm->mrope_delta > (int64_t)tmax) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 mrope_delta outside [-n_pos, tmax]");
+            return -1;
+        }
+        if (mm->mrope_sec[0] == 0u || mm->mrope_sec[1] == 0u || mm->mrope_sec[2] == 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 HAS_CANVAS_MROPE requires non-zero mrope_sec");
+            return -1;
+        }
+        uint32_t sec_sum = (uint32_t)mm->mrope_sec[0] + (uint32_t)mm->mrope_sec[1] + (uint32_t)mm->mrope_sec[2];
+        if (sec_sum > 256u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 mrope_sec sum exceeds 256");
+            return -1;
+        }
+    } else {
+        if (mm->mrope_delta != 0) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 mrope_delta must be 0 when HAS_CANVAS_MROPE is unset");
+            return -1;
+        }
+        if (mm->mrope_sec[0] != 0u || mm->mrope_sec[1] != 0u || mm->mrope_sec[2] != 0u) {
+            if (err && err_cap > 0u) snprintf(err, err_cap, "MHSP v3 mrope_sec must be [0,0,0] when HAS_CANVAS_MROPE is unset");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int tripi_hybrid_mhsp_v3_parse_mm_ext(const uint8_t ext44[TRIPI_HYBRID_MHSP_MM_EXT_BYTES],
+                                                    uint32_t n_pos,
+                                                    uint32_t tmax,
+                                                    TriPiHybridMmMeta *out,
+                                                    char *err,
+                                                    size_t err_cap) {
+    if (!ext44 || !out) {
+        if (err && err_cap > 0u) snprintf(err, err_cap, "null MHSP v3 extension block");
+        return -1;
+    }
+    TriPiHybridMmMeta mm;
+    memset(&mm, 0, sizeof(mm));
+    mm.present = true;
+    uint32_t delta_u = (uint32_t)ext44[0] | ((uint32_t)ext44[1] << 8) |
+                       ((uint32_t)ext44[2] << 16) | ((uint32_t)ext44[3] << 24);
+    memcpy(&mm.mrope_delta, &delta_u, sizeof(mm.mrope_delta));
+    mm.mrope_sec[0]   = (uint16_t)((uint16_t)ext44[4] | ((uint16_t)ext44[5] << 8));
+    mm.mrope_sec[1]   = (uint16_t)((uint16_t)ext44[6] | ((uint16_t)ext44[7] << 8));
+    mm.mrope_sec[2]   = (uint16_t)((uint16_t)ext44[8] | ((uint16_t)ext44[9] << 8));
+    mm.mm_flags       = ext44[10];
+    mm.next_image_idx = ext44[11];
+    memcpy(mm.media_digest, ext44 + 12, TRIPI_SHA256_BYTES);
+    if (tripi_hybrid_mhsp_v3_validate_mm_meta(&mm, n_pos, tmax, err, err_cap) != 0) {
+        return -1;
+    }
+    *out = mm;
+    return 0;
+}
+
+static inline void tripi_hybrid_mhsp_v3_write_mm_ext(const TriPiHybridMmMeta *mm,
+                                                     uint8_t out44[TRIPI_HYBRID_MHSP_MM_EXT_BYTES]) {
+    uint32_t delta_u = 0u;
+    memcpy(&delta_u, &mm->mrope_delta, sizeof(delta_u));
+    out44[0]  = (uint8_t)(delta_u & 0xFFu);
+    out44[1]  = (uint8_t)((delta_u >> 8) & 0xFFu);
+    out44[2]  = (uint8_t)((delta_u >> 16) & 0xFFu);
+    out44[3]  = (uint8_t)((delta_u >> 24) & 0xFFu);
+    out44[4]  = (uint8_t)(mm->mrope_sec[0] & 0xFFu);
+    out44[5]  = (uint8_t)((mm->mrope_sec[0] >> 8) & 0xFFu);
+    out44[6]  = (uint8_t)(mm->mrope_sec[1] & 0xFFu);
+    out44[7]  = (uint8_t)((mm->mrope_sec[1] >> 8) & 0xFFu);
+    out44[8]  = (uint8_t)(mm->mrope_sec[2] & 0xFFu);
+    out44[9]  = (uint8_t)((mm->mrope_sec[2] >> 8) & 0xFFu);
+    out44[10] = mm->mm_flags;
+    out44[11] = mm->next_image_idx;
+    memcpy(out44 + 12, mm->media_digest, TRIPI_SHA256_BYTES);
 }
 
 static inline uint32_t tripi_hs_f32_bits(float f) {
@@ -1019,6 +1164,26 @@ TriPiHybridStatus tripi_hybrid_cache_put_ex(TriPiHybridCache *cache,
                                             char *err,
                                             size_t err_cap);
 
+/* Idempotent store/renew variant (X-TriPi-Hybrid-Renew: true):
+ * - On an identical resident entry whose lease_count >= 1, refreshes LRU + lease TTL
+ *   WITHOUT incrementing lease_count (preventing lease accumulation across repeated probes).
+ * - On an identical resident entry with lease_count == 0 (when acquire_lease is true),
+ *   sets lease_count = 1 and refreshes TTL/LRU.
+ * - On a new entry, identical to tripi_hybrid_cache_put_ex(). */
+TriPiHybridStatus tripi_hybrid_cache_put_renew(TriPiHybridCache *cache,
+                                               const char *tenant_id,
+                                               const char *handle,
+                                               const uint8_t *body,
+                                               size_t body_len,
+                                               TriPiHybridFamily route_family,
+                                               const TriPiHybridFingerprintPolicy *policy,
+                                               bool acquire_lease,
+                                               bool allow_lru_evict,
+                                               TriPiHybridPageInfo *out_info,
+                                               bool *out_reused,
+                                               char *err,
+                                               size_t err_cap);
+
 /* Attach an explicit persistent lease onto an already-resident handle without re-uploading
  * page bytes. Strictly validates route_family and model/tokenizer/adapter fingerprints against
  * the stored envelope (fail closed on mismatch). Returns TRIPI_HYBRID_ERR_NOT_FOUND if absent. */
@@ -1030,6 +1195,19 @@ TriPiHybridStatus tripi_hybrid_cache_lease_acquire(TriPiHybridCache *cache,
                                                    TriPiHybridPageInfo *out_info,
                                                    char *err,
                                                    size_t err_cap);
+
+/* Idempotent lease renewal for an already-resident handle (X-TriPi-Hybrid-Renew: true).
+ * Refreshes LRU recency and lease TTL WITHOUT incrementing lease_count when lease_count >= 1
+ * (if resident with lease_count == 0, attaches lease_count = 1). Fails closed on cross-family,
+ * fingerprint mismatch, or absent handle (TRIPI_HYBRID_ERR_NOT_FOUND). */
+TriPiHybridStatus tripi_hybrid_cache_lease_renew(TriPiHybridCache *cache,
+                                                 const char *tenant_id,
+                                                 const char *handle,
+                                                 TriPiHybridFamily route_family,
+                                                 const TriPiHybridFingerprintPolicy *policy,
+                                                 TriPiHybridPageInfo *out_info,
+                                                 char *err,
+                                                 size_t err_cap);
 
 /* Lookup strictly by (tenant_id, handle). Never crosses tenants. */
 bool tripi_hybrid_cache_get(TriPiHybridCache *cache,

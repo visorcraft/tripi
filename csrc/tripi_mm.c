@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +251,9 @@ typedef struct {
     int      tile_tok_counts[TRIPI_MM_MAX_TILES];
     int      tile_grid_h[TRIPI_MM_MAX_TILES];
     int      tile_grid_w[TRIPI_MM_MAX_TILES];
+    int      decoded_w;
+    int      decoded_h;
+    uint8_t  decoded_rgb8_sha256[TRIPI_SHA256_BYTES];
 } MmCacheSlot;
 
 typedef struct {
@@ -305,6 +309,7 @@ struct TriPiMmContext {
     pthread_mutex_t        cache_mu;
     MmCacheSlot            cache[MM_CACHE_SLOTS];
     uint64_t               cache_clock;
+    _Atomic bool           vision_cache_enabled;
 };
 
 /* ============================================================================
@@ -1268,6 +1273,9 @@ static bool mm_cache_lookup(TriPiMmContext *mm, const char key_hex[TRIPI_SHA256_
         memcpy(out->tile_tok_counts, s->tile_tok_counts, sizeof(out->tile_tok_counts));
         memcpy(out->tile_grid_h, s->tile_grid_h, sizeof(out->tile_grid_h));
         memcpy(out->tile_grid_w, s->tile_grid_w, sizeof(out->tile_grid_w));
+        out->decoded_w = s->decoded_w;
+        out->decoded_h = s->decoded_h;
+        memcpy(out->decoded_rgb8_sha256, s->decoded_rgb8_sha256, TRIPI_SHA256_BYTES);
         pthread_mutex_unlock(&mm->cache_mu);
         return true;
     }
@@ -1309,6 +1317,9 @@ static void mm_cache_store(TriPiMmContext *mm, const char key_hex[TRIPI_SHA256_H
     memcpy(s->tile_tok_counts, res->tile_tok_counts, sizeof(s->tile_tok_counts));
     memcpy(s->tile_grid_h, res->tile_grid_h, sizeof(s->tile_grid_h));
     memcpy(s->tile_grid_w, res->tile_grid_w, sizeof(s->tile_grid_w));
+    s->decoded_w = res->decoded_w;
+    s->decoded_h = res->decoded_h;
+    memcpy(s->decoded_rgb8_sha256, res->decoded_rgb8_sha256, TRIPI_SHA256_BYTES);
     pthread_mutex_unlock(&mm->cache_mu);
 }
 
@@ -1987,12 +1998,33 @@ TriPiMmContext *tripi_mm_open(
     mm->info.max_slice_nums = max_sl;
 
     char fp_hex[TRIPI_SHA256_HEX];
-    if (tripi_sha256_file_fast(mmproj_path, fp_hex) == 0) {
-        memcpy(mm->info.mmproj_fp, fp_hex, 24u);
-        mm->info.mmproj_fp[24] = '\0';
-    } else {
-        snprintf(mm->info.mmproj_fp, sizeof(mm->info.mmproj_fp), "mmproj");
+    if (tripi_sha256_file_full(mmproj_path, fp_hex) != 0) {
+        set_err(err_buf, err_cap, "failed to compute full SHA-256 of mmproj file: %s", mmproj_path);
+        tripi_mm_close(mm);
+        return NULL;
     }
+    for (size_t i = 0u; i < TRIPI_SHA256_BYTES; i++) {
+        int hi = hex_nibble(fp_hex[i * 2u]);
+        int lo = hex_nibble(fp_hex[i * 2u + 1u]);
+        if (hi < 0 || lo < 0) {
+            set_err(err_buf, err_cap, "failed to parse mmproj SHA-256 hex digest");
+            tripi_mm_close(mm);
+            return NULL;
+        }
+        mm->info.mmproj_sha256[i] = (uint8_t)((hi << 4) | lo);
+    }
+    memcpy(mm->info.mmproj_sha256_hex, fp_hex, TRIPI_SHA256_HEX);
+    memcpy(mm->info.mmproj_fp, fp_hex, 24u);
+    mm->info.mmproj_fp[24] = '\0';
+
+    bool vc_enabled = true;
+    const char *vc_env = getenv("TRIPI_MM_VISION_CACHE");
+    if (vc_env && (strcmp(vc_env, "0") == 0 || strcasecmp(vc_env, "false") == 0 ||
+                   strcasecmp(vc_env, "off") == 0 || strcasecmp(vc_env, "no") == 0)) {
+        vc_enabled = false;
+    }
+    atomic_store_explicit(&mm->vision_cache_enabled, vc_enabled, memory_order_release);
+    mm->info.vision_cache_enabled = vc_enabled;
     return mm;
 }
 
@@ -2014,7 +2046,20 @@ void tripi_mm_close(TriPiMmContext *mm) {
 }
 
 void tripi_mm_info(const TriPiMmContext *mm, TriPiMmInfo *out) {
-    if (mm && out) *out = mm->info;
+    if (mm && out) {
+        *out = mm->info;
+        out->vision_cache_enabled = atomic_load_explicit(&mm->vision_cache_enabled, memory_order_acquire);
+    }
+}
+
+void tripi_mm_set_vision_cache_enabled(TriPiMmContext *mm, bool enabled) {
+    if (!mm) return;
+    atomic_store_explicit(&mm->vision_cache_enabled, enabled, memory_order_release);
+}
+
+bool tripi_mm_vision_cache_enabled(const TriPiMmContext *mm) {
+    if (!mm) return false;
+    return atomic_load_explicit(&mm->vision_cache_enabled, memory_order_acquire);
 }
 
 void tripi_mm_align_resolution(const TriPiMmContext *mm, int req_w, int req_h, int *out_w, int *out_h) {
@@ -2706,9 +2751,179 @@ int tripi_mm_encode_rgb8(TriPiMmContext *mm, const uint8_t *rgb, int src_w, int 
     return 0;
 }
 
-int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
-                                int target_w, int target_h, TriPiMmEncodeResult *out,
-                                char *err_buf, size_t err_cap) {
+static void mm_sha_u8(TriPiSha256 *sh, uint8_t v) {
+    tripi_sha256_update(sh, &v, 1u);
+}
+
+static void mm_sha_le32(TriPiSha256 *sh, uint32_t v) {
+    uint8_t b[4] = {
+        (uint8_t)(v & 0xFFu),
+        (uint8_t)((v >> 8) & 0xFFu),
+        (uint8_t)((v >> 16) & 0xFFu),
+        (uint8_t)((v >> 24) & 0xFFu)
+    };
+    tripi_sha256_update(sh, b, 4u);
+}
+
+static void mm_sha_le64(TriPiSha256 *sh, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+    tripi_sha256_update(sh, b, 8u);
+}
+
+static void mm_sha_f32_le(TriPiSha256 *sh, float f) {
+    uint32_t u = 0u;
+    memcpy(&u, &f, 4u);
+    mm_sha_le32(sh, u);
+}
+
+static void mm_video_meta_sha256(
+    uint32_t vw, uint32_t vh, int tw, int th, int n_want, const uint64_t *want_pts,
+    uint8_t out_sha[TRIPI_SHA256_BYTES]
+) {
+    TriPiSha256 sh;
+    tripi_sha256_init(&sh);
+    tripi_sha256_update(&sh, "VIDMETA|", 8u);
+    mm_sha_le32(&sh, vw);
+    mm_sha_le32(&sh, vh);
+    mm_sha_le32(&sh, (uint32_t)tw);
+    mm_sha_le32(&sh, (uint32_t)th);
+    mm_sha_le32(&sh, (uint32_t)n_want);
+    for (int i = 0; i < n_want; i++) mm_sha_le64(&sh, want_pts[i]);
+    tripi_sha256_final(&sh, out_sha);
+}
+
+static int mm_plan_image_tiles_meta(
+    const TriPiMmContext *mm, int src_w, int src_h, int target_w, int target_h,
+    int *out_slice_rows, int *out_slice_cols, int *out_n_tiles,
+    int out_tile_toks[TRIPI_MM_MAX_TILES],
+    int out_tile_gh[TRIPI_MM_MAX_TILES],
+    int out_tile_gw[TRIPI_MM_MAX_TILES],
+    char *err_buf, size_t err_cap
+) {
+    *out_slice_rows = 0;
+    *out_slice_cols = 0;
+    *out_n_tiles    = 0;
+    memset(out_tile_toks, 0, sizeof(int) * TRIPI_MM_MAX_TILES);
+    memset(out_tile_gh,   0, sizeof(int) * TRIPI_MM_MAX_TILES);
+    memset(out_tile_gw,   0, sizeof(int) * TRIPI_MM_MAX_TILES);
+    if (!mm || mm->info.arch != TRIPI_VIS_ARCH_MINICPMV47) return 0;
+
+    const int ps     = mm->info.patch_size;
+    const int nmerge = mm->info.n_merge;
+    int64_t step64   = (int64_t)ps * (int64_t)nmerge;
+    if (ps <= 0 || ps > 256 || (nmerge != 2 && nmerge != 4) || step64 <= 0) {
+        set_err(err_buf, err_cap, "invalid minicpmv4_7 projector geometry");
+        return -EINVAL;
+    }
+    TriPiMinicpmSlicePlan plan;
+    if (target_w <= 0 && target_h <= 0) {
+        int scale_res = (mm->default_vision_size > 0) ? mm->default_vision_size : 448;
+        tripi_mm_minicpmv_slice_plan(src_w, src_h, scale_res, ps, nmerge,
+                                     mm->info.max_slice_nums, (mm->info.max_slice_nums > 0), &plan);
+    } else {
+        memset(&plan, 0, sizeof(plan));
+        tripi_mm_align_resolution(mm, target_w, target_h, &plan.overview_w, &plan.overview_h);
+    }
+    const int n_slices = (plan.slice_rows > 0 && plan.slice_cols > 0) ? (plan.slice_rows * plan.slice_cols) : 0;
+    const int n_tiles  = 1 + n_slices;
+    if (n_tiles > TRIPI_MM_MAX_TILES) {
+        set_err(err_buf, err_cap, "minicpmv4_7 tile count %d exceeds limit %d", n_tiles, TRIPI_MM_MAX_TILES);
+        return -EINVAL;
+    }
+    const int64_t ov_gx64 = (int64_t)plan.overview_w / step64;
+    const int64_t ov_gy64 = (int64_t)plan.overview_h / step64;
+    uint64_t ov_toks64 = 0ULL;
+    if (ov_gx64 <= 0 || ov_gy64 <= 0 ||
+        __builtin_mul_overflow((uint64_t)ov_gx64, (uint64_t)ov_gy64, &ov_toks64) ||
+        ov_toks64 == 0ULL || ov_toks64 > 65536ULL) {
+        set_err(err_buf, err_cap, "invalid minicpmv4_7 overview grid");
+        return -EINVAL;
+    }
+    out_tile_toks[0] = (int)ov_toks64;
+    out_tile_gh[0]   = (int)ov_gy64;
+    out_tile_gw[0]   = (int)ov_gx64;
+    if (n_slices > 0) {
+        const int64_t sl_gx64 = (int64_t)plan.slice_w / step64;
+        const int64_t sl_gy64 = (int64_t)plan.slice_h / step64;
+        uint64_t sl_toks64 = 0ULL;
+        if (sl_gx64 <= 0 || sl_gy64 <= 0 ||
+            __builtin_mul_overflow((uint64_t)sl_gx64, (uint64_t)sl_gy64, &sl_toks64) ||
+            sl_toks64 == 0ULL || sl_toks64 > 65536ULL) {
+            set_err(err_buf, err_cap, "invalid minicpmv4_7 slice grid");
+            return -EINVAL;
+        }
+        for (int ti = 1; ti < n_tiles; ti++) {
+            out_tile_toks[ti] = (int)sl_toks64;
+            out_tile_gh[ti]   = (int)sl_gy64;
+            out_tile_gw[ti]   = (int)sl_gx64;
+        }
+    }
+    *out_slice_rows = plan.slice_rows;
+    *out_slice_cols = plan.slice_cols;
+    *out_n_tiles    = n_tiles;
+    return 0;
+}
+
+int tripi_mm_compute_canonical_media_digest(
+    const uint8_t mmproj_sha256[32],
+    int vis_arch, int default_vision_size, int max_slice_nums,
+    int patch_size, int n_merge,
+    const float mean[3], const float std[3],
+    const TriPiMmDigestItem *items, int n_items,
+    uint8_t out_digest[32]
+) {
+    if (!mmproj_sha256 || !mean || !std || !items || !out_digest ||
+        n_items <= 0 || n_items > TRIPI_MM_MAX_ITEMS) {
+        return -EINVAL;
+    }
+    uint8_t any = 0u;
+    for (size_t i = 0u; i < TRIPI_SHA256_BYTES; i++) any = (uint8_t)(any | mmproj_sha256[i]);
+    if (any == 0u) return -EINVAL;
+
+    TriPiSha256 sh;
+    tripi_sha256_init(&sh);
+    tripi_sha256_update(&sh, "TRIPI-MM-MHSP-V3|", 17u);
+    mm_sha_le32(&sh, (uint32_t)TRIPI_SHA256_BYTES);
+    tripi_sha256_update(&sh, mmproj_sha256, TRIPI_SHA256_BYTES);
+    mm_sha_le32(&sh, (uint32_t)vis_arch);
+    mm_sha_le32(&sh, (uint32_t)default_vision_size);
+    mm_sha_le32(&sh, (uint32_t)max_slice_nums);
+    mm_sha_le32(&sh, (uint32_t)patch_size);
+    mm_sha_le32(&sh, (uint32_t)n_merge);
+    for (int c = 0; c < 3; c++) mm_sha_f32_le(&sh, mean[c]);
+    for (int c = 0; c < 3; c++) mm_sha_f32_le(&sh, std[c]);
+    mm_sha_le32(&sh, (uint32_t)n_items);
+    for (int i = 0; i < n_items; i++) {
+        const TriPiMmDigestItem *it = &items[i];
+        mm_sha_le32(&sh, (uint32_t)i);
+        mm_sha_u8(&sh, it->is_video ? 1u : 0u);
+        mm_sha_le32(&sh, (uint32_t)it->target_w);
+        mm_sha_le32(&sh, (uint32_t)it->target_h);
+        mm_sha_le64(&sh, it->raw_len);
+        tripi_sha256_update(&sh, it->raw_sha256, TRIPI_SHA256_BYTES);
+        mm_sha_le32(&sh, (uint32_t)it->decoded_w);
+        mm_sha_le32(&sh, (uint32_t)it->decoded_h);
+        tripi_sha256_update(&sh, it->decoded_rgb8_sha256, TRIPI_SHA256_BYTES);
+        mm_sha_le32(&sh, (uint32_t)it->slice_rows);
+        mm_sha_le32(&sh, (uint32_t)it->slice_cols);
+        if (it->n_tiles < 0 || it->n_tiles > TRIPI_MM_MAX_TILES) return -EINVAL;
+        int nt = it->n_tiles;
+        mm_sha_le32(&sh, (uint32_t)nt);
+        for (int t = 0; t < nt; t++) {
+            mm_sha_le32(&sh, (uint32_t)it->tile_tok_counts[t]);
+            mm_sha_le32(&sh, (uint32_t)it->tile_grid_h[t]);
+            mm_sha_le32(&sh, (uint32_t)it->tile_grid_w[t]);
+        }
+    }
+    tripi_sha256_final(&sh, out_digest);
+    return 0;
+}
+
+int tripi_mm_encode_image_bytes_ex(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
+                                   int target_w, int target_h, bool disable_vision_cache,
+                                   TriPiMmEncodeResult *out,
+                                   char *err_buf, size_t err_cap) {
     if (!mm || !raw || raw_len == 0 || !out) {
         set_err(err_buf, err_cap, "empty image payload");
         return -EINVAL;
@@ -2728,41 +2943,65 @@ int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
         tripi_mm_align_resolution(mm, target_w, target_h, &tw, &th);
     }
 
-    /* Cache key: mmproj_fp + raw_sha256 + target/aligned dims + preprocessing mean/std */
-    TriPiSha256 sh;
-    tripi_sha256_init(&sh);
-    tripi_sha256_update(&sh, "IMG|", 4);
-    tripi_sha256_update(&sh, mm->info.mmproj_fp, strlen(mm->info.mmproj_fp));
-    if (auto_aspect) {
-        int def = mm->default_vision_size;
-        int msl = mm->info.max_slice_nums;
-        tripi_sha256_update(&sh, &target_w, sizeof(target_w));
-        tripi_sha256_update(&sh, &target_h, sizeof(target_h));
-        tripi_sha256_update(&sh, &def, sizeof(def));
-        tripi_sha256_update(&sh, &msl, sizeof(msl));
-    } else {
-        tripi_sha256_update(&sh, &tw, sizeof(tw));
-        tripi_sha256_update(&sh, &th, sizeof(th));
-    }
-    tripi_sha256_update(&sh, mm->mean, sizeof(mm->mean));
-    tripi_sha256_update(&sh, mm->std, sizeof(mm->std));
-    tripi_sha256_update(&sh, raw, raw_len);
-    uint8_t dig[TRIPI_SHA256_BYTES];
+    const bool use_cache = (!disable_vision_cache &&
+                            atomic_load_explicit(&mm->vision_cache_enabled, memory_order_acquire));
     char key_hex[TRIPI_SHA256_HEX];
-    tripi_sha256_final(&sh, dig);
-    tripi_sha256_hex(dig, key_hex);
+    if (use_cache) {
+        /* Cache key: full 32B mmproj_sha256 + raw bytes + target/aligned dims + mean/std */
+        TriPiSha256 sh;
+        tripi_sha256_init(&sh);
+        tripi_sha256_update(&sh, "IMG|", 4);
+        tripi_sha256_update(&sh, mm->info.mmproj_sha256, TRIPI_SHA256_BYTES);
+        if (auto_aspect) {
+            int def = mm->default_vision_size;
+            int msl = mm->info.max_slice_nums;
+            tripi_sha256_update(&sh, &target_w, sizeof(target_w));
+            tripi_sha256_update(&sh, &target_h, sizeof(target_h));
+            tripi_sha256_update(&sh, &def, sizeof(def));
+            tripi_sha256_update(&sh, &msl, sizeof(msl));
+        } else {
+            tripi_sha256_update(&sh, &tw, sizeof(tw));
+            tripi_sha256_update(&sh, &th, sizeof(th));
+        }
+        tripi_sha256_update(&sh, mm->mean, sizeof(mm->mean));
+        tripi_sha256_update(&sh, mm->std, sizeof(mm->std));
+        tripi_sha256_update(&sh, raw, raw_len);
+        uint8_t dig[TRIPI_SHA256_BYTES];
+        tripi_sha256_final(&sh, dig);
+        tripi_sha256_hex(dig, key_hex);
 
-    if (mm_cache_lookup(mm, key_hex, out)) return 0;
+        if (mm_cache_lookup(mm, key_hex, out)) return 0;
+    }
 
     int iw = 0, ih = 0;
     stbi_uc *rgb = tripi_mm_decode_rgb8_memory(raw, raw_len, &iw, &ih, err_buf, err_cap);
     if (!rgb) return -EINVAL;
 
+    uint8_t rgb_sha[TRIPI_SHA256_BYTES];
+    {
+        TriPiSha256 rsh;
+        tripi_sha256_init(&rsh);
+        tripi_sha256_update(&rsh, rgb, (size_t)iw * (size_t)ih * 3u);
+        tripi_sha256_final(&rsh, rgb_sha);
+    }
+
     int rc = tripi_mm_encode_rgb8(mm, rgb, iw, ih, iw * 3, auto_aspect ? 0 : tw, auto_aspect ? 0 : th,
                                   out, err_buf, err_cap);
     tripi_stbi_image_free(rgb);
-    if (rc == 0) mm_cache_store(mm, key_hex, out);
+    if (rc == 0) {
+        out->decoded_w = iw;
+        out->decoded_h = ih;
+        memcpy(out->decoded_rgb8_sha256, rgb_sha, TRIPI_SHA256_BYTES);
+        if (use_cache) mm_cache_store(mm, key_hex, out);
+    }
     return rc;
+}
+
+int tripi_mm_encode_image_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
+                                int target_w, int target_h, TriPiMmEncodeResult *out,
+                                char *err_buf, size_t err_cap) {
+    return tripi_mm_encode_image_bytes_ex(mm, raw, raw_len, target_w, target_h, false,
+                                          out, err_buf, err_cap);
 }
 
 void tripi_mm_encode_result_free(TriPiMmEncodeResult *res) {
@@ -2944,10 +3183,11 @@ static void *vpu_producer_thread(void *arg) {
     return NULL;
 }
 
-int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
-                                const char *codec_hint, int max_frames,
-                                int target_w, int target_h, TriPiMmEncodeResult *out,
-                                char *err_buf, size_t err_cap) {
+int tripi_mm_encode_video_bytes_ex(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
+                                   const char *codec_hint, int max_frames,
+                                   int target_w, int target_h, bool disable_vision_cache,
+                                   TriPiMmEncodeResult *out,
+                                   char *err_buf, size_t err_cap) {
     if (!mm || !raw || raw_len == 0 || !out) {
         set_err(err_buf, err_cap, "empty video payload");
         return -EINVAL;
@@ -2964,6 +3204,8 @@ int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     int drc = tripi_mm_demux_auto(raw, raw_len, codec_hint, 0, 0, &vs, err_buf, err_cap);
     if (drc != 0) return drc;
 
+    const uint32_t vid_src_w = vs.width;
+    const uint32_t vid_src_h = vs.height;
     int tw = 0, th = 0;
     if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && target_w <= 0 && target_h <= 0) {
         int step = mm->info.patch_size * mm->info.n_merge;
@@ -2995,24 +3237,28 @@ int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     }
     free(sorted_pts);
 
-    /* Visual embedding cache key includes model/projector + video SHA + dims + selected PTS timestamps */
-    TriPiSha256 sh;
-    tripi_sha256_init(&sh);
-    tripi_sha256_update(&sh, "VID|", 4);
-    tripi_sha256_update(&sh, mm->info.mmproj_fp, strlen(mm->info.mmproj_fp));
-    tripi_sha256_update(&sh, &tw, sizeof(tw));
-    tripi_sha256_update(&sh, &th, sizeof(th));
-    tripi_sha256_update(&sh, &n_want, sizeof(n_want));
-    tripi_sha256_update(&sh, want_pts, (size_t)n_want * sizeof(uint64_t));
-    tripi_sha256_update(&sh, raw, raw_len);
-    uint8_t dig[TRIPI_SHA256_BYTES];
+    const bool use_cache = (!disable_vision_cache &&
+                            atomic_load_explicit(&mm->vision_cache_enabled, memory_order_acquire));
     char key_hex[TRIPI_SHA256_HEX];
-    tripi_sha256_final(&sh, dig);
-    tripi_sha256_hex(dig, key_hex);
-    if (mm_cache_lookup(mm, key_hex, out)) {
-        tripi_mm_video_stream_free(&vs);
-        out->used_vpu = true;
-        return 0;
+    if (use_cache) {
+        /* Visual embedding cache key includes full 32B mmproj SHA + video bytes + dims + PTS */
+        TriPiSha256 sh;
+        tripi_sha256_init(&sh);
+        tripi_sha256_update(&sh, "VID|", 4);
+        tripi_sha256_update(&sh, mm->info.mmproj_sha256, TRIPI_SHA256_BYTES);
+        tripi_sha256_update(&sh, &tw, sizeof(tw));
+        tripi_sha256_update(&sh, &th, sizeof(th));
+        tripi_sha256_update(&sh, &n_want, sizeof(n_want));
+        tripi_sha256_update(&sh, want_pts, (size_t)n_want * sizeof(uint64_t));
+        tripi_sha256_update(&sh, raw, raw_len);
+        uint8_t dig[TRIPI_SHA256_BYTES];
+        tripi_sha256_final(&sh, dig);
+        tripi_sha256_hex(dig, key_hex);
+        if (mm_cache_lookup(mm, key_hex, out)) {
+            tripi_mm_video_stream_free(&vs);
+            out->used_vpu = true;
+            return 0;
+        }
     }
 
     VpuPipeCtx pctx;
@@ -3136,8 +3382,19 @@ int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t r
     out->prep_ms    = tot_prep_ms;
     out->encode_ms  = tot_enc_ms;
     out->vpu_pixfmt = pctx.vpu_pixfmt;
-    mm_cache_store(mm, key_hex, out);
+    out->decoded_w  = (int)vid_src_w;
+    out->decoded_h  = (int)vid_src_h;
+    mm_video_meta_sha256(vid_src_w, vid_src_h, tw, th, got_frames, out->frame_pts_us, out->decoded_rgb8_sha256);
+    if (use_cache) mm_cache_store(mm, key_hex, out);
     return 0;
+}
+
+int tripi_mm_encode_video_bytes(TriPiMmContext *mm, const uint8_t *raw, size_t raw_len,
+                                const char *codec_hint, int max_frames,
+                                int target_w, int target_h, TriPiMmEncodeResult *out,
+                                char *err_buf, size_t err_cap) {
+    return tripi_mm_encode_video_bytes_ex(mm, raw, raw_len, codec_hint, max_frames,
+                                          target_w, target_h, false, out, err_buf, err_cap);
 }
 
 /* ============================================================================
@@ -3262,9 +3519,12 @@ void tripi_mm_prepared_free(TriPiMmPrepared *prep) {
     memset(prep, 0, sizeof(*prep));
 }
 
-int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
-                              TriPiMmPrepared *out, char *err_buf, size_t err_cap) {
-    if (!out) return -EINVAL;
+static int mm_prepare_messages_impl(
+    TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
+    bool disable_vision_cache, int skip_media_items,
+    TriPiMmPrepared *out, char *err_buf, size_t err_cap
+) {
+    if (!out || skip_media_items < 0) return -EINVAL;
     memset(out, 0, sizeof(*out));
     if (!jmsgs || jmsgs->type != TRIPI_JSON_ARRAY) {
         set_err(err_buf, err_cap, "messages must be a JSON array");
@@ -3292,6 +3552,20 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
     int    pdim = mm ? mm->info.proj_dim : 0;
     const bool join_newline = (mm && mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47);
     out->vis_arch = mm ? mm->info.arch : 0;
+
+    TriPiMmDigestItem dig_items[TRIPI_MM_MAX_ITEMS];
+    memset(dig_items, 0, sizeof(dig_items));
+    int n_dig_items = 0;
+    int media_seen  = 0;
+
+    /* Locate last object message index for strict skip_media_items validation */
+    size_t last_msg_idx = nm;
+    for (size_t i = nm; i > 0u; i--) {
+        if (jmsgs->v.arr.items[i - 1u] && jmsgs->v.arr.items[i - 1u]->type == TRIPI_JSON_OBJECT) {
+            last_msg_idx = i - 1u;
+            break;
+        }
+    }
 
     for (size_t i = 0; i < nm; i++) {
         const TriPiJson *m = jmsgs->v.arr.items[i];
@@ -3322,11 +3596,32 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
             if (strcmp(ty, "text") == 0 || strcmp(ty, "input_text") == 0) {
                 const TriPiJson *jt = tripi_json_get(it, "text");
                 if (jt && jt->type == TRIPI_JSON_STRING && jt->v.str.len > 0) {
+                    if (skip_media_items > 0 && i == last_msg_idx && media_seen < skip_media_items) {
+                        tripi_jb_free(&sb);
+                        free(vis_buf);
+                        tripi_mm_prepared_free(out);
+                        set_err(err_buf, err_cap,
+                                "unexpected text before prefix media items in hybrid suffix/extension request");
+                        return -EINVAL;
+                    }
                     if (join_newline && part_count > 0) tripi_jb_putc(&sb, '\n');
                     tripi_jb_raw(&sb, jt->v.str.s, jt->v.str.len);
                     part_count++;
                 }
             } else if (is_image_item_type(ty) || is_video_item_type(ty)) {
+                if (skip_media_items > 0 && i != last_msg_idx) {
+                    tripi_jb_free(&sb);
+                    free(vis_buf);
+                    tripi_mm_prepared_free(out);
+                    set_err(err_buf, err_cap,
+                            "hybrid suffix/extension requires prefix media items in the final user message");
+                    return -EINVAL;
+                }
+                if (media_seen < skip_media_items) {
+                    media_seen++;
+                    continue;
+                }
+                media_seen++;
                 if (out->n_items >= TRIPI_MM_MAX_ITEMS) {
                     tripi_jb_free(&sb);
                     free(vis_buf);
@@ -3373,12 +3668,22 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
                 }
                 if (!is_vid && ext_is_video(ext, mime)) is_vid = true;
 
+                uint8_t raw_sha[TRIPI_SHA256_BYTES];
+                {
+                    TriPiSha256 rsh;
+                    tripi_sha256_init(&rsh);
+                    tripi_sha256_update(&rsh, raw, raw_len);
+                    tripi_sha256_final(&rsh, raw_sha);
+                }
+
                 int tw = detail_target_size(mm, detail, req_w);
                 int th = detail_target_size(mm, detail, req_h);
                 TriPiMmEncodeResult eres;
                 int erc = is_vid
-                    ? tripi_mm_encode_video_bytes(mm, raw, raw_len, codec, max_frames, tw, th, &eres, err_buf, err_cap)
-                    : tripi_mm_encode_image_bytes(mm, raw, raw_len, tw, th, &eres, err_buf, err_cap);
+                    ? tripi_mm_encode_video_bytes_ex(mm, raw, raw_len, codec, max_frames, tw, th,
+                                                     disable_vision_cache, &eres, err_buf, err_cap)
+                    : tripi_mm_encode_image_bytes_ex(mm, raw, raw_len, tw, th,
+                                                     disable_vision_cache, &eres, err_buf, err_cap);
                 free(raw);
                 if (erc != 0) {
                     tripi_jb_free(&sb);
@@ -3428,10 +3733,36 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
                         out->item_tile_grid_w[item_idx][ti]     = eres.tile_grid_w[ti];
                     }
                 }
+                if (n_dig_items < TRIPI_MM_MAX_ITEMS) {
+                    TriPiMmDigestItem *di = &dig_items[n_dig_items++];
+                    di->is_video   = is_vid;
+                    di->target_w   = tw;
+                    di->target_h   = th;
+                    di->raw_len    = (uint64_t)raw_len;
+                    memcpy(di->raw_sha256, raw_sha, TRIPI_SHA256_BYTES);
+                    di->decoded_w  = eres.decoded_w;
+                    di->decoded_h  = eres.decoded_h;
+                    memcpy(di->decoded_rgb8_sha256, eres.decoded_rgb8_sha256, TRIPI_SHA256_BYTES);
+                    di->slice_rows = eres.slice_rows;
+                    di->slice_cols = eres.slice_cols;
+                    di->n_tiles    = eres.n_tiles;
+                    if (eres.n_tiles > 0 && eres.n_tiles <= TRIPI_MM_MAX_TILES) {
+                        for (int ti = 0; ti < eres.n_tiles; ti++) {
+                            di->tile_tok_counts[ti] = eres.tile_tok_counts[ti];
+                            di->tile_grid_h[ti]     = eres.tile_grid_h[ti];
+                            di->tile_grid_w[ti]     = eres.tile_grid_w[ti];
+                        }
+                    }
+                }
                 if (is_vid) out->n_video_frames += nf;
                 else        out->n_images++;
                 if (eres.used_vpu)  out->used_vpu      = true;
-                if (eres.cache_hit) out->any_cache_hit = true;
+                if (eres.cache_hit) {
+                    out->any_cache_hit = true;
+                    out->vision_cache_hits++;
+                } else {
+                    out->vision_cache_misses++;
+                }
                 out->vpu_ms    += eres.vpu_ms;
                 out->prep_ms   += eres.prep_ms;
                 out->encode_ms += eres.encode_ms;
@@ -3449,37 +3780,229 @@ int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int ex
         out->n_messages++;
     }
 
+    if (skip_media_items > 0 && media_seen < skip_media_items) {
+        free(vis_buf);
+        tripi_mm_prepared_free(out);
+        set_err(err_buf, err_cap, "request has fewer media items (%d) than prefix page (%d)",
+                media_seen, skip_media_items);
+        return -EINVAL;
+    }
+
     out->has_media    = (out->n_items > 0);
     out->vis_embeds   = vis_buf;
     out->n_vis_tokens = vis_tok_len;
     out->proj_dim     = pdim;
 
-    if (out->has_media && vis_buf && vis_tok_len > 0) {
-        TriPiSha256 sh;
-        tripi_sha256_init(&sh);
-        tripi_sha256_update(&sh, mm->info.mmproj_fp, strlen(mm->info.mmproj_fp));
-        tripi_sha256_update(&sh, &vis_tok_len, sizeof(vis_tok_len));
-        tripi_sha256_update(&sh, &pdim, sizeof(pdim));
-        tripi_sha256_update(&sh, vis_buf, (size_t)vis_tok_len * (size_t)pdim * sizeof(float));
-        tripi_sha256_update(&sh, &out->vis_arch, sizeof(out->vis_arch));
-        for (int i = 0; i < out->n_items; i++) {
-            tripi_sha256_update(&sh, &out->item_n_frames[i], sizeof(int));
-            tripi_sha256_update(&sh, out->item_tok_counts[i], (size_t)out->item_n_frames[i] * sizeof(int));
-            tripi_sha256_update(&sh, &out->item_slice_rows[i], sizeof(int));
-            tripi_sha256_update(&sh, &out->item_slice_cols[i], sizeof(int));
-            tripi_sha256_update(&sh, &out->item_n_tiles[i], sizeof(int));
-            if (out->item_n_tiles[i] > 0 && out->item_n_tiles[i] <= TRIPI_MM_MAX_TILES) {
-                tripi_sha256_update(&sh, out->item_tile_tok_counts[i], (size_t)out->item_n_tiles[i] * sizeof(int));
-                tripi_sha256_update(&sh, out->item_tile_grid_h[i], (size_t)out->item_n_tiles[i] * sizeof(int));
-                tripi_sha256_update(&sh, out->item_tile_grid_w[i], (size_t)out->item_n_tiles[i] * sizeof(int));
-            }
+    if (out->has_media && mm && n_dig_items > 0) {
+        if (tripi_mm_compute_canonical_media_digest(
+                mm->info.mmproj_sha256,
+                mm->info.arch,
+                mm->default_vision_size,
+                mm->info.max_slice_nums,
+                mm->info.patch_size,
+                mm->info.n_merge,
+                mm->mean,
+                mm->std,
+                dig_items,
+                n_dig_items,
+                out->media_digest_v3) != 0) {
+            tripi_mm_prepared_free(out);
+            set_err(err_buf, err_cap, "failed to compute canonical MHSP v3 media_digest");
+            return -EINVAL;
         }
-        uint8_t dig[TRIPI_SHA256_BYTES];
-        char hex[TRIPI_SHA256_HEX];
-        tripi_sha256_final(&sh, dig);
-        tripi_sha256_hex(dig, hex);
-        memcpy(out->media_digest, hex, 24u);
+        tripi_sha256_hex(out->media_digest_v3, out->media_digest_v3_hex);
+        out->has_media_digest_v3 = true;
+        memcpy(out->media_digest, out->media_digest_v3_hex, 24u);
         out->media_digest[24] = '\0';
+    }
+    return 0;
+}
+
+int tripi_mm_prepare_messages_ex(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
+                                 bool disable_vision_cache, TriPiMmPrepared *out,
+                                 char *err_buf, size_t err_cap) {
+    return mm_prepare_messages_impl(mm, jmsgs, expected_hidden_dim, disable_vision_cache, 0,
+                                    out, err_buf, err_cap);
+}
+
+int tripi_mm_prepare_messages_tail(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
+                                   bool disable_vision_cache, int skip_media_items,
+                                   TriPiMmPrepared *out, char *err_buf, size_t err_cap) {
+    return mm_prepare_messages_impl(mm, jmsgs, expected_hidden_dim, disable_vision_cache,
+                                    skip_media_items, out, err_buf, err_cap);
+}
+
+int tripi_mm_prepare_messages(TriPiMmContext *mm, const TriPiJson *jmsgs, int expected_hidden_dim,
+                              TriPiMmPrepared *out, char *err_buf, size_t err_cap) {
+    return mm_prepare_messages_impl(mm, jmsgs, expected_hidden_dim, false, 0,
+                                    out, err_buf, err_cap);
+}
+
+int tripi_mm_compute_messages_media_digest(
+    const TriPiMmContext *mm, const TriPiJson *jmsgs, int max_media_items,
+    uint8_t out_digest[32], int *out_n_checked, int *out_total_media,
+    char *err_buf, size_t err_cap
+) {
+    if (out_n_checked)   *out_n_checked   = 0;
+    if (out_total_media) *out_total_media = 0;
+    if (!mm || !jmsgs || jmsgs->type != TRIPI_JSON_ARRAY || !out_digest || max_media_items < 0) {
+        set_err(err_buf, err_cap, "invalid arguments to tripi_mm_compute_messages_media_digest");
+        return -EINVAL;
+    }
+
+    TriPiMmDigestItem items[TRIPI_MM_MAX_ITEMS];
+    memset(items, 0, sizeof(items));
+    int n_checked = 0;
+    int total_media = 0;
+    const int limit = (max_media_items > 0) ? max_media_items : TRIPI_MM_MAX_ITEMS;
+
+    for (size_t i = 0u; i < jmsgs->v.arr.len; i++) {
+        const TriPiJson *m = jmsgs->v.arr.items[i];
+        if (!m || m->type != TRIPI_JSON_OBJECT) continue;
+        const TriPiJson *jc = tripi_json_get(m, "content");
+        if (!jc || jc->type != TRIPI_JSON_ARRAY) continue;
+        for (size_t k = 0u; k < jc->v.arr.len; k++) {
+            const TriPiJson *it = jc->v.arr.items[k];
+            if (!it || it->type != TRIPI_JSON_OBJECT) continue;
+            const char *ty = tripi_json_get_str(it, "type", "");
+            if (!is_image_item_type(ty) && !is_video_item_type(ty)) continue;
+            total_media++;
+            if (n_checked >= limit) continue;
+            if (n_checked >= TRIPI_MM_MAX_ITEMS) {
+                set_err(err_buf, err_cap, "too many media items in request (max %d)", TRIPI_MM_MAX_ITEMS);
+                return -EINVAL;
+            }
+            bool is_vid = is_video_item_type(ty);
+            const TriPiJson *sub = tripi_json_get(it, is_vid ? "video_url" : "image_url");
+            const char *url = NULL;
+            const char *detail = tripi_json_get_str(it, "detail", "auto");
+            const char *codec  = tripi_json_get_str(it, "codec", tripi_json_get_str(it, "format", NULL));
+            int max_frames = (int)tripi_json_get_i64(it, "max_frames", 1);
+            int req_w = (int)tripi_json_get_i64(it, "width", 0);
+            int req_h = (int)tripi_json_get_i64(it, "height", 0);
+            if (sub && sub->type == TRIPI_JSON_STRING) {
+                url = sub->v.str.s;
+            } else if (sub && sub->type == TRIPI_JSON_OBJECT) {
+                url = tripi_json_get_str(sub, "url", NULL);
+                if (tripi_json_get(sub, "detail")) detail = tripi_json_get_str(sub, "detail", detail);
+                if (tripi_json_get(sub, "codec"))  codec  = tripi_json_get_str(sub, "codec", codec);
+                if (tripi_json_get(sub, "max_frames")) max_frames = (int)tripi_json_get_i64(sub, "max_frames", max_frames);
+                if (tripi_json_get(sub, "width"))  req_w = (int)tripi_json_get_i64(sub, "width", req_w);
+                if (tripi_json_get(sub, "height")) req_h = (int)tripi_json_get_i64(sub, "height", req_h);
+            }
+            if (!url) url = tripi_json_get_str(it, "url", NULL);
+            if (!url || !url[0]) {
+                set_err(err_buf, err_cap, "missing media URL in %s item", ty);
+                return -EINVAL;
+            }
+            uint8_t *raw = NULL; size_t raw_len = 0u;
+            char mime[64], ext[32];
+            int lrc = tripi_mm_load_url(url, TRIPI_MM_MAX_MEDIA_BYTES, &raw, &raw_len,
+                                        mime, sizeof(mime), ext, sizeof(ext), err_buf, err_cap);
+            if (lrc != 0) return lrc;
+            if (!is_vid && ext_is_video(ext, mime)) is_vid = true;
+
+            TriPiMmDigestItem *di = &items[n_checked];
+            di->is_video = is_vid;
+            di->target_w = detail_target_size(mm, detail, req_w);
+            di->target_h = detail_target_size(mm, detail, req_h);
+            di->raw_len  = (uint64_t)raw_len;
+            {
+                TriPiSha256 rsh;
+                tripi_sha256_init(&rsh);
+                tripi_sha256_update(&rsh, raw, raw_len);
+                tripi_sha256_final(&rsh, di->raw_sha256);
+            }
+            if (is_vid) {
+                if (max_frames < 1) max_frames = 1;
+                if (max_frames > TRIPI_MM_MAX_FRAMES) max_frames = TRIPI_MM_MAX_FRAMES;
+                TriPiVideoStream vs;
+                int drc = tripi_mm_demux_auto(raw, raw_len, codec, 0, 0, &vs, err_buf, err_cap);
+                free(raw);
+                if (drc != 0) return drc;
+                int tw = 0, th = 0;
+                if (mm->info.arch == TRIPI_VIS_ARCH_MUSE_GLIMMER && di->target_w <= 0 && di->target_h <= 0) {
+                    int step = mm->info.patch_size * mm->info.n_merge;
+                    int def  = (mm->default_vision_size > 0) ? mm->default_vision_size : 896;
+                    int side = (step > 0) ? (def / step) : 32;
+                    muse_glimmer_grid_size((int)vs.width, (int)vs.height, step, (side > 0) ? (side * side) : 1024, &tw, &th);
+                } else if (mm->info.arch == TRIPI_VIS_ARCH_LFM3VL && di->target_w <= 0 && di->target_h <= 0) {
+                    int step = mm->info.patch_size * mm->info.n_merge;
+                    int def  = (mm->default_vision_size > 0) ? mm->default_vision_size : 512;
+                    int side = (step > 0) ? (def / step) : 16;
+                    tripi_mm_lfm3vl_grid_size((int)vs.width, (int)vs.height, step, 64, (side > 0) ? (side * side) : 256, &tw, &th);
+                } else {
+                    tripi_mm_align_resolution(mm, di->target_w, di->target_h, &tw, &th);
+                }
+                uint64_t *sorted_pts = (uint64_t *)malloc((size_t)vs.n_aus * sizeof(uint64_t));
+                if (!sorted_pts) { tripi_mm_video_stream_free(&vs); return -ENOMEM; }
+                memcpy(sorted_pts, vs.au_pts_us, (size_t)vs.n_aus * sizeof(uint64_t));
+                qsort(sorted_pts, (size_t)vs.n_aus, sizeof(uint64_t), cmp_u64_asc);
+                int n_want = (max_frames < vs.n_aus) ? max_frames : vs.n_aus;
+                uint64_t want_pts[TRIPI_MM_MAX_FRAMES];
+                for (int fi = 0; fi < n_want; fi++) {
+                    int idx = (n_want == 1) ? 0 : (int)(((int64_t)fi * (int64_t)(vs.n_aus - 1)) / (int64_t)(n_want - 1));
+                    want_pts[fi] = sorted_pts[idx];
+                }
+                free(sorted_pts);
+                di->decoded_w = (int)vs.width;
+                di->decoded_h = (int)vs.height;
+                mm_video_meta_sha256(vs.width, vs.height, tw, th, n_want, want_pts, di->decoded_rgb8_sha256);
+                if (mm->info.arch == TRIPI_VIS_ARCH_MINICPMV47) {
+                    int step = mm->info.patch_size * mm->info.n_merge;
+                    int nt = (n_want <= TRIPI_MM_MAX_TILES) ? n_want : TRIPI_MM_MAX_TILES;
+                    di->n_tiles = nt;
+                    for (int fi = 0; fi < nt; fi++) {
+                        di->tile_grid_h[fi]     = (step > 0) ? (th / step) : 0;
+                        di->tile_grid_w[fi]     = (step > 0) ? (tw / step) : 0;
+                        di->tile_tok_counts[fi] = di->tile_grid_h[fi] * di->tile_grid_w[fi];
+                    }
+                }
+                tripi_mm_video_stream_free(&vs);
+            } else {
+                int iw = 0, ih = 0;
+                stbi_uc *rgb = tripi_mm_decode_rgb8_memory(raw, raw_len, &iw, &ih, err_buf, err_cap);
+                free(raw);
+                if (!rgb) return -EINVAL;
+                di->decoded_w = iw;
+                di->decoded_h = ih;
+                {
+                    TriPiSha256 rsh;
+                    tripi_sha256_init(&rsh);
+                    tripi_sha256_update(&rsh, rgb, (size_t)iw * (size_t)ih * 3u);
+                    tripi_sha256_final(&rsh, di->decoded_rgb8_sha256);
+                }
+                tripi_stbi_image_free(rgb);
+                int prc = mm_plan_image_tiles_meta(mm, iw, ih, di->target_w, di->target_h,
+                                                   &di->slice_rows, &di->slice_cols, &di->n_tiles,
+                                                   di->tile_tok_counts, di->tile_grid_h, di->tile_grid_w,
+                                                   err_buf, err_cap);
+                if (prc != 0) return prc;
+            }
+            n_checked++;
+        }
+    }
+
+    if (out_n_checked)   *out_n_checked   = n_checked;
+    if (out_total_media) *out_total_media = total_media;
+    if (n_checked == 0) {
+        set_err(err_buf, err_cap, "no media items found in messages");
+        return -EINVAL;
+    }
+    if (tripi_mm_compute_canonical_media_digest(
+            mm->info.mmproj_sha256,
+            mm->info.arch,
+            mm->default_vision_size,
+            mm->info.max_slice_nums,
+            mm->info.patch_size,
+            mm->info.n_merge,
+            mm->mean,
+            mm->std,
+            items,
+            n_checked,
+            out_digest) != 0) {
+        set_err(err_buf, err_cap, "failed to compute canonical MHSP v3 media_digest");
+        return -EINVAL;
     }
     return 0;
 }
@@ -3734,7 +4257,7 @@ int32_t tripi_mm_count_item_tokens(
     return (tot > (int64_t)INT32_MAX) ? -1 : (int32_t)tot;
 }
 
-int tripi_mm_splice_prompt_ex(
+int tripi_mm_splice_prompt_from_idx(
     const char *arch,
     const TriPiGguf *gguf,
     const TriPiTokenizer *tok,
@@ -3742,6 +4265,7 @@ int tripi_mm_splice_prompt_ex(
     size_t rendered_len,
     const TriPiMmPrepared *prep,
     int add_bos,
+    int start_image_local_idx,
     int H,
     int tmax,
     int32_t **out_ids,
@@ -3751,7 +4275,8 @@ int tripi_mm_splice_prompt_ex(
     size_t err_cap
 ) {
     if (!gguf || !tok || !rendered_prompt || !prep || !prep->has_media ||
-        !out_ids || !out_embeds || !out_n_tokens || H <= 0) {
+        !out_ids || !out_embeds || !out_n_tokens || H <= 0 ||
+        start_image_local_idx < 0 || start_image_local_idx > TRIPI_MM_MAX_ITEMS) {
         set_err(err_buf, err_cap, "invalid arguments to tripi_mm_splice_prompt");
         return -EINVAL;
     }
@@ -3787,7 +4312,7 @@ int tripi_mm_splice_prompt_ex(
     if (prep->n_vis_tokens > 0 && !vis_slots) return -ENOMEM;
     int n_vis_slots = 0;
     bool first_seg = true;
-    int img_local_idx = 0;
+    int img_local_idx = start_image_local_idx;
 
     /* Split rendered prompt cleanly around ordered markers, preserving exact text/media interleaving */
     const char *cur = rendered_prompt;
@@ -3992,6 +4517,27 @@ int tripi_mm_splice_prompt_ex(
     return 0;
 }
 
+int tripi_mm_splice_prompt_ex(
+    const char *arch,
+    const TriPiGguf *gguf,
+    const TriPiTokenizer *tok,
+    const char *rendered_prompt,
+    size_t rendered_len,
+    const TriPiMmPrepared *prep,
+    int add_bos,
+    int H,
+    int tmax,
+    int32_t **out_ids,
+    float **out_embeds,
+    int32_t *out_n_tokens,
+    char *err_buf,
+    size_t err_cap
+) {
+    return tripi_mm_splice_prompt_from_idx(arch, gguf, tok, rendered_prompt, rendered_len,
+                                           prep, add_bos, 0, H, tmax, out_ids, out_embeds,
+                                           out_n_tokens, err_buf, err_cap);
+}
+
 int tripi_mm_splice_prompt(
     const char *arch,
     const TriPiGguf *gguf,
@@ -4063,17 +4609,70 @@ static bool is_mc_gap_marker(int32_t id, const MinicpmVisTokens *t) {
            id == t->img_start || id == t->img_end || id == t->nl_id;
 }
 
-int tripi_mm_compute_canvas_mrope(
+bool tripi_mm_is_minicpm_gap_marker(const TriPiTokenizer *tok, int32_t tok_id) {
+    if (!tok || tok_id < 0) return false;
+    MinicpmVisTokens mt;
+    if (!resolve_minicpm_tokens(tok, &mt)) return false;
+    return is_mc_gap_marker(tok_id, &mt);
+}
+
+bool tripi_mm_boundary_bpe_clean(
+    const TriPiTokenizer *tok, int32_t last_prefix_tok,
+    const char *suffix_text, size_t suffix_len,
+    const int32_t *suffix_ids, int32_t n_suffix
+) {
+    if (!tok || last_prefix_tok < 0 || !suffix_text || suffix_len == 0u || !suffix_ids || n_suffix <= 0) {
+        return false;
+    }
+    size_t last_len = 0u;
+    char *last_dec = tripi_tok_decode(tok, &last_prefix_tok, 1, false, &last_len);
+    if (!last_dec || last_len == 0u) {
+        free(last_dec);
+        return false;
+    }
+    if (last_len > SIZE_MAX - suffix_len - 1u) {
+        free(last_dec);
+        return false;
+    }
+    char *comb = (char *)malloc(last_len + suffix_len + 1u);
+    if (!comb) {
+        free(last_dec);
+        return false;
+    }
+    memcpy(comb, last_dec, last_len);
+    memcpy(comb + last_len, suffix_text, suffix_len);
+    comb[last_len + suffix_len] = '\0';
+    free(last_dec);
+
+    int32_t *comb_ids = NULL;
+    int32_t n_comb = tripi_tok_encode(tok, comb, last_len + suffix_len, 0, true, &comb_ids);
+    free(comb);
+    bool ok = (n_comb == 1 + n_suffix && comb_ids != NULL &&
+               comb_ids[0] == last_prefix_tok &&
+               memcmp(comb_ids + 1, suffix_ids, (size_t)n_suffix * sizeof(int32_t)) == 0);
+    free(comb_ids);
+    return ok;
+}
+
+int tripi_mm_compute_canvas_mrope_ex(
     const TriPiTokenizer *tok,
     const TriPiMmPrepared *prep,
     const int32_t *prompt_ids,
     int32_t n_prompt,
+    int32_t start_logical_pos,
+    int32_t prefix_token_offset,
     int32_t **out_pos_3xn,
-    int32_t *out_rope_delta
+    int32_t *out_rope_delta,
+    int32_t *out_last_frame_end
 ) {
-    if (!tok || !prep || !prompt_ids || n_prompt <= 0 || !out_pos_3xn || !out_rope_delta) return -EINVAL;
+    if (!tok || !prep || !prompt_ids || n_prompt <= 0 ||
+        start_logical_pos < 0 || prefix_token_offset < 0 ||
+        (int64_t)start_logical_pos + (int64_t)n_prompt > (int64_t)INT32_MAX ||
+        (int64_t)prefix_token_offset + (int64_t)n_prompt > (int64_t)INT32_MAX ||
+        !out_pos_3xn || !out_rope_delta) return -EINVAL;
     *out_pos_3xn    = NULL;
     *out_rope_delta = 0;
+    if (out_last_frame_end) *out_last_frame_end = 0;
     if (mm_validate_prepared_bounds(prep, false, NULL, 0) != 0) return -EINVAL;
 
     MinicpmVisTokens mt;
@@ -4200,10 +4799,10 @@ int tripi_mm_compute_canvas_mrope(
     int32_t *pos_t = pos;
     int32_t *pos_h = pos + (size_t)n_prompt;
     int32_t *pos_w = pos + 2u * (size_t)n_prompt;
-    for (int32_t i = 0; i < n_prompt; i++) pos_t[i] = pos_h[i] = pos_w[i] = i;
+    for (int32_t i = 0; i < n_prompt; i++) pos_t[i] = pos_h[i] = pos_w[i] = start_logical_pos + i;
 
     int img_cur = 0, vid_cur = 0;
-    int32_t current_pos = 0;
+    int32_t current_pos = start_logical_pos;
     int32_t current_idx = 0;
 
     for (int gi = 0; gi < n_groups; gi++) {
@@ -4357,15 +4956,37 @@ int tripi_mm_compute_canvas_mrope(
         }
     }
 
-    int32_t max_p = 0;
+    int32_t max_p = pos[0];
     size_t total_mrope_elems = 3u * (size_t)n_prompt;
     for (size_t i = 0; i < total_mrope_elems; i++) {
         if (pos[i] > max_p) max_p = pos[i];
     }
+    int64_t delta64 = (int64_t)max_p + 1LL - ((int64_t)prefix_token_offset + (int64_t)n_prompt);
+    if (delta64 < (int64_t)INT32_MIN || delta64 > (int64_t)INT32_MAX) {
+        free(pos);
+        free(frames);
+        free(groups);
+        return -EINVAL;
+    }
     *out_pos_3xn    = pos;
-    *out_rope_delta = max_p + 1 - n_prompt;
+    *out_rope_delta = (int32_t)delta64;
+    if (out_last_frame_end) {
+        *out_last_frame_end = (n_groups > 0) ? groups[n_groups - 1].group_end : 0;
+    }
 
     free(frames);
     free(groups);
     return 0;
+}
+
+int tripi_mm_compute_canvas_mrope(
+    const TriPiTokenizer *tok,
+    const TriPiMmPrepared *prep,
+    const int32_t *prompt_ids,
+    int32_t n_prompt,
+    int32_t **out_pos_3xn,
+    int32_t *out_rope_delta
+) {
+    return tripi_mm_compute_canvas_mrope_ex(tok, prep, prompt_ids, n_prompt, 0, 0,
+                                            out_pos_3xn, out_rope_delta, NULL);
 }

@@ -268,6 +268,7 @@ static void print_usage(const char *prog) {
         "  --pixel-strict             PixelLM-10M strict PyTorch BF16 parity mode\n"
         "  --zaya-sf / --no-zaya-sf   Enable/disable ZAYA1.5 single_forward diffusion decode\n"
         "  --mmproj <path>            Optional multimodal mmproj GGUF (vision/video)\n"
+        "  --no-vision-cache          Disable in-RAM visual embedding cache (cold ViT per call)\n"
         "  --image <path>             Optional still image path (PNG/JPG/BMP/PPM)\n"
         "  --video <path>             Optional video path (H264/HEVC/IVF/MP4 via Linlon VPU)\n"
         "  --max-frames <n>           Max video frames to sample (default: 4)\n"
@@ -678,6 +679,7 @@ int main(int argc, char **argv) {
     const char *tok_text      = NULL;
     const char *tok_file      = NULL;
     const char *mmproj_path   = NULL;
+    bool        no_vision_cache = false;
     const char *image_path    = NULL;
     const char *video_path    = NULL;
     const char *image_out     = NULL;
@@ -837,6 +839,8 @@ int main(int argc, char **argv) {
             gp.zaya_sf_policy = TRIPI_POLICY_OFF;
         } else if (strcmp(a, "--mmproj") == 0 && i + 1 < argc) {
             mmproj_path = argv[++i];
+        } else if (strcmp(a, "--no-vision-cache") == 0) {
+            no_vision_cache = true;
         } else if (strcmp(a, "--image") == 0 && i + 1 < argc) {
             image_path = argv[++i];
             use_chat = true;
@@ -2079,6 +2083,9 @@ int main(int argc, char **argv) {
             free(prompt_owned);
             tripi_engine_destroy(eng);
             return 1;
+        }
+        if (no_vision_cache) {
+            tripi_mm_set_vision_cache_enabled(mm, false);
         }
         TriPiJsonBuf mb;
         tripi_jb_init(&mb, 512);

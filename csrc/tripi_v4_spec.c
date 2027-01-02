@@ -9,6 +9,7 @@
  * Dual-platform: ARMv9.2 NEON on AArch64 + clean portable C11 on x86_64.
  */
 #include "tripi_v4_moe_internal.h"
+#include "tripi_qwen4_mhsp.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -1122,6 +1123,11 @@ int tripi_v4_moe_slot_reset(TriPiV4Moe *m, int slot_id) {
     sl->n_pos = 0;
     sl->gdn_spec_active  = 0;
     sl->gdn_spec_written = 0;
+    sl->mrope_active     = 0;
+    sl->mrope_delta      = 0;
+    sl->mrope_sec[0]     = 0;
+    sl->mrope_sec[1]     = 0;
+    sl->mrope_sec[2]     = 0;
     return 0;
 }
 
@@ -1158,6 +1164,11 @@ int tripi_v4_moe_slot_copy(TriPiV4Moe *m, int dst_slot, int src_slot) {
     dst->n_pos            = src->n_pos;
     dst->gdn_spec_active  = 0;
     dst->gdn_spec_written = 0;
+    dst->mrope_active     = src->mrope_active;
+    dst->mrope_delta      = src->mrope_delta;
+    dst->mrope_sec[0]     = src->mrope_sec[0];
+    dst->mrope_sec[1]     = src->mrope_sec[1];
+    dst->mrope_sec[2]     = src->mrope_sec[2];
     return 0;
 }
 
@@ -1192,6 +1203,68 @@ int tripi_v4_moe_slot_save(TriPiV4Moe *m, int slot_id, int n_pos) {
     dst->n_pos            = n_pos;
     dst->gdn_spec_active  = 0;
     dst->gdn_spec_written = 0;
+    dst->mrope_active     = m->mrope_active ? 1 : 0;
+    dst->mrope_delta      = m->mrope_active ? m->mrope_delta : 0;
+    if (m->mrope_active) {
+        dst->mrope_sec[0] = m->mrope_sec[0];
+        dst->mrope_sec[1] = m->mrope_sec[1];
+        dst->mrope_sec[2] = m->mrope_sec[2];
+    } else {
+        dst->mrope_sec[0] = 0;
+        dst->mrope_sec[1] = 0;
+        dst->mrope_sec[2] = 0;
+    }
+    return 0;
+}
+
+int tripi_v4_moe_slot_load(TriPiV4Moe *m, int slot_id, int *out_n_pos) {
+    if (out_n_pos) *out_n_pos = 0;
+    if (!m || !m->active || m->loopres_active || slot_id < 0 || slot_id >= TRIPI_V4_MOE_MAX_SLOTS) return -1;
+    const TriPiV4MoeSlot *src = &m->slots[slot_id];
+    if (!src->allocated || src->n_pos < 0 || src->n_pos > m->spec.tmax || src->n_pos > m->kv_phys_cap) return -2;
+    if (m->kv_ring_cap > 0 || (m->swa_ring_cap > 0 && src->n_pos > m->swa_ring_cap)) return -2;
+    const TriPiV4MoeSpec *s = &m->spec;
+    const int nl = s->nl, H = s->H;
+    for (int l = 0; l < nl; l++) {
+        if (m->layers[l].is_conv == 3) return -3;
+    }
+    if (src->mrope_active) {
+        if (tripi_v4_moe_set_mrope(m, NULL, 0, src->mrope_delta, src->mrope_sec) != 0) return -4;
+    } else {
+        tripi_v4_moe_clear_mrope(m);
+    }
+    const size_t kv_rb = v4_kv_row_bytes(s->NKV, s->HD, m->kv_type);
+    const int gdn_c = (s->gdn_nv > 0) ? (2 * s->gdn_nk * s->gdn_dk + s->gdn_nv * s->gdn_dv) : 0;
+    const size_t gdn_sz   = (s->gdn_nv > 0) ? ((size_t)s->gdn_nv * (size_t)s->gdn_dk * (size_t)s->gdn_dv * sizeof(float)) : 0u;
+    const size_t conv2_sz = (s->gdn_nv > 0 && s->gdn_dconv > 1) ? ((size_t)(s->gdn_dconv - 1) * (size_t)gdn_c * sizeof(float)) : 0u;
+    const size_t conv1_sz = (size_t)m->shortconv_k_state * (size_t)H * sizeof(float);
+    const size_t kv_copy  = (size_t)src->n_pos * kv_rb;
+    for (int l = 0; l < nl; l++) {
+        if (m->layers[l].is_conv == 0) {
+            if (kv_copy > 0u && m->k_cache[l] && m->v_cache[l] && src->k_cache[l] && src->v_cache[l]) {
+                memcpy(m->k_cache[l], src->k_cache[l], kv_copy);
+                memcpy(m->v_cache[l], src->v_cache[l], kv_copy);
+            }
+        } else if (m->layers[l].is_conv == 1) {
+            if (m->conv_state[l] && src->conv_state[l]) memcpy(m->conv_state[l], src->conv_state[l], conv1_sz);
+        } else if (m->layers[l].is_conv == 2) {
+            if (m->conv_state[l] && src->conv_state[l]) memcpy(m->conv_state[l], src->conv_state[l], conv2_sz);
+            if (m->gdn_state[l]  && src->gdn_state[l])  memcpy(m->gdn_state[l],  src->gdn_state[l],  gdn_sz);
+        }
+    }
+    m->mhsp_n_pos            = 0;
+    m->mhsp_has_embeds       = 0;
+    m->mhsp_has_mrope        = 0;
+    m->last_chunk_n          = 0;
+    m->gdn_spec_active       = 0;
+    m->gdn_spec_written      = 0;
+    m->in_verify             = 0;
+    m->spec_capture          = 0;
+    m->next_verify_keep_rows = 0;
+    m->spec_keep_rows        = 0;
+    m->spec_exact_replay     = 0;
+    v4_moe_int_kv_page_invalidate_all(m);
+    if (out_n_pos) *out_n_pos = src->n_pos;
     return 0;
 }
 
@@ -1315,6 +1388,11 @@ int tripi_v4_moe_slot_deserialize(
     dst->n_pos            = n_pos;
     dst->gdn_spec_active  = 0;
     dst->gdn_spec_written = 0;
+    dst->mrope_active     = 0;
+    dst->mrope_delta      = 0;
+    dst->mrope_sec[0]     = 0;
+    dst->mrope_sec[1]     = 0;
+    dst->mrope_sec[2]     = 0;
     if (out_n_pos) *out_n_pos = n_pos;
     return 0;
 }
@@ -1657,8 +1735,15 @@ static void v4_moe_batch_attn_and_ffn_norm(
                 if (L->q_norm) for (int h = 0; h < NH;  h++) v4_rmsnorm(qt + (size_t)h * (size_t)HD, L->q_norm, HD, s->eps, qt + (size_t)h * (size_t)HD);
                 if (L->k_norm) for (int h = 0; h < NKV; h++) v4_rmsnorm(kt + (size_t)h * (size_t)HD, L->k_norm, HD, s->eps, kt + (size_t)h * (size_t)HD);
                 if (L->use_rope) {
-                    v4_rope_apply_partial(qt, NH,  HD, s->rope_dim, pos0 + t, s->rope_type, rc, rs);
-                    v4_rope_apply_partial(kt, NKV, HD, s->rope_dim, pos0 + t, s->rope_type, rc, rs);
+                    int rp = pos0 + t;
+                    if (sl->mrope_active) {
+                        int64_t rp64 = (int64_t)rp + (int64_t)sl->mrope_delta;
+                        if (rp64 < 0) rp64 = 0;
+                        else if (rp64 >= (int64_t)s->tmax) rp64 = (int64_t)(s->tmax - 1);
+                        rp = (int)rp64;
+                    }
+                    v4_rope_apply_partial(qt, NH,  HD, s->rope_dim, rp, s->rope_type, rc, rs);
+                    v4_rope_apply_partial(kt, NKV, HD, s->rope_dim, rp, s->rope_type, rc, rs);
                 }
                 const int pk = v4_kv_phys_pos(pos0 + t, rcap, rsinks);
                 v4_kv_store_row(sl->k_cache[l], sl->v_cache[l], pk, kt, vt, NKV, HD, m->kv_type);
